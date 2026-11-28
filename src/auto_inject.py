@@ -1376,17 +1376,17 @@ def revert_dotnet_patch(workspace: str) -> Dict[str, Any]:
 # Pinned to the backend release: the sidecars are single files, so the cache is
 # content-addressed by SHA-256 and a clean machine downloads the exact bytes the
 # release was certified from. Bump both the tag and the hashes together.
-_SIDECAR_RELEASE_TAG = "v0.18.0"
+_SIDECAR_RELEASE_TAG = "v0.19.0"
 _SIDECARS = {
     "spring": (
         "java/src/dev/tokensafe/oumv/OumvSpring.java",
         "OumvSpring.java",
-        "7e31b52d6646e960101f24b5f4e85c89706b37ffc4252945bb112ea657b6c662",
+        "6319db688fe8bd85b792de9a91e680be7dbdd52924c125257f212957b5ed2618",
     ),
     "php": (
         "php/bin/oumv-php",
         "oumv-php",
-        "1ca76f6b1ed3f1a72ef18d8dbc85a54197341d6b95d47d3a7c48bf265aca4c6d",
+        "2bf24b8987dbbda364b3ab8d2c16e74650754cf4abc027bfa3f589b1d6e78b1b",
     ),
 }
 

@@ -216,7 +216,7 @@ def _activation(workspace: str, stack: Dict[str, Any]) -> List[str]:
             hints.append('activate backend: `pip install "tokensafe-backend-python @ git+https://github.com/tokensafe-dev/tokensafe-backend.git#subdirectory=python"` then run the server via `tokensafe run-backend ...`')
         elif item.get("provider") == "go":
             hints.append(
-                "activate backend: `go get github.com/tokensafe-dev/tokensafe-backend/go@v0.4.3` "
+                "activate backend: `go get github.com/tokensafe-dev/tokensafe-backend/go@v0.19.0` "
                 "then `tokensafe inject` (one line, reversible)"
             )
     if not hints and not readiness:

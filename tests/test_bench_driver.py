@@ -189,6 +189,62 @@ class TestGoTargetBreaks(unittest.TestCase):
         self.assertLessEqual(len(_client_name(Path("/tmp/run-a"))), 30)
 
 
+class TestStepEvidence(unittest.TestCase):
+    """Matrix v6 could not explain an abandoned session: the artifact kept tool names
+    and result sizes but not the arguments or the error codes. Both are bounded."""
+
+    class _Client:
+        model = "deepseek-chat"
+        temperature = 0.0
+
+        def __init__(self):
+            self.calls = 0
+
+        def chat(self, messages, tools=None):
+            self.calls += 1
+            if self.calls == 1:
+                return {
+                    "role": "assistant",
+                    "tool_calls": [
+                        {
+                            "id": "1",
+                            "function": {
+                                "name": "boom",
+                                "arguments": json.dumps({"path": "x" * 400}),
+                            },
+                        },
+                        {
+                            "id": "2",
+                            "function": {"name": "code_error", "arguments": "{}"},
+                        },
+                    ],
+                }, {"prompt_tokens": 1, "completion_tokens": 1}
+            return {"role": "assistant", "content": "done"}, {"prompt_tokens": 1, "completion_tokens": 1}
+
+    def test_arguments_and_error_codes_are_recorded_and_bounded(self):
+        from src.bench.driver import run_agent
+
+        def boom(**kwargs):
+            raise RuntimeError("nope")
+
+        def code_error(**kwargs):
+            return {"error": {"code": -32009, "message": "RESOURCE_NOT_FOUND"}}
+
+        result = run_agent(
+            client=self._Client(),
+            system_prompt="s",
+            task_prompt="t",
+            tools=[],
+            registry={"boom": boom, "code_error": code_error},
+        )
+        step = result["steps"][0]
+        self.assertEqual(step["tools"], ["boom", "code_error"])
+        self.assertEqual(len(step["tool_args"]), 2)
+        self.assertLessEqual(len(step["tool_args"][0]), 160)
+        self.assertTrue(step["tool_args"][0].startswith('{"path":'))
+        self.assertEqual(step["error_codes"], ["RuntimeError: nope", "-32009"])
+
+
 if __name__ == "__main__":
     unittest.main()
 

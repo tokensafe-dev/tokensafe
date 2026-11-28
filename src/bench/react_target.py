@@ -145,6 +145,15 @@ class ReactWorkspace:
         # copying them: the temp dir lives inside the repo, so a symlink is enough.
         if (PACKAGE / "node_modules").is_dir():
             os.symlink(PACKAGE / "node_modules", self.dir / "node_modules")
+        # `apply_edits(verify="auto")` runs the project's own declared test command,
+        # which here is `npm test --silent`. Point that script at the 12-assertion
+        # oracle so the verdict the agent sees is the one the harness scores; leaving
+        # `vitest run` would run the package's own unit suite instead. Only the
+        # throwaway copy is rewritten — the checked-in package.json is untouched.
+        package_json = self.dir / "package.json"
+        manifest = json.loads(package_json.read_text(encoding="utf-8"))
+        manifest.setdefault("scripts", {})["test"] = "tsx src/bin/oracle-runner.ts"
+        package_json.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
         for rel, old, new in TASKS[task_id]["breaks"]:
             path = self.dir / rel
             text = path.read_text(encoding="utf-8")
@@ -339,8 +348,14 @@ def registry(ws: ReactWorkspace, arm: str = "baseline") -> Dict[str, Any]:
     }
     if arm == "tokensafe":
         tools.update({
-            "ts_smart_read_file": lambda path, symbol="": ws.tokensafe(
-                "smart_read_file", {"path": path, **({"symbol": symbol} if symbol else {})}
+            "ts_smart_read_file": lambda path, symbol="", start_line=None, end_line=None: ws.tokensafe(
+                "smart_read_file",
+                {
+                    "path": path,
+                    **({"symbol": symbol} if symbol else {}),
+                    **({"start_line": start_line} if start_line is not None else {}),
+                    **({"end_line": end_line} if end_line is not None else {}),
+                },
             ),
             "ts_scoped_search": lambda query, path="sandboxes": ws.tokensafe(
                 "scoped_search", {"query": query, "path": path, "max_results": 20}
@@ -371,10 +386,15 @@ TOKENSAFE_TOOLS: List[Dict[str, Any]] = TOOLS + [
         "type": "function",
         "function": {
             "name": "ts_smart_read_file",
-            "description": "TokenSafe AST-skeleton reader: a compact symbol view of one file.",
+            "description": "TokenSafe AST-skeleton reader: a compact symbol view of one file, or a line range with start_line/end_line.",
             "parameters": {
                 "type": "object",
-                "properties": {"path": {"type": "string"}, "symbol": {"type": "string"}},
+                "properties": {
+                    "path": {"type": "string"},
+                    "symbol": {"type": "string"},
+                    "start_line": {"type": "integer", "description": "Optional 1-based first line of a range to return"},
+                    "end_line": {"type": "integer", "description": "Optional 1-based last line of a range to return"},
+                },
                 "required": ["path"],
             },
         },
@@ -409,7 +429,8 @@ TOKENSAFE_TOOLS: List[Dict[str, Any]] = TOOLS + [
             "name": "ts_apply_edits",
             "description": (
                 "TokenSafe surgical editor: replaces exact snippets (hunks of {target, replacement}) "
-                "and runs `verify` after the edit, returning a one-line pass/fail."
+                'and runs `verify` after the edit, returning a one-line pass/fail. Pass verify="auto" '
+                "to run the project's declared test command — never a shell command of your own."
             ),
             "parameters": {
                 "type": "object",
@@ -422,11 +443,23 @@ TOKENSAFE_TOOLS: List[Dict[str, Any]] = TOOLS + [
                             "properties": {
                                 "target": {"type": "string", "description": "Exact snippet to replace"},
                                 "replacement": {"type": "string", "description": "Replacement snippet"},
+                                "start_line": {
+                                    "type": "integer",
+                                    "description": "1-based first line to search, from the read slice; makes a repeated target unique",
+                                },
+                                "end_line": {"type": "integer", "description": "1-based last line to search"},
+                                "replace_all": {
+                                    "type": "boolean",
+                                    "description": "Replace every occurrence inside the range instead of requiring exactly one",
+                                },
                             },
                             "required": ["target", "replacement"],
                         },
                     },
-                    "verify": {"type": "string", "description": "Shell command to run after the edit"},
+                    "verify": {
+                        "type": "string",
+                        "description": 'Optional verification command; must be the literal "auto"',
+                    },
                 },
                 "required": ["path", "edits"],
             },
@@ -508,15 +541,21 @@ SYSTEM = (
 
 SYSTEM_TOKENSAFE = (
     "You are a senior React engineer working in a small sandbox. The workspace has TokenSafe tools. "
-    "Use this loop and stop as soon as the oracle reports 12: (1) ts_scoped_search for the behaviour named "
-    "in the repro to get file:line hits; (2) ts_smart_read_file with that path and the identifier from the hit "
-    "as `symbol` — it returns the enclosing component/handler body (or a window around the hit) with line "
-    "numbers, and inlines the body when the identifier is declared in another file, so one call is enough; "
-    "(3) ts_apply_edits with one hunk {target: the exact snippet from that slice, replacement: the fix} plus "
-    'verify="auto" (the declared test command) — it edits and verifies in one call. The slice is exact file '
-    "text: do not re-read_file to check it. (4) if verify fails, read the reported line and repeat (2)-(3). "
-    "ts_repo_map is for an unfamiliar repository; skip it when the repro already names the component. Prefer "
-    "these tools over list_files/read_file. Tests and adapter.ts are read-only. Do not rewrite whole files."
+    "Use this loop ONCE per fix and stop as soon as the oracle reports 12: (1) ts_scoped_search for the "
+    "behaviour named in the repro to get file:line hits; when the repro already names the symbol you can skip "
+    "the search, and you may batch the search and the read in the same turn. (2) ts_smart_read_file with that "
+    "path and the identifier from the hit as `symbol` — it returns the enclosing component/handler body (or a "
+    "window around the hit) with line numbers, and inlines the body when the identifier is declared in another "
+    "file, so one call is enough. (3) ts_apply_edits with one hunk {target: the exact snippet from that slice, "
+    "replacement: the fix, start_line: the first line of the snippet in the slice, end_line: the last line} "
+    'plus verify="auto" — it edits and verifies in one call. If the hunk target repeats in the file, pass '
+    'start_line/end_line from the slice (or replace_all=true) so it is unambiguous. `verify` MUST be the '
+    'literal string "auto": it runs the project\'s declared test command, which is the 12-assertion oracle. '
+    "Never pass an `npx ...` or any other shell command as verify — the allowlist rejects it and the whole "
+    "call is wasted. The slice is exact file text: do not re-read_file to check it. (4) if verify fails, read "
+    "the reported line and repeat (2)-(3). ts_repo_map is for an unfamiliar repository; skip it when the repro "
+    "already names the component. Prefer these tools over list_files/read_file. Tests and adapter.ts are "
+    "read-only. Do not rewrite whole files."
 )
 
 SYSTEM_OUMV = (
@@ -537,6 +576,8 @@ def task_prompt(task_id: str) -> str:
         f"The task manager has a regression: {task['symptom']}\n"
         f"Repro: {task['repro']}\n"
         "Find the cause and fix the sandbox source. "
-        "Verification: `npx tsx src/bin/oracle-runner.ts` must print {\"passed\":12,\"failed\":[]}. "
+        "Verification: the workspace's `npm test` script is `tsx src/bin/oracle-runner.ts`, the 12-assertion "
+        "oracle, and it must print {\"passed\":12,\"failed\":[]}. "
+        'ts_apply_edits(..., verify="auto") runs exactly that command and returns the verdict in the same call. '
         "Do not modify the oracle, adapter.ts, or the test harness."
     )

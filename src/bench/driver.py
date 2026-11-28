@@ -153,12 +153,44 @@ class DeepSeekClient:
 
 ToolFn = Callable[..., Any]
 
+# Bound on the per-call evidence kept in the artifact: enough to recognise a
+# repeated/abandoned call, small enough that 14 steps × a few calls stay tiny.
+ARGS_PREVIEW_CHARS = 160
+
+
+def _args_preview(args: Dict[str, Any]) -> str:
+    try:
+        return json.dumps(args, ensure_ascii=False)[:ARGS_PREVIEW_CHARS]
+    except (TypeError, ValueError):
+        return ""
+
+
+def _error_code(result: Any) -> Optional[str]:
+    """The tool error code, or a short string when the result is not coded.
+
+    Matrix v6 could not tell an abandoned OUMV loop from a slow one: `-32009` and
+    the npx runner rejection were only visible inside the model's context. Keeping
+    the code (not the whole payload) makes that visible in the artifact.
+    """
+    if not isinstance(result, dict) or "error" not in result:
+        return None
+    error = result.get("error")
+    if isinstance(error, dict):
+        code = error.get("code")
+        if code is not None:
+            return str(code)[:40]
+        message = error.get("message") or error.get("reason")
+        return str(message)[:80] if message is not None else "error"
+    return str(error)[:80]
+
 
 @dataclass
 class StepRecord:
     index: int
     tool_calls: List[str] = field(default_factory=list)
     result_chars: List[int] = field(default_factory=list)
+    tool_args: List[str] = field(default_factory=list)
+    error_codes: List[Optional[str]] = field(default_factory=list)
     duration_ms: float = 0.0
     oracle_passed: Optional[int] = None
     oracle_failed: List[str] = field(default_factory=list)
@@ -206,6 +238,8 @@ def run_agent(
                 args = json.loads(call["function"].get("arguments") or "{}")
             except json.JSONDecodeError:
                 args = {}
+            if not isinstance(args, dict):
+                args = {}
             fn = registry.get(name)
             try:
                 result = fn(**args) if fn else {"error": f"unknown tool {name}"}
@@ -215,6 +249,8 @@ def run_agent(
             tool_counts[name] = tool_counts.get(name, 0) + 1
             tool_chars[name] = tool_chars.get(name, 0) + len(content)
             record.result_chars.append(len(content))
+            record.tool_args.append(_args_preview(args))
+            record.error_codes.append(_error_code(result))
             messages.append({
                 "role": "tool",
                 "tool_call_id": call.get("id", ""),
@@ -252,6 +288,8 @@ def run_agent(
                 "index": s.index,
                 "tools": s.tool_calls,
                 "result_chars": s.result_chars,
+                "tool_args": s.tool_args,
+                "error_codes": s.error_codes,
                 "oracle_passed": s.oracle_passed,
                 "oracle_failed": s.oracle_failed,
                 "note": s.note,

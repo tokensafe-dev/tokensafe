@@ -159,6 +159,56 @@ def choose_scoped_hunk(
     return scoped, {"hunk": index, "startLine": scope_start, "endLine": scope_end}
 
 
+def fill_missing_hunk_windows(
+    hunks: Optional[List[Dict[str, Any]]],
+    window: Optional[Tuple[int, int]],
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, int]]]:
+    """Pre-fills a missing startLine/endLine from the window the agent just read.
+
+    The measured matrix v6 failure was the opposite of -32011: the model built the
+    hunk from the code it expected, so the text was absent and -32009 had nothing
+    to scope. A hunk that omits its bounds still means "the lines I just read", so
+    borrowing the last observe L3 / getSource window is deterministic and costs no
+    extra call. Hunks that already carry both bounds are left untouched, and the
+    caller's list is never mutated.
+    """
+    if not isinstance(hunks, list) or not hunks or not window:
+        return (hunks if isinstance(hunks, list) else []), []
+    try:
+        win_start, win_end = int(window[0]), int(window[1])
+    except (TypeError, ValueError):
+        return hunks, []
+    if win_end < win_start:
+        return hunks, []
+
+    def _bound(value: Any) -> Optional[int]:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        return int(value)
+
+    filled: List[Dict[str, Any]] = []
+    notes: List[Dict[str, int]] = []
+    for index, hunk in enumerate(hunks):
+        if not isinstance(hunk, dict):
+            filled.append(hunk)
+            continue
+        start, end = _bound(hunk.get("startLine")), _bound(hunk.get("endLine"))
+        if start is not None and end is not None:
+            filled.append(hunk)
+            continue
+        span = str(hunk.get("target") or "").count("\n") + 1
+        new_start = start if start is not None else win_start
+        new_end = end if end is not None else win_end
+        if new_end < new_start:
+            new_end = new_start + span - 1
+        clone = dict(hunk)
+        clone["startLine"] = new_start
+        clone["endLine"] = new_end
+        filled.append(clone)
+        notes.append({"hunk": index, "startLine": new_start, "endLine": new_end})
+    return filled, notes
+
+
 class GoWorkspace:
     def __init__(self, task_id: str, files: int = 0):
         if task_id not in TASKS:
@@ -382,30 +432,50 @@ class GoWorkspace:
         replacement: str = "",
         symbol: str = "",
         hunks: Optional[List[Dict[str, Any]]] = None,
+        verify: Optional[Dict[str, Any]] = None,
     ) -> Any:
-        """applyEdit with one deterministic recovery from -32011 target_not_unique.
+        """applyEdit with deterministic window filling and one -32011 recovery.
 
-        If the model omitted startLine/endLine and the target repeats, the runtime
-        answers with the occurrence lines. When exactly one of them lies inside the
-        window this agent just read, retry with that window. Two candidates are
-        never resolved by guessing: the error goes back to the model instead.
+        Before the first attempt a hunk that omits startLine/endLine inherits the
+        window this agent just read (observe L3 / getSource): the model means those
+        lines even when it does not say so, and a scoped hunk is what `-32009
+        target_not_found` cannot help with — the text itself was wrong, so that
+        error is never retried here.
+
+        If the target genuinely repeats, the runtime answers `-32011 target_not_unique`
+        with the occurrence lines. When exactly one of them lies inside the window,
+        retry with that window. Two candidates are never resolved by guessing: the
+        error goes back to the model instead.
         """
+        effective_hunks = hunks
+        prefilled: List[Dict[str, int]] = []
+        window = self._read_windows.get(self._window_key(path))
+        if mode == "patch" and hunks and window:
+            effective_hunks, prefilled = fill_missing_hunk_windows(hunks, window)
+            if not prefilled:
+                effective_hunks = hunks
         params: Dict[str, Any] = {
             "path": path,
             "expectedVersion": expected_version,
             **({"mode": mode} if mode else {}),
             **({"replacement": replacement} if replacement else {}),
             **({"symbol": symbol} if symbol else {}),
-            **({"hunks": hunks} if hunks else {}),
+            **({"hunks": effective_hunks} if effective_hunks else {}),
+            **({"verify": verify} if verify else {}),
         }
         result = self.oumv("oumv/applyEdit", params)
+        if prefilled and isinstance(result, dict) and not result.get("error"):
+            result = dict(result)
+            result["prefilledWindows"] = {
+                "source": "last observe L3 / getSource window",
+                "hunks": prefilled,
+            }
         error = result.get("error") if isinstance(result, dict) else None
         if mode == "patch" and isinstance(error, dict) and error.get("code") == -32011:
             data = dict(error.get("data") or {})
             if not data.get("reason") and "not_unique" in str(error.get("message", "")):
                 data["reason"] = "target_not_unique"
-            window = self._read_windows.get(self._window_key(path))
-            chosen = choose_scoped_hunk(hunks, data, window)
+            chosen = choose_scoped_hunk(effective_hunks, data, window)
             if chosen is not None:
                 scoped_hunks, scope = chosen
                 retry = self.oumv("oumv/applyEdit", {**params, "hunks": scoped_hunks})
@@ -619,10 +689,19 @@ OUMV_TOOLS: List[Dict[str, Any]] = BASE_TOOLS + [
         "type": "function",
         "function": {
             "name": "oumv_getSource",
-            "description": "OUMV source read with the sha256 OCC version token.",
+            "description": "OUMV source read with the sha256 OCC version token. Optional startLine/endLine read one line range; ifVersion returns the token unchanged when it still matches (a cheap freshness check).",
             "parameters": {
                 "type": "object",
-                "properties": {"path": {"type": "string"}, "symbol": {"type": "string"}},
+                "properties": {
+                    "path": {"type": "string"},
+                    "symbol": {"type": "string"},
+                    "startLine": {"type": "integer", "description": "1-based first line of the range to return"},
+                    "endLine": {"type": "integer", "description": "1-based last line of the range to return"},
+                    "ifVersion": {
+                        "type": "string",
+                        "description": "Version you already hold; the runtime can answer 'unchanged' instead of re-sending bytes",
+                    },
+                },
                 "required": ["path"],
             },
         },
@@ -645,9 +724,11 @@ OUMV_TOOLS: List[Dict[str, Any]] = BASE_TOOLS + [
                     "hunks": {
                         "type": "array",
                         "description": (
-                            "mode='patch': exact snippets to splice, applied in order. Copy startLine/endLine "
-                            "from the L3 slice: without them a snippet that occurs more than once is rejected "
-                            "with -32011 (the error carries the occurrence lines and a scoped retry)."
+                            "mode='patch': exact snippets to splice, applied in order. `target` must be copied "
+                            "verbatim from the observe L3 slice (the current, broken code). Every hunk should "
+                            "carry startLine/endLine from that slice: without them a snippet that occurs more "
+                            "than once is rejected with -32011 (the error carries the occurrence lines and a "
+                            "scoped retry)."
                         ),
                         "items": {
                             "type": "object",
@@ -659,12 +740,34 @@ OUMV_TOOLS: List[Dict[str, Any]] = BASE_TOOLS + [
                                     "description": "1-based first line to search, from observe L3; makes a repeated target unique",
                                 },
                                 "endLine": {"type": "integer", "description": "1-based last line to search"},
+                                "replaceAll": {
+                                    "type": "boolean",
+                                    "description": "Replace every occurrence of the target inside the window instead of requiring one",
+                                },
                             },
                             "required": ["target", "replacement"],
                         },
                     },
                     "replacement": {"type": "string", "description": "New content, or the new declaration body for mode='symbol'"},
                     "symbol": {"type": "string", "description": "Declaration to replace when mode='symbol'"},
+                    "verify": {
+                        "type": "object",
+                        "description": (
+                            "Run this verify request in the same call after the edit (needs runtime capability "
+                            "mutate.inlineVerify): one call returns the edit and its verdict."
+                        ),
+                        "properties": {
+                            "target": {"type": "string", "description": "Endpoint to probe, e.g. 'POST /api/products'"},
+                            "action": {"type": "string", "description": "Verify action label, e.g. 'probe'"},
+                            "payload": {"type": "object", "description": "JSON body, copied from the repro"},
+                            "sandbox": {
+                                "type": "object",
+                                "description": "Optional transactional dry run; mode='rollback' runs the request and rolls the database back",
+                                "properties": {"mode": {"type": "string", "enum": ["rollback"]}},
+                            },
+                        },
+                        "required": ["target"],
+                    },
                 },
                 "required": ["path", "expectedVersion"],
             },
@@ -770,14 +873,24 @@ def registry(ws: GoWorkspace, arm: str) -> Dict[str, Any]:
     if arm == "oumv":
         tools.update({
             "oumv_observe": lambda level, target="": ws.oumv("oumv/observe", {"level": level, "target": target}),
-            "oumv_getSource": lambda path, symbol="": ws.oumv("oumv/getSource", {"path": path, "symbol": symbol}),
-            "oumv_applyEdit": lambda path, expectedVersion, mode="", replacement="", symbol="", hunks=None: ws.apply_edit_scoped(
+            "oumv_getSource": lambda path, symbol="", startLine=None, endLine=None, ifVersion="": ws.oumv(
+                "oumv/getSource",
+                {
+                    "path": path,
+                    "symbol": symbol,
+                    **({"startLine": startLine} if startLine is not None else {}),
+                    **({"endLine": endLine} if endLine is not None else {}),
+                    **({"ifVersion": ifVersion} if ifVersion else {}),
+                },
+            ),
+            "oumv_applyEdit": lambda path, expectedVersion, mode="", replacement="", symbol="", hunks=None, verify=None: ws.apply_edit_scoped(
                 path,
                 expectedVersion,
                 mode=mode,
                 replacement=replacement,
                 symbol=symbol,
                 hunks=hunks,
+                verify=verify,
             ),
             "oumv_verify": lambda target, payload=None: ws.oumv(
                 "oumv/verify", {"target": target, "action": "probe", "payload": payload}
@@ -813,14 +926,24 @@ SYSTEM_OUMV = (
     "The bug report includes a repro; use it to go straight to the right handler instead of guessing payloads. "
     "Use this loop and stop as soon as the oracle passes: (1) oumv_observe L3 with the failing endpoint target "
     "(e.g. \"POST /api/products\") — ONE call returns the handler source, its workspace path, startLine/endLine and "
-    "the sha256 OCC version; (2) oumv_applyEdit with that path + expectedVersion and mode=\"patch\", "
-    "hunks=[{target: the exact line(s) you change, replacement: the fix, startLine: the line number from step 1, "
-    "endLine: the same line}] — scoping the hunk keeps it unique when the snippet appears elsewhere in the file; "
-    "the file is never re-sent and the edit is rejected on a "
-    "stale version; (3) if the result is an error, read the reported reason and repeat (2); (4) run_command to run "
-    "the oracle (oumv_verify starts a fresh app per call, so use it only for a single stateless request). "
-    "Do not fetch whole files with getSource and do not use write_file: the patch IS the edit. Do not call "
-    "list_files/read_file unless an OUMV tool returns an error. Tests are read-only."
+    "the sha256 OCC version. (2) oumv_applyEdit with that path + expectedVersion and mode=\"patch\", "
+    "hunks=[{target: THE EXACT TEXT AS IT APPEARS IN THAT L3 SLICE — the current, broken code, copied verbatim "
+    "with its whitespace and indentation; never the fixed code you intend to write, and never text from memory "
+    "or from another file, replacement: the fix, startLine: the slice line where that text starts, endLine: the "
+    "slice line where it ends}]. Every hunk MUST carry startLine and endLine taken from that slice: they scope "
+    "the splice and keep a repeated snippet unique. The file is never re-sent and the edit is rejected on a "
+    "stale version. (3) If the result is error -32009 (RESOURCE_NOT_FOUND, target not found), your target does "
+    "not match the file: read error.data.nearest or error.data.occurrences, and error.data.suggestedWindow, "
+    "rebuild the target from that exact code (or, when the text is hard to copy, retry with mode=\"symbol\" and "
+    "symbol=<the declaration name>), and retry ONCE. Do not repeat the same absent text — the expectation you "
+    "had is not the code on disk. (4) Verification: if oumv_applyEdit accepts `verify`, pass it in the SAME call "
+    "for a stateless task — verify={target: \"POST /api/products\", action: \"probe\", payload: <the JSON body "
+    "from the repro>} — so the edit and its verdict arrive together (one call instead of two). If the runtime "
+    "does not advertise inline verify, or the task is stateful (two calls in one process, e.g. a duplicate "
+    "idempotency key), use run_command with the oracle command and oumv_verify only for a single stateless "
+    "request. (5) If the verification fails, read the reported line and repeat (2)-(4). Do not fetch whole files "
+    "with getSource and do not use write_file: the patch IS the edit. Do not call list_files/read_file unless "
+    "an OUMV tool returns an error. Tests are read-only."
 )
 
 
