@@ -8,15 +8,20 @@ name: Windows installer
 # Signing is conditional: without the secrets below the .exe is still built and
 # uploaded, but SmartScreen will warn about an unknown publisher.
 #
-# Required for signed builds (Azure Trusted Signing; identity validation of the
-# legal entity is a prerequisite on the Azure side):
+# Required for signed builds (Azure Artifact Signing, formerly Trusted Signing).
+# Eligibility per Microsoft Learn: Public Trust is open to organizations in the
+# US, Canada, the EU, the UK, Australia, New Zealand, Japan, South Korea,
+# Singapore, Switzerland, Norway and Israel; INDIVIDUAL developers must be in the
+# US or Canada, so an EU sole trader has to validate as an organization (business
+# identifier required) or use a CA-issued code signing certificate instead.
 #   AZURE_CLIENT_ID  AZURE_TENANT_ID  AZURE_SUBSCRIPTION_ID   app registration
 #        federated to this repo's `Windows installer` environment (OIDC, no secret)
-#   AZURE_TS_ENDPOINT   e.g. https://eus.codesigning.azure.net
-#   AZURE_TS_ACCOUNT    Trusted Signing account name
-#   AZURE_TS_PROFILE    certificate profile name
-# The app needs the "Trusted Signing Certificate Profile Signer" role on the
-# account, and the profile's identity validation must already be completed.
+#   AZURE_SIGNING_ENDPOINT   e.g. https://weu.codesigning.azure.net
+#   AZURE_SIGNING_ACCOUNT    Artifact Signing account name
+#   AZURE_SIGNING_PROFILE    certificate profile name
+# The app needs the "Artifact Signing Certificate Profile Signer" role on the
+# account, the profile's identity validation must be Completed, and the
+# subscription must be paid (free/trial/sponsored subscriptions are rejected).
 
 on:
   workflow_dispatch:
@@ -98,11 +103,11 @@ jobs:
       - name: Detect signing credentials
         shell: pwsh
         run: |
-          if ('${{ secrets.AZURE_CLIENT_ID }}' -and '${{ secrets.AZURE_TS_PROFILE }}') {
+          if ('${{ secrets.AZURE_CLIENT_ID }}' -and '${{ secrets.AZURE_SIGNING_PROFILE }}') {
             "HAS_SIGNING=1" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
             Write-Host 'signing credentials found'
           } else {
-            Write-Host '::warning::no Azure Trusted Signing credentials — the .exe will be unsigned (SmartScreen will warn)'
+            Write-Host '::warning::no Azure Artifact Signing credentials — the .exe will be unsigned (SmartScreen will warn)'
           }
 
       - name: Azure login (OIDC)
@@ -115,11 +120,13 @@ jobs:
 
       - name: Sign the installer
         if: env.HAS_SIGNING == '1'
-        uses: azure/trusted-signing-action@v0
+        uses: Azure/artifact-signing-action@v2
         with:
-          endpoint: ${{ secrets.AZURE_TS_ENDPOINT }}
-          trusted-signing-account-name: ${{ secrets.AZURE_TS_ACCOUNT }}
-          certificate-profile-name: ${{ secrets.AZURE_TS_PROFILE }}
+          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          endpoint: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ secrets.AZURE_SIGNING_PROFILE }}
           files-folder: ${{ github.workspace }}\installer-output
           files-folder-filter: exe
           file-digest: SHA256
