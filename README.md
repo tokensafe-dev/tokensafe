@@ -249,30 +249,42 @@ Full matrix and details: [docs/OUMV.md](docs/OUMV.md).
 
 ## Benchmarks
 
-### Measured agent matrix v5 (Go, DeepSeek — 3 tasks × 5 runs × 3 arms, 200-file target)
+### Measured agent matrix v7 (Go + React, DeepSeek — 3 tasks × 5 runs × 3 arms)
 
 Real 12-assertion oracle re-run after every step; tokens and cost from the provider's `usage`
 payload. `baseline` = file/search/command tools, `tokensafe` = this product's MCP server
 (`smart_read_file(endpoint="POST /api/…")` in one call → `apply_edits` with the hunk and inline
-`verify="auto"`), `oumv` = the OUMV protocol runtime (`observe L3` on the endpoint →
-`applyEdit mode=patch`). The sandbox is the benchmark module plus **200 generated service
-files**; all three arms solve every session.
+`verify="auto"`), `oumv` = the OUMV runtime on wire 1.7.0 (`observe L3` returns the handler, its
+version and the same-package callees; `applyEdit mode=patch` carries an inline `verify` probe and
+an actionable `-32009`). The Go sandbox is the benchmark module plus **200 generated service
+files**; the React sandbox is a TaskManager store + component whose declared `npm test` is the
+oracle.
 
 | Arm | Solved | Mean steps | Mean input | Mean output | Cost/run |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| `baseline` | 15/15 | 5.6 | 26,412 | 1,670 | $0.0044 |
-| `tokensafe` | 15/15 | **3.1** | **8,177** | **414** | **$0.0012** |
-| `oumv` | 15/15 | 3.7 | 9,553 | 521 | $0.0014 |
+| `baseline` — Go | 15/15 | 5.9 | 32,231 | 1,712 | $0.0051 |
+| `tokensafe` — Go | 15/15 | 3.1 | 8,240 | 401 | $0.0012 |
+| `oumv` — Go | 15/15 | **2.7** | **6,712** | 433 | **$0.0011** |
+| `baseline` — React | 15/15 | 4.9 | 18,396 | 1,591 | $0.0033 |
+| `tokensafe` — React | 15/15 | 4.3 | 11,971 | 507 | $0.0017 |
+| `oumv` — React | 15/15 | **4.2** | **9,814** | 642 | $0.0016 |
 
-**vs baseline: −69.0% input tokens, −75.2% output tokens, −73.3% cost.** Tree size is the
-lever: on the same tasks with a 69-file tree the file-tool arm costs 22,356 input tokens per
-run and the two endpoint-keyed arms 8,823 / 9,756 — growing the tree by 200 files moves only
-`baseline` (+18%). Full method, per-task table, the small-target comparison, artifacts and
-limits (one model, ±5% run-to-run noise at this sample size):
-[`OUMV_AGENT_MATRIX_V5.md`](https://github.com/tokensafe-dev/tokensafe-backend/blob/main/go/benchmark/OUMV_AGENT_MATRIX_V5.md)
-in the backend repo, generated from the run JSON by
-`go/benchmark/render_agent_matrix.py`. The previous measured run is
-[`OUMV_AGENT_MATRIX_V4.md`](https://github.com/tokensafe-dev/tokensafe-backend/blob/main/go/benchmark/OUMV_AGENT_MATRIX_V4.md).
+**vs baseline — Go: `oumv` -79.2% input, -77.8% cost,
+-55.1% steps; `tokensafe` -74.4%,
+-76.4%, -48.3%.** **React: `oumv`
+-46.7% input, -52.7% cost, -14.9%
+steps; `tokensafe` -34.9%, -50.4%,
+-12.2%.** Every session in both matrices solved — the v6 max-steps
+flounder on `product-validation` is gone. On Go the protocol arm creates the fix in 2.0 calls
+against the product arm's 3.2 and ties it on the other two tasks; on React a component has no
+endpoint for a route slice, so the protocol arm's `getSource → patch` path wins there as well.
+
+Full method, per-task tables, both targets, the min–max spread and the limits (one model, alias
+drift between dates, cache-hit share):
+[`OUMV_AGENT_MATRIX_V7.md`](https://github.com/tokensafe-dev/tokensafe-backend/blob/main/go/benchmark/OUMV_AGENT_MATRIX_V7.md)
+in the backend repo, generated from the run JSON by `go/benchmark/render_agent_matrix.py`. The
+previous measured run is
+[`OUMV_AGENT_MATRIX_V5.md`](https://github.com/tokensafe-dev/tokensafe-backend/blob/main/go/benchmark/OUMV_AGENT_MATRIX_V5.md).
 
 ### Agent Usability Benchmarks (AUB) — Full-Stack Agent Velocity
 
