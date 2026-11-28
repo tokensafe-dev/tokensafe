@@ -905,8 +905,10 @@ SYSTEM_OUMV = (
     "replacement; startLine and endLine from the slice}]. Every hunk MUST carry startLine and endLine. "
     "(4) On -32009 the target is absent: rebuild it from error.data.nearest, error.data.occurrences or "
     "error.data.suggestedWindow (or mode=\"symbol\" + symbol) and retry once. "
-    "(5) Verify in the same call for a stateless task: oumv_applyEdit(verify={target: <endpoint>, action: "
-    "\"probe\", payload: <from the repro>}); for a stateful one run the oracle with run_command. "
+    "(5) Verify in the same call ONLY for a stateless task: oumv_applyEdit(verify={target: <endpoint>, action: "
+    "\"probe\", payload: <from the repro>}). A task whose repro needs a second request in the same process (a "
+    "duplicate key, a retry after the first call) is stateful: inline verify probes one request and would "
+    "report a false failure there, so run the oracle with run_command instead. "
     "Do not fetch whole files, do not use write_file, and avoid list_files/read_file. Tests are read-only."
 )
 
