@@ -24,6 +24,11 @@ _FRONTEND_LINES = {
         "(zero repo footprint, L0-L4, OCC edits). Call tokensafe:oumv(action='observe', level='L1') "
         "before reading files; run `tokensafe dev` if no runtime is live."
     ),
+    "solid": (
+        "frontend solid/{framework}: OUMV live via `tokensafe dev --framework solid` "
+        "(zero repo footprint, L0-L4, OCC edits; certified L3 in a browser). Call "
+        "tokensafe:oumv(action='observe', level='L1') before reading files."
+    ),
     "vue": (
         "frontend {provider}/{framework}: OUMV live via `tokensafe dev --framework vue` "
         "(zero repo footprint, L0-L4, OCC edits; certified L3 in a browser). Call "

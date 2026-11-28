@@ -45,7 +45,7 @@ from src.session_context import current_root, current_session_id
 
 SERVER_INFO = {
     "name": "tokensafe-mcp",
-    "version": "4.8.0"
+    "version": "4.9.0"
 }
 
 # MCP client attribution: the initialize handshake carries clientInfo, which
@@ -3298,7 +3298,7 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
     elif name == "slice_external_type":
         pkg = str(args.get("package_name") or args.get("package") or "").strip()
         sym = str(args.get("symbol") or args.get("type") or args.get("type_name") or "").strip()
-        proj_root = str(args.get("project_root") or "").strip() or get_active_workspace() or None
+        proj_root = str(args.get("project_root") or "").strip() or _workspace_root() or None
         if not pkg or not sym:
             return _fallback_error("slice_external_type", "missing required 'package_name' or 'symbol' argument")
         try:

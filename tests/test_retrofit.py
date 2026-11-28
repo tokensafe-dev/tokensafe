@@ -107,6 +107,22 @@ require (
         self.assertEqual(stack["backend"]["provider"], "go")
         self.assertEqual(stack["backend"]["adapter"], "tokensafe-backend/go")
 
+    def test_detect_solid_project(self):
+        """A Solid + Vite app is OUMV-ready through the frontend adapter."""
+        pkg = {
+            "name": "solid-app",
+            "dependencies": {"solid-js": "^1.8.0"},
+            "devDependencies": {"vite": "^5.0.0", "vite-plugin-solid": "^2.10.0"},
+        }
+        import json as _json
+        with open(os.path.join(self.test_dir, "package.json"), "w", encoding="utf-8") as f:
+            f.write(_json.dumps(pkg))
+        stack = detect_project_stack(self.test_dir)
+        self.assertEqual(stack["frontend"]["framework"], "solid")
+        self.assertTrue(stack["frontend"]["oumv_supported"])
+        self.assertEqual(stack["frontend"]["adapter"], "tokensafe-ui/solid")
+        self.assertEqual(stack["frontend"]["status"], "ready")
+
     def test_detect_starlette_project(self):
         """A plain Starlette app is OUMV-ready and names its own adapter."""
         with open(os.path.join(self.test_dir, "pyproject.toml"), "w", encoding="utf-8") as f:
