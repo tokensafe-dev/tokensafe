@@ -11,7 +11,9 @@ the recommended path and are not documented as a product surface.
 | :--- | :--- | :--- | :--- | :--- |
 | Frontend | React 18/19 + Vite | JSON-RPC at `/__oumv/rpc` on the dev server (L0–L4, contracts, OCC edits) | `tokensafe dev` | **none** |
 | Frontend | Vue 3 + Vite | Same endpoint; DOM-level L0–L2 | `tokensafe dev` | **none** |
+| Frontend | Solid + Vite | Same endpoint; component discovery from the Solid dev-build owner tree | `tokensafe dev --framework solid` | **none** |
 | Backend | Python / FastAPI | `mount_tokensafe(app)` via `uvicorn` import hook | `tokensafe run-backend uvicorn ...` | **none** |
+| Backend | Python / Starlette | `mount_tokensafe_starlette(app)` (duck-typed routes, app.state DB) | `tokensafe run-backend uvicorn ...` | none in the project |
 | Backend | Go / Gin | `oumvgin.AutoMount(r)` | `tokensafe inject` | one line + one import (marker-delimited, revertible) **and** `go.mod`/`go.sum` dependency entries |
 | Backend | Go / Chi | `oumvchi.AutoMount(r)` | `tokensafe inject` | same |
 | Backend | Go / net/http | `stdhttp.NewServeMux(rt)` | generated project (`tokensafe create --template gin`) | adapter-owned mux |
