@@ -5,10 +5,11 @@ name: Windows installer
 # bundles the engine tree and provisions the pinned CPython itself, so it needs
 # neither Python, Node nor Git Bash on the target machine.
 #
-# Signing is conditional: without the secrets below the .exe is still built and
-# uploaded, but SmartScreen will warn about an unknown publisher.
+# Signing is intentionally deferred (decision of 2026-11-28): the .exe ships
+# unsigned and the docs point at the SmartScreen "More info -> Run anyway" path.
+# The steps below are ready to switch on as soon as the Azure resources exist;
+# without the secrets they are skipped and the build is byte-for-byte the same.
 #
-# Required for signed builds (Azure Artifact Signing, formerly Trusted Signing).
 # Eligibility per Microsoft Learn: Public Trust is open to organizations in the
 # US, Canada, the EU, the UK, Australia, New Zealand, Japan, South Korea,
 # Singapore, Switzerland, Norway and Israel; INDIVIDUAL developers must be in the

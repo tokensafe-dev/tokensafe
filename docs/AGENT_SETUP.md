@@ -36,6 +36,13 @@ curl -fsSL https://tokensafe.dev/install.sh | bash
 
 Every option now works on a machine with **neither Python nor Node**: `install.sh` honours an existing CPython, otherwise downloads and SHA-256-verifies the pinned `bin/python-runtime.json` build itself (curl + tar only), and finally hands over to the npm launcher. The `.exe` does the same provisioning in PowerShell.
 
+The Windows installer is **unsigned for now** (Azure Artifact Signing is deferred), so a browser download shows SmartScreen's "Windows protected your PC": choose **More info → Run anyway**. A scripted download skips that prompt entirely, because the file never gets the Mark-of-the-Web:
+
+```powershell
+iwr https://github.com/tokensafe-dev/tokensafe/releases/latest/download/TokenSafe-Setup.exe -OutFile "$env:TEMP\TokenSafe-Setup.exe"
+& "$env:TEMP\TokenSafe-Setup.exe"
+```
+
 The installer detects which AI coding agents live on your machine, registers the TokenSafe MCP server, injects project rules, and (where the agent supports it) wires lifecycle hooks. Run `tokensafe setup --all` to configure every detected agent non-interactively.
 
 ## 2. Supported Agents
