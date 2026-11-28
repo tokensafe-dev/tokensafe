@@ -35,6 +35,38 @@ class TestMCPServer(unittest.TestCase):
         if self._orig_ws:
             save_active_workspace(self._orig_ws)
 
+    def test_workspace_root_prefers_spawn_cwd_over_machine_marker(self):
+        """A server spawned in repo A must resolve relative paths inside repo A.
+
+        The marker is machine-wide and rewritten by every concurrent session's
+        hooks; preferring it resolved endpoints and apply_edits paths against an
+        unrelated checkout (the v6 benchmark arm answered "no registration"
+        while scanning another repo 3000 files deep)."""
+        import os
+        from unittest.mock import patch
+        from src import mcp_server
+
+        original = os.getcwd()
+        self.addCleanup(os.chdir, original)
+        os.chdir(self._tmp_data)
+        with patch("src.mcp_server.get_active_workspace", return_value=os.path.dirname(original)):
+            self.assertEqual(
+                os.path.realpath(mcp_server._workspace_root() or ""),
+                os.path.realpath(self._tmp_data),
+            )
+
+    def test_workspace_root_falls_back_to_marker_outside_a_project(self):
+        """A host that spawns the server in $HOME/`/` still needs a workspace."""
+        import os
+        from unittest.mock import patch
+        from src import mcp_server
+
+        marker = os.path.join(self._tmp_data, "other-repo")
+        os.makedirs(marker, exist_ok=True)
+        with patch("src.mcp_server.os.getcwd", return_value=os.path.expanduser("~")), \
+             patch("src.mcp_server.get_active_workspace", return_value=marker):
+            self.assertEqual(mcp_server._workspace_root(), marker)
+
     def test_lean_profile_advertises_only_the_core_tools(self):
         """Every advertised tool is re-sent in every request; `lean` is the profile the
         docs recommend for a coding session."""

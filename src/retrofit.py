@@ -313,11 +313,12 @@ def detect_project_stack(workspace_dir: str) -> Dict[str, Any]:
                         framework = "flask"
                     elif "starlette" in c:
                         framework = "starlette"
-                    supported = framework in ("fastapi",)
+                    supported = framework in ("fastapi", "starlette")
                     py_entry = {
                         "framework": framework,
                         "provider": "fastapi" if framework == "fastapi" else "python",
-                        "adapter": "tokensafe-backend/python",
+                        "adapter": ("tokensafe-backend/starlette" if framework == "starlette"
+                                    else "tokensafe-backend/python"),
                         "language": "python",
                         "root": os.path.dirname(rel_pf) or ".",
                         "oumv_supported": supported,
@@ -332,7 +333,7 @@ def detect_project_stack(workspace_dir: str) -> Dict[str, Any]:
                         "path": py_entry["root"],
                         "framework": framework,
                         "provider": py_entry["provider"],
-                        "adapter": "tokensafe-backend/python",
+                        "adapter": py_entry["adapter"],
                         "oumvSupported": supported,
                         "status": py_entry["status"],
                     })
@@ -646,6 +647,27 @@ def get_adapters_catalog() -> List[Dict[str, Any]]:
             "technology": {
                 "language": "python",
                 "framework": "fastapi",
+                "package": {"manager": "pip", "name": "tokensafe-backend-python", "install": 'pip install "tokensafe-backend-python @ git+https://github.com/tokensafe-dev/tokensafe-backend.git#subdirectory=python"'},
+            },
+            "capabilities": [
+                {"name": "observe.resources", "constraints": {"readOnly": True, "developmentOnly": False}},
+                {"name": "understand.causality", "constraints": {"readOnly": True, "developmentOnly": False}},
+                {"name": "mutate.source", "constraints": {"readOnly": False, "developmentOnly": False, "requiresPermission": "permissions.mutate != false"}},
+                {"name": "verify.runtime_behavior", "constraints": {"readOnly": True, "developmentOnly": False}},
+            ],
+        },
+        {
+            "id": "backend/starlette",
+            "name": "Python Starlette Adapter (plain ASGI)",
+            "profile": "backend",
+            "profiles": ["backend"],
+            "repo": "tokensafe-backend/python",
+            "mode": "hybrid",
+            "status": "ready",
+            "description": "Duck-typed Starlette binding: introspects Route/WebSocketRoute, serves HTTP/SSE/WebSocket from the same runtime as the FastAPI adapter, discovers a DB engine from app.state. Certified Level 3 48/48 over HTTP, 49/49 over WS and 52/52 over SSE on fixtures v17; the read-only profile certifies 28/28.",
+            "technology": {
+                "language": "python",
+                "framework": "starlette",
                 "package": {"manager": "pip", "name": "tokensafe-backend-python", "install": 'pip install "tokensafe-backend-python @ git+https://github.com/tokensafe-dev/tokensafe-backend.git#subdirectory=python"'},
             },
             "capabilities": [

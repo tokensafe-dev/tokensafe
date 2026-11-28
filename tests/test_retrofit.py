@@ -107,6 +107,19 @@ require (
         self.assertEqual(stack["backend"]["provider"], "go")
         self.assertEqual(stack["backend"]["adapter"], "tokensafe-backend/go")
 
+    def test_detect_starlette_project(self):
+        """A plain Starlette app is OUMV-ready and names its own adapter."""
+        with open(os.path.join(self.test_dir, "pyproject.toml"), "w", encoding="utf-8") as f:
+            f.write("[project]\nname = \"my-starlette-app\"\ndependencies = [\"starlette>=0.37\"]\n")
+        stack = detect_project_stack(self.test_dir)
+        self.assertEqual(stack["backend"]["framework"], "starlette")
+        self.assertTrue(stack["backend"]["oumv_supported"])
+        self.assertEqual(stack["backend"]["adapter"], "tokensafe-backend/starlette")
+        entry = next(p for p in stack["packages"] if p["framework"] == "starlette")
+        self.assertTrue(entry["oumvSupported"])
+        self.assertEqual(entry["status"], "ready")
+        self.assertEqual(entry["adapter"], "tokensafe-backend/starlette")
+
     def test_detect_fastapi_project(self):
         pyproject = """[project]
 name = "my-fastapi-app"

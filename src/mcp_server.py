@@ -82,9 +82,20 @@ def _mcp_session_id() -> str:
 def _workspace_root() -> Optional[str]:
     """Project root for relative-path resolution.
 
-    Session scope first, then the machine-wide marker written by lifecycle
-    hooks. Never returns scratch space (``get_active_workspace`` filters it)."""
-    return current_root() or get_active_workspace()
+    Session scope first, then this server's own spawn cwd — the host starts one
+    server per workspace, so cwd is per-server and race-free. The machine-wide
+    marker is only a fallback: it is rewritten by the hooks of *every* concurrent
+    session, so preferring it made a server spawned in repo A answer relative
+    paths (and endpoint lookups) for repo B. A spawn cwd may live in scratch
+    space — that is still the workspace the host asked for; the scratch filter
+    belongs to the marker, which must never leak a temp dir machine-wide."""
+    scoped = current_root()
+    if scoped:
+        return scoped
+    cwd = os.getcwd()
+    if cwd and os.path.isdir(cwd) and not is_plugin_or_system_dir(cwd):
+        return cwd
+    return get_active_workspace() or cwd or None
 
 
 def _plausible_project_root(path: Optional[str]) -> bool:
