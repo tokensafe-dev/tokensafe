@@ -773,36 +773,6 @@ OUMV_TOOLS: List[Dict[str, Any]] = BASE_TOOLS + [
             },
         },
     },
-    {
-        "type": "function",
-        "function": {
-            "name": "oumv_verify",
-            "description": "OUMV verify: dispatch a request (optionally with a JSON body) in-process and see status/body without starting a server.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "target": {"type": "string", "description": "e.g. 'GET /api/products' or 'POST /api/orders'"},
-                    "payload": {"type": "object", "description": "JSON body for POST/PUT targets"},
-                },
-                "required": ["target"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "oumv_understand",
-            "description": "OUMV understand: impact analysis for an endpoint target.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "query": {"type": "string", "enum": ["impact", "causality"]},
-                    "target": {"type": "string"},
-                },
-                "required": ["query", "target"],
-            },
-        },
-    },
 ]
 
 
@@ -922,28 +892,22 @@ SYSTEM_TOKENSAFE = (
 )
 
 SYSTEM_OUMV = (
-    "You are a senior Go engineer working in a small Go module that exposes the OUMV runtime. "
-    "The repro names the endpoint; go straight to its handler and stop as soon as the oracle passes. "
-    "Loop: (1) oumv_observe L3 with the endpoint target (e.g. \"POST /api/products\") — ONE call, never L2: "
-    "the payload carries the handler source, its workspace path, startLine/endLine, the sha256 OCC version, and "
-    "`calls`: [{name, file, line}] for declarations in the handler's own package that it calls. "
-    "(2) If the fix is in a callee (validation, storage, a status helper), read that declaration ONCE with "
-    "oumv_getSource(path=<file from calls>, symbol=<name>). Use paths EXACTLY as the payload prints them — never "
-    "strip a directory or re-root them; if a tool answers \"not a file\", retry with the path the L3 payload names. "
-    "Do not search for a name the payload already located. Do not read the oracle, the tests, or unrelated files: "
-    "the repro states the expected behaviour. "
-    "(3) oumv_applyEdit with that path + expectedVersion and mode=\"patch\", hunks=[{target: THE EXACT TEXT AS IT "
-    "APPEARS IN THE SLICE — the current, broken code, copied verbatim with its whitespace; never the fixed code, "
-    "never text from memory, replacement: the fix, startLine: the slice line where the target starts, endLine: the "
-    "slice line where it ends}]. Every hunk MUST carry startLine and endLine from that slice. "
-    "(4) On -32009 the target is not in the file: use error.data.nearest / error.data.occurrences / "
-    "error.data.suggestedWindow to rebuild it from the real code (or mode=\"symbol\" + symbol=<declaration>) and "
-    "retry ONCE; never repeat the same absent text. "
-    "(5) Verify in the SAME call: oumv_applyEdit(verify={target: <the endpoint>, action: \"probe\", payload: <the "
-    "JSON body from the repro>}) for a stateless task; for a stateful one (two requests in one process) run the "
-    "oracle with run_command. If verification fails, read the reported line and repeat (3)-(5). "
-    "Do not fetch whole files with getSource, do not use write_file, and do not call list_files/read_file unless an "
-    "OUMV tool returns an error. Tests are read-only."
+    "You are a senior Go engineer in a small Go module that exposes the OUMV runtime. "
+    "The repro names the endpoint; go straight to its handler and stop when the oracle passes. "
+    "(1) oumv_observe L3 with the endpoint (\"POST /api/products\"), one call, never L2: the payload has the "
+    "handler source, its path, startLine/endLine, the OCC version, and `calls`: [{name, file, line}] for "
+    "same-package declarations it calls. "
+    "(2) If the fix is in a callee, read it once: oumv_getSource(path=<file from calls>, symbol=<name>). Use "
+    "paths exactly as the payload prints them; never strip a directory. Do not search for a name the payload "
+    "already located, and do not read the oracle or the tests. "
+    "(3) oumv_applyEdit with that path, expectedVersion, mode=\"patch\" and hunks=[{target: THE EXACT TEXT AS IT "
+    "APPEARS IN THE SLICE, the current, broken code copied verbatim with its whitespace, never the fixed code; "
+    "replacement; startLine and endLine from the slice}]. Every hunk MUST carry startLine and endLine. "
+    "(4) On -32009 the target is absent: rebuild it from error.data.nearest, error.data.occurrences or "
+    "error.data.suggestedWindow (or mode=\"symbol\" + symbol) and retry once. "
+    "(5) Verify in the same call for a stateless task: oumv_applyEdit(verify={target: <endpoint>, action: "
+    "\"probe\", payload: <from the repro>}); for a stateful one run the oracle with run_command. "
+    "Do not fetch whole files, do not use write_file, and avoid list_files/read_file. Tests are read-only."
 )
 
 
