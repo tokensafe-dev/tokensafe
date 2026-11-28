@@ -292,16 +292,21 @@ class PromptContractTest(unittest.TestCase):
     """The prompts are the harness: a regression here is a regression in the matrix."""
 
     def test_go_oumv_prompt_pins_target_to_the_observe_slice(self):
-        self.assertIn("EXACT TEXT AS IT APPEARS IN THAT L3 SLICE", SYSTEM_OUMV)
+        self.assertIn("THE EXACT TEXT AS IT APPEARS IN THE SLICE", SYSTEM_OUMV)
         self.assertIn("broken code", SYSTEM_OUMV)
         self.assertIn("MUST carry startLine and endLine", SYSTEM_OUMV)
+        # The L3 payload names the handler's callees; the prompt forbids L2 and any
+        # search for a name the payload already located.
+        self.assertIn("`calls`", SYSTEM_OUMV)
+        self.assertIn("never L2", SYSTEM_OUMV)
+        self.assertIn("Do not search for a name the payload already located", SYSTEM_OUMV)
         # -32009 recovery, and the symbol-mode fallback when copying is hard.
         self.assertIn("-32009", SYSTEM_OUMV)
         self.assertIn("error.data.nearest", SYSTEM_OUMV)
         self.assertIn("suggestedWindow", SYSTEM_OUMV)
         self.assertIn('mode="symbol"', SYSTEM_OUMV)
-        # Inline verify is offered conditionally: the runtime capability may be absent.
-        self.assertIn("accepts `verify`", SYSTEM_OUMV)
+        # Inline verify: edit + verdict in one call, with run_command for stateful tasks.
+        self.assertIn("verify={target:", SYSTEM_OUMV)
         self.assertIn("run_command", SYSTEM_OUMV)
 
     def test_react_tokensafe_prompt_requires_the_literal_auto(self):
