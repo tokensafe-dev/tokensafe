@@ -1376,17 +1376,17 @@ def revert_dotnet_patch(workspace: str) -> Dict[str, Any]:
 # Pinned to the backend release: the sidecars are single files, so the cache is
 # content-addressed by SHA-256 and a clean machine downloads the exact bytes the
 # release was certified from. Bump both the tag and the hashes together.
-_SIDECAR_RELEASE_TAG = "v0.16.0"
+_SIDECAR_RELEASE_TAG = "v0.18.0"
 _SIDECARS = {
     "spring": (
         "java/src/dev/tokensafe/oumv/OumvSpring.java",
         "OumvSpring.java",
-        "28491844ab13199da0d3972420101b415a1ba5dd78067a4482fd6546932cf86c",
+        "7e31b52d6646e960101f24b5f4e85c89706b37ffc4252945bb112ea657b6c662",
     ),
     "php": (
         "php/bin/oumv-php",
         "oumv-php",
-        "74301298cec2867f9e67eb35f09edc95137b15fd49b60105cc2db54bb7d07346",
+        "1ca76f6b1ed3f1a72ef18d8dbc85a54197341d6b95d47d3a7c48bf265aca4c6d",
     ),
 }
 
@@ -1403,11 +1403,15 @@ def sidecar_run_command(kind: str, sidecar_path: str, workspace: str) -> Optiona
     """The exact command that starts the sidecar against `workspace`."""
     if not sidecar_path:
         return None
-    # Java only knows the CLI flag; the PHP sidecar also reads OUMV_READ_ONLY,
-    # which run-backend sets, so its command line stays unchanged.
+    # Java only knows the CLI flag; the PHP sidecar also reads OUMV_READ_ONLY and
+    # OUMV_APP_URL, which run-backend sets, so its command line stays unchanged.
     read_only = " --read-only" if oumv_policy.current()[0] == oumv_policy.PROFILE_READ_ONLY else ""
+    # Pointing a sidecar at the running app is what turns verify into a real
+    # dispatch and observe L4 into recorded traces (wire 1.6.0).
+    app_url = (os.environ.get("TOKENSAFE_OUMV_APP_URL") or "").strip().rstrip("/")
+    dispatch = f" --app-url {app_url}" if app_url else ""
     if kind == "spring":
-        return f"tokensafe run-backend java {sidecar_path} --root {workspace} --port 7331{read_only}"
+        return f"tokensafe run-backend java {sidecar_path} --root {workspace} --port 7331{read_only}{dispatch}"
     if kind == "php":
         return f"tokensafe run-backend php -S 127.0.0.1:7332 {sidecar_path} --root {workspace}"
     return None

@@ -816,7 +816,7 @@ def get_adapters_catalog() -> List[Dict[str, Any]]:
             "repo": "tokensafe-backend/java",
             "mode": "sidecar",
             "status": "ready",
-            "description": "Single-file JDK sidecar: scans @RestController mappings statically, serves HTTP and stdio, applies OCC edits (single or 1..16-file atomic batch), previews without writing, searches symbols, runs a real build/verify command and negotiates session TTL/cancel/idempotency. Wire 1.6.0. Certified Level 2 44/45: the only failure is the L4 trace case, which it refuses instead of fabricating traces; the read-only profile certifies 26/26.",
+            "description": "Single-file JDK sidecar: scans @RestController mappings statically, serves HTTP and stdio, applies OCC edits (single or 1..16-file atomic batch), previews without writing, searches symbols, runs a real build/verify command and negotiates session TTL/cancel/idempotency. Wire 1.6.0. Certified Level 3 45/45 with --app-url: verify dispatches to the running Spring app and the real responses become L4 traces (without --app-url it answers L4 with -32006 and attains Level 2); the read-only profile certifies 26/26.",
             "technology": {
                 "language": "java",
                 "framework": "spring",
@@ -829,7 +829,9 @@ def get_adapters_catalog() -> List[Dict[str, Any]]:
             "capabilities": [
                 {"name": "observe.resources", "constraints": {"readOnly": True, "developmentOnly": False}},
                 {"name": "observe.runtime_state", "constraints": {"readOnly": True, "developmentOnly": False}},
+                {"name": "observe.traces", "constraints": {"readOnly": True, "developmentOnly": False, "requiresConfig": "TOKENSAFE_OUMV_APP_URL (verify dispatches to the running app; without it L4 is -32006)"}},
                 {"name": "understand.impact", "constraints": {"readOnly": True, "developmentOnly": False}},
+                {"name": "understand.causality", "constraints": {"readOnly": True, "developmentOnly": False, "requiresConfig": "TOKENSAFE_OUMV_APP_URL"}},
                 {"name": "mutate.source", "constraints": {"readOnly": False, "developmentOnly": False, "requiresPermission": "permissions.mutate != false"}},
                 {"name": "mutate.multiFile", "constraints": {"readOnly": False, "developmentOnly": True, "requiresPermission": "permissions.mutate != false"}},
                 {"name": "mutate.preview", "constraints": {"readOnly": False, "developmentOnly": True, "requiresPermission": "permissions.mutate != false"}},
@@ -849,7 +851,7 @@ def get_adapters_catalog() -> List[Dict[str, Any]]:
             "repo": "tokensafe-backend/php",
             "mode": "sidecar",
             "status": "ready",
-            "description": "Dependency-free PHP sidecar: Laravel Route:: and Symfony #[Route] discovery, token_get_all handler ranges, php -l pre-flight, OCC edits (single or 1..16-file atomic batch), preview, symbol index, build command and session TTL/cancel/idempotency. Wire 1.6.0. Certified Level 3 41/41; the read-only profile certifies 26/26.",
+            "description": "Dependency-free PHP sidecar: Laravel Route:: and Symfony #[Route] discovery, token_get_all handler ranges, php -l pre-flight, OCC edits (single or 1..16-file atomic batch), preview, symbol index, build command and session TTL/cancel/idempotency. Wire 1.6.0. Certified Level 3 45/45 with --app-url: verify dispatches to the running Laravel app and the real responses become L4 traces (without --app-url it answers L4 with -32006); the read-only profile certifies 26/26.",
             "technology": {
                 "language": "php",
                 "framework": "laravel | symfony",
@@ -862,6 +864,9 @@ def get_adapters_catalog() -> List[Dict[str, Any]]:
             "capabilities": [
                 {"name": "observe.resources", "constraints": {"readOnly": True, "developmentOnly": False}},
                 {"name": "observe.runtime_state", "constraints": {"readOnly": True, "developmentOnly": False}},
+                {"name": "observe.traces", "constraints": {"readOnly": True, "developmentOnly": False, "requiresConfig": "TOKENSAFE_OUMV_APP_URL (verify dispatches to the running app; without it L4 is -32006)"}},
+                {"name": "understand.impact", "constraints": {"readOnly": True, "developmentOnly": False}},
+                {"name": "understand.causality", "constraints": {"readOnly": True, "developmentOnly": False, "requiresConfig": "TOKENSAFE_OUMV_APP_URL"}},
                 {"name": "mutate.source", "constraints": {"readOnly": False, "developmentOnly": False, "requiresPermission": "permissions.mutate != false"}},
                 {"name": "mutate.multiFile", "constraints": {"readOnly": False, "developmentOnly": True, "requiresPermission": "permissions.mutate != false"}},
                 {"name": "mutate.preview", "constraints": {"readOnly": False, "developmentOnly": True, "requiresPermission": "permissions.mutate != false"}},

@@ -91,11 +91,18 @@ def spawn_env(env: Optional[Dict[str, str]] = None) -> Dict[str, str]:
     Node/Go/.NET and the generated Python sitecustomize read
     ``TOKENSAFE_OUMV_READ_ONLY``; the PHP sidecar reads ``OUMV_READ_ONLY``. Java
     takes the CLI flag instead (see ``sidecar_run_command``).
+
+    ``TOKENSAFE_OUMV_APP_URL`` is forwarded as ``OUMV_APP_URL`` so a sidecar (PHP
+    in built-in-server mode) dispatches verify to the running application and
+    records real L4 traces instead of running only the static check.
     """
     base = dict(os.environ if env is None else env)
     if current()[0] == PROFILE_READ_ONLY:
         base["TOKENSAFE_OUMV_READ_ONLY"] = "1"
         base["OUMV_READ_ONLY"] = "1"
+    app_url = str(base.get("TOKENSAFE_OUMV_APP_URL") or "").strip()
+    if app_url:
+        base["OUMV_APP_URL"] = app_url
     return base
 
 
