@@ -164,6 +164,66 @@ class TestAcceleratorFeatures(unittest.TestCase):
             f.write("[project]\nname = 'demo'\n")
         self.assertEqual(detect_verify_command(self.tmp_dir), ["python3", "-m", "pytest", "-q"])
 
+    def test_verify_accepts_npx_only_for_locally_installed_binaries(self):
+        """`npx <bin>` is how Node projects run their installed test tools.
+
+        Allowed only when the binary already exists in this project's
+        node_modules/.bin, so the command can never fetch a package; install
+        switches stay blocked and the path-qualified form stays banned.
+        """
+        from src.batch_editor import validate_verify_command
+
+        bin_dir = os.path.join(self.tmp_dir, "node_modules", ".bin")
+        os.makedirs(bin_dir, exist_ok=True)
+        vitest = os.path.join(bin_dir, "vitest")
+        with open(vitest, "w", encoding="utf-8") as f:
+            f.write("#!/bin/sh\nexit 0\n")
+        os.chmod(vitest, 0o755)
+
+        for good in ("npx vitest run", "npx --no-install vitest run"):
+            argv, err, _ = validate_verify_command(good, self.tmp_dir)
+            self.assertIsNotNone(argv, f"{good} should be accepted: {err}")
+
+        blocked = {
+            "npx --yes create-app": "install switch",
+            "npx -y vitest": "install switch",
+            "npx --package=create-app vitest": "install switch",
+            "npx some-remote-tool": "not installed locally",
+            "npx ./node_modules/.bin/vitest": "path-qualified",
+            "npx": "must name a binary",
+        }
+        for bad, why in blocked.items():
+            argv, err, check = validate_verify_command(bad, self.tmp_dir)
+            self.assertIsNone(argv, f"{bad} should be blocked ({why})")
+            self.assertEqual(check, "VERIFY_COMMAND_BLOCKED")
+
+    def test_verify_auto_follows_the_lockfile_package_manager(self):
+        """`verify='auto'` must run the project's script through the package manager
+        that owns the lockfile; `npm test` on a bun/pnpm checkout fails before the
+        script runs and would roll a good edit back."""
+        from src.batch_editor import detect_verify_command, validate_verify_command
+        with open(os.path.join(self.tmp_dir, "package.json"), "w", encoding="utf-8") as f:
+            f.write('{"scripts": {"test": "vitest run"}}')
+
+        cases = [
+            (None, ["npm", "test", "--silent"]),
+            ("pnpm-lock.yaml", ["pnpm", "test"]),
+            ("yarn.lock", ["yarn", "test"]),
+            ("bun.lockb", ["bun", "run", "test"]),
+        ]
+        for lockfile, expected in cases:
+            for name in ("package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lockb", "bun.lock"):
+                path = os.path.join(self.tmp_dir, name)
+                if os.path.exists(path):
+                    os.remove(path)
+            if lockfile:
+                with open(os.path.join(self.tmp_dir, lockfile), "w", encoding="utf-8") as f:
+                    f.write("{}\n")
+            got = detect_verify_command(self.tmp_dir)
+            self.assertEqual(got, expected, f"lockfile={lockfile}")
+            argv, err, _ = validate_verify_command(" ".join(got), self.tmp_dir)
+            self.assertIsNotNone(argv, f"auto command {got} must survive the allowlist: {err}")
+
     def test_verify_auto_reports_no_runner_instead_of_claiming_a_pass(self):
         with open(os.path.join(self.tmp_dir, "plain.py"), "w", encoding="utf-8") as f:
             f.write("value = 1\n")

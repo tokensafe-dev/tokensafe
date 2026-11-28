@@ -63,6 +63,7 @@ _VERIFY_SUBCOMMAND_ALLOWLIST = {
 _VERIFY_FORBIDDEN_FLAGS = frozenset({
     "-c", "-e", "--eval", "-p", "--print", "-r", "--require",
     "--import", "--loader", "-exec", "--exec", "-toolexec",
+    "--yes", "--package", "--registry",
 })
 _DISALLOWED_SYSTEM_DIRS = frozenset({"/etc", "/usr", "/bin", "/sbin", "/System", "/private/etc"})
 
@@ -195,6 +196,49 @@ def validate_verify_command(
         )
 
     if exe in _VERIFY_SIMPLE_RUNNERS:
+        return argv, None, None
+
+    if exe == "npx":
+        # `npx <bin>` is how Node projects run their locally installed test tools
+        # (`npx tsx src/bin/oracle-runner.ts`, `npx vitest run`). Only a binary that
+        # already exists in this project's node_modules/.bin is allowed: that proves
+        # no package download, and the resolved path is never taken from the model —
+        # the path-qualified check above still bans `./node_modules/.bin/...`.
+        # `--no-install` is npm's "never fetch" switch, so it is allowed as a prefix.
+        rest = list(args_rest)
+        while rest and rest[0] in ("--no-install", "--no"):
+            rest.pop(0)
+        if any(
+            a in ("-y", "--call") or a.startswith(("--yes", "--package", "--registry"))
+            for a in rest
+        ):
+            return (
+                None,
+                "'npx' verify commands may not install packages (--yes/--package/--registry/--call are disallowed).",
+                "VERIFY_COMMAND_BLOCKED",
+            )
+        bin_name = rest[0] if rest else ""
+        if not bin_name or bin_name.startswith("-") or "/" in bin_name or "\\" in bin_name:
+            return (
+                None,
+                "'npx' verify commands must name a locally installed binary: npx <bin> [args].",
+                "VERIFY_COMMAND_BLOCKED",
+            )
+        project = os.path.realpath(base_dir) if base_dir else ""
+        local_bin = os.path.join(project, "node_modules", ".bin", bin_name) if project else ""
+        inside = False
+        if local_bin:
+            try:
+                inside = os.path.commonpath([os.path.realpath(local_bin), project]) == project
+            except ValueError:
+                inside = False
+        if not inside or not os.path.isfile(local_bin):
+            return (
+                None,
+                f"'{bin_name}' is not installed in this project's node_modules/.bin; "
+                "npx cannot fetch packages for apply_edits.verify.",
+                "VERIFY_COMMAND_BLOCKED",
+            )
         return argv, None, None
 
     return (
@@ -423,6 +467,15 @@ def detect_verify_command(base_dir: str, files: Optional[List[str]] = None) -> O
             with open(pkg, "r", encoding="utf-8") as f:
                 scripts = (_json.load(f) or {}).get("scripts") or {}
             if isinstance(scripts, dict) and scripts.get("test"):
+                # Run the project's own script through the package manager that owns
+                # the lockfile: `npm test` on a bun/pnpm/yarn checkout fails before it
+                # ever reaches the test script (and would roll a good edit back).
+                if has("bun.lock") or has("bun.lockb"):
+                    return ["bun", "run", "test"]
+                if has("pnpm-lock.yaml"):
+                    return ["pnpm", "test"]
+                if has("yarn.lock"):
+                    return ["yarn", "test"]
                 return ["npm", "test", "--silent"]
         except (OSError, ValueError):
             pass
