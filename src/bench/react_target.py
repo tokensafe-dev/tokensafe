@@ -373,8 +373,15 @@ def registry(ws: ReactWorkspace, arm: str = "baseline") -> Dict[str, Any]:
         tools.update({
             "oumv_observe": lambda level, target="": ws.oumv("oumv/observe", {"level": level, "target": target}),
             "oumv_getSource": lambda path, symbol="": ws.oumv("oumv/getSource", {"path": path, "symbol": symbol}),
-            "oumv_applyEdit": lambda path, replacement, expectedVersion: ws.oumv(
-                "oumv/applyEdit", {"path": path, "replacement": replacement, "expectedVersion": expectedVersion}
+            "oumv_applyEdit": lambda path, expectedVersion, mode="", replacement="", hunks=None: ws.oumv(
+                "oumv/applyEdit",
+                {
+                    "path": path,
+                    "expectedVersion": expectedVersion,
+                    **({"mode": mode} if mode else {}),
+                    **({"replacement": replacement} if replacement else {}),
+                    **({"hunks": hunks} if hunks else {}),
+                },
             ),
             "oumv_understand": lambda query, target: ws.oumv("oumv/understand", {"query": query, "target": target}),
         })
@@ -502,15 +509,40 @@ OUMV_TOOLS: List[Dict[str, Any]] = TOOLS + [
         "type": "function",
         "function": {
             "name": "oumv_applyEdit",
-            "description": "OUMV guarded edit: writes the replacement only if `expectedVersion` from getSource matches the file on disk.",
+            "description": (
+                "OUMV guarded edit: applies only if `expectedVersion` from getSource matches the file on disk. "
+                "mode='patch' splices hunks (cheapest; the whole file is never re-sent); mode='symbol' replaces "
+                "one declaration; mode='replace' rewrites the whole file."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "path": {"type": "string"},
-                    "replacement": {"type": "string"},
                     "expectedVersion": {"type": "string", "description": "sha256 version from getSource"},
+                    "mode": {"type": "string", "enum": ["patch", "symbol", "replace"]},
+                    "hunks": {
+                        "type": "array",
+                        "description": (
+                            "mode='patch': exact snippets from the getSource output, applied in order. Copy "
+                            "startLine/endLine from that output; without them a repeated target is -32011 and "
+                            "the error carries the occurrence lines."
+                        ),
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "target": {"type": "string", "description": "Exact snippet from the source on disk"},
+                                "replacement": {"type": "string"},
+                                "startLine": {"type": "integer", "description": "1-based first line to search, from getSource"},
+                                "endLine": {"type": "integer", "description": "1-based last line to search"},
+                                "replaceAll": {"type": "boolean"},
+                            },
+                            "required": ["target", "replacement"],
+                        },
+                    },
+                    "replacement": {"type": "string", "description": "New content, or the declaration body for mode='symbol'"},
+                    "symbol": {"type": "string", "description": "Declaration to replace when mode='symbol'"},
                 },
-                "required": ["path", "replacement", "expectedVersion"],
+                "required": ["path", "expectedVersion"],
             },
         },
     },
@@ -561,12 +593,15 @@ SYSTEM_TOKENSAFE = (
 SYSTEM_OUMV = (
     "You are a senior React engineer working in a small sandbox that exposes the OUMV runtime. "
     "Use this loop and stop as soon as the oracle reports 12: (1) search_files ONCE for the behaviour named in "
-    "the repro; only call oumv_observe L1 if that finds nothing; (2) oumv_getSource ONCE on the file, WITHOUT "
-    "`symbol` — it returns the full bytes and the sha256 OCC version (`symbol` is only for inspecting a single "
-    "function or method after you already have the file); (3) oumv_applyEdit with the full fixed file and that "
-    "version (it rejects a stale version); (4) run_command to run the oracle. Do not re-read a file you already "
-    "have in context, and do not use write_file unless an OUMV tool returns an error. Tests and adapter.ts are "
-    "read-only."
+    "the repro (skip it when the repro names the store or component). (2) oumv_getSource ONCE with `symbol` for "
+    "the function or method you change: it returns that body, its startLine/endLine and the sha256 OCC version. "
+    "(3) oumv_applyEdit with that path, the version and mode=\"patch\": hunks=[{target: the exact text as it "
+    "appears in that output (the current, broken code copied verbatim, never the fixed code), replacement: the "
+    "fix, startLine/endLine: the lines the target occupies in that output}]. Every hunk carries the window. "
+    "(4) On -32009 the target is absent: rebuild it from error.data.nearest, error.data.occurrences or "
+    "error.data.suggestedWindow and retry once. (5) run_command to run the oracle. Do not re-read a file you "
+    "already have in context, do not send the whole file, and do not use write_file unless an OUMV tool returns "
+    "an error. Tests and adapter.ts are read-only."
 )
 
 
