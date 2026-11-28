@@ -105,6 +105,27 @@ jobs:
           echo "If the publish is staged, approve it on npmjs.com (package → pending publish) or rerun with an OTP."
           exit 1
 
+      # The version document and the `latest` dist-tag are applied by different
+      # registry operations: on 2026-11-28 the 4.9.1 tarball was published and
+      # installable while `dist-tags.latest` stayed at 4.9.0, so `npx tokensafe`
+      # kept installing the old build. The release's job is to make the channel
+      # agree with the tag.
+      - name: Ensure npm latest points at this release
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          VERSION=$(python3 -c "import json;print(json.load(open('package.json'))['version'])")
+          CURRENT=$(npm view tokensafe dist-tags.latest 2>/dev/null || echo "")
+          if [ "$CURRENT" = "$VERSION" ]; then
+            echo "npm latest already points at tokensafe@${VERSION}."
+            exit 0
+          fi
+          echo "npm latest is '${CURRENT}', moving it to ${VERSION}."
+          npm dist-tag add "tokensafe@${VERSION}" latest
+          FINAL=$(npm view tokensafe dist-tags.latest)
+          echo "npm latest is now '${FINAL}'."
+          test "$FINAL" = "$VERSION"
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         if: startsWith(github.ref, 'refs/tags/v')
