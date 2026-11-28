@@ -12,14 +12,16 @@ the recommended path and are not documented as a product surface.
 | Frontend | React 18/19 + Vite | JSON-RPC at `/__oumv/rpc` on the dev server (L0–L4, contracts, OCC edits) | `tokensafe dev` | **none** |
 | Frontend | Vue 3 + Vite | Same endpoint; DOM-level L0–L2 | `tokensafe dev` | **none** |
 | Frontend | Solid + Vite | Same endpoint; component discovery from the Solid dev-build owner tree | `tokensafe dev --framework solid` | **none** |
-| Backend | Python / FastAPI | `mount_tokensafe(app)` via `uvicorn` import hook | `tokensafe run-backend uvicorn ...` | **none** |
-| Backend | Python / Starlette | `mount_tokensafe_starlette(app)` (duck-typed routes, app.state DB) | `tokensafe run-backend uvicorn ...` | none in the project |
+| Backend | Python / FastAPI | `mount_tokensafe(app)` via `uvicorn` import hook (detects FastAPI) | `tokensafe run-backend uvicorn ...` | **none** |
+| Backend | Python / Starlette | the same `mount_tokensafe(app)` detects a plain-ASGI host (duck-typed routes, `app.state` DB); `mount_tokensafe_starlette` stays as an explicit alias | `tokensafe run-backend uvicorn ...` | none in the project |
 | Backend | Go / Gin | `oumvgin.AutoMount(r)` | `tokensafe inject` | one line + one import (marker-delimited, revertible) **and** `go.mod`/`go.sum` dependency entries |
 | Backend | Go / Chi | `oumvchi.AutoMount(r)` | `tokensafe inject` | same |
 | Backend | Go / net/http | `stdhttp.NewServeMux(rt)` | generated project (`tokensafe create --template gin`) | adapter-owned mux |
 | Backend | Node.js / Express, Fastify | `mountTokensafe(app)` / `registerTokensafe(app)` | `tokensafe inject` | one line (marker-delimited, revertible) **and** npm dependency |
 | Backend | Next.js (App Router) | `createNextRouteHandlers()` Route Handler | `tokensafe inject` | one generated `app/api/tokensafe/route.ts` |
 | Backend | Elysia (Bun) | `app.use(oumv())` from `tokensafe-backend-node/elysia` | `tokensafe inject` | one line (marker-delimited, revertible) **and** `bun add tokensafe-backend-node` |
+| Backend | Spring Boot | single-file sidecar (`OumvSpring.java`), cached and SHA-256 pinned; `--app-url <running app>` makes `verify` dispatch and records L4 traces | `tokensafe inject` / `tokensafe run-backend` | **none** in the project |
+| Backend | Laravel / Symfony | single-file PHP sidecar (`oumv-php`), content-addressed; `--app-url` (or `OUMV_APP_URL`) enables the same dispatch and L4 traces | `tokensafe inject` / `tokensafe run-backend` | **none** in the project |
 
 Anything else (Django, Angular, Rails, …) is explicitly unsupported: the routing brief
 tells the agent to use `repo_map` / `scoped_search` / `smart_read_file` there instead of
