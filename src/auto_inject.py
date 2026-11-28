@@ -1538,6 +1538,7 @@ def plan(workspace: str) -> Dict[str, Any]:
         provider = backend.get("provider")
         entry_id = {
             "fastapi": "backend/fastapi",
+            "python": "backend/starlette",
             "go": "backend/go",
             "node": "backend/node",
             "elysia": "backend/elysia",
@@ -1547,13 +1548,16 @@ def plan(workspace: str) -> Dict[str, Any]:
         }.get(provider, "backend/go")
         entry = catalog.get(entry_id, {})
         install = entry.get("technology", {}).get("package", {}).get("install")
-        if provider == "fastapi":
+        if provider == "fastapi" or (provider == "python" and backend.get("framework") in ("fastapi", "starlette")):
             actions.append({
                 "kind": "python_autoload",
                 "profile": "backend",
-                "framework": "fastapi",
+                "framework": backend.get("framework", "fastapi"),
                 "writes_repo": False,
-                "description": "sitecustomize patches uvicorn; mount_tokensafe(app) runs on import",
+                "description": (
+                    "sitecustomize patches uvicorn; mount_tokensafe(app) runs on import and detects "
+                    "the ASGI host (FastAPI or plain Starlette)"
+                ),
                 "install": install or 'pip install "tokensafe-backend-python @ git+https://github.com/tokensafe-dev/tokensafe-backend.git#subdirectory=python"',
                 "run": python_run_hint(workspace),
             })
@@ -1667,7 +1671,9 @@ def apply(workspace: str, dry_run: bool = False, include_go: bool = True) -> Dic
         results["actions"].append({"kind": "next_route_handler", **apply_next_patch(workspace, dry_run=dry_run)})
 
     backend = stack.get("backend") or {}
-    if backend.get("provider") == "fastapi":
+    if backend.get("provider") == "fastapi" or (
+        backend.get("provider") == "python" and backend.get("framework") in ("fastapi", "starlette")
+    ):
         if dry_run:
             results["actions"].append({"kind": "python_autoload", "status": "would-write", "path": os.path.join(pyhooks_dir(), "sitecustomize.py")})
         else:

@@ -502,6 +502,23 @@ class TestNextInject(unittest.TestCase):
         self.assertEqual(plan["actions"][0]["db"]["orm"], "prisma")
         self.assertEqual(plan["actions"][0]["db"]["sandbox"], "auto")
 
+    def test_starlette_project_gets_the_python_autoload_action(self):
+        """A plain-ASGI Starlette project is supported: the same sitecustomize mounts it.
+
+        `mount_tokensafe(app)` detects the host, so the plan must not fall back to an
+        "unsupported" verdict (or to the Go install hint) for a Starlette-only project.
+        """
+        (self.tmp / "requirements.txt").write_text("starlette>=0.37\nuvicorn\n", encoding="utf-8")
+        (self.tmp / "main.py").write_text(
+            "from starlette.applications import Starlette\napp = Starlette()\n", encoding="utf-8"
+        )
+        plan = auto_inject.plan(str(self.tmp))
+        action = plan["actions"][0]
+        self.assertEqual(action["kind"], "python_autoload")
+        self.assertEqual(action["framework"], "starlette")
+        self.assertIn("tokensafe-backend-python", action["install"])
+        self.assertNotIn("go get", action["install"])
+
 
 if __name__ == "__main__":
     unittest.main()
