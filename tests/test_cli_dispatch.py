@@ -101,5 +101,66 @@ class TestCLIDispatch(unittest.TestCase):
             self.assertIn("unique_search_keyword_777", fake_out2.getvalue())
 
 
+class TestCLIDev(unittest.TestCase):
+    """`tokensafe dev` must explain itself instead of launching into nothing."""
+
+    def _workspace(self, files):
+        tmp = tempfile.mkdtemp(prefix="tokensafe_dev_")
+        self.addCleanup(__import__("shutil").rmtree, tmp, True)
+        for rel, payload in files.items():
+            path = os.path.join(tmp, rel)
+            parent = os.path.dirname(path)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+        return tmp
+
+    def test_dev_help_prints_usage_without_launching(self):
+        fake_out = io.StringIO()
+        with patch("src.cli.subprocess.run", side_effect=AssertionError("must not launch")):
+            with patch("sys.stdout", fake_out):
+                main(["dev", "--help"])
+        out = fake_out.getvalue()
+        self.assertIn("tokensafe dev [path]", out)
+        self.assertIn("Vite", out)
+
+    def test_dev_refuses_a_directory_without_a_vite_frontend(self):
+        ws = self._workspace({"package.json": '{"name":"plain","dependencies":{"express":"^4.0.0"}}'})
+        fake_out = io.StringIO()
+        with patch("src.cli.subprocess.run", side_effect=AssertionError("must not launch")):
+            with patch("sys.stdout", fake_out):
+                with self.assertRaises(SystemExit) as cm:
+                    main(["dev", ws])
+        self.assertEqual(cm.exception.code, 1)
+        self.assertIn("No Vite frontend", fake_out.getvalue())
+
+    def test_dev_runs_the_nested_frontend_not_the_monorepo_root(self):
+        ws = self._workspace(
+            {
+                "package.json": '{"name":"monorepo","private":true}',
+                "apps/web/package.json": '{"name":"web","dependencies":{"react":"^19.0.0","vite":"^6.0.0"}}',
+            }
+        )
+        launched = {}
+
+        class _Proc:
+            returncode = 0
+
+        def fake_run(cmd, cwd=None, env=None):
+            launched["cmd"], launched["cwd"] = cmd, cwd
+            return _Proc()
+
+        fake_out = io.StringIO()
+        with patch("src.cli.subprocess.run", side_effect=fake_run):
+            with patch("sys.stdout", fake_out):
+                with self.assertRaises(SystemExit) as cm:
+                    main(["dev", ws])
+        self.assertEqual(cm.exception.code, 0)
+        self.assertEqual(os.path.realpath(launched["cwd"]), os.path.realpath(os.path.join(ws, "apps", "web")))
+        self.assertIn(os.path.join("apps", "web"), " ".join(launched["cmd"]))
+        self.assertIn("apps/web", fake_out.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -876,7 +876,16 @@ def main(argv: Optional[List[str]] = None):
             print(f"  Workspace:         {status.get('workspace')}\n")
 
     elif command == "dev":
-        from src.retrofit import resolve_zero_footprint_vite_command
+        from src.retrofit import detect_project_stack, resolve_zero_footprint_vite_command
+
+        if "--help" in args or "-h" in args:
+            print(
+                "\n  tokensafe dev [path] [--port N] [--host H] [--open]\n"
+                "\n  Starts the app's own Vite dev server with the tokensafe-ui OUMV bridge and\n"
+                "  leaves the repository untouched. Needs a Vite frontend: React, Vue, Solid,\n"
+                "  or Angular through @analogjs/vite-plugin-angular. Run it in the app directory.\n"
+            )
+            return
         target_dir = os.getcwd()
         port_val: Optional[int] = None
         host_val: Optional[str] = None
@@ -917,6 +926,35 @@ def main(argv: Optional[List[str]] = None):
             i += 1
         if unknown_flags:
             print(f"⚠ Ignoring unsupported 'tokensafe dev' flag(s): {' '.join(unknown_flags)}")
+        # `tokensafe dev` cannot invent a frontend: without a Vite app the server
+        # would serve an empty directory. Refuse with the reason and the nearest
+        # frontend path instead of failing inside Vite.
+        stack = detect_project_stack(target_dir)
+        frontend = stack.get("frontend") or {}
+        if not frontend:
+            nested = [
+                pkg.get("path")
+                for pkg in (stack.get("packages") or [])
+                if pkg.get("vite") and pkg.get("path") not in (None, ".")
+            ]
+            hint = f"\n  A Vite frontend lives in {nested[0]} — run `tokensafe dev` there." if nested else ""
+            print(
+                f"✗ No Vite frontend in {target_dir}. `tokensafe dev` starts the app's own Vite\n"
+                f"  dev server (React, Vue, Solid, or Angular with @analogjs/vite-plugin-angular).{hint}"
+            )
+            sys.exit(1)
+        if frontend.get("vite") and not frontend.get("oumv_supported", True):
+            note = frontend.get("note") or f"status: {frontend.get('status')}"
+            print(f"✗ {frontend.get('framework')} detected, but the OUMV dev bridge is not available: {note}")
+            sys.exit(1)
+        # In a monorepo the frontend is a nested package: run the server there,
+        # not at the root that has no index.html.
+        frontend_root = frontend.get("root")
+        if frontend_root and frontend_root != ".":
+            nested_dir = os.path.abspath(os.path.join(target_dir, frontend_root))
+            if os.path.isdir(nested_dir):
+                print(f"⚡ Using the {frontend.get('framework')} Vite frontend at {frontend_root}")
+                target_dir = nested_dir
         cmd, source = resolve_zero_footprint_vite_command(
             target_dir, port=port_val, host=host_val, open_browser=open_browser
         )
