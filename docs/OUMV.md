@@ -20,8 +20,8 @@ the recommended path and are not documented as a product surface.
 | Backend | Node.js / Express, Fastify | `mountTokensafe(app)` / `registerTokensafe(app)` | `tokensafe inject` | one line (marker-delimited, revertible) **and** npm dependency |
 | Backend | Next.js (App Router) | `createNextRouteHandlers()` Route Handler | `tokensafe inject` | one generated `app/api/tokensafe/route.ts` |
 | Backend | Elysia (Bun) | `app.use(oumv())` from `tokensafe-backend-node/elysia` | `tokensafe inject` | one line (marker-delimited, revertible) **and** `bun add tokensafe-backend-node` |
-| Backend | Spring Boot | single-file sidecar (`OumvSpring.java`), cached and SHA-256 pinned; `--app-url <running app>` makes `verify` dispatch and records L4 traces | `tokensafe inject` / `tokensafe run-backend` | **none** in the project |
-| Backend | Laravel / Symfony | single-file PHP sidecar (`oumv-php`), content-addressed; `--app-url` (or `OUMV_APP_URL`) enables the same dispatch and L4 traces | `tokensafe inject` / `tokensafe run-backend` | **none** in the project |
+| Backend | Spring Boot | single-file sidecar (`OumvSpring.java`), cached and SHA-256 pinned; `--app-url <running app>` makes `verify` dispatch and records L4 traces, `--db <jdbc-url>` adds read-only `oumv/query` (driver from the classpath) | `tokensafe inject` / `tokensafe run-backend` | **none** in the project |
+| Backend | Laravel / Symfony | single-file PHP sidecar (`oumv-php`), content-addressed; `--app-url` (or `OUMV_APP_URL`) enables the same dispatch and L4 traces, `--db <dsn>` adds read-only `oumv/query` over PDO | `tokensafe inject` / `tokensafe run-backend` | **none** in the project |
 
 Anything else (Django, Angular, Rails, …) is explicitly unsupported: the routing brief
 tells the agent to use `repo_map` / `scoped_search` / `smart_read_file` there instead of

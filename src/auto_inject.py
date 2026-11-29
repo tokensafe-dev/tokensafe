@@ -1410,10 +1410,19 @@ def sidecar_run_command(kind: str, sidecar_path: str, workspace: str) -> Optiona
     # dispatch and observe L4 into recorded traces (wire 1.6.0).
     app_url = (os.environ.get("TOKENSAFE_OUMV_APP_URL") or "").strip().rstrip("/")
     dispatch = f" --app-url {app_url}" if app_url else ""
+    # §14.2: a DSN turns on the read-only query surface; without one the sidecar
+    # answers -32006 and never advertises the capability.
+    db_dsn = (os.environ.get("TOKENSAFE_OUMV_DB") or "").strip()
+    query_flag = f" --db {db_dsn}" if db_dsn else ""
+    if (os.environ.get("TOKENSAFE_OUMV_PERMISSIONS_QUERY") or "").strip().lower() in {"false", "0", "no", "off"}:
+        query_flag += " --no-query"
     if kind == "spring":
-        return f"tokensafe run-backend java {sidecar_path} --root {workspace} --port 7331{read_only}{dispatch}"
+        return (
+            f"tokensafe run-backend java {sidecar_path} --root {workspace} --port 7331"
+            f"{read_only}{dispatch}{query_flag}"
+        )
     if kind == "php":
-        return f"tokensafe run-backend php -S 127.0.0.1:7332 {sidecar_path} --root {workspace}"
+        return f"tokensafe run-backend php -S 127.0.0.1:7332 {sidecar_path} --root {workspace}{query_flag}"
     return None
 
 

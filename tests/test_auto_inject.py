@@ -522,3 +522,27 @@ class TestNextInject(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class SidecarRunCommandTest(unittest.TestCase):
+    """The sidecar command is the only place the engine passes §14.2 wiring on."""
+
+    def test_spring_command_carries_the_db_dsn_and_the_policy_flag(self):
+        with patch.dict(os.environ, {"TOKENSAFE_OUMV_DB": "jdbc:sqlite:/tmp/x.db"}, clear=False):
+            command = auto_inject.sidecar_run_command("spring", "/tmp/OumvSpring.java", "/tmp/app")
+        self.assertIn("--db jdbc:sqlite:/tmp/x.db", command)
+        self.assertNotIn("--no-query", command)
+
+        with patch.dict(
+            os.environ,
+            {"TOKENSAFE_OUMV_DB": "jdbc:sqlite:/tmp/x.db", "TOKENSAFE_OUMV_PERMISSIONS_QUERY": "false"},
+            clear=False,
+        ):
+            command = auto_inject.sidecar_run_command("spring", "/tmp/OumvSpring.java", "/tmp/app")
+        self.assertIn("--no-query", command)
+
+    def test_without_a_dsn_no_query_flag_is_written(self):
+        env = {key: value for key, value in os.environ.items() if key not in {"TOKENSAFE_OUMV_DB", "TOKENSAFE_OUMV_PERMISSIONS_QUERY"}}
+        with patch.dict(os.environ, env, clear=True):
+            command = auto_inject.sidecar_run_command("php", "/tmp/oumv-php", "/tmp/app")
+        self.assertNotIn("--db", command)
+        self.assertNotIn("--no-query", command)
