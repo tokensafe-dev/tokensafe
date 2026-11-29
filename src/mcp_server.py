@@ -900,7 +900,7 @@ TOOLS = [{'name': 'smart_read_file',
                                                                   'also accepted as path'}}}},
  {'name': 'run_helper',
   'annotations': {'readOnlyHint': False},
-  'description': "Utilities: 'sanitize','guard','diff','deps','web','expand','image','compress'.",
+  'description': "Utilities: 'sanitize','guard','diff','deps','web','expand','image','compress','dict'.",
   'inputSchema': {'type': 'object',
                   'properties': {'action': {'type': 'string',
                                             'enum': ['sanitize',
@@ -910,7 +910,8 @@ TOOLS = [{'name': 'smart_read_file',
                                                      'web',
                                                      'expand',
                                                      'image',
-                                                     'compress']},
+                                                     'compress',
+                                                     'dict']},
                                  'command': {'type': 'string'},
                                  'code': {'type': 'string'},
                                  'file_path': {'type': 'string'},
@@ -1992,6 +1993,7 @@ _HELPER_ACTIONS = {
     "expand": "expand_ref",
     "image": "optimize_image",
     "compress": "compress_prompt",
+    "dict": "dict_catalog",
 }
 
 
@@ -2235,6 +2237,28 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                         details={"file": os.path.basename(path), "saved": orig_t - opt_t}
                     )
                     return {"content": [{"type": "text", "text": reduced_tab}]}
+            except Exception:
+                pass
+
+        # String catalogs (i18n messages): 100% payload, AST folding cannot help.
+        # A digest + reversible anchor replaces the whole file.
+        from src.format_parsers.i18n_strings import StringCatalogReducer
+        if StringCatalogReducer.is_string_catalog(path):
+            try:
+                with open(path, "r", encoding="utf-8", errors="replace") as f:
+                    raw_cat_text = f.read()
+                reduced_cat, was_cat = StringCatalogReducer.reduce(raw_cat_text, path)
+                if was_cat:
+                    orig_t = count_tokens(raw_cat_text)
+                    opt_t = count_tokens(reduced_cat)
+                    tracker.record_event(
+                        session_id=_mcp_session_id(),
+                        event_type="STRING_CATALOG_REDUCE",
+                        original_tokens=orig_t,
+                        optimized_tokens=opt_t,
+                        details={"file": os.path.basename(path), "saved": orig_t - opt_t}
+                    )
+                    return {"content": [{"type": "text", "text": reduced_cat}]}
             except Exception:
                 pass
 
@@ -2727,6 +2751,72 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
             "note": "Inject this ledger and 3-line orientation digest as a system message to resume flow instantly.",
             "stats": stats
         }, indent=2, ensure_ascii=False)}]}
+
+    elif name == "dict_catalog":
+        # String-catalog audit (lint/coverage/show/apply): the deterministic
+        # alternative to reading 18 catalog files per locale.
+        import shlex
+        from src import i18n_catalog as _dict
+
+        raw_cmd = str(args.get("command") or args.get("cmd") or "coverage")
+        try:
+            tokens = shlex.split(raw_cmd)
+        except ValueError:
+            tokens = raw_cmd.split()
+        sub = tokens[0] if tokens else "coverage"
+        flags: Dict[str, str] = {}
+        i = 1
+        while i < len(tokens):
+            tok = tokens[i]
+            if tok.startswith("--"):
+                key = tok[2:]
+                if "=" in key:
+                    key, val = key.split("=", 1)
+                elif i + 1 < len(tokens) and not tokens[i + 1].startswith("--"):
+                    val = tokens[i + 1]
+                    i += 1
+                else:
+                    val = "1"
+                flags[key.replace("-", "_")] = val
+            i += 1
+        root = str(
+            args.get("cwd") or args.get("root") or args.get("path")
+            or flags.get("root") or os.getcwd()
+        )
+        messages_dir = _dict.resolve_messages_dir(root)
+        if not messages_dir:
+            return _fallback_error(
+                "run_helper",
+                f"dict: no message catalog found under {root} (pass cwd or --root)",
+            )
+        try:
+            text, payload = _dict.run_command(messages_dir, sub, flags)
+        except ValueError as exc:
+            return _fallback_error("run_helper", f"dict: {exc}")
+        except Exception as exc:
+            return _fallback_error("run_helper", f"dict failed: {type(exc).__name__}: {exc}")
+
+        # Measured: the catalog bytes the agent did not have to read.
+        locale = flags.get("locale", "")
+        if sub in ("lint", "coverage") and locale:
+            try:
+                catalog = _dict.load_locale(messages_dir, locale)
+                orig_t = sum(count_tokens(text_part) for text_part in catalog.texts.values())
+                opt_t = count_tokens(text)
+                if orig_t > opt_t:
+                    tracker.record_event(
+                        session_id=_mcp_session_id(),
+                        event_type="STRING_CATALOG_LINT",
+                        original_tokens=orig_t,
+                        optimized_tokens=opt_t,
+                        details={"locale": locale, "command": sub},
+                        measurement="estimated",
+                    )
+            except Exception:
+                pass
+        if flags.get("json"):
+            return {"content": [{"type": "text", "text": json.dumps(payload, indent=2, ensure_ascii=False)}]}
+        return {"content": [{"type": "text", "text": text}]}
 
     elif name == "sanitize_command":
         cmd = args.get("command") or args.get("cmd") or args.get("c") or ""

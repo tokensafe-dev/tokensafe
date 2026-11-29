@@ -332,6 +332,18 @@ def build_workspace_brief(
     if hints:
         lines.append("- " + "; ".join(hints))
 
+    # String catalogs: only mention `dict` where a catalog actually exists, so
+    # projects without i18n never pay for the line.
+    try:
+        from src.i18n_catalog import resolve_messages_dir
+        if resolve_messages_dir(workspace):
+            lines.append(
+                "- string catalogs: review and patch via `tokensafe dict lint --locale <l>` then "
+                "`dict apply` — never read whole messages/*/*.ts files (smart_read_file returns a digest)"
+            )
+    except Exception:
+        pass
+
     brief = "\n".join(lines)
     if len(brief) > max_chars:
         # Cut on a line boundary: a half-written path in a truncated root line

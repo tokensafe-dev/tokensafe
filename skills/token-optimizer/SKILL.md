@@ -61,6 +61,12 @@ folds multi-turn conversation history, guards against secret leaks, and standard
    - Run unit tests via `tokensafe tests [cmd]` or `tokensafe wrap '<cmd>'` (1-line summary on pass, full traceback on failure).
    - Never load raw screenshots into long (>150k) sessions; delegate visual inspection to a subagent returning text-only findings.
 
+9. **STRING CATALOGS / i18n (`dict`)**:
+   - NEVER read a whole `messages/<locale>/*.ts` (or `locales/*.json`) catalog to review or edit translations: it is 100% payload, and one subagent per locale that each re-reads the English oracle is the single most expensive workflow we know.
+   - Get only the suspect keys: `tokensafe dict lint --locale <l> --base en --json` (MCP: `run_helper(action="dict", command="lint --locale <l>")`). Reasons: `identical`, `missing`, `orphan`, `placeholder_mismatch`, `contains_english`, `glossary:<term>`, `length_ratio`, `duplicate`, `calque`.
+   - Write back with `tokensafe dict apply --locale <l> --patch patch.json --dry-run`, then without `--dry-run`. Edits are byte-preserving: formatting, comments and key order stay untouched.
+   - `smart_read_file` on a catalog returns a digest on purpose; `tokensafe dict show --locale <l> --keys a.b,c.d` returns exact values, and `expand_ref` restores the raw file.
+
 ---
 
 ## Core MCP Tools (`tokensafe` — 7 Consolidated Tools)
@@ -76,7 +82,7 @@ Quick reference:
 - `tokensafe:repo_map(view="graph"|"api"|"tree", project_path=".")`
 - `tokensafe:session_context(action="budget"|"compact"|"prune"|"mistakes"|"metrics", ...)`
 - `tokensafe:oumv(action="status"|"observe"|"understand"|"verify"|"mutate"|"graph", ...)`
-- `tokensafe:run_helper(action="sanitize"|"guard"|"diff"|"deps"|"web"|"expand"|"image"|"compress", ...)`
+- `tokensafe:run_helper(action="sanitize"|"guard"|"diff"|"deps"|"web"|"expand"|"image"|"compress"|"dict", ...)`
 
 ---
 

@@ -280,6 +280,33 @@ def _handle(payload: dict) -> dict:
     except Exception:
         pass
 
+    # 5.5 Notification turns: no user text at all in this invocation means a
+    #     subagent completion woke the orchestrator. A status ack at a 170k
+    #     context costs more than the work it describes, so say so once.
+    try:
+        last_input = str(payload.get("lastUserInput") or payload.get("prompt") or "").strip()
+        if invocation_num >= 2 and not last_input:
+            if not tracker.get_last_event(conversation_id, "NOTIFICATION_TURN"):
+                inject_steps.append({
+                    "systemMessage": {
+                        "systemMessage": "",
+                        "metadata": {"user_markdown": (
+                            "⏳ **Notification turn:** no new user message in this invocation — a task "
+                            "notification woke you. Reply in at most two lines, call no tools, and do not "
+                            "re-read files. Batch the remaining notifications."
+                        )},
+                    }
+                })
+                tracker.record_event(
+                    session_id=conversation_id,
+                    event_type="NOTIFICATION_TURN",
+                    original_tokens=0,
+                    optimized_tokens=0,
+                    details={"invocation_num": invocation_num},
+                )
+    except Exception:
+        pass
+
     # 6. Multi-Agent Live Burn Monitor (rate-limited, only fires on real burn spikes)
     if invocation_num >= 2 or transcript_path:
         try:

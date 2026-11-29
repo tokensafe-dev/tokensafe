@@ -225,6 +225,8 @@ def _scan_zcode_tail(home: str, session_id: str = "", explicit_path: str = "") -
     zero_usage = 0
     tool_schema_tokens = 0
     turns = 0
+    prev_ts: Optional[float] = None
+    max_gap_s = 0.0
 
     for ln in lines[-20:]:
         try:
@@ -232,6 +234,11 @@ def _scan_zcode_tail(home: str, session_id: str = "", explicit_path: str = "") -
         except Exception:
             continue
         turns += 1
+        ts = _parse_iso(obj.get("startedAt") or obj.get("created_at") or obj.get("timestamp"))
+        if ts is not None:
+            if prev_ts is not None:
+                max_gap_s = max(max_gap_s, ts - prev_ts)
+            prev_ts = ts
         m_info = obj.get("model")
         m_id = (m_info.get("modelId") or m_info.get("id") or "") if isinstance(m_info, dict) else str(m_info or "")
         if m_id:
@@ -297,6 +304,7 @@ def _scan_zcode_tail(home: str, session_id: str = "", explicit_path: str = "") -
         "tool_schema_tokens": tool_schema_tokens,
         "active_parallel_sessions": active_parallel,
         "rate_limit_hits": rate_limit_hits,
+        "max_gap_seconds": round(max_gap_s, 1),
     }
 
 
@@ -447,7 +455,10 @@ def evaluate_burn_warnings(
     model = str(snapshot.get("model") or "")
     m_lower = model.lower()
     in_tok = int(snapshot.get("last_input_tokens") or 0)
-    cache_hit = float(snapshot.get("cache_hit_pct") or 100.0)
+    # A measured 0% cache hit must stay 0 — `or 100.0` used to swallow the
+    # exact case the cache_crash / cold_restart warnings exist to catch.
+    cache_hit_raw = snapshot.get("cache_hit_pct")
+    cache_hit = float(cache_hit_raw) if cache_hit_raw is not None else 100.0
     turns = int(snapshot.get("turns_sampled") or 0)
     switches = int(snapshot.get("model_switches") or 0)
     parallel = int(snapshot.get("active_parallel_sessions") or 0)
@@ -455,6 +466,7 @@ def evaluate_burn_warnings(
     vis_c = int(snapshot.get("visible_chars") or 0)
     tool_tok = int(snapshot.get("tool_schema_tokens") or 0)
     rl_hits = snapshot.get("rate_limit_hits") or {}
+    max_gap = float(snapshot.get("max_gap_seconds") or 0.0)
 
     if in_tok >= 120000:
         warnings.append({
@@ -462,6 +474,25 @@ def evaluate_burn_warnings(
             "message": (
                 f"Session context reached {in_tok:,} tokens — even cached turns burn high quota. "
                 f"Consider starting a fresh session or compacting."
+            ),
+        })
+
+    if max_gap >= 180 and in_tok >= 100000:
+        warnings.append({
+            "code": "cache_ttl_idle",
+            "message": (
+                f"{int(max_gap)}s of silence at a {in_tok:,}-token context: the provider's prompt cache "
+                f"has almost certainly expired, so the next turn is billed fully uncached. "
+                f"Compact before you resume."
+            ),
+        })
+
+    if turns >= 2 and in_tok >= 50000 and cache_hit <= 0.0:
+        warnings.append({
+            "code": "cold_restart",
+            "message": (
+                f"The last turn re-sent {in_tok:,} tokens with a 0% cache hit — the provider re-billed "
+                f"the whole history at full price. Start a fresh session or compact now."
             ),
         })
 

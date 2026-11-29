@@ -28,7 +28,7 @@ from src.secret_redactor import SecretRedactor
 from src.graph_engine import GraphEngine
 from src.cache_normalizer import PromptCacheNormalizer
 from src.governor import ContextGovernor
-from src.result_ledger import fold_tool_results
+from src.result_ledger import fold_catalog_results, fold_tool_results
 from src.thinking_fold import fold_aged_thinking
 from src.tool_pruner import _tool_name, apply_subset, detect_prune_miss
 from src.paths import resolve_data_dir
@@ -77,6 +77,10 @@ BROADCASTER = EventBroadcaster()
 _CACHE_OBS_MIN_INTERVAL_S = 30.0
 _last_cache_obs_ts = 0.0
 _SESSION_CACHE_WARM: Dict[Tuple[str, str], bool] = {}
+# Set when the last response came back fully uncached on a large prompt: the
+# provider's prompt cache expired (idle gap, model switch, restart). The next
+# request then forces the ledger fold so the cold prompt is billed smaller.
+_COLD_CACHE_PENDING: Dict[Tuple[str, str], bool] = {}
 _CACHE_STATE_LOCK = threading.Lock()
 _DEEP_REASONING_RE = re.compile(
     r"\b(architect|architecture|design|plan|audit|security|migrate|migration|investigate|refactor|root\s+cause)\b"
@@ -147,6 +151,33 @@ def _apply_effort_clamp(
             payload["reasoning_effort"] = target_effort
             return target_effort
     return None
+
+
+STREAM_USAGE_PROVIDERS = frozenset({"openai", "deepseek", "gemini", "generic"})
+
+
+def _ensure_stream_usage(payload: Dict[str, Any], provider: str) -> bool:
+    """Asks a streaming OpenAI-dialect request to end with a usage chunk.
+
+    Providers omit usage on `stream: true` unless `stream_options.include_usage`
+    is set, which leaves the cold-cache detector blind exactly when it matters.
+    Anthropic streams carry usage in `message_delta` already, so they are skipped.
+    Returns True when the payload was changed.
+    """
+    if not isinstance(payload, dict) or not payload.get("stream"):
+        return False
+    if provider not in STREAM_USAGE_PROVIDERS:
+        return False
+    if os.environ.get("TOKENSAFE_STREAM_USAGE", "1") in ("0", "false", "False"):
+        return False
+    stream_opts = payload.get("stream_options")
+    if not isinstance(stream_opts, dict):
+        stream_opts = {}
+    if stream_opts.get("include_usage"):
+        return False
+    stream_opts["include_usage"] = True
+    payload["stream_options"] = stream_opts
+    return True
 
 
 def _record_cache_obs(tracker, provider: str, mutation_kinds: List[str],
@@ -1214,6 +1245,9 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
         cache_state_key = (_key_fingerprint(incoming_key or resolved_key), active_model)
         with _CACHE_STATE_LOCK:
             session_cache_warm = _SESSION_CACHE_WARM.get(cache_state_key)
+            cold_restart = _COLD_CACHE_PENDING.pop(cache_state_key, False)
+        if cold_restart:
+            print("[TokenSafe] Cold prompt cache detected — forcing a history fold to shrink the uncached bill.")
 
         # 1.5 Tool Result Ledger: fold aged, oversized tool results into compact
         #     anchors + local archive (idempotent via marker; cache-aware ROI gate).
@@ -1224,12 +1258,29 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                     model=active_model,
                     provider=provider,
                     cache_warm=session_cache_warm,
+                    force_fold=cold_restart,
                 )
                 payload["messages"] = messages
                 if ledger_stats.get("folded"):
                     print(
                         f"[TokenSafe] Tool Result Ledger: folded {ledger_stats['folded']} result(s), "
                         f"~{ledger_stats['saved_tokens']} input tokens lighter."
+                    )
+            except Exception:
+                pass
+
+        # 1.55 String Catalog Policy: a tool result that is an i18n catalog is
+        #      replaced by a digest immediately, regardless of age. This is the
+        #      only stage that sees native host reads (read_file), so it runs
+        #      even when the license quota is exhausted — it lowers the bill.
+        if messages:
+            try:
+                messages, catalog_stats = fold_catalog_results(messages)
+                payload["messages"] = messages
+                if catalog_stats.get("folded"):
+                    print(
+                        f"[TokenSafe] String catalogs: folded {catalog_stats['folded']} result(s), "
+                        f"~{catalog_stats['saved_tokens']} input tokens lighter."
                     )
             except Exception:
                 pass
@@ -1416,6 +1467,11 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
             headers=headers
         )
 
+        # Ask OpenAI-dialect providers to emit the trailing usage chunk; without
+        # it a streaming session reports no input/cache numbers at all, and the
+        # cold-cache detector below stays blind.
+        _ensure_stream_usage(payload, provider)
+
         is_stream = bool(payload.get("stream"))
         req_timeout = 120.0 if is_stream else 30.0
         try:
@@ -1442,7 +1498,10 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                     reader = getattr(resp, "read1", None) or resp.read
                     # Best-effort usage capture from the stream tail: Anthropic
                     # reports final usage in the trailing message_delta events.
-                    sse_tail = bytearray() if sse_t is not None else None
+                    # Bounded tail capture runs for every dialect: with
+                    # stream_options.include_usage the final OpenAI chunk (or
+                    # the trailing Anthropic message_delta) carries the usage.
+                    sse_tail = bytearray()
                     while True:
                         try:
                             chunk = reader(4096)
@@ -1476,10 +1535,13 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                         if sse_t is not None and sse_tail:
                             tail_text = sse_tail.decode("utf-8", "replace")
                             m_usage = re.search(
-                                r'"usage":\s*\{[^}]*"(?:cache_read_input_tokens|input_tokens)":\s*(\d+)',
+                                r'"usage":\s*\{[^}]*"(?:cache_read_input_tokens|input_tokens|prompt_tokens)":\s*(\d+)',
                                 tail_text,
                             )
-                            m_cached = re.search(r'"cache_read_input_tokens":\s*(\d+)', tail_text)
+                            m_cached = re.search(
+                                r'"(?:cached_tokens|cache_read_input_tokens|prompt_cache_hit_tokens)":\s*(\d+)',
+                                tail_text,
+                            )
                             if m_cached:
                                 BROADCASTER.publish("cache_stats", {"provider": provider, "cached_tokens": int(m_cached.group(1))})
                             elif m_usage:
@@ -1488,14 +1550,16 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                             # input/cache fields live in message_start, which the
                             # 64KB tail may evict on very long streams — record
                             # only when at least one real field survived.
-                            m_in = re.search(r'"input_tokens":\s*(\d+)', tail_text)
-                            m_out = re.search(r'"output_tokens":\s*(\d+)', tail_text)
+                            m_in = re.search(r'"(?:prompt_tokens|input_tokens)":\s*(\d+)', tail_text)
+                            m_out = re.search(r'"(?:completion_tokens|output_tokens)":\s*(\d+)', tail_text)
                             m_cw = re.search(r'"cache_creation_input_tokens":\s*(\d+)', tail_text)
                             sse_input = int(m_in.group(1)) if m_in else 0
                             sse_cached = int(m_cached.group(1)) if m_cached else 0
                             sse_out = int(m_out.group(1)) if m_out else 0
                             with _CACHE_STATE_LOCK:
                                 _SESSION_CACHE_WARM[cache_state_key] = bool(sse_cached > 0)
+                                if sse_input >= 50000 and sse_cached == 0:
+                                    _COLD_CACHE_PENDING[cache_state_key] = True
                             if m_cached or sse_input > 0:
                                 _record_cache_obs(
                                     proxy_tracker, provider, mutation_kinds,
@@ -1547,6 +1611,8 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                         out_tok_obs = int(usage.get("completion_tokens") or usage.get("output_tokens") or 0)
                         with _CACHE_STATE_LOCK:
                             _SESSION_CACHE_WARM[cache_state_key] = bool(int(cached or 0) > 0)
+                            if in_tok_obs >= 50000 and int(cached or 0) == 0:
+                                _COLD_CACHE_PENDING[cache_state_key] = True
                         _record_cache_obs(
                             proxy_tracker, provider, mutation_kinds,
                             in_tok_obs,

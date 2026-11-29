@@ -2,8 +2,14 @@
 TokenSafe MCP Config Manager (v3.3.0).
 
 Inspects, wraps, and unwraps third-party MCP servers across AI coding agent configs
-(Claude Code, Cursor, Codex, Windsurf) to route them through `tokensafe mcp-proxy`.
-Preserves original command & arguments under `_tokensafe_orig` for 100% reversible unwrapping.
+(Claude Code/Desktop, Cursor, Codex, Windsurf, Antigravity, ZCode, Copilot, Kimi,
+Cline/Roo) to route them through `tokensafe mcp-proxy`. Preserves original command
+& arguments under `_tokensafe_orig` for 100% reversible unwrapping.
+
+Codex CLI is the one JSON-wrapped host we cannot cover yet: its MCP servers live
+in `~/.codex/config.toml` (TOML), so wrapping it needs a TOML writer. Until then
+`tokensafe mcp wrap` reports it as unsupported rather than silently rewriting the
+wrong file.
 """
 
 import os
@@ -14,12 +20,33 @@ from typing import Dict, Any, List, Optional, Tuple
 
 HOME = os.path.expanduser("~")
 
+
+def _vscode_user_dir() -> str:
+    """VS Code's per-user directory, where extension MCP configs live."""
+    if sys.platform == "darwin":
+        return os.path.join(HOME, "Library", "Application Support", "Code", "User")
+    if sys.platform == "win32":
+        appdata = os.environ.get("APPDATA") or os.path.join(HOME, "AppData", "Roaming")
+        return os.path.join(appdata, "Code", "User")
+    return os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config"), "Code", "User")
+
+
 CONFIG_CANDIDATES = [
     ("Claude Code / Desktop", os.path.join(HOME, ".claude.json")),
     ("Claude Settings", os.path.join(HOME, ".claude", "settings.json")),
     ("Cursor Global", os.path.join(HOME, ".cursor", "mcp.json")),
     ("Codex Global", os.path.join(HOME, ".codex", "config.json")),
     ("Windsurf Global", os.path.join(HOME, ".codeium", "windsurf", "mcp_config.json")),
+    ("Antigravity", os.path.join(HOME, ".gemini", "config", "mcp_config.json")),
+    ("ZCode", os.path.join(HOME, ".zcode", "cli", "config.json")),
+    ("Copilot", os.path.join(HOME, ".copilot", "mcp-config.json")),
+    ("Kimi Code", os.path.join(HOME, ".kimi-code", "mcp.json")),
+    ("Cline (VS Code)", os.path.join(
+        _vscode_user_dir(), "globalStorage", "saoudrizwan.claude-dev",
+        "settings", "cline_mcp_settings.json")),
+    ("Roo Code (VS Code)", os.path.join(
+        _vscode_user_dir(), "globalStorage", "rooveterinaryinc.roo-cline",
+        "settings", "mcp_settings.json")),
 ]
 
 

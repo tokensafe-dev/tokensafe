@@ -98,6 +98,15 @@ def _compact_read_result(text: str, path: str) -> Optional[str]:
     except Exception:
         pass
 
+    try:
+        from src.format_parsers.i18n_strings import StringCatalogReducer
+        if StringCatalogReducer.is_string_catalog(path):
+            compacted_c, was_c = StringCatalogReducer.reduce(text, path)
+            if was_c:
+                return compacted_c
+    except Exception:
+        pass
+
     ext = os.path.splitext(path or "")[1].lower() or None
     candidates: List[str] = []
     lines = text.splitlines()
@@ -119,6 +128,93 @@ def _compact_read_result(text: str, path: str) -> Optional[str]:
     if not candidates:
         return None
     return min(candidates, key=count_tokens)
+
+
+def _message_text(msg: Dict[str, Any]) -> str:
+    """Text of a tool message, whether content is a string or a block list."""
+    content = msg.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = [
+            block.get("text", "") for block in content
+            if isinstance(block, dict) and isinstance(block.get("text"), str)
+        ]
+        return "\n".join(p for p in parts if p)
+    return ""
+
+
+def fold_catalog_results(
+    messages: List[Dict[str, Any]],
+    session_id: str = "proxy_session",
+    record_metrics: bool = True,
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """Replaces i18n catalog tool results with a digest, regardless of age.
+
+    `fold_tool_results` protects the recent tail and results under the token
+    floor because a fresh read may still be needed verbatim. A string catalog
+    is the opposite case: once the model has looked at it, no later turn needs
+    it verbatim, and holding 18 of them per locale is what turns one review
+    pass into millions of input tokens. This stage is therefore age-blind,
+    path-aware when the host passes a path, and idempotent by marker.
+    """
+    from src.format_parsers.i18n_strings import StringCatalogReducer, sniff
+
+    stats: Dict[str, Any] = {"folded": 0, "orig_tokens": 0, "new_tokens": 0, "saved_tokens": 0}
+    if not messages or not _env_flag("TOKENSAFE_TOOL_LEDGER"):
+        return messages, stats
+    if not _env_flag("TOKENSAFE_CATALOG_FOLD"):
+        return messages, stats
+
+    call_paths: Dict[str, str] = {}
+    for msg in messages:
+        if isinstance(msg, dict) and msg.get("role") == "assistant":
+            for call_id, _name, args in _assistant_tool_calls(msg):
+                for key in _PATH_KEYS:
+                    value = args.get(key)
+                    if isinstance(value, str) and value:
+                        call_paths[call_id] = value
+                        break
+
+    for msg in messages:
+        if not isinstance(msg, dict) or msg.get("role") != "tool":
+            continue
+        text = _message_text(msg)
+        if not text or FOLD_MARKER in text or "[TokenSafe Catalog Digest" in text:
+            continue
+        if len(text) < 500:
+            continue
+        path = call_paths.get(str(msg.get("tool_call_id") or msg.get("id") or ""), "")
+        if not (path and StringCatalogReducer.is_string_catalog(path)):
+            if not sniff(text):
+                continue
+        reduced, was_reduced = StringCatalogReducer.reduce(text, path or "catalog.ts")
+        if not was_reduced:
+            continue
+        orig_tokens = count_tokens(text)
+        new_tokens = count_tokens(reduced)
+        if new_tokens >= orig_tokens:
+            continue
+        _set_result_text(msg, reduced)
+        stats["folded"] += 1
+        stats["orig_tokens"] += orig_tokens
+        stats["new_tokens"] += new_tokens
+        stats["saved_tokens"] += max(0, orig_tokens - new_tokens)
+
+    if stats["folded"] and record_metrics:
+        try:
+            from src.metrics import MetricsTracker
+            MetricsTracker().record_event(
+                session_id=session_id,
+                event_type="CATALOG_FOLD",
+                original_tokens=stats["orig_tokens"],
+                optimized_tokens=stats["new_tokens"],
+                details={"folded": stats["folded"]},
+                measurement="measured",
+            )
+        except Exception:
+            pass
+    return messages, stats
 
 
 def _compact_command_result(text: str) -> Optional[str]:

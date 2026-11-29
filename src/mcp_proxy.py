@@ -25,6 +25,28 @@ MAX_UNFOLDED_BYTES = 8800
 HEAD_LINES = 15
 TAIL_LINES = 10
 
+# Tool-surface profiles. Mirrors `_LEAN_TOOL_NAMES` / `TOOLS` in mcp_server.py;
+# kept local so the stdio proxy never imports the whole server module.
+# tests/test_mcp_proxy.py asserts both lists stay in sync.
+DEFAULT_PROFILE_TOOLS = frozenset({
+    "smart_read_file", "scoped_search", "apply_edits", "repo_map",
+    "session_context", "oumv", "run_helper",
+})
+LEAN_PROFILE_TOOLS = frozenset({
+    "smart_read_file", "scoped_search", "apply_edits", "repo_map", "oumv",
+})
+
+
+def _looks_like_tokensafe(cmd: List[str]) -> bool:
+    """Only our own server may have its tools/list filtered."""
+    joined = " ".join(str(part) for part in cmd).lower()
+    return "tokensafe" in joined or "mcp_server.py" in joined
+
+
+def _filter_tools_list(tools: List[Any], profile: str) -> List[Any]:
+    keep = LEAN_PROFILE_TOOLS if profile == "lean" else DEFAULT_PROFILE_TOOLS
+    return [t for t in tools if isinstance(t, dict) and t.get("name") in keep]
+
 
 def fold_tool_text(text: str, tool_name: str = "mcp_tool") -> Tuple[str, bool]:
     """Folds oversized text and returns (folded_text, was_folded).
@@ -38,6 +60,17 @@ def fold_tool_text(text: str, tool_name: str = "mcp_tool") -> Tuple[str, bool]:
 
     if raw_bytes <= MAX_UNFOLDED_BYTES and len(text) <= MAX_UNFOLDED_CHARS and len(lines) <= MAX_UNFOLDED_LINES:
         return text, False
+
+    # A string catalog (i18n messages) is 100% payload: head/tail keeps the
+    # boilerplate and drops the middle, while a digest says what is inside.
+    try:
+        from src.format_parsers.i18n_strings import StringCatalogReducer, sniff
+        if sniff(text):
+            digest, was_reduced = StringCatalogReducer.reduce(text, "catalog.ts")
+            if was_reduced:
+                return digest, True
+    except Exception:
+        pass
 
     hash8, marker = stash_block(text, source=f"mcp:{tool_name}")
     head = lines[:HEAD_LINES]
@@ -56,8 +89,10 @@ def fold_tool_text(text: str, tool_name: str = "mcp_tool") -> Tuple[str, bool]:
     return folded_res, True
 
 
-def compact_mcp_response(resp: Dict[str, Any]) -> Dict[str, Any]:
-    """Inspects an MCP JSON-RPC response and compacts tools/call content blocks."""
+def compact_mcp_response(resp: Dict[str, Any], toolsafe_server: bool = False) -> Dict[str, Any]:
+    """Compacts tools/call content blocks, and (for our own server only) trims
+    `tools/list` to the declared profile so a host never pays for tool schemas
+    the user turned off."""
     if not isinstance(resp, dict):
         return resp
 
@@ -65,34 +100,46 @@ def compact_mcp_response(resp: Dict[str, Any]) -> Dict[str, Any]:
     if not isinstance(result, dict):
         return resp
 
-    content = result.get("content")
-    if not isinstance(content, list):
-        return resp
-
     modified = False
-    new_content = []
-    for block in content:
-        if isinstance(block, dict) and block.get("type") == "text":
-            raw_text = block.get("text", "")
-            folded_text, was_folded = fold_tool_text(raw_text)
-            if was_folded:
-                new_block = dict(block)
-                new_block["text"] = folded_text
-                new_content.append(new_block)
+    new_result: Optional[Dict[str, Any]] = None
+
+    if toolsafe_server and isinstance(result.get("tools"), list):
+        profile = os.environ.get("TOKENSAFE_MCP_PROFILE", "").strip().lower()
+        if profile != "full":
+            kept = _filter_tools_list(result["tools"], profile)
+            if len(kept) != len(result["tools"]):
+                new_result = dict(result)
+                new_result["tools"] = kept
                 modified = True
+
+    content = result.get("content")
+    if isinstance(content, list):
+        new_content = []
+        content_changed = False
+        for block in content:
+            if isinstance(block, dict) and block.get("type") == "text":
+                raw_text = block.get("text", "")
+                folded_text, was_folded = fold_tool_text(raw_text)
+                if was_folded:
+                    new_block = dict(block)
+                    new_block["text"] = folded_text
+                    new_content.append(new_block)
+                    content_changed = True
+                else:
+                    new_content.append(block)
             else:
                 new_content.append(block)
-        else:
-            new_content.append(block)
+        if content_changed:
+            new_result = dict(new_result or result)
+            new_result["content"] = new_content
+            modified = True
 
-    if modified:
-        new_resp = dict(resp)
-        new_result = dict(result)
-        new_result["content"] = new_content
-        new_resp["result"] = new_result
-        return new_resp
+    if not modified:
+        return resp
 
-    return resp
+    new_resp = dict(resp)
+    new_resp["result"] = new_result
+    return new_resp
 
 
 def run_proxy(target_cmd: List[str]):
@@ -100,6 +147,7 @@ def run_proxy(target_cmd: List[str]):
     if not target_cmd:
         sys.stderr.write("TokenSafe MCP Proxy Error: No target command specified.\n")
         sys.exit(1)
+    toolsafe_server = _looks_like_tokensafe(target_cmd)
 
     try:
         proc = subprocess.Popen(
@@ -146,7 +194,7 @@ def run_proxy(target_cmd: List[str]):
             # Parse JSON-RPC line
             try:
                 msg = json.loads(line_str)
-                compacted = compact_mcp_response(msg)
+                compacted = compact_mcp_response(msg, toolsafe_server=toolsafe_server)
                 out_line = json.dumps(compacted, ensure_ascii=False) + "\n"
             except Exception:
                 out_line = line_str + "\n"

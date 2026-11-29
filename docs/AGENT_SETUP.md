@@ -18,6 +18,40 @@ changes what the model is shown. Set it in the MCP server's environment
 
 Quick start lives in the [README](../README.md). This page is the full integration reference: what `tokensafe setup` configures per agent, how lifecycle hooks work, and how to connect the cloud MCP endpoint.
 
+## String catalogs (`tokensafe dict`)
+
+A localization catalog (`messages/<locale>/*.ts`, `locales/*.json`) is the one file type where
+slicing cannot help: every line is payload. Reviewing 12 locales by reading 19 files each is
+~20,000 string keys of raw context, and it is the most expensive shape we know.
+
+`tokensafe dict` replaces it with a deterministic punch list:
+
+```
+tokensafe dict lint     --locale ru --base en [--severity high|all] [--limit N] [--json]
+tokensafe dict coverage [--base en]
+tokensafe dict show     --locale ru --keys landing.hero.title1,landing.nav.home
+tokensafe dict apply    --locale ru --patch patch.json [--dry-run]
+```
+
+`lint` reports only suspect keys — `identical` (untranslated), `missing` (silently falls back to
+English), `orphan`, `placeholder_mismatch`, `contains_english`, `glossary:<term>` (TokenSafe /
+OUMV / Sextant dropped), `length_ratio`, `duplicate`, `calque`. `apply` writes values back by
+splicing the original text at the parser's character spans, so Prettier wrapping, comments and
+key order stay byte-identical; it refuses a value whose placeholders do not match the base.
+
+Host delivery is automatic and host-independent:
+
+| Channel | Reaches |
+| :--- | :--- |
+| `smart_read_file` digest + reversible `#hash` | every MCP host that calls our server |
+| `run_helper(action='dict')` | every MCP host (no eighth tool, no extra schema tax) |
+| Rule 13 in `UNIFIED_TOKENSAFE_RULE` / `POINTER_RULE` | all installed global + project rule files (10 hosts) |
+| `TOKENSAFE_DIRECTIVES` session injection | Antigravity, Claude Code, ZCode, Kimi |
+| `skills/token-optimizer/SKILL.md` | skill-based installs |
+| MCP `initialize.instructions` (workspace brief) | all 9 MCP-connected hosts |
+| HTTP proxy `fold_catalog_results` | any host routed through `tokensafe proxy` (catches native `read_file`) |
+| `tokensafe mcp wrap` | any MCP host whose config is wrapped |
+
 ## 1. One-Command Install
 
 ```bash

@@ -303,6 +303,11 @@ class TestOumvEnforcementAndMonorepo(unittest.TestCase):
         self.assertIn("tokensafe dev", UNIFIED_TOKENSAFE_RULE)
         self.assertIn("tokensafe:oumv", POINTER_RULE)
         self.assertIn("backend/node", TOKENSAFE_DIRECTIVES)
+        # String catalogs: the rule that keeps i18n reviews from re-reading
+        # 18 whole files per locale must reach every instruction surface.
+        self.assertIn("String Catalogs", UNIFIED_TOKENSAFE_RULE)
+        self.assertIn("dict lint", UNIFIED_TOKENSAFE_RULE)
+        self.assertIn("String Catalogs", TOKENSAFE_DIRECTIVES)
 
 
 class TestFastApiDevRewrite(unittest.TestCase):

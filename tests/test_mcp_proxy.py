@@ -55,6 +55,61 @@ class TestMCPProxy(unittest.TestCase):
         compacted_text = compacted["result"]["content"][0]["text"]
         self.assertIn("folded by TokenSafe MCP Proxy", compacted_text)
 
+    def _catalog(self, n=60):
+        lines = ["export const demo = {"]
+        for i in range(n):
+            lines.append(f"  key{i}: 'Sentence number {i} with enough words to matter.',")
+        lines.append("}")
+        return "\n".join(lines)
+
+    def test_catalog_result_gets_digest_not_head_tail(self):
+        catalog = self._catalog()
+        folded, was_folded = fold_tool_text(catalog, tool_name="read_file")
+        self.assertTrue(was_folded)
+        # A digest, not the generic head/tail window: the middle is the payload.
+        self.assertIn("[TokenSafe Catalog Digest:", folded)
+        self.assertNotIn("folded by TokenSafe MCP Proxy", folded)
+        self.assertEqual(retrieve_block(folded), catalog)
+
+    def test_tools_list_filtered_only_for_tokensafe_server(self):
+        from unittest.mock import patch
+        tools = [{"name": n} for n in (
+            "smart_read_file", "scoped_search", "apply_edits", "repo_map",
+            "session_context", "oumv", "run_helper", "legacy_extra",
+        )]
+        resp = {"jsonrpc": "2.0", "id": 1, "result": {"tools": tools}}
+
+        with patch.dict(os.environ, {"TOKENSAFE_MCP_PROFILE": ""}, clear=False):
+            filtered = compact_mcp_response(resp, toolsafe_server=True)
+            names = {t["name"] for t in filtered["result"]["tools"]}
+            self.assertEqual(len(names), 7)
+            self.assertNotIn("legacy_extra", names)
+
+            # A third-party server's tool list must never be rewritten.
+            untouched = compact_mcp_response(resp, toolsafe_server=False)
+            self.assertEqual(untouched, resp)
+
+            with patch.dict(os.environ, {"TOKENSAFE_MCP_PROFILE": "lean"}, clear=False):
+                lean = compact_mcp_response(resp, toolsafe_server=True)
+                self.assertEqual({t["name"] for t in lean["result"]["tools"]},
+                                 {"smart_read_file", "scoped_search", "apply_edits", "repo_map", "oumv"})
+
+            with patch.dict(os.environ, {"TOKENSAFE_MCP_PROFILE": "full"}, clear=False):
+                full = compact_mcp_response(resp, toolsafe_server=True)
+                self.assertEqual(full, resp)
+
+    def test_profile_tool_lists_match_mcp_server(self):
+        from src import mcp_proxy, mcp_server
+        declared = {t["name"] for t in mcp_server.TOOLS}
+        self.assertEqual(mcp_proxy.DEFAULT_PROFILE_TOOLS, declared)
+        self.assertEqual(mcp_proxy.LEAN_PROFILE_TOOLS, set(mcp_server._LEAN_TOOL_NAMES))
+
+    def test_config_candidates_cover_all_supported_hosts(self):
+        from src import mcp_config_manager
+        names = " ".join(name for name, _path in mcp_config_manager.CONFIG_CANDIDATES).lower()
+        for host in ("antigravity", "zcode", "copilot", "kimi", "cline", "roo"):
+            self.assertIn(host, names)
+
     def test_mcp_config_manager_wrap_unwrap(self):
         cfg_file = os.path.join(self.test_dir, "test_mcp.json")
         initial = {

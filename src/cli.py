@@ -109,6 +109,7 @@ def _print_help():
     print("  stats / markdown / html        Savings analytics (terminal / .md report / dashboard)")
     print("  savings [--json]               Canonical totals + last event (cite these numbers, never guess)")
     print("  bench-oumv [--target go|react] [--tasks all] [--arms baseline,oumv] [--runs N] [--budget USD]   Measured agent benchmark")
+    print("  dict lint|coverage|show|apply String catalogs: suspect keys only, byte-preserving write-back")
     print("  status                         One-screen health check: hooks, weekly savings, tier, sync")
     print("  budget [--transcript=...]      Context Window Budget HUD & Context Quality Score (Grade S-F)")
     print("  compact <transcript.jsonl>     Fold conversation transcript into Consolidated State Ledger")
@@ -963,6 +964,58 @@ def main(argv: Optional[List[str]] = None):
         # advertise write methods the engine would refuse anyway.
         proc = subprocess.run(cmd, cwd=target_dir, env=oumv_policy.spawn_env())
         sys.exit(proc.returncode)
+
+    elif command in ("dict", "i18n"):
+        # Deterministic string-catalog audit: lint suspects only, write back
+        # without reformatting. Replaces "read 18 catalog files per locale".
+        from src import i18n_catalog as _dict
+
+        def _dflag(name: str, default: str = "") -> str:
+            for i, arg in enumerate(args):
+                if arg == name and i + 1 < len(args):
+                    return args[i + 1]
+                if arg.startswith(name + "="):
+                    return arg.split("=", 1)[1]
+            return default
+
+        sub = args[1] if len(args) > 1 and not args[1].startswith("-") else ""
+        if not sub or sub in ("help", "--help", "-h"):
+            print(
+                "\n  tokensafe dict lint --locale ru [--base en] [--severity high|all] [--limit N] [--json]"
+                "\n  tokensafe dict coverage [--base en] [--json]"
+                "\n  tokensafe dict show --locale ru --keys a.b,c.d [--json]"
+                "\n  tokensafe dict apply --locale ru --patch patch.json [--dry-run]"
+                "\n"
+                "\n  Lint lists only suspect keys — untranslated, missing, orphan, placeholder"
+                "\n  drift, English leakage, brand loss, length outliers, calque smells."
+                "\n  apply writes values back in place: formatting, comments and key order"
+                "\n  are preserved byte-for-byte. --root picks the project (default: cwd).\n"
+            )
+            return
+
+        root = _dflag("--root") or os.getcwd()
+        messages_dir = _dict.resolve_messages_dir(root)
+        if not messages_dir:
+            print(f"\n  no message catalog found under {root}\n  pass --root <project>\n")
+            sys.exit(1)
+        flags = {
+            "locale": _dflag("--locale") or _dflag("--l"),
+            "base": _dflag("--base", "en"),
+            "keys": _dflag("--keys"),
+            "patch": _dflag("--patch"),
+            "severity": _dflag("--severity", "all"),
+            "limit": _dflag("--limit", "0"),
+            "dry_run": "1" if "--dry-run" in args else _dflag("--dry-run"),
+        }
+        try:
+            text, payload = _dict.run_command(messages_dir, sub, flags)
+        except (ValueError, json.JSONDecodeError) as exc:
+            print(f"\n  dict {sub}: {exc}\n")
+            sys.exit(1)
+        if "--json" in args:
+            print(json.dumps(payload, indent=2, ensure_ascii=False))
+        else:
+            print(text)
 
     elif command in ("bench-oumv", "bench_oumv"):
         # Measured, agent-driven benchmark (DeepSeek by default): real oracle,
