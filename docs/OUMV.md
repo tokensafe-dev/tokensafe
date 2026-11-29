@@ -12,6 +12,7 @@ the recommended path and are not documented as a product surface.
 | Frontend | React 18/19 + Vite | JSON-RPC at `/__oumv/rpc` on the dev server (L0–L4, contracts, OCC edits) | `tokensafe dev` | **none** |
 | Frontend | Vue 3 + Vite | Same endpoint; DOM-level L0–L2 | `tokensafe dev` | **none** |
 | Frontend | Solid + Vite | Same endpoint; component discovery from the Solid dev-build owner tree | `tokensafe dev --framework solid` | **none** |
+| Frontend | Angular 20/21/22 + Vite (Analog) | Same endpoint; discovery from the dev build's `window.ng`, file/class ranges from a static `@Component` scanner (Angular CLI `ng serve` is out of scope) | `tokensafe dev --framework angular` | **none** |
 | Backend | Python / FastAPI | `mount_tokensafe(app)` via `uvicorn` import hook (detects FastAPI) | `tokensafe run-backend uvicorn ...` | **none** |
 | Backend | Python / Starlette | the same `mount_tokensafe(app)` detects a plain-ASGI host (duck-typed routes, `app.state` DB); `mount_tokensafe_starlette` stays as an explicit alias | `tokensafe run-backend uvicorn ...` | none in the project |
 | Backend | Python / Flask | `mount_tokensafe(app)` wraps `app.wsgi_app` (WSGI): `app.url_map` routes, verify through the Flask test client, Flask-SQLAlchemy engine adopted from `app.extensions` | explicit `mount_tokensafe(app)` in the app factory | none in the project |
@@ -25,7 +26,7 @@ the recommended path and are not documented as a product surface.
 | Backend | Spring Boot | single-file sidecar (`OumvSpring.java`), cached and SHA-256 pinned; `--app-url <running app>` makes `verify` dispatch and records L4 traces, `--db <jdbc-url>` adds read-only `oumv/query` (driver from the classpath) | `tokensafe inject` / `tokensafe run-backend` | **none** in the project |
 | Backend | Laravel / Symfony | single-file PHP sidecar (`oumv-php`), content-addressed; `--app-url` (or `OUMV_APP_URL`) enables the same dispatch and L4 traces, `--db <dsn>` adds read-only `oumv/query` over PDO | `tokensafe inject` / `tokensafe run-backend` | **none** in the project |
 
-Anything else (Angular, Rails, …) is explicitly unsupported: the routing brief
+Anything else (Svelte, Rails, …) is explicitly unsupported: the routing brief
 tells the agent to use `repo_map` / `scoped_search` / `smart_read_file` there instead of
 probing OUMV.
 
@@ -65,7 +66,7 @@ MCP server's `initialize.instructions` receive a short routing brief:
 
 ```
 [TokenSafe OUMV routing brief]
-- tools: tokensafe:oumv(action='status'|'observe'|'understand'|'verify'|'mutate'|'graph'|'index'|'preview'|'build', workspace_dir='<repo>') — wire 1.7.0; index/preview/build are honest-first (index works offline on the static graph, preview/build need a live runtime and say so otherwise).
+- tools: tokensafe:oumv(action='status'|'observe'|'understand'|'verify'|'mutate'|'graph'|'index'|'preview'|'build', workspace_dir='<repo>') — wire 1.8.0; index/preview/build are honest-first (index works offline on the static graph, preview/build need a live runtime and say so otherwise).
 - scope: per-root verdicts below; for any unlisted repo call tokensafe:oumv(action='status', workspace_dir='<repo>').
 - frontend react/react: OUMV live via `tokensafe dev` ... Call tokensafe:oumv(...)
 - backend fastapi/fastapi: OUMV auto-mounts via `tokensafe run-backend uvicorn ...`

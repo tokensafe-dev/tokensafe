@@ -535,7 +535,7 @@ class OUMVGateway:
             "frontend": fe or {
                 "status": "DISCONNECTED",
                 "framework": (stack_info.get("frontend") or {}).get("framework", "None"),
-                "tip": "Static AST analysis active. Run 'tokensafe dev' (zero repo footprint) for live Vite+React OUMV.",
+                "tip": "Static AST analysis active. Run 'tokensafe dev' (zero repo footprint) for live Vite OUMV.",
             },
             "backend": be or ({
                 "status": "UNSUPPORTED",

@@ -123,6 +123,49 @@ require (
         self.assertEqual(stack["frontend"]["adapter"], "tokensafe-ui/solid")
         self.assertEqual(stack["frontend"]["status"], "ready")
 
+    def test_detect_angular_project(self):
+        """Angular is ready only through the Vite/Analog dev server."""
+        pkg = {
+            "name": "angular-app",
+            "dependencies": {"@angular/core": "^22.3.0", "@angular/common": "^22.3.0"},
+            "devDependencies": {"vite": "^6.4.1", "@analogjs/vite-plugin-angular": "^3.0.0"},
+        }
+        with open(os.path.join(self.test_dir, "package.json"), "w", encoding="utf-8") as f:
+            json.dump(pkg, f)
+        stack = detect_project_stack(self.test_dir)
+        self.assertEqual(stack["frontend"]["framework"], "angular")
+        self.assertEqual(stack["frontend"]["provider"], "angular")
+        self.assertEqual(stack["frontend"]["adapter"], "tokensafe-ui/vite")
+        self.assertTrue(stack["frontend"]["oumv_supported"])
+        self.assertEqual(stack["frontend"]["status"], "ready")
+
+        # No Angular compiler on Vite: nothing can compile or expose window.ng,
+        # so the honest answer is "needs-vite" with the reason, never "ready".
+        pkg["devDependencies"].pop("@analogjs/vite-plugin-angular")
+        with open(os.path.join(self.test_dir, "package.json"), "w", encoding="utf-8") as f:
+            json.dump(pkg, f)
+        stack = detect_project_stack(self.test_dir)
+        self.assertFalse(stack["frontend"]["oumv_supported"])
+        self.assertEqual(stack["frontend"]["status"], "needs-vite")
+        self.assertIn("analogjs", stack["frontend"]["note"])
+
+    def test_zero_footprint_command_names_the_framework(self):
+        """`tokensafe dev` must not silently serve a non-React app with the React controller."""
+        from src.retrofit import resolve_zero_footprint_vite_command
+        with open(os.path.join(self.test_dir, "package.json"), "w", encoding="utf-8") as f:
+            json.dump({
+                "dependencies": {"@angular/core": "^22.3.0"},
+                "devDependencies": {"vite": "^6.4.1", "@analogjs/vite-plugin-angular": "^3.0.0"},
+            }, f)
+        command, _ = resolve_zero_footprint_vite_command(self.test_dir, port=5199)
+        self.assertIn("--framework=angular", command)
+        self.assertIn("--port=5199", command)
+
+        with open(os.path.join(self.test_dir, "package.json"), "w", encoding="utf-8") as f:
+            json.dump({"dependencies": {"solid-js": "^1.9.0"}, "devDependencies": {"vite": "^6.0.0"}}, f)
+        command, _ = resolve_zero_footprint_vite_command(self.test_dir)
+        self.assertIn("--framework=solid", command)
+
     def test_detect_starlette_project(self):
         """A plain Starlette app is OUMV-ready and names its own adapter."""
         with open(os.path.join(self.test_dir, "pyproject.toml"), "w", encoding="utf-8") as f:
@@ -174,6 +217,7 @@ dependencies = [
         adapter_ids = [a["id"] for a in catalog]
         self.assertIn("frontend/react", adapter_ids)
         self.assertIn("frontend/solid", adapter_ids)
+        self.assertIn("frontend/angular", adapter_ids)
         self.assertIn("backend/go", adapter_ids)
         self.assertIn("backend/fastapi", adapter_ids)
         self.assertIn("backend/aspnetcore", adapter_ids)

@@ -56,6 +56,19 @@ class TestOumvRoutingBrief(unittest.TestCase):
         self.assertIn("tokensafe dev --framework vue", brief)
         self.assertIn("tokensafe:oumv", brief)
 
+    def test_angular_brief_points_at_the_zero_footprint_dev_server(self):
+        self._write(
+            "package.json",
+            json.dumps({
+                "dependencies": {"@angular/core": "^22.3.0"},
+                "devDependencies": {"vite": "^6.4.1", "@analogjs/vite-plugin-angular": "^3.0.0"},
+            }),
+        )
+        brief = build_workspace_brief(self.tmp)
+        self.assertIn("frontend angular/angular", brief)
+        self.assertIn("tokensafe dev --framework angular", brief)
+        self.assertIn("tokensafe:oumv", brief)
+
     def test_node_brief_explains_how_to_mount(self):
         self._write("package.json", json.dumps({"dependencies": {"express": "^4.19.0"}}))
         brief = build_workspace_brief(self.tmp)

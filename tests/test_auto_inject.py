@@ -187,6 +187,30 @@ class TestAutoInject(unittest.TestCase):
         self.assertFalse(action["writes_repo"])
         self.assertEqual(action["run"], "tokensafe dev")
 
+    def test_plan_for_angular_is_zero_footprint_with_its_own_hint(self):
+        with open(os.path.join(self.tmp, "package.json"), "w", encoding="utf-8") as f:
+            json.dump({
+                "name": "app",
+                "dependencies": {"@angular/core": "^22.3.0"},
+                "devDependencies": {"vite": "^6.4.1", "@analogjs/vite-plugin-angular": "^3.0.0"},
+            }, f)
+
+        data = auto_inject.plan(self.tmp)
+        action = next(a for a in data["actions"] if a["kind"] == "frontend_zero_footprint")
+        self.assertFalse(action["writes_repo"])
+        self.assertEqual(action["run"], "tokensafe dev --framework angular")
+        # The install hint follows the detected adapter, not React.
+        self.assertEqual(action["install"], "npm install -D tokensafe-ui")
+
+    def test_plan_for_solid_names_the_framework(self):
+        with open(os.path.join(self.tmp, "package.json"), "w", encoding="utf-8") as f:
+            json.dump({"name": "app", "dependencies": {"solid-js": "^1.9.0"}, "devDependencies": {"vite": "^6.0.0"}}, f)
+
+        data = auto_inject.plan(self.tmp)
+        action = next(a for a in data["actions"] if a["kind"] == "frontend_zero_footprint")
+        self.assertEqual(action["run"], "tokensafe dev --framework solid")
+        self.assertIn("@tokensafe-ui/vite", action["install"])
+
     def test_python_autoload_writes_only_global_hook(self):
         with open(os.path.join(self.tmp, "main.py"), "w", encoding="utf-8") as f:
             f.write("from fastapi import FastAPI\napp = FastAPI()\n")

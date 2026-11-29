@@ -1508,14 +1508,20 @@ def plan(workspace: str) -> Dict[str, Any]:
     frontend = stack.get("frontend")
     is_next = bool(frontend and frontend.get("framework") == "nextjs")
     if frontend and not is_next:
+        provider = str(frontend.get("provider") or "")
+        framework = str(frontend.get("framework") or provider)
+        # The install hint belongs to the detected adapter, not to React: Vue,
+        # Solid and Angular each have their own catalog entry.
+        frontend_entry = catalog.get(f"frontend/{provider}") or {}
+        run = "tokensafe dev" if framework == "react" else f"tokensafe dev --framework {framework}"
         actions.append({
             "kind": "frontend_zero_footprint",
             "profile": "frontend",
-            "framework": f"{frontend.get('provider')}/{frontend.get('framework')}",
+            "framework": f"{provider}/{framework}",
             "writes_repo": False,
             "description": "served by `tokensafe dev` (inline Vite config, descriptor in ~/.tokensafe/runtimes)",
-            "run": "tokensafe dev",
-            "install": catalog.get("frontend/react", {}).get("technology", {}).get("package", {}).get("install"),
+            "run": run,
+            "install": frontend_entry.get("technology", {}).get("package", {}).get("install"),
         })
     if is_next:
         next_state = next_patch_state(workspace)
