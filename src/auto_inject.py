@@ -28,6 +28,7 @@ import subprocess
 from typing import Any, Dict, List, Optional, Tuple
 
 from src import oumv_policy
+from src.backend_release import BACKEND_RELEASE_TAG
 from src.retrofit import detect_project_stack, generate_config, get_adapters_catalog
 
 _PYHOOKS_DIRNAME = "pyhooks"
@@ -293,7 +294,7 @@ def go_patch_state(workspace: str) -> Dict[str, Any]:
 _GO_MODULE = "github.com/tokensafe-dev/tokensafe-backend/go"
 # Keep in step with the backend release tag (go/vX.Y.Z): injection must never
 # downgrade an adapter that is already newer than this pin.
-_GO_MODULE_VERSION = "v0.13.0"
+_GO_MODULE_VERSION = BACKEND_RELEASE_TAG
 
 
 def _version_tuple(tag: str):
@@ -1376,17 +1377,17 @@ def revert_dotnet_patch(workspace: str) -> Dict[str, Any]:
 # Pinned to the backend release: the sidecars are single files, so the cache is
 # content-addressed by SHA-256 and a clean machine downloads the exact bytes the
 # release was certified from. Bump both the tag and the hashes together.
-_SIDECAR_RELEASE_TAG = "v0.19.0"
+_SIDECAR_RELEASE_TAG = BACKEND_RELEASE_TAG
 _SIDECARS = {
     "spring": (
         "java/src/dev/tokensafe/oumv/OumvSpring.java",
         "OumvSpring.java",
-        "6319db688fe8bd85b792de9a91e680be7dbdd52924c125257f212957b5ed2618",
+        "7d228f3eedd4d401cbbef9b0722a9d215083f926ed1ef8e083c58456205595c4",
     ),
     "php": (
         "php/bin/oumv-php",
         "oumv-php",
-        "2bf24b8987dbbda364b3ab8d2c16e74650754cf4abc027bfa3f589b1d6e78b1b",
+        "7f2939cf909d91dbbe6cf92295e5db0141f8b3533127a7bbc59bfad3d388b8b3",
     ),
 }
 

@@ -1,0 +1,17 @@
+"""The backend release the engine ships against.
+
+Every place that names a backend artifact — the `go get` pin for the Go adapter,
+the `~/.tokensafe/sidecars` content hashes, and the brief that tells an agent how
+to activate a backend — reads this tag, so a release bumps one string instead of
+chasing literals that silently point at an older certified build.
+"""
+
+from __future__ import annotations
+
+# Backend tag (`vX.Y.Z`); the Go module resolves against the matching `go/vX.Y.Z`,
+# which the backend release workflow creates alongside it.
+BACKEND_RELEASE_TAG = "v0.20.0"
+
+# Wire version that tag speaks. Printed in briefs so an agent never mixes a
+# backend release with an older protocol line.
+BACKEND_WIRE_VERSION = "1.8.0"
