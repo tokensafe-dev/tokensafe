@@ -14,6 +14,8 @@ the recommended path and are not documented as a product surface.
 | Frontend | Solid + Vite | Same endpoint; component discovery from the Solid dev-build owner tree | `tokensafe dev --framework solid` | **none** |
 | Backend | Python / FastAPI | `mount_tokensafe(app)` via `uvicorn` import hook (detects FastAPI) | `tokensafe run-backend uvicorn ...` | **none** |
 | Backend | Python / Starlette | the same `mount_tokensafe(app)` detects a plain-ASGI host (duck-typed routes, `app.state` DB); `mount_tokensafe_starlette` stays as an explicit alias | `tokensafe run-backend uvicorn ...` | none in the project |
+| Backend | Python / Flask | `mount_tokensafe(app)` wraps `app.wsgi_app` (WSGI): `app.url_map` routes, verify through the Flask test client, Flask-SQLAlchemy engine adopted from `app.extensions` | explicit `mount_tokensafe(app)` in the app factory | none in the project |
+| Backend | Python / Django | `mount_tokensafe(application)` wraps the WSGI application: `get_resolver()` routes, verify through `django.test.Client`, SQLAlchemy engine passed explicitly | explicit `mount_tokensafe(...)` in `wsgi.py` | none in the project |
 | Backend | Go / Gin | `oumvgin.AutoMount(r)` | `tokensafe inject` | one line + one import (marker-delimited, revertible) **and** `go.mod`/`go.sum` dependency entries |
 | Backend | Go / Chi | `oumvchi.AutoMount(r)` | `tokensafe inject` | same |
 | Backend | Go / net/http | `stdhttp.NewServeMux(rt)` | generated project (`tokensafe create --template gin`) | adapter-owned mux |
@@ -23,7 +25,7 @@ the recommended path and are not documented as a product surface.
 | Backend | Spring Boot | single-file sidecar (`OumvSpring.java`), cached and SHA-256 pinned; `--app-url <running app>` makes `verify` dispatch and records L4 traces, `--db <jdbc-url>` adds read-only `oumv/query` (driver from the classpath) | `tokensafe inject` / `tokensafe run-backend` | **none** in the project |
 | Backend | Laravel / Symfony | single-file PHP sidecar (`oumv-php`), content-addressed; `--app-url` (or `OUMV_APP_URL`) enables the same dispatch and L4 traces, `--db <dsn>` adds read-only `oumv/query` over PDO | `tokensafe inject` / `tokensafe run-backend` | **none** in the project |
 
-Anything else (Django, Angular, Rails, …) is explicitly unsupported: the routing brief
+Anything else (Angular, Rails, …) is explicitly unsupported: the routing brief
 tells the agent to use `repo_map` / `scoped_search` / `smart_read_file` there instead of
 probing OUMV.
 

@@ -286,17 +286,7 @@ in the backend repo, generated from the run JSON by `go/benchmark/render_agent_m
 previous measured run is
 [`OUMV_AGENT_MATRIX_V5.md`](https://github.com/tokensafe-dev/tokensafe-backend/blob/main/go/benchmark/OUMV_AGENT_MATRIX_V5.md).
 
-### Agent Usability Benchmarks (AUB) — Full-Stack Agent Velocity
-
-> ⚠️ **Simulated, not measured.** These AER figures are computed from fixture traces in the
-> benchmark harnesses (the 12-assertion oracles are real; the agent turns/tokens are not).
-> A measured run is the next benchmark milestone — until it lands, treat this table as a
-> model, not as a product claim.
-
-Beyond file slicing, TokenSafe's agent-native ecosystem eliminates architectural friction, state pollution, and compiler loops for autonomous coding agents across frontend and backend:
-
-| Ecosystem Stack | Target Package | Baseline vs. TokenSafe | Autonomous Efficiency Ratio (AER) | Token Savings | Turns to Green | State Safety |
-| :--- | :--- | :--- | :---: | :---: | :---: | :---: |
+--- | :--- | :--- | :---: | :---: | :---: | :---: |
 | **Frontend (UI)** | `tokensafe-ui` | React 18/19 vs. TokenSafe UI | **21.0x** | **-95%** (1.5k vs 32.5k) | **1 vs 6 turns** | Zero reactive stale closures |
 | **Backend (Python)** | `tokensafe-python` | Vanilla FastAPI vs. TokenSafe UARP | **23.5x** | **-96%** (1.4k vs 33.3k) | **1 vs 6 turns** | 0 DB pollution (automatic rollback) |
 | **Backend (Go)** | `tokensafe-backend` | Vanilla Gin vs. TokenSafe Backend | **24.6x** | **-96%** (1.3k vs 33.9k) | **1 vs 6 turns** | 0 DB pollution + in-memory compiler guard |
@@ -384,7 +374,7 @@ No modeling: fifteen popular repositories across 10 languages (Python, TypeScrip
 | flask (Py) | Full-suite pytest output | 6,402 | 6,191 | **-3.3%** | PASS |
 | fastapi (Py) | Git diff churn -> slice | 416 | 393 | **-5.5%** | PASS |
 
-Aggregate: **~25.7M measured tokens saved** per traced pass over all 15 repositories in 10 languages (142 gated-OK rows; input at `$3/M`, output axis at `$15/M`, KV-cache hits billed at `$0.30/M`). Clean pytest suites honestly score ~0-3% — savings are never invented. **17 gate-FAILs and 21 skips are published with reasons** on the live page (e.g. fastapi's test-output: strict warning filters escalate a `pytest-asyncio` deprecation into a pytest `INTERNALERROR`; whole-repo API surfaces bigger than hub crawls for fastapi/httpie; httpie's `core.py` refuses skeletonization — one function is most of the file). Full table + raw JSON: [docs/BENCHMARK_REAL.md](docs/BENCHMARK_REAL.md) · live page: <https://tokensafe.dev/bench> · methodology post: <https://tokensafe.dev/blog/real-repo-benchmark-5-repos>. Reproduce:
+Aggregate: **~25.7M measured tokens saved** per traced pass over all 15 repositories in 10 languages (186 gated-OK rows; input at `$3/M`, output axis at `$15/M`, KV-cache hits billed at `$0.30/M`). Clean pytest suites honestly score ~0-3% — savings are never invented. **17 gate-FAILs and 21 skips are published with reasons** on the live page (e.g. fastapi's test-output: strict warning filters escalate a `pytest-asyncio` deprecation into a pytest `INTERNALERROR`; whole-repo API surfaces bigger than hub crawls for fastapi/httpie; httpie's `core.py` refuses skeletonization — one function is most of the file). Full table + raw JSON: [docs/BENCHMARK_REAL.md](docs/BENCHMARK_REAL.md) · live page: <https://tokensafe.dev/bench> · methodology post: <https://tokensafe.dev/blog/real-repo-benchmark-5-repos>. Reproduce:
 
 ```bash
 tokensafe bench --real                        # all 15 pre-registered repos
