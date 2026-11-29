@@ -56,6 +56,10 @@ class AgentConfig:
     tool_names: Sequence[str] = DEFAULT_TOOL_NAMES
     compact_prompt_intake: bool = False
     max_tool_result_chars: int = 24000
+    # Asked before a tool runs; False turns the call into a failed tool result.
+    # The ACP server uses it for client permission prompts, and keeping it on the
+    # config means the loop itself stays transport-agnostic.
+    permission_handler: Optional[Callable[[ToolCall], bool]] = None
 
 
 @dataclass
@@ -304,6 +308,20 @@ class AgentLoop:
                     f"arguments for '{call.name}'."
                 ),
             )
+        if self.config.permission_handler is not None:
+            try:
+                allowed = bool(self.config.permission_handler(call))
+            except Exception:
+                allowed = False
+            if not allowed:
+                return ToolResult(
+                    name=call.name,
+                    ok=False,
+                    text=(
+                        f"Tool call rejected: the client did not grant permission for '{call.name}'. "
+                        "The call was not executed; explain the refusal instead of retrying it unchanged."
+                    ),
+                )
         return dispatch_tool(call.name, call.arguments)
 
     def _compact_intake(self, prompt: str) -> str:

@@ -8,11 +8,17 @@ this adapter gives TokenSafe a native agent inside those editors without
 anyone building an editor.
 
 Scope of this server: sessions, prompts, streaming updates, tool call
-visibility and cancellation. Embedded context (text blocks) is accepted;
-images are rejected with an explanation because the loop has no vision path.
-There is no interactive permission prompt yet — tool calls run under the same
-guard as the MCP server (destructive commands and secret reads are refused),
-which is the documented v1 boundary.
+visibility, client permission prompts and cancellation. Embedded context (text
+blocks) is accepted; images are rejected with an explanation because the loop
+has no vision path.
+
+Permission prompts (ACP ``session/request_permission``) are a policy layer, not
+a sandbox: by default the write-capable tools (``apply_edits``, the OUMV write
+actions, ``run_helper(image)``) ask the editor, read-only tools proceed, and
+``TOKENSAFE_ACP_PERMISSIONS=all|off`` widens or removes the layer. ``allow_always``
+and ``reject_always`` are cached per session and tool name. Even without a
+prompt, tool calls still run under the same guard as the MCP server (destructive
+commands and secret reads are refused).
 """
 
 from __future__ import annotations
@@ -21,17 +27,46 @@ import json
 import os
 import sys
 import threading
+import time
 import uuid
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, IO, List, Optional
+from typing import Any, Callable, Dict, IO, List, Optional, Set
 
 from src.agent.loop import DEFAULT_SYSTEM_PROMPT, AgentConfig, AgentLoop, RunResult
-from src.agent.providers import Provider, ProviderError, resolve_provider
+from src.agent.providers import Provider, ProviderError, ToolCall, resolve_provider
+from src.agent.tools import tool_kind
 
 PROTOCOL_VERSION = 1
 SERVER_NAME = "tokensafe-agent"
 
 _STOP_REASONS = {"end_turn", "max_tokens", "max_turn_requests", "refusal", "cancelled"}
+
+_PERMISSION_POLICIES = frozenset({"off", "writes", "all"})
+
+# ACP §session/request_permission option set. The agent decides which tools ask;
+# the client decides the answer, and "always" answers are cached per session.
+_PERMISSION_OPTIONS = [
+    {"optionId": "allow_once", "name": "Allow once", "kind": "allow_once"},
+    {"optionId": "allow_always", "name": "Always allow this tool in this session", "kind": "allow_always"},
+    {"optionId": "reject_once", "name": "Reject once", "kind": "reject_once"},
+    {"optionId": "reject_always", "name": "Always reject this tool in this session", "kind": "reject_always"},
+]
+
+_OUMV_WRITE_ACTIONS = frozenset({"mutate", "preview", "verify", "build"})
+_RUN_HELPER_WRITE_ACTIONS = frozenset({"image"})
+
+
+def _requires_permission(name: str, arguments: Any) -> bool:
+    """Tools whose default policy is "ask first": they write files or state."""
+    if name == "apply_edits":
+        return True
+    if isinstance(arguments, dict):
+        action = str(arguments.get("action") or "").strip().lower()
+        if name == "oumv" and action in _OUMV_WRITE_ACTIONS:
+            return True
+        if name == "run_helper" and action in _RUN_HELPER_WRITE_ACTIONS:
+            return True
+    return False
 
 
 def _map_stop(reason: str) -> str:
@@ -50,6 +85,15 @@ class _Session:
     root: str
     loop: AgentLoop
     cancel: threading.Event = field(default_factory=threading.Event)
+    # Per-session "always" answers, keyed by tool name; a prompt is not repeated.
+    allow_always: Set[str] = field(default_factory=set)
+    reject_always: Set[str] = field(default_factory=set)
+
+
+@dataclass
+class _PendingPermission:
+    event: threading.Event = field(default_factory=threading.Event)
+    option_id: str = ""
 
 
 class AcpServer:
@@ -65,6 +109,8 @@ class AcpServer:
         writer: IO[str],
         provider_factory: Optional[Callable[[str, str], Provider]] = None,
         client_name: str = "",
+        permission_policy: str = "writes",
+        permission_timeout: float = 300.0,
     ):
         self._reader = reader
         self._writer = writer
@@ -73,6 +119,12 @@ class AcpServer:
         self._workers: List[threading.Thread] = []
         self._provider_factory = provider_factory or _default_provider
         self._client_name = client_name
+        policy = str(permission_policy or "writes").strip().lower()
+        self._permission_policy = policy if policy in _PERMISSION_POLICIES else "writes"
+        self._permission_timeout = max(0.0, float(permission_timeout))
+        self._pending: Dict[str, _PendingPermission] = {}
+        self._pending_lock = threading.Lock()
+        self._request_seq = 0
 
     # -- io ----------------------------------------------------------------
 
@@ -119,7 +171,10 @@ class AcpServer:
     def handle(self, message: Dict[str, Any]) -> None:
         method = message.get("method")
         if not isinstance(method, str):
-            return  # client responses to agent requests are not used yet
+            # A client response to an agent request (session/request_permission).
+            if message.get("id") is not None and ("result" in message or "error" in message):
+                self._resolve_client_response(message)
+            return
         request_id = message.get("id")
         params = message.get("params") if isinstance(message.get("params"), dict) else {}
 
@@ -151,6 +206,70 @@ class AcpServer:
         # Client notifications we do not model (fs/terminal capability updates)
         # are ignored rather than answered: notifications must never get a reply.
 
+    # -- permission prompts ------------------------------------------------
+
+    def _resolve_client_response(self, message: Dict[str, Any]) -> None:
+        request_id = str(message.get("id"))
+        with self._pending_lock:
+            pending = self._pending.pop(request_id, None)
+        if pending is None:
+            return
+        option_id = ""
+        result = message.get("result")
+        if isinstance(result, dict):
+            outcome = result.get("outcome")
+            if isinstance(outcome, dict) and outcome.get("outcome") == "selected":
+                option_id = str(outcome.get("optionId") or "")
+        pending.option_id = option_id
+        pending.event.set()
+
+    def _request_permission(self, session: _Session, call: ToolCall) -> bool:
+        """Ask the editor before a write-capable tool runs; block the worker."""
+        if self._permission_policy == "off":
+            return True
+        if self._permission_policy != "all" and not _requires_permission(call.name, call.arguments):
+            return True
+        if call.name in session.reject_always:
+            return False
+        if call.name in session.allow_always:
+            return True
+
+        with self._pending_lock:
+            self._request_seq += 1
+            request_id = f"perm-{session.session_id}-{self._request_seq}"
+            pending = _PendingPermission()
+            self._pending[request_id] = pending
+        self._write(
+            {
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "method": "session/request_permission",
+                "params": {
+                    "sessionId": session.session_id,
+                    "toolCall": {
+                        "toolCallId": call.id,
+                        "title": _tool_title(call.name, call.arguments),
+                        "kind": tool_kind(call.name),
+                        "status": "pending",
+                        "rawInput": call.arguments,
+                    },
+                    "options": _PERMISSION_OPTIONS,
+                },
+            }
+        )
+
+        deadline = time.time() + self._permission_timeout
+        while not pending.event.wait(0.05):
+            if session.cancel.is_set() or time.time() >= deadline:
+                with self._pending_lock:
+                    self._pending.pop(request_id, None)
+                return False
+        if pending.option_id == "allow_always":
+            session.allow_always.add(call.name)
+        elif pending.option_id == "reject_always":
+            session.reject_always.add(call.name)
+        return pending.option_id.startswith("allow")
+
     # -- methods -----------------------------------------------------------
 
     def _initialize(self, params: Dict[str, Any]) -> Dict[str, Any]:
@@ -174,12 +293,16 @@ class AcpServer:
         root = os.path.realpath(cwd) if cwd and os.path.isdir(cwd) else os.path.realpath(os.getcwd())
         session_id = f"acp-{uuid.uuid4().hex[:12]}"
         provider = self._provider_factory(root, session_id)
+        # The loop asks this before a write-capable tool runs; the session object
+        # is created first because the callback needs its allow/reject cache.
+        session = _Session(session_id=session_id, root=root, loop=None)  # type: ignore[arg-type]
         config = AgentConfig(
             system_prompt=(
                 DEFAULT_SYSTEM_PROMPT
                 + f"\n\nActive workspace: {root}\n"
                 + "All paths are resolved against this root. Absolute paths outside it are refused."
-            )
+            ),
+            permission_handler=lambda call: self._request_permission(session, call),
         )
         loop = AgentLoop(
             root=root,
@@ -188,7 +311,8 @@ class AcpServer:
             config=config,
             event_sink=lambda event: self._forward_update(session_id, event),
         )
-        self._sessions[session_id] = _Session(session_id=session_id, root=root, loop=loop)
+        session.loop = loop
+        self._sessions[session_id] = session
         return {"sessionId": session_id}
 
     def _start_prompt(self, request_id: Any, params: Dict[str, Any]) -> None:
@@ -316,7 +440,9 @@ def _version() -> str:
 
 
 def run_acp_server(provider_factory: Optional[Callable[[str, str], Provider]] = None) -> None:
-    server = AcpServer(sys.stdin, sys.stdout, provider_factory=provider_factory)
+    # Editors expect the prompt; headless harnesses set off|all explicitly.
+    policy = os.environ.get("TOKENSAFE_ACP_PERMISSIONS", "writes")
+    server = AcpServer(sys.stdin, sys.stdout, provider_factory=provider_factory, permission_policy=policy)
     server.serve()
 
 

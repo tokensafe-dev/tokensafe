@@ -41,14 +41,16 @@ class SlowProvider:
 
 
 class AcpHarness:
-    def __init__(self, provider):
+    def __init__(self, provider, **server_kwargs):
         self.out = io.StringIO()
         self.server = AcpServer(
             reader=io.StringIO(""),
             writer=self.out,
             provider_factory=lambda root, sid: provider,
+            **server_kwargs,
         )
         self._id = 0
+        self._answered = set()
 
     def send(self, method, params=None, notify=False):
         message = {"jsonrpc": "2.0", "method": method, "params": params or {}}
@@ -66,6 +68,42 @@ class AcpHarness:
             if message.get("id") == request_id and ("result" in message or "error" in message):
                 return message
         return None
+
+    def wait_for(self, predicate, timeout=3.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            for message in self.messages():
+                if predicate(message):
+                    return message
+            time.sleep(0.01)
+        raise AssertionError("timed out waiting for a message")
+
+    def permission_request(self, timeout=3.0):
+        return self.wait_for(
+            lambda m: m.get("method") == "session/request_permission" and m.get("id") not in self._answered,
+            timeout,
+        )
+
+    def answer_permission(self, request_id, option_id):
+        self._answered.add(request_id)
+        self.server.handle(
+            {
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "result": {"outcome": {"outcome": "selected", "optionId": option_id}},
+            }
+        )
+
+    def tool_updates(self):
+        return [
+            message["params"]["update"]
+            for message in self.messages()
+            if message.get("method") == "session/update"
+            and message["params"]["update"]["sessionUpdate"] == "tool_call_update"
+        ]
+
+    def prompt(self, session_id, text):
+        return self.send("session/prompt", {"sessionId": session_id, "prompt": [{"type": "text", "text": text}]})
 
 
 class TestAcpServer(unittest.TestCase):
@@ -162,6 +200,124 @@ class TestAcpServer(unittest.TestCase):
             if m.get("method") == "session/update"
         ]
         self.assertTrue(any("not supported" in chunk for chunk in chunks))
+
+    def _session(self, harness):
+        return harness.response(harness.send("session/new", {"cwd": self.root}))["result"]["sessionId"]
+
+    def test_write_tool_asks_for_permission_and_a_rejection_is_reported(self):
+        provider = ScriptedProvider([
+            [StreamEvent("tool_call", tool_call=ToolCall(
+                "c1",
+                "apply_edits",
+                {"path": "app.py", "hunks": [{"target": "NEEDLE_ACP", "replacement": "CHANGED"}]},
+            )),
+             StreamEvent("done", stop_reason="tool_calls")],
+            [StreamEvent("text", text="the edit was refused"), StreamEvent("done", stop_reason="end_turn")],
+        ])
+        harness = AcpHarness(provider)
+        session_id = self._session(harness)
+        harness.prompt(session_id, "edit the file")
+        request = harness.permission_request()
+        params = request["params"]
+        self.assertEqual(params["sessionId"], session_id)
+        self.assertEqual(params["toolCall"]["toolCallId"], "c1")
+        self.assertEqual(params["toolCall"]["kind"], "edit")
+        self.assertEqual(
+            [option["kind"] for option in params["options"]],
+            ["allow_once", "allow_always", "reject_once", "reject_always"],
+        )
+        harness.answer_permission(request["id"], "reject_once")
+        harness.server.wait_idle(5)
+        updates = harness.tool_updates()
+        self.assertEqual([update["status"] for update in updates], ["failed"])
+        self.assertIn("did not grant permission", updates[0]["content"][0]["content"]["text"])
+        with open(os.path.join(self.root, "app.py"), encoding="utf-8") as handle:
+            self.assertIn("NEEDLE_ACP", handle.read())
+
+    def test_read_only_tool_does_not_ask(self):
+        provider = ScriptedProvider([
+            [StreamEvent("tool_call", tool_call=ToolCall("c1", "scoped_search", {"query": "NEEDLE_ACP"})),
+             StreamEvent("done", stop_reason="tool_calls")],
+            [StreamEvent("text", text="found"), StreamEvent("done", stop_reason="end_turn")],
+        ])
+        harness = AcpHarness(provider)
+        session_id = self._session(harness)
+        harness.prompt(session_id, "find NEEDLE_ACP")
+        harness.server.wait_idle(10)
+        self.assertEqual(
+            [message for message in harness.messages() if message.get("method") == "session/request_permission"],
+            [],
+        )
+        self.assertEqual([update["status"] for update in harness.tool_updates()], ["completed"])
+
+    def test_allow_always_is_remembered_across_calls_and_turns(self):
+        provider = ScriptedProvider([
+            [StreamEvent("tool_call", tool_call=ToolCall("c1", "scoped_search", {"query": "a"})),
+             StreamEvent("tool_call", tool_call=ToolCall("c2", "scoped_search", {"query": "b"})),
+             StreamEvent("done", stop_reason="tool_calls")],
+            [StreamEvent("tool_call", tool_call=ToolCall("c3", "scoped_search", {"query": "c"})),
+             StreamEvent("done", stop_reason="tool_calls")],
+            [StreamEvent("text", text="done"), StreamEvent("done", stop_reason="end_turn")],
+        ])
+        harness = AcpHarness(provider, permission_policy="all")
+        session_id = self._session(harness)
+        harness.prompt(session_id, "search three times")
+        request = harness.permission_request()
+        harness.answer_permission(request["id"], "allow_always")
+        harness.server.wait_idle(10)
+        requests = [message for message in harness.messages() if message.get("method") == "session/request_permission"]
+        self.assertEqual(len(requests), 1)
+        self.assertEqual([update["status"] for update in harness.tool_updates()], ["completed", "completed", "completed"])
+
+    def test_reject_always_denies_later_calls_without_asking(self):
+        provider = ScriptedProvider([
+            [StreamEvent("tool_call", tool_call=ToolCall("c1", "scoped_search", {"query": "a"})),
+             StreamEvent("tool_call", tool_call=ToolCall("c2", "scoped_search", {"query": "b"})),
+             StreamEvent("done", stop_reason="tool_calls")],
+            [StreamEvent("text", text="refused both"), StreamEvent("done", stop_reason="end_turn")],
+        ])
+        harness = AcpHarness(provider, permission_policy="all")
+        session_id = self._session(harness)
+        harness.prompt(session_id, "search twice")
+        request = harness.permission_request()
+        harness.answer_permission(request["id"], "reject_always")
+        harness.server.wait_idle(10)
+        requests = [message for message in harness.messages() if message.get("method") == "session/request_permission"]
+        self.assertEqual(len(requests), 1)
+        updates = harness.tool_updates()
+        self.assertEqual([update["status"] for update in updates], ["failed", "failed"])
+        for update in updates:
+            self.assertIn("did not grant permission", update["content"][0]["content"]["text"])
+
+    def test_permission_timeout_denies_the_call(self):
+        provider = ScriptedProvider([
+            [StreamEvent("tool_call", tool_call=ToolCall("c1", "scoped_search", {"query": "a"})),
+             StreamEvent("done", stop_reason="tool_calls")],
+            [StreamEvent("text", text="gave up"), StreamEvent("done", stop_reason="end_turn")],
+        ])
+        harness = AcpHarness(provider, permission_policy="all", permission_timeout=0.2)
+        session_id = self._session(harness)
+        harness.prompt(session_id, "search")
+        harness.server.wait_idle(5)
+        updates = harness.tool_updates()
+        self.assertEqual([update["status"] for update in updates], ["failed"])
+        self.assertIn("did not grant permission", updates[0]["content"][0]["content"]["text"])
+
+    def test_cancel_during_permission_denies_the_call(self):
+        provider = ScriptedProvider([
+            [StreamEvent("tool_call", tool_call=ToolCall("c1", "scoped_search", {"query": "a"})),
+             StreamEvent("done", stop_reason="tool_calls")],
+            [StreamEvent("text", text="stopped"), StreamEvent("done", stop_reason="end_turn")],
+        ])
+        harness = AcpHarness(provider, permission_policy="all", permission_timeout=30)
+        session_id = self._session(harness)
+        harness.prompt(session_id, "search")
+        harness.permission_request()
+        harness.send("session/cancel", {"sessionId": session_id}, notify=True)
+        harness.server.wait_idle(5)
+        updates = harness.tool_updates()
+        self.assertEqual([update["status"] for update in updates], ["failed"])
+        self.assertIn("did not grant permission", updates[0]["content"][0]["content"]["text"])
 
     def test_unknown_method_is_an_error(self):
         harness = AcpHarness(ScriptedProvider([]))
