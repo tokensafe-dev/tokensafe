@@ -28,6 +28,8 @@ import glob
 import hashlib
 import json
 import os
+
+from src import angular_cli
 import re
 import shutil
 import subprocess
@@ -2191,6 +2193,27 @@ def plan(workspace: str) -> Dict[str, Any]:
                     }
                 actions.append(action)
                 continue
+            if framework in ("angular", "angular-cli"):
+                app_root = _app_root(workspace, root)
+                angular_state = angular_cli.patch_state(app_root)
+                if angular_state.get("projects"):
+                    actions.append({
+                        "kind": "angular_cli_builder",
+                        "profile": "frontend",
+                        "app": root,
+                        "framework": "angular",
+                        "writes_repo": True,
+                        "already_patched": angular_state["patched"],
+                        "projects": angular_state["projects"],
+                        "installed": angular_state.get("installed"),
+                        "install": angular_cli.INSTALL_COMMAND,
+                        "run": "ng serve",
+                        "description": (
+                            "points projects.*.architect.serve.builder at "
+                            f"{angular_cli.BUILDER_ID}; no source file is touched and --revert restores the previous builder"
+                        ),
+                    })
+                    continue
             if not app["supported"]:
                 reason = app["reason"] or f"no OUMV adapter for {framework} yet"
                 actions.append({
@@ -2388,6 +2411,16 @@ def apply(workspace: str, dry_run: bool = False, include_go: bool = True) -> Dic
                     "app": root,
                     **apply_next_patch(workspace, dry_run=dry_run, root=root),
                 })
+            elif framework in ("angular", "angular-cli"):
+                app_root = _app_root(workspace, root)
+                if angular_cli.patch_state(app_root).get("projects"):
+                    results["actions"].append({
+                        "kind": "angular_cli_builder",
+                        "profile": "frontend",
+                        "app": root,
+                        **angular_cli.apply(workspace, app_root, dry_run=dry_run),
+                    })
+                    continue
             elif not app["supported"]:
                 results["actions"].append({
                     "kind": "frontend_unsupported",
@@ -2555,4 +2588,5 @@ def revert(workspace: str) -> Dict[str, Any]:
                 results[kind] = _revert_manifest(workspace, kind, manifest)
 
     results["config"] = revert_config(workspace)
+    results["angular_cli_builder"] = angular_cli.revert_all(workspace)
     return results
