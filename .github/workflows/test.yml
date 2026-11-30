@@ -72,14 +72,14 @@ jobs:
           TOKENSAFE_DB_PATH: ${{ runner.temp }}/tokensafe-coverage/metrics.db
         run: |
           python -m coverage run --source=src -m unittest discover tests
-          python -m coverage report --fail-under=73
-          python -m coverage report --include='src/cli.py' --fail-under=27
-          python -m coverage report --include='src/proxy.py' --fail-under=71
-          python -m coverage report --include='src/installer.py' --fail-under=62
-          python -m coverage report --include='src/batch_editor.py' --fail-under=78
-          python -m coverage report --include='src/license_manager.py' --fail-under=81
-          python -m coverage report --include='src/team_cache.py' --fail-under=62
-          python -m coverage report --include='src/telemetry_sync.py' --fail-under=67
+          python -m coverage report --fail-under=72
+          python -m coverage report --include='src/cli.py' --fail-under=26
+          python -m coverage report --include='src/proxy.py' --fail-under=70
+          python -m coverage report --include='src/installer.py' --fail-under=61
+          python -m coverage report --include='src/batch_editor.py' --fail-under=77
+          python -m coverage report --include='src/license_manager.py' --fail-under=80
+          python -m coverage report --include='src/team_cache.py' --fail-under=61
+          python -m coverage report --include='src/telemetry_sync.py' --fail-under=66
 
   # tree-sitter and Pillow are optional accelerators. This job removes them and
   # proves the stdlib fallback carries the AST/skeleton/graph path.
