@@ -17,7 +17,7 @@ import sys
 import re
 import json
 import time
-from typing import Dict, Any, Optional, Tuple
+from typing import Dict, Any, List, Optional, Tuple
 
 from src.tokenizer import count_tokens
 
@@ -431,6 +431,141 @@ def guard_write(file_path: str, content: str, append: bool = False, agent: str =
     )
 
 
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name, str(default)))
+    except (TypeError, ValueError):
+        return default
+
+
+def _edit_replacements(tool_input: Dict[str, Any]) -> List[str]:
+    """Collects the replacement text of Edit-like payloads (Edit/MultiEdit/
+    apply_edits/apply_patch-normalized shapes)."""
+    keys = ("new_string", "new_text", "replacement", "new_content", "content", "Content")
+    reps: List[str] = []
+
+    def _take(obj: Dict[str, Any]) -> None:
+        for key in keys:
+            val = obj.get(key)
+            if isinstance(val, str) and val:
+                reps.append(val)
+                return
+
+    _take(tool_input)
+    items = tool_input.get("edits")
+    if isinstance(items, list):
+        for item in items:
+            if isinstance(item, dict):
+                _take(item)
+    return reps
+
+
+def guard_edit_rewrite(
+    file_path: str,
+    tool_input: Dict[str, Any],
+    agent: str = "",
+    session_id: str = "",
+    transcript_path: str = "",
+) -> Dict[str, Any]:
+    """Edit-path twin of guard_write: an Edit that re-emits most of an existing
+    file costs the same output tokens as a wholesale Write, so it earns the same
+    ask. Only asks; never denies. Kill switch: TOKENSAFE_EDIT_REWRITE_GUARD=0."""
+    result = {"decision": "allow", "reason": "", "saved_tokens": 0}
+    if os.environ.get("TOKENSAFE_EDIT_REWRITE_GUARD", "1").strip().lower() in ("0", "false", "no"):
+        return result
+    if not file_path or not os.path.isfile(file_path):
+        return result
+    replacements = _edit_replacements(tool_input)
+    if not replacements:
+        return result
+    try:
+        with open(file_path, "r", encoding="utf-8", errors="replace") as f:
+            existing_text = f.read()
+    except Exception:
+        return result
+    existing_lines = existing_text.splitlines()
+    if len(existing_lines) < _env_int("TOKENSAFE_EDIT_REWRITE_MIN_LINES", 40):
+        return result
+
+    replacement = "\n".join(replacements)
+    replacement_tokens = max(1, count_tokens(replacement))
+    file_tokens = max(1, count_tokens(existing_text))
+    ratio = replacement_tokens / file_tokens
+    if ratio < float(os.environ.get("TOKENSAFE_EDIT_REWRITE_RATIO", "0.6")):
+        return result
+
+    tracker = _get_tracker()
+    if tracker:
+        try:
+            tracker.record_event(
+                session_id=session_id or f"hook_{agent}",
+                event_type="OUTPUT_GUARD",
+                original_tokens=replacement_tokens,
+                optimized_tokens=max(1, replacement_tokens // 4),
+                details={
+                    "agent": agent,
+                    "target_file": os.path.basename(file_path),
+                    "existing_lines": len(existing_lines),
+                    "ratio": round(ratio, 2),
+                    "decision": "ask_edit_rewrite",
+                    "model": resolve_event_model(transcript_path, session_id),
+                },
+            )
+        except Exception:
+            pass
+    return {
+        "decision": "ask",
+        "reason": (
+            f"TokenSafe Output Guard: this Edit re-emits ~{ratio:.0%} of '{os.path.basename(file_path)}' "
+            f"({replacement_tokens} vs {file_tokens} tokens). Prefer apply_edits with narrow hunks "
+            f"(target + replacement); use a true rewrite only when the file really changes wholesale."
+        ),
+        "saved_tokens": max(0, replacement_tokens - max(1, replacement_tokens // 4)),
+    }
+
+
+def guard_batch_payload(
+    tool_input: Dict[str, Any],
+    agent: str = "",
+    session_id: str = "",
+    transcript_path: str = "",
+) -> Dict[str, Any]:
+    """PreToolUse cap for apply_edits/apply_patch payloads (defense in depth:
+    batch_editor enforces the same limits at execution time)."""
+    result = {"decision": "allow", "reason": ""}
+    max_chars = _env_int("TOKENSAFE_MAX_BATCH_CHARS", 600_000)
+    max_replacement = _env_int("TOKENSAFE_MAX_REPLACEMENT_CHARS", 200_000)
+    max_hunks = _env_int("TOKENSAFE_MAX_HUNKS_PER_FILE", 200)
+
+    patch = tool_input.get("patch") or tool_input.get("input")
+    if isinstance(patch, str) and len(patch) > max_chars:
+        return {"decision": "deny", "reason": f"TokenSafe Output Guard: patch payload is {len(patch):,} chars (cap {max_chars:,})."}
+
+    items = tool_input.get("edits")
+    if not isinstance(items, list):
+        return result
+    total = 0
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        path = str(item.get("path") or "?")
+        create = item.get("create")
+        if isinstance(create, str):
+            if len(create) > max_replacement:
+                return {"decision": "deny", "reason": f"TokenSafe Output Guard: 'create' for {path} is {len(create):,} chars (cap {max_replacement:,})."}
+            total += len(create)
+        hunks = item.get("hunks")
+        if isinstance(hunks, list):
+            if len(hunks) > max_hunks:
+                return {"decision": "deny", "reason": f"TokenSafe Output Guard: {len(hunks)} hunks for {path} (cap {max_hunks})."}
+            for hunk in hunks:
+                if isinstance(hunk, dict):
+                    total += len(str(hunk.get("target") or "")) + len(str(hunk.get("replacement") or ""))
+        if total > max_chars:
+            return {"decision": "deny", "reason": f"TokenSafe Output Guard: batch payload exceeds {max_chars:,} chars."}
+    return result
+
+
 _CODE_EXTS = {
     ".py", ".ts", ".tsx", ".js", ".jsx", ".go", ".rs", ".java", ".kt", ".swift",
     ".c", ".cpp", ".h", ".hpp", ".cs", ".rb", ".php", ".vue", ".svelte",
@@ -448,6 +583,11 @@ def canonical_tool_name(name: str) -> str:
         return "edit"
     if t in ("Read", "read_file", "view_file", "view_file_outline"):
         return "read"
+    if t.lower() in (
+        "apply_edits", "tokensafe:apply_edits", "mcp__tokensafe__apply_edits",
+        "apply_patch", "applypatch",
+    ):
+        return "batch_edit"
     return t.lower()
 
 
@@ -691,6 +831,9 @@ def evaluate_cc_pre_tool_use(payload: Dict[str, Any], agent: str) -> Dict[str, A
                     )
         except Exception:
             pass
+        rewrite = guard_edit_rewrite(file_path, tool_input, agent, session_id, transcript_path=tp)
+        if rewrite["decision"] == "ask":
+            return _cc_decision("ask", rewrite["reason"])
         # Advisory only, and only for hosts whose PreToolUse schema documents
         # additionalContext (Claude Code): omitting permissionDecision keeps the
         # normal permission flow, while returning "allow" used to auto-approve edits.
@@ -704,6 +847,12 @@ def evaluate_cc_pre_tool_use(payload: Dict[str, Any], agent: str) -> Dict[str, A
                         "additionalContext": note,
                     }
                 }
+        return {}
+
+    if canon == "batch_edit":
+        verdict = guard_batch_payload(tool_input, agent, session_id, transcript_path=tp)
+        if verdict["decision"] == "deny":
+            return _cc_decision("deny", verdict["reason"])
         return {}
 
     if canon == "read":

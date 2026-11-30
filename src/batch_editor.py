@@ -38,6 +38,10 @@ from src.format_parsers.ansi import strip_ansi
 
 MAX_BATCH_FILES = 50
 MAX_VERIFY_OUTPUT_CHARS = 4000
+# Payload caps: a single call that re-emits libraries is a rewrite in disguise.
+MAX_REPLACEMENT_CHARS = int(os.environ.get("TOKENSAFE_MAX_REPLACEMENT_CHARS", "200000") or 200000)
+MAX_HUNKS_PER_FILE = int(os.environ.get("TOKENSAFE_MAX_HUNKS_PER_FILE", "200") or 200)
+MAX_BATCH_CHARS = int(os.environ.get("TOKENSAFE_MAX_BATCH_CHARS", "600000") or 600000)
 
 _VERIFY_SIMPLE_RUNNERS = frozenset({
     "pytest", "py.test", "ruff", "mypy", "pyright", "flake8", "tox", "nox",
@@ -555,6 +559,8 @@ def execute_batch_edits(
     # Pre-validation & secret check
     prepared_files: Dict[str, Dict[str, Any]] = {}
     failed_files: List[Dict[str, Any]] = []
+    warnings: List[Dict[str, str]] = []
+    total_payload_chars = 0
 
     for item in edits:
         if not isinstance(item, dict):
@@ -603,6 +609,24 @@ def execute_batch_edits(
         create_content = item.get("create")
         overwrite = bool(item.get("overwrite"))
         hunks = item.get("hunks") or []
+        item_path = str(item.get("path") or "?")
+
+        if isinstance(create_content, str) and len(create_content) > MAX_REPLACEMENT_CHARS:
+            failed_files.append({
+                "path": item_path,
+                "error": f"'create' content is {len(create_content):,} chars (cap {MAX_REPLACEMENT_CHARS:,}). Send hunks or split the file.",
+            })
+            continue
+        if isinstance(hunks, list) and len(hunks) > MAX_HUNKS_PER_FILE:
+            failed_files.append({
+                "path": item_path,
+                "error": f"{len(hunks)} hunks in one file (cap {MAX_HUNKS_PER_FILE}). Split into smaller calls.",
+            })
+            continue
+        total_payload_chars += (
+            len(create_content) if isinstance(create_content, str)
+            else sum(len(str(h.get("target") or "")) + len(str(h.get("replacement") or "")) for h in hunks if isinstance(h, dict))
+        )
 
         if create_content is not None:
             # Creation mode
@@ -623,6 +647,25 @@ def execute_batch_edits(
             if os.path.exists(abs_path) and not overwrite:
                 failed_files.append({"path": rel_path, "error": f"File '{rel_path}' already exists. Set 'overwrite: true' to overwrite."})
                 continue
+
+            if os.path.exists(abs_path) and overwrite and os.environ.get("TOKENSAFE_CREATE_OVERWRITE_GUARD", "1").strip().lower() not in ("0", "false", "no"):
+                try:
+                    with open(abs_path, "rb") as bf:
+                        existing_text = bf.read().decode("utf-8")
+                    existing_lines = existing_text.splitlines()
+                    if len(existing_lines) >= 40:
+                        ratio = difflib.SequenceMatcher(None, existing_text, create_content).quick_ratio()
+                        if ratio >= 0.6:
+                            failed_files.append({
+                                "path": rel_path,
+                                "error": (
+                                    f"TokenSafe Output Guard: 'create'+overwrite re-emits ~{ratio:.0%} of "
+                                    f"'{rel_path}' ({len(existing_lines)} lines). Send hunks instead of the whole file."
+                                ),
+                            })
+                            continue
+                except (OSError, UnicodeDecodeError):
+                    pass
 
             prepared_files[abs_path] = {
                 "rel_path": rel_path,
@@ -647,6 +690,8 @@ def execute_batch_edits(
             prev_noop_count = prior_prepared.get("noop_hunks", 0)
             prev_clamped_count = prior_prepared.get("clamped_hunks", 0)
             is_create = prior_prepared["is_create"]
+            original_chars = prior_prepared.get("original_chars", len(current_text))
+            original_lines = prior_prepared.get("original_lines", len(current_text.splitlines()))
         else:
             if not os.path.exists(abs_path):
                 failed_files.append({"path": rel_path, "error": f"File '{rel_path}' does not exist on disk."})
@@ -669,6 +714,8 @@ def execute_batch_edits(
             prev_noop_count = 0
             prev_clamped_count = 0
             is_create = False
+            original_chars = len(current_text)
+            original_lines = len(current_text.splitlines())
 
         file_failed = False
         applied_hunk_count = 0
@@ -742,6 +789,15 @@ def execute_batch_edits(
                 hunk_clamped = False
 
         if not file_failed:
+            replacement_chars = sum(len(str(h.get("replacement") or "")) for h in hunks if isinstance(h, dict))
+            if original_lines >= 40 and replacement_chars and replacement_chars / max(1, original_chars) >= 0.6:
+                warnings.append({
+                    "path": rel_path,
+                    "message": (
+                        f"replacement re-emits ~{replacement_chars / original_chars:.0%} of a "
+                        f"{original_lines}-line file; hunks this wide cost like a rewrite."
+                    ),
+                })
             prepared_files[abs_path] = {
                 "rel_path": rel_path,
                 "new_content": current_text,
@@ -749,7 +805,20 @@ def execute_batch_edits(
                 "hunk_count": prev_hunk_count + applied_hunk_count,
                 "noop_hunks": noop_hunk_count,
                 "clamped_hunks": prev_clamped_count + clamped_hunk_count,
+                "original_chars": original_chars,
+                "original_lines": original_lines,
             }
+
+    if total_payload_chars > MAX_BATCH_CHARS:
+        return {
+            "success": False,
+            "error": f"Batch payload is {total_payload_chars:,} chars (cap {MAX_BATCH_CHARS:,}); split into smaller calls.",
+            "applied_count": 0,
+            "applied_files": [],
+            "failed_count": len(failed_files),
+            "failed_files": failed_files,
+            "warnings": warnings,
+        }
 
     # Atomic enforcement: if any file failed and not best_effort, reject all
     if failed_files and not best_effort:
@@ -850,6 +919,7 @@ def execute_batch_edits(
         "changed_hunks": total_changed_hunks,
         "failed_count": len(failed_files),
         "failed_files": failed_files,
+        "warnings": warnings,
         "dry_run": dry_run,
         "rolled_back": rolled_back,
     }

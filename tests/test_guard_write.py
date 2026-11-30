@@ -5,7 +5,7 @@ import os
 import tempfile
 import unittest
 
-from src.adapter_core import guard_write
+from src.adapter_core import canonical_tool_name, guard_edit_rewrite, guard_write
 
 
 class TestGuardWrite(unittest.TestCase):
@@ -54,6 +54,45 @@ class TestGuardWrite(unittest.TestCase):
     def test_empty_content_allows(self):
         self.assertEqual(guard_write(self.path, "", agent="claude_code")["decision"], "allow")
         self.assertEqual(guard_write("", "content", agent="claude_code")["decision"], "allow")
+
+    def test_edit_rewriting_most_of_file_asks(self):
+        with open(self.path, "r", encoding="utf-8") as f:
+            existing = f.read()
+        verdict = guard_edit_rewrite(
+            self.path, {"new_string": existing + "\n# tail"}, agent="claude_code", session_id="gw1"
+        )
+        self.assertEqual(verdict["decision"], "ask")
+        self.assertIn("hunks", verdict["reason"])
+        self.assertGreater(verdict["saved_tokens"], 0)
+
+    def test_small_edit_allows(self):
+        verdict = guard_edit_rewrite(
+            self.path,
+            {"old_string": "def existing_fn_0():\n    return 0", "new_string": "def existing_fn_0():\n    return 1"},
+            agent="claude_code",
+        )
+        self.assertEqual(verdict["decision"], "allow")
+
+    def test_small_file_rewrite_allows(self):
+        small = os.path.join(self._tmp, "small_edit.py")
+        with open(small, "w", encoding="utf-8") as f:
+            f.write("a = 1\nb = 2\n")
+        verdict = guard_edit_rewrite(small, {"new_string": "a = 3\nb = 4\nc = 5\n"}, agent="claude_code")
+        self.assertEqual(verdict["decision"], "allow")
+
+    def test_edit_rewrite_kill_switch(self):
+        with open(self.path, "r", encoding="utf-8") as f:
+            existing = f.read()
+        os.environ["TOKENSAFE_EDIT_REWRITE_GUARD"] = "0"
+        try:
+            verdict = guard_edit_rewrite(self.path, {"new_string": existing}, agent="claude_code")
+        finally:
+            os.environ.pop("TOKENSAFE_EDIT_REWRITE_GUARD", None)
+        self.assertEqual(verdict["decision"], "allow")
+
+    def test_batch_tool_names_map_to_batch_edit(self):
+        for name in ("apply_edits", "tokensafe:apply_edits", "mcp__tokensafe__apply_edits", "apply_patch"):
+            self.assertEqual(canonical_tool_name(name), "batch_edit")
 
 
 if __name__ == "__main__":

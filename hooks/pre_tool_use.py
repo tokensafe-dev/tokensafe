@@ -99,7 +99,14 @@ def _handle(payload: dict) -> dict:
 
     # Search/list/other tools only ever answer "allow"; quota checks and event
     # recording are skipped for them. The guarded set is read/write/edit/bash.
-    if canon_tool not in ("read", "write", "edit", "bash"):
+    if canon_tool not in ("read", "write", "edit", "bash", "batch_edit"):
+        return response
+
+    if canon_tool == "batch_edit":
+        from src.adapter_core import guard_batch_payload
+        verdict = guard_batch_payload(args, "antigravity", conversation_id)
+        if verdict["decision"] == "deny":
+            return {"decision": "deny", "reason": verdict["reason"]}
         return response
 
     tracker = MetricsTracker()
@@ -139,6 +146,20 @@ def _handle(payload: dict) -> dict:
                             f"Verify the current file state (read_file the target region) before re-applying the edit."
                         ),
                     }
+        except Exception:
+            pass
+
+    # 1.6 Edit-rewrite guard: an Edit that re-emits most of a file costs the
+    #     same as a wholesale Write. Ask, never deny. Kill switch:
+    #     TOKENSAFE_EDIT_REWRITE_GUARD=0.
+    if canon_tool == "edit":
+        try:
+            from src.adapter_core import guard_edit_rewrite
+            raw_path = str(args.get("Path") or args.get("TargetFile") or args.get("path") or args.get("file_path") or "")
+            verdict = guard_edit_rewrite(_resolve_hook_path(raw_path, hook_cwd), args, "antigravity", conversation_id)
+            if verdict["decision"] == "ask":
+                _trigger_bg_sync()
+                return {"decision": "force_ask", "reason": verdict["reason"]}
         except Exception:
             pass
 
