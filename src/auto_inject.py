@@ -28,7 +28,7 @@ import subprocess
 from typing import Any, Dict, List, Optional, Tuple
 
 from src import oumv_policy
-from src.backend_release import BACKEND_RELEASE_TAG
+from src.backend_release import BACKEND_NPM_VERSION, BACKEND_RELEASE_TAG
 from src.retrofit import detect_project_stack, generate_config, get_adapters_catalog
 
 _PYHOOKS_DIRNAME = "pyhooks"
@@ -417,6 +417,51 @@ def _wrap_go_serve(source: str, framework: str) -> Optional[Tuple[str, str]]:
     return None
 
 
+def _go_origin_from_addr(addr: str, scheme: str = "http") -> Optional[str]:
+    """`":8080"` / `"0.0.0.0:8080"` -> `http://127.0.0.1:8080`; dynamic addrs -> None."""
+    addr = str(addr or "").strip().strip('"').strip()
+    if not addr or "(" in addr or "$" in addr:
+        return None
+    host, sep, port = addr.rpartition(":")
+    if not sep or not port.isdigit() or int(port) == 0:
+        return None
+    host = host.strip("[]")
+    if host in ("", "0.0.0.0", "::", "+", "*"):
+        host = "127.0.0.1"
+    return f"{scheme}://{host}:{port}"
+
+
+def _go_literal_listen_addr(source: str, framework: str) -> Optional[str]:
+    """The origin a mounted runtime can honestly advertise, when the source names it.
+
+    The port must be a literal: `r.Run(port())` or an env lookup is not a fact the
+    injector may bake into the discovery registry.
+    """
+    if framework == "gin":
+        for match in re.finditer(r'\.Run\(\s*"([^"]+)"\s*\)', source):
+            origin = _go_origin_from_addr(match.group(1))
+            if origin:
+                return origin
+        return None
+    if framework == "chi":
+        match = re.search(r'http\.ListenAndServeTLS\(\s*"([^"]+)"', source)
+        if match:
+            origin = _go_origin_from_addr(match.group(1), "https")
+            if origin:
+                return origin
+        match = re.search(r'http\.ListenAndServe\(\s*"([^"]+)"', source)
+        if match:
+            origin = _go_origin_from_addr(match.group(1))
+            if origin:
+                return origin
+        # `srv := &http.Server{Addr: ":9090", ...}; srv.ListenAndServe()`
+        match = re.search(r'Addr:\s*"([^"]+)"', source)
+        if match:
+            scheme = "https" if "ListenAndServeTLS(" in source else "http"
+            return _go_origin_from_addr(match.group(1), scheme)
+    return None
+
+
 def _ensure_std_import(source: str, package: str) -> str:
     if re.search(r'^\s*(?:\w+\s+)?"%s"\s*$' % re.escape(package), source, re.M):
         return source
@@ -462,7 +507,15 @@ def apply_go_patch(workspace: str, dry_run: bool = False) -> Dict[str, Any]:
         patched, preview = wrapped
         patched = _ensure_std_import(patched, "log")
     else:
-        insert = f"\t{_MARK_BEGIN}\n{call}\t{_MARK_END}\n"
+        mount_call = call.rstrip("\n")
+        public_url = _go_literal_listen_addr(original, framework)
+        if public_url:
+            # §9.2: a mounted runtime cannot recover the listen address itself, so the
+            # literal one from the serve call is handed over explicitly.
+            mount_call = mount_call.replace(
+                "AutoMount(r)", f'AutoMount(r, {alias}.Options{{PublicURL: "{public_url}"}})'
+            )
+        insert = f"\t{_MARK_BEGIN}\n{mount_call}\n\t{_MARK_END}\n"
         patched = original[:anchor] + insert + original[anchor:]
         preview = insert.strip()
 
@@ -622,6 +675,88 @@ def node_patch_state(workspace: str) -> Dict[str, Any]:
     }
 
 
+_NODE_PACKAGE = "tokensafe-backend-node"
+
+
+def _node_package_dir(workspace: str, entrypoint: str) -> str:
+    """Nearest directory holding a package.json, confined to the workspace."""
+    root = os.path.abspath(workspace)
+    current = os.path.dirname(os.path.abspath(entrypoint))
+    while True:
+        if os.path.isfile(os.path.join(current, "package.json")):
+            return current
+        parent = os.path.dirname(current)
+        if parent == current or os.path.abspath(current) == root:
+            return current if os.path.isdir(current) else root
+        current = parent
+
+
+def _node_install_command(package_dir: str) -> Tuple[List[str], str]:
+    """(argv, manager) for an exact install of the Node adapter package."""
+    package = f"{_NODE_PACKAGE}@{BACKEND_NPM_VERSION}"
+    markers = (
+        ("bun.lock", ["bun", "add"], "bun"),
+        ("bun.lockb", ["bun", "add"], "bun"),
+        ("pnpm-lock.yaml", ["pnpm", "add", "--save-exact"], "pnpm"),
+        ("yarn.lock", ["yarn", "add", "--exact"], "yarn"),
+        ("package-lock.json", ["npm", "install", "--save-exact"], "npm"),
+    )
+    for marker, prefix, manager in markers:
+        if os.path.isfile(os.path.join(package_dir, marker)):
+            return [*prefix, package], manager
+    return ["npm", "install", "--save-exact", package], "npm"
+
+
+def _node_package_installed(package_dir: str) -> bool:
+    return os.path.isdir(os.path.join(package_dir, "node_modules", _NODE_PACKAGE))
+
+
+def _install_node_package(workspace: str, entrypoint: str) -> Dict[str, Any]:
+    """Installs the adapter through the app's own package manager.
+
+    A missing or failed install must never leave an unresolvable `require`
+    behind, so the caller skips the patch instead of writing a broken line.
+    ``TOKENSAFE_INJECT_NO_INSTALL=1`` is the explicit opt-out (the plan already
+    names the exact command).
+    """
+    package_dir = _node_package_dir(workspace, entrypoint)
+    argv, manager = _node_install_command(package_dir)
+    command = " ".join(argv)
+    if _node_package_installed(package_dir):
+        return {"status": "already_installed", "manager": manager, "command": command}
+    if os.environ.get("TOKENSAFE_INJECT_NO_INSTALL") == "1":
+        return {"status": "opted_out", "manager": manager, "command": command}
+    try:
+        proc = subprocess.run(
+            argv, cwd=package_dir, capture_output=True, text=True, timeout=180
+        )
+    except FileNotFoundError:
+        return {
+            "status": "unavailable",
+            "manager": manager,
+            "command": command,
+            "reason": f"{argv[0]} is not on PATH",
+        }
+    except subprocess.TimeoutExpired:
+        return {
+            "status": "unavailable",
+            "manager": manager,
+            "command": command,
+            "reason": "install timed out after 180s",
+        }
+    except OSError as exc:
+        return {"status": "unavailable", "manager": manager, "command": command, "reason": str(exc)}
+    if proc.returncode != 0:
+        tail = (proc.stderr or proc.stdout or "").strip().splitlines()
+        return {
+            "status": "failed",
+            "manager": manager,
+            "command": command,
+            "reason": f"exit {proc.returncode}: {tail[-1] if tail else 'no output'}",
+        }
+    return {"status": "installed", "manager": manager, "command": command}
+
+
 def apply_node_patch(workspace: str, dry_run: bool = False) -> Dict[str, Any]:
     """Inserts one mount line between tokensafe markers, with a byte-exact backup."""
     framework = _node_framework_of(workspace)
@@ -662,8 +797,28 @@ def apply_node_patch(workspace: str, dry_run: bool = False) -> Dict[str, Any]:
     insert_at = len(source) if line_end < 0 else line_end + 1
     patched = source[:insert_at] + mount + source[insert_at:]
 
+    argv, manager = _node_install_command(_node_package_dir(workspace, path))
+    planned_install = {"status": "planned", "manager": manager, "command": " ".join(argv)}
     if dry_run:
-        return {"status": "dry_run", "entrypoint": os.path.relpath(path, workspace), "preview": mount.strip()}
+        return {
+            "status": "dry_run",
+            "entrypoint": os.path.relpath(path, workspace),
+            "preview": mount.strip(),
+            "install": planned_install,
+        }
+
+    install = _install_node_package(workspace, path)
+    if install["status"] in ("failed", "unavailable"):
+        return {
+            "status": "skipped",
+            "entrypoint": os.path.relpath(path, workspace),
+            "framework": framework,
+            "install": install,
+            "reason": (
+                f"could not install {_NODE_PACKAGE} ({install.get('reason')}); "
+                f"run `{install['command']}` and retry"
+            ),
+        }
 
     backup_dir = _inject_dir(workspace)
     os.makedirs(backup_dir, exist_ok=True)
@@ -671,7 +826,12 @@ def apply_node_patch(workspace: str, dry_run: bool = False) -> Dict[str, Any]:
     shutil.copy2(path, backup_path)
     with open(path, "w", encoding="utf-8") as f:
         f.write(patched)
-    _write_manifest(workspace, "node", {"entrypoint": path, "backup": backup_path, "framework": framework})
+    _write_manifest(workspace, "node", {
+        "entrypoint": path,
+        "backup": backup_path,
+        "framework": framework,
+        "install": install,
+    })
     return {
         "status": "patched",
         "entrypoint": os.path.relpath(path, workspace),
@@ -679,6 +839,7 @@ def apply_node_patch(workspace: str, dry_run: bool = False) -> Dict[str, Any]:
         "mode": "node_mount",
         "backup": backup_path,
         "line": mount.splitlines()[1],
+        "install": install,
     }
 
 
@@ -762,12 +923,28 @@ def apply_elysia_patch(workspace: str, dry_run: bool = False) -> Dict[str, Any]:
     )
     patched = source[:insert_at] + mount + source[insert_at:]
 
+    argv, manager = _node_install_command(_node_package_dir(workspace, path))
+    planned_install = {"status": "planned", "manager": manager, "command": " ".join(argv)}
     if dry_run:
         return {
             "status": "dry_run",
             "entrypoint": os.path.relpath(path, workspace),
             "framework": "elysia",
             "preview": f"{var}.use(_oumv());",
+            "install": planned_install,
+        }
+
+    install = _install_node_package(workspace, path)
+    if install["status"] in ("failed", "unavailable"):
+        return {
+            "status": "skipped",
+            "entrypoint": os.path.relpath(path, workspace),
+            "framework": "elysia",
+            "install": install,
+            "reason": (
+                f"could not install {_NODE_PACKAGE} ({install.get('reason')}); "
+                f"run `{install['command']}` and retry"
+            ),
         }
 
     backup_dir = _inject_dir(workspace)
@@ -776,7 +953,12 @@ def apply_elysia_patch(workspace: str, dry_run: bool = False) -> Dict[str, Any]:
     shutil.copy2(path, backup_path)
     with open(path, "w", encoding="utf-8") as f:
         f.write(patched)
-    _write_manifest(workspace, "elysia", {"entrypoint": path, "backup": backup_path, "framework": "elysia"})
+    _write_manifest(workspace, "elysia", {
+        "entrypoint": path,
+        "backup": backup_path,
+        "framework": "elysia",
+        "install": install,
+    })
     return {
         "status": "patched",
         "entrypoint": os.path.relpath(path, workspace),
@@ -784,6 +966,7 @@ def apply_elysia_patch(workspace: str, dry_run: bool = False) -> Dict[str, Any]:
         "mode": "elysia_plugin",
         "backup": backup_path,
         "line": f"{var}.use(_oumv());",
+        "install": install,
     }
 
 

@@ -882,6 +882,7 @@ def main(argv: Optional[List[str]] = None):
         if "--help" in args or "-h" in args:
             print(
                 "\n  tokensafe dev [path] [--port N] [--host H] [--open]\n"
+                "                 [--framework react|vue|solid|angular]\n"
                 "\n  Starts the app's own Vite dev server with the tokensafe-ui OUMV bridge and\n"
                 "  leaves the repository untouched. Needs a Vite frontend: React, Vue, Solid,\n"
                 "  or Angular through @analogjs/vite-plugin-angular. Run it in the app directory.\n"
@@ -890,6 +891,7 @@ def main(argv: Optional[List[str]] = None):
         target_dir = os.getcwd()
         port_val: Optional[int] = None
         host_val: Optional[str] = None
+        framework_val: Optional[str] = None
         open_browser = False
         unknown_flags: List[str] = []
         i = 1
@@ -920,6 +922,14 @@ def main(argv: Optional[List[str]] = None):
                     host_val = "true"
             elif a == "--open":
                 open_browser = True
+            elif a.startswith("--framework="):
+                framework_val = a.split("=", 1)[1].strip().lower()
+            elif a == "--framework":
+                if nxt is not None and not nxt.startswith("-"):
+                    framework_val = nxt.strip().lower()
+                    i += 1
+                else:
+                    unknown_flags.append(a)
             elif a.startswith("-"):
                 unknown_flags.append(a)
             else:
@@ -927,6 +937,13 @@ def main(argv: Optional[List[str]] = None):
             i += 1
         if unknown_flags:
             print(f"⚠ Ignoring unsupported 'tokensafe dev' flag(s): {' '.join(unknown_flags)}")
+        supported_frameworks = ("react", "vue", "solid", "angular")
+        if framework_val is not None and framework_val not in supported_frameworks:
+            print(
+                f"✗ --framework {framework_val} is not served by `tokensafe dev`: "
+                f"choose one of {', '.join(supported_frameworks)}."
+            )
+            sys.exit(2)
         # `tokensafe dev` cannot invent a frontend: without a Vite app the server
         # would serve an empty directory. Refuse with the reason and the nearest
         # frontend path instead of failing inside Vite.
@@ -948,6 +965,15 @@ def main(argv: Optional[List[str]] = None):
             note = frontend.get("note") or f"status: {frontend.get('status')}"
             print(f"✗ {frontend.get('framework')} detected, but the OUMV dev bridge is not available: {note}")
             sys.exit(1)
+        if framework_val is not None:
+            detected_framework = str(frontend.get("framework") or "")
+            if detected_framework and detected_framework != framework_val:
+                print(
+                    f"✗ --framework {framework_val} does not match the detected frontend "
+                    f"({detected_framework}). `tokensafe dev` serves the app's own Vite frontend;\n"
+                    "  run it without --framework."
+                )
+                sys.exit(2)
         # In a monorepo the frontend is a nested package: run the server there,
         # not at the root that has no index.html.
         frontend_root = frontend.get("root")

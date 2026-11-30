@@ -6,6 +6,7 @@ installed an adapter three minor lines behind the certified one and every test
 stayed green. These tests fail the build if a literal comes back.
 """
 
+import json
 import os
 import re
 import unittest
@@ -13,7 +14,7 @@ import unittest.mock
 
 from src import auto_inject
 from src import session_brief
-from src.backend_release import BACKEND_RELEASE_TAG, BACKEND_WIRE_VERSION
+from src.backend_release import BACKEND_NPM_VERSION, BACKEND_RELEASE_TAG, BACKEND_WIRE_VERSION
 
 SRC = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
 
@@ -22,6 +23,22 @@ class BackendReleasePinTest(unittest.TestCase):
     def test_tag_looks_like_a_release_tag(self):
         self.assertRegex(BACKEND_RELEASE_TAG, r"^v\d+\.\d+\.\d+$")
         self.assertRegex(BACKEND_WIRE_VERSION, r"^\d+\.\d+\.\d+$")
+        self.assertRegex(BACKEND_NPM_VERSION, r"^\d+\.\d+\.\d+$")
+
+    def test_npm_pin_matches_the_shipped_package(self):
+        package = os.path.abspath(
+            os.path.join(
+                os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                "..",
+                "tokensafe-backend",
+                "node",
+                "package.json",
+            )
+        )
+        if not os.path.isfile(package):
+            self.skipTest("tokensafe-backend checkout not available")
+        with open(package, encoding="utf-8") as fh:
+            self.assertEqual(json.load(fh)["version"], BACKEND_NPM_VERSION)
 
     def test_every_pin_reads_the_shared_constant(self):
         self.assertEqual(auto_inject._GO_MODULE_VERSION, BACKEND_RELEASE_TAG)
@@ -40,6 +57,8 @@ class BackendReleasePinTest(unittest.TestCase):
                 offenders.append(f"{name}: _SIDECAR_RELEASE_TAG literal")
             if re.search(r'_GO_MODULE_VERSION\s*=\s*"v\d', text):
                 offenders.append(f"{name}: _GO_MODULE_VERSION literal")
+            if re.search(r"tokensafe-backend-node@\d", text):
+                offenders.append(f"{name}: npm version literal")
         self.assertEqual(offenders, [], "backend tag hardcoded instead of BACKEND_RELEASE_TAG")
 
     def test_the_brief_names_the_pin(self):

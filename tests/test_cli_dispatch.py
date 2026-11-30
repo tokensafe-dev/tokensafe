@@ -160,6 +160,47 @@ class TestCLIDev(unittest.TestCase):
         self.assertEqual(os.path.realpath(launched["cwd"]), os.path.realpath(os.path.join(ws, "apps", "web")))
         self.assertIn(os.path.join("apps", "web"), " ".join(launched["cmd"]))
         self.assertIn("apps/web", fake_out.getvalue())
+    def test_dev_accepts_the_framework_flag_in_both_forms(self):
+        ws = self._workspace({"package.json": '{"name":"web","dependencies":{"vue":"^3.5.0"},"devDependencies":{"vite":"^6.0.0"}}'})
+        launched = {}
+
+        class _Proc:
+            returncode = 0
+
+        def fake_run(cmd, cwd=None, env=None):
+            launched["cmd"] = cmd
+            return _Proc()
+
+        for argv in (["--framework", "vue"], ["--framework=vue"]):
+            fake_out = io.StringIO()
+            with patch("src.cli.subprocess.run", side_effect=fake_run):
+                with patch("sys.stdout", fake_out):
+                    with self.assertRaises(SystemExit) as cm:
+                        main(["dev", ws, *argv])
+            self.assertEqual(cm.exception.code, 0)
+            self.assertIn("--framework=vue", " ".join(launched["cmd"]))
+            self.assertNotIn("Ignoring unsupported", fake_out.getvalue())
+            self.assertNotIn(os.path.join(ws, "vue"), fake_out.getvalue())
+
+    def test_dev_rejects_an_unknown_framework_before_detecting(self):
+        ws = self._workspace({"package.json": '{"name":"web","dependencies":{"react":"^19.0.0"}}'})
+        fake_out = io.StringIO()
+        with patch("src.cli.subprocess.run", side_effect=AssertionError("must not launch")):
+            with patch("sys.stdout", fake_out):
+                with self.assertRaises(SystemExit) as cm:
+                    main(["dev", ws, "--framework", "svelte"])
+        self.assertEqual(cm.exception.code, 2)
+        self.assertIn("svelte", fake_out.getvalue())
+
+    def test_dev_refuses_a_framework_that_does_not_match_the_app(self):
+        ws = self._workspace({"package.json": '{"name":"web","dependencies":{"react":"^19.0.0"},"devDependencies":{"vite":"^6.0.0"}}'})
+        fake_out = io.StringIO()
+        with patch("src.cli.subprocess.run", side_effect=AssertionError("must not launch")):
+            with patch("sys.stdout", fake_out):
+                with self.assertRaises(SystemExit) as cm:
+                    main(["dev", ws, "--framework", "vue"])
+        self.assertEqual(cm.exception.code, 2)
+        self.assertIn("does not match", fake_out.getvalue())
 
 
 if __name__ == "__main__":

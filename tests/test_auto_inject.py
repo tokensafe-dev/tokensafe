@@ -45,7 +45,11 @@ class TestAutoInject(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="tokensafe_inject_test_")
         self.home = tempfile.mkdtemp(prefix="tokensafe_home_")
-        self.env = patch.dict(os.environ, {"TOKENSAFE_HOME": self.home})
+        self.env = patch.dict(os.environ, {
+            "TOKENSAFE_HOME": self.home,
+            # The engine installs the adapter in real use; tests must never hit npm.
+            "TOKENSAFE_INJECT_NO_INSTALL": "1",
+        })
         self.env.start()
 
     def test_node_patch_is_byte_reversible(self):
@@ -114,6 +118,97 @@ class TestAutoInject(unittest.TestCase):
         reverted = auto_inject.revert_elysia_patch(self.tmp)
         self.assertEqual(reverted["status"], "reverted")
         self.assertEqual(open(path, encoding="utf-8").read(), original)
+
+    def test_node_patch_installs_the_pinned_package_first(self):
+        with open(os.path.join(self.tmp, "package.json"), "w", encoding="utf-8") as f:
+            json.dump({"name": "api", "dependencies": {"express": "^4.19.0"}}, f)
+        with open(os.path.join(self.tmp, "package-lock.json"), "w", encoding="utf-8") as f:
+            f.write("{}")
+        server_path = os.path.join(self.tmp, "server.js")
+        with open(server_path, "w", encoding="utf-8") as f:
+            f.write("const express = require('express');\nconst app = express();\napp.listen(3000);\n")
+
+        calls = []
+
+        class _Proc:
+            returncode = 0
+            stdout = ""
+            stderr = ""
+
+        def fake_run(argv, **kwargs):
+            calls.append((argv, kwargs.get("cwd")))
+            return _Proc()
+
+        with patch.dict(os.environ, {"TOKENSAFE_INJECT_NO_INSTALL": "0"}):
+            with patch("src.auto_inject.subprocess.run", side_effect=fake_run):
+                result = auto_inject.apply_node_patch(self.tmp)
+
+        self.assertEqual(result["status"], "patched")
+        self.assertEqual(result["install"]["status"], "installed")
+        self.assertEqual(calls[0][0][:3], ["npm", "install", "--save-exact"])
+        self.assertTrue(calls[0][0][-1].startswith("tokensafe-backend-node@"))
+        self.assertIn("tokensafe:oumv:begin", open(server_path, encoding="utf-8").read())
+
+    def test_a_failed_install_leaves_no_require_behind(self):
+        with open(os.path.join(self.tmp, "package.json"), "w", encoding="utf-8") as f:
+            json.dump({"name": "api", "dependencies": {"express": "^4.19.0"}}, f)
+        server_path = os.path.join(self.tmp, "server.js")
+        original = "const express = require('express');\nconst app = express();\napp.listen(3000);\n"
+        with open(server_path, "w", encoding="utf-8") as f:
+            f.write(original)
+
+        class _Proc:
+            returncode = 1
+            stdout = ""
+            stderr = "npm ERR! offline"
+
+        with patch.dict(os.environ, {"TOKENSAFE_INJECT_NO_INSTALL": "0"}):
+            with patch("src.auto_inject.subprocess.run", return_value=_Proc()):
+                result = auto_inject.apply_node_patch(self.tmp)
+
+        self.assertEqual(result["status"], "skipped")
+        self.assertIn("could not install", result["reason"])
+        self.assertEqual(open(server_path, encoding="utf-8").read(), original)
+
+    def test_an_already_installed_package_skips_the_installer(self):
+        with open(os.path.join(self.tmp, "package.json"), "w", encoding="utf-8") as f:
+            json.dump({"name": "api", "dependencies": {"express": "^4.19.0", "tokensafe-backend-node": "0.15.0"}}, f)
+        os.makedirs(os.path.join(self.tmp, "node_modules", "tokensafe-backend-node"))
+        with open(os.path.join(self.tmp, "server.js"), "w", encoding="utf-8") as f:
+            f.write("const express = require('express');\nconst app = express();\napp.listen(3000);\n")
+
+        with patch.dict(os.environ, {"TOKENSAFE_INJECT_NO_INSTALL": "0"}):
+            with patch("src.auto_inject.subprocess.run", side_effect=AssertionError("must not install")):
+                result = auto_inject.apply_node_patch(self.tmp)
+        self.assertEqual(result["install"]["status"], "already_installed")
+        self.assertEqual(result["status"], "patched")
+
+    def test_the_lockfile_selects_the_package_manager(self):
+        with open(os.path.join(self.tmp, "package.json"), "w", encoding="utf-8") as f:
+            json.dump({"name": "api", "dependencies": {"elysia": "^1.2.20"}}, f)
+        with open(os.path.join(self.tmp, "pnpm-lock.yaml"), "w", encoding="utf-8") as f:
+            f.write("lockfileVersion: 9\n")
+        os.makedirs(os.path.join(self.tmp, "src"))
+        path = os.path.join(self.tmp, "src", "index.ts")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("import { Elysia } from 'elysia';\nconst app = new Elysia();\napp.listen(3000);\n")
+
+        class _Proc:
+            returncode = 0
+            stdout = ""
+            stderr = ""
+
+        seen = {}
+
+        def fake_run(argv, **kwargs):
+            seen["argv"] = argv
+            return _Proc()
+
+        with patch.dict(os.environ, {"TOKENSAFE_INJECT_NO_INSTALL": "0"}):
+            with patch("src.auto_inject.subprocess.run", side_effect=fake_run):
+                result = auto_inject.apply_elysia_patch(self.tmp)
+        self.assertEqual(result["status"], "patched")
+        self.assertEqual(seen["argv"], ["pnpm", "add", "--save-exact", "tokensafe-backend-node@0.15.0"])
 
     def test_spring_and_php_are_detected_and_get_a_sidecar_action(self):
         os.makedirs(os.path.join(self.tmp, "svc"))
@@ -271,6 +366,39 @@ class TestAutoInject(unittest.TestCase):
         after = open(main_path, encoding="utf-8").read()
         self.assertIn("oumvgin.AutoMount(r)", after)
         self.assertIn("r.Run(port())", after)
+        # A dynamic port is not a fact: no PublicURL may be invented.
+        self.assertNotIn("PublicURL", after)
+
+    def test_go_mount_fallback_passes_a_literal_listen_addr(self):
+        with open(os.path.join(self.tmp, "go.mod"), "w", encoding="utf-8") as f:
+            f.write(f'module example.com/app\n\ngo 1.21\n\nrequire github.com/tokensafe-dev/tokensafe-backend/go {_GO_MODULE_VERSION}\n')
+        main_path = os.path.join(self.tmp, "main.go")
+        with open(main_path, "w", encoding="utf-8") as f:
+            f.write(
+                """package main
+
+import (
+\t"net/http"
+
+\t"github.com/go-chi/chi/v5"
+)
+
+func main() {
+\tr := chi.NewRouter()
+\tsrv := &http.Server{Addr: ":9090", Handler: r}
+\tsrv.ListenAndServe()
+}
+"""
+            )
+
+        with patch.object(auto_inject, "_go_tidy", return_value=(True, "")), \
+             patch.object(auto_inject, "_go_build", return_value=(True, "")):
+            patched = auto_inject.apply_go_patch(self.tmp)
+
+        self.assertEqual(patched["status"], "patched")
+        self.assertEqual(patched["mode"], "mount")
+        after = open(main_path, encoding="utf-8").read()
+        self.assertIn('oumvchi.Options{PublicURL: "http://127.0.0.1:9090"}', after)
 
     def test_chi_serve_call_is_wrapped(self):
         source = """package main

@@ -20,9 +20,9 @@ the recommended path and are not documented as a product surface.
 | Backend | Go / Gin | `oumvgin.AutoMount(r)` | `tokensafe inject` | one line + one import (marker-delimited, revertible) **and** `go.mod`/`go.sum` dependency entries |
 | Backend | Go / Chi | `oumvchi.AutoMount(r)` | `tokensafe inject` | same |
 | Backend | Go / net/http | `stdhttp.NewServeMux(rt)` | generated project (`tokensafe create --template gin`) | adapter-owned mux |
-| Backend | Node.js / Express, Fastify | `mountTokensafe(app)` / `registerTokensafe(app)` | `tokensafe inject` | one line (marker-delimited, revertible) **and** npm dependency |
+| Backend | Node.js / Express, Fastify | `mountTokensafe(app)` / `registerTokensafe(app)` | `tokensafe inject` | one line (marker-delimited, revertible) **and** `tokensafe inject` installs `tokensafe-backend-node@0.15.0` through the app's own package manager (npm/pnpm/yarn/bun) |
 | Backend | Next.js (App Router) | `createNextRouteHandlers()` Route Handler | `tokensafe inject` | one generated `app/api/tokensafe/route.ts` |
-| Backend | Elysia (Bun) | `app.use(oumv())` from `tokensafe-backend-node/elysia` | `tokensafe inject` | one line (marker-delimited, revertible) **and** `bun add tokensafe-backend-node` |
+| Backend | Elysia (Bun) | `app.use(oumv())` from `tokensafe-backend-node/elysia` | `tokensafe inject` | one line (marker-delimited, revertible) **and** `tokensafe inject` installs `tokensafe-backend-node@0.15.0` with `bun add` |
 | Backend | Spring Boot | single-file sidecar (`OumvSpring.java`), cached and SHA-256 pinned; `--app-url <running app>` makes `verify` dispatch and records L4 traces, `--db <jdbc-url>` adds read-only `oumv/query` (driver from the classpath) | `tokensafe inject` / `tokensafe run-backend` | **none** in the project |
 | Backend | Laravel / Symfony | single-file PHP sidecar (`oumv-php`), content-addressed; `--app-url` (or `OUMV_APP_URL`) enables the same dispatch and L4 traces, `--db <dsn>` adds read-only `oumv/query` over PDO | `tokensafe inject` / `tokensafe run-backend` | **none** in the project |
 
@@ -92,5 +92,7 @@ curl -s localhost:5173/__oumv/rpc -H 'Content-Type: application/json' \
   -d '{"jsonrpc":"2.0","id":1,"method":"oumv/handshake","params":{}}'
 ```
 
-Conformance reports per adapter: `tokensafe-backend/certification/*.json` (Go + FastAPI,
-Level 3, reproduced in CI).
+Conformance reports per adapter: `tokensafe-backend/certification/*.json` (backend,
+including `transports/` and `browser/`) and `agent-dom/certification/*.json` (the four
+frontend browser runs). Every manifest claim is cross-checked against a PASSED case in
+the adapter's own report by `agent-oumv/scripts/check_adapter_capabilities.mjs`.

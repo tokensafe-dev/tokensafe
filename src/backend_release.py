@@ -15,3 +15,8 @@ BACKEND_RELEASE_TAG = "v0.20.0"
 # Wire version that tag speaks. Printed in briefs so an agent never mixes a
 # backend release with an older protocol line.
 BACKEND_WIRE_VERSION = "1.8.0"
+
+# npm release of `tokensafe-backend-node` that ships the same adapters. The
+# package has its own semver line (`node/package.json`), so it is pinned
+# separately from the Go tag; `tokensafe inject` installs exactly this version.
+BACKEND_NPM_VERSION = "0.15.0"
