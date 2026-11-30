@@ -11,6 +11,8 @@ import time
 from pathlib import Path
 from typing import Dict, Any, List, Optional, Tuple
 
+from src.backend_release import BACKEND_NPM_VERSION, BACKEND_WIRE_VERSION
+
 # Top-level directories that hold frontend source in a repo-root app (as opposed to
 # scripts/, tooling/ and configs, which are .ts/.js but not OUMV-observable).
 _FRONTEND_SOURCE_DIRS = frozenset({
@@ -808,7 +810,7 @@ def get_adapters_catalog() -> List[Dict[str, Any]]:
             "technology": {
                 "language": "typescript",
                 "framework": "express | fastify",
-                "package": {"manager": "npm", "name": "tokensafe-backend-node", "install": "npm install tokensafe-backend-node"},
+                "package": {"manager": "npm", "name": "tokensafe-backend-node", "install": f"npm install tokensafe-backend-node@{BACKEND_NPM_VERSION}"},
             },
             "capabilities": [
                 {"name": "observe.pulse", "constraints": {"readOnly": True, "developmentOnly": True}},
@@ -834,7 +836,7 @@ def get_adapters_catalog() -> List[Dict[str, Any]]:
             "technology": {
                 "language": "typescript",
                 "framework": "elysia (bun)",
-                "package": {"manager": "bun", "name": "tokensafe-backend-node", "install": "bun add tokensafe-backend-node"},
+                "package": {"manager": "bun", "name": "tokensafe-backend-node", "install": f"bun add tokensafe-backend-node@{BACKEND_NPM_VERSION}"},
             },
             "capabilities": [
                 {"name": "observe.pulse", "constraints": {"readOnly": True, "developmentOnly": True}},
@@ -862,7 +864,7 @@ def get_adapters_catalog() -> List[Dict[str, Any]]:
             "technology": {
                 "language": "typescript",
                 "framework": "next (app router)",
-                "package": {"manager": "npm", "name": "tokensafe-backend-node", "install": "npm install --save-dev tokensafe-backend-node"},
+                "package": {"manager": "npm", "name": "tokensafe-backend-node", "install": f"npm install --save-dev tokensafe-backend-node@{BACKEND_NPM_VERSION}"},
             },
             "capabilities": [
                 {"name": "observe.pulse", "constraints": {"readOnly": True, "developmentOnly": True}},
@@ -886,7 +888,7 @@ def get_adapters_catalog() -> List[Dict[str, Any]]:
             "repo": "tokensafe-backend/dotnet",
             "mode": "hybrid",
             "status": "ready",
-            "description": "In-process endpoint dispatch for minimal APIs and controllers, Roslyn syntax pre-flight, the full wire 1.6.0 surface (previewEdit, index, query, build, cancel), and verify.sandboxRollback that rolls every auto-discovered EF Core DbContext back",
+            "description": f"In-process endpoint dispatch for minimal APIs and controllers, Roslyn syntax pre-flight, the full wire {BACKEND_WIRE_VERSION} surface (previewEdit, index, query, build, cancel), and verify.sandboxRollback that rolls every auto-discovered EF Core DbContext back",
             "technology": {
                 "language": "csharp",
                 "framework": "aspnetcore",

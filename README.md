@@ -266,7 +266,7 @@ Full matrix and details: [docs/OUMV.md](docs/OUMV.md).
 Real 12-assertion oracle re-run after every step; tokens and cost from the provider's `usage`
 payload. `baseline` = file/search/command tools, `tokensafe` = this product's MCP server
 (`smart_read_file(endpoint="POST /api/…")` in one call → `apply_edits` with the hunk and inline
-`verify="auto"`), `oumv` = the OUMV runtime on wire 1.7.0 (`observe L3` returns the handler, its
+`verify="auto"`), `oumv` = the OUMV runtime measured in November 2026 (`observe L3` returns the handler, its
 version and the same-package callees; `applyEdit mode=patch` carries an inline `verify` probe and
 an actionable `-32009`). The Go sandbox is the benchmark module plus **200 generated service
 files**; the React sandbox is a TaskManager store + component whose declared `npm test` is the

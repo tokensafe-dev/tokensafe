@@ -304,20 +304,8 @@ def _normalize_eol(text: str, newline: str) -> str:
 def _write_atomic(abs_path: str, content: str, mode: Optional[int]) -> None:
     """Writes through a same-directory temp file + os.replace, so a failed write
     never leaves a truncated target. Preserves `mode` when provided."""
-    directory = os.path.dirname(abs_path) or "."
-    fd, tmp_path = tempfile.mkstemp(prefix=".tokensafe_edit_", dir=directory)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
-            f.write(content)
-        if mode is not None:
-            os.chmod(tmp_path, stat.S_IMODE(mode))
-        os.replace(tmp_path, abs_path)
-    except BaseException:
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
-        raise
+    from src.atomic_io import write_text_atomic
+    write_text_atomic(abs_path, content, mode=stat.S_IMODE(mode) if mode is not None else None)
 
 
 def _apply_hunk_to_text(

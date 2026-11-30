@@ -352,6 +352,42 @@ class OUMVGateway:
         return removed
 
     @classmethod
+    def prune_backups(cls, workspace_dir: str, *, keep_per_file: int = 20,
+                      max_age_days: int = 30) -> List[str]:
+        """Bounds ``.tokensafe/backups``: the newest ``keep_per_file`` per source
+        file and nothing older than ``max_age_days``. Best-effort by design — a
+        retention failure must never fail the mutation that triggered it."""
+        directory = os.path.join(workspace_dir, ".tokensafe", "backups")
+        if not os.path.isdir(directory):
+            return []
+        try:
+            entries = list(os.scandir(directory))
+        except OSError:
+            return []
+        groups: Dict[str, List[Any]] = {}
+        for entry in entries:
+            if not entry.is_file() or not entry.name.endswith(".bak"):
+                continue
+            stem = entry.name.split("_", 1)[1] if "_" in entry.name else entry.name
+            groups.setdefault(stem, []).append(entry)
+        now = time.time()
+        removed: List[str] = []
+        for backups in groups.values():
+            backups.sort(key=lambda item: item.stat().st_mtime, reverse=True)
+            for index, entry in enumerate(backups):
+                try:
+                    age_days = (now - entry.stat().st_mtime) / 86400
+                except OSError:
+                    continue
+                if index >= keep_per_file or age_days > max_age_days:
+                    try:
+                        os.unlink(entry.path)
+                        removed.append(entry.path)
+                    except OSError:
+                        pass
+        return removed
+
+    @classmethod
     def _probe_candidates(cls, urls: List[str], kind: str) -> Optional[Dict[str, Any]]:
         for url in urls:
             try:
@@ -1145,16 +1181,19 @@ class OUMVGateway:
                         os.makedirs(backup_dir, exist_ok=True)
                         digest = hashlib.sha256(content).hexdigest()[:8]
                         backup_path = os.path.join(backup_dir, f"{digest}_{os.path.basename(abs_path)}.bak")
-                        with open(backup_path, "wb") as f:
-                            f.write(content)
+                        from src.atomic_io import write_atomic
+                        write_atomic(backup_path, content)
                     except Exception:
                         backup_path = None
 
-                os.makedirs(os.path.dirname(abs_path), exist_ok=True)
-                with open(abs_path, "w", encoding="utf-8") as f:
-                    f.write(new_content)
+                from src.atomic_io import write_atomic
+                write_atomic(abs_path, new_content)
 
                 new_version = "sha256:" + hashlib.sha256(new_content.encode("utf-8")).hexdigest()
+                try:
+                    OUMVGateway.prune_backups(ws)
+                except Exception:
+                    pass
                 result = {
                     "success": True,
                     "path": path,
