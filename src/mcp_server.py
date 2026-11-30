@@ -43,6 +43,7 @@ from src import oumv_policy
 from src.license_manager import LicenseManager
 from src.paths import get_active_workspace, is_plugin_or_system_dir
 from src.workspace_roots import known_roots, rebase_edits, register_roots, resolve_input_path
+from src.win_paths import is_within
 from src.session_context import current_root, current_session_id
 
 SERVER_INFO = {
@@ -176,6 +177,50 @@ def _workspace_root() -> Optional[str]:
     if cwd and os.path.isdir(cwd) and not is_plugin_or_system_dir(cwd):
         return cwd
     return get_active_workspace() or cwd or None
+
+
+# Roots already nudged in this server process: one note per foreign repo, so a
+# 50-file migration outside the session root does not repeat it 50 times.
+_FOREIGN_ROOT_NOTIFIED: set = set()
+
+
+def _foreign_root_note(cwd: str) -> str:
+    """One-shot OUMV nudge when an edit targets a repo outside the session root.
+
+    The routing brief already says this, but sess_ba3e8135 edited five repos in
+    3,394 calls and still made zero `oumv` calls: the text is ignored at the
+    moment of the edit. The note rides the tool result instead, once per root,
+    and only when that root actually has an OUMV-supported stack.
+    """
+    try:
+        primary = os.path.realpath(_workspace_root() or "")
+        target = os.path.realpath(str(cwd or ""))
+    except Exception:
+        return ""
+    if not primary or not target or target == primary or is_within(primary, target):
+        return ""
+    key = (primary, target)
+    if key in _FOREIGN_ROOT_NOTIFIED:
+        return ""
+    try:
+        from src.retrofit import detect_project_stack_cached
+        stack = detect_project_stack_cached(target)
+    except Exception:
+        return ""
+    supported = any(
+        isinstance((stack.get(kind) or {}).get("oumv_supported"), bool)
+        and (stack.get(kind) or {}).get("oumv_supported")
+        for kind in ("frontend", "backend")
+    )
+    if not supported:
+        return ""
+    if len(_FOREIGN_ROOT_NOTIFIED) > 64:
+        _FOREIGN_ROOT_NOTIFIED.clear()
+    _FOREIGN_ROOT_NOTIFIED.add(key)
+    return (
+        f"  ⇢ `{target}` is outside this session's root (`{primary}`): call "
+        f"tokensafe:oumv(action='status', workspace_dir='{target}') before editing here."
+    )
 
 
 def _plausible_project_root(path: Optional[str]) -> bool:
@@ -4077,6 +4122,7 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                     return _fallback_error("apply_edits", err or "unspecified project workspace cwd")
             if is_plugin_or_system_dir(cwd):
                 return _fallback_error("apply_edits", f"refusing to run apply_edits in system root or plugin dir '{cwd}'")
+            foreign_note = _foreign_root_note(cwd)
 
             # Deterministic recovery for a repeated hunk target: if the session just
             # read a window that contains exactly one occurrence, scope the hunk to
@@ -4121,6 +4167,12 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                     lines.append(f"  - `{f.get('path')}` ({label})")
             for note in scope_notes:
                 lines.append(f"  ↳ {note}")
+            for warning in res.get("warnings") or []:
+                if isinstance(warning, dict) and warning.get("message"):
+                    label = f"{warning.get('path')}: " if warning.get("path") else ""
+                    lines.append(f"  ↳ {label}{warning['message']}")
+            if foreign_note:
+                lines.append(foreign_note)
 
             if "verify" in res:
                 v = res["verify"]

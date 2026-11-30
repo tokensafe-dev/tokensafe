@@ -20,6 +20,27 @@ class TestCLIDispatch(unittest.TestCase):
         self.assertIn("expand-ref", fake_out.getvalue())
         self.assertIn("doctor", fake_out.getvalue())
 
+    def test_oumv_status_accepts_workspace_dir_in_both_forms(self):
+        """`oumv status --workspace_dir <repo>` must answer for that repo: the
+        routing brief and the apply_edits nudge both point at the flag."""
+        from src.oumv_gateway import OUMVGateway
+        calls = []
+
+        def fake_status(workspace_dir=None, warm_graph=True):
+            calls.append(workspace_dir)
+            return {
+                "frontend": {"status": "OK", "name": "n/a"},
+                "backend": {"status": "OK", "name": "n/a"},
+                "workspace": workspace_dir,
+            }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            for argv in (["--workspace_dir", tmp], [f"--workspace_dir={tmp}"]):
+                with patch.object(OUMVGateway, "status", side_effect=fake_status), \
+                     patch("sys.stdout", io.StringIO()):
+                    main(["oumv", "status", *argv])
+        self.assertEqual(calls, [tmp, tmp])
+
     def test_cli_expand_ref_found(self):
         from src.stash import stash_block
         _, marker = stash_block("SECRET_BLOCK_XYZ", source="cli_test")

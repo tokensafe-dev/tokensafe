@@ -959,6 +959,16 @@ def main(argv: Optional[List[str]] = None):
 
     elif command == "oumv":
         sub = args[1] if len(args) > 1 else "status"
+        # A session may hold several repos: `oumv status --workspace_dir <repo>`
+        # must answer for that repo, not for the process cwd. The routing brief
+        # and the apply_edits nudge both point at this form.
+        workspace_dir = ""
+        for i, arg in enumerate(args):
+            if arg in ("--workspace_dir", "--workspace-dir") and i + 1 < len(args):
+                workspace_dir = str(args[i + 1])
+            elif arg.startswith(("--workspace_dir=", "--workspace-dir=")):
+                workspace_dir = arg.split("=", 1)[1]
+        workspace = os.path.abspath(os.path.expanduser(workspace_dir)) if workspace_dir else os.getcwd()
         if sub in ("doctor", "audit"):
             from src.retrofit import run_doctor
             if "--prune" in args[2:]:
@@ -981,7 +991,7 @@ def main(argv: Optional[List[str]] = None):
                     f"ledger archives: {prune_archives()}"
                 )
                 return
-            doc = run_doctor(os.getcwd())
+            doc = run_doctor(workspace)
             print(f"\n\033[1m\033[36m⚡ TOKENSAFE OUMV DOCTOR ⚡\033[0m\n")
             print(f"  Config (.tokensafe/oumv.json):     {'✔ Present' if doc['config_present'] else '○ Not found (run tokensafe integrate)'}")
             print(f"  Runtime Beacon (.tokensafe/...):   {'✔ Active' if doc['runtime_beacon_present'] else '○ Offline (DevServer not running)'}")
@@ -1001,7 +1011,7 @@ def main(argv: Optional[List[str]] = None):
             print()
         else:
             from src.oumv_gateway import OUMVGateway
-            status = OUMVGateway.status()
+            status = OUMVGateway.status(workspace_dir=workspace)
             print(f"\n\033[1m\033[36m⚡ TOKENSAFE OUMV RUNTIME STATUS ⚡\033[0m\n")
             print(f"  Frontend Runtime:  {status['frontend'].get('status', 'OK')} ({status['frontend'].get('name', 'N/A')})")
             print(f"  Backend Runtime:   {status['backend'].get('status', 'OK')} ({status['backend'].get('name', 'N/A')})")
