@@ -1,0 +1,15 @@
+{
+  "name": "tokensafe",
+  "owner": {
+    "name": "TokenSafe",
+    "url": "https://tokensafe.dev"
+  },
+  "plugins": [
+    {
+      "name": "tokensafe",
+      "source": "./",
+      "description": "Enforced context optimization for Claude Code: blocking guards, PostToolUse output compaction, symbol/AST slicing, post-compaction recovery, and measured savings.",
+      "version": "4.16.0"
+    }
+  ]
+}

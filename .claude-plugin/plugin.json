@@ -1,0 +1,21 @@
+{
+  "name": "tokensafe",
+  "version": "4.16.0",
+  "description": "Local runtime firewall and zero-loss context optimizer for AI coding agents: enforced tool-output compaction, symbol/AST slicing, post-compaction recovery, and measured savings.",
+  "author": {
+    "name": "TokenSafe",
+    "url": "https://tokensafe.dev"
+  },
+  "homepage": "https://tokensafe.dev",
+  "repository": "https://github.com/tokensafe-dev/tokensafe",
+  "license": "Apache-2.0",
+  "keywords": [
+    "tokens",
+    "context",
+    "compaction",
+    "mcp",
+    "claude-code"
+  ],
+  "hooks": "./.claude-plugin/hooks.json",
+  "mcpServers": "./.mcp.json"
+}

@@ -11,6 +11,8 @@
   "files": [
     "bin/tokensafe.js",
     "bin/tokensafe",
+    "bin/tokensafe-claude-hook",
+    "bin/tokensafe-mcp",
     "bin/agy-tokens",
     "bin/python-runtime.json",
     "src/",
@@ -29,6 +31,8 @@
     "extensions/",
     "assets/",
     ".codex-plugin/",
+    ".claude-plugin/",
+    ".mcp.json",
     "plugin.json",
     "kimi.plugin.json",
     "server.json",

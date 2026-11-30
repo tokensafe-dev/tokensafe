@@ -399,7 +399,8 @@ class AgentInstaller:
         Codex has no lifecycle hooks (MCP + AGENTS.md remain the integration)."""
         if agent_key == "codex":
             return False, "Codex CLI has no lifecycle hooks — MCP + AGENTS.md stay the integration"
-        if agent_key not in ("claude_code", "cursor", "kimi", "zcode"):
+        from src.host_capabilities import supports
+        if not supports(agent_key, "hooks"):
             return False, "hooks not applicable for this agent"
 
         claude_cmd = cls._tokensafe_hook_command("claude_code_hook.py")
@@ -475,6 +476,24 @@ class AgentInstaller:
             data, err = cls._load_json_with_backup(config_file)
             if err or data is None:
                 return False, err or f"Failed to parse {config_file}"
+            # Zero-token savings statusline: register only when the field is free
+            # or already ours; a user's custom statusline is left untouched.
+            status_cmd = quote_hook_command([
+                PYTHON_BIN,
+                os.path.join(PROJECT_ROOT, "bin", "tokensafe"),
+                "statusline",
+            ])
+            current_status = data.get("statusLine")
+            status_owned = (
+                isinstance(current_status, dict)
+                and "tokensafe" in str(current_status.get("command", "")).lower()
+            )
+            status_changed = False
+            if (not current_status or status_owned) and (
+                not isinstance(current_status, dict) or current_status.get("command") != status_cmd
+            ):
+                data["statusLine"] = {"type": "command", "command": status_cmd, "padding": 0}
+                status_changed = True
             hooks = data.get("hooks") if isinstance(data.get("hooks"), dict) else {}
             prompt_entry = {"hooks": [{"type": "command", "command": claude_cmd, "timeout": 10}]}
             bash_entry = {"matcher": "Bash", "hooks": [{"type": "command", "command": claude_cmd, "timeout": 10}]}
@@ -490,6 +509,11 @@ class AgentInstaller:
             # transcript (opt-in via TOKENSAFE_FOLD_AT_REST=1; the hook itself
             # is a no-op while the flag is off).
             stop_entry = {"hooks": [{"type": "command", "command": claude_cmd, "timeout": 15}]}
+            # Compaction survival: PreCompact arms the marker, PostCompact
+            # injects the recovery digest (one-shot). Hosts without these events
+            # fall back to the usage-ledger prompt-shrink detector.
+            precompact_entry = {"hooks": [{"type": "command", "command": claude_cmd, "timeout": 10}]}
+            postcompact_entry = {"hooks": [{"type": "command", "command": claude_cmd, "timeout": 10}]}
 
             def _sync_claude_event(event_name: str, default_entry: dict) -> bool:
                 entries = hooks.get(event_name)
@@ -527,13 +551,15 @@ class AgentInstaller:
                 _sync_claude_event("PreToolUse", stale_edit_entry),
                 _sync_claude_event("PostToolUse", post_bash_entry),
                 _sync_claude_event("PostToolUse", post_track_entry),
+                _sync_claude_event("PreCompact", precompact_entry),
+                _sync_claude_event("PostCompact", postcompact_entry),
                 _sync_claude_event("Stop", stop_entry),
-            ])
+            ]) or status_changed
             if not changed:
                 return True, "TokenSafe Claude Code hooks already registered"
             data["hooks"] = hooks
             cls._atomic_write_json(config_file, data)
-            return True, "hooks registered (SessionStart + UserPromptSubmit + PreToolUse guard/write/stale + PostToolUse compact/tracking + Stop fold-at-rest)"
+            return True, "hooks registered (SessionStart + UserPromptSubmit + PreToolUse guard/write/stale + PostToolUse compact/tracking + PreCompact/PostCompact recovery + Stop fold-at-rest)"
 
         if agent_key == "zcode":
             config_file = os.path.join(HOME, ".zcode", "cli", "config.json")
@@ -689,8 +715,16 @@ class AgentInstaller:
             data, err = cls._load_json_with_backup(config_file)
             if err or data is None:
                 return False, err or f"Failed to parse {config_file}"
+            status_changed = False
+            current_status = data.get("statusLine")
+            if isinstance(current_status, dict) and "tokensafe" in str(current_status.get("command", "")).lower():
+                data.pop("statusLine", None)
+                status_changed = True
             hooks = data.get("hooks")
             if not isinstance(hooks, dict):
+                if status_changed:
+                    cls._atomic_write_json(config_file, data)
+                    return True, "Removed TokenSafe status line from Claude Code settings.json"
                 return True, "No hooks in Claude Code settings.json"
 
             changed = False
@@ -718,13 +752,13 @@ class AgentInstaller:
                     hooks.pop(event_name, None)
                     changed = True
 
-            if changed:
+            if changed or status_changed:
                 if not hooks:
                     data.pop("hooks", None)
                 else:
                     data["hooks"] = hooks
                 cls._atomic_write_json(config_file, data)
-                return True, "Removed TokenSafe hooks from Claude Code settings.json"
+                return True, "Removed TokenSafe hooks/status line from Claude Code settings.json"
             return True, "No TokenSafe hooks found in Claude Code settings.json"
 
         if agent_key == "zcode":

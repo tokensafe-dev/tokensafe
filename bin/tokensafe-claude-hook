@@ -1,0 +1,18 @@
+#!/bin/sh
+# Claude Code plugin hook launcher.
+# Fail-open: when the Python engine is missing, emit an empty hook response so
+# the host session continues untouched.
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." 2>/dev/null && pwd) || { printf '{}\n'; exit 0; }
+PY="${TOKENSAFE_PYTHON:-}"
+if [ -z "$PY" ]; then
+  if [ -x "$HOME/.tokensafe/venv/bin/python3" ]; then
+    PY="$HOME/.tokensafe/venv/bin/python3"
+  else
+    PY="python3"
+  fi
+fi
+if ! command -v "$PY" >/dev/null 2>&1; then
+  printf '{}\n'
+  exit 0
+fi
+exec "$PY" "$ROOT/hooks/claude_code_hook.py"

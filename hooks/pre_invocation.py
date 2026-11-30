@@ -364,6 +364,25 @@ def _handle(payload: dict) -> dict:
         except Exception:
             pass
 
+    # 6.5 Compaction survival: no PreCompact event on this host, so the marker
+    #     comes from the usage-ledger fallback on the previous Stop.
+    try:
+        from src.transcript_recall import remember_session
+        from src.compaction_recovery import consume_digest
+        remember_session(conversation_id, transcript_path, agent="antigravity", cwd=hook_cwd)
+        _digest = consume_digest(conversation_id, transcript_path, "antigravity")
+        if _digest:
+            inject_steps.append({
+                "systemMessage": {
+                    "systemMessage": _digest,
+                    "metadata": {
+                        "user_markdown": "♻️ **TokenSafe**: restored the context the last compaction dropped."
+                    },
+                }
+            })
+    except Exception:
+        pass
+
     return {"injectSteps": inject_steps} if inject_steps else {}
 
 

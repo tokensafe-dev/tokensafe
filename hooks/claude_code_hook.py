@@ -29,6 +29,37 @@ AGENT = "claude_code"
 
 def handle(event: str, payload: dict, agent: str = AGENT) -> dict:
     session_id = str(payload.get("session_id") or "") or f"hook_{agent}"
+    transcript_path = str(payload.get("transcript_path") or "")
+
+    if event == "PreCompact":
+        # Arm the one-shot digest while the pre-compaction turns still exist.
+        try:
+            from src.transcript_recall import remember_session
+            from src.compaction_recovery import mark_pending
+            remember_session(session_id, transcript_path, agent=agent, cwd=str(payload.get("cwd") or ""))
+            mark_pending(session_id, transcript_path, agent=agent, reason=str(payload.get("trigger") or "pre_compact"))
+        except Exception:
+            pass
+        return {}
+
+    if event == "PostCompact":
+        # The host already rewrote the prompt; hand the model the pointers it
+        # would otherwise reconstruct by re-reading files.
+        try:
+            from src.transcript_recall import remember_session
+            from src.compaction_recovery import consume_digest
+            remember_session(session_id, transcript_path, agent=agent, cwd=str(payload.get("cwd") or ""))
+            digest = consume_digest(session_id, transcript_path, agent)
+            if digest:
+                return {
+                    "hookSpecificOutput": {
+                        "hookEventName": "PostCompact",
+                        "additionalContext": digest,
+                    }
+                }
+        except Exception:
+            pass
+        return {}
 
     if event == "SessionStart":
         # One-shot session injection (mirrors the Antigravity SessionStart
@@ -114,6 +145,22 @@ def handle(event: str, payload: dict, agent: str = AGENT) -> dict:
             cum_banner = format_cumulative_banner()
             if cum_banner:
                 extra = f"{extra}\n\n{cum_banner}"
+        except Exception:
+            pass
+        # Compaction survival: remember where this session's transcript lives,
+        # sweep abandoned markers, and inject the one-shot recovery digest when
+        # the host starts a session from a compaction (or a fallback detector
+        # armed a marker on the previous Stop).
+        try:
+            from src.transcript_recall import remember_session
+            from src.compaction_recovery import sweep_stale, mark_pending, consume_digest
+            remember_session(session_id, transcript_path, agent=agent, cwd=str(payload.get("cwd") or ""))
+            sweep_stale()
+            if str(payload.get("source") or "").strip().lower() == "compact":
+                mark_pending(session_id, transcript_path, agent=agent, reason="session_start_compact")
+            digest = consume_digest(session_id, transcript_path, agent)
+            if digest:
+                extra = f"{extra}\n\n{digest}"
         except Exception:
             pass
         return {
@@ -221,6 +268,18 @@ def handle(event: str, payload: dict, agent: str = AGENT) -> dict:
             _delegated = _take_delegation(session_id)
             if _delegated:
                 parts.append(_render_delegation(_delegated))
+        except Exception:
+            pass
+
+        # One-shot post-compaction recovery (PreCompact/PostCompact marker or a
+        # fallback detection on the previous Stop).
+        try:
+            from src.transcript_recall import remember_session
+            from src.compaction_recovery import consume_digest
+            remember_session(session_id, transcript_path, agent=agent, cwd=str(payload.get("cwd") or ""))
+            digest = consume_digest(session_id, transcript_path, agent)
+            if digest:
+                parts.append(digest)
         except Exception:
             pass
 

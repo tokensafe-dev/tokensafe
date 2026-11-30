@@ -216,6 +216,27 @@ def main():
     except Exception:
         pass
 
+    # Compaction survival (the host has no PreCompact/PostCompact event, so the
+    # marker comes from the usage-ledger fallback on the previous Stop).
+    try:
+        from src.transcript_recall import remember_session
+        from src.compaction_recovery import consume_digest
+        _sid = str(payload.get("conversationId") or "")
+        _tp = str(payload.get("transcriptPath") or "")
+        remember_session(_sid, _tp, agent="antigravity", cwd=workspace_root)
+        _digest = consume_digest(_sid, _tp, "antigravity")
+        if _digest:
+            inject_steps.append({
+                "systemMessage": {
+                    "systemMessage": _digest,
+                    "metadata": {
+                        "user_markdown": "♻️ **TokenSafe**: restored the context the last compaction dropped."
+                    },
+                }
+            })
+    except Exception:
+        pass
+
     print(json.dumps({"injectSteps": inject_steps}))
 
 

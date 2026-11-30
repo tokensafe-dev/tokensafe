@@ -110,6 +110,8 @@ def _print_help():
     print("  stats / markdown / html        Savings analytics (terminal / .md report / dashboard)")
     print("  savings [--json]               Canonical totals + last event (cite these numbers, never guess)")
     print("  usage [--json] [--session ID]  Per-session context report: peak, host compactions, cache-miss events")
+    print("  recall <query> [--sessions this|project|all] [--json] [--id S:N]  BM25 search over prior session transcripts")
+    print("  statusline                     Zero-token savings line for the host status bar")
     print("  bench-oumv [--target go|react] [--tasks all] [--arms baseline,oumv] [--runs N] [--budget USD]   Measured agent benchmark")
     print("  dict lint|coverage|show|apply String catalogs: suspect keys only, byte-preserving write-back")
     print("  status                         One-screen health check: hooks, weekly savings, tier, sync")
@@ -370,6 +372,78 @@ def main(argv: Optional[List[str]] = None):
             if last:
                 print(f"  Last event:          {last.get('event_type')} — {last.get('saved_tokens'):,} tokens at {last.get('timestamp')}")
             print()
+
+    elif command == "statusline":
+        from src.statusline import render_statusline
+        line = render_statusline()
+        if line:
+            print(line)
+
+    elif command in ("recall", "transcript-recall"):
+        query, scope, turn_id = "", "project", ""
+        since = until = transcript_path = ""
+        limit = 10
+        as_json = "--json" in args
+        idx = 1
+        while idx < len(args):
+            arg = args[idx]
+            value = ""
+            key = arg
+            if arg.startswith("--") and "=" in arg:
+                key, value = arg.split("=", 1)
+            if key in ("--sessions", "--scope") and not value and idx + 1 < len(args):
+                value = args[idx + 1]
+                idx += 1
+            if key in ("--limit",) and not value and idx + 1 < len(args):
+                value = args[idx + 1]
+                idx += 1
+            if key in ("--since", "--until", "--transcript", "--id") and not value and idx + 1 < len(args):
+                value = args[idx + 1]
+                idx += 1
+            if key in ("--sessions", "--scope"):
+                scope = value or scope
+            elif key == "--limit":
+                try:
+                    limit = int(value)
+                except ValueError:
+                    pass
+            elif key == "--since":
+                since = value
+            elif key == "--until":
+                until = value
+            elif key == "--transcript":
+                transcript_path = value
+            elif key == "--id":
+                turn_id = value
+            elif not arg.startswith("-") and not query:
+                query = arg
+            idx += 1
+        from src.transcript_recall import drill_down, search
+        session_id = os.environ.get("TOKENSAFE_SESSION_ID", "")
+        if turn_id:
+            result = drill_down(
+                turn_id,
+                scope="all",
+                cwd=os.getcwd(),
+                session_id=session_id,
+                transcript_path=transcript_path,
+            )
+        else:
+            result = search(
+                query=query,
+                scope=scope,
+                cwd=os.getcwd(),
+                session_id=session_id,
+                transcript_path=transcript_path,
+                since=since,
+                until=until,
+                limit=limit,
+            )
+        if as_json:
+            import json as _json
+            print(_json.dumps(result, indent=2, ensure_ascii=False))
+        else:
+            print(result.get("text") or result.get("reason") or "(no results)")
 
     elif command in ("usage", "output"):
         # MetricsTracker is imported at module level on purpose: a function-local
@@ -1573,6 +1647,28 @@ def main(argv: Optional[List[str]] = None):
             print()
 
         print(EnvironmentAuditor.format_cli_report())
+
+        # Honest per-host feature matrix: what is enforced vs merely available.
+        try:
+            from src.host_capabilities import matrix_rows
+            print("\n\033[1m\033[36m⚡ HOST CAPABILITIES ⚡\033[0m")
+            for row in matrix_rows():
+                flags = []
+                for key, label in (
+                    ("hooks", "hooks"),
+                    ("precompact", "pre-compact"),
+                    ("postcompact", "post-compact"),
+                    ("session_injection", "session-inject"),
+                    ("prompt_injection", "prompt-inject"),
+                    ("statusline", "statusline"),
+                    ("transcript", "transcript"),
+                ):
+                    if row.get(key):
+                        flags.append(label)
+                print(f"  {row['host']:<15} {' · '.join(flags) if flags else 'MCP/rules only'}")
+            print()
+        except Exception:
+            pass
 
         conflicts = CompetitorAuditor.audit()
         if conflicts:

@@ -1,0 +1,17 @@
+#!/bin/sh
+# Claude Code plugin MCP launcher (stdio).
+# Requires the Python engine; exits with a clear message instead of a traceback.
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." 2>/dev/null && pwd) || exit 1
+PY="${TOKENSAFE_PYTHON:-}"
+if [ -z "$PY" ]; then
+  if [ -x "$HOME/.tokensafe/venv/bin/python3" ]; then
+    PY="$HOME/.tokensafe/venv/bin/python3"
+  else
+    PY="python3"
+  fi
+fi
+if ! command -v "$PY" >/dev/null 2>&1; then
+  echo "tokensafe: python3 not found; install TokenSafe with 'tokensafe install' or curl -fsSL https://tokensafe.dev/install.sh | bash" >&2
+  exit 1
+fi
+PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}" exec "$PY" "$ROOT/src/mcp_server.py"

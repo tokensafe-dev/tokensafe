@@ -2197,6 +2197,54 @@ class CodeGraph:
                     return hits, {"scanned_files": scanned, "total_files": total, "partial": True}
         return hits, {"scanned_files": scanned, "total_files": total, "partial": scanned < total}
 
+    def get_import_neighborhood(self, rel_path: str, limit: int = 40) -> Dict[str, Any]:
+        """Direct importers and imported files for one file (file-level edges).
+
+        Answers "who breaks if I rename/move this?" without a full impact walk,
+        and "what does this file pull in?" without re-reading its imports.
+        """
+        raw = (rel_path or "").strip().replace("\\", "/")
+        if not raw:
+            return {"file": "", "importers": [], "imports": [], "counts": {"importers": 0, "imports": 0}}
+        if os.path.isabs(raw):
+            try:
+                raw = os.path.relpath(raw, self.root_dir)
+            except ValueError:
+                pass
+        raw = os.path.normpath(raw).replace("\\", "/")
+        while raw.startswith("./"):
+            raw = raw[2:]
+        raw = raw.lstrip("/")
+        key = f"file:{raw}"
+
+        def _files(values: Set[str]) -> List[str]:
+            out = []
+            for value in values or set():
+                if isinstance(value, str) and value.startswith("file:"):
+                    out.append(value[5:])
+            return sorted(set(out))
+
+        importers = _files(self.rev_edges.get(key, set()))
+        imports = _files(self.edges.get(key, set()))
+
+        def _describe(paths: List[str]) -> List[Dict[str, Any]]:
+            rows = []
+            for path in paths[: max(1, int(limit or 40))]:
+                rows.append({
+                    "file": path,
+                    "symbols": len(self.file_symbols.get(path, [])),
+                    "endpoints": len(self.file_endpoints.get(path, [])),
+                })
+            return rows
+
+        return {
+            "file": raw,
+            "importers": _describe(importers),
+            "imports": _describe(imports),
+            "counts": {"importers": len(importers), "imports": len(imports)},
+            "provenance": "static",
+        }
+
     def get_static_impact(self, target: str, max_depth: int = 3) -> Dict[str, Any]:
         """
         Static impact analysis over the AST graph: reverse-dependency walk

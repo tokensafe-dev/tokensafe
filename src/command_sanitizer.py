@@ -1078,13 +1078,25 @@ class CommandSanitizer:
             return None
         from src.format_parsers.ansi import strip_ansi
         raw = strip_ansi(raw)
+
+        # Every replacement passes the format-invariant gate: no inflation, no
+        # dropped diff/table/declaration lines, and structural lossy output gets
+        # an exact-recovery anchor. A rejected candidate keeps the raw output.
+        from src.format_invariants import gate as _format_gate
+
+        def _accept(candidate: Optional[str]) -> Optional[Tuple[str, int, int]]:
+            if not candidate:
+                return None
+            gated = _format_gate(raw, candidate)
+            return (gated, len(raw), len(gated)) if gated else None
+
         if resolved_exit is None:
             # Unknown exit status: refuse to mute anything that looks like a failure,
             # but allow noise-only stripping (tracebacks stay intact) when it saves >=15%.
             if re.search(r"Traceback|AssertionError|\bERROR\b|FAILED|exit code [1-9]", raw):
                 stripped = cls._strip_failure_noise(raw)
                 if len(stripped) < len(raw) * 0.85:
-                    return stripped, len(raw), len(stripped)
+                    return _accept(stripped)
                 return None
             resolved_exit = 0
         elif resolved_exit != 0:
@@ -1092,24 +1104,24 @@ class CommandSanitizer:
             from src.test_parsers import TestOutputParser
             compacted_test, was_test = TestOutputParser.compact(raw)
             if was_test and len(compacted_test) < len(raw) * 0.85:
-                return compacted_test, len(raw), len(compacted_test)
+                return _accept(compacted_test)
 
             from src.build_parsers import BuildOutputParser
             compacted_build, was_build = BuildOutputParser.compact(raw, resolved_exit)
             if was_build and len(compacted_build) < len(raw) * 0.85:
-                return compacted_build, len(raw), len(compacted_build)
+                return _accept(compacted_build)
 
             # Failed run: failure noise (progress dots / blank runs / verbose PASSED lines)
             # is stripped while every traceback frame stays intact; skip when it saves <15%.
             stripped = cls._strip_failure_noise(raw)
             if len(stripped) >= len(raw) * 0.85:
                 return None
-            return stripped, len(raw), len(stripped)
+            return _accept(stripped)
         # Check build output parser first (vite, next, webpack, cargo, go build)
         from src.build_parsers import BuildOutputParser
         compacted_build, was_build = BuildOutputParser.compact(raw, resolved_exit)
         if was_build and len(compacted_build) < len(raw) * 0.8:
-            return compacted_build, len(raw), len(compacted_build)
+            return _accept(compacted_build)
 
         # Docker build logs: the reducer already folds STEP/#n stage lines and keeps
         # errors, but only `tokensafe wrap` and the result ledger used it — this path
@@ -1118,9 +1130,9 @@ class CommandSanitizer:
         from src.format_parsers.docker_k8s import ContainerAndK8sReducer
         reduced_docker, was_docker = ContainerAndK8sReducer.reduce_docker_build(raw)
         if was_docker and len(reduced_docker) < len(raw) * 0.8:
-            return reduced_docker, len(raw), len(reduced_docker)
+            return _accept(reduced_docker)
 
         compacted = cls.compact_test_output(raw, resolved_exit)
         if compacted is raw or len(compacted) >= len(raw) * 0.6:
             return None
-        return compacted, len(raw), len(compacted)
+        return _accept(compacted)

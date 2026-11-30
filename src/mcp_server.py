@@ -912,6 +912,9 @@ TOOLS = [{'name': 'smart_read_file',
                                  'dep_mode': {'type': 'string', 'enum': ['signature', 'full']},
                                  'include_deps': {'type': 'boolean'},
                                  'force_full': {'type': 'boolean'},
+                                 'if_modified_since': {'type': 'string',
+                                                       'description': 'ISO timestamp or nanosecond mtime from a previous '
+                                                                      'response; an unchanged file returns a one-line stub'},
                                  'targets': {'type': 'array',
                                              'maxItems': 8,
                                              'items': {'type': 'object',
@@ -986,7 +989,7 @@ TOOLS = [{'name': 'smart_read_file',
   'description': "Structure without crawling: view='graph' (God Nodes), 'api' (exports) or 'tree' "
                  '(directories).',
   'inputSchema': {'type': 'object',
-                  'properties': {'view': {'type': 'string', 'enum': ['graph', 'api', 'tree']},
+                  'properties': {'view': {'type': 'string', 'enum': ['graph', 'api', 'tree', 'importers']},
                                  'project_path': {'type': 'string',
                                                   'description': 'Absolute path in multi-repo setups'},
                                  'path': {'type': 'string'},
@@ -997,11 +1000,12 @@ TOOLS = [{'name': 'smart_read_file',
   'annotations': {'readOnlyHint': False},
   'description': "Context hygiene: 'budget' (score S-F), 'compact' (fold transcript), 'prune' (drop "
                  "superseded reads), 'mistakes', 'metrics', 'remember' (store a decision/note/preference), "
-                 "'recall' (read project memory), 'forget' (remove one entry by id).",
+                 "'recall' (read project memory), 'forget' (remove one entry by id), "
+                 "'recall_transcript' (BM25 search over prior session transcripts).",
   'inputSchema': {'type': 'object',
                   'properties': {'action': {'type': 'string',
                                             'enum': ['budget', 'compact', 'prune', 'mistakes', 'metrics',
-                                                     'remember', 'recall', 'forget']},
+                                                     'remember', 'recall', 'forget', 'recall_transcript']},
                                  'model': {'type': 'string'},
                                  'transcript_path': {'type': 'string'},
                                  'kind': {'type': 'string',
@@ -1012,8 +1016,17 @@ TOOLS = [{'name': 'smart_read_file',
                                  'files': {'type': 'array',
                                            'items': {'type': 'string'},
                                            'description': 'remember: files this decision touches'},
-                                 'id': {'type': 'string', 'description': 'forget: entry id'},
-                                 'query': {'type': 'string', 'description': 'recall: optional filter'},
+                                 'id': {'type': 'string',
+                                        'description': 'forget: entry id; recall_transcript: <session>:<index> drill-down'},
+                                 'query': {'type': 'string',
+                                           'description': 'recall: optional filter; recall_transcript: search terms'},
+                                 'scope': {'type': 'string',
+                                           'enum': ['this', 'project', 'all'],
+                                           'description': 'recall_transcript: transcript scope (default project)'},
+                                 'since': {'type': 'string',
+                                           'description': 'recall_transcript: ISO lower bound'},
+                                 'until': {'type': 'string',
+                                           'description': 'recall_transcript: ISO upper bound'},
                                  'limit': {'type': 'integer'},
                                  'workspace_dir': {'type': 'string'}}}},
  {'name': 'oumv',
@@ -2243,6 +2256,43 @@ def _project_memory_action(action: str, args: dict) -> dict:
     return {"content": [{"type": "text", "text": json.dumps(payload, indent=2, ensure_ascii=False)}]}
 
 
+def _transcript_recall_action(args: dict) -> dict:
+    """`session_context(recall_transcript|id)` — search prior agent sessions."""
+    from src.transcript_recall import drill_down, search
+
+    root = str(
+        args.get("workspace_dir")
+        or args.get("cwd")
+        or args.get("project_path")
+        or _workspace_root()
+        or os.getcwd()
+    )
+    scope = str(args.get("scope") or "project").strip().lower()
+    if scope not in ("this", "project", "all"):
+        scope = "project"
+    if args.get("id"):
+        payload = drill_down(
+            str(args.get("id") or ""),
+            scope="all",
+            cwd=root,
+            session_id=_mcp_session_id(),
+            transcript_path=str(args.get("transcript_path") or ""),
+        )
+    else:
+        payload = search(
+            query=str(args.get("query") or ""),
+            scope=scope,
+            cwd=root,
+            session_id=_mcp_session_id(),
+            transcript_path=str(args.get("transcript_path") or ""),
+            since=str(args.get("since") or ""),
+            until=str(args.get("until") or ""),
+            limit=int(args.get("limit") or 10),
+        )
+        payload["ok"] = True
+    return {"content": [{"type": "text", "text": json.dumps(payload, indent=2, ensure_ascii=False)}]}
+
+
 def handle_tool_call(name: str, args: dict) -> dict:
     if args is None or not isinstance(args, dict):
         args = {}
@@ -2315,6 +2365,7 @@ _REPO_MAP_ACTIONS = {
     "graph": "get_architecture_graph",
     "api": "get_api_surface",
     "tree": "list_dir",
+    "importers": "get_import_neighborhood",
 }
 _SESSION_CONTEXT_ACTIONS = {
     "budget": "context_budget",
@@ -2348,6 +2399,30 @@ _HELPER_ACTIONS = {
     "dict": "dict_catalog",
     "bundle-probe": "bundle_probe",
 }
+
+
+def _parse_if_modified_since(value: Any) -> Optional[int]:
+    """Read an ISO timestamp or a nanosecond mtime; None when unparseable."""
+    if value is None:
+        return None
+    raw = str(value).strip()
+    if not raw:
+        return None
+    try:
+        if raw.isdigit():
+            number = int(raw)
+            # Heuristic: seconds are ~1.7e9, milliseconds ~1.7e12, ns ~1.7e18.
+            if number > 10**15:
+                return number
+            if number > 10**11:
+                return number * 1_000_000
+            return number * 1_000_000_000
+        from datetime import datetime
+
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        return int(parsed.timestamp() * 1_000_000_000)
+    except Exception:
+        return None
 
 
 def _dispatch_tool_call(name: str, args: dict) -> dict:
@@ -2406,17 +2481,21 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
     elif name == "repo_map":
         view = str(args.get("view") or "graph").strip().lower()
         if view not in _REPO_MAP_ACTIONS:
-            return _fallback_error("repo_map", f"unknown view '{view}' (expected graph|api|tree)")
+            return _fallback_error("repo_map", f"unknown view '{view}' (expected graph|api|tree|importers)")
         mapped = _REPO_MAP_ACTIONS[view]
         if view == "tree" and not args.get("path"):
             args = dict(args, path=args.get("project_path") or ".")
         elif view in ("graph", "api") and not args.get("project_path") and args.get("path"):
             args = dict(args, project_path=args.get("path"))
+        elif view == "importers" and not args.get("path"):
+            return _fallback_error("repo_map", "importers needs `path` (the file to inspect)")
         name = mapped
     elif name == "session_context":
         action = str(args.get("action") or "budget").strip().lower()
         if action in ("remember", "recall", "forget"):
             return _project_memory_action(action, args)
+        if action == "recall_transcript":
+            return _transcript_recall_action(args)
         if action not in _SESSION_CONTEXT_ACTIONS:
             return _fallback_error("session_context", f"unknown action '{action}'")
         name = _SESSION_CONTEXT_ACTIONS[action]
@@ -2541,6 +2620,46 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                 return _fallback_error("smart_read_file", f"path is not a regular file: {path}")
         except OSError as e:
             return _fallback_error("smart_read_file", f"cannot stat path: {e}")
+
+        # Cheap delta read: when the caller already has this file and passes the
+        # mtime/timestamp it saw, an unchanged file answers with one line instead
+        # of re-emitting a slice. Explicit symbol/range requests bypass this.
+        ims_raw = args.get("if_modified_since")
+        if ims_raw and not symbol and start_line is None and end_line is None and not force_full:
+            since_ns = _parse_if_modified_since(ims_raw)
+            raw_ims = str(ims_raw).strip()
+            # ISO timestamps without a fraction are second-precision: compare
+            # whole seconds so a 10:00:00 stamp matches mtime 10:00:00.812.
+            second_precision = (
+                ("T" in raw_ims and "." not in raw_ims)
+                or (raw_ims.isdigit() and len(raw_ims) <= 10)
+            )
+            if since_ns is not None:
+                unchanged = (
+                    st.st_mtime_ns // 1_000_000_000 <= since_ns // 1_000_000_000
+                    if second_precision
+                    else st.st_mtime_ns <= since_ns
+                )
+            else:
+                unchanged = False
+            if unchanged:
+                try:
+                    rel = os.path.relpath(path, active_ws) if active_ws else path
+                except ValueError:
+                    rel = path
+                from datetime import datetime
+
+                mtime_iso = datetime.fromtimestamp(st.st_mtime_ns / 1_000_000_000).isoformat(timespec="seconds")
+                return {
+                    "content": [{
+                        "type": "text",
+                        "text": (
+                            f"// [TS: unchanged] {rel} (mtime {mtime_iso}, size {st.st_size:,})\n"
+                            "Reuse the content returned earlier; if your context was compacted, re-call "
+                            "smart_read_file without if_modified_since or with force_full=true."
+                        ),
+                    }]
+                }
 
         if _is_binary_file(path):
             return _fallback_error("smart_read_file", f"'{os.path.basename(path)}' appears to be a binary file")
@@ -3374,6 +3493,26 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
     elif name == "get_token_savings_metrics":
         dashboard = Dashboard(tracker)
         return {"content": [{"type": "text", "text": dashboard.render_markdown()}]}
+
+    elif name == "get_import_neighborhood":
+        target_abs, err = _resolve_project_root(args)
+        if err or not target_abs:
+            return {
+                "isError": True,
+                "content": [{"type": "text", "text": err or "Error: Invalid project_path."}]
+            }
+        target_file = str(args.get("path") or args.get("file_path") or "").strip()
+        if not target_file:
+            return _fallback_error("repo_map", "importers needs `path` (the file to inspect)")
+        graph = GraphEngine.get_instance(target_abs)
+        limit = args.get("limit")
+        try:
+            limit = int(limit) if limit is not None else 40
+        except (TypeError, ValueError):
+            limit = 40
+        payload = graph.get_import_neighborhood(target_file, limit=limit)
+        payload["project_root"] = graph.root_dir
+        return {"content": [{"type": "text", "text": json.dumps(payload, indent=2, ensure_ascii=False)}]}
 
     elif name == "get_architecture_graph":
         target_abs, err = _resolve_project_root(args)

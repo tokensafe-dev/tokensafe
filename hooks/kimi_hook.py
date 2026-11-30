@@ -33,6 +33,12 @@ AGENT = "kimi_code"
 def handle(event: str, payload: dict) -> dict:
     session_id = str(payload.get("session_id") or "") or f"hook_{AGENT}"
 
+    if event in ("PreCompact", "PostCompact"):
+        # Kimi speaks the Claude Code hook contract; reuse the shared handler so
+        # compaction survival stays single-sourced.
+        from hooks.claude_code_hook import handle as _cc_handle
+        return _cc_handle(event, payload, agent=AGENT)
+
     if event == "SessionStart":
         extra = TOKENSAFE_DIRECTIVES
         try:
@@ -92,6 +98,16 @@ def handle(event: str, payload: dict) -> dict:
                 extra = f"{extra}\n\n{cum_banner}"
         except Exception:
             pass
+        try:
+            from src.transcript_recall import remember_session
+            from src.compaction_recovery import consume_digest
+            _tp = str(payload.get("transcript_path") or "")
+            remember_session(session_id, _tp, agent=AGENT, cwd=str(payload.get("cwd") or ""))
+            digest = consume_digest(session_id, _tp, AGENT)
+            if digest:
+                extra = f"{extra}\n\n{digest}"
+        except Exception:
+            pass
         return {
             "hookSpecificOutput": {
                 "hookEventName": "SessionStart",
@@ -147,6 +163,17 @@ def handle(event: str, payload: dict) -> dict:
             )
             if burn_warn:
                 parts.append(burn_warn)
+        except Exception:
+            pass
+
+        try:
+            from src.transcript_recall import remember_session
+            from src.compaction_recovery import consume_digest
+            _tp = str(payload.get("transcript_path") or "")
+            remember_session(session_id, _tp, agent=AGENT, cwd=str(payload.get("cwd") or ""))
+            digest = consume_digest(session_id, _tp, AGENT)
+            if digest:
+                parts.append(digest)
         except Exception:
             pass
 

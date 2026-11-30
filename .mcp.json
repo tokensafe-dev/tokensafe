@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "tokensafe": {
+      "command": "sh",
+      "args": [
+        "${CLAUDE_PLUGIN_ROOT}/bin/tokensafe-mcp"
+      ]
+    }
+  }
+}

@@ -265,30 +265,70 @@ def _target_occurrence_lines(content: str, target: str, limit: int = 5) -> List[
     return out
 
 
-def _find_closest_line_hint(target: str, content: str, max_lines_preview: int = 5) -> str:
-    """Finds closest matching snippet in content to provide actionable line-drift retry guidance."""
-    target_first = target.splitlines()[0].strip() if target.splitlines() else target.strip()
-    if not target_first:
+def _find_closest_line_hint(target: str, content: str, max_lines_preview: int = 7) -> str:
+    """Suggest the closest block when an exact target misses.
+
+    A single-line hint cannot describe a drifted multi-line edit, so the matcher
+    slides a window of the target's length (plus/minus one line) across the file
+    and scores whole blocks with difflib. This is advisory only: the caller must
+    retry with the named range; nothing is applied automatically.
+    """
+    target_lines = [line.rstrip() for line in target.splitlines()]
+    if not target_lines:
         return "Target string is empty."
+    file_lines = content.splitlines()
+    if not file_lines:
+        return "Target string not found anywhere in file."
 
-    lines = content.splitlines()
-    best_ratio = 0.0
-    best_idx = -1
-    for idx, line in enumerate(lines):
-        ratio = difflib.SequenceMatcher(None, target_first, line.strip()).ratio()
-        if ratio > best_ratio:
-            best_ratio = ratio
-            best_idx = idx
+    target_block = "\n".join(target_lines)
+    span = len(target_lines)
+    first = target_lines[0].strip()
+    candidates = []
+    for idx, line in enumerate(file_lines):
+        if first:
+            first_ratio = difflib.SequenceMatcher(None, first, line.strip()).ratio()
+            if first_ratio < 0.45:
+                continue
+        for size in (span, max(1, span - 1), span + 1):
+            if idx + size > len(file_lines):
+                continue
+            block = "\n".join(part.rstrip() for part in file_lines[idx:idx + size])
+            ratio = difflib.SequenceMatcher(None, target_block, block).ratio()
+            candidates.append((ratio, idx, size))
+        if len(candidates) > 900:
+            break
 
-    if best_idx >= 0 and best_ratio > 0.4:
-        start = max(0, best_idx - 2)
-        end = min(len(lines), best_idx + 3)
-        preview = []
-        for i in range(start, end):
-            marker = ">> " if i == best_idx else "   "
-            preview.append(f"{marker}L{i+1}: {lines[i]}")
-        return f"Target not matched. Closest match at line {best_idx+1} (similarity {best_ratio:.0%}):\n" + "\n".join(preview)
-    return "Target string not found anywhere in file."
+    if not candidates:
+        return "Target string not found anywhere in file."
+    candidates.sort(key=lambda item: (item[0], -item[1]), reverse=True)
+    best_ratio, best_idx, best_size = candidates[0]
+    if best_ratio < 0.55:
+        return "Target string not found anywhere in file."
+
+    start = best_idx + 1
+    end = best_idx + best_size
+    rival = next(
+        (
+            item for item in candidates[1:]
+            if item[0] >= best_ratio - 0.03 and abs(item[1] - best_idx) >= best_size
+        ),
+        None,
+    )
+    ambiguity = ""
+    if rival and best_ratio < 0.97:
+        ambiguity = f" (a second candidate is at line {rival[1] + 1}, similarity {rival[0]:.0%})"
+
+    preview_start = max(0, best_idx - 1)
+    preview_end = min(len(file_lines), best_idx + best_size + 1)
+    preview = []
+    for index in range(preview_start, preview_end):
+        marker = ">> " if best_idx <= index < best_idx + best_size else "   "
+        preview.append(f"{marker}L{index + 1}: {file_lines[index]}")
+    return (
+        f"Closest block at lines {start}-{end} (similarity {best_ratio:.0%}){ambiguity}:\n"
+        + "\n".join(preview)
+        + f"\nRetry with start_line={start}, end_line={end}."
+    )
 
 
 def _dominant_newline(text: str) -> str:

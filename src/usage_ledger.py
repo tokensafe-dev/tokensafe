@@ -198,6 +198,19 @@ def update_from_transcript(
             # at a fraction of the previous context and is billed uncached once.
             if totals["last_context_tokens"] >= 50_000 and context < totals["last_context_tokens"] * 0.5:
                 totals["compactions"] += 1
+                # Hosts without PreCompact/PostCompact hooks only reveal the
+                # event here. Arm a one-shot recovery digest for the next
+                # session-start/prompt injection.
+                try:
+                    from src.compaction_recovery import mark_pending
+                    mark_pending(
+                        session_id,
+                        transcript_path=transcript_path,
+                        agent=agent,
+                        reason="context_drop",
+                    )
+                except Exception:
+                    pass
             totals["last_context_tokens"] = context
             totals["peak_context_tokens"] = max(totals["peak_context_tokens"], context)
         if miss:

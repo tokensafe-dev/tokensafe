@@ -203,9 +203,10 @@ class AgentFirewall:
 
             if use_pointer:
                 sym_label = f"::{symbol_key}" if symbol_key else ""
+                mtime_iso = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(current_mtime))
                 payload = (
                     f"// [TokenSafe Subagent Firewall: Pointer Hit for '{os.path.basename(abs_path)}{sym_label}' "
-                    f"(unchanged, sha256:{short_hash}) — reuse the content returned earlier in this session; "
+                    f"(unchanged, sha256:{short_hash}, mtime={mtime_iso}) — reuse the content returned earlier in this session; "
                     f"if you are a fresh subagent or your context was compacted, re-call smart_read_file with force_full=true]\n"
                 )
                 opt_tokens = count_tokens(payload)
