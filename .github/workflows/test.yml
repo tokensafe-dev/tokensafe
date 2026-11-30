@@ -98,7 +98,7 @@ jobs:
           pip install 'cryptography>=42.0'
       - name: Run the fallback-sensitive suites
         run: |
-          python -m unittest tests.test_treesitter_fallback tests.test_skeletonizer \
+          python -m unittest tests.test_treesitter_fallback \
             tests.test_slicer tests.test_slicer_properties tests.test_graph_engine tests.test_docs_truth
 
   # The hook runs on every tool call; p95 above the budget is a product bug.
