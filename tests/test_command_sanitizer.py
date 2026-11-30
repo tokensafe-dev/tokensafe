@@ -2,6 +2,7 @@ import json
 import os
 import tempfile
 import unittest
+from unittest.mock import patch
 from src.command_sanitizer import CommandSanitizer
 
 class TestCommandSanitizer(unittest.TestCase):
@@ -42,17 +43,23 @@ class TestCommandSanitizer(unittest.TestCase):
         new_cmd, saved, reason = CommandSanitizer.sanitize(cmd)
         self.assertIsNone(new_cmd)
 
-    def test_docker_build_tailed(self):
+    def test_docker_build_is_wrapped_and_keeps_its_exit_code(self):
         cmd = "docker build -t myapp ."
-        new_cmd, saved, reason = CommandSanitizer.sanitize(cmd)
+        with patch.object(CommandSanitizer, "_is_tokensafe_available", return_value=True):
+            new_cmd, saved, reason = CommandSanitizer.sanitize(cmd)
         self.assertIsNotNone(new_cmd)
-        self.assertIn("tail -50", new_cmd)
+        self.assertTrue(new_cmd.startswith("tokensafe wrap "))
+        self.assertIn("docker build -t myapp .", new_cmd)
+        # A tail pipeline would report tail's status instead of the build's.
+        self.assertNotIn("tail -50", new_cmd)
 
-    def test_docker_compose_build_tailed(self):
+    def test_docker_compose_build_is_wrapped(self):
         cmd = "docker compose build api"
-        new_cmd, saved, reason = CommandSanitizer.sanitize(cmd)
+        with patch.object(CommandSanitizer, "_is_tokensafe_available", return_value=True):
+            new_cmd, saved, reason = CommandSanitizer.sanitize(cmd)
         self.assertIsNotNone(new_cmd)
-        self.assertIn("tail -50", new_cmd)
+        self.assertIn("docker compose build api", new_cmd)
+        self.assertNotIn("tail -50", new_cmd)
 
     def test_docker_logs_tail_untouched(self):
         cmd = "docker logs --tail 50 app"

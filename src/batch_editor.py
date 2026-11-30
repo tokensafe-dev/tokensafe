@@ -491,12 +491,18 @@ def execute_batch_edits(
     best_effort: bool = False,
     dry_run: bool = False,
     verify: Optional[str] = None,
-    verify_timeout_sec: int = 30,
+    verify_timeout_sec: int = 120,
+    strict_verify: bool = False,
     cwd: Optional[str] = None
 ) -> Dict[str, Any]:
     """
     Applies multi-file, multi-hunk edits in memory, writes atomically or best-effort,
     and optionally executes an inline verify command.
+
+    `strict_verify` only decides what a failed verify does to the tree: with it, the
+    edit is rolled back (the old atomic contract); without it, the edits stay and the
+    verdict is reported, because a red suite is information rather than an instruction
+    to discard the caller's work.
     """
     if not isinstance(edits, list) or not edits:
         return {
@@ -925,9 +931,18 @@ def execute_batch_edits(
     }
 
     def _rollback_after_verify_failure() -> None:
-        """Atomic mode means atomic including the verification step: keep the tree consistent."""
+        """Report a failed verdict; only `strict_verify` restores the tree."""
         nonlocal rolled_back
         if best_effort:
+            return
+        if not strict_verify:
+            result["edits_kept"] = True
+            if isinstance(result.get("verify"), dict):
+                result["verify"]["rolled_back"] = False
+                result["verify"]["hint"] = (
+                    "Edits kept: a failed verify is a verdict, not a rollback. "
+                    "Pass strict_verify=true to restore the files on failure."
+                )
             return
         _restore_backups()
         rolled_back = True

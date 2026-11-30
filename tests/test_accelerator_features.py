@@ -427,8 +427,8 @@ class TestAcceleratorFeatures(unittest.TestCase):
         with open(target, "r", encoding="utf-8") as f:
             self.assertEqual(f.read(), "x = 1\n")
 
-    def test_batch_editor_verify_failure_rolls_back(self):
-        """Atomic mode means the verify step cannot leave half-applied edits behind."""
+    def test_batch_editor_verify_failure_keeps_edits_unless_strict(self):
+        """A failed verdict is reported; only strict_verify restores the tree."""
         target = os.path.join(self.tmp_dir, "rollback.py")
         original = "val = 1\n"
         with open(target, "w", encoding="utf-8") as f:
@@ -437,10 +437,24 @@ class TestAcceleratorFeatures(unittest.TestCase):
         edits = [{"path": "rollback.py", "hunks": [{"target": "val = 1", "replacement": "val = 2"}]}]
         failing_verify = "python3 -m py_compile does_not_exist_xyz.py"
 
+        # Default: the edits stay, the failure is reported (a red suite must not
+        # delete a correct edit).
         res = execute_batch_edits(edits=edits, verify=failing_verify, cwd=self.tmp_dir)
         self.assertFalse(res["success"])
-        self.assertTrue(res.get("rolled_back"))
-        self.assertEqual(res["applied_count"], 0)
+        self.assertFalse(res.get("rolled_back"))
+        self.assertTrue(res.get("edits_kept"))
+        with open(target, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), "val = 2\n")
+
+        # Opt-in strict mode restores the original bytes.
+        with open(target, "w", encoding="utf-8") as f:
+            f.write(original)
+        res_strict = execute_batch_edits(
+            edits=edits, verify=failing_verify, strict_verify=True, cwd=self.tmp_dir
+        )
+        self.assertFalse(res_strict["success"])
+        self.assertTrue(res_strict.get("rolled_back"))
+        self.assertEqual(res_strict["applied_count"], 0)
         with open(target, "r", encoding="utf-8") as f:
             self.assertEqual(f.read(), original)
 

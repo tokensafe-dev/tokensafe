@@ -28,16 +28,20 @@ class TestEpochGovernor(unittest.TestCase):
             os.environ["TOKENSAFE_DATA_DIR"] = self._old_dir
         shutil.rmtree(self._tmp, ignore_errors=True)
 
-    def test_resolve_epoch_limit_hardcoded_80_pct_of_model_window(self):
+    def test_resolve_epoch_limit_is_band_of_window_capped_by_ceiling(self):
         old = os.environ.pop("TOKENSAFE_CONTEXT_WINDOW", None)
+        old_ceiling = os.environ.pop("TOKENSAFE_CONTEXT_CEILING", None)
         try:
-            self.assertEqual(ContextGovernor.resolve_epoch_limit("gemini-3.8-flash"), 800_000)
-            self.assertEqual(ContextGovernor.resolve_epoch_limit("claude-opus-4.6"), 160_000)
-            self.assertEqual(ContextGovernor.resolve_epoch_limit("gpt-5"), 102_400)
-            self.assertEqual(ContextGovernor.resolve_epoch_limit(""), 160_000)
+            # 1M window: 70% = 700k, but the 200k cost ceiling wins.
+            self.assertEqual(ContextGovernor.resolve_epoch_limit("gemini-3.8-flash"), 200_000)
+            self.assertEqual(ContextGovernor.resolve_epoch_limit("claude-opus-4.6"), 140_000)
+            self.assertEqual(ContextGovernor.resolve_epoch_limit("gpt-5"), 89_600)
+            self.assertEqual(ContextGovernor.resolve_epoch_limit(""), 140_000)
         finally:
             if old is not None:
                 os.environ["TOKENSAFE_CONTEXT_WINDOW"] = old
+            if old_ceiling is not None:
+                os.environ["TOKENSAFE_CONTEXT_CEILING"] = old_ceiling
 
     def test_append_only_preserves_prefix_bytes_on_tail_fold_and_triggers_rollover(self):
         long_py = "def fn():\n" + "".join(f"    v_{i} = {i}\n" for i in range(40))

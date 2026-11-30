@@ -124,5 +124,50 @@ class TestBuildParsers(unittest.TestCase):
         self.assertIn("linter", reason_eslint)
 
 
+class TestGoBuildParser(unittest.TestCase):
+    """`go build`/`go vet` logs: silent on success, one path per package when verbose."""
+
+    def test_verbose_success_folds_the_package_list(self):
+        raw = "\n".join(f"example.com/app/internal/pkg{i}" for i in range(7)) + "\n"
+        out, was_build = BuildOutputParser.compact(raw, exit_code=0, cmd="go build -v ./...")
+        self.assertTrue(was_build)
+        self.assertIn("✓ go build succeeded (7 packages compiled)", out)
+        self.assertIn("example.com/app/internal/pkg0", out)
+        self.assertIn("(+4 more packages folded)", out)
+
+    def test_failure_keeps_every_compiler_line(self):
+        raw = (
+            "# example.com/app/internal/foo\n"
+            "internal/foo/bar.go:12:3: undefined: baz\n"
+            "internal/foo/bar.go:19:9: too many return values\n"
+        )
+        out, was_build = BuildOutputParser.compact(raw, exit_code=1)
+        self.assertTrue(was_build)
+        self.assertIn("# example.com/app/internal/foo", out)
+        self.assertIn("internal/foo/bar.go:12:3: undefined: baz", out)
+        self.assertIn("too many return values", out)
+
+    def test_go_vet_and_go_build_are_detected_from_the_command(self):
+        self.assertEqual(BuildOutputParser.detect_runner("", "go vet ./..."), "go")
+        self.assertEqual(BuildOutputParser.detect_runner("", "cd svc && go build ./cmd/server"), "go")
+        self.assertNotEqual(BuildOutputParser.detect_runner("", "django build"), "go")
+
+    def test_empty_output_is_not_a_build_log(self):
+        out, was_build = BuildOutputParser.compact("\n\n", exit_code=0, cmd="go build ./...")
+        self.assertFalse(was_build)
+
+
+class TestDockerBuildPostToolUse(unittest.TestCase):
+    def test_successful_docker_build_folds_stage_lines(self):
+        lines = [f"#{i} [stage-1 {i}/10] RUN echo step {i}" for i in range(1, 30)]
+        lines += ["#12 exporting to image", "#12 writing image sha256:abc", "#12 DONE 0.4s"]
+        raw = "\n".join(lines)
+        result = CommandSanitizer.compact_tool_output("Bash", {"stdout": raw, "exit_code": 0})
+        self.assertIsNotNone(result)
+        compacted, before, after = result
+        self.assertIn("Docker Build Summary", compacted)
+        self.assertLess(after, before)
+
+
 if __name__ == "__main__":
     unittest.main()

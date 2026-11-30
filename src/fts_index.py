@@ -36,7 +36,7 @@ IGNORED_EXTS = {
 CODE_EXTS = {
     ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs",
     ".py", ".pyw", ".go", ".rs", ".java", ".cpp", ".cc", ".c", ".h", ".hpp",
-    ".php", ".rb", ".vue", ".svelte", ".swift", ".kt", ".kts", ".cs",
+    ".php", ".rb", ".vue", ".svelte", ".swift", ".kt", ".kts", ".cs", ".gd",
     ".json", ".toml", ".yaml", ".yml", ".md", ".sql", ".sh", ".bash"
 }
 

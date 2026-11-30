@@ -191,6 +191,7 @@ jobs:
       - name: Verify CLI Syntax
         run: |
           node -c bin/tokensafe.js
+          node -c bin/tokensafe-acp.js
 
       # `help` is forwarded to src/cli.py:_print_help(), so a command that ships
       # in the dispatcher can never be missing from the npm help screen again.

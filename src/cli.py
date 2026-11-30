@@ -1435,6 +1435,13 @@ def main(argv: Optional[List[str]] = None):
             run_mcp_server()
 
     elif command in ("acp",):
+        if any(arg in ("--print-command", "--print_command") for arg in args[1:]):
+            import shutil as _shutil
+            import sys as _sys
+            node = _shutil.which("node") or "node"
+            shim = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bin", "tokensafe-acp.js")
+            print(f'{node} "{shim}"')
+            _sys.exit(0)
         from src.acp.server import run_acp_server
         run_acp_server()
 

@@ -41,10 +41,16 @@ _WEBPACK_FILE_SIZES_RE = re.compile(r"File\s+sizes\s+after\s+gzip:", re.IGNORECA
 _CARGO_FINISHED_RE = re.compile(r"Finished\s+(release|dev|bench)\s+\[(.*?)\]\s+target\(s\)\s+in\s+([\d.]+[a-zA-Z]*)", re.IGNORECASE)
 _CARGO_COMPILING_LINE_RE = re.compile(r"^\s*Compiling\s+(\S+)\s+v(\S+)", re.MULTILINE)
 
+# Go: failures print `# import/path` followed by `file.go:12:3: message`; a verbose
+# success prints one module path per compiled package and nothing else.
+_GO_PKG_HEADER_RE = re.compile(r"^#\s+[\w.\-]+(?:/[\w.\-]+)+\s*$", re.MULTILINE)
+_GO_PACKAGE_LINE_RE = re.compile(r"^[\w.\-]+(?:/[\w.\-]+)+\s*$")
+_GO_ERROR_RE = re.compile(r"\.go:\d+:\d+:")
+
 _FAILURE_SIGNALS_RE = re.compile(
-    r"\b(error\s+TS\d+|SyntaxError|Failed\s+to\s+compile|error\s+during\s+build|"
+    r"(?:\b(error\s+TS\d+|SyntaxError|Failed\s+to\s+compile|error\s+during\s+build|"
     r"Rollup\s+failed\s+to\s+resolve|Could\s+not\s+resolve|error\[E\d+\]|"
-    r"could\s+not\s+compile|UnhandledSchemeError|ModuleNotFoundException)\b",
+    r"could\s+not\s+compile|UnhandledSchemeError|ModuleNotFoundException)\b|\.go:\d+:\d+:)",
     re.IGNORECASE
 )
 
@@ -90,6 +96,8 @@ class BuildOutputParser:
             return "next"
         if "cargo" in cmd_lower and "build" in cmd_lower:
             return "cargo"
+        if re.search(r"(?:^|[;&|]\s*)go\s+(?:build|vet)\b", cmd_lower):
+            return "go"
 
         # Check content signatures
         if _VITE_START_RE.search(raw) or _VITE_BUILT_RE.search(raw) or ("modules transformed" in raw and "dist/" in raw):
@@ -100,6 +108,8 @@ class BuildOutputParser:
             return "webpack"
         if _CARGO_FINISHED_RE.search(raw) or ("Compiling " in raw and "Finished " in raw):
             return "cargo"
+        if _GO_ERROR_RE.search(raw) and _GO_PKG_HEADER_RE.search(raw):
+            return "go"
         if "[bun] Built in" in raw:
             return "bun"
 
@@ -138,6 +148,8 @@ class BuildOutputParser:
             return cls._compact_webpack_success(cleaned, raw)
         elif runner == "cargo":
             return cls._compact_cargo_success(cleaned, raw)
+        elif runner == "go":
+            return cls._compact_go_success(cleaned, raw)
         else:
             return cls._compact_generic_success(cleaned, raw)
 
@@ -299,6 +311,27 @@ class BuildOutputParser:
             _, marker = stash_block(raw_original, source="cargo_build")
             out_lines.append(marker)
 
+        return "\n".join(out_lines), True
+
+    @classmethod
+    def _compact_go_success(cls, cleaned: str, raw_original: str) -> Tuple[str, bool]:
+        """Compacts a successful `go build`/`go vet` run.
+
+        Plain `go build` is silent on success, so the only compressible case is a
+        verbose run that lists one module path per compiled package.
+        """
+        packages = [ln.strip() for ln in cleaned.splitlines() if _GO_PACKAGE_LINE_RE.match(ln.strip())]
+        if packages:
+            out_lines = [f"✓ go build succeeded ({len(packages)} packages compiled)"]
+            for pkg in packages[:3]:
+                out_lines.append(f"  • {pkg}")
+            if len(packages) > 3:
+                out_lines.append(f"  ... (+{len(packages) - 3} more packages folded)")
+        else:
+            out_lines = ["✓ go build succeeded (no output)"]
+        if len(cleaned.splitlines()) > 8:
+            _, marker = stash_block(raw_original, source="go_build")
+            out_lines.append(marker)
         return "\n".join(out_lines), True
 
     @classmethod

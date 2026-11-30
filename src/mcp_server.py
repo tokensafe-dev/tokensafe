@@ -10,6 +10,7 @@ import stat
 import time
 import json
 import re
+import hashlib
 import threading
 import traceback
 import fnmatch
@@ -60,6 +61,84 @@ _KNOWN_POINTER_CLIENTS = (
     "antigravity", "claude", "cursor", "windsurf", "cline", "roo",
     "codex", "zcode", "kimi", "copilot", "gemini", "zed", "vscode",
 )
+
+# A pointer is only honest when this session already received the exact bytes and
+# no fold has happened since. The in-process map alone forgets both facts when a
+# session is resumed tomorrow (the host restores history, the server restarts),
+# so the (hash, epoch) pair is snapshotted per session on disk.
+_DELIVERED_SESSION = ""
+_DELIVERED_MAX_ENTRIES = 400
+
+
+def _delivered_snapshot_path(session_id: str) -> str:
+    from src.paths import resolve_data_dir
+    digest = hashlib.sha256(str(session_id or "").encode("utf-8")).hexdigest()[:16]
+    return os.path.join(resolve_data_dir(), "delivered", f"{digest}.json")
+
+
+def _delivered_key(path: str, symbol: str, dep_mode: str) -> str:
+    return "\x00".join((str(path or ""), str(symbol or ""), str(dep_mode or "")))
+
+
+def _ensure_delivered_loaded() -> None:
+    """Loads this session's delivered snapshot once per process."""
+    global _EPOCH_GEN, _DELIVERED_SESSION
+    session_id = str(_mcp_session_id() or "")
+    if _DELIVERED_SESSION == session_id:
+        return
+    _DELIVERED_SESSION = session_id
+    _IN_PROCESS_DELIVERED.clear()
+    try:
+        with open(_delivered_snapshot_path(session_id), "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except Exception:
+        return
+    if not isinstance(data, dict):
+        return
+    try:
+        _EPOCH_GEN = int(data.get("epoch") or 0)
+    except (TypeError, ValueError):
+        _EPOCH_GEN = 0
+    for raw_key, content_hash in (data.get("entries") or {}).items():
+        parts = str(raw_key).split("\x00")
+        if len(parts) != 3 or not content_hash:
+            continue
+        _IN_PROCESS_DELIVERED[(parts[0], parts[1], parts[2])] = (str(content_hash), _EPOCH_GEN)
+
+
+def _save_delivered_snapshot() -> None:
+    session_id = _DELIVERED_SESSION
+    if not session_id:
+        return
+    try:
+        entries = {}
+        for (path, symbol, dep_mode), delivered in list(_IN_PROCESS_DELIVERED.items())[-_DELIVERED_MAX_ENTRIES:]:
+            if isinstance(delivered, tuple) and delivered and delivered[-1] == _EPOCH_GEN:
+                entries[_delivered_key(path, symbol, dep_mode)] = delivered[0]
+        from src.atomic_io import write_text_atomic
+        write_text_atomic(
+            _delivered_snapshot_path(session_id),
+            json.dumps({"epoch": _EPOCH_GEN, "entries": entries}, ensure_ascii=False),
+        )
+    except Exception:
+        pass
+
+
+def _remember_delivered(abs_path: str, symbol: str, dep_mode: str, content_hash: str) -> None:
+    """Records that this session received these exact bytes (and persists it)."""
+    if not content_hash:
+        return
+    _ensure_delivered_loaded()
+    _IN_PROCESS_DELIVERED[(abs_path, symbol, dep_mode)] = (content_hash, _EPOCH_GEN)
+    _save_delivered_snapshot()
+
+
+def _bump_delivered_epoch() -> None:
+    """A fold rewrote the history: earlier deliveries are no longer in context."""
+    global _EPOCH_GEN
+    _EPOCH_GEN += 1
+    _IN_PROCESS_DELIVERED.clear()
+    _save_delivered_snapshot()
 
 
 def _set_mcp_client(name: str):
@@ -659,13 +738,19 @@ FULL_TOOLS = [   {   'annotations': {'readOnlyHint': True},
                                                                        'type': 'object'},
                                                           'maxItems': 50,
                                                           'type': 'array'},
-                                             'verify': {   'description': 'Optional allowlisted verification command '
-                                                                          'after applying edits (e.g. npm test, pytest, '
-                                                                          'cargo test, go test, python3 -m unittest) '
-                                                                          'validated via TokenSafeGuard without a shell',
+                                             'verify': {   'description': 'Allowlisted verification command run after '
+                                                                          'applying edits (e.g. npm test, pytest, cargo '
+                                                                          'test, go test, python3 -m unittest), validated '
+                                                                          'via TokenSafeGuard without a shell. Defaults to '
+                                                                          '"auto": the project own declared test command. '
+                                                                          'Pass "off" to skip.',
                                                            'type': 'string'},
+                                             'strict_verify': {   'description': 'Restore the edited files when verify '
+                                                                                 'fails (default false: the edits stay '
+                                                                                 'and the verdict is reported)',
+                                                                  'type': 'boolean'},
                                              'verify_timeout_sec': {   'description': 'Verification timeout in seconds '
-                                                                                      '(default 30)',
+                                                                                      '(default 120, hard cap 120)',
                                                                        'type': 'integer'}},
                            'required': ['edits'],
                            'type': 'object'},
@@ -2043,8 +2128,7 @@ def _observe_seed_read_cache(res, level, target, path_arg, workspace_dir) -> Non
     file_info["skeleton"] = content
     file_info["skeletonSource"] = source
     cur_hash = AgentFirewall._file_content_hash(abs_path)
-    if cur_hash:
-        _IN_PROCESS_DELIVERED[(abs_path, "", "signature")] = (cur_hash, _EPOCH_GEN)
+    _remember_delivered(abs_path, "", "signature", cur_hash)
     try:
         AgentFirewall.record_cache(
             session_id=_mcp_session_id(),
@@ -2135,8 +2219,7 @@ def handle_tool_call(name: str, args: dict) -> dict:
                 else:
                     abs_path = os.path.abspath(path)
                 cur_hash = AgentFirewall._file_content_hash(abs_path)
-                if cur_hash:
-                    _IN_PROCESS_DELIVERED[(abs_path, symbol, eff_dep_mode)] = (cur_hash, _EPOCH_GEN)
+                _remember_delivered(abs_path, symbol, eff_dep_mode, cur_hash)
                 # Never overwrite cached skeleton with a firewall header or pointer hit
                 if not text_out.startswith("// [TokenSafe Subagent Firewall:"):
                     try:
@@ -2531,6 +2614,26 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
             except Exception:
                 pass
 
+        # Game-engine assets (.tscn/.tres/.unity/.prefab/.meta): declarative trees
+        # with no AST to fold — a structural digest beats a full 4k-line dump, and a
+        # symbol returns the exact node/object block instead of the whole scene.
+        from src.format_parsers.game_assets import GameAssetSlicer
+        game_kind = GameAssetSlicer.detect(path)
+        if game_kind:
+            sliced_game, ginfo = GameAssetSlicer.slice_file(os.path.abspath(path), symbol or "")
+            if sliced_game:
+                orig_t = max(1000, st.st_size // 4)
+                sliced_t = count_tokens(sliced_game)
+                tracker.record_event(
+                    session_id=_mcp_session_id(),
+                    event_type="GAME_ASSET_SLICE",
+                    original_tokens=orig_t,
+                    optimized_tokens=sliced_t,
+                    details={"kind": game_kind, "mode": ginfo.get("mode"),
+                             "target": (symbol or "")[:120]}
+                )
+                return {"content": [{"type": "text", "text": sliced_game}]}
+
         # Heavy declarative schema files (OpenAPI/Swagger/Prisma/GraphQL/SQL DDL):
         # generic AST skeletonization does not apply — route to the schema slicer.
         # `symbol` carries the target (a spec path, model, type or table); an empty
@@ -2578,6 +2681,7 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
 
         if start_line is None and end_line is None:
             cur_hash = AgentFirewall._file_content_hash(abs_path)
+            _ensure_delivered_loaded()
             delivered = _IN_PROCESS_DELIVERED.get((abs_path, sym_clean, eff_dep_mode))
             already_here = bool(delivered and cur_hash and delivered == (cur_hash, _EPOCH_GEN))
             allow_pointer = (not force_full) and _client_supports_pointers() and already_here
@@ -2590,7 +2694,7 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
             )
             if is_hit and cached_text:
                 if cur_hash and not already_here:
-                    _IN_PROCESS_DELIVERED[(abs_path, sym_clean, eff_dep_mode)] = (cur_hash, _EPOCH_GEN)
+                    _remember_delivered(abs_path, sym_clean, eff_dep_mode, cur_hash)
                 return {"content": [{"type": "text", "text": cached_text}]}
 
         # Check loop detector (skip when force_full explicitly recovers from a pointer)
@@ -2931,7 +3035,7 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                 "compactable": False,
                 "reason": "Transcript too short to fold (needs >= 4 steps and >= 1000 history tokens)"
             }, indent=2)}]}
-        _EPOCH_GEN += 1
+        _bump_delivered_epoch()
         saved = max(0, orig_t - folded_t)
         # Incremental metrics guard (same policy as the PreInvocation hook):
         # repeated compaction of the SAME transcript must not re-record the
@@ -3697,7 +3801,7 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
             res = SupersededPruner.prune_transcript(t_path)
             if not res.get("success"):
                 return _fallback_error("prune_superseded", res.get("error", "pruning failed"))
-            _EPOCH_GEN += 1
+            _bump_delivered_epoch()
             if res.get("saved_tokens", 0) > 0:
                 tracker.record_event(
                     session_id=_mcp_session_id(),
@@ -3937,7 +4041,23 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
             best_effort = bool(args.get("best_effort", False))
             dry_run = bool(args.get("dry_run", False))
             verify = args.get("verify")
-            verify_timeout = int(args.get("verify_timeout_sec") or 30)
+            verify_off = isinstance(verify, str) and verify.strip().lower() in (
+                "off", "none", "skip", "false", "0",
+            )
+            if verify_off:
+                verify = None
+            elif verify in (None, "") and _verify_default_enabled():
+                # The strongest convergence lever: the edit and its verdict arrive in
+                # one call. A red suite is reported, not rolled back, unless the
+                # caller sets strict_verify.
+                verify = "auto"
+            verify_timeout = _default_verify_timeout()
+            if args.get("verify_timeout_sec"):
+                try:
+                    verify_timeout = max(1, int(args.get("verify_timeout_sec")))
+                except (TypeError, ValueError):
+                    pass
+            strict_verify = bool(args.get("strict_verify", False))
             raw_cwd = args.get("root") or args.get("cwd")
             active_ws = _workspace_root()
             if raw_cwd and not os.path.isabs(str(raw_cwd)) and active_ws and os.path.isdir(os.path.join(active_ws, str(raw_cwd))):
@@ -3969,6 +4089,7 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                 dry_run=dry_run,
                 verify=verify,
                 verify_timeout_sec=verify_timeout,
+                strict_verify=strict_verify,
                 cwd=cwd
             )
             if res.get("blocked"):
@@ -4408,6 +4529,19 @@ def _cap_mcp_output_size(result: Any, tool_name: str = "tool", max_bytes: int = 
     return new_res
 
 
+def _verify_default_enabled() -> bool:
+    return os.environ.get("TOKENSAFE_VERIFY_DEFAULT", "auto").strip().lower() not in (
+        "0", "off", "false", "no", "disabled",
+    )
+
+
+def _default_verify_timeout() -> int:
+    try:
+        return max(1, min(int(os.environ.get("TOKENSAFE_VERIFY_TIMEOUT", "120")), 120))
+    except (TypeError, ValueError):
+        return 120
+
+
 def _tool_timeout(tool_name: str, tool_args: dict) -> float:
     """The tool's own declared budget wins over the transport's default.
 
@@ -4417,11 +4551,14 @@ def _tool_timeout(tool_name: str, tool_args: dict) -> float:
     verify budget plus a margin, capped so a hung suite cannot wedge the server.
     """
     if tool_name == "apply_edits":
-        has_verify = bool(tool_args.get("verify"))
+        raw_verify = tool_args.get("verify")
+        implicit = raw_verify in (None, "") and _verify_default_enabled()
+        has_verify = bool(raw_verify) or implicit
+        fallback = _default_verify_timeout() if implicit else 30
         try:
-            declared = int(tool_args.get("verify_timeout_sec") or (30 if has_verify else 0))
+            declared = int(tool_args.get("verify_timeout_sec") or (fallback if has_verify else 0))
         except (TypeError, ValueError):
-            declared = 30 if has_verify else 0
+            declared = fallback if has_verify else 0
         if declared > 0:
             return min(max(MCP_TOOL_TIMEOUT, declared + 5.0), 180.0)
     if tool_name in _GRAPH_TOOLS:
@@ -4485,7 +4622,7 @@ def _get_watched_mtimes() -> Tuple[Optional[float], ...]:
 
 def run_mcp_server():
     """Runs stdio JSON-RPC 2.0 loop with per-call timeout, resilient recovery & auto-reload on upgrade."""
-    global _MCP_CLIENT_NAME, _TOOLS_LISTED, _EPOCH_GEN
+    global _MCP_CLIENT_NAME, _TOOLS_LISTED, _EPOCH_GEN, _DELIVERED_SESSION
     # Windows pipes default to the ANSI code page; one emoji in a response used
     # to raise UnicodeEncodeError and exit the whole server loop.
     from src.stdio_io import ensure_utf8_stdio
@@ -4494,6 +4631,7 @@ def run_mcp_server():
     _MCP_CLIENT_NAME = ""
     _TOOLS_LISTED = False
     _EPOCH_GEN = 0
+    _DELIVERED_SESSION = ""
     _IN_PROCESS_DELIVERED.clear()
     initial_mtimes = _get_watched_mtimes()
     auto_reload = os.environ.get("TOKENSAFE_MCP_AUTORELOAD", "1").strip().lower() not in ("0", "false", "no")

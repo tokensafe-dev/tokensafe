@@ -325,5 +325,19 @@ class TestAcpServer(unittest.TestCase):
         self.assertEqual(harness.response(request_id)["error"]["code"], -32601)
 
 
+    def test_print_command_points_at_the_node_shim(self):
+        import os
+        import subprocess
+        import sys
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        out = subprocess.run(
+            [sys.executable, "-m", "src.cli", "acp", "--print-command"],
+            cwd=root, capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("tokensafe-acp.js", out.stdout)
+        self.assertTrue(os.path.exists(os.path.join(root, "bin", "tokensafe-acp.js")))
+
+
 if __name__ == "__main__":
     unittest.main()

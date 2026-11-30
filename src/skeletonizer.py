@@ -258,6 +258,9 @@ class Skeletonizer:
         if ext == ".py":
             res = cls._skeletonize_python(code, keep_symbols=keep_symbols)
             return cls._collapse_import_lines(res, ext) if (collapse_imports and keep_symbols) else res
+        elif ext == ".gd":
+            # GDScript is indentation-scoped like Python, not brace-scoped.
+            return cls._skeletonize_gdscript(code, keep_symbols=keep_symbols)
         elif ext in (
             ".ts", ".js", ".tsx", ".jsx", ".mjs", ".cjs",
             ".go", ".java", ".rs", ".cpp", ".cc", ".cxx", ".c", ".h", ".hpp",
@@ -275,6 +278,54 @@ class Skeletonizer:
         elif ext in (".css", ".scss", ".sass", ".less"):
             return cls._skeletonize_css(code, ext, keep_symbols=keep_symbols)
         return code
+
+    _GD_FUNC_RE = re.compile(r"^(?:static\s+)?func\s+([A-Za-z_]\w*)")
+    _GD_CLASS_RE = re.compile(r"^(?:class|inner\s+class)\s+([A-Za-z_]\w*)")
+    _GD_DECL_RE = re.compile(
+        r"^(?:@?\w+\s*)*(?:class_name|extends|signal|enum|const|var)\b|^@(export|onready|tool)\b"
+    )
+
+    @classmethod
+    def _skeletonize_gdscript(cls, code: str, keep_symbols: Optional[Set[str]] = None) -> str:
+        """GDScript skeleton: declarations and signatures, folded function bodies.
+
+        GDScript is indentation-scoped (like Python), so the brace fallback would
+        mangle it. With `keep_symbols` the named functions keep their bodies; every
+        other body folds to a single `# ...` line.
+        """
+        keep = {str(s).strip() for s in (keep_symbols or set())}
+        out = []
+        block_indent: Optional[int] = None
+        keep_block = False
+        folded = 0
+        for raw in code.splitlines():
+            if not raw.strip():
+                continue
+            indent = len(raw) - len(raw.lstrip(" "))
+            stripped = raw.strip()
+            if block_indent is not None:
+                if indent > block_indent:
+                    if keep_block:
+                        out.append(raw.rstrip())
+                    else:
+                        folded += 1
+                    continue
+                if folded and not keep_block:
+                    out.append(" " * block_indent + "    # ...")
+                folded = 0
+                block_indent = None
+                keep_block = False
+            decl = cls._GD_FUNC_RE.match(stripped) or cls._GD_CLASS_RE.match(stripped)
+            if decl:
+                keep_block = bool(keep) and decl.group(1) in keep
+                block_indent = indent
+                out.append(raw.rstrip())
+                continue
+            if stripped.startswith("#") or cls._GD_DECL_RE.match(stripped):
+                out.append(raw.rstrip())
+        if folded and block_indent is not None and not keep_block:
+            out.append(" " * block_indent + "    # ...")
+        return "\n".join(out)
 
     @classmethod
     def _skeletonize_python(cls, code: str, keep_symbols: Optional[Set[str]] = None) -> str:

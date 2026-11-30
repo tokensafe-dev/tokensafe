@@ -270,7 +270,13 @@ class TestMCPServer(unittest.TestCase):
         self.assertGreater(_tool_timeout("apply_edits", {"verify": "auto"}), MCP_TOOL_TIMEOUT)
         self.assertGreater(_tool_timeout("apply_edits", {"verify": "go test", "verify_timeout_sec": 60}), 60)
         self.assertLessEqual(_tool_timeout("apply_edits", {"verify": "x", "verify_timeout_sec": 900}), 180.0)
-        self.assertEqual(_tool_timeout("apply_edits", {"edits": []}), MCP_TOOL_TIMEOUT)
+        # An omitted verify now means "auto", so the transport must cover the verify
+        # budget too; TOKENSAFE_VERIFY_DEFAULT=off restores the old cheap default.
+        self.assertGreaterEqual(_tool_timeout("apply_edits", {"edits": []}), 120.0)
+        import os as _os
+        from unittest.mock import patch as _patch
+        with _patch.dict(_os.environ, {"TOKENSAFE_VERIFY_DEFAULT": "off"}):
+            self.assertEqual(_tool_timeout("apply_edits", {"edits": []}), MCP_TOOL_TIMEOUT)
 
     def test_small_file_is_returned_raw_not_skeletonized(self):
         """A skeleton below the crossover costs a second call: the caller asked for the

@@ -65,6 +65,16 @@ def main():
                     from src.file_state import FileState
                     FileState.record_seen(tracked_path)
 
+            # A delegated task returned: fold the child's own rollout into a digest
+            # for the next turn instead of letting the orchestrator re-read its
+            # files (the largest measured leak in the burn audit).
+            try:
+                from src.delegation import is_agent_tool, record_from_hook
+                if is_agent_tool(tool_name):
+                    record_from_hook(payload)
+            except Exception:
+                pass
+
             # Anti-Stuck Failure Tracking: record command or test failure
             if tool_name in ("run_command", "Bash", "ExecuteCommand", "terminal"):
                 tool_res = (

@@ -425,11 +425,18 @@ class CommandSanitizer:
             if "--tail" not in stage and not any(a == "-n" or a.startswith(("-n", "--tail=")) for a in cmd_args):
                 return f"{stage} --tail 100", 2000, "Capped docker logs to last 100 lines", None
 
-        # docker build / docker compose build: the failing step sits at the end
-        # of the log — keep only the tail instead of a full build dump
+        # docker build / docker compose build: fold the stage log without losing the
+        # exit code. A `| tail -50` pipeline reports tail's status, so a failed build
+        # read as success; `tokensafe wrap` keeps the command's own exit code and now
+        # folds STEP/#n stage lines into a summary.
         if cmd_tok == "docker" and (cmd_args[:1] == ["build"] or cmd_args[:2] == ["compose", "build"]):
-            if not cls._has_redirect(stage) and "|" not in stage:
-                return f"{stage} 2>&1 | tail -50", 2500, "Tailed docker build output to the last 50 lines (failing step is last)", None
+            if not cls._has_redirect(stage) and "|" not in stage and cls._is_tokensafe_available():
+                return (
+                    f"tokensafe wrap {shlex.quote(stage)}",
+                    2500,
+                    "Wrapped docker build with tokensafe wrap to fold stage logs and keep the exit code",
+                    None,
+                )
 
         # kubectl logs
         if cmd_tok == "kubectl" and cmd_args[:1] == ["logs"]:
@@ -1098,11 +1105,20 @@ class CommandSanitizer:
             if len(stripped) >= len(raw) * 0.85:
                 return None
             return stripped, len(raw), len(stripped)
-        # Check build output parser first (vite, next, webpack, cargo build)
+        # Check build output parser first (vite, next, webpack, cargo, go build)
         from src.build_parsers import BuildOutputParser
         compacted_build, was_build = BuildOutputParser.compact(raw, resolved_exit)
         if was_build and len(compacted_build) < len(raw) * 0.8:
             return compacted_build, len(raw), len(compacted_build)
+
+        # Docker build logs: the reducer already folds STEP/#n stage lines and keeps
+        # errors, but only `tokensafe wrap` and the result ledger used it — this path
+        # rewrote docker output to `| tail -50` and lost the stage structure. Success
+        # only: a failed build keeps every diagnostic line for the failure branch.
+        from src.format_parsers.docker_k8s import ContainerAndK8sReducer
+        reduced_docker, was_docker = ContainerAndK8sReducer.reduce_docker_build(raw)
+        if was_docker and len(reduced_docker) < len(raw) * 0.8:
+            return reduced_docker, len(raw), len(reduced_docker)
 
         compacted = cls.compact_test_output(raw, resolved_exit)
         if compacted is raw or len(compacted) >= len(raw) * 0.6:

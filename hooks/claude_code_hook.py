@@ -214,6 +214,16 @@ def handle(event: str, payload: dict, agent: str = AGENT) -> dict:
             except Exception:
                 pass
 
+        # Delegated task digest: the child already read these files (one injection
+        # per delegation; the digest file is consumed on read).
+        try:
+            from src.delegation import render as _render_delegation, take as _take_delegation
+            _delegated = _take_delegation(session_id)
+            if _delegated:
+                parts.append(_render_delegation(_delegated))
+        except Exception:
+            pass
+
         if parts:
             return {
                 "hookSpecificOutput": {
@@ -271,6 +281,14 @@ def handle(event: str, payload: dict, agent: str = AGENT) -> dict:
                     if track_fp:
                         from src.file_state import FileState
                         FileState.record_seen(track_fp)
+        except Exception:
+            pass
+        # A delegated task returned: fold the child's rollout into a digest for the
+        # next turn instead of letting the orchestrator re-read its files.
+        try:
+            from src.delegation import is_agent_tool, record_from_hook
+            if is_agent_tool(tool):
+                record_from_hook(payload)
         except Exception:
             pass
         return {}

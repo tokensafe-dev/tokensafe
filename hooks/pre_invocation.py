@@ -262,13 +262,16 @@ def _handle(payload: dict) -> dict:
     try:
         budget = kernel.estimate_budget(
             tracker, session_id=conversation_id,
-            model=_model_name(payload),
+            model=_model_name(payload) or resolve_event_model(transcript_path, conversation_id),
             history_tokens=history_mass,
             transcript_path=transcript_path
         )
-        used_pct = budget.get("used_pct")
+        # The warning follows the fold budget (min(70% of the window, ceiling)),
+        # not the window percentage: on a 1M window 80% is 800k of paid context.
+        budget_pct = budget.get("budget_pct")
         if (budget.get("measurement") == "measured"
-                and used_pct is not None and used_pct >= 80):
+                and budget_pct is not None
+                and budget.get("threshold") in ("warning", "critical")):
             already = recent_events.get("BUDGET_WARNING")
             if not already:
                 if transcript_path:
@@ -278,8 +281,9 @@ def _handle(payload: dict) -> dict:
                     action = budget["recommendation"]
                 token_count = budget.get("used_tokens") or budget.get("used_estimated") or 0
                 warn = (
-                    f"🧠 **Context Budget:** ~{used_pct}% of the window measured "
-                    f"({token_count:,}/{budget['window_tokens']:,} prompt tokens). {action}"
+                    f"🧠 **Context Budget:** ~{budget_pct}% of the fold budget measured "
+                    f"({token_count:,}/{budget.get('effective_limit_tokens', budget['window_tokens']):,} tokens; "
+                    f"window {budget['window_tokens']:,}). {action}"
                 )
                 inject_steps.append({
                     "systemMessage": {
@@ -292,7 +296,9 @@ def _handle(payload: dict) -> dict:
                     event_type="BUDGET_WARNING",
                     original_tokens=0,
                     optimized_tokens=0,
-                    details={"used_pct": used_pct, "window": budget["window_tokens"],
+                    details={"used_pct": budget.get("used_pct"), "budget_pct": budget_pct,
+                             "effective_limit": budget.get("effective_limit_tokens"),
+                             "window": budget["window_tokens"],
                              "measurement": budget.get("measurement")}
                 )
     except Exception:
@@ -322,6 +328,20 @@ def _handle(payload: dict) -> dict:
                     optimized_tokens=0,
                     details={"invocation_num": invocation_num},
                 )
+    except Exception:
+        pass
+
+    # 5.6 Delegated result digest: consume once per delegation.
+    try:
+        from src.delegation import render as _render_delegation, take as _take_delegation
+        _delegated = _take_delegation(conversation_id)
+        if _delegated:
+            inject_steps.append({
+                "systemMessage": {
+                    "systemMessage": "",
+                    "metadata": {"user_markdown": _render_delegation(_delegated)}
+                }
+            })
     except Exception:
         pass
 

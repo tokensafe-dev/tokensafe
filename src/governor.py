@@ -1,8 +1,9 @@
 """
 TokenSafe Context Window Governor & Epoch Rollover Engine.
 Operates in Append-Only Epoch mode by default so historical turns remain
-byte-identical for LLM KV-cache hits until context reaches 80% of the model
-window, at which point an atomic Epoch Rollover consolidates deep history
+byte-identical for LLM KV-cache hits until context reaches the fold band of the
+model window (70%), capped by an absolute cost ceiling (`TOKENSAFE_CONTEXT_CEILING`,
+default 200k), at which point an atomic Epoch Rollover consolidates deep history
 into a Consolidated State Ledger.
 """
 
@@ -19,7 +20,7 @@ from src.metrics import MetricsTracker
 class ContextGovernor:
     """Monitors and enforces context ceilings with cache-safe Append-Only Epochs."""
 
-    EPOCH_WINDOW_RATIO = 0.80
+    EPOCH_WINDOW_RATIO = 0.80  # legacy percentage; the fold policy lives in ContextBudget.effective_limit
     DEFAULT_MAX_TURN_TOKENS = int(os.environ.get("TOKENSAFE_MAX_TURN_TOKENS", "16000"))
     DEFAULT_TARGET_TURN_TOKENS = int(os.environ.get("TOKENSAFE_TARGET_TURN_TOKENS", "10000"))
 
@@ -27,9 +28,12 @@ class ContextGovernor:
 
     @classmethod
     def resolve_epoch_limit(cls, model: str = "", window_tokens: Optional[int] = None) -> int:
-        """Hardcoded epoch ceiling at 80% of the resolved model context window."""
-        window = ContextBudget.resolve_window(model, window_tokens)
-        return max(1, int(window * cls.EPOCH_WINDOW_RATIO))
+        """Epoch ceiling: the fold band of the model window, capped by the cost ceiling.
+
+        A pure percentage policy folds a 1M-token window at 800k, which is late by
+        both price and attention; the effective limit is min(band * window, ceiling).
+        """
+        return ContextBudget.effective_limit(model, window_tokens)
 
     @staticmethod
     def _calculate_total_tokens(msgs: List[Dict[str, Any]]) -> int:
@@ -302,6 +306,36 @@ class ContextBudget:
     ]
     DEFAULT_WINDOW = 200_000
 
+    # Fold policy: a percentage of the model window, capped by an absolute
+    # ceiling. Percent-only is wrong for 1M-token models (80% = 800k), and the
+    # ceiling keeps the HUD honest even when a caller passes window_tokens.
+    DEFAULT_FOLD_BAND = 0.70
+    DEFAULT_CEILING = 200_000
+
+    @classmethod
+    def fold_band(cls) -> float:
+        raw = os.environ.get("TOKENSAFE_FOLD_BAND", "")
+        try:
+            band = float(raw) if raw.strip() else cls.DEFAULT_FOLD_BAND
+        except ValueError:
+            band = cls.DEFAULT_FOLD_BAND
+        return min(0.95, max(0.25, band))
+
+    @classmethod
+    def context_ceiling(cls) -> int:
+        raw = os.environ.get("TOKENSAFE_CONTEXT_CEILING", "")
+        try:
+            ceiling = int(raw) if raw.strip() else cls.DEFAULT_CEILING
+        except ValueError:
+            ceiling = cls.DEFAULT_CEILING
+        return ceiling if ceiling > 0 else cls.DEFAULT_CEILING
+
+    @classmethod
+    def effective_limit(cls, model: str = "", window_tokens: Optional[int] = None) -> int:
+        """Token budget at which folding starts: min(band * window, ceiling)."""
+        window = cls.resolve_window(model, window_tokens)
+        return max(1, int(min(window * cls.fold_band(), cls.context_ceiling())))
+
     @classmethod
     def resolve_window(cls, model: str = "", window_tokens: Optional[int] = None) -> int:
         """Explicit window > env override > model-family default."""
@@ -430,12 +464,16 @@ class ContextBudget:
             return "healthy", "Context budget healthy."
 
         estimate_used = sum(breakdown.values())
+        effective_limit = cls.effective_limit(model, window_tokens)
         if measured is not None:
             used: Optional[int] = measured
             pct: Optional[float] = round(measured / window * 100.0, 1) if window > 0 else 0.0
+            budget_pct: Optional[float] = (
+                round(measured / effective_limit * 100.0, 1) if effective_limit > 0 else 0.0
+            )
             measurement = "measured"
             used_source = measured_source
-            threshold, recommendation = _band(pct or 0.0)
+            threshold, recommendation = _band(budget_pct or 0.0)
             caveat = (
                 "Measured: prompt tokens of the last request, read from the agent "
                 "transcript usage block."
@@ -443,9 +481,12 @@ class ContextBudget:
         elif estimate_used > 0:
             used = estimate_used
             pct = round(estimate_used / window * 100.0, 1) if window > 0 else 0.0
+            budget_pct = (
+                round(estimate_used / effective_limit * 100.0, 1) if effective_limit > 0 else 0.0
+            )
             measurement = "estimated"
             used_source = "instrumented_events"
-            threshold, recommendation = _band(pct)
+            threshold, recommendation = _band(budget_pct)
             if threshold in ("critical", "warning"):
                 threshold = "notice"
                 recommendation = (
@@ -463,6 +504,7 @@ class ContextBudget:
         else:
             used = None
             pct = None
+            budget_pct = None
             measurement = "unknown"
             used_source = ""
             threshold = "unknown"
@@ -477,6 +519,10 @@ class ContextBudget:
             "used_estimated": used if used is not None else 0,
             "used_pct": pct,
             "used_pct_is_estimate": measurement != "measured",
+            "effective_limit_tokens": effective_limit,
+            "budget_pct": budget_pct,
+            "fold_band": cls.fold_band(),
+            "ceiling_tokens": cls.context_ceiling(),
             "measurement": measurement,
             "used_source": used_source,
             "measured_from": measured_from,
