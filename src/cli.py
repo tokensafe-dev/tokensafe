@@ -745,6 +745,8 @@ def main(argv: Optional[List[str]] = None):
         if dry_run:
             print(f"  \033[33m[DRY-RUN]\033[0m Proposed configuration (.tokensafe/oumv.json):")
             print(json.dumps(cfg, indent=4))
+        elif not conf_file:
+            print("  ○ No OUMV profile detected: nothing to configure (no .tokensafe/oumv.json written)\n")
         elif created:
             mutate_enabled = cfg.get("permissions", {}).get("mutate", True)
             policy = (
@@ -807,29 +809,59 @@ def main(argv: Optional[List[str]] = None):
             print(f"  Profiles:        {', '.join(data['profiles']) or 'none detected'}")
             for action in data["actions"]:
                 writes = "writes repo" if action["writes_repo"] else "zero repo footprint"
-                print(f"  - {action['kind']:<24} {action['profile']:<9} {writes}")
+                app = action.get("app")
+                where = f" [{app}]" if app not in (None, ".", "") else ""
+                status = f" ({action['status']})" if action.get("status") else ""
+                print(f"  - {action['kind']:<24} {action['profile']:<9}{where} {writes}{status}")
                 if action.get("entrypoint"):
                     print(f"      entrypoint: {action['entrypoint']} (patched: {action.get('already_patched')})")
                 if action.get("install"):
                     print(f"      install:    {action['install']}")
                 if action.get("run"):
                     print(f"      run:        {action['run']}")
+                if action.get("reason"):
+                    print(f"      reason:     {action['reason']}")
+                if action.get("snippet"):
+                    print("      snippet:")
+                    for line in action["snippet"].splitlines():
+                        print(f"        {line}")
             print(f"  Python autoload: {'✔ installed' if data['python_autoload_present'] else '○ not installed'}")
             print(f"  Revertable:      {'✔ yes' if data['revertable'] else '○ no'}\n")
         elif sub == "revert":
             result = auto_inject.revert(workspace)
-            state = result.get("go", {}).get("status", "nothing-to-revert")
-            print(f"  Go patch: {state}")
-            if result.get("go", {}).get("entrypoint"):
-                print(f"  Restored: {result['go']['entrypoint']}")
+            for key, value in result.items():
+                if key == "workspace" or not isinstance(value, dict):
+                    continue
+                print(f"  {key}: {value.get('status', '?')}")
+                if value.get("entrypoint"):
+                    print(f"      entrypoint: {value['entrypoint']}")
+                if value.get("removed"):
+                    print(f"      removed:    {', '.join(value['removed'])}")
+                if value.get("restored"):
+                    print(f"      restored:   {', '.join(value['restored'])}")
+                if value.get("modules"):
+                    for module in value["modules"]:
+                        print(f"      module:     {module.get('path')} ({module.get('status')})")
+                if value.get("project"):
+                    print(f"      project:    {value['project']}")
+                if value.get("kept"):
+                    for kept in value["kept"]:
+                        print(f"      kept:       {kept.get('path')} ({kept.get('reason')})")
+                if value.get("reason"):
+                    print(f"      reason:     {value['reason']}")
         else:
             result = auto_inject.apply(workspace, dry_run=dry_run, include_go=True)
             prefix = "[DRY-RUN] " if dry_run else ""
             cfg = result.get("config", {})
-            print(f"\n{prefix}OUMV config: {cfg.get('path')} ({'created' if cfg.get('created') else 'preserved'}), mutate={cfg.get('mutate')}")
+            if cfg.get("skipped"):
+                print(f"\n{prefix}OUMV config: not written ({cfg['skipped']})")
+            else:
+                print(f"\n{prefix}OUMV config: {cfg.get('path')} ({'created' if cfg.get('created') else 'preserved'}), mutate={cfg.get('mutate')}")
             for action in result.get("actions", []):
                 status = action.get("status", "?")
-                print(f"  {prefix}{action['kind']}: {status}")
+                app = action.get("app")
+                where = f" [{app}]" if app not in (None, ".", "") else ""
+                print(f"  {prefix}{action['kind']}{where}: {status}")
                 if action.get("run"):
                     print(f"      run: {action['run']}")
                 if action.get("reason"):

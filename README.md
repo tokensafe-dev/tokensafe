@@ -215,21 +215,23 @@ Deeper mechanics (language matrix, AST syntax trees, cache tiers, governor) live
 
 You install TokenSafe, open a project in your agent, and the first turn does the wiring:
 
-1. **Detect** the stack (React/Vue/Solid/Angular + Vite, FastAPI, Flask, Django, Go/Gin|Chi, Node/Express|Fastify, Next.js, Elysia on Bun, ASP.NET Core, Spring, Laravel/Symfony, or nothing supported).
+1. **Detect** the stack (React/Vue/Solid/Angular + Vite, FastAPI, Flask, Django, Go/Gin|Chi, Node/Express|Fastify, Next.js, Elysia on Bun, ASP.NET Core, Spring, Laravel/Symfony, or nothing supported) — every supported app in a monorepo, not just the first.
 2. **Activate** the adapters:
    * frontend — `tokensafe dev` serves OUMV from an inline Vite config; **no file in the
      repository changes**;
    * FastAPI — a global `~/.tokensafe/pyhooks/sitecustomize.py` mounts `mount_tokensafe(app)`
      when the server runs through `tokensafe run-backend uvicorn ...`;
    * Go — one `AutoMount()` line between `tokensafe:oumv` markers, byte-exact backup in
-     `~/.tokensafe/inject/`, `go build` validated, `tokensafe inject --revert` restores it;
+     `~/.tokensafe/inject/`, `go build` validated; `--revert` restores the entrypoint and
+     `go.mod`/`go.sum` when they were not edited after inject (net/http gets a printed
+     manual recipe instead, and Echo is reported as planned);
    * Node (Express/Fastify) — one `mountTokensafe(app)` / `registerTokensafe(app)` line, same
      markers and byte-exact revert; ASP.NET Core — one `AddTokensafe()`/`UseTokensafe()` pair;
    * Next.js (App Router) — three generated files: `app/api/tokensafe/route.ts`
      (`createNextRouteHandlers`, bridge on), `app/api/tokensafe/bridge/route.ts` (the
      browser bridge) and `instrumentation-client.ts` (`installNextBridge`, Next ≥ 15.3);
      older Next gets the two route files plus a manual snippet. `--revert` deletes
-     exactly the files it created;
+     exactly the files it created and restores a pre-existing v1 route it upgraded;
    * Elysia (Bun) — one `app.use(oumv())` line before `app.listen()`
      (`tokensafe-backend-node/elysia`), same markers and byte-exact revert.
 3. **Brief the agent** — a short routing block (hook context and MCP `instructions`) says which
@@ -239,8 +241,8 @@ You install TokenSafe, open a project in your agent, and the first turn does the
 ```bash
 tokensafe inject --status     # what would be wired, and where
 tokensafe inject --dry-run    # same, but explicit
-tokensafe inject              # apply the safe parts (config + Python autoload + Go line)
-tokensafe inject --revert     # restore the Go entrypoint byte-for-byte
+tokensafe inject              # apply every detected app (config + Python autoload + adapter lines)
+tokensafe inject --revert     # undo every patch: Go entrypoint/modules, .NET csproj, Next files, Python hook, config
 tokensafe create shop --template react-fastapi   # greenfield with everything pre-wired
 tokensafe oumv doctor         # readiness: adapter installed? runtime live? blocking reasons
 ```
@@ -621,7 +623,7 @@ TokenSafe integrates with the [OUMV Protocol](https://github.com/tokensafe-dev/o
   - **Frontend**: `tokensafe-ui/react`, `tokensafe-ui/vue`, and the zero-footprint Vite bridge (`tokensafe-ui/vite`) that also serves Solid (`--framework solid`) and Angular (`--framework angular`, Vite/Analog dev server), with a session token stored in the per-workspace descriptor (`~/.tokensafe/runtimes/<hash>.json`, mode 0600).
   - **Backend**: Go (`gin`, `chi`, `stdhttp`), Node (`express`, `fastify`, `next`, `elysia`), Python (`fastapi`, `starlette`, `flask`, `django`), ASP.NET Core and the JDK/PHP sidecars in [`tokensafe-backend`](https://github.com/tokensafe-dev/tokensafe-backend) — eighteen manifests in the [OUMV adapter matrix](https://github.com/tokensafe-dev/oumv/blob/main/docs/ADAPTERS.md), every claim backed by a committed certificate.
 - **Guarded Mutations, Enabled by Default**: `oumv_mutate` works out of the box on Solo and above and guards every write — mandatory OCC `expectedVersion`, workspace path jail, syntax pre-flight, backup of previous bytes. Opt out with `permissions.mutate: false` in `.tokensafe/oumv.json`.
-- **Automatic Wiring CLI**: `tokensafe inject` activates adapters with zero repository footprint (Vite wrapper, Python autoload, one marker-delimited Go line), `tokensafe inject --revert` restores it, and `tokensafe oumv doctor` reports readiness with blocking reasons.
+- **Automatic Wiring CLI**: `tokensafe inject` activates every detected app (Vite wrapper, Python autoload, marker-delimited Go/.NET lines), `tokensafe inject --revert` undoes every patch and restores pre-existing files, and `tokensafe oumv doctor` reports readiness with blocking reasons.
 - **Greenfield Recipes**: `tokensafe create <name> --template react-fastapi|react-go|vue-gin|fastapi|gin` generates a normal project in your stack with OUMV already wired.
 
 More documentation: [docs/OUMV.md](docs/OUMV.md) · [docs/AGENT_SETUP.md](docs/AGENT_SETUP.md) · [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · [docs/API.md](docs/API.md) · [METRICS.md](METRICS.md)

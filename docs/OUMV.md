@@ -19,24 +19,25 @@ the recommended path and are not documented as a product surface.
 | Backend | Python / Django | `mount_tokensafe(application)` wraps the WSGI application: `get_resolver()` routes, verify through `django.test.Client`, SQLAlchemy engine passed explicitly | explicit `mount_tokensafe(...)` in `wsgi.py` | none in the project |
 | Backend | Go / Gin | `oumvgin.AutoMount(r)` | `tokensafe inject` | one line + one import (marker-delimited, revertible) **and** `go.mod`/`go.sum` dependency entries |
 | Backend | Go / Chi | `oumvchi.AutoMount(r)` | `tokensafe inject` | same |
-| Backend | Go / net/http | `stdhttp.NewServeMux(rt)` | generated project (`tokensafe create --template gin`) | adapter-owned mux |
+| Backend | Go / net/http | `stdhttp.NewServeMux(rt)` | `tokensafe inject --status` prints the manual recipe (the mux is constructed by the adapter, so nothing is auto-patched) | adapter-owned mux |
 | Backend | Node.js / Express, Fastify | `mountTokensafe(app)` / `registerTokensafe(app)` | `tokensafe inject` | one line (marker-delimited, revertible) **and** `tokensafe inject` installs `tokensafe-backend-node@0.15.0` through the app's own package manager (npm/pnpm/yarn/bun) |
-| Backend | Next.js (App Router) | `createNextRouteHandlers()` Route Handler | `tokensafe inject` | one generated `app/api/tokensafe/route.ts` |
+| Backend | Next.js (App Router) | `createNextRouteHandlers()` Route Handler + browser bridge | `tokensafe inject` | three generated files (`route.ts`, `bridge/route.ts`, `instrumentation-client.ts` on Next ≥ 15.3) |
 | Backend | Elysia (Bun) | `app.use(oumv())` from `tokensafe-backend-node/elysia` | `tokensafe inject` | one line (marker-delimited, revertible) **and** `tokensafe inject` installs `tokensafe-backend-node@0.15.0` with `bun add` |
 | Backend | Spring Boot | single-file sidecar (`OumvSpring.java`), cached and SHA-256 pinned; `--app-url <running app>` makes `verify` dispatch and records L4 traces, `--db <jdbc-url>` adds read-only `oumv/query` (driver from the classpath) | `tokensafe inject` / `tokensafe run-backend` | **none** in the project |
 | Backend | Laravel / Symfony | single-file PHP sidecar (`oumv-php`), content-addressed; `--app-url` (or `OUMV_APP_URL`) enables the same dispatch and L4 traces, `--db <dsn>` adds read-only `oumv/query` over PDO | `tokensafe inject` / `tokensafe run-backend` | **none** in the project |
 
-Anything else (Svelte, Rails, …) is explicitly unsupported: the routing brief
-tells the agent to use `repo_map` / `scoped_search` / `smart_read_file` there instead of
-probing OUMV.
+Anything else is explicitly unsupported, and `tokensafe inject --status` says so with
+`status: planned` instead of promising a patch: Svelte, NestJS, Hono, Koa, Go/Echo, Rails,
+… The routing brief tells the agent to use `repo_map` / `scoped_search` / `smart_read_file`
+there instead of probing OUMV.
 
 ## Commands
 
 ```bash
 tokensafe inject --status     # plan: what is wired, what is missing, exact commands
 tokensafe inject --dry-run    # same plan, explicit
-tokensafe inject              # apply: config + Python autoload + Go one-liner
-tokensafe inject --revert     # restore the Go entrypoint byte-for-byte
+tokensafe inject              # apply: every detected app (config + autoload + adapter lines)
+tokensafe inject --revert     # undo every patch and restore pre-existing files/config
 tokensafe dev                 # zero-footprint Vite bridge for the frontend
 tokensafe run-backend uvicorn app:app --reload   # FastAPI with the autoload hook
 tokensafe oumv doctor         # readiness + blocking reasons
@@ -49,15 +50,18 @@ tokensafe create shop --template react-fastapi   # greenfield, already wired
 | :--- | :--- | :--- |
 | `~/.tokensafe/runtimes/<hash>.json` | discovery descriptor (url, session token, levels) | outside the repo |
 | `~/.tokensafe/pyhooks/sitecustomize.py` | uvicorn import hook for FastAPI | outside the repo |
-| `~/.tokensafe/inject/<hash>/` | Go entrypoint backup + manifest | outside the repo |
-| `<repo>/.tokensafe/oumv.json` | project config (permissions, adapters) | excluded via `.git/info/exclude` |
+| `~/.tokensafe/inject/<hash>/` | per-app backups + `manifests/<kind>--<app>.json`; `config.json` records whether the project config was ours to remove | outside the repo |
+| `<repo>/.tokensafe/oumv.json` | project config (permissions, adapters); written only when a profile was detected | excluded via `.git/info/exclude` |
 | `<repo>/main.go` (Go only) | one `AutoMount()` line + import | **visible**, revertible |
 | `<repo>/go.mod`, `go.sum` (Go only) | `go get` + `go mod tidy` for the adapter module | **visible** (normal dependency commit) |
 
 The Go edits are the only tracked changes, and they are unavoidable: an adapter must live
 inside the process, and its module must be in the dependency graph. It is inserted between `// tokensafe:oumv:begin` / `// tokensafe:oumv:end`,
 validated with `go build ./...`, and `tokensafe inject --revert` restores the original
-bytes from the backup.
+bytes from the backup. `go.mod`/`go.sum` are restored too when they were not edited after
+inject; a .NET `PackageReference` and its csproj are restored the same way. In a monorepo
+every supported app gets its own patch and its own manifest, and one `--revert` undoes all
+of them.
 
 ## What the agent is told
 

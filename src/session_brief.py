@@ -218,7 +218,12 @@ def _activation(workspace: str, stack: Dict[str, Any]) -> List[str]:
     for profile, item in readiness.items():
         if item.get("ready"):
             continue
-        if profile == "frontend":
+        if not item.get("supported", True):
+            hints.append(
+                f"no OUMV adapter for {item.get('provider')}/{item.get('framework')} yet — "
+                "use tokensafe tools (repo_map, scoped_search, smart_read_file) instead"
+            )
+        elif profile == "frontend":
             hints.append("activate frontend: run `tokensafe dev` (installs nothing into the repo)")
         elif item.get("provider") == "fastapi":
             hints.append('activate backend: `pip install "tokensafe-backend-python @ git+https://github.com/tokensafe-dev/tokensafe-backend.git#subdirectory=python"` then run the server via `tokensafe run-backend ...`')

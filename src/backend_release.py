@@ -20,3 +20,8 @@ BACKEND_WIRE_VERSION = "1.8.0"
 # package has its own semver line (`node/package.json`), so it is pinned
 # separately from the Go tag; `tokensafe inject` installs exactly this version.
 BACKEND_NPM_VERSION = "0.15.0"
+
+# NuGet release of `TokenSafe.Oumv.AspNetCore`. It has its own semver line too
+# (`dotnet/src/TokenSafe.Oumv/TokenSafe.Oumv.csproj`), so tying it to the Go tag
+# would ask NuGet for a version that does not exist.
+BACKEND_DOTNET_VERSION = "0.7.0"

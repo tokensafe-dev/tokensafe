@@ -460,7 +460,7 @@ func main() {
         program = self._write_dotnet_project()
         original = open(program, "rb").read()
 
-        with patch.object(auto_inject, "_ensure_dotnet_dependency", return_value=None), \
+        with patch.object(auto_inject, "_ensure_dotnet_dependency", return_value=(None, False)), \
              patch.object(auto_inject, "_dotnet_build", return_value=(True, "")):
             patched = auto_inject.apply_dotnet_patch(self.tmp)
 
@@ -486,7 +486,7 @@ func main() {
         program = self._write_dotnet_project()
         original = open(program, "rb").read()
 
-        with patch.object(auto_inject, "_ensure_dotnet_dependency", return_value=None), \
+        with patch.object(auto_inject, "_ensure_dotnet_dependency", return_value=(None, False)), \
              patch.object(auto_inject, "_dotnet_build", return_value=(False, "error CS0246")):
             result = auto_inject.apply_dotnet_patch(self.tmp)
 
@@ -642,7 +642,9 @@ class TestNextInject(unittest.TestCase):
         self.assertTrue((app / "api" / "tokensafe" / "bridge" / "route.ts").is_file())
 
         auto_inject.revert(str(self.tmp))
-        self.assertFalse(route.exists())
+        # The v1 route pre-existed: revert restores its bytes instead of deleting it.
+        self.assertEqual(route.read_text(encoding="utf-8"), auto_inject._NEXT_LEGACY_ROUTE_SOURCE)
+        self.assertFalse((app / "api" / "tokensafe" / "bridge").exists())
 
     def test_inject_plan_reports_the_orm_sandbox_mode(self):
         """The ORM hint names the auto/manual split per stack (the .NET scan is the model)."""

@@ -282,15 +282,23 @@ def detect_project_stack(workspace_dir: str) -> Dict[str, Any]:
             if "go" not in stack["package_managers"]:
                 stack["package_managers"].append("go")
             framework = "net/http"
+            supported = True
+            status = "manual"
+            note = (
+                "net/http needs the stdhttp adapter's mux: replace http.NewServeMux() "
+                "with oumvstdhttp.NewServeMux(rt) and mount the RPC path; "
+                "`tokensafe inject --status` prints the recipe"
+            )
             try:
                 with open(go_mod_path, "r", encoding="utf-8") as f:
                     content = f.read()
                 if "github.com/gin-gonic/gin" in content:
-                    framework = "gin"
+                    framework, status, note = "gin", "ready", None
                 elif "github.com/go-chi/chi" in content:
-                    framework = "chi"
+                    framework, status, note = "chi", "ready", None
                 elif "github.com/labstack/echo" in content:
-                    framework = "echo"
+                    framework, supported, status = "echo", False, "planned"
+                    note = "no Echo adapter yet"
             except Exception:
                 pass
             go_entry = {
@@ -299,20 +307,25 @@ def detect_project_stack(workspace_dir: str) -> Dict[str, Any]:
                 "adapter": "tokensafe-backend/go",
                 "language": "go",
                 "root": os.path.dirname(rel_mod) or ".",
-                "oumv_supported": True,
-                "status": "ready",
+                "oumv_supported": supported,
+                "status": status,
             }
+            if note:
+                go_entry["note"] = note
             if not stack["backend"] or not stack["backend"].get("oumv_supported", False):
                 stack["backend"] = go_entry
-            _add_package({
+            package_entry = {
                 "role": "backend",
                 "path": go_entry["root"],
                 "framework": framework,
                 "provider": "go",
                 "adapter": "tokensafe-backend/go",
-                "oumvSupported": True,
-                "status": "ready",
-            })
+                "oumvSupported": supported,
+                "status": status,
+            }
+            if note:
+                package_entry["reason"] = note
+            _add_package(package_entry)
 
         # Python Backend detection
         py_files = [
@@ -536,7 +549,7 @@ def generate_config(
         },
         "oumv": {
             "enabled": True,
-            "profiles": profiles or ["frontend", "backend"],
+            "profiles": profiles,
         },
         "adapters": adapters,
         "permissions": {
@@ -553,6 +566,12 @@ def generate_config(
             return existing, target_file, False
         except Exception:
             pass
+
+    # An unknown stack must not get a manifest claiming two profiles it does
+    # not have: `.tokensafe/oumv.json` is a fact about detected adapters.
+    if not profiles:
+        config["_skipped_reason"] = "no OUMV profile detected"
+        return config, "", False
 
     if not dry_run:
         os.makedirs(target_dir, exist_ok=True)
@@ -1045,15 +1064,20 @@ def run_doctor(workspace_dir: str) -> Dict[str, Any]:
             continue
         provider = detected.get("provider", "")
         framework = detected.get("framework", "")
+        supported = bool(detected.get("oumv_supported", True))
         presence = _adapter_presence(workspace_dir, profile, provider, framework)
         live = has_runtime and runtime_data.get("type", profile) in (profile, None)
         readiness[profile] = {
             "provider": provider,
             "framework": framework,
+            "supported": supported,
+            "status": detected.get("status", "ready"),
             "installed": presence["installed"],
             "evidence": presence["evidence"],
             "live": bool(live),
-            "ready": bool(presence["installed"] or live),
+            # A planned stack is never "ready": an installed npm package does not
+            # create an adapter that does not exist yet.
+            "ready": bool(supported and (presence["installed"] or live)),
         }
 
     permissions = config_data.get("permissions", {"observe": True, "mutate": True})

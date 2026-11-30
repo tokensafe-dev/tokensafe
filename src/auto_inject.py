@@ -9,11 +9,17 @@ Two very different injection strategies live here, because the runtimes differ:
   patches ``uvicorn.importer.import_from_string`` so ``mount_tokensafe(app)`` runs
   as soon as the app object is imported. Zero repository changes; activated only
   by ``TOKENSAFE_OUMV_AUTOMOUNT=1``, which our command wrapper sets.
-* **Go (Gin/Chi/net/http)** — there is no in-process hook, so one line plus one
-  import is inserted between ``// tokensafe:oumv:begin/end`` markers. The original
-  file is backed up under ``~/.tokensafe/inject/<hash>/`` and ``revert`` restores
-  it byte-for-byte. The edited file is validated with ``go build`` before we keep
-  it; a failed build reverts automatically.
+* **Go (Gin/Chi)** — there is no in-process hook, so one line plus one import is
+  inserted between ``// tokensafe:oumv:begin/end`` markers. The original file is
+  backed up under ``~/.tokensafe/inject/<hash>/`` and ``revert`` restores it
+  byte-for-byte, including ``go.mod``/``go.sum`` when they were not edited after
+  inject. The edited file is validated with ``go build`` before we keep it; a
+  failed build reverts automatically. ``net/http`` has no anchor line to patch
+  (the adapter constructs the mux), so its plan is an explicit manual recipe;
+  Echo has no adapter yet and is reported as planned.
+
+Every detected app gets its own manifest (``manifests/<kind>--<app>.json``), so a
+monorepo is wired app by app and one ``--revert`` undoes all of them.
 """
 
 from __future__ import annotations
@@ -28,13 +34,22 @@ import subprocess
 from typing import Any, Dict, List, Optional, Tuple
 
 from src import oumv_policy
-from src.backend_release import BACKEND_NPM_VERSION, BACKEND_RELEASE_TAG
+from src.backend_release import BACKEND_DOTNET_VERSION, BACKEND_NPM_VERSION, BACKEND_RELEASE_TAG
 from src.retrofit import detect_project_stack, generate_config, get_adapters_catalog
 
 _PYHOOKS_DIRNAME = "pyhooks"
 _INJECT_DIRNAME = "inject"
 _MARK_BEGIN = "// tokensafe:oumv:begin"
 _MARK_END = "// tokensafe:oumv:end"
+
+# net/http has no Anchor line to patch: the adapter constructs the mux itself.
+# The plan shows this recipe and apply() never rewrites the user's main.go.
+_GO_MANUAL_SNIPPET = '''rt := oumv.NewRuntime(oumv.Config{Name: "app"})
+mux := oumvstdhttp.NewServeMux(rt)
+mux.Mount("/__oumv/rpc")
+// imports:
+//   oumv "github.com/tokensafe-dev/tokensafe-backend/go/pkg/oumv"
+//   oumvstdhttp "github.com/tokensafe-dev/tokensafe-backend/go/pkg/adapters/stdhttp"'''
 
 _GO_ADAPTERS = {
     "gin": (
@@ -66,24 +81,27 @@ def _inject_dir(workspace: str) -> str:
     return os.path.join(_tokensafe_home(), _INJECT_DIRNAME, _workspace_id(workspace))
 
 
-def _manifest_path(workspace: str, kind: str) -> str:
-    """One manifest per adapter kind: a monorepo can carry a Go patch and a .NET
-    patch at once, and a single shared file would lose the first one's backup."""
-    return os.path.join(_inject_dir(workspace), "manifests", f"{kind}.json")
+def _manifest_path(workspace: str, kind: str, app: str = ".") -> str:
+    """One manifest per adapter kind *and app*: a monorepo can carry several Go
+    services at once, and a single shared file would lose the first one's backup."""
+    suffix = ""
+    if app and app not in (".", ""):
+        suffix = "--" + hashlib.sha256(app.encode("utf-8")).hexdigest()[:12]
+    return os.path.join(_inject_dir(workspace), "manifests", f"{kind}{suffix}.json")
 
 
 def _write_manifest(workspace: str, kind: str, payload: Dict[str, Any]) -> str:
-    path = _manifest_path(workspace, kind)
+    path = _manifest_path(workspace, kind, payload.get("app") or ".")
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:
         json.dump(payload, f, indent=2)
     return path
 
 
-def _read_manifest(workspace: str, kind: str, legacy_modes: tuple) -> Optional[Dict[str, Any]]:
+def _read_manifest(workspace: str, kind: str, legacy_modes: tuple, app: str = ".") -> Optional[Dict[str, Any]]:
     """Own manifest first; a legacy single manifest.json only when its mode belongs
     to this adapter (the old file was shared by every kind)."""
-    own = _manifest_path(workspace, kind)
+    own = _manifest_path(workspace, kind, app)
     if os.path.isfile(own):
         try:
             with open(own, "r", encoding="utf-8") as f:
@@ -92,6 +110,10 @@ def _read_manifest(workspace: str, kind: str, legacy_modes: tuple) -> Optional[D
             return data
         except Exception:
             return None
+    # The shared legacy file belongs to the workspace root only; a nested app
+    # must never consume the root app's backup.
+    if app not in (".", ""):
+        return None
     legacy = os.path.join(_inject_dir(workspace), "manifest.json")
     if os.path.isfile(legacy):
         try:
@@ -109,6 +131,21 @@ def _delete_manifest(manifest: Dict[str, Any]) -> None:
     path = manifest.get("_manifest")
     if path and os.path.isfile(path):
         os.unlink(path)
+
+
+def _backup_path(workspace: str, path: str) -> str:
+    """Byte-exact backup location for one patched source file."""
+    return os.path.join(
+        _inject_dir(workspace),
+        os.path.relpath(path, workspace).replace(os.sep, "__") + ".bak",
+    )
+
+
+def _app_root(workspace: str, root: Optional[str]) -> str:
+    """Absolute directory of one detected app; `.` is the workspace itself."""
+    if not root or root in (".", ""):
+        return os.path.abspath(workspace)
+    return os.path.abspath(os.path.join(workspace, root))
 
 
 def pyhooks_dir() -> str:
@@ -195,6 +232,73 @@ def python_autoload_present() -> bool:
         return False
 
 
+def revert_python_autoload(
+    workspace: str, manifest: Optional[Dict[str, Any]] = None
+) -> Dict[str, Any]:
+    """Removes the global hook only when no other workspace still uses it."""
+    if manifest is None:
+        manifest = _read_manifest(workspace, "python", ("python_autoload",))
+    if manifest is None:
+        return {"status": "clean", "reason": "no Python autoload manifest"}
+    _delete_manifest(manifest)
+    others = glob.glob(
+        os.path.join(_tokensafe_home(), _INJECT_DIRNAME, "*", "manifests", "python*.json")
+    )
+    if others:
+        return {"status": "kept", "reason": f"{len(others)} other workspace manifest(s) still use it"}
+    target = os.path.join(pyhooks_dir(), "sitecustomize.py")
+    if not os.path.isfile(target):
+        return {"status": "absent"}
+    try:
+        with open(target, "r", encoding="utf-8") as f:
+            current = f.read()
+    except OSError:
+        return {"status": "error", "reason": "cannot read sitecustomize.py"}
+    if current != _SITECUSTOMIZE:
+        return {"status": "modified", "path": target}
+    os.remove(target)
+    return {"status": "removed", "path": target}
+
+
+def _config_state_path(workspace: str) -> str:
+    return os.path.join(_inject_dir(workspace), "config.json")
+
+
+def _write_config_state(workspace: str, path: str, created: bool) -> None:
+    state_path = _config_state_path(workspace)
+    os.makedirs(os.path.dirname(state_path), exist_ok=True)
+    payload = {
+        "path": path,
+        "created": bool(created),
+        "sha": _sha256_file(path) if created and path and os.path.isfile(path) else None,
+    }
+    with open(state_path, "w", encoding="utf-8") as handle:
+        json.dump(payload, handle, indent=2)
+
+
+def revert_config(workspace: str) -> Dict[str, Any]:
+    """Removes .tokensafe/oumv.json only when inject created it and it is unchanged."""
+    state_path = _config_state_path(workspace)
+    if not os.path.isfile(state_path):
+        return {"status": "nothing-to-revert"}
+    try:
+        with open(state_path, "r", encoding="utf-8") as handle:
+            state = json.load(handle)
+    except Exception:
+        return {"status": "error", "reason": "unreadable config state"}
+    os.unlink(state_path)
+    path = state.get("path")
+    if not state.get("created"):
+        return {"status": "preserved", "reason": "config existed before inject"}
+    if not path or not os.path.isfile(path):
+        return {"status": "absent"}
+    sha = state.get("sha")
+    if sha and _sha256_file(path) != sha:
+        return {"status": "config_modified", "path": path}
+    os.remove(path)
+    return {"status": "removed", "path": path}
+
+
 def backend_env(env: Optional[Dict[str, str]] = None) -> Dict[str, str]:
     """Environment that activates the Python autoload hook without touching the repo."""
     base = dict(env if env is not None else os.environ)
@@ -232,7 +336,11 @@ def _go_candidates(workspace: str) -> List[str]:
 
 
 def find_go_entrypoint(workspace: str, framework: Optional[str] = None) -> Tuple[Optional[str], Optional[str]]:
-    """Returns (path, framework) for the first main.go that looks mountable."""
+    """Returns (path, framework) for the first main.go that looks mountable.
+
+    `nethttp`/`stdhttp` are returned too: they cannot be auto-patched, but a
+    silent miss reads as "no Go app" when the honest answer is a manual recipe.
+    """
     for path in _go_candidates(workspace):
         try:
             with open(path, "r", encoding="utf-8", errors="replace") as f:
@@ -247,9 +355,11 @@ def find_go_entrypoint(workspace: str, framework: Optional[str] = None) -> Tuple
                 detected = "chi"
             elif "tokensafe-dev/tokensafe-backend/go/pkg/adapters/stdhttp" in source:
                 detected = "stdhttp"
-        # stdhttp's mux is constructed by the adapter itself, so there is no anchor
-        # line to patch; those projects get the generated-project recipe instead.
-        if detected and detected in _GO_ADAPTERS and "func main(" in source:
+            elif "http.NewServeMux(" in source:
+                detected = "nethttp"
+        if detected in _GO_ADAPTERS and "func main(" in source:
+            return path, detected
+        if detected in ("stdhttp", "nethttp") and "func main(" in source:
             return path, detected
     return None, None
 
@@ -278,8 +388,8 @@ def _go_anchor(source: str, framework: str) -> Optional[int]:
     return None
 
 
-def go_patch_state(workspace: str) -> Dict[str, Any]:
-    path, framework = find_go_entrypoint(workspace)
+def go_patch_state(workspace: str, root: str = ".") -> Dict[str, Any]:
+    path, framework = find_go_entrypoint(_app_root(workspace, root))
     if not path:
         return {"patched": False, "entrypoint": None, "framework": None}
     with open(path, "r", encoding="utf-8") as f:
@@ -474,17 +584,29 @@ def _ensure_std_import(source: str, package: str) -> str:
     return source[: line_end + 1] + f'\t"{package}"\n' + source[line_end + 1 :]
 
 
-def apply_go_patch(workspace: str, dry_run: bool = False) -> Dict[str, Any]:
+def apply_go_patch(workspace: str, dry_run: bool = False, root: str = ".") -> Dict[str, Any]:
     """Ensures the module dependency, inserts the AutoMount call, validates with `go build`.
 
     The original file is backed up first and restored byte-for-byte if any step fails.
     """
-    path, framework = find_go_entrypoint(workspace)
+    root_dir = _app_root(workspace, root)
+    path, framework = find_go_entrypoint(root_dir)
     if not path or not framework:
         return {"status": "skipped", "reason": "no mountable Go entrypoint (main.go with gin/chi/net/http) found"}
+    if framework in ("nethttp", "stdhttp"):
+        return {
+            "status": "manual",
+            "entrypoint": os.path.relpath(path, workspace),
+            "framework": "net/http",
+            "reason": (
+                "net/http needs the stdhttp adapter's mux; replace http.NewServeMux() "
+                "with oumvstdhttp.NewServeMux(rt) and mount the RPC path"
+            ),
+            "snippet": _GO_MANUAL_SNIPPET,
+        }
 
     if not dry_run:
-        dep_error = _ensure_go_dependency(workspace)
+        dep_error = _ensure_go_dependency(root_dir)
         if dep_error:
             return {"status": "skipped", "reason": dep_error}
 
@@ -536,28 +658,31 @@ def apply_go_patch(workspace: str, dry_run: bool = False) -> Dict[str, Any]:
             "preview": preview,
         }
 
-    backup_dir = _inject_dir(workspace)
-    os.makedirs(backup_dir, exist_ok=True)
-    suffix = os.path.relpath(path, workspace).replace(os.sep, "__") + ".bak"
-    backup_path = os.path.join(backup_dir, suffix)
+    backup_path = _backup_path(workspace, path)
+    os.makedirs(os.path.dirname(backup_path), exist_ok=True)
     shutil.copy2(path, backup_path)
-    module_backups: List[Tuple[str, str]] = []
+    module_backups: List[Dict[str, str]] = []
     for mod_file in ("go.mod", "go.sum"):
-        src = os.path.join(workspace, mod_file)
+        src = os.path.join(root_dir, mod_file)
         if os.path.isfile(src):
-            dst = os.path.join(backup_dir, mod_file + ".bak")
+            dst = _backup_path(workspace, src)
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
             shutil.copy2(src, dst)
-            module_backups.append((src, dst))
+            module_backups.append({
+                "path": src,
+                "backup": dst,
+                "before_sha": _sha256_file(src),
+            })
 
     with open(path, "w", encoding="utf-8") as f:
         f.write(patched)
 
-    tidy_ok, tidy_output = _go_tidy(workspace)
-    build_ok, build_output = _go_build(workspace) if tidy_ok else (False, tidy_output)
+    tidy_ok, tidy_output = _go_tidy(root_dir)
+    build_ok, build_output = _go_build(root_dir) if tidy_ok else (False, tidy_output)
     if not build_ok:
         shutil.copy2(backup_path, path)
-        for src, dst in module_backups:
-            shutil.copy2(dst, src)
+        for module in module_backups:
+            shutil.copy2(module["backup"], module["path"])
         first_error = next((line for line in build_output.splitlines() if line.strip()), "")
         return {
             "status": "reverted",
@@ -566,11 +691,16 @@ def apply_go_patch(workspace: str, dry_run: bool = False) -> Dict[str, Any]:
             "build_output": build_output[-1200:],
         }
 
+    for module in module_backups:
+        module["after_sha"] = _sha256_file(module["path"])
     _write_manifest(workspace, "go", {
+        "kind": "go",
+        "app": root,
         "entrypoint": path,
         "backup": backup_path,
         "framework": framework,
         "mode": "serve" if wrapped is not None else "mount",
+        "modules": module_backups,
     })
 
     return {
@@ -600,8 +730,11 @@ def _go_build(workspace: str) -> Tuple[bool, str]:
         return True, f"build validation failed to run: {exc}"
 
 
-def revert_go_patch(workspace: str) -> Dict[str, Any]:
-    manifest = _read_manifest(workspace, "go", ("serve", "mount", "go_patch"))
+def revert_go_patch(
+    workspace: str, root: str = ".", manifest: Optional[Dict[str, Any]] = None
+) -> Dict[str, Any]:
+    if manifest is None:
+        manifest = _read_manifest(workspace, "go", ("serve", "mount", "go_patch"), app=root)
     if manifest is None:
         return {"status": "nothing-to-revert"}
     target = manifest.get("entrypoint")
@@ -609,8 +742,24 @@ def revert_go_patch(workspace: str) -> Dict[str, Any]:
     if not target or not backup or not os.path.isfile(backup):
         return {"status": "error", "reason": "backup missing"}
     shutil.copy2(backup, target)
+    modules: List[Dict[str, str]] = []
+    for module in manifest.get("modules") or []:
+        path, module_backup = module.get("path"), module.get("backup")
+        after = module.get("after_sha")
+        if not (path and module_backup and os.path.isfile(module_backup)):
+            modules.append({"path": path or "?", "status": "backup-missing"})
+            continue
+        if after and os.path.isfile(path) and _sha256_file(path) != after:
+            modules.append({"path": os.path.relpath(path, workspace), "status": "modules_modified"})
+            continue
+        shutil.copy2(module_backup, path)
+        modules.append({"path": os.path.relpath(path, workspace), "status": "restored"})
     _delete_manifest(manifest)
-    return {"status": "reverted", "entrypoint": os.path.relpath(target, workspace)}
+    return {
+        "status": "reverted",
+        "entrypoint": os.path.relpath(target, workspace),
+        "modules": modules,
+    }
 
 
 # --------------------------------------------------------------------------- #
@@ -658,20 +807,22 @@ def _node_framework_of(workspace: str) -> Optional[str]:
     return None
 
 
-def node_patch_state(workspace: str) -> Dict[str, Any]:
+def node_patch_state(workspace: str, root: str = ".") -> Dict[str, Any]:
     """Reports whether the one-line OUMV mount is already in the Node entrypoint."""
-    path = _find_node_entrypoint(workspace)
+    root_dir = _app_root(workspace, root)
+    path = _find_node_entrypoint(root_dir)
+    framework = _node_framework_of(root_dir)
     if not path:
-        return {"entrypoint": None, "patched": False, "framework": _node_framework_of(workspace)}
+        return {"entrypoint": None, "patched": False, "framework": framework}
     try:
         with open(path, "r", encoding="utf-8") as f:
             source = f.read()
     except OSError:
-        return {"entrypoint": path, "patched": False, "framework": _node_framework_of(workspace)}
+        return {"entrypoint": path, "patched": False, "framework": framework}
     return {
         "entrypoint": os.path.relpath(path, workspace),
         "patched": _MARK_BEGIN in source and _MARK_END in source,
-        "framework": _node_framework_of(workspace),
+        "framework": framework,
     }
 
 
@@ -757,10 +908,11 @@ def _install_node_package(workspace: str, entrypoint: str) -> Dict[str, Any]:
     return {"status": "installed", "manager": manager, "command": command}
 
 
-def apply_node_patch(workspace: str, dry_run: bool = False) -> Dict[str, Any]:
+def apply_node_patch(workspace: str, dry_run: bool = False, root: str = ".") -> Dict[str, Any]:
     """Inserts one mount line between tokensafe markers, with a byte-exact backup."""
-    framework = _node_framework_of(workspace)
-    path = _find_node_entrypoint(workspace)
+    root_dir = _app_root(workspace, root)
+    framework = _node_framework_of(root_dir)
+    path = _find_node_entrypoint(root_dir)
     if framework not in ("express", "fastify"):
         return {"status": "skipped", "reason": "no supported Node framework (express/fastify) found"}
     if not path:
@@ -797,7 +949,7 @@ def apply_node_patch(workspace: str, dry_run: bool = False) -> Dict[str, Any]:
     insert_at = len(source) if line_end < 0 else line_end + 1
     patched = source[:insert_at] + mount + source[insert_at:]
 
-    argv, manager = _node_install_command(_node_package_dir(workspace, path))
+    argv, manager = _node_install_command(_node_package_dir(root_dir, path))
     planned_install = {"status": "planned", "manager": manager, "command": " ".join(argv)}
     if dry_run:
         return {
@@ -807,7 +959,7 @@ def apply_node_patch(workspace: str, dry_run: bool = False) -> Dict[str, Any]:
             "install": planned_install,
         }
 
-    install = _install_node_package(workspace, path)
+    install = _install_node_package(root_dir, path)
     if install["status"] in ("failed", "unavailable"):
         return {
             "status": "skipped",
@@ -820,13 +972,14 @@ def apply_node_patch(workspace: str, dry_run: bool = False) -> Dict[str, Any]:
             ),
         }
 
-    backup_dir = _inject_dir(workspace)
-    os.makedirs(backup_dir, exist_ok=True)
-    backup_path = os.path.join(backup_dir, os.path.relpath(path, workspace).replace(os.sep, "__") + ".bak")
+    backup_path = _backup_path(workspace, path)
+    os.makedirs(os.path.dirname(backup_path), exist_ok=True)
     shutil.copy2(path, backup_path)
     with open(path, "w", encoding="utf-8") as f:
         f.write(patched)
     _write_manifest(workspace, "node", {
+        "kind": "node",
+        "app": root,
         "entrypoint": path,
         "backup": backup_path,
         "framework": framework,
@@ -843,8 +996,11 @@ def apply_node_patch(workspace: str, dry_run: bool = False) -> Dict[str, Any]:
     }
 
 
-def revert_node_patch(workspace: str) -> Dict[str, Any]:
-    manifest = _read_manifest(workspace, "node", ("node_mount",))
+def revert_node_patch(
+    workspace: str, root: str = ".", manifest: Optional[Dict[str, Any]] = None
+) -> Dict[str, Any]:
+    if manifest is None:
+        manifest = _read_manifest(workspace, "node", ("node_mount",), app=root)
     if manifest is None:
         return {"status": "clean", "reason": "no Node patch manifest"}
     entrypoint = manifest.get("entrypoint")
@@ -879,10 +1035,12 @@ def _elysia_app_reference(source: str) -> Optional[Tuple[str, str, int]]:
     return created.group("var"), created.group("indent"), insert_at
 
 
-def elysia_patch_state(workspace: str) -> Dict[str, Any]:
-    path = _find_node_entrypoint(workspace)
-    if not path or _node_framework_of(workspace) != "elysia":
-        return {"entrypoint": None, "patched": False, "framework": _node_framework_of(workspace)}
+def elysia_patch_state(workspace: str, root: str = ".") -> Dict[str, Any]:
+    root_dir = _app_root(workspace, root)
+    path = _find_node_entrypoint(root_dir)
+    framework = _node_framework_of(root_dir)
+    if not path or framework != "elysia":
+        return {"entrypoint": None, "patched": False, "framework": framework}
     try:
         with open(path, "r", encoding="utf-8") as f:
             source = f.read()
@@ -895,11 +1053,12 @@ def elysia_patch_state(workspace: str) -> Dict[str, Any]:
     }
 
 
-def apply_elysia_patch(workspace: str, dry_run: bool = False) -> Dict[str, Any]:
+def apply_elysia_patch(workspace: str, dry_run: bool = False, root: str = ".") -> Dict[str, Any]:
     """Adds `app.use(oumv())` to an Elysia app, with a byte-exact backup."""
-    if _node_framework_of(workspace) != "elysia":
+    root_dir = _app_root(workspace, root)
+    if _node_framework_of(root_dir) != "elysia":
         return {"status": "skipped", "reason": "no Elysia dependency in package.json"}
-    path = _find_node_entrypoint(workspace)
+    path = _find_node_entrypoint(root_dir)
     if not path:
         return {"status": "skipped", "reason": "no Bun entrypoint found"}
 
@@ -923,7 +1082,7 @@ def apply_elysia_patch(workspace: str, dry_run: bool = False) -> Dict[str, Any]:
     )
     patched = source[:insert_at] + mount + source[insert_at:]
 
-    argv, manager = _node_install_command(_node_package_dir(workspace, path))
+    argv, manager = _node_install_command(_node_package_dir(root_dir, path))
     planned_install = {"status": "planned", "manager": manager, "command": " ".join(argv)}
     if dry_run:
         return {
@@ -934,7 +1093,7 @@ def apply_elysia_patch(workspace: str, dry_run: bool = False) -> Dict[str, Any]:
             "install": planned_install,
         }
 
-    install = _install_node_package(workspace, path)
+    install = _install_node_package(root_dir, path)
     if install["status"] in ("failed", "unavailable"):
         return {
             "status": "skipped",
@@ -947,13 +1106,14 @@ def apply_elysia_patch(workspace: str, dry_run: bool = False) -> Dict[str, Any]:
             ),
         }
 
-    backup_dir = _inject_dir(workspace)
-    os.makedirs(backup_dir, exist_ok=True)
-    backup_path = os.path.join(backup_dir, os.path.relpath(path, workspace).replace(os.sep, "__") + ".bak")
+    backup_path = _backup_path(workspace, path)
+    os.makedirs(os.path.dirname(backup_path), exist_ok=True)
     shutil.copy2(path, backup_path)
     with open(path, "w", encoding="utf-8") as f:
         f.write(patched)
     _write_manifest(workspace, "elysia", {
+        "kind": "elysia",
+        "app": root,
         "entrypoint": path,
         "backup": backup_path,
         "framework": "elysia",
@@ -970,8 +1130,11 @@ def apply_elysia_patch(workspace: str, dry_run: bool = False) -> Dict[str, Any]:
     }
 
 
-def revert_elysia_patch(workspace: str) -> Dict[str, Any]:
-    manifest = _read_manifest(workspace, "elysia", ("elysia_plugin",))
+def revert_elysia_patch(
+    workspace: str, root: str = ".", manifest: Optional[Dict[str, Any]] = None
+) -> Dict[str, Any]:
+    if manifest is None:
+        manifest = _read_manifest(workspace, "elysia", ("elysia_plugin",), app=root)
     if manifest is None:
         return {"status": "clean", "reason": "no Elysia patch manifest"}
     entrypoint = manifest.get("entrypoint")
@@ -1139,12 +1302,13 @@ def next_bridge_mode(workspace: str) -> str:
     return "instrumentation" if version >= _NEXT_INSTRUMENTATION_MIN else "manual"
 
 
-def next_patch_state(workspace: str) -> Dict[str, Any]:
-    files = _next_files(workspace)
+def next_patch_state(workspace: str, root: str = ".") -> Dict[str, Any]:
+    root_dir = _app_root(workspace, root)
+    files = _next_files(root_dir)
     existing = [path for path, _ in files if os.path.isfile(path)]
-    loader = _next_existing_instrumentation(workspace)
-    installed = _next_instrumentation_installed(workspace)
-    mode = next_bridge_mode(workspace)
+    loader = _next_existing_instrumentation(root_dir)
+    installed = _next_instrumentation_installed(root_dir)
+    mode = next_bridge_mode(root_dir)
     return {
         "entrypoint": existing[0] if existing else None,
         "patched": len(existing) == len(files) and (mode != "instrumentation" or installed),
@@ -1164,19 +1328,39 @@ def _next_route_has_bridge(path: str) -> bool:
         return False
 
 
-def apply_next_patch(workspace: str, dry_run: bool = False) -> Dict[str, Any]:
-    files = _next_files(workspace)
-    mode = next_bridge_mode(workspace)
+def _next_manual_note(workspace: str, root_dir: str, files: List[Tuple[str, str]], mode: str) -> Optional[Dict[str, str]]:
+    snippet = "import { installNextBridge } from 'tokensafe-backend-node/next-bridge';\ninstallNextBridge();"
+    if mode == "manual":
+        return {
+            "reason": "instrumentation-client requires Next >= 15.3; load the bridge by hand in this app",
+            "snippet": snippet,
+        }
+    loader = _next_existing_instrumentation(root_dir)
+    own_paths = {path for path, _ in files}
+    if loader and loader not in own_paths and not _next_instrumentation_installed(root_dir):
+        return {
+            "reason": f"{os.path.relpath(loader, workspace)} already exists — add the installer call to it instead of letting the engine shadow it",
+            "snippet": snippet,
+        }
+    return None
+
+
+def apply_next_patch(workspace: str, dry_run: bool = False, root: str = ".") -> Dict[str, Any]:
+    root_dir = _app_root(workspace, root)
+    files = _next_files(root_dir)
+    mode = next_bridge_mode(root_dir)
     entrypoint = os.path.relpath(files[0][0], workspace)
     actions: List[Dict[str, str]] = []
-    owned: List[str] = []
+    created: List[str] = []
+    restore: Dict[str, str] = {}
 
     for path, source in files:
         rel = os.path.relpath(path, workspace)
         if os.path.isfile(path):
             if path == files[0][0] and not _next_route_has_bridge(path):
                 try:
-                    current = open(path, "r", encoding="utf-8").read()
+                    with open(path, "r", encoding="utf-8") as handle:
+                        current = handle.read()
                 except Exception:
                     current = ""
                 if current != _NEXT_LEGACY_ROUTE_SOURCE:
@@ -1186,12 +1370,12 @@ def apply_next_patch(workspace: str, dry_run: bool = False) -> Dict[str, Any]:
                         "entrypoint": rel,
                     }
                 actions.append({"path": rel, "action": "upgrade"})
-                owned.append(path)
+                restore[path] = _backup_path(workspace, path)
             else:
                 actions.append({"path": rel, "action": "keep"})
             continue
         actions.append({"path": rel, "action": "create"})
-        owned.append(path)
+        created.append(path)
 
     if dry_run:
         return {
@@ -1199,65 +1383,65 @@ def apply_next_patch(workspace: str, dry_run: bool = False) -> Dict[str, Any]:
             "entrypoint": entrypoint,
             "bridge": mode,
             "files": actions,
-            "would_create": [os.path.relpath(path, workspace) for path in owned],
+            "would_create": [os.path.relpath(path, workspace) for path in created],
+            "would_upgrade": [os.path.relpath(path, workspace) for path in restore],
         }
 
-    created: List[str] = []
+    # Nothing was written: a manifest here would let revert delete user files.
+    if not created and not restore:
+        result: Dict[str, Any] = {
+            "status": "already_patched",
+            "entrypoint": entrypoint,
+            "bridge": mode,
+            "files": actions,
+            "created": [],
+        }
+        note = _next_manual_note(workspace, root_dir, files, mode)
+        if note:
+            result["bridge_manual"] = note
+        return result
+
+    # An upgraded v1 route is the user's file; keep its bytes for revert.
+    for path, backup in restore.items():
+        os.makedirs(os.path.dirname(backup), exist_ok=True)
+        shutil.copy2(path, backup)
+
     for path, source in files:
-        if os.path.isfile(path) and path not in owned:
+        if path not in created and path not in restore:
             continue
         parent = os.path.dirname(path)
         if parent:
             os.makedirs(parent, exist_ok=True)
         with open(path, "w", encoding="utf-8") as handle:
             handle.write(source)
-        if path not in created:
-            created.append(path)
 
     _write_manifest(workspace, "next", {
+        "kind": "next",
+        "app": root,
+        "ownership": 2,
         "entrypoint": files[0][0],
         "framework": "nextjs",
         "mode": "next_route_v2",
         "bridge": mode,
         "files": [path for path, _ in files],
-        "owned": owned or [path for path, _ in files],
         "created": created,
+        "restore": restore,
     })
-    result: Dict[str, Any] = {
-        "status": "patched" if created else "already_patched",
+    result = {
+        "status": "patched",
         "entrypoint": entrypoint,
         "bridge": mode,
         "files": actions,
         "created": [os.path.relpath(path, workspace) for path in created],
+        "upgraded": [os.path.relpath(path, workspace) for path in restore],
     }
-    if mode == "manual":
-        result["bridge_manual"] = {
-            "reason": "instrumentation-client requires Next >= 15.3; load the bridge by hand in this app",
-            "snippet": "import { installNextBridge } from 'tokensafe-backend-node/next-bridge';\ninstallNextBridge();",
-        }
-    else:
-        loader = _next_existing_instrumentation(workspace)
-        own_paths = {path for path, _ in files}
-        if loader and loader not in own_paths and not _next_instrumentation_installed(workspace):
-            result["bridge_manual"] = {
-                "reason": f"{os.path.relpath(loader, workspace)} already exists — add the installer call to it instead of letting the engine shadow it",
-                "snippet": "import { installNextBridge } from 'tokensafe-backend-node/next-bridge';\ninstallNextBridge();",
-            }
+    note = _next_manual_note(workspace, root_dir, files, mode)
+    if note:
+        result["bridge_manual"] = note
     return result
 
 
-def revert_next_patch(workspace: str) -> Dict[str, Any]:
-    manifest = _read_manifest(workspace, "next", ("next_route", "next_route_v2"))
-    if not manifest:
-        return {"status": "nothing-to-revert"}
-    candidates = manifest.get("owned") or manifest.get("created") or []
-    if not candidates and manifest.get("entrypoint"):
-        candidates = [manifest["entrypoint"]]
-    removed: List[str] = []
-    for path in candidates:
-        if path and os.path.isfile(path):
-            os.remove(path)
-            removed.append(path)
+def _remove_empty_dirs(workspace: str, removed: List[str]) -> None:
     # Remove only directories this adapter emptied, never a non-empty parent.
     for directory in sorted({os.path.dirname(path) for path in removed}, key=len, reverse=True):
         while os.path.abspath(directory) != os.path.abspath(workspace) and os.path.isdir(directory):
@@ -1266,11 +1450,77 @@ def revert_next_patch(workspace: str) -> Dict[str, Any]:
             except OSError:
                 break
             directory = os.path.dirname(directory)
+
+
+def _revert_legacy_next_patch(workspace: str, manifest: Dict[str, Any]) -> Dict[str, Any]:
+    """Manifests before `ownership: 2` cannot tell created files from pre-existing
+    ones. Delete only bytes this adapter wrote; keep everything else."""
+    candidates = manifest.get("owned") or manifest.get("created") or []
+    if not candidates and manifest.get("entrypoint"):
+        candidates = [manifest["entrypoint"]]
+    removed: List[str] = []
+    kept: List[Dict[str, str]] = []
+    for path in candidates:
+        if not path or not os.path.isfile(path):
+            continue
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                content = handle.read()
+        except OSError:
+            kept.append({"path": os.path.relpath(path, workspace), "reason": "unreadable; left in place"})
+            continue
+        if content in (_NEXT_RPC_SOURCE, _NEXT_BRIDGE_SOURCE, _NEXT_INSTRUMENTATION_SOURCE):
+            os.remove(path)
+            removed.append(path)
+        elif content == _NEXT_LEGACY_ROUTE_SOURCE:
+            kept.append({"path": os.path.relpath(path, workspace), "reason": "pre-existing legacy route; left in place"})
+        else:
+            kept.append({"path": os.path.relpath(path, workspace), "reason": "content was not generated by this adapter"})
+    _remove_empty_dirs(workspace, removed)
     _delete_manifest(manifest)
     return {
-        "status": "reverted",
+        "status": "reverted" if removed else "kept",
         "entrypoint": manifest.get("entrypoint"),
         "removed": [os.path.relpath(path, workspace) for path in removed],
+        "kept": kept,
+    }
+
+
+def revert_next_patch(
+    workspace: str, root: str = ".", manifest: Optional[Dict[str, Any]] = None
+) -> Dict[str, Any]:
+    if manifest is None:
+        manifest = _read_manifest(workspace, "next", ("next_route", "next_route_v2"), app=root)
+    if not manifest:
+        return {"status": "nothing-to-revert"}
+    if manifest.get("ownership") != 2:
+        return _revert_legacy_next_patch(workspace, manifest)
+    created = manifest.get("created") or []
+    restore = manifest.get("restore") or {}
+    removed: List[str] = []
+    restored: List[str] = []
+    kept: List[Dict[str, str]] = []
+    for path in created:
+        if path and os.path.isfile(path):
+            os.remove(path)
+            removed.append(path)
+    for path, backup in restore.items():
+        if path and backup and os.path.isfile(backup):
+            parent = os.path.dirname(path)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            shutil.copy2(backup, path)
+            restored.append(path)
+        else:
+            kept.append({"path": os.path.relpath(path, workspace) if path else "?", "reason": "backup missing; left in place"})
+    _remove_empty_dirs(workspace, removed)
+    _delete_manifest(manifest)
+    return {
+        "status": "reverted" if (removed or restored) else "clean",
+        "entrypoint": manifest.get("entrypoint"),
+        "removed": [os.path.relpath(path, workspace) for path in removed],
+        "restored": [os.path.relpath(path, workspace) for path in restored],
+        "kept": kept,
     }
 
 
@@ -1338,7 +1588,7 @@ def _sidecar_cache_dir() -> str:
 _DOTNET_MARK_BEGIN = "// tokensafe:oumv:begin"
 _DOTNET_MARK_END = "// tokensafe:oumv:end"
 _DOTNET_PACKAGE = "TokenSafe.Oumv.AspNetCore"
-_DOTNET_PACKAGE_VERSION = "0.3.0"
+_DOTNET_PACKAGE_VERSION = BACKEND_DOTNET_VERSION
 
 
 
@@ -1387,10 +1637,11 @@ def _find_dotnet_entrypoint(workspace: str, project: Optional[str] = None) -> Op
     return candidate if os.path.isfile(candidate) else None
 
 
-def dotnet_patch_state(workspace: str) -> Dict[str, Any]:
+def dotnet_patch_state(workspace: str, root: str = ".") -> Dict[str, Any]:
     """Reports whether the OUMV mount is already present in Program.cs."""
-    project = _dotnet_web_project(workspace)
-    entrypoint = _find_dotnet_entrypoint(workspace, project)
+    root_dir = _app_root(workspace, root)
+    project = _dotnet_web_project(root_dir)
+    entrypoint = _find_dotnet_entrypoint(root_dir, project)
     if not entrypoint:
         return {"entrypoint": None, "patched": False, "project": project}
     try:
@@ -1420,15 +1671,15 @@ def _dotnet_build(project: str) -> Tuple[bool, str]:
         return False, "dotnet build timed out"
 
 
-def _ensure_dotnet_dependency(project: str) -> Optional[str]:
-    """Adds the NuGet package once; returns a note when the CLI could not do it."""
+def _ensure_dotnet_dependency(project: str) -> Tuple[Optional[str], bool]:
+    """Adds the NuGet package once; returns (note, mutated)."""
     try:
         with open(project, "r", encoding="utf-8") as handle:
             content = handle.read()
     except OSError:
-        return f"could not read {project}"
+        return f"could not read {project}", False
     if _DOTNET_PACKAGE in content:
-        return None
+        return None, False
     try:
         result = subprocess.run(
             [_dotnet_cli(), "add", project, "package", _DOTNET_PACKAGE, "--version", _DOTNET_PACKAGE_VERSION],
@@ -1437,20 +1688,29 @@ def _ensure_dotnet_dependency(project: str) -> Optional[str]:
             timeout=300,
         )
     except FileNotFoundError:
-        return f"dotnet SDK not found; add <PackageReference Include=\"{_DOTNET_PACKAGE}\" Version=\"{_DOTNET_PACKAGE_VERSION}\" /> manually"
+        return (
+            f"dotnet SDK not found; add <PackageReference Include=\"{_DOTNET_PACKAGE}\" "
+            f"Version=\"{_DOTNET_PACKAGE_VERSION}\" /> manually",
+            False,
+        )
     except subprocess.TimeoutExpired:
-        return "dotnet add package timed out"
+        return "dotnet add package timed out", False
     if result.returncode != 0:
-        return f"dotnet add package failed; add the PackageReference manually: {(result.stdout + result.stderr)[-300:]}"
-    return None
+        return (
+            f"dotnet add package failed; add the PackageReference manually: "
+            f"{(result.stdout + result.stderr)[-300:]}",
+            False,
+        )
+    return None, True
 
 
-def apply_dotnet_patch(workspace: str, dry_run: bool = False) -> Dict[str, Any]:
+def apply_dotnet_patch(workspace: str, dry_run: bool = False, root: str = ".") -> Dict[str, Any]:
     """Inserts `using`, `AddTokensafe()` and `UseTokensafe()` between tokensafe markers."""
-    project = _dotnet_web_project(workspace)
+    root_dir = _app_root(workspace, root)
+    project = _dotnet_web_project(root_dir)
     if not project:
         return {"status": "skipped", "reason": "no ASP.NET Core (Microsoft.NET.Sdk.Web) project found"}
-    entrypoint = _find_dotnet_entrypoint(workspace, project)
+    entrypoint = _find_dotnet_entrypoint(root_dir, project)
     if not entrypoint:
         return {"status": "skipped", "reason": "no Program.cs next to the web project"}
 
@@ -1512,18 +1772,36 @@ def apply_dotnet_patch(workspace: str, dry_run: bool = False) -> Dict[str, Any]:
             "preview": f"{builder.group('builder')}.Services.AddTokensafe();\n{app.group('app')}.UseTokensafe();",
         }
 
-    backup_dir = _inject_dir(workspace)
-    os.makedirs(backup_dir, exist_ok=True)
-    backup_path = os.path.join(backup_dir, os.path.relpath(entrypoint, workspace).replace(os.sep, "__") + ".bak")
+    backup_path = _backup_path(workspace, entrypoint)
+    os.makedirs(os.path.dirname(backup_path), exist_ok=True)
     shutil.copy2(entrypoint, backup_path)
+
+    # `dotnet add package` rewrites the csproj: back it up so revert can undo it.
+    project_backup = project_before = project_after = None
+    try:
+        with open(project, "r", encoding="utf-8") as handle:
+            project_before_content = handle.read()
+    except OSError:
+        project_before_content = ""
+    if _DOTNET_PACKAGE not in project_before_content:
+        project_backup = _backup_path(workspace, project)
+        os.makedirs(os.path.dirname(project_backup), exist_ok=True)
+        shutil.copy2(project, project_backup)
+        project_before = _sha256_file(project)
+
     with open(entrypoint, "w", encoding="utf-8") as handle:
         handle.write(patched)
 
-    dependency_note = _ensure_dotnet_dependency(project)
+    dependency_note, mutated = _ensure_dotnet_dependency(project)
+    if mutated and project_backup:
+        project_after = _sha256_file(project)
     build_ok, build_output = _dotnet_build(project) if dependency_note is None else (False, "skipped")
     if not build_ok:
         shutil.copy2(backup_path, entrypoint)
         os.unlink(backup_path)
+        if project_backup and mutated and os.path.isfile(project_backup):
+            shutil.copy2(project_backup, project)
+            os.unlink(project_backup)
         return {
             "status": "reverted",
             "entrypoint": os.path.relpath(entrypoint, workspace),
@@ -1531,8 +1809,17 @@ def apply_dotnet_patch(workspace: str, dry_run: bool = False) -> Dict[str, Any]:
             "build": build_output[-800:],
         }
 
-    _write_manifest(workspace, "dotnet",
-                    {"entrypoint": entrypoint, "backup": backup_path, "framework": "aspnetcore"})
+    _write_manifest(workspace, "dotnet", {
+        "kind": "dotnet",
+        "app": root,
+        "entrypoint": entrypoint,
+        "backup": backup_path,
+        "framework": "aspnetcore",
+        "project": project,
+        "project_backup": project_backup,
+        "project_before_sha": project_before,
+        "project_after_sha": project_after,
+    })
     return {
         "status": "patched",
         "entrypoint": os.path.relpath(entrypoint, workspace),
@@ -1544,8 +1831,11 @@ def apply_dotnet_patch(workspace: str, dry_run: bool = False) -> Dict[str, Any]:
     }
 
 
-def revert_dotnet_patch(workspace: str) -> Dict[str, Any]:
-    manifest = _read_manifest(workspace, "dotnet", ("dotnet_mount",))
+def revert_dotnet_patch(
+    workspace: str, root: str = ".", manifest: Optional[Dict[str, Any]] = None
+) -> Dict[str, Any]:
+    if manifest is None:
+        manifest = _read_manifest(workspace, "dotnet", ("dotnet_mount",), app=root)
     if manifest is None:
         return {"status": "clean", "reason": "no .NET patch manifest"}
     entrypoint = manifest.get("entrypoint")
@@ -1553,8 +1843,37 @@ def revert_dotnet_patch(workspace: str) -> Dict[str, Any]:
     if not (entrypoint and backup and os.path.isfile(backup)):
         return {"status": "error", "reason": "backup missing; restore manually"}
     shutil.copy2(backup, entrypoint)
+    project = manifest.get("project") or _dotnet_web_project(workspace)
+    project_backup = manifest.get("project_backup")
+    project_after = manifest.get("project_after_sha")
+    project_status = "unchanged"
+    if project and project_backup and os.path.isfile(project_backup):
+        if project_after and os.path.isfile(project) and _sha256_file(project) != project_after:
+            project_status = "project_modified"
+        else:
+            shutil.copy2(project_backup, project)
+            project_status = "restored"
+    elif project and os.path.isfile(project):
+        # Legacy manifest: no csproj backup, remove only the exact PackageReference.
+        pattern = re.compile(
+            r'[ \t]*<PackageReference\s+Include="' + re.escape(_DOTNET_PACKAGE) + r'"[^>]*/>[ \t]*\r?\n?'
+        )
+        try:
+            with open(project, "r", encoding="utf-8") as handle:
+                content = handle.read()
+        except OSError:
+            content = ""
+        stripped, count = pattern.subn("", content)
+        if count:
+            with open(project, "w", encoding="utf-8") as handle:
+                handle.write(stripped)
+            project_status = "package_reference_removed"
     _delete_manifest(manifest)
-    return {"status": "reverted", "entrypoint": os.path.relpath(entrypoint, workspace)}
+    return {
+        "status": "reverted",
+        "entrypoint": os.path.relpath(entrypoint, workspace),
+        "project": project_status,
+    }
 
 
 # Pinned to the backend release: the sidecars are single files, so the cache is
@@ -1610,13 +1929,28 @@ def sidecar_run_command(kind: str, sidecar_path: str, workspace: str) -> Optiona
     return None
 
 
+def sidecar_cached(kind: str) -> Tuple[Optional[str], str]:
+    """Cache-only lookup: `inject --status` must never touch the network."""
+    if kind not in _SIDECARS:
+        return None, f"unknown sidecar {kind!r}"
+    _, filename, expected_sha = _SIDECARS[kind]
+    target = os.path.join(_sidecar_cache_dir(), filename)
+    if os.path.isfile(target) and _sha256_file(target) == expected_sha:
+        return target, f"cached at {_SIDECAR_RELEASE_TAG}"
+    return None, (
+        f"not cached — run `tokensafe inject` to download {_SIDECAR_RELEASE_TAG} "
+        "(or set OUMV_BACKEND_REPO for an unpinned local checkout)"
+    )
+
+
 def ensure_sidecar(kind: str) -> Tuple[Optional[str], str]:
     """Caches OumvSpring.java / oumv-php at the pinned release and verifies SHA-256.
 
     Order: a valid cache → a local checkout whose bytes match the pin (developer
     flow, no network) → download from the release tag. A hash mismatch is never
     accepted silently; the note says what failed instead of handing back a
-    different file under the certified name.
+    different file under the certified name. An explicit `OUMV_BACKEND_REPO` is
+    the only way to use unpinned local bytes, and the note says so.
     """
     if kind not in _SIDECARS:
         return None, f"unknown sidecar {kind!r}"
@@ -1636,6 +1970,7 @@ def ensure_sidecar(kind: str) -> Tuple[Optional[str], str]:
 
     repo_candidates = []
     env_repo = os.environ.get("OUMV_BACKEND_REPO")
+    explicit_repo = bool(env_repo)
     if env_repo:
         repo_candidates.append(env_repo)
     here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -1652,10 +1987,18 @@ def ensure_sidecar(kind: str) -> Tuple[Optional[str], str]:
             return adopt(candidate, f"cached from local checkout matching {_SIDECAR_RELEASE_TAG}")
         local_mismatch = candidate
 
+    def explicit_unpinned(note: str) -> Tuple[Optional[str], str]:
+        if explicit_repo and local_mismatch:
+            return adopt(local_mismatch, f"unpinned (OUMV_BACKEND_REPO): {local_mismatch}")
+        return None, note
+
     if os.environ.get("TOKENSAFE_SIDECAR_OFFLINE") == "1":
         if local_mismatch:
-            return adopt(local_mismatch, f"local checkout (unpinned, offline): {local_mismatch}")
-        return None, "offline (TOKENSAFE_SIDECAR_OFFLINE=1) and no cached sidecar"
+            return explicit_unpinned(
+                f"offline and no local sidecar matches {_SIDECAR_RELEASE_TAG}; "
+                f"candidate {local_mismatch} is unpinned (set OUMV_BACKEND_REPO to use it)"
+            )
+        return None, f"offline (TOKENSAFE_SIDECAR_OFFLINE=1) and no cached sidecar matching {_SIDECAR_RELEASE_TAG}"
 
     url = (
         f"https://raw.githubusercontent.com/tokensafe-dev/tokensafe-backend/"
@@ -1668,7 +2011,10 @@ def ensure_sidecar(kind: str) -> Tuple[Optional[str], str]:
             payload = response.read()
     except Exception as exc:
         if local_mismatch:
-            return adopt(local_mismatch, f"download failed ({exc}); local checkout (unpinned): {local_mismatch}")
+            return explicit_unpinned(
+                f"download failed ({exc}); local candidate {local_mismatch} is unpinned "
+                f"(set OUMV_BACKEND_REPO to use it)"
+            )
         return None, f"cannot download {url}: {exc}"
 
     actual = hashlib.sha256(payload).hexdigest()
@@ -1682,76 +2028,160 @@ def ensure_sidecar(kind: str) -> Tuple[Optional[str], str]:
     return target, f"downloaded from {_SIDECAR_RELEASE_TAG}"
 
 
+def _injectable_apps(stack: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Every detected app that can be planned/injected, root first.
+
+    `packages` already holds one row per manifest (role, path, framework), so a
+    monorepo must not collapse to stack["frontend"]/stack["backend"].
+    """
+    apps: List[Dict[str, Any]] = []
+    seen = set()
+
+    def add(role, app, framework, provider, supported, status, reason=None, info=None):
+        key = (role, app or ".", framework)
+        if key in seen:
+            return
+        seen.add(key)
+        apps.append({
+            "role": role,
+            "app": app or ".",
+            "framework": framework,
+            "provider": provider,
+            "supported": bool(supported),
+            "status": status or "ready",
+            "reason": reason,
+            "info": info or {},
+        })
+
+    for pkg in stack.get("packages") or []:
+        role = pkg.get("role")
+        if role not in ("frontend", "backend"):
+            continue
+        add(role, pkg.get("path") or ".", pkg.get("framework"), pkg.get("provider"),
+            pkg.get("oumvSupported"), pkg.get("status"), pkg.get("reason"), pkg)
+
+    # Defensive: a detector row missing from `packages` still gets an action.
+    for role in ("frontend", "backend"):
+        info = stack.get(role) or {}
+        if not info:
+            continue
+        add(role, info.get("root") or ".", info.get("framework"), info.get("provider"),
+            info.get("oumv_supported", True), info.get("status"), info.get("note"), info)
+    return apps
+
+
+def _frontend_run(app: str, framework: Optional[str]) -> str:
+    run = "tokensafe dev" if app in (".", "") else f"tokensafe dev {app}"
+    if framework and framework != "react":
+        run += f" --framework {framework}"
+    return run
+
+
+def _backend_install(catalog: Dict[str, Any], provider: str) -> Optional[str]:
+    entry_id = {
+        "fastapi": "backend/fastapi",
+        "python": "backend/starlette",
+        "go": "backend/go",
+        "node": "backend/node",
+        "elysia": "backend/elysia",
+        "spring": "backend/spring",
+        "php": "backend/php",
+        "dotnet": "backend/aspnetcore",
+    }.get(provider, "backend/go")
+    return catalog.get(entry_id, {}).get("technology", {}).get("package", {}).get("install")
+
+
 def plan(workspace: str) -> Dict[str, Any]:
-    """Describes what apply would do, without touching anything."""
+    """Describes what apply would do, without touching anything (or the network)."""
     stack = detect_project_stack(workspace)
     catalog = {entry["id"]: entry for entry in get_adapters_catalog()}
+    apps = _injectable_apps(stack)
     actions: List[Dict[str, Any]] = []
 
-    frontend = stack.get("frontend")
-    is_next = bool(frontend and frontend.get("framework") == "nextjs")
-    if frontend and not is_next:
-        provider = str(frontend.get("provider") or "")
-        framework = str(frontend.get("framework") or provider)
-        # The install hint belongs to the detected adapter, not to React: Vue,
-        # Solid and Angular each have their own catalog entry.
-        frontend_entry = catalog.get(f"frontend/{provider}") or {}
-        run = "tokensafe dev" if framework == "react" else f"tokensafe dev --framework {framework}"
-        actions.append({
-            "kind": "frontend_zero_footprint",
-            "profile": "frontend",
-            "framework": f"{provider}/{framework}",
-            "writes_repo": False,
-            "description": "served by `tokensafe dev` (inline Vite config, descriptor in ~/.tokensafe/runtimes)",
-            "run": run,
-            "install": frontend_entry.get("technology", {}).get("package", {}).get("install"),
-        })
-    if is_next:
-        next_state = next_patch_state(workspace)
-        actions.append({
-            "kind": "next_route_handler",
-            "profile": "backend",
-            "framework": "nextjs",
-            "writes_repo": True,
-            "already_patched": next_state["patched"],
-            "entrypoint": next_state["entrypoint"] or next_route_path(workspace),
-            "files": next_state["files"],
-            "missing": next_state["missing"],
-            "bridge": next_state["bridge"],
-            "description": (
-                "three App Router files: api/tokensafe/route.ts (createNextRouteHandlers with bridge: true), "
-                "api/tokensafe/bridge/route.ts (the browser bridge) and instrumentation-client.ts "
-                "(installNextBridge). Server profile plus client components; delete them or --revert to unmount"
-            ),
-            "install": "npm install --save-dev tokensafe-backend-node",
-            "run": "next dev",
-        })
-        if next_state["bridge"] == "manual":
-            actions[-1]["bridge_manual"] = {
-                "reason": "instrumentation-client requires Next >= 15.3; the route files are written, the client loader is not",
-                "snippet": "import { installNextBridge } from 'tokensafe-backend-node/next-bridge';\ninstallNextBridge();",
-            }
+    for app in apps:
+        root = app["app"]
+        role = app["role"]
+        framework = app["framework"] or ""
+        provider = app["provider"] or ""
+        info = app["info"]
+        if role == "frontend":
+            if framework == "nextjs":
+                root_dir = _app_root(workspace, root)
+                next_state = next_patch_state(workspace, root)
+                action = {
+                    "kind": "next_route_handler",
+                    "profile": "backend",
+                    "app": root,
+                    "framework": "nextjs",
+                    "writes_repo": True,
+                    "already_patched": next_state["patched"],
+                    "entrypoint": next_state["entrypoint"]
+                    or os.path.relpath(next_route_path(root_dir), workspace),
+                    "files": next_state["files"],
+                    "missing": next_state["missing"],
+                    "bridge": next_state["bridge"],
+                    "description": (
+                        "three App Router files: api/tokensafe/route.ts (createNextRouteHandlers with bridge: true), "
+                        "api/tokensafe/bridge/route.ts (the browser bridge) and instrumentation-client.ts "
+                        "(installNextBridge). Server profile plus client components; delete them or --revert to unmount"
+                    ),
+                    "install": "npm install --save-dev tokensafe-backend-node",
+                    "run": "next dev",
+                }
+                if next_state["bridge"] == "manual":
+                    action["bridge_manual"] = {
+                        "reason": "instrumentation-client requires Next >= 15.3; the route files are written, the client loader is not",
+                        "snippet": "import { installNextBridge } from 'tokensafe-backend-node/next-bridge';\ninstallNextBridge();",
+                    }
+                actions.append(action)
+                continue
+            if not app["supported"]:
+                reason = app["reason"] or f"no OUMV adapter for {framework} yet"
+                actions.append({
+                    "kind": "frontend_unsupported",
+                    "profile": "frontend",
+                    "app": root,
+                    "framework": framework,
+                    "status": "planned",
+                    "writes_repo": False,
+                    "reason": reason,
+                    "description": reason,
+                })
+                continue
+            frontend_entry = catalog.get(f"frontend/{provider}") or {}
+            actions.append({
+                "kind": "frontend_zero_footprint",
+                "profile": "frontend",
+                "app": root,
+                "framework": f"{provider}/{framework}",
+                "writes_repo": False,
+                "description": "served by `tokensafe dev` (inline Vite config, descriptor in ~/.tokensafe/runtimes)",
+                "run": _frontend_run(root, framework),
+                "install": frontend_entry.get("technology", {}).get("package", {}).get("install"),
+            })
+            continue
 
-    backend = stack.get("backend")
-    if backend:
-        provider = backend.get("provider")
-        entry_id = {
-            "fastapi": "backend/fastapi",
-            "python": "backend/starlette",
-            "go": "backend/go",
-            "node": "backend/node",
-            "elysia": "backend/elysia",
-            "spring": "backend/spring",
-            "php": "backend/php",
-            "dotnet": "backend/aspnetcore",
-        }.get(provider, "backend/go")
-        entry = catalog.get(entry_id, {})
-        install = entry.get("technology", {}).get("package", {}).get("install")
-        if provider == "fastapi" or (provider == "python" and backend.get("framework") in ("fastapi", "starlette")):
+        if not app["supported"]:
+            reason = app["reason"] or f"no OUMV adapter for {framework} yet"
+            actions.append({
+                "kind": "backend_unsupported",
+                "profile": "backend",
+                "app": root,
+                "framework": framework,
+                "status": "planned",
+                "writes_repo": False,
+                "reason": reason,
+                "description": reason,
+            })
+            continue
+
+        install = _backend_install(catalog, provider)
+        if provider in ("fastapi", "python") and framework in ("fastapi", "starlette"):
             actions.append({
                 "kind": "python_autoload",
                 "profile": "backend",
-                "framework": backend.get("framework", "fastapi"),
+                "app": root,
+                "framework": framework,
                 "writes_repo": False,
                 "description": (
                     "sitecustomize patches uvicorn; mount_tokensafe(app) runs on import and detects "
@@ -1761,22 +2191,40 @@ def plan(workspace: str) -> Dict[str, Any]:
                 "run": python_run_hint(workspace),
             })
         elif provider == "go":
-            state = go_patch_state(workspace)
-            actions.append({
-                "kind": "go_one_line_patch",
-                "profile": "backend",
-                "framework": backend.get("framework", "go"),
-                "writes_repo": True,
-                "already_patched": state["patched"],
-                "entrypoint": state["entrypoint"],
-                "description": "one AutoMount() line between tokensafe markers; byte-exact backup + --revert",
-                "install": install,
-            })
+            state = go_patch_state(workspace, root)
+            if state.get("entrypoint") and (
+                framework == "net/http" or state.get("framework") in ("nethttp", "stdhttp")
+            ):
+                actions.append({
+                    "kind": "go_manual_recipe",
+                    "profile": "backend",
+                    "app": root,
+                    "framework": "net/http",
+                    "writes_repo": True,
+                    "entrypoint": state.get("entrypoint"),
+                    "status": "manual",
+                    "snippet": _GO_MANUAL_SNIPPET,
+                    "reason": info.get("note") or "net/http needs the stdhttp adapter's mux",
+                    "install": install,
+                })
+            else:
+                actions.append({
+                    "kind": "go_one_line_patch",
+                    "profile": "backend",
+                    "app": root,
+                    "framework": framework or "go",
+                    "writes_repo": True,
+                    "already_patched": state["patched"],
+                    "entrypoint": state["entrypoint"],
+                    "description": "one AutoMount() line between tokensafe markers; byte-exact backup + --revert",
+                    "install": install,
+                })
         elif provider == "elysia":
-            state = elysia_patch_state(workspace)
+            state = elysia_patch_state(workspace, root)
             actions.append({
                 "kind": "elysia_plugin_patch",
                 "profile": "backend",
+                "app": root,
                 "framework": "elysia",
                 "writes_repo": True,
                 "already_patched": state["patched"],
@@ -1785,11 +2233,12 @@ def plan(workspace: str) -> Dict[str, Any]:
                 "install": install or "bun add tokensafe-backend-node",
             })
         elif provider == "node":
-            state = node_patch_state(workspace)
+            state = node_patch_state(workspace, root)
             actions.append({
                 "kind": "node_one_line_patch",
                 "profile": "backend",
-                "framework": state.get("framework") or backend.get("framework"),
+                "app": root,
+                "framework": state.get("framework") or framework,
                 "writes_repo": True,
                 "already_patched": state["patched"],
                 "entrypoint": state["entrypoint"],
@@ -1797,10 +2246,11 @@ def plan(workspace: str) -> Dict[str, Any]:
                 "install": install or "npm install tokensafe-backend-node",
             })
         elif provider == "dotnet":
-            state = dotnet_patch_state(workspace)
+            state = dotnet_patch_state(workspace, root)
             actions.append({
                 "kind": "dotnet_one_line_patch",
                 "profile": "backend",
+                "app": root,
                 "framework": "aspnetcore",
                 "writes_repo": True,
                 "already_patched": state["patched"],
@@ -1811,25 +2261,17 @@ def plan(workspace: str) -> Dict[str, Any]:
                 "run": "dotnet run",
             })
         elif provider in ("spring", "php"):
-            sidecar_path, note = ensure_sidecar(provider)
-            command = sidecar_run_command(provider, sidecar_path or "", workspace)
+            sidecar_path, note = sidecar_cached(provider)
             actions.append({
                 "kind": "sidecar",
                 "profile": "backend",
-                "framework": backend.get("framework", provider),
+                "app": root,
+                "framework": framework or provider,
                 "writes_repo": False,
                 "sidecar": sidecar_path,
                 "install": note,
-                "run": command,
+                "run": sidecar_run_command(provider, sidecar_path or "", workspace),
                 "description": "static route scan + OCC edits + verify through the single-file sidecar; nothing is written into the project",
-            })
-        else:
-            actions.append({
-                "kind": "unsupported",
-                "profile": "backend",
-                "framework": backend.get("framework"),
-                "writes_repo": False,
-                "description": "no OUMV adapter for this stack yet — use tokensafe tools instead",
             })
 
     db = detect_orm(workspace)
@@ -1838,7 +2280,7 @@ def plan(workspace: str) -> Dict[str, Any]:
 
     return {
         "workspace": workspace,
-        "profiles": [p for p in ("frontend", "backend") if stack.get(p)],
+        "profiles": [p for p in ("frontend", "backend") if any(a["role"] == p for a in apps)],
         "actions": actions,
         "python_autoload_present": python_autoload_present(),
         "revertable": bool(glob.glob(os.path.join(_inject_dir(workspace), "manifests", "*.json")))
@@ -1847,65 +2289,187 @@ def plan(workspace: str) -> Dict[str, Any]:
 
 
 def apply(workspace: str, dry_run: bool = False, include_go: bool = True) -> Dict[str, Any]:
-    """Wires everything that can be wired without leaving a git trace."""
+    """Wires every detected supported app; a monorepo is not truncated to the first."""
     results: Dict[str, Any] = {"workspace": workspace, "actions": []}
+    stack = detect_project_stack(workspace)
 
-    config, conf_path, created = generate_config(workspace, dry_run=dry_run)
+    config, conf_path, created = generate_config(workspace, stack=stack, dry_run=dry_run)
     results["config"] = {
         "path": conf_path,
         "created": created,
         "mutate": config.get("permissions", {}).get("mutate", True),
+        "skipped": config.get("_skipped_reason"),
     }
+    if not dry_run and conf_path:
+        _write_config_state(workspace, conf_path, created)
 
-    stack = detect_project_stack(workspace)
-    frontend = stack.get("frontend") or {}
-    if frontend and frontend.get("framework") != "nextjs":
-        results["actions"].append({
-            "kind": "frontend_zero_footprint",
-            "status": "ready",
-            "run": "tokensafe dev",
-            "note": "no repository files are written; the bridge lives in the dev-server wrapper",
-        })
-    if frontend.get("framework") == "nextjs":
-        results["actions"].append({"kind": "next_route_handler", **apply_next_patch(workspace, dry_run=dry_run)})
+    python_written: Optional[Dict[str, Any]] = None
+    sidecars: Dict[str, Tuple[Optional[str], str]] = {}
+    for app in _injectable_apps(stack):
+        root = app["app"]
+        role = app["role"]
+        framework = app["framework"] or ""
+        provider = app["provider"] or ""
+        if role == "frontend":
+            if framework == "nextjs":
+                results["actions"].append({
+                    "kind": "next_route_handler",
+                    "profile": "backend",
+                    "app": root,
+                    **apply_next_patch(workspace, dry_run=dry_run, root=root),
+                })
+            elif not app["supported"]:
+                results["actions"].append({
+                    "kind": "frontend_unsupported",
+                    "profile": "frontend",
+                    "app": root,
+                    "status": "planned",
+                    "framework": framework,
+                    "reason": app["reason"] or f"no OUMV adapter for {framework} yet",
+                })
+            else:
+                results["actions"].append({
+                    "kind": "frontend_zero_footprint",
+                    "profile": "frontend",
+                    "app": root,
+                    "status": "ready",
+                    "run": _frontend_run(root, framework),
+                    "note": "no repository files are written; the bridge lives in the dev-server wrapper",
+                })
+            continue
 
-    backend = stack.get("backend") or {}
-    if backend.get("provider") == "fastapi" or (
-        backend.get("provider") == "python" and backend.get("framework") in ("fastapi", "starlette")
-    ):
-        if dry_run:
-            results["actions"].append({"kind": "python_autoload", "status": "would-write", "path": os.path.join(pyhooks_dir(), "sitecustomize.py")})
-        else:
-            written = ensure_python_autoload()
-            results["actions"].append({"kind": "python_autoload", **written, "run": python_run_hint(workspace)})
+        if not app["supported"]:
+            results["actions"].append({
+                "kind": "backend_unsupported",
+                "profile": "backend",
+                "app": root,
+                "status": "skipped",
+                "framework": framework,
+                "reason": app["reason"] or f"no OUMV adapter for {framework} yet",
+            })
+            continue
 
-    if backend.get("provider") == "go" and include_go:
-        results["actions"].append({"kind": "go_one_line_patch", **apply_go_patch(workspace, dry_run=dry_run)})
-    elif backend.get("provider") == "elysia":
-        results["actions"].append({"kind": "elysia_plugin_patch", **apply_elysia_patch(workspace, dry_run=dry_run)})
-    elif backend.get("provider") == "node":
-        results["actions"].append({"kind": "node_one_line_patch", **apply_node_patch(workspace, dry_run=dry_run)})
-    elif backend.get("provider") == "dotnet":
-        results["actions"].append({"kind": "dotnet_one_line_patch", **apply_dotnet_patch(workspace, dry_run=dry_run)})
-    elif backend.get("provider") in ("spring", "php"):
-        sidecar_path, note = ensure_sidecar(backend["provider"])
-        results["actions"].append({
-            "kind": "sidecar",
-            "status": "ready" if sidecar_path else "needs-source",
-            "sidecar": sidecar_path,
-            "note": note,
-            "run": sidecar_run_command(backend["provider"], sidecar_path or "", workspace),
-        })
+        if provider in ("fastapi", "python") and framework in ("fastapi", "starlette"):
+            if dry_run:
+                action = {
+                    "kind": "python_autoload",
+                    "status": "would-write",
+                    "path": os.path.join(pyhooks_dir(), "sitecustomize.py"),
+                }
+            else:
+                if python_written is None:
+                    python_written = ensure_python_autoload()
+                    _write_manifest(workspace, "python", {
+                        "kind": "python",
+                        "app": ".",
+                        "path": python_written.get("path"),
+                    })
+                action = {"kind": "python_autoload", **python_written, "run": python_run_hint(workspace)}
+            results["actions"].append({"kind": "python_autoload", "profile": "backend", "app": root, **action})
+        elif provider == "go" and include_go:
+            results["actions"].append({
+                "kind": "go_one_line_patch",
+                "profile": "backend",
+                "app": root,
+                **apply_go_patch(workspace, dry_run=dry_run, root=root),
+            })
+        elif provider == "elysia":
+            results["actions"].append({
+                "kind": "elysia_plugin_patch",
+                "profile": "backend",
+                "app": root,
+                **apply_elysia_patch(workspace, dry_run=dry_run, root=root),
+            })
+        elif provider == "node":
+            results["actions"].append({
+                "kind": "node_one_line_patch",
+                "profile": "backend",
+                "app": root,
+                **apply_node_patch(workspace, dry_run=dry_run, root=root),
+            })
+        elif provider == "dotnet":
+            results["actions"].append({
+                "kind": "dotnet_one_line_patch",
+                "profile": "backend",
+                "app": root,
+                **apply_dotnet_patch(workspace, dry_run=dry_run, root=root),
+            })
+        elif provider in ("spring", "php"):
+            if provider not in sidecars:
+                sidecars[provider] = (
+                    sidecar_cached(provider) if dry_run else ensure_sidecar(provider)
+                )
+            sidecar_path, note = sidecars[provider]
+            results["actions"].append({
+                "kind": "sidecar",
+                "profile": "backend",
+                "app": root,
+                "status": "ready" if sidecar_path else "needs-source",
+                "sidecar": sidecar_path,
+                "note": note,
+                "run": sidecar_run_command(provider, sidecar_path or "", workspace),
+            })
 
     return results
 
 
+def _revert_manifest(workspace: str, kind: str, manifest: Dict[str, Any]) -> Dict[str, Any]:
+    app = manifest.get("app") or "."
+    if kind == "go":
+        return revert_go_patch(workspace, app, manifest)
+    if kind == "node":
+        return revert_node_patch(workspace, app, manifest)
+    if kind == "elysia":
+        return revert_elysia_patch(workspace, app, manifest)
+    if kind == "dotnet":
+        return revert_dotnet_patch(workspace, app, manifest)
+    if kind == "next":
+        return revert_next_patch(workspace, app, manifest)
+    if kind == "python":
+        return revert_python_autoload(workspace, manifest)
+    return {"status": "error", "reason": f"unknown manifest kind {kind!r}"}
+
+
 def revert(workspace: str) -> Dict[str, Any]:
-    return {
-        "workspace": workspace,
-        "go": revert_go_patch(workspace),
-        "node": revert_node_patch(workspace),
-        "elysia": revert_elysia_patch(workspace),
-        "dotnet": revert_dotnet_patch(workspace),
-        "next": revert_next_patch(workspace),
-    }
+    """Reverts every per-app manifest, then the config state."""
+    results: Dict[str, Any] = {"workspace": workspace}
+    for kind in ("go", "node", "elysia", "dotnet", "next", "python"):
+        results[kind] = {"status": "nothing-to-revert"}
+
+    base = os.path.join(_inject_dir(workspace), "manifests")
+    for path in sorted(glob.glob(os.path.join(base, "*.json"))):
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                manifest = json.load(handle)
+        except Exception:
+            continue
+        manifest["_manifest"] = path
+        kind = manifest.get("kind") or os.path.basename(path).split("--")[0][:-5]
+        app = manifest.get("app") or "."
+        key = kind if app in (".", "") else f"{kind}@{app}"
+        results[key] = _revert_manifest(workspace, kind, manifest)
+
+    legacy = os.path.join(_inject_dir(workspace), "manifest.json")
+    if os.path.isfile(legacy):
+        try:
+            with open(legacy, "r", encoding="utf-8") as handle:
+                manifest = json.load(handle)
+        except Exception:
+            manifest = {}
+        if manifest:
+            manifest["_manifest"] = legacy
+            kind = {
+                "serve": "go",
+                "mount": "go",
+                "go_patch": "go",
+                "node_mount": "node",
+                "elysia_plugin": "elysia",
+                "dotnet_mount": "dotnet",
+                "next_route": "next",
+                "next_route_v2": "next",
+            }.get(manifest.get("mode"), "")
+            if kind:
+                results[kind] = _revert_manifest(workspace, kind, manifest)
+
+    results["config"] = revert_config(workspace)
+    return results
