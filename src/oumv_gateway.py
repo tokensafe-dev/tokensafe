@@ -153,6 +153,7 @@ class OUMVGateway:
         """Scans workspace runtime lockfiles and local ports in parallel."""
         ws = workspace_dir or get_active_workspace() or os.getcwd()
         st = cls._state_for(ws)
+        st["stale"] = []
         st["last_scan"] = time.time()
 
         # 1. Check workspace runtime files (.tokensafe/runtime.json or .oumv/runtime.json)
@@ -240,6 +241,11 @@ class OUMVGateway:
         except Exception:
             return True
 
+    @staticmethod
+    def _record_stale(st: Dict[str, Any], kind: Any, url: Any, reason: str) -> None:
+        """Collects a descriptor that must not be adopted, with the reason."""
+        st.setdefault("stale", []).append({"kind": kind, "url": url, "reason": reason})
+
     @classmethod
     def _check_workspace_runtime_files(cls, workspace_dir: str, st: Optional[Dict[str, Any]] = None):
         st = st if st is not None else cls._state_for(workspace_dir)
@@ -248,41 +254,101 @@ class OUMVGateway:
             os.path.join(workspace_dir, ".tokensafe", "runtime.json"),
             os.path.join(workspace_dir, ".oumv", "runtime.json"),
         ) if cls._descriptor_path_is_trusted(lp, workspace_dir)]
+        now = time.time()
         for lp in lock_paths:
-            if os.path.isfile(lp):
-                try:
-                    with open(lp, "r", encoding="utf-8") as f:
-                        data = json.load(f)
-                    fe_info = data.get("frontend")
-                    if fe_info and fe_info.get("url"):
-                        st["fe"] = {
-                            "kind": "frontend",
-                            "name": fe_info.get("name", "tokensafe-ui"),
-                            "version": fe_info.get("version", "1.0.0"),
-                            "url": fe_info["url"],
-                            "sessionToken": fe_info.get("sessionToken"),
-                            "healthy": True,
-                            "source": "descriptor",
-                            "capabilities": fe_info.get("capabilities", {}),
-                        }
-                    be_info = data.get("backend")
-                    if be_info and be_info.get("url"):
-                        st["be"] = {
-                            "kind": "backend",
-                            "name": be_info.get("name", "tokensafe-backend"),
-                            "version": be_info.get("version", "1.0.0"),
-                            "url": be_info["url"],
-                            "sessionToken": be_info.get("session_token") or be_info.get("sessionToken"),
-                            "healthy": True,
-                            "source": "descriptor",
-                            "capabilities": be_info.get("capabilities", {}),
-                            # Spec §7.4: the descriptor names its browser bridge, so
-                            # discovery knows client components are reachable.
-                            **({"bridge": be_info.get("frontend")} if be_info.get("frontend") else {}),
-                        }
-                except Exception:
-                    pass
+            if not os.path.isfile(lp):
+                continue
+            try:
+                # §9.2: a reader treats a descriptor without a live handshake as
+                # stale, and an old one is stale by age even if a port answers.
+                if now - os.path.getmtime(lp) > cls._DESCRIPTOR_MAX_AGE_SEC:
+                    cls._record_stale(st, None, None, f"{os.path.basename(lp)} is older than 12 h (stale dev server)")
+                    continue
+                with open(lp, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if not isinstance(data, dict):
+                    raise ValueError("descriptor root is not an object")
+            except Exception as exc:
+                # A corrupt registry must be reported, never silently trusted.
+                cls._record_stale(st, None, None, f"{os.path.basename(lp)} is unreadable: {exc}")
+                continue
+            fe_info = data.get("frontend")
+            if fe_info and fe_info.get("url"):
+                entry = {
+                    "kind": "frontend",
+                    "name": fe_info.get("name", "tokensafe-ui"),
+                    "version": fe_info.get("version", "1.0.0"),
+                    "url": fe_info["url"],
+                    "sessionToken": fe_info.get("sessionToken"),
+                    "healthy": True,
+                    "source": "descriptor",
+                    "capabilities": fe_info.get("capabilities", {}),
+                }
+                if cls._runtime_is_reachable(entry["url"], entry.get("sessionToken")):
+                    st["fe"] = entry
+                else:
+                    cls._record_stale(st, "frontend", entry["url"], "descriptor present but no live OUMV handshake")
+            be_info = data.get("backend")
+            if be_info and be_info.get("url"):
+                entry = {
+                    "kind": "backend",
+                    "name": be_info.get("name", "tokensafe-backend"),
+                    "version": be_info.get("version", "1.0.0"),
+                    "url": be_info["url"],
+                    "sessionToken": be_info.get("session_token") or be_info.get("sessionToken"),
+                    "healthy": True,
+                    "source": "descriptor",
+                    "capabilities": be_info.get("capabilities", {}),
+                    # Spec §7.4: the descriptor names its browser bridge, so
+                    # discovery knows client components are reachable.
+                    **({"bridge": be_info.get("frontend")} if be_info.get("frontend") else {}),
+                }
+                if cls._runtime_is_reachable(entry["url"], entry.get("sessionToken")):
+                    st["be"] = entry
+                else:
+                    cls._record_stale(st, "backend", entry["url"], "descriptor present but no live OUMV handshake")
         return st
+
+    @classmethod
+    def prune_stale_descriptors(cls, workspace_dir: Optional[str] = None) -> List[str]:
+        """Removes this workspace's descriptors that have no live runtime.
+
+        Explicit `tokensafe oumv doctor --prune` only: a reader never deletes a
+        file on its own (it could race a writer that is just starting up).
+        """
+        ws = workspace_dir or get_active_workspace() or os.getcwd()
+        removed: List[str] = []
+        for path in (
+            cls.global_runtime_file(ws),
+            os.path.join(ws, ".tokensafe", "runtime.json"),
+            os.path.join(ws, ".oumv", "runtime.json"),
+        ):
+            if not os.path.isfile(path):
+                continue
+            try:
+                if time.time() - os.path.getmtime(path) > cls._DESCRIPTOR_MAX_AGE_SEC:
+                    os.unlink(path)
+                    removed.append(path)
+                    continue
+                with open(path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if not isinstance(data, dict):
+                    raise ValueError("descriptor root is not an object")
+            except Exception:
+                os.unlink(path)
+                removed.append(path)
+                continue
+            live = False
+            for key in ("frontend", "backend"):
+                info = data.get(key)
+                if info and info.get("url") and cls._runtime_is_reachable(
+                    info["url"], info.get("sessionToken")
+                ):
+                    live = True
+            if not live:
+                os.unlink(path)
+                removed.append(path)
+        return removed
 
     @classmethod
     def _probe_candidates(cls, urls: List[str], kind: str) -> Optional[Dict[str, Any]]:
@@ -322,18 +388,25 @@ class OUMVGateway:
         return None
 
     @classmethod
-    def _runtime_is_reachable(cls, url: Optional[str]) -> bool:
+    def _runtime_is_reachable(cls, url: Optional[str], token: Optional[str] = None) -> bool:
         """True when a live OUMV runtime answers a handshake at `url`."""
         if not url:
             return False
         try:
-            res = cls._rpc_call(url, "oumv/handshake", {"protocolVersion": "1.6.0"}, timeout=0.35)
+            res = cls._rpc_call(url, "oumv/handshake", {"protocolVersion": "1.6.0"}, timeout=0.35, token=token)
         except Exception:
             return False
         return bool(res and isinstance(res, dict) and "runtimeInfo" in res)
 
     @classmethod
-    def _rpc_call(cls, endpoint_url: str, method: str, params: Optional[dict] = None, timeout: float = 3.0) -> Any:
+    def _rpc_call(
+        cls,
+        endpoint_url: str,
+        method: str,
+        params: Optional[dict] = None,
+        timeout: float = 3.0,
+        token: Optional[str] = None,
+    ) -> Any:
         payload = json.dumps({
             "jsonrpc": "2.0",
             "id": 1,
@@ -343,13 +416,14 @@ class OUMVGateway:
 
         headers = {"Content-Type": "application/json", "User-Agent": "TokenSafe-Gateway/1.0"}
         # Session tokens live in per-workspace states; a URL identifies its runtime
-        # unambiguously, so scan every root's state for a match.
-        token = None
-        for st in cls._workspace_states.values():
-            if st.get("fe", {}) and st["fe"].get("url") == endpoint_url:
-                token = st["fe"].get("sessionToken")
-            elif st.get("be", {}) and st["be"].get("url") == endpoint_url:
-                token = st["be"].get("sessionToken")
+        # unambiguously, so scan every root's state for a match. A descriptor probe
+        # passes the token before the entry is adopted.
+        if token is None:
+            for st in cls._workspace_states.values():
+                if st.get("fe", {}) and st["fe"].get("url") == endpoint_url:
+                    token = st["fe"].get("sessionToken")
+                elif st.get("be", {}) and st["be"].get("url") == endpoint_url:
+                    token = st["be"].get("sessionToken")
 
         if token:
             headers["X-OUMV-Session-Token"] = token
@@ -561,6 +635,11 @@ class OUMVGateway:
                 }
                 for d in dropped
             ]
+        # Descriptors rejected by the scan (corrupt file, expired TTL, no live
+        # handshake) are reported too, so the downgrade is visible and explained.
+        recorded_stale = list(st.get("stale") or [])
+        if recorded_stale:
+            result["staleRuntimes"] = result.get("staleRuntimes", []) + recorded_stale
         # A cold AST crawl costs ~15 s on a large monorepo. Start it now, in the
         # background: the first repo_map/observe/mutate call then finds it warm
         # instead of spending the whole tool budget waiting for it.

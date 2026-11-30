@@ -9,6 +9,7 @@ import tempfile
 import os
 import shutil
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from unittest.mock import patch, MagicMock
 
@@ -36,12 +37,36 @@ class TestOUMVGateway(unittest.TestCase):
         return st
 
     def _listener_port(self):
-        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        srv.bind(("127.0.0.1", 0))
-        srv.listen(8)
-        self.addCleanup(srv.close)
-        return srv.getsockname()[1]
+        """A loopback JSON-RPC server that answers a handshake (§9.2 liveness)."""
+        import http.server
+        import threading
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):  # noqa: N802 - stdlib handler API
+                length = int(self.headers.get("Content-Length") or 0)
+                self.rfile.read(length)
+                body = json.dumps({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": {
+                        "protocolVersion": "1.8.0",
+                        "runtimeInfo": {"name": "gateway-test", "version": "1.0.0"},
+                    },
+                }).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        return srv.server_address[1]
 
     @patch.object(OUMVGateway, "_probe_candidates", return_value=None)
     def test_status_disconnected_default(self, _mock_probe):
@@ -405,6 +430,7 @@ class TestOUMVGateway(unittest.TestCase):
         tmp_home = tempfile.mkdtemp(prefix="tokensafe_home_")
         try:
             with patch.dict(os.environ, {"TOKENSAFE_HOME": tmp_home}):
+                live_url = f"http://127.0.0.1:{self._listener_port()}/__oumv/rpc"
                 global_rt = OUMVGateway.global_runtime_file(self.test_dir)
                 os.makedirs(os.path.dirname(global_rt), exist_ok=True)
                 with open(global_rt, "w", encoding="utf-8") as f:
@@ -412,7 +438,7 @@ class TestOUMVGateway(unittest.TestCase):
                         "frontend": {
                             "name": "react",
                             "version": "19.0.0",
-                            "url": "http://localhost:5173/__oumv/rpc",
+                            "url": live_url,
                             "sessionToken": "zf-token",
                         }
                     }, f)
@@ -420,11 +446,73 @@ class TestOUMVGateway(unittest.TestCase):
                 OUMVGateway._workspace_states.clear()
                 st = OUMVGateway._check_workspace_runtime_files(self.test_dir)
                 self.assertIsNotNone(st["fe"])
-                self.assertEqual(st["fe"]["url"], "http://localhost:5173/__oumv/rpc")
+                self.assertEqual(st["fe"]["url"], live_url)
                 self.assertEqual(st["fe"]["sessionToken"], "zf-token")
                 self.assertFalse(os.path.exists(os.path.join(self.test_dir, ".tokensafe")))
         finally:
             shutil.rmtree(tmp_home, ignore_errors=True)
+
+    def test_corrupt_descriptor_is_reported_and_not_adopted(self):
+        oumv_dir = os.path.join(self.test_dir, ".oumv")
+        os.makedirs(oumv_dir, exist_ok=True)
+        with open(os.path.join(oumv_dir, "runtime.json"), "w", encoding="utf-8") as f:
+            f.write("{not json")
+        with patch.object(OUMVGateway, "_probe_candidates", return_value=None):
+            status = OUMVGateway.status(workspace_dir=self.test_dir)
+        self.assertEqual(status["frontend"]["status"], "DISCONNECTED")
+        reasons = " ".join(entry.get("reason", "") for entry in status.get("staleRuntimes", []))
+        self.assertIn("unreadable", reasons)
+
+    def test_expired_descriptor_is_stale_in_status(self):
+        port = self._listener_port()
+        oumv_dir = os.path.join(self.test_dir, ".oumv")
+        os.makedirs(oumv_dir, exist_ok=True)
+        path = os.path.join(oumv_dir, "runtime.json")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"frontend": {"name": "old", "url": f"http://127.0.0.1:{port}/__oumv/rpc"}}, f)
+        old = time.time() - OUMVGateway._DESCRIPTOR_MAX_AGE_SEC - 60
+        os.utime(path, (old, old))
+        with patch.object(OUMVGateway, "_probe_candidates", return_value=None):
+            status = OUMVGateway.status(workspace_dir=self.test_dir)
+        self.assertEqual(status["frontend"]["status"], "DISCONNECTED")
+        self.assertTrue(any("older than 12 h" in e.get("reason", "") for e in status.get("staleRuntimes", [])))
+
+    def test_port_reused_by_non_oumv_listener_is_not_adopted(self):
+        # A bare TCP listener accepts the connection but never answers a handshake.
+        raw = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        raw.bind(("127.0.0.1", 0))
+        raw.listen(4)
+        self.addCleanup(raw.close)
+        port = raw.getsockname()[1]
+
+        oumv_dir = os.path.join(self.test_dir, ".oumv")
+        os.makedirs(oumv_dir, exist_ok=True)
+        with open(os.path.join(oumv_dir, "runtime.json"), "w", encoding="utf-8") as f:
+            json.dump({"frontend": {"name": "impostor", "url": f"http://127.0.0.1:{port}/__oumv/rpc"}}, f)
+
+        with patch.object(OUMVGateway, "_probe_candidates", return_value=None):
+            status = OUMVGateway.status(workspace_dir=self.test_dir)
+        self.assertEqual(status["frontend"]["status"], "DISCONNECTED")
+        self.assertTrue(any("no live OUMV handshake" in e.get("reason", "") for e in status.get("staleRuntimes", [])))
+
+    def test_prune_removes_only_stale_descriptors(self):
+        live_port = self._listener_port()
+        oumv_dir = os.path.join(self.test_dir, ".oumv")
+        os.makedirs(oumv_dir, exist_ok=True)
+        live_path = os.path.join(oumv_dir, "runtime.json")
+        with open(live_path, "w", encoding="utf-8") as f:
+            json.dump({"frontend": {"name": "live", "url": f"http://127.0.0.1:{live_port}/__oumv/rpc"}}, f)
+
+        dead_path = os.path.join(self.test_dir, ".tokensafe", "runtime.json")
+        os.makedirs(os.path.dirname(dead_path), exist_ok=True)
+        with open(dead_path, "w", encoding="utf-8") as f:
+            f.write("{corrupt")
+
+        removed = OUMVGateway.prune_stale_descriptors(self.test_dir)
+        self.assertIn(dead_path, removed)
+        self.assertNotIn(live_path, removed)
+        self.assertTrue(os.path.isfile(live_path))
+        self.assertFalse(os.path.exists(dead_path))
 
     def test_resolve_zero_footprint_vite_command(self):
         from src.retrofit import resolve_zero_footprint_vite_command

@@ -104,6 +104,7 @@ def _print_help():
     print("  inject [status|apply|revert]   Auto-wire adapters with zero repo footprint (add --dry-run)")
     print("  adapters [list]                Catalog of frontend/backend OUMV runtime adapters")
     print("  oumv doctor / status           Diagnose OUMV configuration, ports, and permissions")
+    print("  oumv doctor --prune            Remove descriptors with no live OUMV runtime")
     print("  create <name> [--template ...] Greenfield project scaffolder (tokensafe-ui + tokensafe-backend)")
     print("  init [--template ...]          Initialize TokenSafe stack in current directory")
     print("  stats / markdown / html        Savings analytics (terminal / .md report / dashboard)")
@@ -850,6 +851,16 @@ def main(argv: Optional[List[str]] = None):
         sub = args[1] if len(args) > 1 else "status"
         if sub in ("doctor", "audit"):
             from src.retrofit import run_doctor
+            if "--prune" in args[2:]:
+                from src.oumv_gateway import OUMVGateway
+                removed = OUMVGateway.prune_stale_descriptors(os.getcwd())
+                if removed:
+                    print("removed stale OUMV descriptors:")
+                    for path in removed:
+                        print(f"  - {path}")
+                else:
+                    print("no stale OUMV descriptors to remove")
+                return
             doc = run_doctor(os.getcwd())
             print(f"\n\033[1m\033[36m⚡ TOKENSAFE OUMV DOCTOR ⚡\033[0m\n")
             print(f"  Config (.tokensafe/oumv.json):     {'✔ Present' if doc['config_present'] else '○ Not found (run tokensafe integrate)'}")

@@ -19,7 +19,7 @@ ABSENT_EDIT = OUMVRpcError("METHOD_NOT_FOUND: oumv/applyEdit", code=-32601)
 
 
 def _rpc_returning(handshake_payload, edit_error=ABSENT_EDIT):
-    def fake(endpoint_url, method, params=None, timeout=3.0):
+    def fake(endpoint_url, method, params=None, timeout=3.0, token=None):
         if method == "oumv/handshake":
             return handshake_payload
         raise edit_error
