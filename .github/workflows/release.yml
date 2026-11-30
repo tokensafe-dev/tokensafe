@@ -122,9 +122,21 @@ jobs:
           fi
           echo "npm latest is '${CURRENT}', moving it to ${VERSION}."
           npm dist-tag add "tokensafe@${VERSION}" latest
-          FINAL=$(npm view tokensafe dist-tags.latest)
-          echo "npm latest is now '${FINAL}'."
-          test "$FINAL" = "$VERSION"
+          # dist-tag writes are eventually consistent on the read path: the next
+          # `npm view` can still return the previous tag. 4.12.3 moved `latest`
+          # correctly and this step still failed 200 ms later, so poll, never
+          # assert on a single read.
+          for i in $(seq 1 12); do
+            FINAL=$(npm view tokensafe dist-tags.latest 2>/dev/null || echo "")
+            if [ "$FINAL" = "$VERSION" ]; then
+              echo "npm latest is now '${FINAL}'."
+              exit 0
+            fi
+            echo "attempt ${i}/12: npm latest still '${FINAL}' (dist-tag read lag)"
+            sleep 10
+          done
+          echo "::error::npm latest did not move to ${VERSION} after ~2 minutes."
+          exit 1
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2

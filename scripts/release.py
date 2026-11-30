@@ -10,8 +10,10 @@ Capabilities:
 4. current: Prints the current canonical project version.
 5. verify: Checks every version location carries the canonical version.
 6. release: Full pipeline — preflight, tests, bump, build, git tag, GitHub release,
-   PyPI, npm (2FA-aware), MCP Registry (auto DNS re-login), public repo sync and
-   rollout verification. Idempotent: re-running resumes past completed phases.
+   PyPI (CI OIDC job), npm (the tag workflow owns it, org NPM_TOKEN;
+   TOKENSAFE_NPM_PUBLISH=1 for a local publish), MCP Registry (auto DNS re-login),
+   public repo sync and rollout verification. Idempotent: re-running resumes past
+   completed phases.
 """
 
 import sys
@@ -549,6 +551,26 @@ def npm_version_published(version: str) -> bool:
     return code == 0 and version in out
 
 
+def release_workflow_status(tag: str) -> Tuple[str, str, str]:
+    """(status, conclusion, url) of the tag-triggered Release workflow run.
+
+    npm belongs to that workflow (org NPM_TOKEN), so the script's job in Phase 6
+    is to observe it, not to publish alongside it."""
+    code, out = _sh(["gh", "run", "list", "--workflow", "release.yml", "--limit", "10",
+                     "--json", "status,conclusion,headBranch,url"], timeout=30)
+    if code != 0:
+        return "", "", ""
+    try:
+        runs = json.loads(out)
+    except Exception:
+        return "", "", ""
+    for run in runs if isinstance(runs, list) else []:
+        if str(run.get("headBranch") or "") == tag:
+            return (str(run.get("status") or ""), str(run.get("conclusion") or ""),
+                    str(run.get("url") or ""))
+    return "", "", ""
+
+
 def wait_for_npm(version: str, attempts: int = 24, delay: int = 10) -> bool:
     """Waits for the npm registry to serve `version` (bounded ~4 min). The MCP
     Registry refuses packages npm does not list yet, so a CDN lag right after
@@ -790,10 +812,15 @@ def run_release(target: str, otp: Optional[str] = None, no_bump: bool = False, s
             pending.append("PyPI upload (CI OIDC job)")
 
     # Phase 6: npm ------------------------------------------------------------
-    print("── Phase 6: npm (token / 2FA)")
+    # npm belongs to the tag-triggered Release workflow (secrets.NPM_TOKEN from
+    # the org). A local `npm publish` with a 2FA user token only creates a staged
+    # entry that competes with that job and makes diagnostics ambiguous, so the
+    # default here is to observe CI. TOKENSAFE_NPM_PUBLISH=1 (or --otp) keeps a
+    # local publish available when the workflow itself is broken.
+    print("── Phase 6: npm (the tag workflow owns the publish)")
     if npm_version_published(next_v):
         print(f"  ℹ {next_v} already on npm")
-    else:
+    elif otp or os.environ.get("TOKENSAFE_NPM_PUBLISH") == "1":
         code, out, mode = npm_publish_with_auth(otp=otp)
         if code == 0 and ("staged" in out.lower() or "waiting for" in out.lower()):
             print("  ⏳ npm staged (waiting for 2FA/publish confirmation in browser or email)")
@@ -818,6 +845,22 @@ def run_release(target: str, otp: Optional[str] = None, no_bump: bool = False, s
             pending.append("npm publish (waiting for your 2FA)")
         else:
             print(out[-400:]); pending.append(f"npm publish ({mode})")
+    else:
+        status, conclusion, url = release_workflow_status(tag)
+        label = f"{status or 'not found'}{('/' + conclusion) if conclusion else ''}"
+        print(f"  ⏳ the Release workflow publishes npm with the org token (status: {label})")
+        if wait_for_npm(next_v):
+            print("  ✔ npm published by the Release workflow")
+        elif status in ("queued", "in_progress", "waiting", "pending"):
+            print("     npm's validation queue is still running inside that workflow.")
+            if url:
+                print(f"     {url}")
+            print("     Re-run with --resume once the run finishes.")
+            pending.append("npm publish (Release workflow still validating)")
+        else:
+            print("  ⚠ the version is not on npm and the Release workflow is not running")
+            print("     Inspect the run, or publish locally: TOKENSAFE_NPM_PUBLISH=1 python3 scripts/release.py release --resume")
+            pending.append("npm publish (Release workflow missing or failed)")
 
     # Phase 7: MCP Registry -----------------------------------------------------
     print("── Phase 7: MCP Registry")
