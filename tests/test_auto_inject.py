@@ -10,6 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from src import auto_inject
+from src.backend_release import BACKEND_NPM_VERSION
 
 _GO_MODULE_VERSION = auto_inject._GO_MODULE_VERSION
 _SIDECAR_RELEASE_TAG = auto_inject._SIDECAR_RELEASE_TAG
@@ -172,7 +173,7 @@ class TestAutoInject(unittest.TestCase):
 
     def test_an_already_installed_package_skips_the_installer(self):
         with open(os.path.join(self.tmp, "package.json"), "w", encoding="utf-8") as f:
-            json.dump({"name": "api", "dependencies": {"express": "^4.19.0", "tokensafe-backend-node": "0.15.0"}}, f)
+            json.dump({"name": "api", "dependencies": {"express": "^4.19.0", "tokensafe-backend-node": BACKEND_NPM_VERSION}}, f)
         os.makedirs(os.path.join(self.tmp, "node_modules", "tokensafe-backend-node"))
         with open(os.path.join(self.tmp, "server.js"), "w", encoding="utf-8") as f:
             f.write("const express = require('express');\nconst app = express();\napp.listen(3000);\n")
@@ -208,7 +209,7 @@ class TestAutoInject(unittest.TestCase):
             with patch("src.auto_inject.subprocess.run", side_effect=fake_run):
                 result = auto_inject.apply_elysia_patch(self.tmp)
         self.assertEqual(result["status"], "patched")
-        self.assertEqual(seen["argv"], ["pnpm", "add", "--save-exact", "tokensafe-backend-node@0.15.0"])
+        self.assertEqual(seen["argv"], ["pnpm", "add", "--save-exact", f"tokensafe-backend-node@{BACKEND_NPM_VERSION}"])
 
     def test_spring_and_php_are_detected_and_get_a_sidecar_action(self):
         os.makedirs(os.path.join(self.tmp, "svc"))

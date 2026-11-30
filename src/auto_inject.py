@@ -1933,12 +1933,12 @@ _SIDECARS = {
     "spring": (
         "java/src/dev/tokensafe/oumv/OumvSpring.java",
         "OumvSpring.java",
-        "7d228f3eedd4d401cbbef9b0722a9d215083f926ed1ef8e083c58456205595c4",
+        "edcb33b5c250ef6a087f20efe4fd9ebd8519f03e2f6f2f8484ff26835cf06694",
     ),
     "php": (
         "php/bin/oumv-php",
         "oumv-php",
-        "7f2939cf909d91dbbe6cf92295e5db0141f8b3533127a7bbc59bfad3d388b8b3",
+        "ed61eabc1cd92b775a014a380f393922a3046a476ef9ed24d63a083623efefb2",
     ),
 }
 
