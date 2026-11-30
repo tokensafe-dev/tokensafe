@@ -374,8 +374,8 @@ class TestProtocolReminderFormat(unittest.TestCase):
             payload = {"lastUserInput": "x", "conversationId": "rem_fmt_sess", "invocationNum": 1}
             with patch("src.license_manager.LicenseManager.check_quota",
                        return_value={"is_quota_exceeded": False}), \
-                 patch("src.metrics.MetricsTracker.get_last_event",
-                       return_value={"event_type": "GUARD_RAW_CODE_SEARCH"}), \
+                 patch("src.metrics.MetricsTracker.get_last_events",
+                       return_value={"GUARD_RAW_CODE_SEARCH": {"event_type": "GUARD_RAW_CODE_SEARCH"}}), \
                  patch("sys.stdin", io.StringIO(json.dumps(payload))), \
                  patch("sys.stdout", new_callable=io.StringIO) as out:
                 pre_invocation.main()

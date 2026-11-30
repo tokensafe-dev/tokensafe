@@ -47,10 +47,17 @@ class TestLicenseManager(unittest.TestCase):
 
     def test_quota_free_tier(self):
         from unittest.mock import MagicMock, patch
+        import tempfile
         mock_tracker = MagicMock()
         mock_tracker.get_monthly_saved_tokens.return_value = 150_000
 
-        with patch.object(LicenseManager, "get_active_license", return_value=("free", {"tier": "free", "max_tokens_monthly": 500_000})):
+        # check_quota also reads the machine's sidecar ledger (anti-abuse floor)
+        # and the quota aggregate cache; isolate both so a real account cannot
+        # change the limit/warning assertions, and pin the cache off.
+        with tempfile.TemporaryDirectory() as tmpdir, \
+             patch.dict(os.environ, {"TOKENSAFE_DATA_DIR": tmpdir, "TOKENSAFE_QUOTA_CACHE_TTL": "0"}), \
+             patch.object(LicenseManager, "_get_server_quota_floor", return_value=0), \
+             patch.object(LicenseManager, "get_active_license", return_value=("free", {"tier": "free", "max_tokens_monthly": 500_000})):
             # Under 500k limit
             quota = LicenseManager.check_quota(mock_tracker)
             self.assertEqual(quota["tier"], "free")

@@ -375,6 +375,133 @@ class LicenseManager:
         except Exception:
             pass
 
+    # --- Quota aggregate cache -------------------------------------------
+    # check_quota() runs on every hook invocation and reads a 30-day SQL
+    # aggregate plus the sidecar ledger. The aggregate is cached for a few
+    # seconds only while usage is in the lower half of the limit, and every
+    # recorded measured saving drops the entry, so a cap crossing is never
+    # delayed by the TTL.
+    _QUOTA_CACHE_KEEP = 4
+
+    @staticmethod
+    def _quota_cache_ttl() -> float:
+        try:
+            return max(0.0, float(os.environ.get("TOKENSAFE_QUOTA_CACHE_TTL", "60")))
+        except (TypeError, ValueError):
+            return 60.0
+
+    @classmethod
+    def _quota_cache_path(cls) -> str:
+        try:
+            return os.path.join(resolve_data_dir(), "quota_state.json")
+        except Exception:
+            return ""
+
+    @classmethod
+    def _read_quota_cache(cls) -> Dict[str, Any]:
+        path = cls._quota_cache_path()
+        if not path:
+            return {}
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            entries = data.get("entries") if isinstance(data, dict) else None
+            return dict(entries) if isinstance(entries, dict) else {}
+        except Exception:
+            return {}
+
+    @classmethod
+    def _write_quota_cache(cls, slot: str, payload: Dict[str, Any]) -> None:
+        path = cls._quota_cache_path()
+        if not path:
+            return
+        try:
+            now = time.time()
+            entries = {
+                key: value
+                for key, value in cls._read_quota_cache().items()
+                if isinstance(value, dict) and float(value.get("expires", 0)) > now
+            }
+            entries[slot] = payload
+            trimmed = dict(list(entries.items())[-cls._QUOTA_CACHE_KEEP:])
+            tmp = f"{path}.tmp.{os.getpid()}"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump({"version": 1, "entries": trimmed}, fh)
+            os.replace(tmp, path)
+        except Exception:
+            pass
+
+    @classmethod
+    def _drop_quota_cache(cls, slot: Optional[str] = None) -> None:
+        path = cls._quota_cache_path()
+        if not path:
+            return
+        try:
+            if slot is None:
+                if os.path.exists(path):
+                    os.unlink(path)
+                return
+            entries = cls._read_quota_cache()
+            if slot not in entries:
+                return
+            entries.pop(slot, None)
+            if not entries:
+                os.unlink(path)
+                return
+            tmp = f"{path}.tmp.{os.getpid()}"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump({"version": 1, "entries": entries}, fh)
+            os.replace(tmp, path)
+        except Exception:
+            pass
+
+    @classmethod
+    def note_quota_activity(cls, delta_saved: int) -> None:
+        """Drops the cached aggregate after any recorded measured saving.
+
+        Measured savings are what the quota counts, so a process that records
+        them (the MCP server, where the check gates real optimization) must not
+        read a figure from before its own write. Estimated events do not count
+        against the quota and leave the cache alone — that is the hook path.
+        """
+        try:
+            if int(delta_saved or 0) <= 0 or not cls._quota_cache_ttl():
+                return
+            cls._drop_quota_cache(None)
+        except Exception:
+            pass
+
+    @classmethod
+    def _cached_monthly_saved(cls, tracker, max_tokens: int) -> int:
+        """30-day measured savings for quota, cached for a few seconds.
+
+        Only the lower half of the limit is cached: near the cap the aggregate is
+        recomputed on every check, so crossing it is never delayed by the TTL.
+        """
+        ttl = cls._quota_cache_ttl()
+        if ttl <= 0:
+            return int(tracker.get_monthly_saved_tokens())
+        slot = cls._cache_slot("quota:" + str(getattr(tracker, "db_path", "") or ""))
+        try:
+            now = time.time()
+            entry = cls._read_quota_cache().get(slot)
+            if isinstance(entry, dict) and float(entry.get("expires", 0)) > now:
+                cached = entry.get("local_saved")
+                if isinstance(cached, int) and not isinstance(cached, bool) and 0 <= cached < max_tokens * 0.5:
+                    return cached
+            value = int(tracker.get_monthly_saved_tokens())
+            if value < max_tokens * 0.5:
+                cls._write_quota_cache(slot, {
+                    "local_saved": value,
+                    "expires": now + ttl,
+                })
+            else:
+                cls._drop_quota_cache(slot)
+            return value
+        except Exception:
+            cls._drop_quota_cache(slot)
+            return int(tracker.get_monthly_saved_tokens())
+
     @classmethod
     def validate_license(
         cls,
@@ -789,7 +916,7 @@ class LicenseManager:
             except Exception:
                 tracker = None
 
-        local_saved = tracker.get_monthly_saved_tokens() if tracker else 0
+        local_saved = cls._cached_monthly_saved(tracker, max_tokens) if tracker else 0
         server_floor = cls._get_server_quota_floor(tracker)
 
         # Guest state backup floor (scoped to tracker dir when explicit db_path is provided)

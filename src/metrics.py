@@ -65,6 +65,13 @@ _INITIALIZED_METRICS_DBS: set = set()
 # invocation, so per-instance counters never reached the threshold in production.
 _AUTOPRUNE_INTERVAL = float(os.environ.get("TOKENSAFE_AUTOPRUNE_INTERVAL", "3600"))
 
+# Schema notes: there is deliberately no marker file that lets a process skip the
+# `PRAGMA user_version` probe. In WAL mode a write does not bump the main
+# database file's mtime, so an mtime-based marker can silently skip a pending
+# migration (caught by test_legacy_rows_relabelled_on_migration). The probe is
+# not a cost anyway — the cached connection means it runs on the same handle the
+# first real query uses.
+
 
 class MetricsTracker:
     """Manages persistent token savings metrics in SQLite with lifetime rollups and retention."""
@@ -79,21 +86,92 @@ class MetricsTracker:
         self.retention_days = int(os.environ.get("TOKENSAFE_RETENTION_DAYS", "30"))
         self.max_events = int(os.environ.get("TOKENSAFE_MAX_EVENTS", "5000"))
         self._event_counter = 0
+        # One connection per (tracker, thread). Lifecycle hooks are short-lived
+        # processes issuing ~10 short statements per invocation; a connect/pragma/
+        # close cycle around each one was pure overhead. Threads never share a
+        # handle (sqlite3 connections are not safe to interleave), and the handle
+        # is dropped when the database file identity changes (reset, delete and
+        # recreate, restored backup).
+        self._conn_lock = threading.Lock()
+        self._conns: Dict[int, Any] = {}
+        self._depth_state = threading.local()
         self._init_db()
 
-    @contextmanager
-    def _get_connection(self) -> Generator[sqlite3.Connection, None, None]:
-        conn = sqlite3.connect(self.db_path, timeout=5.0)
+    def _connection_identity(self):
+        """Identity of the database file, used to notice delete-and-recreate."""
+        try:
+            stat = os.stat(self.db_path)
+            return (stat.st_dev, stat.st_ino)
+        except OSError:
+            return None
+
+    def _acquire_connection(self) -> sqlite3.Connection:
+        """Returns this thread's cached connection (identity-checked)."""
+        thread_id = threading.get_ident()
+        identity = self._connection_identity()
+        with self._conn_lock:
+            entry = self._conns.get(thread_id)
+            if entry is not None and entry[1] == identity:
+                return entry[0]
+        conn = sqlite3.connect(self.db_path, timeout=5.0, check_same_thread=False)
         conn.row_factory = sqlite3.Row
         try:
             conn.execute("PRAGMA busy_timeout=3000;")
         except sqlite3.Error:
             pass
+        with self._conn_lock:
+            previous = self._conns.get(thread_id)
+            self._conns[thread_id] = (conn, identity)
+        if previous is not None:
+            try:
+                previous[0].close()
+            except Exception:
+                pass
+        return conn
+
+    def close(self) -> None:
+        """Closes every cached connection (VACUUM needs the file to itself)."""
+        with self._conn_lock:
+            conns = [entry[0] for entry in self._conns.values()]
+            self._conns = {}
+        for conn in conns:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        try:
+            self._depth_state.depth = 0
+        except Exception:
+            pass
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    @contextmanager
+    def _get_connection(self) -> Generator[sqlite3.Connection, None, None]:
+        conn = self._acquire_connection()
+        depth = int(getattr(self._depth_state, "depth", 0) or 0)
+        self._depth_state.depth = depth + 1
         try:
             yield conn
-            conn.commit()
-        finally:
-            conn.close()
+        except BaseException:
+            self._depth_state.depth = depth
+            if depth == 0:
+                try:
+                    conn.rollback()
+                except sqlite3.Error:
+                    pass
+            raise
+        else:
+            self._depth_state.depth = depth
+            if depth == 0:
+                try:
+                    conn.commit()
+                except sqlite3.Error:
+                    pass
 
     @classmethod
     def _maybe_autoprune(cls, db_path: str):
@@ -484,6 +562,14 @@ class MetricsTracker:
 
         if measurement_label == "measured" and saved_tokens > 0:
             self._sync_quota_mirror(now_iso[:10], saved_tokens)
+            # Measured savings are what the quota counts: drop the short-lived
+            # aggregate so no quota check can read a figure from before this
+            # write (estimated events leave it alone — that is the hook path).
+            try:
+                from src.license_manager import LicenseManager
+                LicenseManager.note_quota_activity(saved_tokens)
+            except Exception:
+                pass
 
         # Wall-clock auto-retention (marker-file gated, cross-process safe)
         self._maybe_autoprune(self.db_path)
@@ -776,28 +862,46 @@ class MetricsTracker:
             events.append(ev)
         return events
 
+    @staticmethod
+    def _event_row(row) -> Dict[str, Any]:
+        res = dict(row)
+        try:
+            parsed = json.loads(res["details"]) if res.get("details") else {}
+            res["details"] = parsed if isinstance(parsed, dict) else {}
+        except Exception:
+            res["details"] = {}
+        return res
+
+    def get_last_events(self, session_id: str, event_types: List[str]) -> Dict[str, Dict[str, Any]]:
+        """Most recent event per type for a session, in ONE query.
+
+        The per-turn hook asks for up to five types (history fold, guard, protocol
+        reminder, budget warning, notification turn); five round trips cost more
+        than the scan itself and the hook is on the keystroke path.
+        """
+        wanted = [str(event_type) for event_type in (event_types or []) if event_type]
+        if not wanted:
+            return {}
+        placeholders = ",".join("?" for _ in wanted)
+        sql = (
+            "SELECT id, session_id, timestamp, event_type, original_tokens, optimized_tokens,"
+            " saved_tokens, reduction_pct, est_usd_saved, details FROM ("
+            " SELECT id, session_id, timestamp, event_type, original_tokens, optimized_tokens,"
+            " saved_tokens, reduction_pct, est_usd_saved, details,"
+            " ROW_NUMBER() OVER (PARTITION BY event_type ORDER BY id DESC) AS rn"
+            " FROM events WHERE session_id = ? AND event_type IN (" + placeholders + ")"
+            ") WHERE rn = 1"
+        )
+        latest: Dict[str, Dict[str, Any]] = {}
+        with self._get_connection() as conn:
+            for row in conn.execute(sql, (session_id, *wanted)).fetchall():
+                res = self._event_row(row)
+                latest[str(res.get("event_type"))] = res
+        return latest
+
     def get_last_event(self, session_id: str, event_type: str) -> Optional[Dict[str, Any]]:
         """Returns the most recent event of a given type for a session."""
-        with self._get_connection() as conn:
-            cursor = conn.cursor()
-            cursor.execute("""
-                SELECT id, session_id, timestamp, event_type, original_tokens,
-                       optimized_tokens, saved_tokens, reduction_pct, est_usd_saved, details
-                FROM events
-                WHERE session_id = ? AND event_type = ?
-                ORDER BY id DESC
-                LIMIT 1
-            """, (session_id, event_type))
-            row = cursor.fetchone()
-            if not row:
-                return None
-            res = dict(row)
-            try:
-                parsed = json.loads(res["details"]) if res.get("details") else {}
-                res["details"] = parsed if isinstance(parsed, dict) else {}
-            except Exception:
-                res["details"] = {}
-            return res
+        return self.get_last_events(session_id, [event_type]).get(str(event_type))
 
     def recalculate_sessions(self):
         """Recalculates sessions table aggregates directly from events table."""
@@ -984,6 +1088,9 @@ class MetricsTracker:
 
     def vacuum(self):
         """Reclaims unused disk space by running VACUUM on SQLite."""
+        # VACUUM wants the database to itself: an idle cached handle can hold a
+        # read mark (and blocks the rewrite on Windows), so drop ours first.
+        self.close()
         try:
             conn = sqlite3.connect(self.db_path, isolation_level=None)
             conn.execute("VACUUM")

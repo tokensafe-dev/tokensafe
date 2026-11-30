@@ -31,6 +31,7 @@ class TestQuotaCountingAndAntiBypass(unittest.TestCase):
         else:
             os.environ["TOKENSAFE_DATA_DIR"] = self._old_dir
         try:
+            self.tracker.close()
             self._tmp.cleanup()
         except Exception:
             try:
@@ -63,6 +64,7 @@ class TestQuotaCountingAndAntiBypass(unittest.TestCase):
         self.assertGreaterEqual(self.tracker.get_monthly_saved_tokens(), 510_000)
 
         # Even if user deletes metrics.db, sidecar .qledger.json preserves trailing 30d watermark
+        self.tracker.close()  # Windows: no open handle may outlive the unlink
         os.remove(self.db_path)
         from src.metrics import _INITIALIZED_METRICS_DBS
         _INITIALIZED_METRICS_DBS.discard(os.path.abspath(self.db_path))
@@ -87,18 +89,20 @@ class TestQuotaCountingAndAntiBypass(unittest.TestCase):
         mock_tracker.get_server_quota_floor.return_value = 0
         mock_tracker._quota_mirror_path.return_value = self.tracker._quota_mirror_path()
 
-        with patch.object(LicenseManager, "get_active_license", return_value=("free", {"tier": "free", "max_tokens_monthly": 500_000})):
-            q = LicenseManager.check_quota(mock_tracker)
-        self.assertTrue(q["is_quota_exceeded"])
-        self.assertEqual(q["monthly_saved"], 525_000)
-        self.assertEqual(q["remaining_tokens"], 0)
+        # The aggregate cache is exercised separately; this test pins the floor math.
+        with patch.dict(os.environ, {"TOKENSAFE_QUOTA_CACHE_TTL": "0"}):
+            with patch.object(LicenseManager, "get_active_license", return_value=("free", {"tier": "free", "max_tokens_monthly": 500_000})):
+                q = LicenseManager.check_quota(mock_tracker)
+            self.assertTrue(q["is_quota_exceeded"])
+            self.assertEqual(q["monthly_saved"], 525_000)
+            self.assertEqual(q["remaining_tokens"], 0)
 
-        # And if local usage is higher than server_floor, local usage takes precedence
-        mock_tracker.get_monthly_saved_tokens.return_value = 600_000
-        with patch.object(LicenseManager, "get_active_license", return_value=("free", {"tier": "free", "max_tokens_monthly": 500_000})):
-            q2 = LicenseManager.check_quota(mock_tracker)
-        self.assertTrue(q2["is_quota_exceeded"])
-        self.assertEqual(q2["monthly_saved"], 600_000)
+            # And if local usage is higher than server_floor, local usage takes precedence
+            mock_tracker.get_monthly_saved_tokens.return_value = 600_000
+            with patch.object(LicenseManager, "get_active_license", return_value=("free", {"tier": "free", "max_tokens_monthly": 500_000})):
+                q2 = LicenseManager.check_quota(mock_tracker)
+            self.assertTrue(q2["is_quota_exceeded"])
+            self.assertEqual(q2["monthly_saved"], 600_000)
 
     def test_crypto_lockdown_blocks_ts1_offline_and_env_pubkey_override(self):
         # 1. Test pubkey must not sit in legacy trusted tuple
@@ -123,6 +127,72 @@ class TestQuotaCountingAndAntiBypass(unittest.TestCase):
              patch.dict(os.environ, {"TOKENSAFE_PUBLIC_KEY": attacker_pub}):
             ok_env, _, _ = LicenseManager.validate_license(forged_ts2)
         self.assertFalse(ok_env)
+
+
+class TestQuotaAggregateCache(unittest.TestCase):
+    """The 30-day aggregate is cached only while usage is far from the cap."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix="ts_quota_cache_")
+        self.addCleanup(self._tmp.cleanup)
+        env = patch.dict(os.environ, {
+            "TOKENSAFE_DATA_DIR": self._tmp.name,
+            "TOKENSAFE_DB_PATH": os.path.join(self._tmp.name, "metrics.db"),
+            "TOKENSAFE_QUOTA_CACHE_TTL": "60",
+        })
+        env.start()
+        self.addCleanup(env.stop)
+        self.tracker = MetricsTracker(db_path=os.environ["TOKENSAFE_DB_PATH"])
+        self.addCleanup(self.tracker.close)
+        licensed = patch.object(
+            LicenseManager,
+            "get_active_license",
+            return_value=("free", {"tier": "free", "max_tokens_monthly": 500_000}),
+        )
+        licensed.start()
+        self.addCleanup(licensed.stop)
+
+    def test_a_second_check_within_the_ttl_reads_the_cached_aggregate(self):
+        self.tracker.record_event("s1", "GRAPH_SKELETON", 11_000, 1_000)
+        self.assertEqual(LicenseManager.check_quota(self.tracker)["monthly_saved"], 10_000)
+        with patch.object(self.tracker, "get_monthly_saved_tokens",
+                          side_effect=AssertionError("aggregate recomputed")):
+            cached = LicenseManager.check_quota(self.tracker)
+        self.assertEqual(cached["monthly_saved"], 10_000)
+
+    def test_a_measured_saving_drops_the_cache(self):
+        self.tracker.record_event("s1", "GRAPH_SKELETON", 10_000, 0)
+        LicenseManager.check_quota(self.tracker)
+        self.assertTrue(LicenseManager._read_quota_cache())
+
+        # A measured event is what the quota counts -> the cached figure is stale.
+        self.tracker.record_event("s1", "GRAPH_SKELETON", 300_000, 0)
+        self.assertEqual(LicenseManager._read_quota_cache(), {})
+        self.assertEqual(LicenseManager.check_quota(self.tracker)["monthly_saved"], 310_000)
+
+    def test_an_estimated_saving_leaves_the_cache_alone(self):
+        self.tracker.record_event("s1", "GRAPH_SKELETON", 10_000, 0)
+        LicenseManager.check_quota(self.tracker)
+        # HISTORY_FOLD does not burn the measured quota.
+        self.tracker.record_event("s1", "HISTORY_FOLD", 90_000, 0)
+        self.assertTrue(LicenseManager._read_quota_cache())
+        with patch.object(self.tracker, "get_monthly_saved_tokens",
+                          side_effect=AssertionError("aggregate recomputed")):
+            self.assertEqual(LicenseManager.check_quota(self.tracker)["monthly_saved"], 10_000)
+
+    def test_above_half_the_limit_is_never_cached(self):
+        self.tracker.record_event("s1", "GRAPH_SKELETON", 300_000, 0)
+        LicenseManager.check_quota(self.tracker)
+        self.assertEqual(LicenseManager._read_quota_cache(), {})
+        with patch.object(self.tracker, "get_monthly_saved_tokens", return_value=300_000) as spy:
+            LicenseManager.check_quota(self.tracker)
+        self.assertEqual(spy.call_count, 1)
+
+    def test_ttl_zero_disables_the_cache(self):
+        self.tracker.record_event("s1", "GRAPH_SKELETON", 10_000, 0)
+        with patch.dict(os.environ, {"TOKENSAFE_QUOTA_CACHE_TTL": "0"}):
+            LicenseManager.check_quota(self.tracker)
+            self.assertEqual(LicenseManager._read_quota_cache(), {})
 
 
 class TestQuotaDegradationAndBanners(unittest.TestCase):

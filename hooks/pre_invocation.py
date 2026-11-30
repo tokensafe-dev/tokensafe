@@ -70,6 +70,19 @@ def _handle(payload: dict) -> dict:
         pass
 
     tracker = MetricsTracker()
+    # One query for every "did this already happen?" check below. The five
+    # per-type lookups ran on every invocation and each paid a round trip.
+    recent_events: dict = {}
+    try:
+        recent_events = tracker.get_last_events(conversation_id, (
+            "HISTORY_FOLD",
+            "GUARD_RAW_CODE_SEARCH",
+            "PROTOCOL_REMINDER",
+            "BUDGET_WARNING",
+            "NOTIFICATION_TURN",
+        ))
+    except Exception:
+        recent_events = {}
     inject_steps = []
     workspace_paths = payload.get("workspacePaths") if isinstance(payload.get("workspacePaths"), list) else []
     hook_cwd = str(payload.get("cwd") or (workspace_paths[0] if workspace_paths else "") or os.getcwd())
@@ -164,7 +177,7 @@ def _handle(payload: dict) -> dict:
         )
         if folded_text and stats.get("saved_tokens", 0) > 0:
             # Prevent quadratic double-counting: only record incremental new history mass
-            prev_event = tracker.get_last_event(session_id=conversation_id, event_type="HISTORY_FOLD")
+            prev_event = recent_events.get("HISTORY_FOLD")
             prev_orig = 0
             if prev_event and isinstance(prev_event.get("details"), dict):
                 prev_orig = prev_event["details"].get("total_accum_orig", 0) or prev_event.get("original_tokens", 0)
@@ -209,10 +222,10 @@ def _handle(payload: dict) -> dict:
         history_mass = kernel.measure_transcript(transcript_path)
 
     # 4. Adaptive Protocol Enforcement Reminder (Guard-triggered or fresh fold only)
-    recent_guard = tracker.get_last_event(conversation_id, "GUARD_RAW_CODE_SEARCH")
+    recent_guard = recent_events.get("GUARD_RAW_CODE_SEARCH")
     guard_unreminded = False
     if isinstance(recent_guard, dict):
-        last_remind = tracker.get_last_event(conversation_id, "PROTOCOL_REMINDER")
+        last_remind = recent_events.get("PROTOCOL_REMINDER")
         is_valid_remind = isinstance(last_remind, dict) and last_remind.get("event_type") == "PROTOCOL_REMINDER"
         if not is_valid_remind:
             guard_unreminded = True
@@ -256,7 +269,7 @@ def _handle(payload: dict) -> dict:
         used_pct = budget.get("used_pct")
         if (budget.get("measurement") == "measured"
                 and used_pct is not None and used_pct >= 80):
-            already = tracker.get_last_event(conversation_id, "BUDGET_WARNING")
+            already = recent_events.get("BUDGET_WARNING")
             if not already:
                 if transcript_path:
                     action = (f"Call tokensafe:session_context(action='compact', transcript_path='{transcript_path}') "
@@ -291,7 +304,7 @@ def _handle(payload: dict) -> dict:
     try:
         last_input = str(payload.get("lastUserInput") or payload.get("prompt") or "").strip()
         if invocation_num >= 2 and not last_input:
-            if not tracker.get_last_event(conversation_id, "NOTIFICATION_TURN"):
+            if not recent_events.get("NOTIFICATION_TURN"):
                 inject_steps.append({
                     "systemMessage": {
                         "systemMessage": "",

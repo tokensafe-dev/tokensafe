@@ -1,6 +1,9 @@
 import unittest
 import tempfile
 import os
+import sqlite3
+from unittest.mock import patch
+
 from src.metrics import MetricsTracker
 
 class TestMetricsTracker(unittest.TestCase):
@@ -10,6 +13,8 @@ class TestMetricsTracker(unittest.TestCase):
         self.tracker = MetricsTracker(db_path=self.temp_db.name)
 
     def tearDown(self):
+        # Windows cannot unlink a database that still has an open handle.
+        self.tracker.close()
         if os.path.exists(self.temp_db.name):
             os.remove(self.temp_db.name)
 
@@ -127,6 +132,67 @@ class TestMetricsTracker(unittest.TestCase):
     def test_vacuum(self):
         self.tracker.record_event("s1", "PROMPT", 100, 40)
         self.tracker.vacuum()  # Should execute without errors
+
+
+class TestMetricsConnectionsAndBatching(unittest.TestCase):
+    """Hook-side costs: one connection per tracker/thread, one query per batch."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix="ts_metrics_conn_")
+        self.addCleanup(self._tmp.cleanup)
+        self.db_path = os.path.join(self._tmp.name, "metrics.db")
+        self.tracker = MetricsTracker(db_path=self.db_path)
+        self.addCleanup(self.tracker.close)
+
+    def test_a_tracker_reuses_one_connection(self):
+        with self.tracker._get_connection() as first:
+            pass
+        with self.tracker._get_connection() as second:
+            pass
+        self.assertIs(first, second)
+        self.assertEqual(len(self.tracker._conns), 1)
+
+    def test_the_connection_is_reopened_when_the_database_file_is_replaced(self):
+        with self.tracker._get_connection() as first:
+            pass
+        replacement = self.db_path + ".new"
+        copy = sqlite3.connect(replacement)
+        copy.execute("CREATE TABLE marker (x INTEGER)")
+        copy.commit()
+        copy.close()
+        os.replace(replacement, self.db_path)
+
+        with self.tracker._get_connection() as second:
+            self.assertIsNot(first, second)
+            self.assertIsNotNone(second.execute("SELECT COUNT(*) FROM marker").fetchone())
+
+    def test_get_last_events_batches_and_matches_single_lookups(self):
+        self.tracker.record_event("s1", "PROMPT", 100, 40)
+        self.tracker.record_event("s1", "GUARD_RAW_CODE_SEARCH", 100, 0, {"query": "x"})
+        self.tracker.record_event("s1", "PROMPT", 200, 50)
+        self.tracker.record_event("s2", "PROMPT", 300, 100)
+
+        batched = self.tracker.get_last_events(
+            "s1", ["PROMPT", "GUARD_RAW_CODE_SEARCH", "BUDGET_WARNING"]
+        )
+        self.assertEqual(set(batched), {"PROMPT", "GUARD_RAW_CODE_SEARCH"})
+        self.assertEqual(batched["PROMPT"]["original_tokens"], 200)
+        self.assertEqual(batched["GUARD_RAW_CODE_SEARCH"]["details"], {"query": "x"})
+        self.assertEqual(self.tracker.get_last_event("s1", "PROMPT")["id"], batched["PROMPT"]["id"])
+        self.assertIsNone(self.tracker.get_last_event("s1", "BUDGET_WARNING"))
+
+    def test_the_batch_issues_exactly_one_query(self):
+        self.tracker.record_event("s1", "PROMPT", 100, 40)
+        with patch.object(self.tracker, "_get_connection", wraps=self.tracker._get_connection) as opened:
+            self.tracker.get_last_events("s1", ["PROMPT", "GUARD_RAW_CODE_SEARCH", "BUDGET_WARNING"])
+        self.assertEqual(opened.call_count, 1)
+
+    def test_initialisation_and_the_first_query_share_a_connection(self):
+        tracker = MetricsTracker(db_path=os.path.join(self._tmp.name, "shared.db"))
+        self.addCleanup(tracker.close)
+        with tracker._get_connection() as conn:
+            pass
+        self.assertEqual(list(tracker._conns.values())[0][0], conn)
 
 if __name__ == "__main__":
     unittest.main()
