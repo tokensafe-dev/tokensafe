@@ -13,6 +13,9 @@ data/config.json
 data/metrics.db
 data/*.db
 data/cloud.db
+data/*.db-shm
+data/*.db-wal
+data/.qledger.json
 data/skeletons/
 data/loop_state.json
 data/version_cache.json
