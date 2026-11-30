@@ -235,15 +235,18 @@ class TestMCPServer(unittest.TestCase):
         self.assertEqual(resp["id"], 99)
         self.assertIn("tools", resp["result"])
 
-    def test_run_mcp_server_exits_cleanly_after_disk_upgrade(self):
-        # Two tools/call requests queued, but watched mtimes change after the 1st request
+    def test_a_disk_upgrade_does_not_kill_a_live_session(self):
+        """The marker used to break the loop after the first tool call. ZCode then
+        lost the tool list for ~100 s and the next request re-billed the whole
+        prompt (sess_ba3e8135: 447,847 tokens, 22,656 cached)."""
         stdin_data = (
             json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "list_dir", "arguments": {"path": "src"}}}) + "\n" +
             json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "list_dir", "arguments": {"path": "src"}}}) + "\n"
         )
         fake_in = io.StringIO(stdin_data)
         fake_out = io.StringIO()
-        mtimes_seq = [(100.0, 100.0, None), (200.0, 100.0, None)]
+        # startup, then one check per response: only the marker mtime moves
+        mtimes_seq = [(100.0,), (200.0,), (200.0,)]
 
         with patch("sys.stdin", fake_in), \
              patch("sys.stdout", fake_out), \
@@ -251,11 +254,50 @@ class TestMCPServer(unittest.TestCase):
             run_mcp_server()
 
         lines = [line for line in fake_out.getvalue().strip().splitlines() if line]
-        # Only the 1st request is answered; server then exits cleanly so host IDE respawns new code
-        self.assertEqual(len(lines), 1)
-        resp = json.loads(lines[0])
-        self.assertEqual(resp["id"], 1)
-        self.assertFalse(resp["result"].get("isError", False))
+        # Both requests are served: an upgrade never cuts a live session.
+        self.assertEqual(len(lines), 2)
+        self.assertEqual([json.loads(line)["id"] for line in lines], [1, 2])
+
+    def test_only_the_update_marker_is_watched(self):
+        import os
+        import src.mcp_server as mcp
+        paths = mcp._watched_paths()
+        self.assertEqual(len(paths), 1)
+        self.assertTrue(paths[0].endswith(".mcp_reload"))
+        # The live code files must never be watched: a global install rewrites them.
+        self.assertNotIn(os.path.abspath(mcp.__file__), paths)
+        self.assertNotIn(os.path.join(mcp.BASE_DIR, "package.json"), paths)
+
+    def test_reload_drains_only_after_the_idle_window(self):
+        import os
+        import src.mcp_server as mcp
+        now = 10000.0
+        with patch.object(mcp, "_RELOAD_PENDING", True), \
+             patch.object(mcp, "_LAST_ACTIVITY", now - 60), \
+             patch.dict(os.environ, {"TOKENSAFE_MCP_RELOAD_IDLE_SEC": "900"}):
+            self.assertFalse(mcp._reload_due(now))
+        with patch.object(mcp, "_RELOAD_PENDING", True), \
+             patch.object(mcp, "_LAST_ACTIVITY", now - 901), \
+             patch.dict(os.environ, {"TOKENSAFE_MCP_RELOAD_IDLE_SEC": "900"}):
+            self.assertTrue(mcp._reload_due(now))
+        with patch.object(mcp, "_RELOAD_PENDING", True), \
+             patch.object(mcp, "_LAST_ACTIVITY", now - 901), \
+             patch.dict(os.environ, {"TOKENSAFE_MCP_AUTORELOAD": "0"}):
+            self.assertFalse(mcp._reload_due(now))
+
+    def test_auto_reload_off_ignores_the_marker(self):
+        import os
+        import src.mcp_server as mcp
+        stdin_data = json.dumps({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "list_dir", "arguments": {"path": "src"}},
+        }) + "\n"
+        with patch("sys.stdin", io.StringIO(stdin_data)), \
+             patch("sys.stdout", io.StringIO()), \
+             patch.dict(os.environ, {"TOKENSAFE_MCP_AUTORELOAD": "0"}), \
+             patch("src.mcp_server._get_watched_mtimes", side_effect=[(100.0,), (200.0,)]):
+            run_mcp_server()
+        self.assertFalse(mcp._RELOAD_PENDING)
 
     def test_inline_verify_gets_its_own_timeout_budget(self):
         """The edit is on disk before verify runs: cutting the call at the 8s transport

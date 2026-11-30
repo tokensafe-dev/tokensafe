@@ -4599,20 +4599,32 @@ def _execute_with_timeout(tool_name: str, tool_args: dict, timeout: float = MCP_
     return box["result"]
 
 
-def _get_watched_mtimes() -> Tuple[Optional[float], ...]:
-    """Returns mtimes for core server/package files and the update reload marker."""
+# Reload state: an upgrade marker only ARMS a drain. The process keeps serving
+# its live session and ends after the idle window below. Watching __file__ /
+# package.json and breaking after tools/call meant every global install tore the
+# tool list out from under every open session: ZCode needs ~100 s to respawn an
+# MCP server, and the first request afterwards re-billed the whole prompt at the
+# uncached price (sess_ba3e8135: 447,847 tokens, 22,656 cached, 425,191 lost).
+_LAST_ACTIVITY = time.time()
+_RELOAD_PENDING = False
+_SERVER_ACTIVE = False
+_RELOAD_IDLE_ENV = "TOKENSAFE_MCP_RELOAD_IDLE_SEC"
+_RELOAD_IDLE_DEFAULT = 900.0
+
+
+def _watched_paths() -> Tuple[str, ...]:
+    """Only the explicit update marker is watched (never the live code files)."""
     try:
         from src.paths import resolve_data_dir
-        reload_markers = [os.path.join(resolve_data_dir(), ".mcp_reload")]
+        return (os.path.join(resolve_data_dir(), ".mcp_reload"),)
     except Exception:
-        reload_markers = [os.path.join(BASE_DIR, "data", ".mcp_reload")]
-    watched_paths = (
-        os.path.abspath(__file__),
-        os.path.join(BASE_DIR, "package.json"),
-        *reload_markers,
-    )
+        return (os.path.join(BASE_DIR, "data", ".mcp_reload"),)
+
+
+def _get_watched_mtimes() -> Tuple[Optional[float], ...]:
+    """Returns the mtimes of the watched update marker."""
     mtimes: List[Optional[float]] = []
-    for p in watched_paths:
+    for p in _watched_paths():
         try:
             mtimes.append(os.path.getmtime(p))
         except OSError:
@@ -4620,9 +4632,50 @@ def _get_watched_mtimes() -> Tuple[Optional[float], ...]:
     return tuple(mtimes)
 
 
+def _auto_reload_enabled() -> bool:
+    return os.environ.get("TOKENSAFE_MCP_AUTORELOAD", "1").strip().lower() not in ("0", "false", "no")
+
+
+def _reload_idle_seconds() -> float:
+    try:
+        return max(0.0, float(os.environ.get(_RELOAD_IDLE_ENV, "") or _RELOAD_IDLE_DEFAULT))
+    except (TypeError, ValueError):
+        return _RELOAD_IDLE_DEFAULT
+
+
+def _reload_due(now: Optional[float] = None) -> bool:
+    """True when a pending upgrade may take the server down: armed AND idle."""
+    if not _RELOAD_PENDING or not _auto_reload_enabled():
+        return False
+    return (time.time() if now is None else now) - _LAST_ACTIVITY >= _reload_idle_seconds()
+
+
+def _start_reload_watchdog(idle_sec: float) -> None:
+    """Ends the process only after an armed upgrade and an idle window.
+
+    ``sys.stdin.readline()`` blocks, so the drain check cannot live in the serve
+    loop. The thread is a daemon and stops itself when the loop returns.
+    """
+    def _watch() -> None:
+        interval = max(0.2, min(30.0, idle_sec / 4.0 if idle_sec > 0 else 0.2))
+        while True:
+            time.sleep(interval)
+            if not _SERVER_ACTIVE:
+                return
+            if _reload_due():
+                try:
+                    sys.stdout.flush()
+                except Exception:
+                    pass
+                os._exit(0)
+
+    threading.Thread(target=_watch, name="tokensafe-mcp-reload", daemon=True).start()
+
+
 def run_mcp_server():
-    """Runs stdio JSON-RPC 2.0 loop with per-call timeout, resilient recovery & auto-reload on upgrade."""
+    """Runs stdio JSON-RPC 2.0 loop with per-call timeout, resilient recovery & idle-only reload."""
     global _MCP_CLIENT_NAME, _TOOLS_LISTED, _EPOCH_GEN, _DELIVERED_SESSION
+    global _LAST_ACTIVITY, _RELOAD_PENDING, _SERVER_ACTIVE
     # Windows pipes default to the ANSI code page; one emoji in a response used
     # to raise UnicodeEncodeError and exit the whole server loop.
     from src.stdio_io import ensure_utf8_stdio
@@ -4634,7 +4687,12 @@ def run_mcp_server():
     _DELIVERED_SESSION = ""
     _IN_PROCESS_DELIVERED.clear()
     initial_mtimes = _get_watched_mtimes()
-    auto_reload = os.environ.get("TOKENSAFE_MCP_AUTORELOAD", "1").strip().lower() not in ("0", "false", "no")
+    auto_reload = _auto_reload_enabled()
+    _LAST_ACTIVITY = time.time()
+    _RELOAD_PENDING = False
+    _SERVER_ACTIVE = True
+    if auto_reload:
+        _start_reload_watchdog(_reload_idle_seconds())
 
     while True:
         try:
@@ -4662,6 +4720,13 @@ def run_mcp_server():
         # Notifications (no id, or notifications/*) must never receive JSON-RPC responses
         if msg_id is None or (isinstance(method, str) and method.startswith("notifications/")):
             continue
+
+        # A pending upgrade drains at a safe boundary only: the first initialize
+        # after the idle window (a new session has nothing to lose) or the
+        # watchdog. Never mid-session.
+        if method == "initialize" and auto_reload and _reload_due():
+            break
+        _LAST_ACTIVITY = time.time()
 
         response = {"jsonrpc": "2.0", "id": msg_id}
 
@@ -4754,11 +4819,11 @@ def run_mcp_server():
         except Exception:
             break
 
-        # Safeguard: if TokenSafe files were upgraded on disk while running, exit cleanly
-        # immediately after sending the response so the host IDE respawns the new version.
-        if auto_reload and method == "tools/call":
-            if _get_watched_mtimes() != initial_mtimes:
-                break
+        # An upgrade marker arms the drain; it never cuts the live session.
+        if auto_reload and _get_watched_mtimes() != initial_mtimes:
+            _RELOAD_PENDING = True
+
+    _SERVER_ACTIVE = False
 
 def main():
     run_mcp_server()
