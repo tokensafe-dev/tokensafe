@@ -1,6 +1,6 @@
 """Automatic, reversible OUMV adapter wiring ("works out of the box").
 
-Two very different injection strategies live here, because the runtimes differ:
+Several injection strategies live here, because the runtimes differ:
 
 * **Frontend (React/Vue + Vite)** — nothing is written into the repository. The
   bridge is served by ``tokensafe dev`` (a zero-footprint Vite server with an
@@ -17,6 +17,12 @@ Two very different injection strategies live here, because the runtimes differ:
   failed build reverts automatically. ``net/http`` has no anchor line to patch
   (the adapter constructs the mux), so its plan is an explicit manual recipe;
   Echo has no adapter yet and is reported as planned.
+* **Spring / PHP (sidecars)** — the sidecar stays a single downloaded file, but the
+  dry-run sandbox behind ``verify.sandboxRollback`` has to run inside the
+  application: inject writes the pinned middleware (Spring filter plus an
+  ``@Configuration`` in the component-scan root, Laravel middleware plus one
+  ``->append(...)`` line in ``bootstrap/app.php``) and ``--revert`` removes only
+  the files it created.
 
 Every detected app gets its own manifest (``manifests/<kind>--<app>.json``), so a
 monorepo is wired app by app and one ``--revert`` undoes all of them.
@@ -1948,6 +1954,25 @@ _SIDECARS = {
     ),
 }
 
+# The in-process dry-run sandbox is what turns `verify.sandboxRollback` from a
+# structural claim into an observed rollback: the sidecar sends the dry-run
+# request, the middleware rolls it back on the application's own connection and
+# reports what it saw. Same release, same content addressing — `tokensafe inject`
+# copies the certified bytes into the project instead of asking the user to
+# hand-copy a file whose exact content is the thing being certified.
+_MIDDLEWARE = {
+    "spring": (
+        "java/src/dev/tokensafe/oumv/OumvSandboxFilter.java",
+        "OumvSandboxFilter.java",
+        "79e44394cd27aeef06e8578053de14cec6bbffa7f9044a461b1e197d5027eff7",
+    ),
+    "php": (
+        "php/laravel/OumvSandbox.php",
+        "OumvSandbox.php",
+        "74b18bd9c6d3bd2aed2410810e40a15f6b545fb37227e0ff66ed9edb7b04f497",
+    ),
+}
+
 
 def _sha256_file(path: str) -> str:
     digest = hashlib.sha256()
@@ -1999,7 +2024,25 @@ def sidecar_cached(kind: str) -> Tuple[Optional[str], str]:
 
 
 def ensure_sidecar(kind: str) -> Tuple[Optional[str], str]:
-    """Caches OumvSpring.java / oumv-php at the pinned release and verifies SHA-256.
+    """Caches OumvSpring.java / oumv-php at the pinned release and verifies SHA-256."""
+    if kind not in _SIDECARS:
+        return None, f"unknown sidecar {kind!r}"
+    rel_source, filename, expected_sha = _SIDECARS[kind]
+    return _ensure_pinned(rel_source, filename, expected_sha, kind, executable=kind == "php")
+
+
+def ensure_middleware(kind: str) -> Tuple[Optional[str], str]:
+    """Caches OumvSandboxFilter.java / OumvSandbox.php at the pinned release."""
+    if kind not in _MIDDLEWARE:
+        return None, f"unknown sandbox middleware {kind!r}"
+    rel_source, filename, expected_sha = _MIDDLEWARE[kind]
+    return _ensure_pinned(rel_source, filename, expected_sha, kind)
+
+
+def _ensure_pinned(
+    rel_source: str, filename: str, expected_sha: str, kind: str, executable: bool = False
+) -> Tuple[Optional[str], str]:
+    """Pinned-file cache shared by the sidecars and the sandbox middleware.
 
     Order: a valid cache → a local checkout whose bytes match the pin (developer
     flow, no network) → download from the release tag. A hash mismatch is never
@@ -2007,16 +2050,13 @@ def ensure_sidecar(kind: str) -> Tuple[Optional[str], str]:
     different file under the certified name. An explicit `OUMV_BACKEND_REPO` is
     the only way to use unpinned local bytes, and the note says so.
     """
-    if kind not in _SIDECARS:
-        return None, f"unknown sidecar {kind!r}"
-    rel_source, filename, expected_sha = _SIDECARS[kind]
     cache_dir = _sidecar_cache_dir()
     target = os.path.join(cache_dir, filename)
 
     def adopt(source: str, note: str) -> Tuple[str, str]:
         os.makedirs(cache_dir, exist_ok=True)
         shutil.copy2(source, target)
-        if kind == "php":
+        if executable:
             os.chmod(target, 0o755)
         return target, note
 
@@ -2081,9 +2121,521 @@ def ensure_sidecar(kind: str) -> Tuple[Optional[str], str]:
     os.makedirs(cache_dir, exist_ok=True)
     with open(target, "wb") as handle:
         handle.write(payload)
-    if kind == "php":
+    if executable:
         os.chmod(target, 0o755)
     return target, f"downloaded from {_SIDECAR_RELEASE_TAG}"
+
+
+# --------------------------------------------------------------------------- #
+# Sandbox middleware (verify.sandboxRollback)
+# --------------------------------------------------------------------------- #
+#
+# Both runtimes dispatch `verify` over HTTP, so a rollback on the sidecar's own
+# connection proves nothing: the write happens in the application's transaction.
+# The middleware is the side that can observe it. Java is dropped where Spring
+# Boot's component scan already looks (the entry class's package) as a filter plus
+# an `@Configuration` that registers it; PHP is written into the Laravel skeleton
+# and appended to the global middleware stack in `bootstrap/app.php`.
+
+_SPRING_FILTER_CLASS = "OumvSandboxFilter"
+_SPRING_CONFIG_CLASS = "TokenSafeSandboxConfig"
+_SPRING_CONFIG_TEMPLATE = '''package {package};
+
+import org.springframework.boot.web.servlet.FilterRegistrationBean;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+
+/**
+ * Generated by `tokensafe inject` (revert with `tokensafe inject --revert`).
+ *
+ * Registers the OUMV dry-run filter for the whole application. The filter only
+ * acts on requests carrying the X-TokenSafe-Dry-Run header, so leaving it mounted
+ * in every profile changes nothing else. It needs a PlatformTransactionManager
+ * bean; without one it answers not_applicable instead of inventing a rollback.
+ */
+@Configuration
+public class {config} {{
+
+    @Bean
+    public FilterRegistrationBean<{filter}> tokenSafeSandboxFilter() {{
+        FilterRegistrationBean<{filter}> registration = new FilterRegistrationBean<>();
+        registration.setFilter(new {filter}());
+        registration.addUrlPatterns("/*");
+        registration.setOrder(1);
+        return registration;
+    }}
+}}
+'''
+
+_PHP_MIDDLEWARE_REL = os.path.join("app", "Http", "Middleware", "OumvSandbox.php")
+_PHP_MIDDLEWARE_FQCN = "\\App\\Http\\Middleware\\OumvSandbox"
+_PHP_KERNEL_REL = os.path.join("app", "Http", "Kernel.php")
+_PHP_BOOTSTRAP_REL = os.path.join("bootstrap", "app.php")
+
+
+def _spring_entry_package(app_root: str) -> Optional[Tuple[str, str]]:
+    """(package, directory) of the `@SpringBootApplication` class, or None.
+
+    Spring Boot scans the entry class's package and everything below it, so a
+    component dropped there is picked up without patching the application's own
+    configuration files — the only reversible way to mount a filter in a project
+    whose bootstrap we do not otherwise understand.
+    """
+    pattern = os.path.join(app_root, "src", "main", "java", "**", "*.java")
+    fallback: Optional[Tuple[str, str]] = None
+    for path in sorted(glob.glob(pattern, recursive=True)):
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as handle:
+                text = handle.read()
+        except OSError:
+            continue
+        if "@SpringBootApplication" not in text:
+            continue
+        match = re.search(r"(?m)^\s*package\s+([\w.]+)\s*;", text)
+        if not match:
+            continue
+        found = (match.group(1), os.path.dirname(path))
+        if os.path.basename(path).endswith("Application.java"):
+            return found
+        fallback = fallback or found
+    return fallback
+
+
+def _spring_jakarta(app_root: str) -> Optional[bool]:
+    """True for Spring Boot 3+ (jakarta.servlet), False for Boot 2, None if unknown.
+
+    The pinned filter imports `jakarta.servlet`; writing it into a Boot 2 project
+    would break their build, so an unproven version is treated as "do not write".
+    """
+    candidates = [
+        os.path.join(app_root, "pom.xml"),
+        os.path.join(app_root, "build.gradle"),
+        os.path.join(app_root, "build.gradle.kts"),
+    ]
+    for path in candidates:
+        if not os.path.isfile(path):
+            continue
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as handle:
+                text = handle.read()
+        except OSError:
+            continue
+        versions = re.findall(
+            r"(?:(?:spring-boot-starter-parent|spring-boot-dependencies|spring-boot-starter-web)"
+            r"</artifactId>\s*<version>|"
+            r"(?:springBootVersion|spring-boot\.version)\s*[=:]\s*['\"]|"
+            r"id\s*\(?\s*['\"]org\.springframework\.boot['\"]\s*\)?\s*version\s*['\"])([0-9][^'\"<\s]*)",
+            text,
+        )
+        for version in versions:
+            major = version.split(".")[0]
+            if major == "2":
+                return False
+            if major.isdigit() and int(major) >= 3:
+                return True
+    return None
+
+
+def _spring_targets(app_root: str) -> Optional[List[str]]:
+    found = _spring_entry_package(app_root)
+    if not found:
+        return None
+    package, directory = found
+    target_dir = os.path.join(directory, "tokensafe")
+    return [
+        os.path.join(target_dir, _SPRING_FILTER_CLASS + ".java"),
+        os.path.join(target_dir, _SPRING_CONFIG_CLASS + ".java"),
+    ]
+
+
+def _already_present(app_root: str, relative_root: str, filename: str, targets: List[str]) -> Optional[str]:
+    """A copy of the middleware outside our target paths: inject must not mount it twice."""
+    pattern = os.path.join(app_root, relative_root, "**", filename)
+    wanted = {os.path.abspath(path) for path in targets}
+    for path in sorted(glob.glob(pattern, recursive=True)):
+        if os.path.abspath(path) not in wanted:
+            return os.path.relpath(path, app_root)
+    return None
+
+
+def _php_register_in_bootstrap(text: str) -> Optional[str]:
+    """Adds the append line to `bootstrap/app.php`, or None when there is no anchor.
+
+    An existing `->withMiddleware(...)` closure is preferred: the line goes inside
+    it and reuses the closure's own parameter name. Otherwise a whole
+    `->withMiddleware(...)` call is inserted before `->create()`. Returning None
+    means the file is shaped in a way we refuse to guess about.
+    """
+    if re.search(r"append\s*\([^)]*OumvSandbox", text):
+        return text
+    match = re.search(
+        r"->withMiddleware\s*\(\s*(?:static\s+)?function\s*\(([^)]*)\)[^{]*\{", text
+    )
+    if match:
+        params = re.findall(r"\$(\w+)", match.group(1))
+        variable = params[-1] if params else "middleware"
+        line_start = text.rfind("\n", 0, match.start()) + 1
+        indent = re.match(r"[ \t]*", text[line_start:]).group(0) + "    "
+        line = f"\n{indent}${variable}->append({_PHP_MIDDLEWARE_FQCN}::class);"
+        return text[: match.end()] + line + text[match.end():]
+    create = text.rfind("->create()")
+    if create < 0:
+        return None
+    line_start = text.rfind("\n", 0, create) + 1
+    indent = text[line_start:create]
+    if indent.strip():
+        # `->create()` shares a line with other calls: there is no clean anchor.
+        return None
+    block = (
+        f"{indent}->withMiddleware(function "
+        f"(\\Illuminate\\Foundation\\Configuration\\Middleware $middleware): void {{\n"
+        f"{indent}    $middleware->append({_PHP_MIDDLEWARE_FQCN}::class);\n"
+        f"{indent}}})\n"
+    )
+    return text[:line_start] + block + text[line_start:]
+
+
+def plan_middleware(workspace: str, provider: str, app_root: str) -> Dict[str, Any]:
+    """What injecting the sandbox middleware would write (no network, no writes)."""
+    if provider == "spring":
+        targets = _spring_targets(app_root)
+        if not targets:
+            return {
+                "status": "manual",
+                "writes_repo": False,
+                "reason": (
+                    "no @SpringBootApplication class under src/main/java — mount "
+                    "OumvSandboxFilter by hand (Spring adapter docs)"
+                ),
+            }
+        elsewhere = _already_present(
+            app_root, os.path.join("src", "main", "java"), _SPRING_FILTER_CLASS + ".java", targets
+        )
+        if elsewhere:
+            return {
+                "status": "already_present",
+                "writes_repo": False,
+                "files": [elsewhere],
+                "reason": (
+                    f"the filter already exists at {elsewhere}; nothing is written "
+                    "(a second mount would roll the same request back twice)"
+                ),
+            }
+        jakarta = _spring_jakarta(app_root)
+        if jakarta is False:
+            return {
+                "status": "skipped",
+                "writes_repo": False,
+                "reason": "Spring Boot 2 uses javax.servlet; the pinned filter targets Jakarta (Boot 3+)",
+            }
+        if jakarta is None:
+            return {
+                "status": "manual",
+                "writes_repo": False,
+                "auto": False,
+                "reason": "could not confirm Spring Boot 3+ (jakarta.servlet) — add the filter by hand",
+            }
+        return {
+            "status": "ready",
+            "writes_repo": True,
+            "auto": True,
+            "files": [os.path.relpath(path, workspace) for path in targets],
+            "registration": "component scan (@Configuration next to the entry class)",
+            "description": (
+                "OumvSandboxFilter.java plus a TokenSafeSandboxConfig that registers it for /*; "
+                "the filter is inert without X-TokenSafe-Dry-Run"
+            ),
+        }
+    if provider == "php":
+        bootstrap = os.path.join(app_root, _PHP_BOOTSTRAP_REL)
+        target = os.path.join(app_root, _PHP_MIDDLEWARE_REL)
+        relative = os.path.relpath(target, workspace)
+        elsewhere = _already_present(app_root, "app", os.path.basename(_PHP_MIDDLEWARE_REL), [target])
+        if elsewhere:
+            return {
+                "status": "already_present",
+                "writes_repo": False,
+                "files": [elsewhere],
+                "reason": f"the middleware already exists at {elsewhere}; nothing is written",
+            }
+        if os.path.isfile(bootstrap):
+            try:
+                with open(bootstrap, "r", encoding="utf-8", errors="replace") as handle:
+                    text = handle.read()
+            except OSError:
+                text = ""
+            if "Application::configure" in text and _php_register_in_bootstrap(text) is not None:
+                return {
+                    "status": "ready",
+                    "writes_repo": True,
+                    "auto": True,
+                    "files": [relative],
+                    "registration": _PHP_BOOTSTRAP_REL,
+                    "registered": bool(re.search(r"append\s*\([^)]*OumvSandbox", text)),
+                    "description": (
+                        "Laravel middleware plus one $middleware->append(...) line in bootstrap/app.php; "
+                        "inert without X-TokenSafe-Dry-Run"
+                    ),
+                }
+        if os.path.isfile(os.path.join(app_root, _PHP_KERNEL_REL)):
+            return {
+                "status": "manual",
+                "writes_repo": True,
+                "auto": True,
+                "files": [relative],
+                "reason": "Laravel 10 kernel: the file is written, the one-line registration is manual",
+                "snippet": (
+                    "// app/Http/Kernel.php, in protected $middleware = [\n"
+                    f"{_PHP_MIDDLEWARE_FQCN}::class,"
+                ),
+            }
+        return {
+            "status": "skipped",
+            "writes_repo": False,
+            "reason": (
+                "not a Laravel skeleton (no bootstrap/app.php or app/Http/Kernel.php); "
+                "Symfony wiring stays manual"
+            ),
+        }
+    return {"status": "skipped", "writes_repo": False, "reason": f"no sandbox middleware for {provider!r}"}
+
+
+def apply_middleware(
+    workspace: str, app_root: str, provider: str, dry_run: bool = False
+) -> Dict[str, Any]:
+    """Writes the pinned sandbox middleware into `app_root`; revertible per file."""
+    plan = plan_middleware(workspace, provider, app_root)
+    if dry_run:
+        return {**plan, "status": "would-write" if plan.get("auto") else plan["status"]}
+    if not plan.get("auto"):
+        return plan
+
+    cached, note = ensure_middleware(provider)
+    if not cached:
+        return {"status": "needs-source", "note": note, "reason": "middleware source is not cached"}
+
+    if provider == "spring":
+        return _apply_spring_middleware(workspace, app_root, cached)
+    return _apply_php_middleware(workspace, app_root, cached, plan)
+
+
+def _write_bytes(path: str, payload: bytes) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as handle:
+        handle.write(payload)
+
+
+def _existing_bytes(path: str) -> Optional[bytes]:
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path, "rb") as handle:
+            return handle.read()
+    except OSError:
+        return None
+
+
+def _missing_dirs(app_root: str, paths: List[str]) -> List[str]:
+    """Directories a write would create, so revert can remove the empty ones."""
+    created: List[str] = []
+    for path in paths:
+        directory = os.path.dirname(path)
+        while os.path.abspath(directory).startswith(os.path.abspath(app_root)):
+            if not os.path.isdir(directory):
+                created.append(os.path.relpath(directory, app_root))
+                directory = os.path.dirname(directory)
+                continue
+            break
+    return sorted(set(created))
+
+
+def _apply_spring_middleware(workspace: str, app_root: str, cached: str) -> Dict[str, Any]:
+    found = _spring_entry_package(app_root)
+    if not found:
+        return {"status": "manual", "reason": "the entry class disappeared between plan and apply"}
+    package = found[0] + ".tokensafe"
+    targets = _spring_targets(app_root) or []
+    with open(cached, "r", encoding="utf-8") as handle:
+        filter_source = handle.read()
+    rewritten = re.sub(
+        r"(?m)^\s*package\s+[\w.]+\s*;", f"package {package};", filter_source, count=1
+    )
+    if rewritten == filter_source and f"package {package};" not in filter_source:
+        # The pin guarantees the bytes, but a file without a package line cannot be
+        # moved into the scan root: refuse instead of writing code that will not compile.
+        return {"status": "error", "reason": "the pinned filter has no package declaration to rewrite"}
+    config_source = _SPRING_CONFIG_TEMPLATE.format(
+        package=package, config=_SPRING_CONFIG_CLASS, filter=_SPRING_FILTER_CLASS
+    )
+    payloads = [
+        (targets[0], rewritten.encode("utf-8")),
+        (targets[1], config_source.encode("utf-8")),
+    ]
+
+    conflicts = [
+        os.path.relpath(path, workspace)
+        for path, payload in payloads
+        if _existing_bytes(path) not in (None, payload)
+    ]
+    if conflicts:
+        return {
+            "status": "conflict",
+            "kept": [{"path": path, "reason": "exists with different content"} for path in conflicts],
+            "reason": "refusing to overwrite an existing file that is not the pinned middleware",
+        }
+
+    created = []
+    dirs = _missing_dirs(workspace, [path for path, _ in payloads])
+    for path, payload in payloads:
+        if _existing_bytes(path) == payload:
+            continue
+        _write_bytes(path, payload)
+        created.append({"path": os.path.relpath(path, workspace), "sha": hashlib.sha256(payload).hexdigest()})
+
+    app_rel = os.path.relpath(app_root, workspace)
+    if created:
+        _write_manifest(workspace, "spring_middleware", {
+            "kind": "spring_middleware",
+            "app": app_rel,
+            "provider": "spring",
+            "package": package,
+            "created": created,
+            "dirs": dirs,
+        })
+    return {
+        "status": "patched" if created else "already_patched",
+        "files": [entry["path"] for entry in created] or [os.path.relpath(path, workspace) for path, _ in payloads],
+        "registration": "component scan (@Configuration next to the entry class)",
+        "note": "verify.sandboxRollback reports not_applicable until the app exposes a PlatformTransactionManager",
+    }
+
+
+def _apply_php_middleware(
+    workspace: str, app_root: str, cached: str, plan: Dict[str, Any]
+) -> Dict[str, Any]:
+    target = os.path.join(app_root, _PHP_MIDDLEWARE_REL)
+    with open(cached, "rb") as handle:
+        payload = handle.read()
+    existing = _existing_bytes(target)
+    if existing not in (None, payload):
+        return {
+            "status": "conflict",
+            "kept": [{"path": os.path.relpath(target, workspace), "reason": "exists with different content"}],
+            "reason": "refusing to overwrite an existing file that is not the pinned middleware",
+        }
+
+    created = []
+    if existing is None:
+        dirs = _missing_dirs(workspace, [target])
+        _write_bytes(target, payload)
+        created.append({"path": os.path.relpath(target, workspace), "sha": hashlib.sha256(payload).hexdigest()})
+    else:
+        dirs = []
+
+    registration: Dict[str, Any] = {"status": "manual", "path": _PHP_KERNEL_REL}
+    bootstrap = os.path.join(app_root, _PHP_BOOTSTRAP_REL)
+    bootstrap_rel = os.path.relpath(bootstrap, workspace)
+    if os.path.isfile(bootstrap):
+        with open(bootstrap, "r", encoding="utf-8") as handle:
+            original = handle.read()
+        patched = _php_register_in_bootstrap(original)
+        if patched is None:
+            registration = {"status": "manual", "path": bootstrap_rel}
+        elif patched == original:
+            registration = {"status": "already_registered", "path": bootstrap_rel}
+        else:
+            backup = _backup_path(workspace, bootstrap)
+            os.makedirs(os.path.dirname(backup), exist_ok=True)
+            shutil.copy2(bootstrap, backup)
+            with open(bootstrap, "w", encoding="utf-8", newline="") as handle:
+                handle.write(patched)
+            registration = {
+                "status": "registered",
+                "path": bootstrap_rel,
+                "backup": backup,
+                "patched_sha": _sha256_file(bootstrap),
+            }
+
+    app_rel = os.path.relpath(app_root, workspace)
+    if created or registration.get("status") == "registered":
+        _write_manifest(workspace, "php_middleware", {
+            "kind": "php_middleware",
+            "app": app_rel,
+            "provider": "php",
+            "created": created,
+            "dirs": dirs,
+            "registration": registration,
+        })
+    status = "patched" if created or registration.get("status") == "registered" else "already_patched"
+    result = {
+        "status": status,
+        "files": [entry["path"] for entry in created] or [os.path.relpath(target, workspace)],
+        "registration": registration.get("status"),
+    }
+    if registration.get("status") == "manual":
+        result["snippet"] = plan.get("snippet") or (
+            "// bootstrap/app.php: add one ->withMiddleware(...) append, or register in app/Http/Kernel.php"
+        )
+        result["reason"] = "the app skeleton has no anchor we can patch safely"
+    return result
+
+
+def _remove_created(workspace: str, manifest: Dict[str, Any]) -> Tuple[List[str], List[Dict[str, str]]]:
+    """Deletes the files inject created, but only while they are still its bytes."""
+    removed: List[str] = []
+    kept: List[Dict[str, str]] = []
+    for entry in manifest.get("created") or []:
+        target = os.path.join(workspace, entry.get("path", ""))
+        if not os.path.isfile(target):
+            continue
+        if entry.get("sha") and _sha256_file(target) != entry["sha"]:
+            kept.append({"path": entry["path"], "reason": "modified after inject"})
+            continue
+        os.unlink(target)
+        removed.append(entry["path"])
+    for relative in sorted(manifest.get("dirs") or [], key=len, reverse=True):
+        try:
+            os.rmdir(os.path.join(workspace, relative))
+        except OSError:
+            pass
+    return removed, kept
+
+
+def revert_spring_middleware(workspace: str, manifest: Dict[str, Any]) -> Dict[str, Any]:
+    removed, kept = _remove_created(workspace, manifest)
+    _delete_manifest(manifest)
+    result: Dict[str, Any] = {"status": "reverted", "removed": removed}
+    if kept:
+        result["kept"] = kept
+    return result
+
+
+def revert_php_middleware(workspace: str, manifest: Dict[str, Any]) -> Dict[str, Any]:
+    restored: List[str] = []
+    kept: List[Dict[str, str]] = []
+    registration = manifest.get("registration") or {}
+    if registration.get("status") == "registered":
+        bootstrap = os.path.join(workspace, registration.get("path") or _PHP_BOOTSTRAP_REL)
+        backup = registration.get("backup") or ""
+        if not os.path.isfile(bootstrap):
+            kept.append({"path": registration.get("path"), "reason": "bootstrap/app.php is gone"})
+        elif not backup or not os.path.isfile(backup):
+            kept.append({"path": registration.get("path"), "reason": "backup is missing"})
+        elif registration.get("patched_sha") and _sha256_file(bootstrap) != registration["patched_sha"]:
+            kept.append({"path": registration.get("path"), "reason": "modified after inject"})
+        else:
+            shutil.copy2(backup, bootstrap)
+            os.unlink(backup)
+            restored.append(registration.get("path"))
+    removed, created_kept = _remove_created(workspace, manifest)
+    kept.extend(created_kept)
+    _delete_manifest(manifest)
+    result: Dict[str, Any] = {"status": "reverted", "removed": removed}
+    if restored:
+        result["restored"] = restored
+    if kept:
+        result["kept"] = kept
+    return result
 
 
 def _injectable_apps(stack: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -2355,17 +2907,26 @@ def plan(workspace: str) -> Dict[str, Any]:
             })
         elif provider in ("spring", "php"):
             sidecar_path, note = sidecar_cached(provider)
-            actions.append({
+            middleware = plan_middleware(workspace, provider, _app_root(workspace, root))
+            action = {
                 "kind": "sidecar",
                 "profile": "backend",
                 "app": root,
                 "framework": framework or provider,
-                "writes_repo": False,
+                "writes_repo": bool(middleware.get("writes_repo")),
                 "sidecar": sidecar_path,
                 "install": note,
                 "run": sidecar_run_command(provider, sidecar_path or "", workspace),
-                "description": "static route scan + OCC edits + verify through the single-file sidecar; nothing is written into the project",
-            })
+                "middleware": middleware,
+                "description": (
+                    "static route scan + OCC edits + verify through the single-file sidecar; "
+                    "the sandbox middleware is written into the project so verify.sandboxRollback "
+                    "rolls the request back on the application's own connection"
+                ),
+            }
+            if middleware.get("reason"):
+                action["reason"] = middleware["reason"]
+            actions.append(action)
 
     db = detect_orm(workspace)
     for action in actions:
@@ -2516,6 +3077,9 @@ def apply(workspace: str, dry_run: bool = False, include_go: bool = True) -> Dic
                     sidecar_cached(provider) if dry_run else ensure_sidecar(provider)
                 )
             sidecar_path, note = sidecars[provider]
+            middleware = apply_middleware(
+                workspace, _app_root(workspace, root), provider, dry_run=dry_run
+            )
             results["actions"].append({
                 "kind": "sidecar",
                 "profile": "backend",
@@ -2524,6 +3088,7 @@ def apply(workspace: str, dry_run: bool = False, include_go: bool = True) -> Dic
                 "sidecar": sidecar_path,
                 "note": note,
                 "run": sidecar_run_command(provider, sidecar_path or "", workspace),
+                "middleware": middleware,
             })
 
     return results
@@ -2543,13 +3108,17 @@ def _revert_manifest(workspace: str, kind: str, manifest: Dict[str, Any]) -> Dic
         return revert_next_patch(workspace, app, manifest)
     if kind == "python":
         return revert_python_autoload(workspace, manifest)
+    if kind == "spring_middleware":
+        return revert_spring_middleware(workspace, manifest)
+    if kind == "php_middleware":
+        return revert_php_middleware(workspace, manifest)
     return {"status": "error", "reason": f"unknown manifest kind {kind!r}"}
 
 
 def revert(workspace: str) -> Dict[str, Any]:
     """Reverts every per-app manifest, then the config state."""
     results: Dict[str, Any] = {"workspace": workspace}
-    for kind in ("go", "node", "elysia", "dotnet", "next", "python"):
+    for kind in ("go", "node", "elysia", "dotnet", "next", "python", "spring_middleware", "php_middleware"):
         results[kind] = {"status": "nothing-to-revert"}
 
     base = os.path.join(_inject_dir(workspace), "manifests")

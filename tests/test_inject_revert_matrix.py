@@ -16,6 +16,10 @@ from unittest.mock import patch
 from src import auto_inject
 
 
+STUB_FILTER = "package dev.tokensafe.oumv;\n\npublic class OumvSandboxFilter {}\n"
+STUB_PHP = "<?php\n\nnamespace App\\Http\\Middleware;\n\nclass OumvSandbox {}\n"
+
+
 def _sha(path: str) -> str:
     digest = hashlib.sha256()
     with open(path, "rb") as handle:
@@ -51,6 +55,17 @@ class RevertMatrixTest(unittest.TestCase):
         )
         self.env.start()
         self.addCleanup(self.env.stop)
+
+        # The middleware source is downloaded, never cached in CI: stub the
+        # pinned fetch so the matrix exercises injection, not the network.
+        self.middleware_dir = tempfile.mkdtemp(prefix="tokensafe_matrix_mw_")
+        self.addCleanup(shutil.rmtree, self.middleware_dir, ignore_errors=True)
+        self.stubs = {}
+        for kind, text in (("spring", STUB_FILTER), ("php", STUB_PHP)):
+            path = os.path.join(self.middleware_dir, f"{kind}.txt")
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(text)
+            self.stubs[kind] = path
 
     def _write(self, rel: str, content: str) -> None:
         path = os.path.join(self.ws, rel)
@@ -97,6 +112,21 @@ class RevertMatrixTest(unittest.TestCase):
             self._write("package.json", json.dumps(
                 {"name": "web", "dependencies": {"react": "^18.3.1"}, "devDependencies": {"vite": "^5.4.0"}}
             ))
+        elif kind == "spring":
+            self._write("pom.xml",
+                        '<project><parent><artifactId>spring-boot-starter-parent</artifactId>'
+                        "<version>3.3.4</version></parent><dependencies><dependency>"
+                        "<artifactId>spring-boot-starter-web</artifactId></dependency></dependencies></project>")
+            self._write("src/main/java/com/example/demo/DemoApplication.java",
+                        "package com.example.demo;\n\n@SpringBootApplication\n"
+                        "public class DemoApplication {}\n")
+        elif kind == "laravel":
+            self._write("composer.json", json.dumps({"require": {"laravel/framework": "^11.0"}}))
+            self._write("bootstrap/app.php",
+                        "<?php\n\nuse Illuminate\\Foundation\\Application;\n\n"
+                        "return Application::configure(basePath: dirname(__DIR__))\n"
+                        "    ->withRouting(web: __DIR__ . '/../routes/web.php')\n"
+                        "    ->create();\n")
         else:
             raise AssertionError(f"unknown matrix project {kind}")
 
@@ -105,7 +135,10 @@ class RevertMatrixTest(unittest.TestCase):
                 patch.object(auto_inject, "_go_tidy", return_value=(True, "")), \
                 patch.object(auto_inject, "_go_build", return_value=(True, "")), \
                 patch.object(auto_inject, "_ensure_dotnet_dependency", return_value=(None, False)), \
-                patch.object(auto_inject, "_dotnet_build", return_value=(True, "")):
+                patch.object(auto_inject, "_dotnet_build", return_value=(True, "")), \
+                patch.object(auto_inject, "ensure_sidecar", return_value=(None, "not cached")), \
+                patch.object(auto_inject, "ensure_middleware",
+                             side_effect=lambda kind: (self.stubs[kind], "stub")):
             return auto_inject.apply(self.ws)
 
     def _assert_round_trip(self, kind: str) -> None:
@@ -143,6 +176,120 @@ class RevertMatrixTest(unittest.TestCase):
         self.assertIn("frontend_zero_footprint", kinds)
         auto_inject.revert(self.ws)
         self.assertEqual(before, _snapshot(self.ws))
+
+    def test_spring_middleware_round_trips(self):
+        self._project("spring")
+        before = _snapshot(self.ws)
+        applied = self._apply()
+        action = next(a for a in applied["actions"] if a["kind"] == "sidecar")
+        self.assertEqual(action["middleware"]["status"], "patched")
+        filter_path = os.path.join(
+            self.ws, "src/main/java/com/example/demo/tokensafe/OumvSandboxFilter.java"
+        )
+        config_path = os.path.join(
+            self.ws, "src/main/java/com/example/demo/tokensafe/TokenSafeSandboxConfig.java"
+        )
+        self.assertTrue(os.path.isfile(filter_path))
+        self.assertTrue(os.path.isfile(config_path))
+        with open(filter_path, encoding="utf-8") as handle:
+            source = handle.read()
+        # The pin certifies the class; only the package line is rewritten so the
+        # filter lands inside the application's own component-scan root.
+        self.assertTrue(source.startswith("package com.example.demo.tokensafe;"), source[:80])
+        self.assertIn("class OumvSandboxFilter", source)
+        with open(config_path, encoding="utf-8") as handle:
+            config = handle.read()
+        self.assertIn("FilterRegistrationBean<OumvSandboxFilter>", config)
+        self.assertIn("package com.example.demo.tokensafe;", config)
+
+        auto_inject.revert(self.ws)
+        self.assertEqual(before, _snapshot(self.ws))
+        self.assertFalse(os.path.isdir(os.path.dirname(filter_path)))
+
+    def test_laravel_middleware_round_trips(self):
+        self._project("laravel")
+        before = _snapshot(self.ws)
+        applied = self._apply()
+        action = next(a for a in applied["actions"] if a["kind"] == "sidecar")
+        self.assertEqual(action["middleware"]["status"], "patched")
+        middleware_path = os.path.join(self.ws, "app/Http/Middleware/OumvSandbox.php")
+        self.assertTrue(os.path.isfile(middleware_path))
+        with open(middleware_path, encoding="utf-8") as handle:
+            self.assertEqual(handle.read(), STUB_PHP)
+        with open(os.path.join(self.ws, "bootstrap/app.php"), encoding="utf-8") as handle:
+            bootstrap = handle.read()
+        self.assertIn(
+            "$middleware->append(\\App\\Http\\Middleware\\OumvSandbox::class);", bootstrap
+        )
+        self.assertTrue(bootstrap.rstrip().endswith("->create();"))
+
+        auto_inject.revert(self.ws)
+        self.assertEqual(before, _snapshot(self.ws))
+        self.assertFalse(os.path.exists(middleware_path))
+
+    def test_spring_boot_two_is_left_alone(self):
+        self._project("spring")
+        pom = os.path.join(self.ws, "pom.xml")
+        with open(pom, encoding="utf-8") as handle:
+            text = handle.read()
+        with open(pom, "w", encoding="utf-8") as handle:
+            handle.write(text.replace("3.3.4", "2.7.18"))
+        before = _snapshot(self.ws)
+        applied = self._apply()
+        action = next(a for a in applied["actions"] if a["kind"] == "sidecar")
+        self.assertEqual(action["middleware"]["status"], "skipped")
+        self.assertIn("javax.servlet", action["middleware"]["reason"])
+        # Only the engine-owned config may appear (and revert removes it).
+        after_apply = {
+            key: value for key, value in _snapshot(self.ws).items()
+            if not key.startswith(".tokensafe" + os.sep)
+        }
+        self.assertEqual(before, after_apply)
+        auto_inject.revert(self.ws)
+        self.assertEqual(before, _snapshot(self.ws))
+
+    def test_conflicting_middleware_is_not_overwritten(self):
+        self._project("spring")
+        target = os.path.join(
+            self.ws, "src/main/java/com/example/demo/tokensafe/OumvSandboxFilter.java"
+        )
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        with open(target, "w", encoding="utf-8") as handle:
+            handle.write("// hand-written filter\n")
+        before = _snapshot(self.ws)
+        applied = self._apply()
+        action = next(a for a in applied["actions"] if a["kind"] == "sidecar")
+        self.assertEqual(action["middleware"]["status"], "conflict")
+        with open(target, encoding="utf-8") as handle:
+            self.assertEqual(handle.read(), "// hand-written filter\n")
+        auto_inject.revert(self.ws)
+        self.assertEqual(before, _snapshot(self.ws))
+
+    def test_existing_filter_elsewhere_is_not_mounted_twice(self):
+        self._project("spring")
+        self._write("src/main/java/com/example/demo/legacy/OumvSandboxFilter.java",
+                    "package com.example.demo.legacy;\n\npublic class OumvSandboxFilter {}\n")
+        before = _snapshot(self.ws)
+        applied = self._apply()
+        action = next(a for a in applied["actions"] if a["kind"] == "sidecar")
+        self.assertEqual(action["middleware"]["status"], "already_present")
+        self.assertIn("legacy", action["middleware"]["reason"])
+        after_apply = {
+            key: value for key, value in _snapshot(self.ws).items()
+            if not key.startswith(".tokensafe" + os.sep)
+        }
+        self.assertEqual(before, after_apply)
+        auto_inject.revert(self.ws)
+        self.assertEqual(before, _snapshot(self.ws))
+
+    def test_plan_never_downloads_the_middleware(self):
+        self._project("spring")
+        with patch.object(auto_inject, "ensure_middleware", side_effect=AssertionError("network in plan")), \
+                patch.object(auto_inject, "ensure_sidecar", side_effect=AssertionError("network in plan")):
+            planned = auto_inject.plan(self.ws)
+        action = next(a for a in planned["actions"] if a["kind"] == "sidecar")
+        self.assertEqual(action["middleware"]["status"], "ready")
+        self.assertTrue(action["writes_repo"])
 
     def test_manual_flask_recipe_writes_nothing(self):
         self._project("flask")

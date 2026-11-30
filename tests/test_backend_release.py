@@ -11,6 +11,8 @@ import os
 import re
 import unittest
 import unittest.mock
+import hashlib
+import subprocess
 
 from src import auto_inject
 from src import session_brief
@@ -66,6 +68,50 @@ class BackendReleasePinTest(unittest.TestCase):
         with unittest.mock.patch("src.retrofit.run_doctor", return_value={"adapter_readiness": readiness}):
             hints = session_brief._activation("/tmp", {"kind": "backend"})
         self.assertTrue(any(BACKEND_RELEASE_TAG in hint for hint in hints), hints)
+
+
+class MiddlewarePinTest(unittest.TestCase):
+    """`tokensafe inject` copies the sandbox middleware byte-for-byte.
+
+    The pin is the whole point: a stale hash either refuses to inject or, worse,
+    ships bytes the certificate never saw. The checkout check only runs where the
+    backend repository is available and sits exactly on the release tag.
+    """
+
+    def test_every_pin_is_a_sha256(self):
+        self.assertEqual(set(auto_inject._MIDDLEWARE), {"spring", "php"})
+        for kind, (rel_source, filename, expected) in auto_inject._MIDDLEWARE.items():
+            self.assertEqual(os.path.basename(rel_source), filename, kind)
+            self.assertRegex(expected, r"^[0-9a-f]{64}$", kind)
+
+    def test_pins_match_the_checkout_at_the_release_tag(self):
+        backend = os.path.abspath(
+            os.path.join(
+                os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                "..",
+                "tokensafe-backend",
+            )
+        )
+        if not os.path.isdir(backend):
+            self.skipTest("tokensafe-backend checkout not available")
+        try:
+            tag = subprocess.run(
+                ["git", "-C", backend, "describe", "--tags", "--exact-match", "HEAD"],
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=10,
+            ).stdout.strip()
+        except (subprocess.CalledProcessError, FileNotFoundError, subprocess.TimeoutExpired):
+            self.skipTest("backend checkout is not at a release tag")
+        if tag != BACKEND_RELEASE_TAG:
+            self.skipTest(f"backend checkout is at {tag}, not {BACKEND_RELEASE_TAG}")
+        for kind, (rel_source, _, expected) in auto_inject._MIDDLEWARE.items():
+            path = os.path.join(backend, rel_source)
+            self.assertTrue(os.path.isfile(path), f"{kind}: {rel_source} is missing")
+            with open(path, "rb") as handle:
+                actual = hashlib.sha256(handle.read()).hexdigest()
+            self.assertEqual(actual, expected, f"{kind}: pin does not match {tag}")
 
 
 if __name__ == "__main__":

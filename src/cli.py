@@ -981,6 +981,10 @@ def main(argv: Optional[List[str]] = None):
                     print(f"      install:    {action['install']}")
                 if action.get("run"):
                     print(f"      run:        {action['run']}")
+                middleware = action.get("middleware") or {}
+                if middleware:
+                    files = ", ".join(middleware.get("files") or []) or "-"
+                    print(f"      middleware: {middleware.get('status')}  ({files})")
                 if action.get("reason"):
                     print(f"      reason:     {action['reason']}")
                 if action.get("snippet"):
@@ -1024,6 +1028,10 @@ def main(argv: Optional[List[str]] = None):
                 app = action.get("app")
                 where = f" [{app}]" if app not in (None, ".", "") else ""
                 print(f"  {prefix}{action['kind']}{where}: {status}")
+                middleware = action.get("middleware") or {}
+                if middleware:
+                    files = ", ".join(middleware.get("files") or []) or "-"
+                    print(f"      middleware: {middleware.get('status')}  ({files})")
                 if action.get("run"):
                     print(f"      run: {action['run']}")
                 if action.get("reason"):
