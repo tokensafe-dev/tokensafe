@@ -441,7 +441,8 @@ class SidecarSafetyTest(InjectSafetyBase):
         with patch.dict(os.environ, {"TOKENSAFE_SIDECAR_OFFLINE": "1"}):
             path, note = auto_inject.ensure_sidecar("spring")
         self.assertIsNone(path)
-        self.assertIn("unpinned", note)
+        # No explicit backend repo means no local candidate is adopted at all.
+        self.assertIn("offline", note)
 
         with patch.dict(os.environ, {"TOKENSAFE_SIDECAR_OFFLINE": "1", "OUMV_BACKEND_REPO": repo}):
             path, note = auto_inject.ensure_sidecar("spring")
