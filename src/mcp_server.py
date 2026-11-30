@@ -946,7 +946,9 @@ TOOLS = [{'name': 'smart_read_file',
   'annotations': {'readOnlyHint': False, 'destructiveHint': False},
   'description': 'Multi-hunk editor (up to 50 files) with optional inline verify: the edit and its verdict '
                  'come back in one call. Shape: edits=[{path, hunks:[{target, replacement}]}]; a '
-                 'top-level path fills edits that omit one (single-file shorthand).',
+                 'top-level path fills edits that omit one (single-file shorthand). target/replacement '
+                 'take a string or an array of lines; in a single string escape every newline as \\n and '
+                 'every double quote as \\" so the arguments stay valid JSON.',
   'inputSchema': {'type': 'object',
                   'properties': {'edits': {'type': 'array',
                                            'maxItems': 50,
@@ -956,8 +958,10 @@ TOOLS = [{'name': 'smart_read_file',
                                                                     'overwrite': {'type': 'boolean'},
                                                                     'hunks': {'type': 'array',
                                                                               'items': {'type': 'object',
-                                                                                        'properties': {'target': {'type': 'string'},
-                                                                                                       'replacement': {'type': 'string'},
+                                                                                        'properties': {'target': {'type': ['string', 'array'],
+                                                                                                       'items': {'type': 'string'}},
+                                                                                                       'replacement': {'type': ['string', 'array'],
+                                                                                                       'items': {'type': 'string'}},
                                                                                                        'start_line': {'type': 'integer'},
                                                                                                        'end_line': {'type': 'integer'},
                                                                                                        'replace_all': {'type': 'boolean'}},

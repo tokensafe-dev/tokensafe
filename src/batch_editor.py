@@ -486,6 +486,35 @@ def detect_verify_command(base_dir: str, files: Optional[List[str]] = None) -> O
     return None
 
 
+def _normalize_hunk_text(value: Any) -> Any:
+    """Accepts a string or an array of lines for a hunk field.
+
+    Models break JSON mostly by putting raw newlines inside a string: 16
+    apply_edits calls in sess_ba3e8135 died as SyntaxError before the request
+    ever reached this server. An array of lines removes newline escaping from
+    the payload; everything downstream keeps seeing one string.
+    """
+    if isinstance(value, list):
+        return "\n".join(str(part) for part in value)
+    return value
+
+
+def _normalize_hunks(edits: List[Any]) -> None:
+    """In-place: joins array-form target/replacement into strings."""
+    for edit in edits:
+        if not isinstance(edit, dict):
+            continue
+        hunks = edit.get("hunks")
+        if not isinstance(hunks, list):
+            continue
+        for hunk in hunks:
+            if not isinstance(hunk, dict):
+                continue
+            for key in ("target", "replacement"):
+                if isinstance(hunk.get(key), list):
+                    hunk[key] = _normalize_hunk_text(hunk[key])
+
+
 def execute_batch_edits(
     edits: List[Dict[str, Any]],
     best_effort: bool = False,
@@ -511,6 +540,9 @@ def execute_batch_edits(
             "applied_files": [],
             "failed_files": []
         }
+
+    # Array-form hunk text is the JSON-safe envelope, not a second edit language.
+    _normalize_hunks(edits)
 
     if len(edits) > MAX_BATCH_FILES:
         return {
