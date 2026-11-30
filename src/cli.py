@@ -364,8 +364,8 @@ def main(argv: Optional[List[str]] = None):
             print(f"  Data dir:            {report['data_dir']}")
             print(f"  Events / sessions:   {report['total_events']} / {report['sessions']}")
             print(f"  Saved (live):        {report['saved_tokens_live']:,} tokens")
-            print(f"  Saved (pruned+sync): {report['pruned_synced_saved_tokens']:,} tokens")
-            print(f"  Cumulative:          {report['cumulative_saved_tokens']:,} tokens (≈${report['usd_saved_approx']:.2f})")
+            print(f"  Synced to cloud:     {report['pruned_synced_saved_tokens']:,} tokens (subset of live)")
+            print(f"  Cumulative:          {report['cumulative_saved_tokens']:,} tokens")
             if last:
                 print(f"  Last event:          {last.get('event_type')} — {last.get('saved_tokens'):,} tokens at {last.get('timestamp')}")
             print()

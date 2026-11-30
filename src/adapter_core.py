@@ -740,13 +740,17 @@ def format_cumulative_banner(tracker: Optional[Any] = None) -> str:
         saved = int(s.get("total_saved_tokens") or 0)
         if saved <= 0:
             return ""
-        usd = float(s.get("total_usd_saved") or 0.0)
+        steps = int(s.get("total_events") or 0)
         if saved >= 1_000_000:
             tok_str = f"{saved / 1_000_000:.2f}M"
         elif saved >= 1_000:
             tok_str = f"{saved / 1_000:.1f}K"
         else:
             tok_str = f"{saved:,}"
-        return f"[TokenSafe Cumulative: {tok_str} tokens saved (~${usd:.2f} approx)]"
+        # Tokens and steps only: no dollar estimate is shown, since a saved
+        # token is a counterfactual delta whose price depends on the provider
+        # (cache hit vs miss vs output) and is not knowable locally.
+        suffix = f" | {steps:,} step" + ("" if steps == 1 else "s") if steps else ""
+        return f"[TokenSafe Cumulative: {tok_str} tokens saved{suffix}]"
     except Exception:
         return ""

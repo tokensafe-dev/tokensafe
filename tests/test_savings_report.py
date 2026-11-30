@@ -43,9 +43,11 @@ class TestSavingsReport(unittest.TestCase):
         self.assertGreaterEqual(report["saved_tokens_live"], 800)
         self.assertEqual(report["last_event"]["event_type"], "SCOPED_SEARCH")
         self.assertGreaterEqual(report["last_event"]["saved_tokens"], 800)
+        # pruned_synced_* is a subset of the lifetime rollup already counted in
+        # saved_tokens_live, so it must never be added on top again.
         self.assertEqual(
             report["cumulative_saved_tokens"],
-            report["saved_tokens_live"] + report["pruned_synced_saved_tokens"],
+            report["saved_tokens_live"],
         )
 
     def test_cli_json_is_machine_readable(self):

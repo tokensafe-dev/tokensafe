@@ -454,6 +454,8 @@ class TestMultiAgentBurnMonitor(unittest.TestCase):
             out = mod.handle("SessionStart", {"session_id": "s_cum"})
             ctx = out["hookSpecificOutput"]["additionalContext"]
             self.assertIn("[TokenSafe Cumulative: 18.0K tokens saved", ctx)
+            self.assertIn("| 1 step]", ctx)
+            self.assertNotIn("$", ctx)
 
         # Antigravity SessionStart
         with patch("src.license_manager.LicenseManager.check_quota", return_value={"is_quota_exceeded": False}), \
@@ -464,6 +466,8 @@ class TestMultiAgentBurnMonitor(unittest.TestCase):
         ag_data = json.loads(out_ag.getvalue())
         ag_text = ag_data["injectSteps"][0]["systemMessage"]["systemMessage"]
         self.assertIn("[TokenSafe Cumulative: 18.0K tokens saved", ag_text)
+        self.assertIn("| 1 step]", ag_text)
+        self.assertNotIn("$", ag_text)
 
 
 if __name__ == "__main__":

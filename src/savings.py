@@ -5,8 +5,8 @@ one source of truth is the canonical data dir resolved by ``src.paths``
 (``TOKENSAFE_DATA_DIR`` or ``~/.tokensafe/data``). This module exposes it as a
 single JSON-able report, including the difference between:
   * live events still in ``events`` / ``lifetime_aggregates``, and
-  * totals already pruned from the local DB but counted in the cloud mirror
-    (``pruned_synced_*``).
+  * how much of that history has already been synced to the cloud mirror
+    (``pruned_synced_*``), a subset of the live total, not an addition.
 
 Repository-local ``data/metrics.db`` files are legacy/test artifacts and are NOT
 read here.
@@ -45,7 +45,11 @@ def build_savings_report(tracker: Optional[MetricsTracker] = None) -> Dict[str, 
 
     live_saved = int(summary.get("total_saved_tokens", 0))
     pruned = _pruned_synced(tracker.db_path)
-    cumulative = live_saved + pruned["saved_tokens"]
+    # summary already folds pruned events into lifetime_aggregates; the
+    # pruned_synced_* columns hold the subset of that history already pushed to
+    # the cloud mirror (telemetry_sync sends total - pruned_synced), so adding
+    # them here would count the same tokens twice.
+    cumulative = live_saved
 
     last_event = None
     if last_events:
@@ -76,7 +80,8 @@ def build_savings_report(tracker: Optional[MetricsTracker] = None) -> Dict[str, 
         "reduction_pct": summary.get("overall_reduction_pct", 0.0),
         "last_event": last_event,
         "note": (
-            "cumulative = live events + totals pruned locally but already synced; "
+            "cumulative = live events incl. locally pruned rollups; pruned_synced_* "
+            "is the already-synced subset, not additive; "
             "per-turn delta must be read from last_event, never guessed"
         ),
     }
