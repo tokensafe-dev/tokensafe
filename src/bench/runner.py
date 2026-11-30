@@ -285,7 +285,8 @@ def summarize(report: Dict[str, Any]) -> List[Dict[str, Any]]:
         row = rows.setdefault(
             key,
             {"arm": key, "runs": 0, "solved": 0, "input": 0, "output": 0, "usd": 0.0, "steps": 0, "seconds": 0.0,
-             "calls": 0, "reasoning": 0, "output_solved": 0, "reasoning_solved": 0},
+             "calls": 0, "reasoning": 0, "output_solved": 0, "reasoning_solved": 0,
+             "reasoning_reported": False},
         )
         row["runs"] += 1
         row["solved"] += 1 if result.get("solved") else 0
@@ -293,6 +294,8 @@ def summarize(report: Dict[str, Any]) -> List[Dict[str, Any]]:
         row["input"] += int(usage.get("input_tokens") or 0)
         row["output"] += int(usage.get("output_tokens") or 0)
         row["calls"] += int(usage.get("calls") or 0)
+        if "reasoning_tokens" in usage:
+            row["reasoning_reported"] = True
         row["reasoning"] += int(usage.get("reasoning_tokens") or 0)
         if result.get("solved"):
             row["output_solved"] += int(usage.get("output_tokens") or 0)
@@ -309,15 +312,21 @@ def summarize(report: Dict[str, Any]) -> List[Dict[str, Any]]:
         row["output_per_solved"] = (
             round(row["output_solved"] / row["solved"], 1) if row["solved"] else 0.0
         )
-        row["reasoning_per_solved"] = (
-            round(row["reasoning_solved"] / row["solved"], 1) if row["solved"] else 0.0
-        )
-        row["reasoning_per_call"] = (
-            round(row["reasoning"] / row["calls"], 1) if row["calls"] else 0.0
-        )
-        row["reasoning_share_pct"] = (
-            round(row["reasoning"] / row["output"] * 100.0, 1) if row["output"] else 0.0
-        )
+        if row["reasoning_reported"]:
+            row["reasoning_per_solved"] = (
+                round(row["reasoning_solved"] / row["solved"], 1) if row["solved"] else 0.0
+            )
+            row["reasoning_per_call"] = (
+                round(row["reasoning"] / row["calls"], 1) if row["calls"] else 0.0
+            )
+            row["reasoning_share_pct"] = (
+                round(row["reasoning"] / row["output"] * 100.0, 1) if row["output"] else 0.0
+            )
+        else:
+            # Older artifacts did not record reasoning_tokens: unknown is not zero.
+            row["reasoning_per_solved"] = None
+            row["reasoning_per_call"] = None
+            row["reasoning_share_pct"] = None
     return sorted(rows.values(), key=lambda r: r["arm"])
 
 
@@ -357,11 +366,14 @@ def render_markdown(report: Dict[str, Any]) -> str:
         "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for row in summarize(report):
+        reasoning_cell = (
+            f"{row['reasoning_per_call']:,}" if row["reasoning_per_call"] is not None else "—"
+        )
         lines.append(
             f"| `{row['arm']}` | {row['runs']} | {row['solved']}/{row['runs']} | {row['mean_steps']} | "
             f"{row['mean_seconds']}s | {row['mean_input']:,} | {row['mean_output']:,} | "
             f"{row['output_per_call']:,} | {row['output_per_solved']:,} | "
-            f"{row['reasoning_per_call']:,} | ${row['usd']:.4f} |"
+            f"{reasoning_cell} | ${row['usd']:.4f} |"
         )
     if report.get("aborted"):
         lines += ["", f"> Stopped early: {report['aborted']}"]

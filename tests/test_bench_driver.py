@@ -143,6 +143,27 @@ class TestReportRendering(unittest.TestCase):
         self.assertNotIn("reasoning_effort", body)
         self.assertNotIn("max_tokens", body)
 
+    def test_missing_reasoning_is_unknown_not_zero(self):
+        report = {
+            "target": "go",
+            "model": "deepseek-chat",
+            "runs": 1,
+            "budget_usd": 1.0,
+            "spent_usd": 0.01,
+            "generated_at": "2026-11-30T00:00:00Z",
+            "aborted": None,
+            "results": [{
+                "arm": "baseline", "task": "t1", "run": 1, "solved": True,
+                "steps": [{"index": 1}],
+                "usage": {"input_tokens": 100, "output_tokens": 20, "calls": 2, "usd": 0.001},
+            }],
+        }
+        rows = {row["arm"]: row for row in summarize(report)}
+        self.assertIsNone(rows["baseline"]["reasoning_per_call"])
+        self.assertIsNone(rows["baseline"]["reasoning_share_pct"])
+        markdown = render_markdown(report)
+        self.assertIn("| — |", markdown)
+
 
 @unittest.skipUnless(shutil.which("npx") and react_target.PACKAGE.is_dir(), "node/npx or benchmark package missing")
 class TestReactTargetBreaks(unittest.TestCase):
