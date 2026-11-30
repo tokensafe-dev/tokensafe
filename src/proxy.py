@@ -1448,6 +1448,12 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                 if isinstance(_m, dict):
                     _m.pop("_tokensafe_thinking", None)
 
+        # Ask OpenAI-dialect providers to emit the trailing usage chunk; without
+        # it a streaming session reports no input/cache numbers at all, and the
+        # cold-cache detector stays blind. Must run BEFORE the body is
+        # serialized below — this cost one live-test failure to notice.
+        _ensure_stream_usage(payload, provider)
+
         headers = {"Content-Type": "application/json", "Accept-Encoding": "identity"}
         if provider == "anthropic":
             x_api_key = self.headers.get("x-api-key", "") if hasattr(self.headers, "get") else ""
@@ -1466,11 +1472,6 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
             data=json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8"),
             headers=headers
         )
-
-        # Ask OpenAI-dialect providers to emit the trailing usage chunk; without
-        # it a streaming session reports no input/cache numbers at all, and the
-        # cold-cache detector below stays blind.
-        _ensure_stream_usage(payload, provider)
 
         is_stream = bool(payload.get("stream"))
         req_timeout = 120.0 if is_stream else 30.0
