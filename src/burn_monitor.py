@@ -444,6 +444,43 @@ def collect_live_burn_snapshot(
     return None
 
 
+def _output_budget_for(agent: str) -> int:
+    """Resolves the output budget: global env, then per-agent env, then the
+    calibration file written by `tokensafe usage --calibrate --write`."""
+    raw = os.environ.get("TOKENSAFE_OUTPUT_BUDGET")
+    if raw is not None and raw.strip():
+        try:
+            return max(1, int(raw))
+        except ValueError:
+            pass
+    if agent:
+        key = "TOKENSAFE_OUTPUT_BUDGET_" + re.sub(r"[^A-Za-z0-9]+", "_", agent).upper()
+        raw = os.environ.get(key)
+        if raw is not None and raw.strip():
+            try:
+                return max(1, int(raw))
+            except ValueError:
+                pass
+    try:
+        from src.paths import resolve_data_dir
+
+        path = os.path.join(resolve_data_dir(), "output_budget.json")
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        entry = (data.get("agents") or {}).get(agent)
+        if isinstance(entry, dict):
+            value = entry.get("budget")
+        elif entry is not None:
+            value = entry
+        else:
+            value = data.get("default")
+        if value is not None and int(value) > 0:
+            return int(value)
+    except Exception:
+        pass
+    return 2000
+
+
 def evaluate_burn_warnings(
     snapshot: Optional[Dict[str, Any]],
     now: Optional[datetime.datetime] = None,
@@ -525,10 +562,7 @@ def evaluate_burn_warnings(
         })
 
     out_tok = int(snapshot.get("last_output_tokens") or 0)
-    try:
-        out_budget = int(os.environ.get("TOKENSAFE_OUTPUT_BUDGET", "2000"))
-    except ValueError:
-        out_budget = 2000
+    out_budget = _output_budget_for(str(snapshot.get("agent") or ""))
     if out_tok >= max(1, out_budget):
         warnings.append({
             "code": "output_heavy",

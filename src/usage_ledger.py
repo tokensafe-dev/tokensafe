@@ -13,8 +13,10 @@ from the file name.
 from __future__ import annotations
 
 import json
+import math
 import os
-from typing import Any, Dict, Optional
+from datetime import datetime
+from typing import Any, Dict, List, Optional
 
 from src.metrics import MetricsTracker
 
@@ -200,3 +202,100 @@ def update_from_transcript(
         **totals,
         "offset": new_offset,
     }
+
+
+def backfill_from_transcripts(limit: int = 50, tracker: Optional[MetricsTracker] = None) -> Dict[str, Any]:
+    """Seeds/updates the ledger from transcripts that already exist on disk.
+
+    This is what makes calibration possible without waiting for the Stop hook to
+    accumulate history: the same incremental reader is applied to the newest
+    host transcripts, and re-running it is a no-op (offsets are stored).
+    """
+    from src.transcript_analyzer import discover_transcript_paths
+
+    tracker = tracker or MetricsTracker()
+    updated = 0
+    skipped = 0
+    by_agent: Dict[str, int] = {}
+    for agent, path, _mtime in discover_transcript_paths(limit=limit):
+        stem = os.path.splitext(os.path.basename(path))[0]
+        session_id = f"{agent}:{stem}"
+        row = update_from_transcript(path, agent, session_id, tracker=tracker)
+        if row:
+            updated += 1
+            by_agent[agent] = by_agent.get(agent, 0) + 1
+        else:
+            skipped += 1
+    return {
+        "sessions": updated + skipped,
+        "updated": updated,
+        "skipped": skipped,
+        "by_agent": by_agent,
+    }
+
+
+def _percentile(values: List[float], p: float) -> float:
+    """Linear-interpolation percentile (p in 0..100)."""
+    if not values:
+        return 0.0
+    vals = sorted(values)
+    if len(vals) == 1:
+        return float(vals[0])
+    rank = (len(vals) - 1) * (p / 100.0)
+    lo = int(rank)
+    hi = min(lo + 1, len(vals) - 1)
+    frac = rank - lo
+    return vals[lo] + (vals[hi] - vals[lo]) * frac
+
+
+def compute_output_budgets(
+    rows: Optional[List[Dict[str, Any]]] = None,
+    tracker: Optional[MetricsTracker] = None,
+) -> Dict[str, Any]:
+    """p50/p90 of output per model call, grouped by agent.
+
+    The budget is the p90 rounded up to the next hundred, with a 500 floor:
+    a turn above it is genuinely unusual for that agent, not the median.
+    Steps-only sessions (no usage object) never contribute.
+    """
+    tracker = tracker or MetricsTracker()
+    rows = rows if rows is not None else tracker.get_usage_rows()
+    groups: Dict[str, List[float]] = {}
+    for row in rows:
+        if (row.get("source") or "") != "measured":
+            continue
+        turns = _int(row.get("llm_turns"))
+        output = _int(row.get("output_tokens"))
+        if turns <= 0 or output <= 0:
+            continue
+        groups.setdefault(str(row.get("agent") or "unknown"), []).append(output / turns)
+
+    agents: Dict[str, Dict[str, Any]] = {}
+    for agent, values in sorted(groups.items()):
+        p50 = _percentile(values, 50)
+        p90 = _percentile(values, 90)
+        agents[agent] = {
+            "sessions": len(values),
+            "p50": round(p50, 1),
+            "p90": round(p90, 1),
+            "budget": max(500, int(math.ceil(p90 / 100.0) * 100)),
+        }
+    return {
+        "generated_at": datetime.now().isoformat(),
+        "method": "p90 of output per model call across measured sessions (hundred-rounded, 500 floor)",
+        "default": 2000,
+        "agents": agents,
+    }
+
+
+def write_output_budgets(calibration: Dict[str, Any], path: str = "") -> str:
+    """Atomically writes the calibration file burn_monitor reads per agent."""
+    from src.paths import resolve_data_dir
+
+    target = path or os.path.join(resolve_data_dir(), "output_budget.json")
+    os.makedirs(os.path.dirname(target) or ".", exist_ok=True)
+    tmp = f"{target}.tmp.{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(calibration, f, indent=2, ensure_ascii=False)
+    os.replace(tmp, target)
+    return target

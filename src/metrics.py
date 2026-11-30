@@ -928,6 +928,13 @@ class MetricsTracker:
             "top": rows[:5],
         }
 
+    def get_usage_rows(self) -> List[Dict[str, Any]]:
+        """All transcript-usage rows (measured and steps-only) for calibration."""
+        with self._get_connection() as conn:
+            return [dict(r) for r in conn.cursor().execute(
+                "SELECT * FROM usage_sessions ORDER BY updated_at DESC"
+            ).fetchall()]
+
     def get_monthly_saved_tokens(self, measured_only: bool = True) -> int:
         """Returns trailing 30-day tokens saved for quota calculations (measured-only by default).
 

@@ -375,6 +375,24 @@ def main(argv: Optional[List[str]] = None):
         # import would shadow it for the whole main() and break earlier branches
         # (see the check-update note above).
         tracker = MetricsTracker()
+        if "--backfill" in args:
+            from src.usage_ledger import backfill_from_transcripts
+            bf = backfill_from_transcripts(tracker=tracker)
+            if "--json" not in args:
+                print(f"\n  Backfill: {bf['updated']} session(s) updated, {bf['skipped']} skipped · by agent {bf['by_agent']}")
+        if "--calibrate" in args:
+            from src.usage_ledger import compute_output_budgets, write_output_budgets
+            cal = compute_output_budgets(tracker=tracker)
+            written = write_output_budgets(cal) if "--write" in args else ""
+            if "--json" in args:
+                import json as _json
+                print(_json.dumps({**cal, "written": written or None}, indent=2, ensure_ascii=False))
+            else:
+                print("\n\033[1m\033[36m⚡ OUTPUT BUDGET CALIBRATION (p90 output/call) ⚡\033[0m\n")
+                for agent, stats in (cal.get("agents") or {}).items():
+                    print(f"  {agent:<14} sessions={stats['sessions']:<4} p50={stats['p50']:<8} p90={stats['p90']:<8} budget={stats['budget']}")
+                print(f"\n  Default: {cal['default']}" + (f" · written: {written}" if written else "") + "\n")
+            return
         session_filter = ""
         for a in args[1:]:
             if a.startswith("--session="):

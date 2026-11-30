@@ -5,6 +5,7 @@ import os
 import shutil
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from src.burn_monitor import evaluate_burn_warnings
 
@@ -75,6 +76,19 @@ class TestCacheWarnings(unittest.TestCase):
             codes = _warnings(last_output_tokens=2500)
         finally:
             os.environ.pop("TOKENSAFE_OUTPUT_BUDGET", None)
+        self.assertNotIn("output_heavy", codes)
+
+    def test_calibration_file_sets_per_agent_budget(self):
+        data_dir = tempfile.mkdtemp(prefix="tokensafe_budget_")
+        self.addCleanup(shutil.rmtree, data_dir, ignore_errors=True)
+        with open(os.path.join(data_dir, "output_budget.json"), "w", encoding="utf-8") as f:
+            json.dump({"agents": {"zcode": {"sessions": 3, "p50": 500.0, "p90": 850.0, "budget": 900}}, "default": 2000}, f)
+        with patch.dict(os.environ, {"TOKENSAFE_DATA_DIR": data_dir}, clear=False):
+            os.environ.pop("TOKENSAFE_OUTPUT_BUDGET", None)
+            codes = _warnings(agent="zcode", last_output_tokens=1000)
+        self.assertIn("output_heavy", codes)
+        with patch.dict(os.environ, {"TOKENSAFE_DATA_DIR": data_dir, "TOKENSAFE_OUTPUT_BUDGET": "5000"}, clear=False):
+            codes = _warnings(agent="zcode", last_output_tokens=1000)
         self.assertNotIn("output_heavy", codes)
 
 

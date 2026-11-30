@@ -110,6 +110,34 @@ class TestUsageLedger(unittest.TestCase):
         self.assertIsNone(update_from_transcript(self.path, "zcode", "s4"))
         self.assertEqual(MetricsTracker().get_usage_session("s4")["output_tokens"], 100)
 
+    def test_percentiles_and_calibrated_budgets(self):
+        from src.usage_ledger import _percentile, compute_output_budgets
+
+        rows = [
+            {"agent": "zcode", "source": "measured", "llm_turns": 10, "output_tokens": 1000},
+            {"agent": "zcode", "source": "measured", "llm_turns": 10, "output_tokens": 2000},
+            {"agent": "zcode", "source": "measured", "llm_turns": 10, "output_tokens": 3000},
+            {"agent": "zcode", "source": "measured", "llm_turns": 10, "output_tokens": 4000},
+            {"agent": "zcode", "source": "measured", "llm_turns": 10, "output_tokens": 5000},
+            {"agent": "zcode", "source": "steps_only", "llm_turns": 5, "output_tokens": 0},
+        ]
+        cal = compute_output_budgets(rows=rows)
+        z = cal["agents"]["zcode"]
+        self.assertEqual(z["sessions"], 5)
+        self.assertEqual(z["p50"], 300.0)
+        self.assertEqual(z["p90"], 460.0)
+        self.assertEqual(z["budget"], 500)
+        self.assertEqual(_percentile([100], 90), 100.0)
+
+    def test_write_output_budgets_roundtrip(self):
+        from src.usage_ledger import write_output_budgets
+
+        cal = {"agents": {"zcode": 2000}, "default": 2000}
+        path = write_output_budgets(cal)
+        self.assertTrue(os.path.isfile(path))
+        with open(path, "r", encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["agents"]["zcode"], 2000)
+
     def test_summary_reports_per_call_and_per_tool_call(self):
         self._append(_zcode_line(output=100, tools=1), _zcode_line(output=200, tools=1))
         update_from_transcript(self.path, "zcode", "s5")
