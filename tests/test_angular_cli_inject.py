@@ -47,10 +47,12 @@ class TestAngularCliInject(unittest.TestCase):
             json.dump(ANGULAR_JSON, handle, indent=2)
 
     def _install_builder(self):
-        pkg = os.path.join(self.ws, "node_modules", "@tokensafe-ui", "angular-builder")
+        pkg = os.path.join(self.ws, "node_modules", "tokensafe-ui")
         os.makedirs(pkg, exist_ok=True)
         with open(os.path.join(pkg, "package.json"), "w", encoding="utf-8") as handle:
-            json.dump({"name": "@tokensafe-ui/angular-builder", "version": "0.1.0"}, handle)
+            json.dump({"name": "tokensafe-ui", "version": "0.5.0"}, handle)
+        with open(os.path.join(pkg, "builders.json"), "w", encoding="utf-8") as handle:
+            json.dump({"builders": {"dev-server": {}}}, handle)
 
     def _read(self):
         with open(os.path.join(self.ws, "angular.json"), "r", encoding="utf-8") as handle:
@@ -65,7 +67,7 @@ class TestAngularCliInject(unittest.TestCase):
     def test_inject_refuses_without_the_builder_package(self):
         result = angular_cli.apply(self.ws, self.ws)
         self.assertEqual(result["status"], "skipped")
-        self.assertIn("npm install --save-dev @tokensafe-ui/angular-builder", result["install"])
+        self.assertIn("npm install --save-dev tokensafe-ui", result["install"])
         # Nothing written: the serve target still points at Angular's own builder.
         self.assertEqual(self._read()["projects"]["app"]["architect"]["serve"]["builder"], "@angular/build:dev-server")
 

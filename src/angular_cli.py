@@ -3,7 +3,8 @@
 `ng serve` is the only way into an Angular app that is not on Vite, and it has no
 third-party plugin slot. What it does have is a configurable builder per project:
 `projects.<name>.architect.serve.builder`. This module rewrites that value to
-`@tokensafe-ui/angular-builder:dev-server` and records the previous value so
+`tokensafe-ui:dev-server` (the builder registered by `tokensafe-ui/builders.json`)
+and records the previous value so
 `tokensafe inject --revert` restores byte-for-byte what was there.
 
 Refusals are deliberate:
@@ -17,8 +18,8 @@ import json
 import os
 from typing import Any, Dict, Optional
 
-BUILDER_ID = "@tokensafe-ui/angular-builder:dev-server"
-INSTALL_COMMAND = "npm install --save-dev @tokensafe-ui/angular-builder"
+BUILDER_ID = "tokensafe-ui:dev-server"
+INSTALL_COMMAND = "npm install --save-dev tokensafe-ui"
 STATE_REL_PATH = os.path.join(".tokensafe", "angular-cli.json")
 
 
@@ -66,9 +67,16 @@ def _ensure_tokensafe_gitignored(app_root: str) -> None:
 
 
 def package_installed(app_root: str) -> bool:
-    """The builder must be resolvable from the workspace or `ng serve` cannot load it."""
-    marker = os.path.join(app_root, "node_modules", "@tokensafe-ui", "angular-builder", "package.json")
-    return os.path.isfile(marker)
+    """The builder must be resolvable from the workspace or `ng serve` cannot load it.
+
+    The builder ships as `tokensafe-ui:dev-server` (subpath `tokensafe-ui/angular-builder`),
+    so the package itself and its `builders.json` must both be present: an older
+    `tokensafe-ui` without the builder must not look installed.
+    """
+    package_root = os.path.join(app_root, "node_modules", "tokensafe-ui")
+    return os.path.isfile(os.path.join(package_root, "package.json")) and os.path.isfile(
+        os.path.join(package_root, "builders.json")
+    )
 
 
 def serve_targets(data: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
