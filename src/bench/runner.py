@@ -344,6 +344,19 @@ def render_markdown(report: Dict[str, Any]) -> str:
         + (f", plus {files} generated service files so discovery competes with a realistic tree" if files else "")
         + "."
     )
+    arms = report.get("arms") or []
+    arm_bits = ["`baseline` uses file/command tools only"]
+    if "tokensafe" in arms:
+        arm_bits.append(
+            "`tokensafe` adds the shipped MCP tools (`smart_read_file` with `endpoint=`, "
+            "`scoped_search`, `apply_edits` with inline verify)"
+        )
+    if "oumv" in arms:
+        arm_bits.append(
+            "`oumv` adds observe L3 (endpoint → handler source + version) and `applyEdit` "
+            "`mode=patch` (hunks) served by the shipped OUMV adapter"
+        )
+    methodology_line = "; ".join(arm_bits) + "."
     lines = [
         f"# OUMV benchmark — {target} sandbox (measured)",
         "",
@@ -356,9 +369,7 @@ def render_markdown(report: Dict[str, Any]) -> str:
         sandbox_line,
         f"- Correctness is {oracle}, re-run after every agent step.",
         "- Token and cost numbers come from the provider `usage` payload; prices are a pinned snapshot printed in the JSON artifact.",
-        "- `baseline` uses file/command tools only; `tokensafe` adds the shipped MCP tools (`smart_read_file` with "
-        "`endpoint=`, `scoped_search`, `apply_edits` with inline verify); `oumv` adds observe L3 (endpoint → handler "
-        "source + version) and `applyEdit` `mode=patch` (hunks) served by the shipped OUMV adapter.",
+        f"- {methodology_line}",
         "",
         "## Results",
         "",
