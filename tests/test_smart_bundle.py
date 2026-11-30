@@ -108,6 +108,16 @@ class TestSmartBundle(unittest.TestCase):
         sr_schema = next(t for t in TOOLS if t["name"] == "smart_read_file")
         self.assertIn("targets", sr_schema["inputSchema"]["properties"])
         self.assertIn("smart_bundle", {t["name"] for t in FULL_TOOLS})
+        # A targets-only call must satisfy the published schema: strict clients
+        # validate inputSchema before sending. An anyOf that omits `targets`
+        # rejected every 2-8 symbol bundle as "Tool input failed inputSchema
+        # validation" without the call ever reaching the server.
+        any_of = sr_schema["inputSchema"].get("anyOf", [])
+        payload = {"targets": []}
+        self.assertTrue(
+            any(all(key in payload for key in branch.get("required", [])) for branch in any_of),
+            f"targets-only payload rejected by anyOf: {any_of}",
+        )
 
 
 if __name__ == "__main__":
