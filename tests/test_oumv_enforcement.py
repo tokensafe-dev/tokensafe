@@ -302,7 +302,10 @@ class TestOumvEnforcementAndMonorepo(unittest.TestCase):
 
         self.assertIn("tokensafe dev", UNIFIED_TOKENSAFE_RULE)
         self.assertIn("tokensafe:oumv", POINTER_RULE)
-        self.assertIn("backend/node", TOKENSAFE_DIRECTIVES)
+        # The directives must name the stacks that really lack an adapter — Express
+        # and Fastify are supported, Nest/Hono/Koa and Go/Echo are not.
+        self.assertIn("Nest/Hono/Koa", TOKENSAFE_DIRECTIVES)
+        self.assertIn("Flask/Django mount explicitly", TOKENSAFE_DIRECTIVES)
         # String catalogs: the rule that keeps i18n reviews from re-reading
         # 18 whole files per locale must reach every instruction surface.
         self.assertIn("String Catalogs", UNIFIED_TOKENSAFE_RULE)

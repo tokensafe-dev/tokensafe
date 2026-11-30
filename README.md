@@ -233,10 +233,20 @@ You install TokenSafe, open a project in your agent, and the first turn does the
      older Next gets the two route files plus a manual snippet. `--revert` deletes
      exactly the files it created and restores a pre-existing v1 route it upgraded;
    * Elysia (Bun) — one `app.use(oumv())` line before `app.listen()`
-     (`tokensafe-backend-node/elysia`), same markers and byte-exact revert.
+     (`tokensafe-backend-node/elysia`), same markers and byte-exact revert;
+   * Flask / Django — certified WSGI adapters mounted explicitly: `mount_tokensafe(app)` in the
+     app factory (wraps `app.wsgi_app`) or `mount_tokensafe(application)` in `wsgi.py`;
+     `tokensafe inject --status` prints the recipe and writes nothing, because the WSGI
+     application is yours to wrap.
 3. **Brief the agent** — a short routing block (hook context and MCP `instructions`) says which
    stack is worked through OUMV and which through the TokenSafe tools. Nothing is written into
    the repository by the brief.
+
+Without a live runtime `oumv` stays useful and says what it did: `observe`/`understand`/`index`
+answer from the static graph, `verify` answers a labelled static subset (`OFFLINE_STATIC_VERIFY`:
+file exists, syntax, OCC version, symbol/route presence) instead of failing, and `observe` on a
+file at L1+ returns the same skeleton a read would and seeds the read cache — a later
+`smart_read_file` on that file returns a pointer instead of the body again.
 
 ```bash
 tokensafe inject --status     # what would be wired, and where

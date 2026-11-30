@@ -15,8 +15,8 @@ the recommended path and are not documented as a product surface.
 | Frontend | Angular 20/21/22 + Vite (Analog) | Same endpoint; discovery from the dev build's `window.ng`, file/class ranges from a static `@Component` scanner (Angular CLI `ng serve` is out of scope) | `tokensafe dev --framework angular` | **none** |
 | Backend | Python / FastAPI | `mount_tokensafe(app)` via `uvicorn` import hook (detects FastAPI) | `tokensafe run-backend uvicorn ...` | **none** |
 | Backend | Python / Starlette | the same `mount_tokensafe(app)` detects a plain-ASGI host (duck-typed routes, `app.state` DB); `mount_tokensafe_starlette` stays as an explicit alias | `tokensafe run-backend uvicorn ...` | none in the project |
-| Backend | Python / Flask | `mount_tokensafe(app)` wraps `app.wsgi_app` (WSGI): `app.url_map` routes, verify through the Flask test client, Flask-SQLAlchemy engine adopted from `app.extensions` | explicit `mount_tokensafe(app)` in the app factory | none in the project |
-| Backend | Python / Django | `mount_tokensafe(application)` wraps the WSGI application: `get_resolver()` routes, verify through `django.test.Client`, SQLAlchemy engine passed explicitly | explicit `mount_tokensafe(...)` in `wsgi.py` | none in the project |
+| Backend | Python / Flask | `mount_tokensafe(app)` wraps `app.wsgi_app` (WSGI): `app.url_map` routes, verify through the Flask test client, Flask-SQLAlchemy engine adopted from `app.extensions` | explicit `mount_tokensafe(app)` in the app factory (status `manual`: `tokensafe inject --status` prints the recipe and writes nothing) | none in the project |
+| Backend | Python / Django | `mount_tokensafe(application)` wraps the WSGI application: `get_resolver()` routes, verify through `django.test.Client`, SQLAlchemy engine passed explicitly | explicit `mount_tokensafe(...)` in `wsgi.py` (status `manual`: `tokensafe inject --status` prints the recipe and writes nothing) | none in the project |
 | Backend | Go / Gin | `oumvgin.AutoMount(r)` | `tokensafe inject` | one line + one import (marker-delimited, revertible) **and** `go.mod`/`go.sum` dependency entries |
 | Backend | Go / Chi | `oumvchi.AutoMount(r)` | `tokensafe inject` | same |
 | Backend | Go / net/http | `stdhttp.NewServeMux(rt)` | `tokensafe inject --status` prints the manual recipe (the mux is constructed by the adapter, so nothing is auto-patched) | adapter-owned mux |
@@ -30,6 +30,11 @@ Anything else is explicitly unsupported, and `tokensafe inject --status` says so
 `status: planned` instead of promising a patch: Svelte, NestJS, Hono, Koa, Go/Echo, Rails,
 … The routing brief tells the agent to use `repo_map` / `scoped_search` / `smart_read_file`
 there instead of probing OUMV.
+
+Statuses are per framework: `ready` (the adapter mounts with one line or a sidecar),
+`manual` (certified adapter, but the host must be wrapped explicitly — Flask, Django,
+Go net/http), and `planned` (no adapter yet). The routing brief prints the exact mount
+recipe for `manual` stacks; `tokensafe inject --status` never claims a patch it cannot make.
 
 ## Commands
 
@@ -70,7 +75,6 @@ MCP server's `initialize.instructions` receive a short routing brief:
 
 ```
 [TokenSafe OUMV routing brief]
-- tools: tokensafe:oumv(action='status'|'observe'|'understand'|'verify'|'mutate'|'graph'|'index'|'preview'|'build', workspace_dir='<repo>') — wire 1.8.0; index/preview/build are honest-first (index works offline on the static graph, preview/build need a live runtime and say so otherwise).
 - scope: per-root verdicts below; for any unlisted repo call tokensafe:oumv(action='status', workspace_dir='<repo>').
 - frontend react/react: OUMV live via `tokensafe dev` ... Call tokensafe:oumv(...)
 - backend fastapi/fastapi: OUMV auto-mounts via `tokensafe run-backend uvicorn ...`
@@ -89,6 +93,14 @@ Cursor and Codex have no injectable hook — they receive the same text through 
 instructions. Nothing is committed to the repository for the brief.
 
 ## Verifying
+
+Without a live runtime `oumv` does not fail: `status` reports `DISCONNECTED`, `observe`
+answers a static AST slice (a file target at L1+ also hands the same skeleton a read would
+to the read cache, so a later `smart_read_file` returns a pointer), `understand` answers a
+static report, `mutate` performs the OCC edit, and `verify` returns
+`mode: OFFLINE_STATIC_VERIFY` with only the checks a static index can prove — file exists,
+syntax, OCC version, named symbol, route path/method — listing everything that needs
+execution in `scope.notExecuted`.
 
 ```bash
 tokensafe oumv doctor                 # config + adapter presence + blocking reasons

@@ -43,33 +43,87 @@ _FRONTEND_LINES = {
         "tokensafe:oumv(action='observe', level='L1') before reading files; run "
         "`tokensafe dev --framework vue` if no runtime is live."
     ),
+    "nextjs": (
+        "frontend {provider}/{framework}: OUMV via `tokensafe inject` (App Router handler + browser "
+        "bridge, three generated files) or `tokensafe dev` for live browser RPC. Call "
+        "tokensafe:oumv(action='observe', level='L1') before reading files."
+    ),
 }
 
+_NODE_MOUNT_LINE = (
+    "backend {provider}/{framework}: install `tokensafe-backend-node` and mount it "
+    "(`mountTokensafe(app)` for Express, `registerTokensafe(app)` for Fastify); "
+    "then use tokensafe:oumv for endpoints/impact and oumv_verify for live checks."
+)
+
+# Keyed by FRAMEWORK, not provider: the provider says which package ships the
+# adapter; the framework says how it mounts. Flask/Django are WSGI and need an
+# explicit mount (certified, but `tokensafe inject` cannot patch a WSGI host).
 _BACKEND_LINES = {
     "fastapi": (
         "backend fastapi/fastapi: OUMV auto-mounts when the dev server runs through "
         "`tokensafe run-backend uvicorn <module:app> --reload` (RPC at /__oumv/rpc). "
         "Prefer tokensafe:oumv(action='observe'|'understand'|'mutate'|'verify') over grep/curl."
     ),
-    "go": (
-        "backend {provider}/{framework}: OUMV mounts with one AutoMountAndServe line "
-        "(discovery included; `tokensafe inject --status` shows it, `--revert` removes it). "
-        "Use tokensafe:oumv for endpoints/source/impact, oumv_verify for in-process checks."
+    "starlette": (
+        "backend {provider}/{framework}: OUMV auto-mounts via `tokensafe run-backend uvicorn "
+        "<module:app> --reload` (the same mount_tokensafe detects a plain-ASGI host; "
+        "mount_tokensafe_starlette is the explicit alias). Prefer tokensafe:oumv over grep/curl."
     ),
-    "node": (
-        "backend node/{framework}: install `tokensafe-backend-node` and mount it "
-        "(`mountTokensafe(app)` for Express, `registerTokensafe(app)` for Fastify); "
-        "then use tokensafe:oumv for endpoints/impact and oumv_verify for live checks."
+    "flask": (
+        "backend {provider}/{framework} (WSGI, manual): mount explicitly in the app factory — "
+        "`from tokensafe_python.adapters.flask import mount_tokensafe; mount_tokensafe(app)` "
+        "(wraps app.wsgi_app); `tokensafe inject` cannot patch a WSGI host. Then use "
+        "tokensafe:oumv for endpoints/impact and oumv_verify."
     ),
-    "python": (
-        "backend python/{framework}: install `tokensafe-backend-python` and mount the adapter "
-        "(`mount_tokensafe(app)` for FastAPI, `mount_tokensafe_starlette(app)` for Starlette); "
-        "then use tokensafe:oumv for endpoints/impact and oumv_verify for live checks."
+    "django": (
+        "backend {provider}/{framework} (WSGI, manual): mount explicitly in wsgi.py — "
+        "`from tokensafe_python.adapters.django import mount_tokensafe; "
+        "application = mount_tokensafe(application)`; `tokensafe inject` cannot patch a WSGI "
+        "host. Then use tokensafe:oumv for endpoints/impact and oumv_verify."
     ),
+    "express": _NODE_MOUNT_LINE,
+    "fastify": _NODE_MOUNT_LINE,
     "elysia": (
         "backend elysia/{framework} (Bun): install `tokensafe-backend-node` and add "
         "`app.use(require('tokensafe-backend-node/elysia').oumv())` before `app.listen()`; "
         "then use tokensafe:oumv for endpoints/impact and oumv_verify for live checks."
+    ),
+    "gin": (
+        "backend {provider}/{framework}: OUMV mounts with one AutoMount line "
+        "(`tokensafe inject`, reversible; discovery included). Use tokensafe:oumv for "
+        "endpoints/source/impact, oumv_verify for in-process checks."
+    ),
+    "chi": (
+        "backend {provider}/{framework}: OUMV mounts with one AutoMount line "
+        "(`tokensafe inject`, reversible; discovery included). Use tokensafe:oumv for "
+        "endpoints/source/impact, oumv_verify for in-process checks."
+    ),
+    "net/http": (
+        "backend {provider}/{framework} (manual): replace `http.NewServeMux()` with "
+        "`rt := oumv.NewRuntime(...)` + `mux := oumvstdhttp.NewServeMux(rt)` + "
+        "`mux.Mount(\"/__oumv/rpc\")`; `tokensafe inject --status` prints the exact recipe. "
+        "Then use tokensafe:oumv and oumv_verify."
+    ),
+    "spring": (
+        "backend {provider}/{framework} (Java): `tokensafe inject` caches the single-file "
+        "OumvSpring sidecar (nothing in the repo); run it via `tokensafe run-backend "
+        "--app-url <url>`; then use tokensafe:oumv and oumv_verify."
+    ),
+    "laravel": (
+        "backend {provider}/{framework} (PHP): `tokensafe inject` caches the content-addressed "
+        "`oumv-php` sidecar (nothing in the repo); run it via `tokensafe run-backend "
+        "--app-url <url>`; then use tokensafe:oumv and oumv_verify."
+    ),
+    "symfony": (
+        "backend {provider}/{framework} (PHP): `tokensafe inject` caches the content-addressed "
+        "`oumv-php` sidecar (nothing in the repo); run it via `tokensafe run-backend "
+        "--app-url <url>`; then use tokensafe:oumv and oumv_verify."
+    ),
+    "aspnetcore": (
+        "backend {provider}/{framework}: `tokensafe inject` adds one reversible "
+        "`AddTokensafe()`/`UseTokensafe()` pair plus the TokenSafe.Oumv.AspNetCore "
+        "PackageReference; then use tokensafe:oumv and oumv_verify."
     ),
 }
 
@@ -134,28 +188,47 @@ def _profile_supported(kind: str, entry: Dict[str, Any]) -> bool:
     if isinstance(flag, bool):
         return flag
     table = _FRONTEND_LINES if kind == "frontend" else _BACKEND_LINES
-    template = table.get(str(entry.get("provider") or ""))
+    template = table.get(str(entry.get("framework") or entry.get("provider") or ""))
     return bool(template) and "no OUMV adapter" not in template
+
+
+def _routing_line(kind: str, entry: Dict[str, Any]) -> str:
+    """One brief line for a detected profile — template, generic ready, or honest planned."""
+    provider = str(entry.get("provider") or "")
+    framework = str(entry.get("framework") or provider)
+    supported = _profile_supported(kind, entry)
+    table = _FRONTEND_LINES if kind == "frontend" else _BACKEND_LINES
+    template = table.get(framework) if supported else None
+    if template:
+        return "- " + template.format(provider=provider, framework=framework)
+    if supported:
+        adapter = str(entry.get("adapter") or "")
+        via = f" via {adapter}" if adapter else ""
+        live = "; start live bridge via `tokensafe dev`" if entry.get("vite") else ""
+        return (
+            f"- {kind} {provider}/{framework}: OUMV ready{via}{live}; call "
+            "tokensafe:oumv(action='status'|'observe'|'mutate') before reading files."
+        )
+    return (
+        f"- {provider}/{framework}: OUMV has no adapter yet — use "
+        "tokensafe:repo_map / scoped_search / smart_read_file instead of oumv."
+    )
 
 
 def _stack_labels(stack: Dict[str, Any]) -> List[tuple]:
     """(kind, provider, framework, supported, adapter) per detected profile.
 
-    A routing template decides when one exists (it says how to mount, or says
-    there is no adapter); the detection flag only fills the gap for providers
-    the templates do not cover yet (e.g. Solid)."""
+    The detector's ``oumv_supported`` flag is authoritative; a routing template
+    only decides the wording, never whether a stack is supported (a template for
+    ``python`` must not turn Flask or Django into "ready")."""
     labels: List[tuple] = []
-    for kind, table in (("frontend", _FRONTEND_LINES), ("backend", _BACKEND_LINES)):
+    for kind in ("frontend", "backend"):
         entry = stack.get(kind) or {}
         provider = str(entry.get("provider") or "")
         if not provider:
             continue
         framework = str(entry.get("framework") or provider)
-        template = table.get(provider)
-        if template is not None:
-            supported = "no OUMV adapter" not in template
-        else:
-            supported = _profile_supported(kind, entry)
+        supported = _profile_supported(kind, entry)
         labels.append((kind, provider, framework, supported, str(entry.get("adapter") or "")))
     return labels
 
@@ -218,14 +291,28 @@ def _activation(workspace: str, stack: Dict[str, Any]) -> List[str]:
     for profile, item in readiness.items():
         if item.get("ready"):
             continue
+        framework = str(item.get("framework") or "")
         if not item.get("supported", True):
-            hints.append(
-                f"no OUMV adapter for {item.get('provider')}/{item.get('framework')} yet — "
-                "use tokensafe tools (repo_map, scoped_search, smart_read_file) instead"
-            )
-        elif profile == "frontend":
+            # The routing line already says "no adapter yet"; repeating it here
+            # only burns brief budget.
+            continue
+        if item.get("status") == "manual":
+            # The routing line carries the exact mount recipe; add only the
+            # missing install step (net/http needs the go get, not a patch).
+            if framework in ("flask", "django"):
+                hints.append(
+                    'activate backend (manual WSGI): `pip install "tokensafe-backend-python @ '
+                    'git+https://github.com/tokensafe-dev/tokensafe-backend.git#subdirectory=python"`'
+                )
+            elif framework == "net/http":
+                hints.append(
+                    f"activate backend: `go get github.com/tokensafe-dev/tokensafe-backend/go@{BACKEND_RELEASE_TAG}` "
+                    "then `tokensafe inject --status` prints the mux recipe (no auto-patch)"
+                )
+            continue
+        if profile == "frontend":
             hints.append("activate frontend: run `tokensafe dev` (installs nothing into the repo)")
-        elif item.get("provider") == "fastapi":
+        elif framework in ("fastapi", "starlette"):
             hints.append('activate backend: `pip install "tokensafe-backend-python @ git+https://github.com/tokensafe-dev/tokensafe-backend.git#subdirectory=python"` then run the server via `tokensafe run-backend ...`')
         elif item.get("provider") == "go":
             hints.append(
@@ -235,6 +322,35 @@ def _activation(workspace: str, stack: Dict[str, Any]) -> List[str]:
     if not hints and not readiness:
         hints.append("run `tokensafe inject --status` for the exact wiring plan")
     return hints
+
+
+def _truncate_by_rank(entries: List[tuple], max_chars: int) -> str:
+    """Join brief lines, dropping the least important first until they fit.
+
+    The old tail-cut could remove the backend verdict (or a whole extra-root
+    line) because it only knew string order. Rank order keeps the title and the
+    backend/frontend verdicts whenever the limit allows them at all.
+    """
+    if not entries:
+        return ""
+    total = sum(len(line) + 1 for _, line in entries) - 1
+    if total <= max_chars:
+        return "\n".join(line for _, line in entries)
+    keep = [True] * len(entries)
+    dropped = False
+    # Drop the highest rank first; among equals, the later line goes first.
+    for idx in sorted(range(len(entries)), key=lambda i: (entries[i][0], i), reverse=True):
+        if total <= max_chars - 2:
+            break
+        keep[idx] = False
+        dropped = True
+        total -= len(entries[idx][1]) + 1
+    brief = "\n".join(line for idx, (_, line) in enumerate(entries) if keep[idx])
+    if dropped:
+        brief += "\n…"
+    if len(brief) > max_chars:
+        brief = brief[: max_chars - 1].rstrip() + "…"
+    return brief
 
 
 def build_workspace_brief(
@@ -269,55 +385,39 @@ def build_workspace_brief(
     seen = {os.path.realpath(workspace)}
     extra_lines = _extra_root_lines(extra_workspaces or [], seen)
 
-    lines: List[str] = ["[TokenSafe OUMV routing brief]"]
+    # (rank, line) — lower rank is more important. Truncation drops the least
+    # important lines first, so the backend verdict can never be cut away while
+    # string-catalog hints survive. Output order stays as inserted.
+    entries: List[tuple] = [(0, "[TokenSafe OUMV routing brief]")]
     if extra_lines:
-        lines.append(
+        entries.append((
+            2,
             "- scope: per-root verdicts below; for any unlisted repo call "
-            "tokensafe:oumv(action='status', workspace_dir='<repo>')."
-        )
+            "tokensafe:oumv(action='status', workspace_dir='<repo>').",
+        ))
     else:
-        lines.append(
+        entries.append((
+            2,
             "- scope: this verdict covers this root only; before editing another repo call "
-            "tokensafe:oumv(action='status', workspace_dir='<repo>')."
-        )
+            "tokensafe:oumv(action='status', workspace_dir='<repo>').",
+        ))
     for kind, entry in (("frontend", frontend), ("backend", backend)):
-        if not entry:
-            continue
-        provider = str(entry.get("provider") or "")
-        framework = str(entry.get("framework") or provider)
-        supported = _profile_supported(kind, entry)
-        table = _FRONTEND_LINES if kind == "frontend" else _BACKEND_LINES
-        template = table.get(provider)
-        if template:
-            lines.append("- " + template.format(provider=provider, framework=framework))
-        elif _profile_supported(kind, entry):
-            # Provider without a routing template (e.g. Solid) but with a
-            # runtime-reported adapter: route through OUMV instead of greps.
-            adapter = str(entry.get("adapter") or "")
-            via = f" via {adapter}" if adapter else ""
-            live = "; start live bridge via `tokensafe dev`" if entry.get("vite") else ""
-            lines.append(
-                f"- {kind} {provider}/{framework}: OUMV ready{via}{live}; call "
-                "tokensafe:oumv(action='status'|'observe'|'mutate') before reading files."
-            )
-        else:
-            lines.append(
-                f"- {provider}/{framework}: OUMV has no adapter yet — use "
-                "tokensafe:repo_map / scoped_search / smart_read_file instead of oumv."
-            )
+        if entry:
+            entries.append((1 if kind == "backend" else 3, _routing_line(kind, entry)))
 
     if extra_lines:
-        lines.append("- other workspace roots:")
-        lines.extend(extra_lines)
+        entries.append((5, "- other workspace roots:"))
+        entries.extend((6, line) for line in extra_lines)
 
     permissions = _read_permissions(workspace)
     if permissions:
         mutate = permissions.get("mutate", True)
-        lines.append(
+        entries.append((
+            4,
             "- mutations: "
             + ("enabled with guardrails (OCC version, path jail, syntax pre-flight, backups)"
-               if mutate else "disabled by .tokensafe/oumv.json (permissions.mutate=false)")
-        )
+               if mutate else "disabled by .tokensafe/oumv.json (permissions.mutate=false)"),
+        ))
 
     if include_live:
         try:
@@ -329,32 +429,25 @@ def build_workspace_brief(
                 if item.get("url") or item.get("status") in ("OK", "LIVE"):
                     live.append(f"{profile}={item.get('url') or item.get('name', 'live')}")
             if live:
-                lines.append("- live runtimes: " + ", ".join(live) + " — inspect/verify via OUMV first")
+                entries.append((7, "- live runtimes: " + ", ".join(live) + " — inspect/verify via OUMV first"))
         except Exception:
             pass
 
     hints = _activation(workspace, stack)
     if hints:
-        lines.append("- " + "; ".join(hints))
+        entries.append((8, "- " + "; ".join(hints)))
 
     # String catalogs: only mention `dict` where a catalog actually exists, so
     # projects without i18n never pay for the line.
     try:
         from src.i18n_catalog import resolve_messages_dir
         if resolve_messages_dir(workspace):
-            lines.append(
+            entries.append((
+                9,
                 "- string catalogs: review and patch via `tokensafe dict lint --locale <l>` then "
-                "`dict apply` — never read whole messages/*/*.ts files (smart_read_file returns a digest)"
-            )
+                "`dict apply` — never read whole messages/*/*.ts files (smart_read_file returns a digest)",
+            ))
     except Exception:
         pass
 
-    brief = "\n".join(lines)
-    if len(brief) > max_chars:
-        # Cut on a line boundary: a half-written path in a truncated root line
-        # is worse than a dropped tail line (the scope sentence stays at the top).
-        cut = brief[: max_chars - 1]
-        if "\n" in cut:
-            cut = cut.rsplit("\n", 1)[0]
-        brief = cut.rstrip() + "…"
-    return brief
+    return _truncate_by_rank(entries, max_chars)

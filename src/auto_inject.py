@@ -51,6 +51,18 @@ mux.Mount("/__oumv/rpc")
 //   oumv "github.com/tokensafe-dev/tokensafe-backend/go/pkg/oumv"
 //   oumvstdhttp "github.com/tokensafe-dev/tokensafe-backend/go/pkg/adapters/stdhttp"'''
 
+# WSGI hosts (Flask, Django) are certified adapters but mount explicitly: the
+# adapter wraps the WSGI application, so there is no app factory or mux line to
+# patch safely. The plan shows the recipe and apply() writes nothing.
+_PY_MANUAL_SNIPPETS = {
+    "flask": '''# in the app factory, after `app = Flask(__name__)`
+from tokensafe_python.adapters.flask import mount_tokensafe
+mount_tokensafe(app)   # wraps app.wsgi_app; routes come from app.url_map''',
+    "django": '''# in <project>/wsgi.py, after `application = get_wsgi_application()`
+from tokensafe_python.adapters.django import mount_tokensafe
+application = mount_tokensafe(application)''',
+}
+
 _GO_ADAPTERS = {
     "gin": (
         "oumvgin",
@@ -2216,7 +2228,21 @@ def plan(workspace: str) -> Dict[str, Any]:
             continue
 
         install = _backend_install(catalog, provider)
-        if provider in ("fastapi", "python") and framework in ("fastapi", "starlette"):
+        if provider in ("fastapi", "python") and framework in ("flask", "django"):
+            actions.append({
+                "kind": "python_manual_mount",
+                "profile": "backend",
+                "app": root,
+                "framework": framework,
+                "writes_repo": False,
+                "status": "manual",
+                "snippet": _PY_MANUAL_SNIPPETS[framework],
+                "reason": info.get("note") or (
+                    "WSGI host: the adapter wraps the WSGI application, so inject cannot patch it"
+                ),
+                "install": install,
+            })
+        elif provider in ("fastapi", "python") and framework in ("fastapi", "starlette"):
             actions.append({
                 "kind": "python_autoload",
                 "profile": "backend",
@@ -2386,6 +2412,19 @@ def apply(workspace: str, dry_run: bool = False, include_go: bool = True) -> Dic
                 "status": "skipped",
                 "framework": framework,
                 "reason": app["reason"] or f"no OUMV adapter for {framework} yet",
+            })
+            continue
+
+        if provider in ("fastapi", "python") and framework in ("flask", "django"):
+            results["actions"].append({
+                "kind": "python_manual_mount",
+                "profile": "backend",
+                "app": root,
+                "status": "manual",
+                "framework": framework,
+                "writes_repo": False,
+                "snippet": _PY_MANUAL_SNIPPETS[framework],
+                "reason": "WSGI host: mount_tokensafe() wraps the WSGI application; inject writes nothing",
             })
             continue
 

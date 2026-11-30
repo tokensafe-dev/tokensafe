@@ -153,5 +153,83 @@ class TestOumvRoutingBrief(unittest.TestCase):
         self.assertIn(f"workspace_dir='{other}'", text)
 
 
+    def test_flask_brief_uses_the_wsgi_mount_not_the_fastapi_recipe(self):
+        self._write("pyproject.toml", '[project]\nname="x"\ndependencies=["flask>=3"]\n')
+        brief = build_workspace_brief(self.tmp)
+        self.assertIn("backend python/flask", brief)
+        self.assertIn("mount_tokensafe(app)", brief)
+        self.assertIn("WSGI", brief)
+        self.assertNotIn("FastAPI", brief)
+
+    def test_django_brief_mounts_in_wsgi_py(self):
+        self._write("pyproject.toml", '[project]\nname="x"\ndependencies=["django>=5"]\n')
+        brief = build_workspace_brief(self.tmp)
+        self.assertIn("backend python/django", brief)
+        self.assertIn("mount_tokensafe(application)", brief)
+        self.assertIn("wsgi.py", brief)
+
+    def test_planned_frameworks_are_not_told_to_mount(self):
+        self._write("package.json", json.dumps({"dependencies": {"@nestjs/core": "^10.0.0"}}))
+        brief = build_workspace_brief(self.tmp)
+        self.assertIn("node/nestjs: OUMV has no adapter yet", brief)
+        self.assertNotIn("mountTokensafe", brief)
+
+    def test_echo_is_planned_not_auto_mounted(self):
+        self._write("go.mod", "module example.com/app\n\nrequire github.com/labstack/echo/v4 v4.11.0\n")
+        brief = build_workspace_brief(self.tmp)
+        self.assertIn("go/echo: OUMV has no adapter yet", brief)
+        self.assertNotIn("AutoMount line", brief)
+
+    def test_net_http_brief_shows_the_stdhttp_recipe(self):
+        self._write("go.mod", "module example.com/app\n")
+        brief = build_workspace_brief(self.tmp)
+        self.assertIn("backend go/net/http (manual)", brief)
+        self.assertIn("oumvstdhttp.NewServeMux", brief)
+
+    def test_sidecar_and_dotnet_stacks_get_their_own_lines(self):
+        self._write("pom.xml", "<project><artifactId>spring-boot-starter-web</artifactId></project>")
+        self.assertIn("OumvSpring", build_workspace_brief(self.tmp))
+
+        php = tempfile.mkdtemp(prefix="tokensafe_brief_php_")
+        self.addCleanup(shutil.rmtree, php, ignore_errors=True)
+        open(os.path.join(php, ".git"), "w").close()
+        with open(os.path.join(php, "composer.json"), "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"require": {"laravel/framework": "^11.0"}}))
+        self.assertIn("oumv-php", build_workspace_brief(php))
+
+        dotnet = tempfile.mkdtemp(prefix="tokensafe_brief_dotnet_")
+        self.addCleanup(shutil.rmtree, dotnet, ignore_errors=True)
+        open(os.path.join(dotnet, ".git"), "w").close()
+        with open(os.path.join(dotnet, "App.csproj"), "w", encoding="utf-8") as fh:
+            fh.write('<Project Sdk="Microsoft.NET.Sdk.Web"></Project>')
+        brief = build_workspace_brief(dotnet)
+        self.assertIn("AddTokensafe()", brief)
+        self.assertIn("UseTokensafe()", brief)
+
+    def test_next_brief_names_the_three_file_bridge(self):
+        self._write("package.json", json.dumps({"dependencies": {"next": "15.0.0", "react": "19.0.0"}}))
+        self._write("app/page.tsx", "export default function Page(){return null}\n")
+        brief = build_workspace_brief(self.tmp)
+        self.assertIn("frontend node/nextjs", brief)
+        self.assertIn("three generated files", brief)
+
+    def test_the_backend_verdict_survives_multi_root_truncation(self):
+        self._write("requirements.txt", "fastapi\nuvicorn\n")
+        extras = []
+        for index in range(6):
+            root = tempfile.mkdtemp(prefix=f"tokensafe_brief_extra_{index}_")
+            self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+            open(os.path.join(root, ".git"), "w").close()
+            with open(os.path.join(root, "requirements.txt"), "w", encoding="utf-8") as fh:
+                fh.write("fastapi\nuvicorn\n")
+            extras.append(root)
+
+        brief = build_workspace_brief(self.tmp, max_chars=1200, extra_workspaces=extras)
+        self.assertLessEqual(len(brief), 1200)
+        self.assertIn("backend fastapi/fastapi", brief)
+        self.assertIn("other workspace roots", brief)
+        self.assertIn("…", brief)
+
+
 if __name__ == "__main__":
     unittest.main()

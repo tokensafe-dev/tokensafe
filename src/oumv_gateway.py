@@ -7,6 +7,7 @@ Connects AI coding agents to live Frontend (tokensafe-ui, Vite, React) and Backe
 import os
 import json
 import time
+import re
 import socket
 import hashlib
 import urllib.request
@@ -1191,7 +1192,14 @@ class OUMVGateway:
                 notice = cls._unsupported_backend_notice(workspace_dir, runtime)
                 if notice:
                     return {"status": "unsupported", **notice}
-        url = cls._resolve_client_url(runtime=runtime, target=target, workspace_dir=workspace_dir)
+        try:
+            url = cls._resolve_client_url(runtime=runtime, target=target, workspace_dir=workspace_dir)
+        except RuntimeError:
+            # No runtime endpoint at all: answer the static subset the graph can
+            # prove instead of a bare "No live OUMV runtime" the agent cannot act
+            # on. A runtime that IS found but rejects or fails the call keeps
+            # raising — "runtime answered with an error" is not "offline".
+            return cls._static_verify(target, action, payload or {}, workspace_dir, sandbox)
         params = {
             "target": target,
             "componentId": target,
@@ -1216,6 +1224,174 @@ class OUMVGateway:
                 "full test suite",
             ])
         return res
+
+    @classmethod
+    def _static_verify(cls, target: str, action: str, payload: dict, workspace_dir: Optional[str], sandbox: Optional[dict]) -> Dict[str, Any]:
+        """Offline verify: only what the static index can prove, labelled as such.
+
+        A live runtime dispatches actions in memory; without one the gateway can
+        still check the preconditions — the file exists, it parses, the OCC token
+        matches, a named symbol is declared, and the route/symbol is present in
+        the static surface. Those checks are named in ``scope.checked``; anything
+        that needs execution is listed in ``scope.notExecuted``.
+        """
+        ws = os.path.abspath(workspace_dir or get_active_workspace() or os.getcwd())
+        raw = (target or "").strip()
+        checks: Dict[str, Any] = {}
+        checked: List[str] = []
+        not_executed: List[str] = [
+            "in-memory dispatch (no live OUMV runtime)",
+            "end-to-end browser flow",
+            "production behavior",
+            "full test suite",
+        ]
+        failures: List[str] = []
+        resolved_file = False
+        found_static = False
+
+        abs_path = raw if os.path.isabs(raw) else os.path.join(ws, raw)
+        if raw and os.path.isfile(abs_path):
+            resolved_file = True
+            abs_path = os.path.abspath(abs_path)
+            rel = os.path.relpath(abs_path, ws).replace(os.sep, "/")
+            if rel.startswith("../"):
+                # Outside the workspace: keep the absolute path instead of a
+                # traversal-looking relative one (verify is read-only).
+                rel = abs_path.replace(os.sep, "/")
+            checks["file"] = {"path": rel, "exists": True}
+            checked.append("target file exists")
+            current_version = cls._hash_version(abs_path)
+            checks["currentVersion"] = current_version
+            try:
+                with open(abs_path, "r", encoding="utf-8", errors="replace") as f:
+                    source = f.read()
+            except OSError:
+                source = ""
+            from src.syntax_guard import check_syntax
+            checks["syntax"] = check_syntax(abs_path, source) if source else {"status": "skipped", "reason": "unreadable file"}
+            checked.append("syntax check")
+            if checks["syntax"].get("status") == "failed":
+                failures.append(f"syntax check failed: {checks['syntax'].get('error') or 'parse error'}")
+            expected = str(payload.get("expectedVersion") or "").strip()
+            if expected:
+                occ_ok = expected == current_version
+                checks["occ"] = {"expected": expected, "current": current_version, "match": occ_ok}
+                checked.append("OCC version")
+                if not occ_ok:
+                    failures.append(f"OCC version mismatch: expected {expected}, current is {current_version}")
+            wanted_symbol = str(payload.get("symbol") or "").strip()
+            if wanted_symbol:
+                symbol_range = cls._resolve_symbol_range(ws, rel, wanted_symbol)
+                checks["symbol"] = {
+                    "name": wanted_symbol,
+                    "found": bool(symbol_range),
+                    "lines": list(symbol_range) if symbol_range else None,
+                }
+                checked.append("symbol presence")
+                if not symbol_range:
+                    failures.append(f"symbol '{wanted_symbol}' is not declared in {rel}")
+            try:
+                from src.graph_engine import GraphEngine
+                surface = GraphEngine.get_instance(ws).get_static_oumv_slice(level="L1", target=rel)
+                checks["staticSurface"] = {
+                    "endpoints": len(surface.get("endpoints") or []),
+                    "clientCalls": len(surface.get("clientCalls") or []),
+                    "symbols": len(surface.get("matchingSymbols") or []),
+                }
+                checked.append("static surface (endpoints/client calls)")
+            except Exception:
+                checks["staticSurface"] = {"status": "unavailable"}
+        elif raw:
+            route_method = ""
+            lookup = raw
+            method_match = re.match(r"^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(\S+)$", raw, re.IGNORECASE)
+            if method_match:
+                # The documented target format is 'POST /api/orders'; the static
+                # index keys endpoints by path, so verify the method separately.
+                route_method = method_match.group(1).upper()
+                lookup = method_match.group(2)
+            try:
+                from src.graph_engine import GraphEngine
+                surface = GraphEngine.get_instance(ws).get_static_oumv_slice(level="L1", target=lookup)
+                endpoints = surface.get("endpoints") or []
+                symbols = surface.get("matchingSymbols") or []
+                if route_method and endpoints:
+                    methods = sorted({str(item.get("method") or "").upper() for item in endpoints})
+                    matched = [item for item in endpoints if str(item.get("method") or "").upper() == route_method]
+                    checks["route"] = {
+                        "path": lookup,
+                        "method": route_method,
+                        "methodMatch": bool(matched),
+                        "availableMethods": methods,
+                    }
+                    checked.append("route method")
+                    endpoints = matched
+                found_static = bool(endpoints or symbols)
+                checks["staticSurface"] = {
+                    "endpoints": [
+                        {"method": item.get("method"), "path": item.get("path") or item.get("route") or item.get("target")}
+                        for item in endpoints[:10]
+                    ],
+                    "symbols": [
+                        {"name": item.get("name"), "kind": item.get("kind"), "file": item.get("file")}
+                        for item in symbols[:10]
+                    ],
+                }
+                checked.append("static endpoint/symbol index lookup")
+            except Exception as exc:
+                checks["staticSurface"] = {"status": "unavailable", "reason": str(exc)}
+
+        checks["action"] = {
+            "requested": action,
+            "executed": False,
+            "reason": "in-memory action dispatch requires a live OUMV runtime",
+        }
+
+        sandbox_note = None
+        if isinstance(sandbox, dict) and sandbox.get("mode"):
+            sandbox_note = {
+                "requested": sandbox.get("mode"),
+                "status": "unavailable offline",
+                "reason": "sandbox rollback runs inside the live runtime's transaction",
+            }
+            not_executed.insert(0, "sandbox rollback")
+
+        if failures:
+            status = "FAILED"
+            hint = "Static checks failed and need no runtime to reproduce; fix them, then re-run verify."
+        elif resolved_file or found_static:
+            status = "PASSED"
+            hint = (
+                "Static checks only. Start the runtime (`tokensafe dev` or `tokensafe run-backend ...`) "
+                "for in-memory dispatch and surface diffs."
+            )
+        else:
+            status = "UNKNOWN"
+            hint = (
+                "Target is not in the static index — that is not proof of absence (dynamic routes, "
+                "generated files). Start the runtime for a real dispatch, or pass a file path."
+            )
+
+        result: Dict[str, Any] = {
+            "status": status,
+            "mode": "OFFLINE_STATIC_VERIFY",
+            "target": raw,
+            "action": action,
+            "checks": checks,
+            "scope": {"checked": checked, "notExecuted": not_executed, "mode": "static"},
+            "requiresRuntime": True,
+            "evidence": {
+                "provenance": "static",
+                "sourceAdapter": "tokensafe-graph-engine",
+                "confidence": "confirmed",
+            },
+            "hint": hint,
+        }
+        if sandbox_note:
+            result["sandbox"] = sandbox_note
+        if failures:
+            result["failures"] = failures
+        return result
 
     # 6. Tool: oumv_graph — unified cross-stack intelligence graph (spec §11)
     @classmethod

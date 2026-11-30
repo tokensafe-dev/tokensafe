@@ -352,7 +352,10 @@ def detect_project_stack(workspace_dir: str) -> Dict[str, Any]:
                         framework = "flask"
                     elif "starlette" in c:
                         framework = "starlette"
-                    supported = framework in ("fastapi", "starlette")
+                    # Flask/Django are certified WSGI adapters (65/65, L3 in
+                    # tokensafe-backend), but they mount explicitly — `tokensafe
+                    # inject` cannot patch a WSGI host, so their status is manual.
+                    supported = framework in ("fastapi", "starlette", "flask", "django")
                     py_entry = {
                         "framework": framework,
                         "provider": "fastapi" if framework == "fastapi" else "python",
@@ -361,7 +364,8 @@ def detect_project_stack(workspace_dir: str) -> Dict[str, Any]:
                         "language": "python",
                         "root": os.path.dirname(rel_pf) or ".",
                         "oumv_supported": supported,
-                        "status": "ready" if supported else "planned",
+                        "status": ("ready" if framework in ("fastapi", "starlette")
+                                   else ("manual" if supported else "planned")),
                     }
                     # A supported Python backend outranks an unsupported Node one,
                     # mirroring the Go precedence rule above.
@@ -991,7 +995,7 @@ def _adapter_presence(workspace_dir: str, profile: str, provider: str, framework
             return {"installed": True, "evidence": "node_modules/tokensafe-ui"}
         return {"installed": False, "evidence": "node_modules/tokensafe-ui missing (run: npm install -D tokensafe-ui)"}
 
-    if provider == "fastapi":
+    if provider in ("fastapi", "python"):
         try:
             import importlib.util
             if importlib.util.find_spec("tokensafe_python") is not None:

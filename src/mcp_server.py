@@ -548,7 +548,8 @@ FULL_TOOLS = [   {   'annotations': {'readOnlyHint': True},
     {   'annotations': {'readOnlyHint': True},
         'description': 'Instantly verifies actions in memory (UI synthetic actions, React reducers/Zustand/Redux '
                        'actions, Context updaters, or Backend transactional sandbox) with structured state and surface '
-                       'diffs.',
+                       'diffs. Without a live runtime it answers a labelled static subset instead of failing: file '
+                       'existence, syntax, OCC version, and symbol/route presence (mode OFFLINE_STATIC_VERIFY).',
         'inputSchema': {   'properties': {   'action': {   'default': 'invoke',
                                                            'description': 'Action name (invoke, click, submit, or '
                                                                           'store action)',
@@ -865,12 +866,15 @@ TOOLS = [{'name': 'smart_read_file',
                                  'transcript_path': {'type': 'string'}}}},
  {'name': 'oumv',
   'annotations': {'readOnlyHint': False},
-  'description': "OUMV runtime: 'status'|'observe' L0-L4|'brief' (skeleton + call sites + props + module "
-                 "state in one call)|'understand'|'verify'|'mutate' (OCC edit)|'graph'|'index' "
-                 "(repo-wide symbol search: query, kinds?, limit?)|'preview' (dry-run diff, no write)|'build' "
-                 "(run the runtime's build/test command, §14.3)|'cancel' (cooperative, by requestId). "
-                 "Observation is free on every plan; the write actions (verify, mutate, preview, build) "
-                 "need Solo or higher and are refused with a read-only notice on guest/free.",
+  'description': "Call this FIRST on an OUMV-supported stack: status/brief/observe before grep or full-file "
+                 "reads. OUMV runtime: 'status'|'observe' L0-L4 (a file target at L1+ returns the same skeleton a "
+                 "read would and seeds the read cache: a later smart_read_file returns a pointer)|'brief' (skeleton + "
+                 "call sites + props + module state in one call)|'understand'|'verify'|'mutate' (OCC edit)|'graph'|"
+                 "'index' (repo-wide symbol search: query, kinds?, limit?)|'preview' (dry-run diff, no write)|'build' "
+                 "(run the runtime's build/test command, §14.3)|'cancel' (cooperative, by requestId). Offline the "
+                 "static graph answers observe/understand/index and a labelled verify subset (exists/syntax/OCC/"
+                 "symbol/route presence). Observation is free on every plan; the write actions (verify, mutate, "
+                 "preview, build) need Solo or higher and are refused with a read-only notice on guest/free.",
   'inputSchema': {'type': 'object',
                   'properties': {'action': {'type': 'string',
                                             'enum': ['status',
@@ -904,8 +908,13 @@ TOOLS = [{'name': 'smart_read_file',
                                            'description': 'preview: batch edits envelope (wire 1.5.0+)'},
                                  'timeout_ms': {'type': 'integer',
                                                 'description': 'preview/build: per-call budget (§3/§14.3)'},
-                                 'verify_action': {'type': 'string'},
-                                 'payload': {'type': 'object'},
+                                 'verify_action': {'type': 'string',
+                                                   'enum': ['invoke', 'click', 'submit'],
+                                                   'description': 'verify: action kind to verify (default invoke)'},
+                                 'payload': {'type': 'object',
+                                             'description': 'verify: request body/action payload; may carry '
+                                                            "expectedVersion and symbol for the offline static "
+                                                            'checks'},
                                  'requestId': {'type': 'string',
                                                'description': 'cancel: the requestId echoed by the target call'},
                                  'workspace_dir': {'type': 'string',
@@ -1246,9 +1255,10 @@ _GRAPH_TOOLS = {
 }
 
 
-def _fallback_error(tool_name: str, reason: str) -> dict:
+def _fallback_error(tool_name: str, reason: str, hint: str = "") -> dict:
     """Returns a non-blocking, actionable error telling the AI model to try another approach."""
     clean_reason = (reason or "unknown error").strip()
+    tail = f" Hint: {hint.strip()}" if hint and hint.strip() else ""
     return {
         "isError": True,
         "content": [{
@@ -1258,6 +1268,7 @@ def _fallback_error(tool_name: str, reason: str) -> dict:
                 "Try an alternative approach instead of repeating this exact call: "
                 "narrow the target 'path'/'project_path' or 'depth', inspect a specific file with 'smart_read_file', "
                 "or fall back to standard 'read_file' / bounded 'run_command'."
+                + tail
             )
         }]
     }
@@ -1932,6 +1943,82 @@ def _repo_fingerprint(graph) -> str:
     return h.hexdigest()[:40]
 
 
+def _default_read_text(abs_path: str):
+    """Render the symbol-less read: AST skeleton, else bounded raw text.
+
+    Returns (text, original_tokens, skeleton_tokens, source) with source being
+    "skeleton" or "raw". `oumv observe` calls this too, so the text it delivers
+    (and seeds into the read cache) is byte-identical to a real read.
+    """
+    try:
+        skel_path, orig_t, skel_t = Skeletonizer.get_skeleton_file(abs_path, target_symbol=None)
+        if skel_path and os.path.exists(skel_path):
+            with open(skel_path, "r", encoding="utf-8", errors="replace") as f:
+                return f.read(), orig_t, skel_t, "skeleton"
+    except Exception:
+        pass
+    try:
+        size = os.path.getsize(abs_path)
+    except OSError:
+        return "", 0, 0, "raw"
+    try:
+        prefetch_block, _ = DependencyPrefetcher.prefetch_for_file(abs_path)
+    except Exception:
+        prefetch_block = ""
+    max_raw_bytes = 512 * 1024
+    with open(abs_path, "r", encoding="utf-8", errors="replace") as f:
+        content = f.read(max_raw_bytes) if size > max_raw_bytes else f.read()
+    if size > max_raw_bytes:
+        content += f"\n// [TokenSafe: file truncated at 512KB ({size:,} bytes total). Use start_line/end_line or symbol to inspect specific sections.]\n"
+    return (prefetch_block or "") + content, 0, 0, "raw"
+
+
+def _observe_seed_read_cache(res, level, target, path_arg, workspace_dir) -> None:
+    """Hand the file text `oumv observe` just delivered to the read cache.
+
+    A pointer is only honest when the content reached the model: observe attaches
+    the same skeleton a read would return (``file.skeleton``), records it in the
+    firewall cache and marks it delivered. A later `smart_read_file(path)` then
+    answers with a ~40-token pointer instead of the body. L0 stays a pulse.
+    """
+    if not isinstance(res, dict) or str(level or "").upper() == "L0":
+        return
+    if res.get("targetKind") != "file" or not res.get("targetResolved"):
+        return
+    ws = workspace_dir or _oumv_default_workspace() or os.getcwd()
+    candidates = []
+    for raw in (target, path_arg):
+        raw = str(raw or "").strip()
+        if raw:
+            candidates.append(raw if os.path.isabs(raw) else os.path.join(ws, raw))
+    file_info = res.get("file") or {}
+    rel = str(file_info.get("path") or "").strip()
+    if rel:
+        candidates.append(rel if os.path.isabs(rel) else os.path.join(ws, rel))
+    abs_path = next((os.path.abspath(c) for c in candidates if c and os.path.isfile(c)), None)
+    if not abs_path:
+        return
+    content, _orig_t, _skel_t, source = _default_read_text(abs_path)
+    if not content or len(content) > AgentFirewall._MAX_CONTENT_CHARS:
+        return
+    file_info = res.setdefault("file", {})
+    file_info["skeleton"] = content
+    file_info["skeletonSource"] = source
+    cur_hash = AgentFirewall._file_content_hash(abs_path)
+    if cur_hash:
+        _IN_PROCESS_DELIVERED[(abs_path, "", "signature")] = (cur_hash, _EPOCH_GEN)
+    try:
+        AgentFirewall.record_cache(
+            session_id=_mcp_session_id(),
+            file_path=abs_path,
+            content=content,
+            symbol="",
+            tracker=_get_safe_tracker(),
+        )
+    except Exception:
+        pass
+
+
 def handle_tool_call(name: str, args: dict) -> dict:
     if args is None or not isinstance(args, dict):
         args = {}
@@ -2555,32 +2642,19 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                 header = f"// [TOCP Targeted Window: lines {s_line}-{e_line} for '{symbol}']\n"
                 return {"content": [{"type": "text", "text": (prefetch_block or "") + header + (content or "")}]}
 
-        # Check AST skeleton (preserves target_symbol body when symbol was given; avoids duplicate prefetch)
-        skel_path, orig_t, skel_t = Skeletonizer.get_skeleton_file(path, target_symbol=(symbol or None))
-        if skel_path and os.path.exists(skel_path):
-            with open(skel_path, "r", encoding="utf-8", errors="replace") as f:
-                content = f.read()
-            if orig_t > skel_t:
-                tracker.record_event(
-                    session_id=_mcp_session_id(),
-                    event_type="AST_SKELETON",
-                    original_tokens=orig_t,
-                    optimized_tokens=skel_t,
-                    details={"target_file": os.path.basename(path), "saved_tokens": orig_t - skel_t}
-                )
-            return {"content": [{"type": "text", "text": content}]}
-
-        # Default bounded read (avoid dumping multi-MB files raw)
-        prefetch_block, _ = DependencyPrefetcher.prefetch_for_file(path)
-        max_raw_bytes = 512 * 1024
-        if st.st_size > max_raw_bytes:
-            with open(path, "r", encoding="utf-8", errors="replace") as f:
-                content = f.read(max_raw_bytes)
-            content += f"\n// [TokenSafe: file truncated at 512KB ({st.st_size:,} bytes total). Use start_line/end_line or symbol to inspect specific sections.]\n"
-        else:
-            with open(path, "r", encoding="utf-8", errors="replace") as f:
-                content = f.read()
-        return {"content": [{"type": "text", "text": (prefetch_block or "") + content}]}
+        # AST skeleton or bounded raw, rendered by the same helper `oumv observe`
+        # uses to seed the read cache — one renderer means a pointer always refers
+        # to text the model actually received.
+        content, orig_t, skel_t, source = _default_read_text(path)
+        if source == "skeleton" and orig_t > skel_t:
+            tracker.record_event(
+                session_id=_mcp_session_id(),
+                event_type="AST_SKELETON",
+                original_tokens=orig_t,
+                optimized_tokens=skel_t,
+                details={"target_file": os.path.basename(path), "saved_tokens": orig_t - skel_t}
+            )
+        return {"content": [{"type": "text", "text": content}]}
 
     elif name == "smart_bundle":
         targets = args.get("targets")
@@ -3586,6 +3660,10 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
             if ws_err:
                 return _fallback_error("oumv_observe", ws_err)
             res = OUMVGateway.observe(level=lvl, target=tgt, runtime=rt, workspace_dir=ws, path=raw_path)
+            try:
+                _observe_seed_read_cache(res, lvl, tgt, raw_path, ws)
+            except Exception:
+                pass
             return {"content": [{"type": "text", "text": json.dumps(res, indent=2, ensure_ascii=False)}]}
         except Exception as e:
             return _fallback_error("oumv_observe", f"failed to observe OUMV runtime: {e}")
@@ -3649,7 +3727,15 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
             res = OUMVGateway.verify(target=tgt, action=act, payload=payload, runtime=rt, workspace_dir=ws, sandbox=sandbox)
             return {"content": [{"type": "text", "text": json.dumps(res, indent=2, ensure_ascii=False)}]}
         except Exception as e:
-            return _fallback_error("oumv_verify", f"failed to verify OUMV action: {e}")
+            return _fallback_error(
+                "oumv_verify",
+                f"failed to verify OUMV action: {e}",
+                hint=(
+                    "static verify answers without a live runtime (file exists, syntax, OCC version, "
+                    "symbol/route presence); if this errored, call oumv(action='verify', target=<file or route>) "
+                    "again or use oumv(action='observe', path=<file>) for the static surface."
+                ),
+            )
 
     elif name == "oumv_graph":
         try:

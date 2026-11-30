@@ -2627,6 +2627,25 @@ class GraphEngine:
         return graph
 
     @classmethod
+    def get_cached(cls, root_dir: str = ".") -> Optional[CodeGraph]:
+        """Warm instance or the on-disk index — never starts a repository crawl.
+
+        ``scoped_search`` used to deserialize the graph SQLite cache twice per
+        identifier query and never saw the instance ``oumv index``/``observe``
+        had already warmed. Returns None when no index exists for this root.
+        """
+        root_abs = os.path.abspath(root_dir)
+        with cls._instances_lock:
+            graph = cls._instances.get(root_abs)
+        if graph is not None:
+            return graph
+        try:
+            graph = CodeGraph(root_abs, use_disk_cache=True)
+        except Exception:
+            return None
+        return graph if graph.symbols else None
+
+    @classmethod
     def warm_async(cls, root_dir: str = ".") -> bool:
         """Starts one background crawl per root so the first graph tool call is warm.
 

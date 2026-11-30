@@ -104,13 +104,16 @@ class ScopedSearch:
 
     @classmethod
     def _graph_symbol_index(cls, root_dir: str):
-        """Cache-only view of the AST symbol index; never starts a repository crawl."""
+        """Cache-only view of the AST symbol index; never starts a repository crawl.
+
+        Uses the warm GraphEngine instance when one exists (``oumv index`` /
+        ``observe`` / ``status`` warm it) and the on-disk cache otherwise.
+        """
         try:
-            from src.graph_engine import CodeGraph
-            graph = CodeGraph(root_dir, use_disk_cache=True)
+            from src.graph_engine import GraphEngine
+            return GraphEngine.get_cached(root_dir)
         except Exception:
             return None
-        return graph if graph.symbols else None
 
     @classmethod
     def _symbol_matches(
@@ -120,6 +123,7 @@ class ScopedSearch:
         scope: str,
         max_results: int,
         per_file: int,
+        graph,
     ) -> Optional[List[Dict[str, Any]]]:
         """Exact declaration lookup across every indexed file.
 
@@ -128,10 +132,12 @@ class ScopedSearch:
         is why a symbol declared in `paidz-workers` answered "0 matches" while the
         graph index held it. Returns None when this is not a symbol-shaped query or
         no cache exists — the caller then falls back to the bounded disk scan.
+
+        ``graph`` is loaded once per query by the caller, so an identifier search
+        deserializes the index exactly once instead of twice.
         """
         if not re.fullmatch(r"[A-Za-z_$][\w$]{2,}", query or ""):
             return None
-        graph = cls._graph_symbol_index(root_dir)
         if graph is None:
             return None
         q = query.lower()
@@ -338,12 +344,14 @@ class ScopedSearch:
         # Symbol fast path: an identifier is a lookup, and the AST index covers every
         # file while the bounded disk walk below covers only the first 2,500.
         if not regex_mode and not case_sensitive:
-            symbol_matches = cls._symbol_matches(query, root_dir, scope, max_results, per_file)
+            # One index load per query: the symbol fast path and its coverage
+            # count used to deserialize the same graph twice.
+            graph = cls._graph_symbol_index(root_dir)
+            symbol_matches = cls._symbol_matches(query, root_dir, scope, max_results, per_file, graph=graph)
             if symbol_matches is not None:
                 hit_files = {m["file"] for m in symbol_matches}
                 indexed = 0
                 try:
-                    graph = cls._graph_symbol_index(root_dir)
                     indexed = len(set(graph.file_stats) | set(graph.file_symbols)) if graph else 0
                 except Exception:
                     indexed = 0

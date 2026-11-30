@@ -270,6 +270,28 @@ dependencies = [
 
 
 
+    def test_detect_flask_project_is_supported_manual(self):
+        with open(os.path.join(self.test_dir, "pyproject.toml"), "w", encoding="utf-8") as f:
+            f.write('[project]\nname = "flask-app"\ndependencies = ["flask>=3"]\n')
+        stack = detect_project_stack(self.test_dir)
+        self.assertTrue(stack["backend"]["oumv_supported"])
+        self.assertEqual(stack["backend"]["status"], "manual")
+        self.assertEqual(stack["backend"]["adapter"], "tokensafe-backend/python")
+        entry = next(p for p in stack["packages"] if p["framework"] == "flask")
+        self.assertTrue(entry["oumvSupported"])
+        self.assertEqual(entry["status"], "manual")
+
+    def test_detect_django_project_is_supported_manual(self):
+        with open(os.path.join(self.test_dir, "pyproject.toml"), "w", encoding="utf-8") as f:
+            f.write('[project]\nname = "django-app"\ndependencies = ["django>=5"]\n')
+        stack = detect_project_stack(self.test_dir)
+        self.assertTrue(stack["backend"]["oumv_supported"])
+        self.assertEqual(stack["backend"]["status"], "manual")
+        doc = run_doctor(self.test_dir)
+        self.assertTrue(doc["adapter_readiness"]["backend"]["supported"])
+        self.assertEqual(doc["adapter_readiness"]["backend"]["status"], "manual")
+
+
 class TestZeroTraceIntegration(unittest.TestCase):
     """The generated manifest must never appear as a git change."""
 

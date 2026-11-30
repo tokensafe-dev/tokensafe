@@ -519,6 +519,35 @@ def _write_next_app(tmp_path, version="15.4.0", src=False):
     return app
 
 
+    def test_flask_project_gets_a_manual_wsgi_recipe_and_no_write(self):
+        with open(os.path.join(self.tmp, "pyproject.toml"), "w", encoding="utf-8") as f:
+            f.write('[project]\nname = "flask-app"\ndependencies = ["flask>=3"]\n')
+        with open(os.path.join(self.tmp, "app.py"), "w", encoding="utf-8") as f:
+            f.write("from flask import Flask\napp = Flask(__name__)\n")
+
+        plan = auto_inject.plan(self.tmp)
+        action = next(a for a in plan["actions"] if a["kind"] == "python_manual_mount")
+        self.assertEqual(action["status"], "manual")
+        self.assertFalse(action["writes_repo"])
+        self.assertIn("mount_tokensafe(app)", action["snippet"])
+
+        applied = auto_inject.apply(self.tmp, include_go=False)
+        manual = next(a for a in applied["actions"] if a["kind"] == "python_manual_mount")
+        self.assertEqual(manual["status"], "manual")
+        sitecustomize = os.path.join(self.home, "pyhooks", "sitecustomize.py")
+        self.assertFalse(
+            os.path.exists(sitecustomize),
+            "a WSGI host must not get the uvicorn import hook",
+        )
+
+    def test_django_project_gets_the_application_recipe(self):
+        with open(os.path.join(self.tmp, "pyproject.toml"), "w", encoding="utf-8") as f:
+            f.write('[project]\nname = "django-app"\ndependencies = ["django>=5"]\n')
+        plan = auto_inject.plan(self.tmp)
+        action = next(a for a in plan["actions"] if a["kind"] == "python_manual_mount")
+        self.assertIn("application = mount_tokensafe(application)", action["snippet"])
+
+
 class TestNextInject(unittest.TestCase):
     """`tokensafe inject` on an App Router project: three files, owned and reversible.
 

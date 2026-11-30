@@ -866,6 +866,10 @@ def main(argv: Optional[List[str]] = None):
                     print(f"      run: {action['run']}")
                 if action.get("reason"):
                     print(f"      reason: {action['reason']}")
+                if action.get("snippet"):
+                    print("      snippet:")
+                    for line in action["snippet"].splitlines():
+                        print(f"        {line}")
             print()
 
     elif command in ("adapters", "adapter"):
