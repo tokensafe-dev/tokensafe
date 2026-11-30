@@ -228,7 +228,7 @@ class MetricsTracker:
                     user_ver = int(uv_row[0]) if uv_row else 0
                 except Exception:
                     user_ver = 0
-                if user_ver >= 4:
+                if user_ver >= 5:
                     _INITIALIZED_METRICS_DBS.add(self.db_path)
                     return
                 if user_ver >= 2:
@@ -252,8 +252,25 @@ class MetricsTracker:
                                 cursor.execute(alter_sql)
                             except sqlite3.OperationalError:
                                 pass
+                        cursor.execute("""
+                            CREATE TABLE IF NOT EXISTS usage_sessions (
+                                session_id TEXT PRIMARY KEY,
+                                updated_at TEXT NOT NULL,
+                                agent TEXT NOT NULL DEFAULT '',
+                                model TEXT NOT NULL DEFAULT '',
+                                source TEXT NOT NULL DEFAULT 'measured',
+                                llm_turns INTEGER NOT NULL DEFAULT 0,
+                                tool_calls INTEGER NOT NULL DEFAULT 0,
+                                input_tokens INTEGER NOT NULL DEFAULT 0,
+                                cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+                                output_tokens INTEGER NOT NULL DEFAULT 0,
+                                reasoning_chars INTEGER NOT NULL DEFAULT 0,
+                                visible_chars INTEGER NOT NULL DEFAULT 0,
+                                offset INTEGER NOT NULL DEFAULT 0
+                            )
+                        """)
                         try:
-                            cursor.execute("PRAGMA user_version = 4;")
+                            cursor.execute("PRAGMA user_version = 5;")
                         except sqlite3.Error:
                             pass
                         _INITIALIZED_METRICS_DBS.add(self.db_path)
@@ -339,6 +356,24 @@ class MetricsTracker:
                 cursor.execute("CREATE INDEX IF NOT EXISTS idx_events_session_id ON events(session_id)")
                 cursor.execute("CREATE INDEX IF NOT EXISTS idx_events_measurement_type ON events(measurement, event_type)")
                 cursor.execute("""
+                    CREATE TABLE IF NOT EXISTS usage_sessions (
+                        session_id TEXT PRIMARY KEY,
+                        updated_at TEXT NOT NULL,
+                        agent TEXT NOT NULL DEFAULT '',
+                        model TEXT NOT NULL DEFAULT '',
+                        source TEXT NOT NULL DEFAULT 'measured',
+                        llm_turns INTEGER NOT NULL DEFAULT 0,
+                        tool_calls INTEGER NOT NULL DEFAULT 0,
+                        input_tokens INTEGER NOT NULL DEFAULT 0,
+                        cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+                        output_tokens INTEGER NOT NULL DEFAULT 0,
+                        reasoning_chars INTEGER NOT NULL DEFAULT 0,
+                        visible_chars INTEGER NOT NULL DEFAULT 0,
+                        offset INTEGER NOT NULL DEFAULT 0
+                    )
+                """)
+                cursor.execute("CREATE INDEX IF NOT EXISTS idx_usage_updated ON usage_sessions(updated_at)")
+                cursor.execute("""
                     CREATE TABLE IF NOT EXISTS quota_daily (
                         day_key TEXT PRIMARY KEY,
                         measured_saved INTEGER NOT NULL DEFAULT 0,
@@ -357,7 +392,7 @@ class MetricsTracker:
                         GROUP BY substr(timestamp, 1, 10)
                     """, (cutoff_30,))
                 try:
-                    cursor.execute("PRAGMA user_version = 4;")
+                    cursor.execute("PRAGMA user_version = 5;")
                 except sqlite3.Error:
                     pass
             _INITIALIZED_METRICS_DBS.add(self.db_path)
@@ -800,6 +835,97 @@ class MetricsTracker:
             "total_usd_saved_approx": True,  # USD is a derived estimate (~$3.0/M Claude Sonnet baseline), never a bill
             "by_agent": self.get_by_agent(),
             "breakdown": combined_breakdown
+        }
+
+    def get_usage_session(self, session_id: str) -> Optional[Dict[str, Any]]:
+        """Returns the stored transcript-usage row for one session, if any."""
+        try:
+            with self._get_connection() as conn:
+                row = conn.cursor().execute(
+                    "SELECT * FROM usage_sessions WHERE session_id = ?", (session_id,)
+                ).fetchone()
+            return dict(row) if row else None
+        except Exception:
+            return None
+
+    def upsert_usage(
+        self,
+        session_id: str,
+        agent: str,
+        model: str,
+        source: str,
+        llm_turns: int,
+        tool_calls: int,
+        input_tokens: int,
+        cache_read_tokens: int,
+        output_tokens: int,
+        reasoning_chars: int,
+        visible_chars: int,
+        offset: int,
+    ) -> None:
+        """Upserts one session's measured transcript totals plus the byte offset."""
+        now = datetime.now().isoformat()
+        with self._get_connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO usage_sessions (
+                    session_id, updated_at, agent, model, source, llm_turns, tool_calls,
+                    input_tokens, cache_read_tokens, output_tokens, reasoning_chars,
+                    visible_chars, offset
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(session_id) DO UPDATE SET
+                    updated_at = excluded.updated_at,
+                    agent = excluded.agent,
+                    model = excluded.model,
+                    source = excluded.source,
+                    llm_turns = excluded.llm_turns,
+                    tool_calls = excluded.tool_calls,
+                    input_tokens = excluded.input_tokens,
+                    cache_read_tokens = excluded.cache_read_tokens,
+                    output_tokens = excluded.output_tokens,
+                    reasoning_chars = excluded.reasoning_chars,
+                    visible_chars = excluded.visible_chars,
+                    offset = excluded.offset
+                """,
+                (
+                    session_id, now, agent, model, source, int(llm_turns), int(tool_calls),
+                    int(input_tokens), int(cache_read_tokens), int(output_tokens),
+                    int(reasoning_chars), int(visible_chars), int(offset),
+                ),
+            )
+
+    def get_usage_summary(self) -> Dict[str, Any]:
+        """Aggregates measured output usage. Steps-only sessions never enter
+        token averages: an unknown is reported as unknown, never estimated."""
+        with self._get_connection() as conn:
+            rows = [dict(r) for r in conn.cursor().execute(
+                "SELECT * FROM usage_sessions ORDER BY output_tokens DESC"
+            ).fetchall()]
+        measured = [r for r in rows if (r.get("source") or "") == "measured"]
+
+        def total(key: str) -> int:
+            return int(sum((r.get(key) or 0) for r in measured))
+
+        output = total("output_tokens")
+        turns = total("llm_turns")
+        tools = total("tool_calls")
+        reason = total("reasoning_chars")
+        visible = total("visible_chars")
+        return {
+            "sessions": len(rows),
+            "measured_sessions": len(measured),
+            "steps_only_sessions": len(rows) - len(measured),
+            "llm_turns": turns,
+            "tool_calls": tools,
+            "input_tokens": total("input_tokens"),
+            "cache_read_tokens": total("cache_read_tokens"),
+            "output_tokens": output,
+            "output_per_call": round(output / turns, 1) if turns else 0.0,
+            "output_per_tool_call": round(output / tools, 1) if tools else 0.0,
+            "reasoning_chars": reason,
+            "visible_chars": visible,
+            "reasoning_share_pct": round(reason / (reason + visible) * 100.0, 1) if (reason + visible) else 0.0,
+            "top": rows[:5],
         }
 
     def get_monthly_saved_tokens(self, measured_only: bool = True) -> int:

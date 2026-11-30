@@ -40,18 +40,35 @@ def resolve_api_key() -> str:
         return ""
 
 
+def _usage_snapshot(payload: Optional[Dict[str, Any]]) -> Dict[str, int]:
+    """Normalizes one provider `usage` payload (reasoning tokens included
+    when the provider reports them under completion_tokens_details)."""
+    payload = payload or {}
+    details = payload.get("completion_tokens_details")
+    reasoning = int(details.get("reasoning_tokens") or 0) if isinstance(details, dict) else 0
+    return {
+        "input_tokens": int(payload.get("prompt_tokens") or 0),
+        "cache_hit_tokens": int(payload.get("prompt_cache_hit_tokens") or 0),
+        "output_tokens": int(payload.get("completion_tokens") or 0),
+        "reasoning_tokens": reasoning,
+    }
+
+
 @dataclass
 class Usage:
     input_tokens: int = 0
     cache_hit_tokens: int = 0
     output_tokens: int = 0
+    reasoning_tokens: int = 0
     calls: int = 0
 
     def add(self, payload: Dict[str, Any]) -> None:
+        snap = _usage_snapshot(payload)
         self.calls += 1
-        self.input_tokens += int(payload.get("prompt_tokens") or 0)
-        self.cache_hit_tokens += int(payload.get("prompt_cache_hit_tokens") or 0)
-        self.output_tokens += int(payload.get("completion_tokens") or 0)
+        self.input_tokens += snap["input_tokens"]
+        self.cache_hit_tokens += snap["cache_hit_tokens"]
+        self.output_tokens += snap["output_tokens"]
+        self.reasoning_tokens += snap["reasoning_tokens"]
 
     @property
     def cache_miss_tokens(self) -> int:
@@ -73,6 +90,7 @@ class Usage:
             "cache_hit_tokens": self.cache_hit_tokens,
             "cache_miss_tokens": self.cache_miss_tokens,
             "output_tokens": self.output_tokens,
+            "reasoning_tokens": self.reasoning_tokens,
             "usd": self.usd(model),
         }
 
@@ -117,6 +135,13 @@ class DeepSeekClient:
             "messages": messages,
             "temperature": self.temperature,
         }
+        # Optional A/B knob: hold output size constant across arms.
+        max_tokens = os.environ.get("TOKENSAFE_BENCH_MAX_TOKENS", "").strip()
+        if max_tokens:
+            try:
+                body["max_tokens"] = int(max_tokens)
+            except ValueError:
+                pass
         if tools:
             body["tools"] = tools
             body["tool_choice"] = "auto"
@@ -192,6 +217,7 @@ class StepRecord:
     tool_args: List[str] = field(default_factory=list)
     error_codes: List[Optional[str]] = field(default_factory=list)
     duration_ms: float = 0.0
+    usage: Dict[str, int] = field(default_factory=dict)
     oracle_passed: Optional[int] = None
     oracle_failed: List[str] = field(default_factory=list)
     note: str = ""
@@ -220,13 +246,20 @@ def run_agent(
     stop_reason = "step_limit"
 
     for index in range(1, max_steps + 1):
+        started = time.perf_counter()
         message, raw_usage = client.chat(messages, tools)
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
         usage.add(raw_usage)
 
         calls = message.get("tool_calls") or []
         messages.append(message)
 
-        record = StepRecord(index=index, tool_calls=[c["function"]["name"] for c in calls])
+        record = StepRecord(
+            index=index,
+            tool_calls=[c["function"]["name"] for c in calls],
+            duration_ms=round(elapsed_ms, 1),
+            usage=_usage_snapshot(raw_usage),
+        )
         if not calls:
             stop_reason = "agent_finished"
             steps.append(record)
@@ -290,6 +323,8 @@ def run_agent(
                 "result_chars": s.result_chars,
                 "tool_args": s.tool_args,
                 "error_codes": s.error_codes,
+                "duration_ms": s.duration_ms,
+                "usage": s.usage,
                 "oracle_passed": s.oracle_passed,
                 "oracle_failed": s.oracle_failed,
                 "note": s.note,

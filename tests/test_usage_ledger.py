@@ -1,0 +1,126 @@
+"""Incremental output-usage ledger tests (no network, no real host needed)."""
+
+import json
+import os
+import shutil
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from src.metrics import MetricsTracker
+from src.usage_ledger import update_from_transcript
+
+
+def _zcode_line(output=100, input_tokens=1000, cache=500, text="hello", reasoning="", tools=1):
+    return json.dumps(
+        {
+            "request": {"model": "deepseek-flash"},
+            "response": {
+                "model": "deepseek-flash",
+                "text": text,
+                "reasoningText": reasoning,
+                "toolCalls": [{"id": str(i)} for i in range(tools)],
+                "usage": {
+                    "inputTokens": input_tokens,
+                    "cacheReadTokens": cache,
+                    "outputTokens": output,
+                },
+            },
+        }
+    )
+
+
+def _claude_line(output=50, input_tokens=10, cache=100, text="", thinking="", tools=1):
+    return json.dumps(
+        {
+            "message": {
+                "model": "claude-sonnet",
+                "usage": {
+                    "input_tokens": input_tokens,
+                    "cache_read_input_tokens": cache,
+                    "output_tokens": output,
+                },
+                "content": [
+                    {"type": "thinking", "thinking": thinking},
+                    {"type": "text", "text": text},
+                    *[{"type": "tool_use", "id": str(i), "name": "x"} for i in range(tools)],
+                ],
+            }
+        }
+    )
+
+
+class TestUsageLedger(unittest.TestCase):
+    def setUp(self):
+        self.data_dir = tempfile.mkdtemp(prefix="tokensafe_usage_")
+        self.env = patch.dict(os.environ, {"TOKENSAFE_DATA_DIR": self.data_dir})
+        self.env.start()
+        self.path = os.path.join(self.data_dir, "transcript.jsonl")
+
+    def tearDown(self):
+        self.env.stop()
+        shutil.rmtree(self.data_dir, ignore_errors=True)
+
+    def _append(self, *lines):
+        with open(self.path, "a", encoding="utf-8") as handle:
+            for line in lines:
+                handle.write(line + "\n")
+
+    def test_zcode_incremental_no_double_count(self):
+        self._append(_zcode_line(output=100, tools=1), _zcode_line(output=200, tools=2))
+        row = update_from_transcript(self.path, "zcode", "s1")
+        self.assertIsNotNone(row)
+        self.assertEqual(row["output_tokens"], 300)
+        self.assertEqual(row["llm_turns"], 2)
+        self.assertEqual(row["tool_calls"], 3)
+
+        # Re-running with no new bytes must not add anything.
+        self.assertIsNone(update_from_transcript(self.path, "zcode", "s1"))
+        self.assertEqual(MetricsTracker().get_usage_session("s1")["output_tokens"], 300)
+        self.assertEqual(MetricsTracker().get_usage_session("s1")["llm_turns"], 2)
+
+        # Only the appended turn is counted.
+        self._append(_zcode_line(output=50, tools=0))
+        row3 = update_from_transcript(self.path, "zcode", "s1")
+        self.assertEqual(row3["output_tokens"], 350)
+        self.assertEqual(row3["llm_turns"], 3)
+        self.assertEqual(row3["tool_calls"], 3)
+
+    def test_claude_blocks_reasoning_and_tools(self):
+        self._append(_claude_line(output=50, text="abc", thinking="12345", tools=2))
+        row = update_from_transcript(self.path, "claude_code", "s2")
+        self.assertEqual(row["output_tokens"], 50)
+        self.assertEqual(row["visible_chars"], 3)
+        self.assertEqual(row["reasoning_chars"], 5)
+        self.assertEqual(row["tool_calls"], 2)
+
+    def test_unsupported_host_is_not_recorded(self):
+        self._append(_zcode_line())
+        self.assertIsNone(update_from_transcript(self.path, "antigravity", "s3"))
+        self.assertIsNone(MetricsTracker().get_usage_session("s3"))
+
+    def test_partial_tail_is_counted_once_when_completed(self):
+        with open(self.path, "w", encoding="utf-8") as handle:
+            handle.write(_zcode_line(output=100))  # complete JSON, no newline yet
+        self.assertIsNone(update_from_transcript(self.path, "zcode", "s4"))
+        with open(self.path, "a", encoding="utf-8") as handle:
+            handle.write("\n")
+        row = update_from_transcript(self.path, "zcode", "s4")
+        self.assertEqual(row["output_tokens"], 100)
+        self.assertIsNone(update_from_transcript(self.path, "zcode", "s4"))
+        self.assertEqual(MetricsTracker().get_usage_session("s4")["output_tokens"], 100)
+
+    def test_summary_reports_per_call_and_per_tool_call(self):
+        self._append(_zcode_line(output=100, tools=1), _zcode_line(output=200, tools=1))
+        update_from_transcript(self.path, "zcode", "s5")
+        summary = MetricsTracker().get_usage_summary()
+        self.assertEqual(summary["sessions"], 1)
+        self.assertEqual(summary["measured_sessions"], 1)
+        self.assertEqual(summary["output_tokens"], 300)
+        self.assertEqual(summary["output_per_call"], 150.0)
+        self.assertEqual(summary["output_per_tool_call"], 150.0)
+        self.assertEqual(summary["reasoning_share_pct"], 0.0)
+
+
+if __name__ == "__main__":
+    unittest.main()

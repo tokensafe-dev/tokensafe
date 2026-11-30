@@ -524,6 +524,20 @@ def evaluate_burn_warnings(
             ),
         })
 
+    out_tok = int(snapshot.get("last_output_tokens") or 0)
+    try:
+        out_budget = int(os.environ.get("TOKENSAFE_OUTPUT_BUDGET", "2000"))
+    except ValueError:
+        out_budget = 2000
+    if out_tok >= max(1, out_budget):
+        warnings.append({
+            "code": "output_heavy",
+            "message": (
+                f"Last turn generated {out_tok:,} output tokens (budget {out_budget:,}) — "
+                f"keep this turn terse and don't restate tool results."
+            ),
+        })
+
     if parallel >= 2:
         warnings.append({
             "code": "parallel_sessions",

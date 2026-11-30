@@ -43,6 +43,17 @@ class TestCacheStability(unittest.TestCase):
         is_stable = PromptCacheNormalizer.validate_prefix_stability(turn_1, turn_2, tools=tools)
         self.assertTrue(is_stable, "Static prefix hash should be identical despite different timestamps and savings counters.")
 
+    def test_prefix_stability_with_terse_footer(self):
+        turn_1 = [
+            {"role": "system", "content": "Rules.\n⚡ **TokenSafe**: +1.2K tokens / 3 steps | Total 107.6M tokens\n"},
+            {"role": "user", "content": "Hi"},
+        ]
+        turn_2 = [
+            {"role": "system", "content": "Rules.\n⚡ **TokenSafe**: +2.0K tokens / 4 steps | Total 107.7M tokens\n"},
+            {"role": "user", "content": "Hi"},
+        ]
+        self.assertTrue(PromptCacheNormalizer.validate_prefix_stability(turn_1, turn_2))
+
     def test_prefix_stability_breaks_on_real_rule_change(self):
         turn_1 = [
             {"role": "system", "content": "Rule A: always write tests."},

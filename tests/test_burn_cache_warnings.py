@@ -60,6 +60,23 @@ class TestCacheWarnings(unittest.TestCase):
         self.assertIn("tool_schema_bloat", codes)
         self.assertIn("parallel_sessions", codes)
 
+    def test_heavy_output_turn_fires_output_heavy(self):
+        codes = _warnings(last_output_tokens=2500)
+        self.assertIn("output_heavy", codes)
+        self.assertIn("2,500", codes["output_heavy"])
+
+    def test_light_output_turn_stays_quiet(self):
+        codes = _warnings(last_output_tokens=800)
+        self.assertNotIn("output_heavy", codes)
+
+    def test_output_budget_env_override(self):
+        os.environ["TOKENSAFE_OUTPUT_BUDGET"] = "5000"
+        try:
+            codes = _warnings(last_output_tokens=2500)
+        finally:
+            os.environ.pop("TOKENSAFE_OUTPUT_BUDGET", None)
+        self.assertNotIn("output_heavy", codes)
+
 
 class TestStreamUsageRequest(unittest.TestCase):
     def test_openai_stream_gets_include_usage(self):

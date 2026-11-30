@@ -279,13 +279,19 @@ def summarize(report: Dict[str, Any]) -> List[Dict[str, Any]]:
         key = result["arm"]
         row = rows.setdefault(
             key,
-            {"arm": key, "runs": 0, "solved": 0, "input": 0, "output": 0, "usd": 0.0, "steps": 0, "seconds": 0.0},
+            {"arm": key, "runs": 0, "solved": 0, "input": 0, "output": 0, "usd": 0.0, "steps": 0, "seconds": 0.0,
+             "calls": 0, "reasoning": 0, "output_solved": 0, "reasoning_solved": 0},
         )
         row["runs"] += 1
         row["solved"] += 1 if result.get("solved") else 0
         usage = result.get("usage") or {}
         row["input"] += int(usage.get("input_tokens") or 0)
         row["output"] += int(usage.get("output_tokens") or 0)
+        row["calls"] += int(usage.get("calls") or 0)
+        row["reasoning"] += int(usage.get("reasoning_tokens") or 0)
+        if result.get("solved"):
+            row["output_solved"] += int(usage.get("output_tokens") or 0)
+            row["reasoning_solved"] += int(usage.get("reasoning_tokens") or 0)
         row["usd"] += float(usage.get("usd") or 0.0)
         row["steps"] += len(result.get("steps") or [])
         row["seconds"] += float(result.get("wall_clock_s") or 0.0)
@@ -294,6 +300,13 @@ def summarize(report: Dict[str, Any]) -> List[Dict[str, Any]]:
         row["mean_seconds"] = round(row["seconds"] / row["runs"], 1) if row["runs"] else 0.0
         row["mean_input"] = round(row["input"] / row["runs"]) if row["runs"] else 0
         row["mean_output"] = round(row["output"] / row["runs"]) if row["runs"] else 0
+        row["output_per_call"] = round(row["output"] / row["calls"], 1) if row["calls"] else 0.0
+        row["output_per_solved"] = (
+            round(row["output_solved"] / row["solved"], 1) if row["solved"] else 0.0
+        )
+        row["reasoning_per_solved"] = (
+            round(row["reasoning_solved"] / row["solved"], 1) if row["solved"] else 0.0
+        )
     return sorted(rows.values(), key=lambda r: r["arm"])
 
 
@@ -328,13 +341,14 @@ def render_markdown(report: Dict[str, Any]) -> str:
         "",
         "## Results",
         "",
-        "| Arm | Runs | Solved | Mean steps | Mean wall clock | Mean input tokens | Mean output tokens | Cost |",
-        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| Arm | Runs | Solved | Mean steps | Mean wall clock | Mean input tokens | Mean output tokens | Output / call | Output / solved | Cost |",
+        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for row in summarize(report):
         lines.append(
             f"| `{row['arm']}` | {row['runs']} | {row['solved']}/{row['runs']} | {row['mean_steps']} | "
-            f"{row['mean_seconds']}s | {row['mean_input']:,} | {row['mean_output']:,} | ${row['usd']:.4f} |"
+            f"{row['mean_seconds']}s | {row['mean_input']:,} | {row['mean_output']:,} | "
+            f"{row['output_per_call']:,} | {row['output_per_solved']:,} | ${row['usd']:.4f} |"
         )
     if report.get("aborted"):
         lines += ["", f"> Stopped early: {report['aborted']}"]

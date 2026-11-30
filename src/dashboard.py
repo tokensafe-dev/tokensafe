@@ -146,6 +146,19 @@ class Dashboard:
                 out.append(f"  • {BOLD}{'Cold MCP tools pruned (proxy)':<34}{RESET} : {GREEN}{tp['saved']:,} floor tokens{RESET} ({tp['count']} events)")
             out.append("")
 
+        # Measured output (Stop-hook transcript ledger): provider-reported only.
+        try:
+            usage = self.tracker.get_usage_summary()
+        except Exception:
+            usage = None
+        if usage and usage.get("measured_sessions"):
+            out.append(f"{BOLD}── Measured Output (transcript ledger) ─────────────────────────────{RESET}")
+            out.append(f"  • {BOLD}{'Output tokens':<34}{RESET} : {GREEN}{usage['output_tokens']:,}{RESET} over {usage['llm_turns']:,} model calls")
+            out.append(f"  • {BOLD}{'Output / model call':<34}{RESET} : {usage['output_per_call']}")
+            out.append(f"  • {BOLD}{'Output / tool call':<34}{RESET} : {usage['output_per_tool_call']}")
+            out.append(f"  • {BOLD}{'Reasoning share':<34}{RESET} : {usage['reasoning_share_pct']}% of generated chars")
+            out.append("")
+
         # Cache stability (proxy): does history mutation erode KV-cache hits?
         try:
             cache_obs = self.tracker.get_cache_obs()
@@ -232,6 +245,19 @@ class Dashboard:
         md.append(f"| **Context Ratio** | {orig:,} raw ➔ {opt:,} optimized |")
         md.append(f"| **Net Efficiency Gain** | `{render_bar(pct)}` |")
         md.append(f"| **Estimated Value Saved** | **≈${usd:.4f} USD** (derived approximation) |\n")
+
+        try:
+            usage = self.tracker.get_usage_summary()
+        except Exception:
+            usage = None
+        if usage and usage.get("measured_sessions"):
+            md.append("\n### Measured Output (transcript ledger)\n")
+            md.append("| Metric | Value |")
+            md.append("| :--- | :--- |")
+            md.append(f"| **Output tokens** | **{usage['output_tokens']:,}** |")
+            md.append(f"| **Output / model call** | {usage['output_per_call']} |")
+            md.append(f"| **Output / tool call** | {usage['output_per_tool_call']} |")
+            md.append(f"| **Reasoning share** | {usage['reasoning_share_pct']}% |")
 
         md.append("### Source Breakdown\n")
         md.append("| Pipeline Stage | Events | Tokens Saved |")

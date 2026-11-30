@@ -115,7 +115,7 @@ class PromptCacheNormalizer:
         re.compile(r"Conversation ID:\s*[a-f0-9-]{8,36}", re.IGNORECASE),
         re.compile(r"invocationNum[\"']?\s*[:=]\s*\d+", re.IGNORECASE),
         re.compile(r"Generated locally at \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}", re.IGNORECASE),
-        re.compile(r"⚡ \*\*TokenSafe Turn Savings\*\*:.*?(?=\n|$)", re.IGNORECASE),
+        re.compile(r"⚡ \*\*TokenSafe(?: Turn Savings)?\*\*:.*?(?=\n|$)", re.IGNORECASE),
         re.compile(r"\(TokenSafe: compacted ~?\d[\d,]* prompt tokens.*?\)", re.IGNORECASE),
         re.compile(r"\[TokenSafe(?: Subagent Firewall)?: Pointer Hit .*?\]", re.IGNORECASE),
         re.compile(r"Community Edition limit reached.*?(?=\n|$)", re.IGNORECASE),

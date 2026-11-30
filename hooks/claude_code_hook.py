@@ -302,6 +302,14 @@ def handle(event: str, payload: dict, agent: str = AGENT) -> dict:
                         )
             except Exception:
                 pass
+        # Output usage ledger: incremental offset read, provider-reported only.
+        try:
+            usage_tp = str(payload.get("transcript_path") or "")
+            if usage_tp and session_id:
+                from src.usage_ledger import update_from_transcript
+                update_from_transcript(usage_tp, agent=agent, session_id=session_id)
+        except Exception:
+            pass
         return {}
 
     return {}

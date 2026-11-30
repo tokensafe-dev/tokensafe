@@ -370,6 +370,62 @@ def main(argv: Optional[List[str]] = None):
                 print(f"  Last event:          {last.get('event_type')} — {last.get('saved_tokens'):,} tokens at {last.get('timestamp')}")
             print()
 
+    elif command in ("usage", "output"):
+        # MetricsTracker is imported at module level on purpose: a function-local
+        # import would shadow it for the whole main() and break earlier branches
+        # (see the check-update note above).
+        tracker = MetricsTracker()
+        session_filter = ""
+        for a in args[1:]:
+            if a.startswith("--session="):
+                session_filter = a.split("=", 1)[1]
+        if session_filter:
+            row = tracker.get_usage_session(session_filter)
+            if "--json" in args:
+                import json as _json
+                print(_json.dumps({"source": "transcript-ledger", "session": row}, indent=2, ensure_ascii=False))
+            elif not row:
+                print(f"\n\033[33m○ No usage recorded for session {session_filter}.\033[0m\n")
+                sys.exit(0)
+            else:
+                out = int(row.get("output_tokens") or 0)
+                turns = int(row.get("llm_turns") or 0)
+                tools = int(row.get("tool_calls") or 0)
+                reason = int(row.get("reasoning_chars") or 0)
+                vis = int(row.get("visible_chars") or 0)
+                share = round(reason / (reason + vis) * 100, 1) if (reason + vis) else None
+                print("\n\033[1m\033[36m⚡ TOKENSAFE OUTPUT USAGE (measured) ⚡\033[0m\n")
+                print(f"  Session:             {row['session_id']}  ({row.get('source')})")
+                print(f"  Model:               {row.get('model') or 'unknown'}")
+                print(f"  Output tokens:       {out:,}")
+                print(f"  Model calls / tools: {turns:,} / {tools:,}")
+                print(f"  Output / call:       {round(out / turns, 1) if turns else 'unknown'}")
+                print(f"  Output / tool call:  {round(out / tools, 1) if tools else 'unknown'}")
+                print(f"  Reasoning share:     {f'{share}%' if share is not None else 'unknown'}\n")
+        else:
+            u = tracker.get_usage_summary()
+            if "--json" in args:
+                import json as _json
+                print(_json.dumps({"source": "transcript-ledger", **u}, indent=2, ensure_ascii=False))
+            else:
+                print("\n\033[1m\033[36m⚡ TOKENSAFE OUTPUT USAGE (measured) ⚡\033[0m\n")
+                print(f"  Sessions:            {u['sessions']} ({u['measured_sessions']} measured / {u['steps_only_sessions']} steps-only)")
+                if u["measured_sessions"]:
+                    print(f"  Output tokens:       {u['output_tokens']:,}")
+                    print(f"  Model calls:         {u['llm_turns']:,}")
+                    print(f"  Output / call:       {u['output_per_call']}")
+                    print(f"  Tool calls:          {u['tool_calls']:,}")
+                    print(f"  Output / tool call:  {u['output_per_tool_call']}")
+                    print(f"  Reasoning share:     {u['reasoning_share_pct']}%")
+                    top = u.get("top") or []
+                    if top:
+                        print("\n  Top sessions:")
+                        for r in top[:5]:
+                            print(f"    • {r['session_id'][:18]:<18} {int(r.get('output_tokens') or 0):>12,} output")
+                else:
+                    print("  No measured output yet — the Stop-hook ledger fills on the next session turn.")
+                print()
+
     elif command in ("stats", "dashboard"):
         tracker = MetricsTracker()
         dashboard = Dashboard(tracker)

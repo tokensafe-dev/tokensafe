@@ -84,6 +84,38 @@ class TestReportRendering(unittest.TestCase):
         self.assertIn("measured", markdown.lower())
         self.assertIn("| `baseline` | 1 | 1/1 |", markdown)
 
+    def test_output_per_solved_and_per_call_are_reported(self):
+        report = {
+            "target": "go",
+            "model": "deepseek-chat",
+            "runs": 2,
+            "budget_usd": 1.0,
+            "spent_usd": 0.01,
+            "generated_at": "2026-11-30T00:00:00Z",
+            "aborted": None,
+            "results": [
+                {
+                    "arm": "baseline", "task": "t1", "run": 1, "solved": True,
+                    "steps": [{"index": 1}],
+                    "usage": {"input_tokens": 100, "output_tokens": 20, "calls": 2,
+                              "reasoning_tokens": 10, "usd": 0.001},
+                },
+                {
+                    "arm": "baseline", "task": "t1", "run": 2, "solved": False,
+                    "steps": [{"index": 1}],
+                    "usage": {"input_tokens": 50, "output_tokens": 40, "calls": 2,
+                              "reasoning_tokens": 0, "usd": 0.001},
+                },
+            ],
+        }
+        rows = {row["arm"]: row for row in summarize(report)}
+        self.assertEqual(rows["baseline"]["output_per_call"], 15.0)
+        self.assertEqual(rows["baseline"]["output_per_solved"], 20.0)
+        self.assertEqual(rows["baseline"]["reasoning_per_solved"], 10.0)
+        markdown = render_markdown(report)
+        self.assertIn("Output / call", markdown)
+        self.assertIn("Output / solved", markdown)
+
 
 @unittest.skipUnless(shutil.which("npx") and react_target.PACKAGE.is_dir(), "node/npx or benchmark package missing")
 class TestReactTargetBreaks(unittest.TestCase):
