@@ -1,0 +1,119 @@
+"""apply_edits single-file shorthand: a top-level `path` fills edits that omit one.
+
+ZCode validates MCP tool input against the advertised inputSchema *before* it
+dispatches, so a model that wrote `{path, edits:[{hunks}]}` was rejected with
+`InputValidationError: The required parameter 'edits[0].path' is missing` and had
+to re-emit the whole payload (6 of 14 apply_edits calls in sess_ba3e8135). The
+schema now advertises the shorthand and the handler normalises it.
+"""
+import os
+import shutil
+import tempfile
+import unittest
+
+from src.mcp_server import TOOLS, handle_tool_call
+
+SOURCE = """def a():
+    return 1
+
+
+def b():
+    return 2
+"""
+
+
+class ApplyEditsShorthandTest(unittest.TestCase):
+    def setUp(self):
+        self._orig_data_dir = os.environ.get("TOKENSAFE_DATA_DIR")
+        self._orig_db_path = os.environ.get("TOKENSAFE_DB_PATH")
+        self.tmp = tempfile.mkdtemp(prefix="tokensafe_shorthand_")
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        data_dir = os.path.join(self.tmp, "_data")
+        os.makedirs(data_dir, exist_ok=True)
+        os.environ["TOKENSAFE_DATA_DIR"] = data_dir
+        os.environ["TOKENSAFE_DB_PATH"] = os.path.join(data_dir, "metrics.db")
+        self.path = os.path.join(self.tmp, "app.py")
+        with open(self.path, "w", encoding="utf-8") as handle:
+            handle.write(SOURCE)
+
+    def tearDown(self):
+        if self._orig_data_dir is None:
+            os.environ.pop("TOKENSAFE_DATA_DIR", None)
+        else:
+            os.environ["TOKENSAFE_DATA_DIR"] = self._orig_data_dir
+        if self._orig_db_path is None:
+            os.environ.pop("TOKENSAFE_DB_PATH", None)
+        else:
+            os.environ["TOKENSAFE_DB_PATH"] = self._orig_db_path
+
+    def read(self, name="app.py"):
+        with open(os.path.join(self.tmp, name), encoding="utf-8") as handle:
+            return handle.read()
+
+    def test_top_level_path_fills_every_edit_that_omits_one(self):
+        result = handle_tool_call(
+            "apply_edits",
+            {
+                "cwd": self.tmp,
+                "path": "app.py",
+                "edits": [
+                    {"hunks": [{"target": "def a():\n    return 1", "replacement": "def a():\n    return 10"}]},
+                    {"hunks": [{"target": "def b():\n    return 2", "replacement": "def b():\n    return 20"}]},
+                ],
+            },
+        )
+        text = result["content"][0]["text"]
+        self.assertNotIn("isError", result, text)
+        self.assertIn("Applied 1 file(s)", text)
+        self.assertEqual(self.read(), "def a():\n    return 10\n\n\ndef b():\n    return 20\n")
+
+    def test_explicit_per_edit_path_wins_over_the_shorthand(self):
+        with open(os.path.join(self.tmp, "other.py"), "w", encoding="utf-8") as handle:
+            handle.write(SOURCE)
+        result = handle_tool_call(
+            "apply_edits",
+            {
+                "cwd": self.tmp,
+                "path": "app.py",
+                "edits": [
+                    {"hunks": [{"target": "def a():\n    return 1", "replacement": "def a():\n    return 11"}]},
+                    {
+                        "path": "other.py",
+                        "hunks": [{"target": "def b():\n    return 2", "replacement": "def b():\n    return 22"}],
+                    },
+                ],
+            },
+        )
+        text = result["content"][0]["text"]
+        self.assertNotIn("isError", result, text)
+        self.assertIn("Applied 2 file(s)", text)
+        self.assertIn("return 11", self.read())
+        self.assertIn("return 22", self.read("other.py"))
+
+    def test_missing_path_everywhere_gets_a_named_error(self):
+        result = handle_tool_call(
+            "apply_edits",
+            {
+                "cwd": self.tmp,
+                "edits": [{"hunks": [{"target": "def a():\n    return 1", "replacement": "def a():\n    return 9"}]}],
+            },
+        )
+        text = result["content"][0]["text"]
+        self.assertTrue(result.get("isError"), text)
+        self.assertIn("edits[0].path is required", text)
+        self.assertEqual(self.read(), SOURCE)
+
+    def test_schema_advertises_the_shorthand(self):
+        tool = next(tool for tool in TOOLS if tool["name"] == "apply_edits")
+        props = tool["inputSchema"]["properties"]
+        self.assertIn("path", props)
+        self.assertIn("shorthand", props["path"]["description"])
+        self.assertIn("edits=[{path, hunks:[{target, replacement}]}]", tool["description"])
+        # The host must accept an edit object without `path` (the shorthand fills it);
+        # a truly missing path is rejected by the handler with a named error.
+        self.assertNotIn("required", props["edits"]["items"])
+        self.assertEqual(props["edits"]["items"]["properties"]["hunks"]["items"]["required"], ["target", "replacement"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -815,7 +815,8 @@ TOOLS = [{'name': 'smart_read_file',
  {'name': 'apply_edits',
   'annotations': {'readOnlyHint': False, 'destructiveHint': False},
   'description': 'Multi-hunk editor (up to 50 files) with optional inline verify: the edit and its verdict '
-                 'come back in one call.',
+                 'come back in one call. Shape: edits=[{path, hunks:[{target, replacement}]}]; a '
+                 'top-level path fills edits that omit one (single-file shorthand).',
   'inputSchema': {'type': 'object',
                   'properties': {'edits': {'type': 'array',
                                            'maxItems': 50,
@@ -832,7 +833,10 @@ TOOLS = [{'name': 'smart_read_file',
                                                                                                        'replace_all': {'type': 'boolean'}},
                                                                                         'required': ['target',
                                                                                                      'replacement']}}},
-                                                     'required': ['path']}},
+                                                     }},
+                                 'path': {'type': 'string',
+                                          'description': 'Single-file shorthand: fills the path of every edit '
+                                                         'that omits one'},
                                  'dry_run': {'type': 'boolean'},
                                  'best_effort': {'type': 'boolean'},
                                  'cwd': {'type': 'string',
@@ -3914,6 +3918,22 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
             edits = args.get("edits")
             if not edits:
                 return _fallback_error("apply_edits", "missing required 'edits' list")
+            # Single-file shorthand: a top-level `path` fills every edit that omits one.
+            # ZCode validates tool input against this schema before dispatch, so rejecting
+            # {path, edits:[{hunks}]} costs a whole round trip and the model re-emits the
+            # payload (6 of 14 calls in sess_ba3e8135).
+            shorthand_path = args.get("path")
+            if shorthand_path and isinstance(edits, list):
+                for edit in edits:
+                    if isinstance(edit, dict) and not edit.get("path"):
+                        edit["path"] = shorthand_path
+            if isinstance(edits, list):
+                for index, edit in enumerate(edits):
+                    if not (isinstance(edit, dict) and str(edit.get("path") or "").strip()):
+                        return _fallback_error(
+                            "apply_edits",
+                            f"edits[{index}].path is required (or pass a top-level path)",
+                        )
             best_effort = bool(args.get("best_effort", False))
             dry_run = bool(args.get("dry_run", False))
             verify = args.get("verify")
