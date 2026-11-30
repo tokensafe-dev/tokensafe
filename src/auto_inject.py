@@ -267,11 +267,21 @@ def _config_state_path(workspace: str) -> str:
 def _write_config_state(workspace: str, path: str, created: bool) -> None:
     state_path = _config_state_path(workspace)
     os.makedirs(os.path.dirname(state_path), exist_ok=True)
-    payload = {
-        "path": path,
-        "created": bool(created),
-        "sha": _sha256_file(path) if created and path and os.path.isfile(path) else None,
-    }
+    previous: Dict[str, Any] = {}
+    if os.path.isfile(state_path):
+        try:
+            with open(state_path, "r", encoding="utf-8") as handle:
+                previous = json.load(handle)
+        except Exception:
+            previous = {}
+    owned = bool(created)
+    sha = _sha256_file(path) if created and path and os.path.isfile(path) else None
+    # A second `inject` sees the file it created and would otherwise record
+    # `created: false`, leaving the config behind after --revert.
+    if not owned and previous.get("created") and previous.get("path") == path:
+        owned = True
+        sha = previous.get("sha") or (_sha256_file(path) if path and os.path.isfile(path) else None)
+    payload = {"path": path, "created": owned, "sha": sha}
     with open(state_path, "w", encoding="utf-8") as handle:
         json.dump(payload, handle, indent=2)
 
@@ -605,11 +615,6 @@ def apply_go_patch(workspace: str, dry_run: bool = False, root: str = ".") -> Di
             "snippet": _GO_MANUAL_SNIPPET,
         }
 
-    if not dry_run:
-        dep_error = _ensure_go_dependency(root_dir)
-        if dep_error:
-            return {"status": "skipped", "reason": dep_error}
-
     with open(path, "r", encoding="utf-8") as f:
         original = f.read()
 
@@ -661,7 +666,7 @@ def apply_go_patch(workspace: str, dry_run: bool = False, root: str = ".") -> Di
     backup_path = _backup_path(workspace, path)
     os.makedirs(os.path.dirname(backup_path), exist_ok=True)
     shutil.copy2(path, backup_path)
-    module_backups: List[Dict[str, str]] = []
+    module_backups: List[Dict[str, Any]] = []
     for mod_file in ("go.mod", "go.sum"):
         src = os.path.join(root_dir, mod_file)
         if os.path.isfile(src):
@@ -672,7 +677,24 @@ def apply_go_patch(workspace: str, dry_run: bool = False, root: str = ".") -> Di
                 "path": src,
                 "backup": dst,
                 "before_sha": _sha256_file(src),
+                "created": False,
             })
+        else:
+            # `go get` may create go.sum; revert must remove it, not leave it.
+            module_backups.append({"path": src, "backup": None, "before_sha": None, "created": True})
+
+    # The dependency must be added *after* the backups: `go get` rewrites
+    # go.mod/go.sum, and a backup taken afterwards would restore the dependency
+    # instead of the pre-inject bytes.
+    dep_error = _ensure_go_dependency(root_dir)
+    if dep_error:
+        if os.path.isfile(backup_path):
+            os.unlink(backup_path)
+        for module in module_backups:
+            backup = module.get("backup")
+            if backup and os.path.isfile(backup):
+                os.unlink(backup)
+        return {"status": "skipped", "reason": dep_error}
 
     with open(path, "w", encoding="utf-8") as f:
         f.write(patched)
@@ -682,7 +704,11 @@ def apply_go_patch(workspace: str, dry_run: bool = False, root: str = ".") -> Di
     if not build_ok:
         shutil.copy2(backup_path, path)
         for module in module_backups:
-            shutil.copy2(module["backup"], module["path"])
+            if module.get("created"):
+                if os.path.isfile(module["path"]):
+                    os.remove(module["path"])
+            elif module.get("backup"):
+                shutil.copy2(module["backup"], module["path"])
         first_error = next((line for line in build_output.splitlines() if line.strip()), "")
         return {
             "status": "reverted",
@@ -692,7 +718,8 @@ def apply_go_patch(workspace: str, dry_run: bool = False, root: str = ".") -> Di
         }
 
     for module in module_backups:
-        module["after_sha"] = _sha256_file(module["path"])
+        if os.path.isfile(module["path"]):
+            module["after_sha"] = _sha256_file(module["path"])
     _write_manifest(workspace, "go", {
         "kind": "go",
         "app": root,
@@ -746,6 +773,16 @@ def revert_go_patch(
     for module in manifest.get("modules") or []:
         path, module_backup = module.get("path"), module.get("backup")
         after = module.get("after_sha")
+        if module.get("created"):
+            if not path or not os.path.isfile(path):
+                modules.append({"path": path or "?", "status": "absent"})
+                continue
+            if after and _sha256_file(path) != after:
+                modules.append({"path": os.path.relpath(path, workspace), "status": "modules_modified"})
+                continue
+            os.remove(path)
+            modules.append({"path": os.path.relpath(path, workspace), "status": "removed"})
+            continue
         if not (path and module_backup and os.path.isfile(module_backup)):
             modules.append({"path": path or "?", "status": "backup-missing"})
             continue
@@ -1979,6 +2016,7 @@ def ensure_sidecar(kind: str) -> Tuple[Optional[str], str]:
         os.path.join(here, "..", "tokensafe-backend"),
     ]
     local_mismatch = None
+    explicit_mismatch = None
     for repo in repo_candidates:
         candidate = os.path.join(os.path.abspath(repo), rel_source)
         if not os.path.isfile(candidate):
@@ -1986,10 +2024,12 @@ def ensure_sidecar(kind: str) -> Tuple[Optional[str], str]:
         if _sha256_file(candidate) == expected_sha:
             return adopt(candidate, f"cached from local checkout matching {_SIDECAR_RELEASE_TAG}")
         local_mismatch = candidate
+        if explicit_repo and os.path.abspath(repo) == os.path.abspath(env_repo):
+            explicit_mismatch = candidate
 
     def explicit_unpinned(note: str) -> Tuple[Optional[str], str]:
-        if explicit_repo and local_mismatch:
-            return adopt(local_mismatch, f"unpinned (OUMV_BACKEND_REPO): {local_mismatch}")
+        if explicit_repo and explicit_mismatch:
+            return adopt(explicit_mismatch, f"unpinned (OUMV_BACKEND_REPO): {explicit_mismatch}")
         return None, note
 
     if os.environ.get("TOKENSAFE_SIDECAR_OFFLINE") == "1":

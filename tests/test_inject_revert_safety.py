@@ -165,6 +165,26 @@ class GoRevertTest(InjectSafetyBase):
         self.assertEqual(self.read("go.mod", binary=True), before_mod)
         self.assertEqual(self.read("go.sum", binary=True), before_sum)
 
+    def test_generated_go_sum_is_removed(self):
+        self.write("go.mod", GO_MOD)
+        self.write("main.go", GO_GIN_MAIN)
+
+        def create_sum(workspace):
+            with open(os.path.join(workspace, "go.sum"), "w", encoding="utf-8") as handle:
+                handle.write("github.com/gin-gonic/gin v1.10.0 h1:generated\n")
+            return None
+
+        with patch.object(auto_inject, "_ensure_go_dependency", side_effect=create_sum), \
+             patch.object(auto_inject, "_go_tidy", return_value=(True, "")), \
+             patch.object(auto_inject, "_go_build", return_value=(True, "")):
+            auto_inject.apply_go_patch(self.ws)
+        self.assertTrue(os.path.isfile(os.path.join(self.ws, "go.sum")))
+
+        result = auto_inject.revert_go_patch(self.ws)
+        statuses = {item["status"] for item in result["modules"]}
+        self.assertIn("removed", statuses)
+        self.assertFalse(os.path.isfile(os.path.join(self.ws, "go.sum")))
+
     def test_modified_go_mod_is_left_alone(self):
         self.write("go.mod", GO_MOD)
         self.write("main.go", GO_GIN_MAIN)
@@ -292,6 +312,14 @@ class ConfigRevertTest(InjectSafetyBase):
         self.assertTrue(applied["config"]["created"])
         self.assertTrue(os.path.isfile(os.path.join(self.ws, ".tokensafe", "oumv.json")))
 
+        reverted = auto_inject.revert(self.ws)
+        self.assertEqual(reverted["config"]["status"], "removed")
+        self.assertFalse(os.path.isfile(os.path.join(self.ws, ".tokensafe", "oumv.json")))
+
+    def test_reapplying_keeps_config_ownership(self):
+        _write_express(self.ws)
+        auto_inject.apply(self.ws)
+        auto_inject.apply(self.ws)  # the second run sees an existing config
         reverted = auto_inject.revert(self.ws)
         self.assertEqual(reverted["config"]["status"], "removed")
         self.assertFalse(os.path.isfile(os.path.join(self.ws, ".tokensafe", "oumv.json")))
