@@ -372,8 +372,8 @@ def build_workspace_brief(
         return ""
 
     try:
-        from src.retrofit import detect_project_stack
-        stack = detect_project_stack(workspace)
+        from src.retrofit import detect_project_stack_cached
+        stack = detect_project_stack_cached(workspace)
     except Exception:
         return ""
 
@@ -419,10 +419,21 @@ def build_workspace_brief(
                if mutate else "disabled by .tokensafe/oumv.json (permissions.mutate=false)"),
         ))
 
+    # Machine-local project memory: decisions, known-good commands, notes.
+    # One line, capped, and only when memory actually exists.
+    try:
+        from src.project_memory import memory_summary
+
+        memory_line = memory_summary(workspace, max_chars=300)
+        if memory_line:
+            entries.append((5, "- " + memory_line))
+    except Exception:
+        pass
+
     if include_live:
         try:
             from src.oumv_gateway import OUMVGateway
-            status = OUMVGateway.status(workspace_dir=workspace)
+            status = OUMVGateway.status(workspace_dir=workspace, warm_graph=False)
             live = []
             for profile in ("frontend", "backend"):
                 item = status.get(profile) or {}

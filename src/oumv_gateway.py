@@ -16,6 +16,7 @@ import urllib.parse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Dict, Any, Optional, Tuple, List
 from src.paths import get_active_workspace
+from src.win_paths import is_within
 
 
 class OUMVRpcError(RuntimeError):
@@ -621,7 +622,7 @@ class OUMVGateway:
 
     # 1. Tool: oumv_status
     @classmethod
-    def status(cls, workspace_dir: Optional[str] = None) -> Dict[str, Any]:
+    def status(cls, workspace_dir: Optional[str] = None, warm_graph: bool = True) -> Dict[str, Any]:
         cls.mark_oumv_used(workspace_dir)
         ws = workspace_dir or get_active_workspace() or os.getcwd()
         cls.scan(workspace_dir=ws)
@@ -633,8 +634,8 @@ class OUMVGateway:
         # Out-of-the-box stack detection
         stack_info = {}
         try:
-            from src.retrofit import detect_project_stack
-            stack_info = detect_project_stack(ws)
+            from src.retrofit import detect_project_stack_cached
+            stack_info = detect_project_stack_cached(ws)
         except Exception:
             pass
 
@@ -678,13 +679,15 @@ class OUMVGateway:
         if recorded_stale:
             result["staleRuntimes"] = result.get("staleRuntimes", []) + recorded_stale
         # A cold AST crawl costs ~15 s on a large monorepo. Start it now, in the
-        # background: the first repo_map/observe/mutate call then finds it warm
-        # instead of spending the whole tool budget waiting for it.
-        try:
-            from src.graph_engine import GraphEngine
-            GraphEngine.warm_async(ws)
-        except Exception:
-            pass
+        # background, so the first repo_map/observe/mutate call finds it warm.
+        # Short-lived hooks pass warm_graph=False: the interpreter waits for the
+        # crawl thread at exit, so warming there costs the same seconds.
+        if warm_graph:
+            try:
+                from src.graph_engine import GraphEngine
+                GraphEngine.warm_async(ws)
+            except Exception:
+                pass
         return result
 
     @staticmethod
@@ -1126,8 +1129,9 @@ class OUMVGateway:
             # Out-of-the-box direct fallback when live dev-servers are offline
             if replacement is not None:
                 abs_path = os.path.normpath(os.path.join(ws, path))
-                # Validate workspace boundary
-                if not abs_path.startswith(os.path.abspath(ws)):
+                # Real-path containment: a raw prefix test accepts sibling
+                # directories whose names share a prefix (`app` vs `application`).
+                if not is_within(ws, abs_path):
                     raise RuntimeError(f"[OUMV SECURITY_VIOLATION: -32003] Path traversal blocked: {path}")
 
                 import hashlib
@@ -1605,7 +1609,7 @@ class OUMVGateway:
                     offline["detail"] = "offline preview requires 'replacement' (whole-file content)"
                     return offline
                 abs_path = os.path.normpath(os.path.join(ws, path))
-                if not abs_path.startswith(os.path.abspath(ws)):
+                if not is_within(ws, abs_path):
                     return {"mode": "OFFLINE_FULL_FILE_PREVIEW", "error": "SECURITY_VIOLATION", "detail": f"Path traversal blocked: {path}"}
                 current = ""
                 if os.path.isfile(abs_path):

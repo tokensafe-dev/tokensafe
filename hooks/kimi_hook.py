@@ -214,7 +214,8 @@ def handle(event: str, payload: dict) -> dict:
 
 def main():
     try:
-        raw = sys.stdin.read()
+        from src.stdio_io import read_stdin_text
+        raw = read_stdin_text()
         payload = json.loads(raw) if raw.strip() else {}
         if not isinstance(payload, dict):
             payload = {}

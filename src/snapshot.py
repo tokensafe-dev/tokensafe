@@ -65,6 +65,22 @@ def _is_system_or_home_root(p: str) -> bool:
     return False
 
 
+def _decode_git_path(path: str) -> str:
+    """Decodes git's C-style quoting (non-ASCII paths arrive as octal escapes)."""
+    if len(path) < 2 or not (path.startswith('"') and path.endswith('"')):
+        return path
+    body = path[1:-1]
+    if "\\" not in body:
+        return body
+    try:
+        import codecs
+
+        raw = codecs.escape_decode(body.encode("utf-8"))[0]
+        return raw.decode("utf-8", "replace")
+    except Exception:
+        return body
+
+
 def _parse_porcelain_paths(status_raw: str, limit: int = 6) -> List[str]:
     """Extracts display paths from `git status --porcelain=v1` output.
 
@@ -79,7 +95,7 @@ def _parse_porcelain_paths(status_raw: str, limit: int = 6) -> List[str]:
         if " -> " in path:  # renames: "R  old -> new"
             path = path.split(" -> ", 1)[1]
         if len(path) >= 2 and path.startswith('"') and path.endswith('"'):
-            path = path[1:-1]
+            path = _decode_git_path(path)
         paths.append(path)
     return paths
 

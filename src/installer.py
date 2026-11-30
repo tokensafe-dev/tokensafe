@@ -17,6 +17,7 @@ import hashlib
 import shutil
 import re
 import shlex
+from src.win_paths import quote_hook_command
 import signal
 import subprocess
 import time
@@ -351,9 +352,14 @@ class AgentInstaller:
 
     @staticmethod
     def _tokensafe_hook_command(script_name: str) -> str:
-        """Shell command string for a bundled hook adapter (space-safe)."""
+        """Shell command string for a bundled hook adapter (platform-quoted).
+
+        ``shlex.quote`` single-quotes any path with a space; cmd.exe does not
+        treat ``'`` as quoting, so a Windows profile like ``C:\\Users\\Oleg
+        Savelev`` registered a hook that could never start.
+        """
         script = os.path.join(PROJECT_ROOT, "hooks", script_name)
-        return f"{shlex.quote(PYTHON_BIN)} {shlex.quote(script)}"
+        return quote_hook_command([PYTHON_BIN, script])
 
     @staticmethod
     def _load_json_with_backup(config_file: str) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
@@ -1406,13 +1412,17 @@ WantedBy=default.target
             # Once the plugin declares its own mcp_config.json (loaded by
             # Antigravity together with the plugin), a leftover user-level
             # tokensafe entry would register the MCP server twice. Migrate it
-            # away — Unix only, the plugin-root sh shim is not cmd-compatible.
+            # away — but only when the plugin manifest can actually start the
+            # server. On Windows that means rewriting `sh -c` / `python3` first.
+            plugin_ready = cls._rewrite_plugin_manifests(target) if os.name == "nt" else True
             migrated = False
-            if os.name != "nt" and os.path.isfile(os.path.join(PROJECT_ROOT, "mcp_config.json")):
+            if (os.name != "nt" or plugin_ready) and os.path.isfile(os.path.join(PROJECT_ROOT, "mcp_config.json")):
                 migrated = cls._remove_user_level_tokensafe_mcp()
             msg = f"Symlinked plugin into {target}"
             if migrated:
                 msg += "; migrated user-level MCP entry to the plugin-declared server"
+            if os.name == "nt" and not plugin_ready:
+                msg += "; kept the user-level MCP entry (the plugin copy could not be rewritten)"
             return True, msg
 
         elif info["type"] == "cursor_env":
@@ -1911,6 +1921,56 @@ WantedBy=default.target
             except Exception:
                 continue
         return removed
+
+    @classmethod
+    def _rewrite_plugin_manifests(cls, plugin_dir: str) -> bool:
+        """Windows: make the plugin-declared MCP server and hooks startable.
+
+        The repo manifests assume a POSIX shell (`sh -c ...`) and a `python3`
+        executable; cmd.exe has neither. A symlinked plugin points back at the
+        repository and is never rewritten (the caller keeps the user-level MCP
+        entry in that case). Returns True when the MCP manifest was rewritten.
+        """
+        if os.name != "nt" or os.path.islink(plugin_dir):
+            return False
+        rewrote_mcp = False
+        mcp_path = os.path.join(plugin_dir, "mcp_config.json")
+        try:
+            with open(mcp_path, "r", encoding="utf-8") as handle:
+                mcp_data = json.load(handle)
+            server = ((mcp_data.get("mcpServers") or {}).get("tokensafe") or {})
+            if isinstance(server, dict) and server.get("command") == "sh":
+                server["command"] = PYTHON_BIN
+                server["args"] = [MCP_SERVER_PATH]
+                cls._write_file_safely(mcp_path, json.dumps(mcp_data, indent=2) + "\n")
+                rewrote_mcp = True
+        except Exception:
+            rewrote_mcp = False
+
+        def _fix_commands(node):
+            if isinstance(node, dict):
+                command = node.get("command")
+                if isinstance(command, str) and command.split()[0:1] in (["python3"], ["python"]):
+                    rest = command.split(None, 1)[1:] or [""]
+                    node["command"] = quote_hook_command([PYTHON_BIN, *rest])
+                for value in node.values():
+                    _fix_commands(value)
+            elif isinstance(node, list):
+                for value in node:
+                    _fix_commands(value)
+
+        for name in ("hooks.json", "kimi.plugin.json"):
+            path = os.path.join(plugin_dir, name)
+            if not os.path.isfile(path):
+                continue
+            try:
+                with open(path, "r", encoding="utf-8") as handle:
+                    manifest = json.load(handle)
+                _fix_commands(manifest)
+                cls._write_file_safely(path, json.dumps(manifest, indent=2) + "\n")
+            except Exception:
+                continue
+        return rewrote_mcp
 
     @classmethod
     def _symlink_dir(cls, source_path: str, target_path: str):

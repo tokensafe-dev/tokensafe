@@ -21,7 +21,6 @@ PROJECT_ROOT = os.path.dirname(HOOK_DIR)
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
-from src.agent import context as kernel
 from src.adapter_core import TOKENSAFE_DIRECTIVES as PROTOCOL_DIRECTIVES, resolve_event_model
 from src.license_manager import LicenseManager
 from src.metrics import MetricsTracker
@@ -100,6 +99,7 @@ def _handle(payload: dict) -> dict:
                 }
             })
     elif last_user_input and len(last_user_input.strip()) >= 5 and not _proxy_is_active():
+        from src.agent import context as kernel
         compaction = kernel.compact_prompt(last_user_input)
         saved_tokens = compaction["saved_tokens"]
         reduction_pct = compaction["reduction_pct"]
@@ -158,6 +158,7 @@ def _handle(payload: dict) -> dict:
     fresh_fold = False
     orig_hist_tokens = 0
     if not is_quota_exceeded and invocation_num >= 3 and transcript_path:
+        from src.agent import context as kernel
         folded_text, orig_hist_tokens, folded_tokens, stats = kernel.fold_history(
             transcript_path, invocation_num
         )
@@ -335,7 +336,8 @@ def _handle(payload: dict) -> dict:
 
 def main():
     try:
-        raw_input = sys.stdin.read()
+        from src.stdio_io import read_stdin_text
+        raw_input = read_stdin_text()
         if not raw_input.strip():
             print(json.dumps({}))
             return

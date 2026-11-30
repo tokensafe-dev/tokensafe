@@ -64,7 +64,12 @@ def handle(event: str, payload: dict, agent: str = AGENT) -> dict:
             start_cwd = str(payload.get("cwd") or os.getcwd())
             if is_project_root(start_cwd):
                 from src.graph_engine import GraphEngine
-                banner = GraphEngine.get_instance(start_cwd).format_topology_banner()
+                # A warm index answers without a rescan; only a repo that has
+                # never been indexed pays the one-time crawl (the banner is the product).
+                graph = GraphEngine.get_cached(start_cwd)
+                if graph is None:
+                    graph = GraphEngine.get_instance(start_cwd)
+                banner = graph.format_topology_banner()
                 if banner:
                     extra = (
                         f"{extra}\n\n{banner}\n"
@@ -304,7 +309,8 @@ def handle(event: str, payload: dict, agent: str = AGENT) -> dict:
 
 def main():
     try:
-        raw = sys.stdin.read()
+        from src.stdio_io import read_stdin_text
+        raw = read_stdin_text()
         payload = json.loads(raw) if raw.strip() else {}
         if not isinstance(payload, dict):
             payload = {}

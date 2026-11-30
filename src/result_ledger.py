@@ -78,6 +78,46 @@ def _archive_result(text: str, sha: str) -> Optional[str]:
         return None
 
 
+def prune_archives(max_files: int = 2000, max_age_days: float = 30.0) -> int:
+    """Bounds ``data/tool_ledger`` archives and returns the removed count.
+
+    Archived tool results had no cleanup path at all; the ledger only ever
+    grew. Called by ``tokensafe oumv doctor --prune``.
+    """
+    import time
+
+    try:
+        from src.paths import resolve_data_dir
+
+        archive_dir = os.path.join(resolve_data_dir(), ARCHIVE_DIRNAME)
+        names = os.listdir(archive_dir)
+    except OSError:
+        return 0
+    now = time.time()
+    entries = []
+    for name in names:
+        if not name.endswith(".json"):
+            continue
+        path = os.path.join(archive_dir, name)
+        try:
+            entries.append((os.stat(path).st_mtime, path))
+        except OSError:
+            continue
+    entries.sort(reverse=True)
+    removed = 0
+    for idx, (mtime, path) in enumerate(entries):
+        too_old = (now - mtime) > max_age_days * 86400
+        over_cap = idx >= max_files
+        if not (too_old or over_cap):
+            continue
+        try:
+            os.remove(path)
+            removed += 1
+        except OSError:
+            pass
+    return removed
+
+
 def _head_tail(text: str, head: int = HEAD_LINES, tail: int = TAIL_LINES) -> str:
     lines = text.splitlines()
     if len(lines) <= head + tail + 2:

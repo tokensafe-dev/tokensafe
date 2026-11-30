@@ -57,7 +57,13 @@ jobs:
           python -m unittest tests.test_tokenizer tests.test_compactor
           tests.test_slicer tests.test_slicer_properties tests.test_docs_truth
           tests.test_retrofit tests.test_oumv_offline_verify tests.test_oumv_routing_brief
-          tests.test_workspace_roots
+          tests.test_workspace_roots tests.test_paths_windows tests.test_installer_hosts
+          tests.test_oumv_containment tests.test_project_memory
+      - name: Run the stdio UTF-8 suite without the UTF-8 environment override
+        env:
+          PYTHONUTF8: "0"
+          PYTHONIOENCODING: cp1252
+        run: python -m unittest tests.test_stdio_utf8
 
   # Coverage is a ratchet, not a target: the floors below are the measured
   # values on the commit that introduced the gate, so they can only go up.
@@ -126,6 +132,9 @@ jobs:
       - name: Measure hook p95
         env:
           TOKENSAFE_HOOK_P95_BUDGET_MS: "600"
+          TOKENSAFE_STOP_P95_BUDGET_MS: "900"
+          TOKENSAFE_SESSION_START_P95_BUDGET_MS: "2000"
+          TOKENSAFE_CC_HOOK_P95_BUDGET_MS: "1800"
         run: python scripts/bench_hooks.py
 
   # The managed CPython provisioner was only ever exercised on darwin-arm64 when

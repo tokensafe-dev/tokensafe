@@ -18,6 +18,9 @@ import threading
 from typing import Dict, Any, Optional, List, Tuple
 
 from src.stash import stash_block
+from src.stdio_io import ensure_utf8_stdio
+
+ensure_utf8_stdio()
 
 MAX_UNFOLDED_CHARS = 1500
 MAX_UNFOLDED_LINES = 35

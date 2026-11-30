@@ -858,12 +858,26 @@ TOOLS = [{'name': 'smart_read_file',
  {'name': 'session_context',
   'annotations': {'readOnlyHint': False},
   'description': "Context hygiene: 'budget' (score S-F), 'compact' (fold transcript), 'prune' (drop "
-                 "superseded reads), 'mistakes', 'metrics'.",
+                 "superseded reads), 'mistakes', 'metrics', 'remember' (store a decision/note/preference), "
+                 "'recall' (read project memory), 'forget' (remove one entry by id).",
   'inputSchema': {'type': 'object',
                   'properties': {'action': {'type': 'string',
-                                            'enum': ['budget', 'compact', 'prune', 'mistakes', 'metrics']},
+                                            'enum': ['budget', 'compact', 'prune', 'mistakes', 'metrics',
+                                                     'remember', 'recall', 'forget']},
                                  'model': {'type': 'string'},
-                                 'transcript_path': {'type': 'string'}}}},
+                                 'transcript_path': {'type': 'string'},
+                                 'kind': {'type': 'string',
+                                          'enum': ['decision', 'note', 'preference'],
+                                          'description': 'remember: what kind of memory to store'},
+                                 'text': {'type': 'string',
+                                          'description': 'remember: the memory text (preferences as key=value)'},
+                                 'files': {'type': 'array',
+                                           'items': {'type': 'string'},
+                                           'description': 'remember: files this decision touches'},
+                                 'id': {'type': 'string', 'description': 'forget: entry id'},
+                                 'query': {'type': 'string', 'description': 'recall: optional filter'},
+                                 'limit': {'type': 'integer'},
+                                 'workspace_dir': {'type': 'string'}}}},
  {'name': 'oumv',
   'annotations': {'readOnlyHint': False},
   'description': "Call this FIRST on an OUMV-supported stack: status/brief/observe before grep or full-file "
@@ -1180,7 +1194,9 @@ def _shared_batch_root(paths: List[str], real_cwd: str) -> Optional[str]:
         return None
     if os.path.isfile(shared):
         shared = os.path.dirname(shared)
-    if not shared or shared == os.path.abspath(os.sep) or not os.path.isdir(shared):
+    from src.win_paths import is_system_root
+
+    if not shared or is_system_root(shared) or not os.path.isdir(shared):
         return None
 
     def _swallows_cwd(candidate: str) -> bool:
@@ -1835,6 +1851,24 @@ def _render_endpoint_slice(
     try:
         graph = GraphEngine.get_instance(root)
         files = list(graph.file_stats.keys())
+        # Routes are already extracted into the graph; use them as file hints so
+        # the endpoint slice does not re-parse every candidate in the repo.
+        hints = []
+        for rel_hint, eps in getattr(graph, "file_endpoints", {}).items():
+            for ep in eps:
+                ep_route = str(ep[0] or "")
+                if ep_route and (ep_route == route or ep_route.endswith(route) or route.endswith(ep_route)):
+                    hints.append(rel_hint)
+                    break
+        if hints:
+            seen_hints = set()
+            ordered = []
+            for rel_hint in hints + [f for f in files if f not in hints]:
+                if rel_hint in seen_hints:
+                    continue
+                seen_hints.add(rel_hint)
+                ordered.append(rel_hint)
+            files = ordered
     except Exception:
         files = None
     prefer_rel = ""
@@ -2019,6 +2053,59 @@ def _observe_seed_read_cache(res, level, target, path_arg, workspace_dir) -> Non
         pass
 
 
+def _brief_seed_read_cache(res, workspace_dir) -> None:
+    """Seeds the read cache with the exact skeleton a later read returns.
+
+    ``oumv brief`` already delivered a skeleton. Seeding ``_default_read_text``
+    (the read path's own renderer) instead of brief's graph-guided variant keeps
+    a later pointer honest: it promises the same payload, not a similar one.
+    """
+    if not isinstance(res, dict) or not res.get("targetResolved"):
+        return
+    rel = str(res.get("target") or "").strip()
+    if not rel:
+        return
+    synthetic = {"targetKind": "file", "targetResolved": True, "file": {"path": rel}}
+    _observe_seed_read_cache(synthetic, "L1", rel, None, workspace_dir)
+
+
+def _project_memory_action(action: str, args: dict) -> dict:
+    """`session_context(remember|recall|forget)` — project memory without a new tool.
+
+    Memory is machine-local (``~/.tokensafe/data/projects/<hash>/memory.json``),
+    so it survives sessions and can never leak into a public repository.
+    """
+    from src.project_memory import ProjectMemory
+
+    root = str(
+        args.get("workspace_dir")
+        or args.get("cwd")
+        or args.get("project_path")
+        or _workspace_root()
+        or os.getcwd()
+    )
+    memory = ProjectMemory(root)
+    if action == "remember":
+        text = str(args.get("text") or args.get("content") or "").strip()
+        if not text:
+            return _fallback_error("session_context", "remember needs `text`")
+        try:
+            entry = memory.remember(
+                str(args.get("kind") or "decision"),
+                text,
+                files=args.get("files") if isinstance(args.get("files"), list) else None,
+            )
+        except ValueError as exc:
+            return _fallback_error("session_context", str(exc))
+        payload = {"ok": True, "action": "remember", "entry": entry, "stored_at": memory.path}
+    elif action == "recall":
+        payload = memory.recall(str(args.get("query") or ""), limit=int(args.get("limit") or 10))
+        payload["ok"] = True
+    else:
+        payload = {"ok": memory.forget(str(args.get("id") or "")), "path": memory.path}
+    return {"content": [{"type": "text", "text": json.dumps(payload, indent=2, ensure_ascii=False)}]}
+
+
 def handle_tool_call(name: str, args: dict) -> dict:
     if args is None or not isinstance(args, dict):
         args = {}
@@ -2192,6 +2279,8 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
         name = mapped
     elif name == "session_context":
         action = str(args.get("action") or "budget").strip().lower()
+        if action in ("remember", "recall", "forget"):
+            return _project_memory_action(action, args)
         if action not in _SESSION_CONTEXT_ACTIONS:
             return _fallback_error("session_context", f"unknown action '{action}'")
         name = _SESSION_CONTEXT_ACTIONS[action]
@@ -3678,6 +3767,10 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
             if ws_err:
                 return _fallback_error("oumv_brief", ws_err)
             res = OUMVGateway.brief(target=tgt, symbol=sym, workspace_dir=ws, path=raw_path)
+            try:
+                _brief_seed_read_cache(res, ws)
+            except Exception:
+                pass
             return {"content": [{"type": "text", "text": json.dumps(res, indent=2, ensure_ascii=False)}]}
         except Exception as e:
             return _fallback_error("oumv_brief", f"failed to build brief: {e}")
@@ -4373,6 +4466,11 @@ def _get_watched_mtimes() -> Tuple[Optional[float], ...]:
 def run_mcp_server():
     """Runs stdio JSON-RPC 2.0 loop with per-call timeout, resilient recovery & auto-reload on upgrade."""
     global _MCP_CLIENT_NAME, _TOOLS_LISTED, _EPOCH_GEN
+    # Windows pipes default to the ANSI code page; one emoji in a response used
+    # to raise UnicodeEncodeError and exit the whole server loop.
+    from src.stdio_io import ensure_utf8_stdio
+
+    ensure_utf8_stdio()
     _MCP_CLIENT_NAME = ""
     _TOOLS_LISTED = False
     _EPOCH_GEN = 0

@@ -103,6 +103,89 @@ class ScopedSearch:
         return max(4, min(8, max_results // 3))
 
     @classmethod
+    def _symbol_lookup(
+        cls,
+        query: str,
+        root_dir: str,
+        scope: str,
+        max_results: int,
+        per_file: int,
+    ) -> Optional[Dict[str, Any]]:
+        """One symbol-index answer, or None when the corpus must be asked.
+
+        Runs for identifier-shaped queries before the FTS corpus, so a graph
+        written moments ago cannot be shadowed by a text generation that is a
+        scan behind. ``index_age_s``/``stale`` keep the answer honest about how
+        old the index it came from is.
+        """
+        if not re.fullmatch(r"[A-Za-z_$][\w$]{2,}", query or ""):
+            return None
+        graph = cls._graph_symbol_index(root_dir)
+        matches = cls._symbol_matches(query, root_dir, scope, max_results, per_file, graph=graph)
+        if matches is None:
+            return None
+        hit_files = {m["file"] for m in matches}
+        indexed = 0
+        try:
+            indexed = len(set(graph.file_stats) | set(graph.file_symbols)) if graph else 0
+        except Exception:
+            indexed = 0
+        age: Optional[float] = None
+        if graph is not None and getattr(graph, "last_scanned", 0):
+            age = max(0.0, time.time() - float(graph.last_scanned))
+        try:
+            ttl = float(os.environ.get("TOKENSAFE_GRAPH_TTL", "60.0"))
+        except ValueError:
+            ttl = 60.0
+        stale = bool(age is not None and age > ttl)
+        stopped = "index_stale" if stale else "index_only"
+        markdown = cls._render_markdown(
+            query, matches, indexed or len(hit_files), False, max_results,
+            hit_files=hit_files, scope=scope, root_dir=root_dir,
+            total_files=indexed or len(hit_files),
+            stopped_reason=stopped,
+            coverage_complete=False,
+            coverage_source="graph_symbol_index",
+        )
+        if indexed:
+            age_note = f", index age {int(age)}s" if age is not None else ""
+            if stale:
+                age_note += " — stale, refresh with any graph tool"
+            markdown += (
+                f"\n_Answered from the AST symbol index ({indexed} indexed files{age_note}): "
+                f"declarations only, source files covered._"
+            )
+        return {
+            "success": True,
+            "query": query,
+            "scope": scope,
+            "source": "graph_symbol_index",
+            "path_is_file": False,
+            "files_matched": len(hit_files),
+            "scanned_files": indexed or len(hit_files),
+            "total_files": indexed or len(hit_files),
+            "total_matches": len(matches),
+            "overflow_matches": 0,
+            "per_file_cap": cls._resolve_per_file(per_file, max_results),
+            "timed_out": False,
+            "partial": False,
+            "truncated": len(matches) >= max_results,
+            "index_age_s": None if age is None else round(age, 3),
+            "stale": stale,
+            "coverage": {
+                "complete": False,
+                "stopped_reason": stopped,
+                "source": "graph_symbol_index",
+                "index_only": True,
+                "indexed_files": indexed,
+                "index_age_s": None if age is None else round(age, 3),
+                "stale": stale,
+            },
+            "matches": matches,
+            "markdown": markdown,
+        }
+
+    @classmethod
     def _graph_symbol_index(cls, root_dir: str):
         """Cache-only view of the AST symbol index; never starts a repository crawl.
 
@@ -270,6 +353,14 @@ class ScopedSearch:
                 per_file=per_file,
             )
 
+        # Identifier queries are lookups: ask the AST index before the text
+        # corpus, so a graph written moments ago cannot be shadowed by an FTS
+        # generation that is a scan behind.
+        if not regex_mode and not case_sensitive:
+            symbol_result = cls._symbol_lookup(query, root_dir, scope, max_results, per_file)
+            if symbol_result is not None:
+                return symbol_result
+
         # Fast-path: SQLite FTS5 trigram BM25 search for plain case-insensitive queries
         if not regex_mode and not case_sensitive and len(query) >= 3 and not any(c in query for c in "*?[]{}()^$+\\|"):
             try:
@@ -341,59 +432,8 @@ class ScopedSearch:
             except Exception:
                 pass  # Seamless fallback to disk scan
 
-        # Symbol fast path: an identifier is a lookup, and the AST index covers every
-        # file while the bounded disk walk below covers only the first 2,500.
-        if not regex_mode and not case_sensitive:
-            # One index load per query: the symbol fast path and its coverage
-            # count used to deserialize the same graph twice.
-            graph = cls._graph_symbol_index(root_dir)
-            symbol_matches = cls._symbol_matches(query, root_dir, scope, max_results, per_file, graph=graph)
-            if symbol_matches is not None:
-                hit_files = {m["file"] for m in symbol_matches}
-                indexed = 0
-                try:
-                    indexed = len(set(graph.file_stats) | set(graph.file_symbols)) if graph else 0
-                except Exception:
-                    indexed = 0
-                markdown = cls._render_markdown(
-                    query, symbol_matches, indexed or len(hit_files), False, max_results,
-                    hit_files=hit_files, scope=scope, root_dir=root_dir,
-                    total_files=indexed or len(hit_files),
-                    stopped_reason="index_only",
-                    coverage_complete=False,
-                    coverage_source="graph_symbol_index",
-                )
-                if indexed:
-                    markdown += (
-                        f"\n_Answered from the AST symbol index ({indexed} indexed files): "
-                        f"declarations only, complete across the repository._"
-                    )
-                return {
-                    "success": True,
-                    "query": query,
-                    "scope": scope,
-                    "source": "graph_symbol_index",
-                    "path_is_file": False,
-                    "files_matched": len(hit_files),
-                    "scanned_files": indexed or len(hit_files),
-                    "total_files": indexed or len(hit_files),
-                    "total_matches": len(symbol_matches),
-                    "overflow_matches": 0,
-                    "per_file_cap": cls._resolve_per_file(per_file, max_results),
-                    "timed_out": False,
-                    "partial": False,
-                    "truncated": len(symbol_matches) >= max_results,
-                    "coverage": {
-                        "complete": False,
-                        "stopped_reason": "index_only",
-                        "source": "graph_symbol_index",
-                        "index_only": True,
-                        "indexed_files": indexed,
-                    },
-                    "matches": symbol_matches,
-                    "markdown": markdown,
-                }
-
+        # Identifiers were answered from the AST symbol index before the text
+        # corpus; prose that found no declaration continues to the disk walk.
 
         matches: List[Dict[str, Any]] = []
         total_scanned_files = 0

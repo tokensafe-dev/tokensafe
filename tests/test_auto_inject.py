@@ -146,7 +146,10 @@ class TestAutoInject(unittest.TestCase):
 
         self.assertEqual(result["status"], "patched")
         self.assertEqual(result["install"]["status"], "installed")
-        self.assertEqual(calls[0][0][:3], ["npm", "install", "--save-exact"])
+        # The binary may be resolved through PATH (npm.cmd on Windows), so only
+        # the manager name and the argument tail are contract.
+        self.assertTrue(os.path.basename(calls[0][0][0]).startswith("npm"))
+        self.assertEqual(calls[0][0][1:3], ["install", "--save-exact"])
         self.assertTrue(calls[0][0][-1].startswith("tokensafe-backend-node@"))
         self.assertIn("tokensafe:oumv:begin", open(server_path, encoding="utf-8").read())
 
@@ -209,7 +212,8 @@ class TestAutoInject(unittest.TestCase):
             with patch("src.auto_inject.subprocess.run", side_effect=fake_run):
                 result = auto_inject.apply_elysia_patch(self.tmp)
         self.assertEqual(result["status"], "patched")
-        self.assertEqual(seen["argv"], ["pnpm", "add", "--save-exact", f"tokensafe-backend-node@{BACKEND_NPM_VERSION}"])
+        self.assertTrue(os.path.basename(seen["argv"][0]).startswith("pnpm"))
+        self.assertEqual(seen["argv"][1:], ["add", "--save-exact", f"tokensafe-backend-node@{BACKEND_NPM_VERSION}"])
 
     def test_spring_and_php_are_detected_and_get_a_sidecar_action(self):
         os.makedirs(os.path.join(self.tmp, "svc"))

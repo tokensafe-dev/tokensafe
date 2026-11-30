@@ -41,8 +41,8 @@ class TestGitignoreGuard(unittest.TestCase):
             os.makedirs(os.path.join(tmp_dir, ".tokensafe"), exist_ok=True)
             db_path = _resolve_fts_db_path(tmp_dir)
             self.assertFalse(db_path.startswith(tmp_dir))
-            self.assertIn("cache", db_path)
-            self.assertIn("fts", db_path)
+            self.assertIn("index", db_path)
+            self.assertIn(".tokensafe", db_path)
 
 
 if __name__ == "__main__":

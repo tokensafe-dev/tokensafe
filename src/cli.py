@@ -889,6 +889,9 @@ def main(argv: Optional[List[str]] = None):
             from src.retrofit import run_doctor
             if "--prune" in args[2:]:
                 from src.oumv_gateway import OUMVGateway
+                from src.context_index import ContextIndex
+                from src.skeletonizer import Skeletonizer
+                from src.result_ledger import prune_archives
                 removed = OUMVGateway.prune_stale_descriptors(os.getcwd())
                 if removed:
                     print("removed stale OUMV descriptors:")
@@ -896,6 +899,13 @@ def main(argv: Optional[List[str]] = None):
                         print(f"  - {path}")
                 else:
                     print("no stale OUMV descriptors to remove")
+                index_stats = ContextIndex.prune()
+                print(
+                    f"pruned context indexes: {index_stats['removed']} "
+                    f"({index_stats['freed_bytes'] // 1024} KB freed); "
+                    f"skeletons: {Skeletonizer.prune()}; "
+                    f"ledger archives: {prune_archives()}"
+                )
                 return
             doc = run_doctor(os.getcwd())
             print(f"\n\033[1m\033[36m⚡ TOKENSAFE OUMV DOCTOR ⚡\033[0m\n")

@@ -34,7 +34,8 @@ BUDGET_NUDGE_REASON = (
 
 def main():
     try:
-        raw_input = sys.stdin.read()
+        from src.stdio_io import read_stdin_text
+        raw_input = read_stdin_text()
         if not raw_input.strip():
             print(json.dumps({}))
             return

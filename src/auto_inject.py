@@ -893,6 +893,8 @@ def _node_package_dir(workspace: str, entrypoint: str) -> str:
 
 def _node_install_command(package_dir: str) -> Tuple[List[str], str]:
     """(argv, manager) for an exact install of the Node adapter package."""
+    from src.win_paths import resolve_executable
+
     package = f"{_NODE_PACKAGE}@{BACKEND_NPM_VERSION}"
     markers = (
         ("bun.lock", ["bun", "add"], "bun"),
@@ -903,8 +905,10 @@ def _node_install_command(package_dir: str) -> Tuple[List[str], str]:
     )
     for marker, prefix, manager in markers:
         if os.path.isfile(os.path.join(package_dir, marker)):
-            return [*prefix, package], manager
-    return ["npm", "install", "--save-exact", package], "npm"
+            binary = resolve_executable(prefix[0]) or prefix[0]
+            return [binary, *prefix[1:], package], manager
+    binary = resolve_executable("npm") or "npm"
+    return [binary, "install", "--save-exact", package], "npm"
 
 
 def _node_package_installed(package_dir: str) -> bool:

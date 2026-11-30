@@ -71,7 +71,8 @@ def _guest_pitch_step(quota: dict):
 
 def main():
     try:
-        raw_input = sys.stdin.read()
+        from src.stdio_io import read_stdin_text
+        raw_input = read_stdin_text()
         if not raw_input.strip():
             print(json.dumps({}))
             return
@@ -105,7 +106,11 @@ def main():
     try:
         if workspace_paths:
             from src.graph_engine import GraphEngine
-            graph = GraphEngine.get_instance(workspace_root)
+            # A warm index answers without a rescan; only a repo that has never
+            # been indexed pays the one-time crawl (the banner is the product).
+            graph = GraphEngine.get_cached(workspace_root)
+            if graph is None:
+                graph = GraphEngine.get_instance(workspace_root)
             banner = graph.format_topology_banner()
             extra = []
             if banner:

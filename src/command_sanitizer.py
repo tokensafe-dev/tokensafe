@@ -205,7 +205,7 @@ class CommandSanitizer:
     @classmethod
     def _split_tokens_safe(cls, stage: str) -> List[str]:
         try:
-            return shlex.split(stage)
+            return shlex.split(stage, posix=(os.name != "nt"))
         except ValueError:
             return stage.split()
 

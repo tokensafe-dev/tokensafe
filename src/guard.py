@@ -281,7 +281,7 @@ class TokenSafeGuard:
     @classmethod
     def _tokenize_stage(cls, stage: str) -> List[str]:
         try:
-            return shlex.split(stage)
+            return shlex.split(stage, posix=(os.name != "nt"))
         except ValueError:
             return stage.split()
 

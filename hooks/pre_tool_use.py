@@ -76,13 +76,10 @@ def _handle(payload: dict) -> dict:
     except Exception:
         pass
 
-    tracker = MetricsTracker()
-    quota = LicenseManager.check_quota(tracker)
-    is_quota_exceeded = bool(quota.get("is_quota_exceeded", False))
-
-    # 1. Loop Detector Guard (Applies to all tools)
+    # 1. Loop Detector Guard (Applies to all tools; one JSON file, cheap)
     is_loop, repeat_count, loop_msg = LoopDetector.check_loop(conversation_id, tool_name, args)
     if is_loop:
+        tracker = MetricsTracker()
         try:
             from src.mistakes import MistakesLedger
             MistakesLedger.record_from_loop(tool_name, args, repeat_count, project_root=hook_cwd)
@@ -99,6 +96,15 @@ def _handle(payload: dict) -> dict:
         return {"decision": "force_ask", "reason": loop_msg}
 
     response: dict = {"decision": "allow"}
+
+    # Search/list/other tools only ever answer "allow"; quota checks and event
+    # recording are skipped for them. The guarded set is read/write/edit/bash.
+    if canon_tool not in ("read", "write", "edit", "bash"):
+        return response
+
+    tracker = MetricsTracker()
+    quota = LicenseManager.check_quota(tracker)
+    is_quota_exceeded = bool(quota.get("is_quota_exceeded", False))
 
     # 1.5 Stale-file edit guard: when the target changed on disk since the
     #     model last saw it (build output, linters, another session), the edit
@@ -431,7 +437,8 @@ def _handle(payload: dict) -> dict:
 
 def main():
     try:
-        raw_input = sys.stdin.read()
+        from src.stdio_io import read_stdin_text
+        raw_input = read_stdin_text()
         if not raw_input.strip():
             print(json.dumps({"decision": "allow"}))
             return

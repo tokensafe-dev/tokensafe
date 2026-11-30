@@ -27,6 +27,7 @@ import tempfile
 from typing import Any, Dict, Optional
 
 from src.paths import resolve_data_dir
+from src.win_paths import state_key
 
 STATE_FILENAME = "file_state.json"
 _MAX_ENTRIES = 512
@@ -124,9 +125,9 @@ def record_seen(path: str) -> bool:
     (deleted targets can never be stale)."""
     if not path:
         return False
-    abs_path = os.path.abspath(path)
+    abs_path = state_key(path)
     try:
-        with open(abs_path, "rb") as f:
+        with open(os.path.abspath(path), "rb") as f:
             blob = f.read()
     except FileNotFoundError:
         try:
@@ -159,7 +160,7 @@ def check_stale(path: str) -> Optional[Dict[str, Any]]:
     if not path:
         return None
     try:
-        abs_path = os.path.abspath(path)
+        abs_path = state_key(path)
         if _skip_path(abs_path):
             return None
         entry = _load_state().get(abs_path)

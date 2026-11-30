@@ -738,6 +738,43 @@ class Skeletonizer:
         return "\n".join(out)
 
     @classmethod
+    def prune(cls, max_files: int = 5000, max_age_days: float = 30.0) -> int:
+        """Bounds the rendered-skeleton cache and returns the removed count.
+
+        The cache had no eviction path at all (6274 files / 35 MB on a working
+        machine): every (path, symbol, dep_mode) combination stayed forever.
+        Called by ``tokensafe oumv doctor --prune``.
+        """
+        import time
+
+        try:
+            names = os.listdir(cls.CACHE_DIR)
+        except OSError:
+            return 0
+        now = time.time()
+        entries = []
+        for name in names:
+            path = os.path.join(cls.CACHE_DIR, name)
+            try:
+                st = os.stat(path)
+            except OSError:
+                continue
+            entries.append((st.st_mtime, path))
+        entries.sort(reverse=True)
+        removed = 0
+        for idx, (mtime, path) in enumerate(entries):
+            too_old = (now - mtime) > max_age_days * 86400
+            over_cap = idx >= max_files
+            if not (too_old or over_cap):
+                continue
+            try:
+                os.remove(path)
+                removed += 1
+            except OSError:
+                pass
+        return removed
+
+    @classmethod
     def get_skeleton_file(cls, original_path: str, target_symbol: Optional[str] = None, dep_mode: str = "signature") -> Tuple[Optional[str], int, int]:
         """
         Reads original_path, checks mtime cache, generates skeleton if modified or absent.
@@ -757,8 +794,13 @@ class Skeletonizer:
 
         # Ensure cache directory exists
         os.makedirs(cls.CACHE_DIR, exist_ok=True)
-        path_hash = hashlib.md5(original_path.encode("utf-8")).hexdigest()[:8]
-        base_name = os.path.basename(original_path)
+        from src.win_paths import state_key
+
+        # Windows forbids reserved device names, trailing dots/spaces and
+        # punctuation in file names; a repo basename must never abort a read.
+        safe_name = re.sub(r"[^A-Za-z0-9_. -]+", "_", os.path.basename(original_path)).strip(" .") or "file"
+        path_hash = hashlib.md5(state_key(original_path).encode("utf-8")).hexdigest()[:8]
+        base_name = safe_name
         if target_symbol:
             safe_sym = re.sub(r"[^A-Za-z0-9_.-]+", "_", target_symbol).strip("_")[:48] or "sym"
             sym_suffix = f"_{safe_sym}_{dep_mode}"

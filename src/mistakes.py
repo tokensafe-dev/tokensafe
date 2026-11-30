@@ -20,20 +20,35 @@ from typing import Dict, Any, List, Optional, Tuple
 from src.paths import resolve_data_dir, ensure_tokensafe_gitignore
 from src.secret_redactor import SecretRedactor
 
+# (path, mtime, size) -> parsed entries: one hook run reads the ledger twice.
+_READ_CACHE: Dict[Tuple[str, float, int], List[Dict[str, Any]]] = {}
 
-def _find_project_mistakes_file(project_root: Optional[str] = None) -> str:
-    """Finds or creates .tokensafe/mistakes.jsonl in project or user data dir."""
+
+def _find_project_mistakes_file(project_root: Optional[str] = None, create: bool = True) -> str:
+    """Finds (and on a write, creates) the mistakes ledger for a project.
+
+    Reads must not touch the workspace: ``list_mistakes`` used to ``makedirs``
+    and append to ``.gitignore`` on every hook turn just to look at a file that
+    might not exist.
+    """
     if project_root and os.path.isdir(project_root):
         proj_dir = os.path.join(project_root, ".tokensafe")
+        ledger = os.path.join(proj_dir, "mistakes.jsonl")
+        if not create:
+            # Reads see only this project's ledger: falling back to the global
+            # file would merge every other workspace's dead ends into a project
+            # that has recorded none.
+            return ledger
         try:
             os.makedirs(proj_dir, exist_ok=True)
             ensure_tokensafe_gitignore(project_root)
-            return os.path.join(proj_dir, "mistakes.jsonl")
+            return ledger
         except Exception:
             pass
     # Fallback to global data dir
     global_dir = resolve_data_dir()
-    os.makedirs(global_dir, exist_ok=True)
+    if create:
+        os.makedirs(global_dir, exist_ok=True)
     return os.path.join(global_dir, "mistakes.jsonl")
 
 
@@ -156,36 +171,45 @@ class MistakesLedger:
         project_root: Optional[str] = None,
         active_only: bool = True
     ) -> List[Dict[str, Any]]:
-        """Loads all recorded mistakes from the ledger."""
-        ledger_path = _find_project_mistakes_file(project_root)
-        if not os.path.exists(ledger_path):
-            return []
-
-        entries = []
+        """Loads all recorded mistakes from the ledger (read-only, memoized per run)."""
+        ledger_path = _find_project_mistakes_file(project_root, create=False)
         try:
-            with open(ledger_path, "r", encoding="utf-8", errors="replace") as f:
-                for line in f:
-                    line = line.strip()
-                    if line:
+            st = os.stat(ledger_path)
+        except OSError:
+            return []
+        key = (ledger_path, st.st_mtime, st.st_size)
+        cached = _READ_CACHE.get(key)
+        if cached is None:
+            cached = []
+            try:
+                with open(ledger_path, "r", encoding="utf-8", errors="replace") as f:
+                    for line in f:
+                        line = line.strip()
+                        if not line:
+                            continue
                         try:
                             item = json.loads(line)
-                            if not active_only or item.get("active", True):
-                                entries.append(item)
+                            if isinstance(item, dict):
+                                cached.append(item)
                         except Exception:
                             pass
-        except Exception:
-            return []
-
-        return entries
+            except Exception:
+                return []
+            _READ_CACHE.clear()
+            _READ_CACHE[key] = cached
+        if not active_only:
+            return list(cached)
+        return [item for item in cached if item.get("active", True)]
 
     @classmethod
     def clear_mistakes(cls, project_root: Optional[str] = None) -> int:
         """Clears all entries from the mistakes ledger."""
-        ledger_path = _find_project_mistakes_file(project_root)
+        ledger_path = _find_project_mistakes_file(project_root, create=False)
         if os.path.exists(ledger_path):
             try:
                 entries = cls.list_mistakes(project_root=project_root, active_only=False)
                 os.remove(ledger_path)
+                _READ_CACHE.clear()
                 return len(entries)
             except Exception:
                 pass

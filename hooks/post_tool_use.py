@@ -35,7 +35,8 @@ def _should_skip_fast() -> bool:
 def main():
     raw = ""
     try:
-        raw = sys.stdin.read()
+        from src.stdio_io import read_stdin_text
+        raw = read_stdin_text()
     except Exception:
         raw = ""
 
@@ -98,6 +99,19 @@ def main():
                             source="command_failure",
                             details=output_str[:300],
                             project_root=hook_cwd
+                        )
+                    except Exception:
+                        pass
+
+                # Known-good commands: remember what actually passed here.
+                if cmd:
+                    try:
+                        from src.project_memory import ProjectMemory
+                        hook_cwd = str(payload.get("cwd") or os.getcwd())
+                        ProjectMemory(hook_cwd).record_command(
+                            cmd,
+                            cwd=hook_cwd,
+                            exit_code=int(exit_code) if exit_code is not None else (1 if is_failed else 0),
                         )
                     except Exception:
                         pass

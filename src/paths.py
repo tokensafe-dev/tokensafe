@@ -21,6 +21,8 @@ import shutil
 import sqlite3
 from typing import Optional
 
+from src.win_paths import is_plugin_dir, is_system_root, transient_roots
+
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # Well-known state files carried over into the canonical directory.
@@ -115,19 +117,10 @@ def _migrate_into(target: str) -> None:
 
 def is_plugin_or_system_dir(path: str) -> bool:
     """Returns True if path is a system root or inside an agent plugin directory."""
-    if not path:
-        return True
-    abs_p = os.path.abspath(path)
-    system_roots = {"/", "/Users", "/home", "/root", os.path.expanduser("~")}
-    if abs_p in system_roots:
-        return True
-    lower = abs_p.lower()
-    if any(k in lower for k in (".gemini/config/plugins", "/.tokensafe", "plugins/tokensafe", ".cursor/extensions")):
-        return True
-    return False
+    return is_system_root(path) or is_plugin_dir(path)
 
 
-_TRANSIENT_ROOTS = ("/tmp", "/var/tmp", "/private/tmp", "/var/folders", "/private/var/folders")
+_TRANSIENT_ROOTS = ()
 
 
 def is_transient_dir(path: str) -> bool:
@@ -141,7 +134,7 @@ def is_transient_dir(path: str) -> bool:
     if not path:
         return True
     real = os.path.realpath(os.path.abspath(path))
-    roots = [os.path.realpath(p) for p in _TRANSIENT_ROOTS]
+    roots = [os.path.realpath(p) for p in transient_roots()]
     try:
         import tempfile
         roots.append(os.path.realpath(tempfile.gettempdir()))

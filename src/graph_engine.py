@@ -22,12 +22,12 @@ import os
 import re
 import sqlite3
 import stat
-import tempfile
 import threading
 import time
 from typing import Dict, Set, List, Optional, Tuple, Any
 
 from src.paths import resolve_data_dir
+from src.context_index import ContextIndex, index_db_path, legacy_graph_db_path
 from src.globmatch import GlobPatternError, compile_patterns, matches_any, split_negations
 
 IGNORED_DIRS = {
@@ -399,6 +399,11 @@ class CodeGraph:
         self.api_links: List[Dict[str, Any]] = []  # cross-stack edges: frontend call -> backend endpoint
         self.last_scanned: float = 0.0
         self.backend: str = self._detect_backend()
+        # Files the last scan touched or dropped, so persistence can write
+        # incrementally instead of rebuilding the whole index.
+        self._dirty_files: Set[str] = set()
+        self._deleted_files: Set[str] = set()
+        self._ctx_index: Optional[ContextIndex] = None
 
         if self.use_disk_cache and os.environ.get("TOKENSAFE_GRAPH_DISK_CACHE", "1") != "0":
             self._load_disk_cache()
@@ -414,9 +419,8 @@ class CodeGraph:
         return "stdlib"
 
     def _cache_path(self) -> str:
-        cache_dir = os.path.join(resolve_data_dir(), "graph_cache")
-        key = hashlib.md5(self.root_dir.encode("utf-8")).hexdigest()[:12]
-        return os.path.join(cache_dir, f"{key}.db")
+        # One index per workspace: graph rows and the line corpus share it.
+        return index_db_path(self.root_dir)
 
     def _legacy_json_cache_path(self) -> str:
         cache_dir = os.path.join(resolve_data_dir(), "graph_cache")
@@ -439,6 +443,13 @@ class CodeGraph:
 
     def _load_disk_cache(self) -> bool:
         path = self._cache_path()
+        if not os.path.exists(path):
+            # The unified index is new: import a pre-kernel graph cache once.
+            try:
+                if os.path.exists(legacy_graph_db_path(self.root_dir)):
+                    ContextIndex(self.root_dir)
+            except Exception:
+                pass
         if os.path.exists(path):
             try:
                 con = sqlite3.connect(path, timeout=5.0)
@@ -567,98 +578,31 @@ class CodeGraph:
 
         return False
 
+
+    def _context_index(self) -> ContextIndex:
+        if self._ctx_index is None:
+            self._ctx_index = ContextIndex(self.root_dir)
+        return self._ctx_index
+
     def _save_disk_cache(self) -> None:
+        """Writes only what the last scan touched; global tables are rebuilt."""
         if not self.use_disk_cache or os.environ.get("TOKENSAFE_GRAPH_DISK_CACHE", "1") == "0":
             return
-        path = self._cache_path()
-        cache_dir = os.path.dirname(path)
+        dirty = set(self._dirty_files)
+        deleted = set(self._deleted_files)
+        self._dirty_files.clear()
+        self._deleted_files.clear()
+        changed: Optional[Set[str]] = dirty if (dirty or deleted) else None
         try:
-            os.makedirs(cache_dir, exist_ok=True)
-            fd, tmp_path = tempfile.mkstemp(prefix="graph_", suffix=".db.tmp", dir=cache_dir)
-            os.close(fd)
-            try:
-                con = sqlite3.connect(tmp_path, timeout=5.0)
-                try:
-                    cur = con.cursor()
-                    cur.execute("PRAGMA journal_mode = OFF")
-                    cur.execute("PRAGMA synchronous = OFF")
-                    cur.execute("CREATE TABLE graph_meta (key TEXT PRIMARY KEY, val TEXT)")
-                    cur.execute("CREATE TABLE file_stats (rel_path TEXT PRIMARY KEY, mtime REAL, size INTEGER)")
-                    cur.execute("CREATE TABLE symbols (sym_key TEXT PRIMARY KEY, rel_path TEXT, name TEXT, kind TEXT, line_start INTEGER, line_end INTEGER, signature TEXT)")
-                    cur.execute("CREATE TABLE file_symbols (rel_path TEXT, sym_key TEXT, idx INTEGER, PRIMARY KEY (rel_path, sym_key))")
-                    cur.execute("CREATE TABLE file_imports (rel_path TEXT, imported TEXT, PRIMARY KEY (rel_path, imported))")
-                    cur.execute("CREATE TABLE glob_imports (rel_path TEXT, pattern TEXT, PRIMARY KEY (rel_path, pattern))")
-                    cur.execute("CREATE TABLE edges (source TEXT, target TEXT, PRIMARY KEY (source, target))")
-                    cur.execute("CREATE TABLE api_endpoints (rel_path TEXT, route TEXT, sym_key TEXT, method TEXT)")
-                    cur.execute("CREATE TABLE api_calls (rel_path TEXT, route TEXT, sym_key TEXT, method TEXT)")
-                    cur.execute("CREATE TABLE file_mounts (rel_path TEXT, prefix TEXT, ident TEXT, module TEXT)")
-                    cur.execute("CREATE TABLE api_links (link_json TEXT)")
-
-                    cur.executemany(
-                        "INSERT INTO graph_meta VALUES (?, ?)",
-                        [
-                            ("version", str(_CACHE_SCHEMA_VERSION)),
-                            ("root_dir", self.root_dir),
-                            ("backend", self.backend),
-                            ("last_scanned", str(self.last_scanned)),
-                        ],
-                    )
-                    cur.executemany(
-                        "INSERT INTO file_stats VALUES (?, ?, ?)",
-                        [(k, v[0], v[1]) for k, v in self.file_stats.items()],
-                    )
-                    cur.executemany(
-                        "INSERT INTO symbols VALUES (?, ?, ?, ?, ?, ?, ?)",
-                        [
-                            (k, s.file_path, s.name, s.kind, s.line_start, s.line_end, s.signature)
-                            for k, s in self.symbols.items()
-                        ],
-                    )
-                    fs_rows = []
-                    for rel_path, sym_keys in self.file_symbols.items():
-                        for idx, sym_key in enumerate(sym_keys):
-                            fs_rows.append((rel_path, sym_key, idx))
-                    cur.executemany("INSERT INTO file_symbols VALUES (?, ?, ?)", fs_rows)
-
-                    cur.executemany(
-                        "INSERT INTO file_imports VALUES (?, ?)",
-                        [(rel_path, imp) for rel_path, imps in self.file_imports.items() for imp in imps],
-                    )
-                    cur.executemany(
-                        "INSERT INTO glob_imports VALUES (?, ?)",
-                        [(rel_path, pat) for rel_path, pats in self.glob_imports.items() for pat in pats],
-                    )
-                    cur.executemany(
-                        "INSERT INTO edges VALUES (?, ?)",
-                        [(src, tgt) for src, tgts in self.edges.items() for tgt in tgts],
-                    )
-                    cur.executemany(
-                        "INSERT INTO api_endpoints VALUES (?, ?, ?, ?)",
-                        [(rel, ep[0], ep[1], ep[2] if len(ep) > 2 else None) for rel, eps in self.file_endpoints.items() for ep in eps],
-                    )
-                    cur.executemany(
-                        "INSERT INTO api_calls VALUES (?, ?, ?, ?)",
-                        [(rel, call[0], call[1], call[2] if len(call) > 2 else None) for rel, calls in self.file_api_calls.items() for call in calls],
-                    )
-                    cur.executemany(
-                        "INSERT INTO file_mounts VALUES (?, ?, ?, ?)",
-                        [(rel, prefix, ident, module) for rel, mounts in self.file_mounts.items() for (prefix, ident, module) in mounts],
-                    )
-                    cur.executemany(
-                        "INSERT INTO api_links VALUES (?)",
-                        [(json.dumps(lk, ensure_ascii=False),) for lk in self.api_links],
-                    )
-                    con.commit()
-                finally:
-                    con.close()
-                os.replace(tmp_path, path)
-                GraphEngine._prune_cache(cache_dir, path)
-            except Exception:
-                try:
-                    os.unlink(tmp_path)
-                except OSError:
-                    pass
-        except OSError:
+            index = self._context_index()
+            index.save_graph(self, changed=changed, deleted=deleted)
+            if changed is None:
+                index.sync_text(list(self.file_stats.keys()))
+            else:
+                index.sync_text(dirty, deleted)
+            ContextIndex.prune(keep_path=index.db_path)
+        except Exception:
+            # The index is a cache: a failed write must never break the scan.
             pass
 
     def add_edge(self, source: str, target: str):
@@ -683,8 +627,9 @@ class CodeGraph:
         Fast incremental scan of the workspace.
         Parses modified files only (checked via `(mtime, size)`); returns number of files re-indexed.
         """
-        system_roots = {"/", "/Users", "/home", "/root", os.path.expanduser("~")}
-        if self.root_dir in system_roots:
+        from src.win_paths import is_system_root
+
+        if is_system_root(self.root_dir):
             return 0
 
         current_backend = self._detect_backend()
@@ -706,11 +651,11 @@ class CodeGraph:
                     full_path = os.path.join(dirpath, filename)
                     rel_path = os.path.relpath(full_path, self.root_dir).replace("\\", "/")
                     if _is_generated_asset(rel_path, filename):
-                        # A bundle indexed by an older scan must be dropped, not just skipped.
                         if rel_path in self.file_symbols or rel_path in self.file_stats:
                             self._purge_file(rel_path)
                             self.file_stats.pop(rel_path, None)
                             self.file_mtimes.pop(rel_path, None)
+                            self._deleted_files.add(rel_path)
                             reindexed += 1
                         continue
                     current_files.add(rel_path)
@@ -722,6 +667,7 @@ class CodeGraph:
                                 self._purge_file(rel_path)
                                 self.file_stats.pop(rel_path, None)
                                 self.file_mtimes.pop(rel_path, None)
+                                self._deleted_files.add(rel_path)
                                 reindexed += 1
                             continue
                         sig = (st.st_mtime, st.st_size)
@@ -741,6 +687,7 @@ class CodeGraph:
                         self._index_file(full_path, rel_path)
                         self.file_stats[rel_path] = sig
                         self.file_mtimes[rel_path] = st.st_mtime
+                        self._dirty_files.add(rel_path)
                         reindexed += 1
 
         # Purge removed files
@@ -749,6 +696,7 @@ class CodeGraph:
             self._purge_file(del_path)
             self.file_stats.pop(del_path, None)
             self.file_mtimes.pop(del_path, None)
+            self._deleted_files.add(del_path)
 
         if reindexed > 0 or deleted or force:
             self._resolve_local_imports()

@@ -440,6 +440,11 @@ def _version() -> str:
 
 
 def run_acp_server(provider_factory: Optional[Callable[[str, str], Provider]] = None) -> None:
+    # Windows pipes default to the ANSI code page; agent responses routinely
+    # carry non-Latin-1 text.
+    from src.stdio_io import ensure_utf8_stdio
+
+    ensure_utf8_stdio()
     # Editors expect the prompt; headless harnesses set off|all explicitly.
     policy = os.environ.get("TOKENSAFE_ACP_PERMISSIONS", "writes")
     server = AcpServer(sys.stdin, sys.stdout, provider_factory=provider_factory, permission_policy=policy)

@@ -1195,10 +1195,12 @@ def _resolve_tokensafe_ui_cli_uncached(workspace_dir: str) -> Optional[Tuple[Lis
     if env_cli and os.path.isfile(env_cli):
         return (["node", env_cli], "TOKENSAFE_UI_CLI")
 
-    # 2. Local project node_modules/.bin/tokensafe-ui (if present)
+    # 2. Local project node_modules/.bin/tokensafe-ui (if present). Windows
+    # package managers install a ``.cmd`` shim, not a POSIX script.
     local_bin = os.path.join(ws, "node_modules", ".bin", "tokensafe-ui")
-    if os.path.isfile(local_bin):
-        return ([local_bin], "local node_modules")
+    for candidate in (local_bin, local_bin + ".cmd", local_bin + ".bat"):
+        if os.path.isfile(candidate):
+            return ([candidate], "local node_modules")
 
     # 3. Global tokensafe-ui binary on PATH
     global_bin = shutil.which("tokensafe-ui")
@@ -1207,7 +1209,10 @@ def _resolve_tokensafe_ui_cli_uncached(workspace_dir: str) -> Optional[Tuple[Lis
 
     # 4. npm global root package (nvm-style installs whose bin dir is not on PATH)
     try:
-        res = subprocess.run(["npm", "root", "-g"], capture_output=True, text=True, timeout=3)
+        from src.win_paths import resolve_executable
+
+        npm_bin = resolve_executable("npm") or "npm"
+        res = subprocess.run([npm_bin, "root", "-g"], capture_output=True, text=True, timeout=3)
         if res.returncode == 0:
             cli_js = os.path.join(res.stdout.strip(), "tokensafe-ui", "bin", "cli.js")
             if os.path.isfile(cli_js):

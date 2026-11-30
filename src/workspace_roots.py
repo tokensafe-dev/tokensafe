@@ -14,6 +14,7 @@ import threading
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from src.paths import is_plugin_or_system_dir
+from src.win_paths import is_within
 
 _LOCK = threading.Lock()
 _ROOTS: List[str] = []
@@ -60,12 +61,7 @@ def reset_roots(paths: Iterable[Any] = ()) -> List[str]:
 
 
 def _within(root: str, path: str) -> bool:
-    try:
-        real_root = os.path.realpath(root)
-        real_path = os.path.realpath(path)
-        return os.path.commonpath([real_root, real_path]) == real_root
-    except (OSError, ValueError):
-        return False
+    return is_within(root, path)
 
 
 def _fmt_roots(roots: List[str]) -> str:
