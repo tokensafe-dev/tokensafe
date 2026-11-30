@@ -466,13 +466,19 @@ class SidecarSafetyTest(InjectSafetyBase):
         with open(os.path.join(sidecar, "OumvSpring.java"), "w", encoding="utf-8") as handle:
             handle.write("// unpinned local bytes\n")
 
-        with patch.dict(os.environ, {"TOKENSAFE_SIDECAR_OFFLINE": "1"}):
+        with patch.dict(os.environ, {"TOKENSAFE_SIDECAR_OFFLINE": "1"}), \
+                patch.dict(auto_inject._SIDECARS, {
+                    "spring": ("java/src/dev/tokensafe/oumv/OumvSpring.java", "OumvSpring.java", "0" * 64),
+                }):
             path, note = auto_inject.ensure_sidecar("spring")
         self.assertIsNone(path)
         # No explicit backend repo means no local candidate is adopted at all.
         self.assertIn("offline", note)
 
-        with patch.dict(os.environ, {"TOKENSAFE_SIDECAR_OFFLINE": "1", "OUMV_BACKEND_REPO": repo}):
+        with patch.dict(os.environ, {"TOKENSAFE_SIDECAR_OFFLINE": "1", "OUMV_BACKEND_REPO": repo}), \
+                patch.dict(auto_inject._SIDECARS, {
+                    "spring": ("java/src/dev/tokensafe/oumv/OumvSpring.java", "OumvSpring.java", "0" * 64),
+                }):
             path, note = auto_inject.ensure_sidecar("spring")
         self.assertIsNotNone(path)
         self.assertIn("unpinned (OUMV_BACKEND_REPO)", note)
@@ -495,7 +501,7 @@ class CliRevertOutputTest(InjectSafetyBase):
 
 class DotnetPinTest(unittest.TestCase):
     def test_pin_is_shared_and_matches_the_published_line(self):
-        self.assertEqual(BACKEND_DOTNET_VERSION, "0.7.0")
+        self.assertEqual(BACKEND_DOTNET_VERSION, "0.8.0")
         self.assertEqual(auto_inject._DOTNET_PACKAGE_VERSION, BACKEND_DOTNET_VERSION)
 
 

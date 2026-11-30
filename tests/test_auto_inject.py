@@ -240,15 +240,28 @@ class TestAutoInject(unittest.TestCase):
             self.assertIn("--root", sidecar["run"])
 
     def test_sidecar_cache_is_hash_pinned_and_replaces_a_tampered_file(self):
-        cache_dir = auto_inject._sidecar_cache_dir()
+        cache_dir = os.path.join(self.home, "sidecars")
         os.makedirs(cache_dir, exist_ok=True)
+        repo = os.path.join(self.home, "backend-repo")
+        rel_source = "java/src/dev/tokensafe/oumv/OumvSpring.java"
+        sidecar_path = os.path.join(repo, rel_source)
+        os.makedirs(os.path.dirname(sidecar_path), exist_ok=True)
+        with open(sidecar_path, "w", encoding="utf-8") as f:
+            f.write("// certified sidecar\n")
+        expected_sha = auto_inject._sha256_file(sidecar_path)
+
         tampered = os.path.join(cache_dir, "OumvSpring.java")
         with open(tampered, "w", encoding="utf-8") as f:
             f.write("// not the certified sidecar\n")
 
-        path, note = auto_inject.ensure_sidecar("spring")
+        with patch.dict(auto_inject._SIDECARS, {
+            "spring": (rel_source, "OumvSpring.java", expected_sha),
+        }), patch.dict(os.environ, {"OUMV_BACKEND_REPO": repo}), \
+                patch.object(auto_inject, "_sidecar_cache_dir", return_value=cache_dir):
+            path, note = auto_inject.ensure_sidecar("spring")
         self.assertIsNotNone(path)
         self.assertNotEqual(auto_inject._sha256_file(path), "changed")
+        self.assertEqual(auto_inject._sha256_file(path), expected_sha)
         self.assertIn(_SIDECAR_RELEASE_TAG, note)
         self.assertNotIn("mismatch", note)
 
