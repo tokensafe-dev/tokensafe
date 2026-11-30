@@ -113,12 +113,17 @@ class TestContextCoupling(unittest.TestCase):
         )
         self.assertEqual(budget["breakdown"]["history"], 120_000)
         self.assertGreaterEqual(budget["used_pct"], 60.0)
-        self.assertIn("Semi-real", budget["caveat"])
+        # No measured prompt size: the mass stays a labelled floor.
+        self.assertEqual(budget["measurement"], "estimated")
+        self.assertTrue(budget["used_pct_is_estimate"])
+        self.assertIn("Estimated floor", budget["caveat"])
 
-    def test_estimate_without_history_keeps_floor_caveat(self):
+    def test_estimate_without_history_is_unknown(self):
         from src.governor import ContextBudget
         budget = ContextBudget.estimate(_FakeTracker(), session_id="coupling_test", model="claude-x")
-        self.assertIn("Floor estimate", budget["caveat"])
+        self.assertEqual(budget["measurement"], "unknown")
+        self.assertIsNone(budget["used_pct"])
+        self.assertIn("Unknown", budget["caveat"])
 
     def _load_hook(self):
         """hooks/ ships without __init__.py — load the adapter module by path

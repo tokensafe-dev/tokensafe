@@ -1,0 +1,86 @@
+"""Regression tests for the multi-root path resolver (MCP tools)."""
+import os
+import shutil
+import tempfile
+import unittest
+
+from src.workspace_roots import (
+    rebase_edits,
+    reset_roots,
+    resolve_input_path,
+)
+
+
+class TestWorkspaceRoots(unittest.TestCase):
+    def setUp(self):
+        self.r1 = tempfile.mkdtemp(prefix="ts_root_a_")
+        self.r2 = tempfile.mkdtemp(prefix="ts_root_b_")
+        self.addCleanup(shutil.rmtree, self.r1, ignore_errors=True)
+        self.addCleanup(shutil.rmtree, self.r2, ignore_errors=True)
+        for root in (self.r1, self.r2):
+            os.makedirs(os.path.join(root, "src"), exist_ok=True)
+        with open(os.path.join(self.r1, "unique.ts"), "w", encoding="utf-8") as f:
+            f.write("export const a = 1;\n")
+        for root in (self.r1, self.r2):
+            with open(os.path.join(root, "src", "app.ts"), "w", encoding="utf-8") as f:
+                f.write("export const a = 1;\n")
+        reset_roots([self.r1, self.r2])
+        self.addCleanup(reset_roots, [])
+        self.addCleanup(os.environ.pop, "TOKENSAFE_DB_PATH", None)
+        os.environ["TOKENSAFE_DB_PATH"] = os.path.join(self.r1, "metrics.db")
+
+    def test_unique_relative_path_resolves_from_a_registered_root(self):
+        resolved, meta, err = resolve_input_path("unique.ts")
+        self.assertIsNone(err)
+        self.assertEqual(resolved, os.path.join(os.path.realpath(self.r1), "unique.ts"))
+        self.assertEqual(meta["resolvedAgainst"], os.path.realpath(self.r1))
+
+    def test_ambiguous_relative_path_is_an_error(self):
+        resolved, _meta, err = resolve_input_path("src/app.ts")
+        self.assertIsNone(resolved)
+        self.assertIn("ambiguous", err or "")
+
+    def test_write_outside_known_roots_is_refused(self):
+        outside = os.path.join(tempfile.gettempdir(), "tokensafe_outside_probe.txt")
+        resolved, _meta, err = resolve_input_path(outside, mode="write")
+        self.assertIsNone(resolved)
+        self.assertIn("outside every known workspace root", err or "")
+
+    def test_absolute_path_inside_a_root_is_accepted(self):
+        target = os.path.join(self.r1, "src", "app.ts")
+        resolved, meta, err = resolve_input_path(target, mode="write")
+        self.assertIsNone(err)
+        self.assertEqual(resolved, os.path.abspath(target))
+        self.assertEqual(meta["root"], os.path.realpath(self.r1))
+
+    def test_rebase_edits_turns_absolute_into_repo_relative(self):
+        target = os.path.join(self.r1, "src", "app.ts")
+        edits, base, err = rebase_edits([{"path": target, "hunks": []}])
+        self.assertIsNone(err)
+        self.assertEqual(base, os.path.realpath(self.r1))
+        self.assertEqual(edits[0]["path"], "src/app.ts")
+
+    def test_rebase_edits_refuses_paths_spanning_two_roots(self):
+        edits, base, err = rebase_edits([
+            {"path": os.path.join(self.r1, "src", "app.ts"), "hunks": []},
+            {"path": os.path.join(self.r2, "src", "app.ts"), "hunks": []},
+        ])
+        self.assertIsNone(base)
+        self.assertIn("span no single known root", err or "")
+
+    def test_apply_edits_accepts_an_absolute_path_inside_a_root(self):
+        from src import mcp_server
+        target = os.path.join(self.r1, "src", "app.ts")
+        res = mcp_server.handle_tool_call("apply_edits", {
+            "edits": [{
+                "path": target,
+                "hunks": [{"target": "export const a = 1;", "replacement": "export const a = 2;"}],
+            }],
+        })
+        self.assertFalse(res.get("isError"))
+        with open(target, "r", encoding="utf-8") as f:
+            self.assertIn("export const a = 2;", f.read())
+
+
+if __name__ == "__main__":
+    unittest.main()

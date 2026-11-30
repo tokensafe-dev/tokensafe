@@ -693,6 +693,12 @@ class MetricsTracker:
             life_saved - life_estimated
         )
         saved_estimated = (ev_row["active_saved_estimated"] if ev_row else 0) + life_estimated
+        if saved_estimated and saved_measured:
+            savings_basis = "mixed"
+        elif saved_estimated:
+            savings_basis = "estimated"
+        else:
+            savings_basis = "measured"
 
         return {
             "session_count": max(session_count, 1 if total_events > 0 else 0),
@@ -702,6 +708,7 @@ class MetricsTracker:
             "total_saved_tokens": total_saved,
             "total_saved_tokens_measured": saved_measured,
             "total_saved_tokens_estimated": saved_estimated,
+            "total_saved_tokens_basis": savings_basis,
             "overall_reduction_pct": round(overall_reduction, 1),
             "total_usd_saved": round(total_usd, 4),
             "total_usd_saved_approx": True,  # USD is a derived estimate (~$3.0/M Claude Sonnet baseline), never a bill

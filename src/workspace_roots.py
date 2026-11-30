@@ -1,0 +1,246 @@
+"""Per-server workspace roots and one path resolver for every MCP tool.
+
+Hosts that open several folders (ZCode sends ``workspacePaths``) previously had
+that list consumed only by the routing brief: relative paths resolved against
+the server's spawn cwd, ``apply_edits`` refused absolute paths outright, and the
+error never said which root was tried. This module keeps the roots the host
+declared and resolves every path through one function with one error shape
+(``resolved against: ...`` + ``known roots: ...``).
+"""
+from __future__ import annotations
+
+import os
+import threading
+from typing import Any, Dict, Iterable, List, Optional, Tuple
+
+from src.paths import is_plugin_or_system_dir
+
+_LOCK = threading.Lock()
+_ROOTS: List[str] = []
+
+
+def _clean(path: Any) -> Optional[str]:
+    """Absolute, real, existing directory that may act as a workspace root."""
+    try:
+        p = os.path.realpath(os.path.abspath(os.path.expanduser(str(path))))
+    except (OSError, ValueError, TypeError):
+        return None
+    if not p or not os.path.isdir(p) or is_plugin_or_system_dir(p):
+        return None
+    return p
+
+
+def register_roots(paths: Iterable[Any]) -> List[str]:
+    """Adds every usable root once; returns the roots added by this call."""
+    added: List[str] = []
+    with _LOCK:
+        for raw in paths or ():
+            p = _clean(raw)
+            if p and p not in _ROOTS:
+                _ROOTS.append(p)
+                added.append(p)
+    return added
+
+
+def register_root(path: Any) -> Optional[str]:
+    added = register_roots([path])
+    return added[0] if added else None
+
+
+def known_roots() -> List[str]:
+    with _LOCK:
+        return list(_ROOTS)
+
+
+def reset_roots(paths: Iterable[Any] = ()) -> List[str]:
+    """Replaces the registry (tests and a host that re-sends workspacePaths)."""
+    with _LOCK:
+        _ROOTS.clear()
+    return register_roots(paths)
+
+
+def _within(root: str, path: str) -> bool:
+    try:
+        real_root = os.path.realpath(root)
+        real_path = os.path.realpath(path)
+        return os.path.commonpath([real_root, real_path]) == real_root
+    except (OSError, ValueError):
+        return False
+
+
+def _fmt_roots(roots: List[str]) -> str:
+    return ", ".join(f"'{r}'" for r in roots) if roots else "none registered"
+
+
+def _meta(resolved_against: Optional[str], root: Optional[str], raw: str, absolute: bool) -> Dict[str, Any]:
+    return {
+        "input": raw,
+        "resolvedAgainst": resolved_against,
+        "root": root,
+        "absoluteInput": absolute,
+    }
+
+
+def _outside_write_error(raw: str, roots: List[str]) -> str:
+    return (
+        f"path '{raw}' is outside every known workspace root ({_fmt_roots(roots)}). "
+        "Writes are confined to a registered root; pass 'root' (the repo root) plus a "
+        "repo-relative path, or an absolute path inside 'root'."
+    )
+
+
+def _not_found_error(raw: str, tried: List[str], roots: List[str]) -> str:
+    tried_s = ", ".join(f"'{t}'" for t in tried) if tried else "none"
+    return (
+        f"path '{raw}' does not exist (resolved against: {tried_s}; known roots: {_fmt_roots(roots)}). "
+        "Pass 'root' (the repo root) plus a repo-relative path, or an absolute path."
+    )
+
+
+def resolve_input_path(
+    raw: Any,
+    *,
+    base: Optional[Any] = None,
+    mode: str = "read",
+    must_exist: bool = True,
+    roots: Optional[List[str]] = None,
+) -> Tuple[Optional[str], Dict[str, Any], Optional[str]]:
+    """Resolves one caller-supplied path to an absolute path.
+
+    Resolution order: explicit ``base``, the server's process cwd, then exactly
+    one registered root. An absolute path is accepted only inside a registered
+    root (or the explicit base) when ``mode='write'``. Ambiguity is an error,
+    never a silent pick: a relative path that exists under two open folders
+    cannot be guessed correctly.
+    """
+    raw_s = str(raw or "").strip()
+    if not raw_s:
+        return None, _meta(None, None, raw_s, False), "empty path"
+    known = list(roots) if roots is not None else known_roots()
+    absolute = os.path.isabs(raw_s)
+
+    if absolute:
+        # Keep the caller's logical path (do not collapse symlinks): the read
+        # cache and the firewall key on the path the caller passed.
+        real = os.path.abspath(raw_s)
+        if mode == "write":
+            root = None
+            if base:
+                b = _clean(base) or os.path.abspath(os.path.expanduser(str(base)))
+                if _within(b, real):
+                    root = b
+            if not root:
+                root = next((r for r in sorted(known, key=len, reverse=True) if _within(r, real)), None)
+            if not root:
+                return None, _meta(None, None, raw_s, True), _outside_write_error(raw_s, known)
+            return real, _meta(root, root, raw_s, True), None
+        if must_exist and not os.path.exists(real):
+            return None, _meta(real, None, raw_s, True), _not_found_error(raw_s, [real], known)
+        return real, _meta(real, next((r for r in known if _within(r, real)), None), raw_s, True), None
+
+    tried: List[str] = []
+    bases: List[str] = []
+    if base:
+        bases.append(os.path.abspath(os.path.expanduser(str(base))))
+    cwd = os.getcwd()
+    if cwd and os.path.isdir(cwd):
+        real_cwd = os.path.realpath(cwd)
+        if real_cwd not in bases:
+            bases.append(real_cwd)
+
+    for b in bases:
+        cand = os.path.abspath(os.path.join(b, raw_s))
+        tried.append(b)
+        exists = os.path.exists(cand) if must_exist else os.path.isdir(os.path.dirname(cand))
+        if not exists:
+            continue
+        if mode == "write" and not (_within(b, cand) or any(_within(r, cand) for r in known)):
+            continue
+        return cand, _meta(b, b if _within(b, cand) else None, raw_s, False), None
+
+    matches: List[Tuple[str, str]] = []
+    for r in known:
+        cand = os.path.abspath(os.path.join(r, raw_s))
+        tried.append(r)
+        exists = os.path.exists(cand) if must_exist else os.path.isdir(os.path.dirname(cand))
+        if exists and all(cand != seen for seen, _ in matches):
+            matches.append((cand, r))
+
+    if len(matches) == 1:
+        cand, r = matches[0]
+        return cand, _meta(r, r, raw_s, False), None
+    if len(matches) > 1:
+        return None, _meta(None, None, raw_s, False), (
+            f"path '{raw_s}' is ambiguous: it exists under {len(matches)} known roots "
+            f"({', '.join(repr(r) for _, r in matches)}). Pass 'root' or an absolute path inside one of them."
+        )
+    return None, _meta(None, None, raw_s, False), _not_found_error(raw_s, tried, known)
+
+
+def rebase_edits(
+    edits: Any,
+    *,
+    cwd: Optional[Any] = None,
+    roots: Optional[List[str]] = None,
+) -> Tuple[Any, Optional[str], Optional[str]]:
+    """Normalizes absolute edit paths to repo-relative under one base.
+
+    Returns ``(edits, base_dir, error)``. Absolute paths are accepted only when
+    they all live inside one root: the explicit ``cwd`` (or the process cwd),
+    else a single registered root. Mixed roots are a hard error — one call
+    edits one tree, which keeps containment honest.
+    """
+    if not isinstance(edits, list):
+        return edits, None, None
+    known = list(roots) if roots is not None else known_roots()
+    absolutes: List[str] = []
+    for item in edits:
+        if isinstance(item, dict):
+            p = str(item.get("path") or "").strip()
+            if p and os.path.isabs(p):
+                absolutes.append(os.path.realpath(os.path.abspath(p)))
+    if not absolutes:
+        base = _clean(cwd) if cwd else None
+        return edits, base, None
+
+    base: Optional[str] = None
+    if cwd:
+        candidate = _clean(cwd) or os.path.realpath(os.path.abspath(os.path.expanduser(str(cwd))))
+        outside = [p for p in absolutes if not _within(candidate, p)]
+        if outside:
+            return edits, None, (
+                f"absolute edit path(s) are outside the requested cwd '{candidate}': "
+                f"{', '.join(outside)}. Pass a repo-relative path under 'cwd', or set 'cwd' "
+                f"to the root that contains them (known roots: {_fmt_roots(known)})."
+            )
+        base = candidate
+
+    if not base:
+        real_cwd = os.path.realpath(os.getcwd())
+        if all(_within(real_cwd, p) for p in absolutes):
+            base = real_cwd
+
+    if not base:
+        candidates = [r for r in known if all(_within(r, p) for p in absolutes)]
+        if candidates:
+            base = sorted(candidates, key=len, reverse=True)[0]
+        else:
+            return edits, None, (
+                "absolute edit path(s) span no single known root: "
+                f"{', '.join(absolutes)} (known roots: {_fmt_roots(known)}). "
+                "Pass 'cwd' (the repo root) plus repo-relative 'path' values; one call edits one root."
+            )
+
+    normalized: List[Any] = []
+    for item in edits:
+        if not isinstance(item, dict):
+            normalized.append(item)
+            continue
+        copy = dict(item)
+        p = str(copy.get("path") or "").strip()
+        if p and os.path.isabs(p):
+            copy["path"] = os.path.relpath(
+                os.path.realpath(os.path.abspath(p)), base
+            ).replace("\\", "/")
+        normalized.append(copy)
+    return normalized, base, None

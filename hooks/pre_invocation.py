@@ -252,7 +252,9 @@ def _handle(payload: dict) -> dict:
             history_tokens=history_mass,
             transcript_path=transcript_path
         )
-        if budget["used_pct"] >= 80 and budget["instrumented_events"] >= 3:
+        used_pct = budget.get("used_pct")
+        if (budget.get("measurement") == "measured"
+                and used_pct is not None and used_pct >= 80):
             already = tracker.get_last_event(conversation_id, "BUDGET_WARNING")
             if not already:
                 if transcript_path:
@@ -260,9 +262,10 @@ def _handle(payload: dict) -> dict:
                               f"now to fold past turns before continuing.")
                 else:
                     action = budget["recommendation"]
+                token_count = budget.get("used_tokens") or budget.get("used_estimated") or 0
                 warn = (
-                    f"🧠 **Context Budget:** ~{budget['used_pct']}% of the estimated window used "
-                    f"({budget['used_estimated']:,}/{budget['window_tokens']:,} tokens). {action}"
+                    f"🧠 **Context Budget:** ~{used_pct}% of the window measured "
+                    f"({token_count:,}/{budget['window_tokens']:,} prompt tokens). {action}"
                 )
                 inject_steps.append({
                     "systemMessage": {
@@ -275,7 +278,8 @@ def _handle(payload: dict) -> dict:
                     event_type="BUDGET_WARNING",
                     original_tokens=0,
                     optimized_tokens=0,
-                    details={"used_pct": budget["used_pct"], "window": budget["window_tokens"]}
+                    details={"used_pct": used_pct, "window": budget["window_tokens"],
+                             "measurement": budget.get("measurement")}
                 )
     except Exception:
         pass

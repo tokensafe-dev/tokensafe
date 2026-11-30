@@ -231,6 +231,15 @@ class CodeFTSIndex:
             "duration_ms": duration_ms
         }
 
+    def indexed_file_count(self) -> int:
+        """Distinct files in the index (0 when it was never built)."""
+        try:
+            with self._get_connection() as con:
+                row = con.execute("SELECT COUNT(*) FROM file_meta").fetchone()
+                return int(row[0] or 0) if row else 0
+        except Exception:
+            return 0
+
     def search(
         self,
         query: str,

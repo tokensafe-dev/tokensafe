@@ -500,5 +500,47 @@ class WebReader:
             cls.last_tier = "error"
             return "", False, f"Fetch error: {e}"
 
+    @classmethod
+    def fetch_raw(
+        cls,
+        url: str,
+        timeout: float = 3.0,
+        max_bytes: int = 2 * 1024 * 1024,
+        accept: str = "*/*",
+    ) -> Tuple[Optional[int], bytes, Dict[str, str], Optional[str]]:
+        """Fetches exact bytes (no HTML→Markdown, no shared cache).
+
+        Deploy probes need the raw hashed chunk and the HTTP status; `fetch_url`
+        exists to hand clean Markdown to a model. The SSRF and redirect guards
+        are shared with `fetch_url`.
+        Returns (status, body, headers, error).
+        """
+        if not cls.is_safe_url(url):
+            return None, b"", {}, f"Refused to fetch potentially unsafe or internal URL: {url}"
+        headers = {
+            "User-Agent": "Mozilla/5.0 (compatible; TokenSafeProbe/4.13; +https://tokensafe.dev)",
+            "Accept": accept,
+            "Cache-Control": "no-cache",
+        }
+        req = urllib.request.Request(url, headers=headers)
+        try:
+            opener = urllib.request.build_opener(_SafeRedirectHandler)
+            with opener.open(req, timeout=timeout) as resp:
+                status = int(getattr(resp, "status", 0) or 0)
+                raw = resp.read(max_bytes + 1)
+                if len(raw) > max_bytes:
+                    raw = raw[:max_bytes]
+                hdrs = {k.lower(): v for k, v in resp.headers.items()}
+                return status, raw, hdrs, None
+        except urllib.error.HTTPError as e:
+            body = b""
+            try:
+                body = e.read(max_bytes)
+            except Exception:
+                pass
+            return int(getattr(e, "code", 0) or 0), body, {}, f"HTTP Error {getattr(e, 'code', '')}"
+        except Exception as e:
+            return None, b"", {}, f"Fetch error: {e}"
+
 
 sanitize_url = WebReader.sanitize_url

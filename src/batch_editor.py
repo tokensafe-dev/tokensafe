@@ -579,14 +579,24 @@ def execute_batch_edits(
             continue
 
         if os.path.isabs(rel_path):
-            failed_files.append({
-                "path": rel_path,
-                "error": (
-                    "Absolute paths are disallowed: edit paths are resolved inside one working directory. "
-                    "Pass 'cwd' (the repo root, absolute) with repo-relative 'path' values instead."
-                ),
-            })
-            continue
+            # Defense in depth: the MCP wrapper rebases absolute paths that live
+            # inside one known root. A direct caller is accepted only inside the
+            # selected base, so containment remains the single write boundary.
+            abs_candidate = os.path.realpath(os.path.abspath(rel_path))
+            try:
+                inside = os.path.commonpath([real_base, abs_candidate]) == real_base
+            except ValueError:
+                inside = False
+            if not inside:
+                failed_files.append({
+                    "path": rel_path,
+                    "error": (
+                        f"absolute path '{rel_path}' is outside the working directory '{base_dir}'. "
+                        "Pass 'cwd' (the repo root) with a repo-relative 'path' value."
+                    ),
+                })
+                continue
+            rel_path = os.path.relpath(abs_candidate, real_base).replace("\\", "/")
 
         abs_path = os.path.normpath(os.path.join(base_dir, rel_path))
         real_target = os.path.realpath(abs_path)

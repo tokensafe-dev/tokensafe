@@ -15,6 +15,7 @@ Powers:
 """
 
 import ast
+import glob
 import hashlib
 import json
 import os
@@ -27,6 +28,7 @@ import time
 from typing import Dict, Set, List, Optional, Tuple, Any
 
 from src.paths import resolve_data_dir
+from src.globmatch import GlobPatternError, compile_patterns, matches_any, split_negations
 
 IGNORED_DIRS = {
     ".git", ".hg", ".svn", "node_modules", "dist", "build", "venv", ".venv",
@@ -52,10 +54,9 @@ _SKIP_CALLS = {
     "true", "false", "null", "undefined", "None", "True", "False",
 }
 
-# v7: endpoint extraction learned chained router calls (Elysia/Fastify `.post("/x")`),
-# file-level framework prefixes and app.use('/p', router) mounts; older caches hold
-# an empty endpoint set for those stacks.
-_CACHE_SCHEMA_VERSION = 7
+# v8: JS/TS extraction learned dynamic `import('./X')`, `React.lazy(() => import(...))`
+# and literal `import.meta.glob` patterns; v7 caches have neither edge nor glob set.
+_CACHE_SCHEMA_VERSION = 8
 
 _STATIC_ASSET_EXTS = {
     ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".webp",
@@ -89,6 +90,41 @@ def _is_generated_asset(rel_path: str, filename: str) -> bool:
     if not _BUNDLE_HASH_RE.match(filename):
         return False
     return "/public/assets/" in normalized or "/dist/assets/" in normalized
+
+
+def _balanced_call_args(text: str, open_paren_idx: int) -> str:
+    """Text between `(` and its matching `)` (string literals aware)."""
+    depth = 0
+    quote = ""
+    i = open_paren_idx
+    while i < len(text):
+        ch = text[i]
+        if quote:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == quote:
+                quote = ""
+        elif ch in ("'", '"', "`"):
+            quote = ch
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return text[open_paren_idx + 1:i]
+        i += 1
+    return text[open_paren_idx + 1:]
+
+
+def _glob_pattern_to_rel(root_dir: str, src_dir: str, pattern: str) -> str:
+    """Resolves a Vite file-relative glob to a repo-relative pattern."""
+    p = str(pattern or "").replace("\\", "/").strip()
+    if p.startswith("/"):
+        return p.lstrip("/")
+    base = os.path.join(root_dir, src_dir) if src_dir else root_dir
+    joined = os.path.normpath(os.path.join(base, p))
+    return os.path.relpath(joined, root_dir).replace("\\", "/")
 
 
 _BACKEND_ROUTE_PATTERNS = [
@@ -356,6 +392,7 @@ class CodeGraph:
         self.file_mtimes: Dict[str, float] = {}            # file_rel_path -> mtime
         self.file_stats: Dict[str, Tuple[float, int]] = {} # file_rel_path -> (mtime, size)
         self.file_imports: Dict[str, Set[str]] = {}        # file_rel_path -> raw imported modules
+        self.glob_imports: Dict[str, Set[str]] = {}        # file_rel_path -> import.meta.glob patterns
         self.file_endpoints: Dict[str, List[Tuple[str, Optional[str], Optional[str]]]] = {}  # rel_path -> [(norm_route, sym_key, http_method)]
         self.file_api_calls: Dict[str, List[Tuple[str, Optional[str], Optional[str]]]] = {}  # rel_path -> [(norm_route, sym_key, http_method)]
         self.file_mounts: Dict[str, List[Tuple[str, str, str]]] = {}  # rel_path -> [(url_prefix, router_ident, module_or_".")]
@@ -394,6 +431,7 @@ class CodeGraph:
         self.file_stats.clear()
         self.file_mtimes.clear()
         self.file_imports.clear()
+        self.glob_imports.clear()
         self.file_endpoints.clear()
         self.file_api_calls.clear()
         self.file_mounts.clear()
@@ -438,6 +476,13 @@ class CodeGraph:
                     self.file_imports = {}
                     for row in cur.execute("SELECT rel_path, imported FROM file_imports").fetchall():
                         self.file_imports.setdefault(row[0], set()).add(row[1])
+
+                    self.glob_imports = {}
+                    try:
+                        for row in cur.execute("SELECT rel_path, pattern FROM glob_imports").fetchall():
+                            self.glob_imports.setdefault(row[0], set()).add(row[1])
+                    except sqlite3.OperationalError:
+                        pass
 
                     self.edges = {}
                     self.rev_edges = {}
@@ -507,6 +552,7 @@ class CodeGraph:
                     }
                     self.file_mtimes = {k: v[0] for k, v in self.file_stats.items()}
                     self.file_imports = {k: set(v) for k, v in data.get("file_imports", {}).items()}
+                    self.glob_imports = {k: set(v) for k, v in data.get("glob_imports", {}).items()}
                     self.last_scanned = float(data.get("last_scanned", 0.0))
                     # Migrate to SQLite format
                     self._save_disk_cache()
@@ -541,6 +587,7 @@ class CodeGraph:
                     cur.execute("CREATE TABLE symbols (sym_key TEXT PRIMARY KEY, rel_path TEXT, name TEXT, kind TEXT, line_start INTEGER, line_end INTEGER, signature TEXT)")
                     cur.execute("CREATE TABLE file_symbols (rel_path TEXT, sym_key TEXT, idx INTEGER, PRIMARY KEY (rel_path, sym_key))")
                     cur.execute("CREATE TABLE file_imports (rel_path TEXT, imported TEXT, PRIMARY KEY (rel_path, imported))")
+                    cur.execute("CREATE TABLE glob_imports (rel_path TEXT, pattern TEXT, PRIMARY KEY (rel_path, pattern))")
                     cur.execute("CREATE TABLE edges (source TEXT, target TEXT, PRIMARY KEY (source, target))")
                     cur.execute("CREATE TABLE api_endpoints (rel_path TEXT, route TEXT, sym_key TEXT, method TEXT)")
                     cur.execute("CREATE TABLE api_calls (rel_path TEXT, route TEXT, sym_key TEXT, method TEXT)")
@@ -576,6 +623,10 @@ class CodeGraph:
                     cur.executemany(
                         "INSERT INTO file_imports VALUES (?, ?)",
                         [(rel_path, imp) for rel_path, imps in self.file_imports.items() for imp in imps],
+                    )
+                    cur.executemany(
+                        "INSERT INTO glob_imports VALUES (?, ?)",
+                        [(rel_path, pat) for rel_path, pats in self.glob_imports.items() for pat in pats],
                     )
                     cur.executemany(
                         "INSERT INTO edges VALUES (?, ?)",
@@ -712,6 +763,7 @@ class CodeGraph:
         """Removes symbols, imports, and edges belonging to a file."""
         sym_keys = self.file_symbols.pop(rel_path, [])
         self.file_imports.pop(rel_path, None)
+        self.glob_imports.pop(rel_path, None)
         self.file_endpoints.pop(rel_path, None)
         self.file_api_calls.pop(rel_path, None)
         self.file_mounts.pop(rel_path, None)
@@ -750,6 +802,7 @@ class CodeGraph:
         file_node = f"file:{rel_path}"
         self.file_symbols[rel_path] = []
         self.file_imports[rel_path] = set()
+        self.glob_imports[rel_path] = set()
 
         _, ext = os.path.splitext(full_path)
         ext = ext.lower()
@@ -1035,6 +1088,8 @@ class CodeGraph:
         for mod in data.get("imports", []):
             self.file_imports[rel_path].add(mod)
             self.add_edge(file_node, f"mod:{mod}")
+        for pattern in data.get("glob_imports", []):
+            self.glob_imports[rel_path].add(pattern)
         for sym in data.get("imported_symbols", []):
             self.add_edge(file_node, f"sym:{sym}")
 
@@ -1141,6 +1196,21 @@ class CodeGraph:
                 if mod:
                     self.file_imports[rel_path].add(mod)
                     self.add_edge(file_node, f"mod:{mod}")
+            # Dynamic import: `import('./X')` and `React.lazy(() => import('./X'))`.
+            # The static regex requires whitespace after `import`, so lazy routes
+            # produced no edge and impact analysis reported "no consumers".
+            for m in re.finditer(r"""\bimport\s*\(\s*['"]([^'"]+)['"]\s*\)""", cleaned_text):
+                mod = m.group(1)
+                if mod:
+                    self.file_imports[rel_path].add(mod)
+                    self.add_edge(file_node, f"mod:{mod}")
+            # Vite glob imports are patterns, not module specifiers: record them
+            # and expand against the indexed file set in _resolve_local_imports.
+            for m in re.finditer(r"""import\s*\.\s*meta\s*\.\s*glob(?:Eager)?\s*\(""", cleaned_text):
+                args = _balanced_call_args(cleaned_text, m.end() - 1)
+                for lit in re.findall(r"""['"`]([^'"`]+)['"`]""", args):
+                    if lit and "${" not in lit:
+                        self.glob_imports[rel_path].add(lit)
         elif ext == ".go":
             for m in re.finditer(r'^\s*import\s+(?:[A-Za-z_.]+\s+)?"([^"]+)"', cleaned_text, re.MULTILINE):
                 self.file_imports[rel_path].add(m.group(1))
@@ -1342,6 +1412,68 @@ class CodeGraph:
                 for target_rel in self._resolve_single_import(mod, src_dir, ext, indexed_files, dir_to_files):
                     if target_rel != rel_path:
                         self.add_edge(src_node, f"file:{target_rel}")
+
+        # Expand `import.meta.glob` patterns last: the indexed file set is now
+        # known, and brace patterns must be expanded rather than fnmatched.
+        for rel_path, patterns in self.glob_imports.items():
+            src_node = f"file:{rel_path}"
+            src_dir = os.path.dirname(rel_path)
+            positive, negative = split_negations(patterns)
+            try:
+                pos = [
+                    p
+                    for pattern in positive
+                    for p in compile_patterns(_glob_pattern_to_rel(self.root_dir, src_dir, pattern))
+                ]
+                neg = [
+                    p
+                    for pattern in negative
+                    for p in compile_patterns(_glob_pattern_to_rel(self.root_dir, src_dir, pattern))
+                ]
+            except GlobPatternError:
+                continue
+            if not pos:
+                continue
+            for target_rel in indexed_files:
+                if target_rel == rel_path:
+                    continue
+                if matches_any(pos, target_rel) and not matches_any(neg, target_rel):
+                    self.add_edge(src_node, f"file:{target_rel}")
+
+            # Vite globs often point at assets the graph does not index (locale
+            # JSON, SVG, markdown). Register the matched files as plain file
+            # nodes so impact analysis can still answer "who imports this".
+            for pattern in positive:
+                rel_pattern = _glob_pattern_to_rel(self.root_dir, src_dir, pattern)
+                if os.path.isabs(rel_pattern) or rel_pattern.startswith(".."):
+                    continue
+                try:
+                    fs_matches = glob.glob(os.path.join(self.root_dir, rel_pattern), recursive=True)
+                except (OSError, re.error):
+                    continue
+                for full_path in fs_matches[:200]:
+                    if not os.path.isfile(full_path):
+                        continue
+                    target_rel = os.path.relpath(full_path, self.root_dir).replace("\\", "/")
+                    if target_rel == rel_path:
+                        continue
+                    if any(part in IGNORED_DIRS for part in target_rel.split("/")):
+                        continue
+                    if _is_generated_asset(target_rel, os.path.basename(target_rel)):
+                        continue
+                    if matches_any(neg, target_rel):
+                        continue
+                    if target_rel not in self.file_stats and target_rel not in self.file_symbols:
+                        try:
+                            st = os.stat(full_path)
+                            if not stat.S_ISREG(st.st_mode) or st.st_size > 2 * 1024 * 1024:
+                                continue
+                        except OSError:
+                            continue
+                        self.file_stats[target_rel] = (st.st_mtime, st.st_size)
+                        self.file_mtimes[target_rel] = st.st_mtime
+                        self.file_symbols.setdefault(target_rel, [])
+                    self.add_edge(src_node, f"file:{target_rel}")
 
     @staticmethod
     def _resolve_single_import(
@@ -2032,6 +2164,91 @@ class CodeGraph:
             )
         return result
 
+    def _suggest_targets(self, target: str, limit: int = 5) -> List[str]:
+        """Basename candidates for a target that is not in the graph."""
+        base = os.path.basename((target or "").replace("\\", "/")).lower()
+        if not base:
+            return []
+        pool = sorted(set(self.file_stats) | set(self.file_symbols))
+        exact = [p for p in pool if os.path.basename(p).lower() == base]
+        if exact:
+            return exact[:limit]
+        stem = base.rsplit(".", 1)[0]
+        if len(stem) < 3:
+            return []
+        return [p for p in pool if stem in os.path.basename(p).lower()][:limit]
+
+    def _text_references(
+        self,
+        name: str,
+        target_file: str = "",
+        max_files: int = 800,
+        deadline_s: float = 3.0,
+        max_hits: int = 20,
+    ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+        """Bounded grep for a component/symbol name when import edges miss.
+
+        Lazy imports, string-built module paths and JSX-only usage leave no edge
+        in the graph; an empty `directDependents` must not read as "no
+        consumers". Every hit is labelled probable, never confirmed.
+        """
+        token = os.path.basename((name or "").replace("\\", "/")).rsplit(".", 1)[0]
+        token = re.sub(r"[^A-Za-z0-9_$]", "", token)
+        indexed = [
+            p
+            for p in sorted(set(self.file_stats) | set(self.file_symbols))
+            if p != target_file and not _is_generated_asset(p, os.path.basename(p))
+        ]
+        total = len(indexed)
+        if len(token) < 3 or not indexed:
+            return [], {"scanned_files": 0, "total_files": total, "partial": False}
+        word_re = re.compile(rf"(?<![\w$]){re.escape(token)}(?![\w$])")
+        jsx_re = re.compile(rf"<\s*{re.escape(token)}(?=[\s/>])")
+        call_re = re.compile(rf"(?<![\w$.]){re.escape(token)}\s*\(")
+        target_dir = os.path.dirname(target_file)
+        ordered = sorted(
+            indexed,
+            key=lambda p: (
+                0 if target_dir and os.path.dirname(p) == target_dir else 1,
+                0 if token.lower() in os.path.basename(p).lower() else 1,
+                p,
+            ),
+        )
+        start = time.monotonic()
+        hits: List[Dict[str, Any]] = []
+        scanned = 0
+        for rel in ordered:
+            if scanned >= max_files or time.monotonic() - start > deadline_s:
+                break
+            full = os.path.join(self.root_dir, rel)
+            try:
+                if os.path.getsize(full) > 1024 * 1024:
+                    continue
+                with open(full, "r", encoding="utf-8", errors="replace") as fh:
+                    lines = fh.readlines()
+            except OSError:
+                continue
+            scanned += 1
+            for line_no, line in enumerate(lines, 1):
+                if not word_re.search(line):
+                    continue
+                if jsx_re.search(line):
+                    kind = "jsx"
+                elif call_re.search(line):
+                    kind = "call"
+                else:
+                    kind = "identifier"
+                hits.append({
+                    "file": rel,
+                    "line": line_no,
+                    "kind": kind,
+                    "text": line.strip()[:120],
+                    "confidence": "probable",
+                })
+                if len(hits) >= max_hits:
+                    return hits, {"scanned_files": scanned, "total_files": total, "partial": True}
+        return hits, {"scanned_files": scanned, "total_files": total, "partial": scanned < total}
+
     def get_static_impact(self, target: str, max_depth: int = 3) -> Dict[str, Any]:
         """
         Static impact analysis over the AST graph: reverse-dependency walk
@@ -2043,19 +2260,46 @@ class CodeGraph:
             "sourceAdapter": "tokensafe-graph-engine",
             "confidence": "probable",
         }
-        t = (target or "").strip()
-        if not t:
-            return {"target": t, "mode": "STATIC_IMPACT", "error": "target is required", "evidence": evidence}
+        raw = (target or "").strip()
+        if not raw:
+            return {
+                "target": raw,
+                "targetResolved": False,
+                "mode": "STATIC_IMPACT",
+                "error": "target is required",
+                "warnings": ["target is required"],
+                "directDependents": [],
+                "transitiveDependents": [],
+                "textLevelReferences": [],
+                "counts": {"direct": 0, "transitive": 0, "textLevel": 0},
+                "evidence": evidence,
+            }
+
+        # `path=` reaches this method absolute (MCP injects the absolute file
+        # target); without normalisation no repo-relative node could match and
+        # the empty result read as "no consumers".
+        t = raw[5:] if raw.startswith("file:") else raw
+        t = self._as_repo_rel(t)
+        indexed_files = set(self.file_stats) | set(self.file_symbols)
 
         start_nodes: Set[str] = set()
-        if t.startswith("file:"):
-            start_nodes.add(t)
+        if raw.startswith("file:") and t in indexed_files:
+            start_nodes.add(f"file:{t}")
+        if t in indexed_files:
+            start_nodes.add(f"file:{t}")
         for sk, sym in self.symbols.items():
             if t.lower() in sym.name.lower() or t.lower() in sym.file_path.lower():
                 start_nodes.add(sk)
-        for rel_path in self.file_symbols:
+        for rel_path in indexed_files:
             if t.lower() in rel_path.lower():
                 start_nodes.add(f"file:{rel_path}")
+
+        target_resolved = bool(start_nodes)
+        warnings: List[str] = []
+        suggestions: List[str] = []
+        if not target_resolved:
+            suggestions = self._suggest_targets(t)
+            warnings.append("target not found in the graph index: no static import edges were walked")
 
         visited: Dict[str, int] = {}
         frontier = [(n, 0) for n in start_nodes]
@@ -2078,8 +2322,26 @@ class CodeGraph:
                 return {"type": "symbol", "name": sym.name, "kind": sym.kind, "file": sym.file_path}
             return {"type": "node", "id": node}
 
-        direct = [_node_info(n) for n, d in visited.items() if d == 1 and n not in start_nodes]
-        transitive = [_node_info(n) for n, d in visited.items() if d > 1]
+        direct_all = [_node_info(n) for n, d in visited.items() if d == 1 and n not in start_nodes]
+        transitive_all = [_node_info(n) for n, d in visited.items() if d > 1]
+        if len(direct_all) > 20:
+            warnings.append(f"directDependents truncated at 20 of {len(direct_all)}")
+        if len(transitive_all) > 20:
+            warnings.append(f"transitiveDependents truncated at 20 of {len(transitive_all)}")
+
+        text_refs, text_cov = self._text_references(
+            t, target_file=t if t in indexed_files else ""
+        )
+        if not direct_all and not transitive_all and text_refs:
+            warnings.append(
+                f"no static import edge reaches this target; {len(text_refs)} probable "
+                "text-level reference(s) found (lazy import, dynamic path or JSX-only usage)"
+            )
+        if text_cov.get("partial"):
+            warnings.append(
+                "text-level reference scan was bounded "
+                f"({text_cov.get('scanned_files')}/{text_cov.get('total_files')} files)"
+            )
 
         frontend_callers = []
         for link in self.api_links:
@@ -2097,9 +2359,25 @@ class CodeGraph:
 
         return {
             "target": t,
+            "targetRequested": raw,
+            "targetResolved": target_resolved,
             "mode": "STATIC_IMPACT",
-            "directDependents": direct[:20],
-            "transitiveDependents": transitive[:20],
+            "directDependents": direct_all[:20],
+            "transitiveDependents": transitive_all[:20],
+            "textLevelReferences": text_refs[:20],
+            "counts": {
+                "direct": len(direct_all),
+                "transitive": len(transitive_all),
+                "textLevel": len(text_refs),
+            },
+            "truncated": {
+                "direct": len(direct_all) > 20,
+                "transitive": len(transitive_all) > 20,
+                "textLevel": len(text_refs) > 20,
+            },
+            "textLevelCoverage": text_cov,
+            "warnings": warnings,
+            "suggestions": suggestions,
             "crossStack": {
                 "frontendCallers": frontend_callers[:20],
                 "count": len(frontend_callers),

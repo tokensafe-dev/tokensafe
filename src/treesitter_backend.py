@@ -427,6 +427,7 @@ class TreeSitterBackend:
         lines = code.splitlines()
         imports: List[str] = []
         imported_symbols: List[str] = []
+        glob_imports: List[str] = []
         symbols: List[Dict[str, Any]] = []
         seen_keys: Set[str] = set()
         calls: List[Tuple[str, str]] = []
@@ -440,11 +441,34 @@ class TreeSitterBackend:
                 ext == ".rb" and ntype == "call"
                 and cls._node_text(node, code_bytes).lstrip().startswith(("require", "require_relative"))
             )
-            if ntype in _IMPORT_NODE_TYPES or is_ruby_require:
+            # `export { X } from './x'` carries an import edge; a plain
+            # `export const x = 'literal'` must not be read as one.
+            is_export_from = (
+                ntype == "export_statement"
+                and ext in (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs")
+                and bool(re.search(r"\bfrom\s*['\"]", cls._node_text(node, code_bytes)[:400]))
+            )
+            if ntype in _IMPORT_NODE_TYPES or is_ruby_require or is_export_from:
                 mods, syms = cls._extract_imports_from_node(node, code_bytes, ext)
                 imports.extend(mods)
                 imported_symbols.extend(syms)
                 return
+
+            # Dynamic import and Vite glob calls are call_expressions whose
+            # function token is the bare `import`; the import branch above never
+            # sees them, so lazy routes had no file->file edge.
+            if ntype in ("call_expression", "call") and ext in (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"):
+                raw = cls._node_text(node, code_bytes).lstrip()[:2000]
+                if re.match(r"^import\s*\(", raw):
+                    for lit in re.findall(r"""['"]([^'"]+)['"]""", raw[:400]):
+                        if lit:
+                            imports.append(lit)
+                    return
+                if re.match(r"^import\s*\.\s*meta\s*\.\s*glob(?:Eager)?\s*\(", raw):
+                    for lit in re.findall(r"""['"`]([^'"`]+)['"`]""", raw):
+                        if lit and "${" not in lit:
+                            glob_imports.append(lit)
+                    return
 
             # Go `type Foo struct { ... }` / `type Foo interface { ... }`
             is_go_type = (
@@ -522,6 +546,7 @@ class TreeSitterBackend:
         return {
             "imports": imports,
             "imported_symbols": imported_symbols,
+            "glob_imports": glob_imports,
             "symbols": symbols,
             "calls": calls,
         }

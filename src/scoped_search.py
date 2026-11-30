@@ -178,7 +178,8 @@ class ScopedSearch:
         max_results: int = 25,
         case_sensitive: bool = False,
         use_regex: Optional[bool] = None,
-        per_file: int = 0
+        per_file: int = 0,
+        target_file: Optional[str] = None
     ) -> Dict[str, Any]:
         """
         Executes a bounded code/config search and returns structured results and compact markdown.
@@ -247,6 +248,22 @@ class ScopedSearch:
                     "markdown": f"Regex compilation error: {str(e)}"
                 }
 
+        # `path` pointing at a file must search that file, never its parent
+        # directory: the old dirname fallback returned sibling hits as if they
+        # matched the requested file.
+        if target_file:
+            return cls._search_single_file(
+                query=query,
+                target_file=os.path.abspath(target_file),
+                root_dir=root_dir,
+                scope=scope,
+                pattern=pattern,
+                regex_mode=regex_mode,
+                auto_regex=auto_regex,
+                max_results=max_results,
+                per_file=per_file,
+            )
+
         # Fast-path: SQLite FTS5 trigram BM25 search for plain case-insensitive queries
         if not regex_mode and not case_sensitive and len(query) >= 3 and not any(c in query for c in "*?[]{}()^$+\\|"):
             try:
@@ -277,23 +294,42 @@ class ScopedSearch:
                             })
                             fts_hit_files.add(f_rel)
                     if fts_matches:
+                        try:
+                            indexed_count = int(fts.indexed_file_count() or 0)
+                        except Exception:
+                            indexed_count = 0
+                        coverage_files = indexed_count or len(fts_hit_files)
                         return {
                             "success": True,
                             "query": query,
                             "scope": scope,
                             "source": "fts_trigram",
+                            "path_is_file": False,
                             "files_matched": len(fts_hit_files),
-                            "scanned_files": len(fts_hit_files),
+                            "scanned_files": coverage_files,
+                            "total_files": coverage_files,
                             "total_matches": len(fts_matches),
                             "overflow_matches": sum(overflow.values()),
                             "per_file_cap": per_file_cap,
                             "timed_out": False,
                             "partial": False,
+                            "truncated": len(fts_matches) >= max_results,
+                            "coverage": {
+                                "complete": False,
+                                "stopped_reason": "index_only",
+                                "source": "fts_trigram",
+                                "index_only": True,
+                                "indexed_files": indexed_count,
+                            },
                             "matches": fts_matches,
                             "markdown": cls._render_markdown(
-                                query, fts_matches, len(fts_hit_files), False, max_results,
+                                query, fts_matches, coverage_files, False, max_results,
                                 hit_files=fts_hit_files, scope=scope, root_dir=root_dir,
                                 overflow=overflow, per_file_cap=per_file_cap,
+                                total_files=coverage_files,
+                                stopped_reason="index_only",
+                                coverage_complete=False,
+                                coverage_source="fts_trigram",
                             ),
                         }
             except Exception:
@@ -308,12 +344,16 @@ class ScopedSearch:
                 indexed = 0
                 try:
                     graph = cls._graph_symbol_index(root_dir)
-                    indexed = len(graph.file_symbols) if graph else 0
+                    indexed = len(set(graph.file_stats) | set(graph.file_symbols)) if graph else 0
                 except Exception:
                     indexed = 0
                 markdown = cls._render_markdown(
                     query, symbol_matches, indexed or len(hit_files), False, max_results,
                     hit_files=hit_files, scope=scope, root_dir=root_dir,
+                    total_files=indexed or len(hit_files),
+                    stopped_reason="index_only",
+                    coverage_complete=False,
+                    coverage_source="graph_symbol_index",
                 )
                 if indexed:
                     markdown += (
@@ -325,13 +365,23 @@ class ScopedSearch:
                     "query": query,
                     "scope": scope,
                     "source": "graph_symbol_index",
+                    "path_is_file": False,
                     "files_matched": len(hit_files),
                     "scanned_files": indexed or len(hit_files),
+                    "total_files": indexed or len(hit_files),
                     "total_matches": len(symbol_matches),
                     "overflow_matches": 0,
                     "per_file_cap": cls._resolve_per_file(per_file, max_results),
                     "timed_out": False,
                     "partial": False,
+                    "truncated": len(symbol_matches) >= max_results,
+                    "coverage": {
+                        "complete": False,
+                        "stopped_reason": "index_only",
+                        "source": "graph_symbol_index",
+                        "index_only": True,
+                        "indexed_files": indexed,
+                    },
                     "matches": symbol_matches,
                     "markdown": markdown,
                 }
@@ -347,12 +397,15 @@ class ScopedSearch:
         timeout_seconds = 4.0
         max_scanned_files = 2500
         timed_out = False
+        stopped_reason = "complete"
 
         for dirpath, dirnames, filenames in os.walk(root_dir):
             if time.monotonic() - start_time > timeout_seconds:
                 timed_out = True
+                stopped_reason = "time_budget"
                 break
             if total_scanned_files >= max_scanned_files:
+                stopped_reason = "file_budget"
                 break
 
             # Prune ignored directories in-place (allow safe dot-config dirs like .github/.claude/.gemini)
@@ -365,8 +418,10 @@ class ScopedSearch:
             for fname in sorted(filenames, key=lambda s: (0 if s.lower() in manifest_priority else 1, s.lower())):
                 if time.monotonic() - start_time > timeout_seconds:
                     timed_out = True
+                    stopped_reason = "time_budget"
                     break
                 if total_scanned_files >= max_scanned_files:
+                    stopped_reason = "file_budget"
                     break
                 full_path = os.path.join(dirpath, fname)
                 rel_path = os.path.relpath(full_path, root_dir).replace("\\", "/")
@@ -411,14 +466,29 @@ class ScopedSearch:
                                 hit_files.add(rel_path)
 
                                 if len(matches) >= max_results:
+                                    stopped_reason = "max_results"
                                     break
                 except Exception:
                     continue
 
                 if len(matches) >= max_results:
+                    stopped_reason = "max_results"
                     break
-            if len(matches) >= max_results:
+            if stopped_reason != "complete":
                 break
+
+        # A result cap or a search budget stops the walk before the tree ends;
+        # count the remaining candidates with a name-only pass so coverage says
+        # "240/1,940" instead of presenting 240 as the whole repository.
+        if stopped_reason == "complete":
+            total_candidate_files: Optional[int] = total_scanned_files
+            coverage_complete = True
+        else:
+            total_candidate_files, counted = cls._count_candidate_files(root_dir, scope)
+            coverage_complete = counted
+        partial = stopped_reason in ("file_budget", "time_budget")
+        coverage_complete = (not partial) and coverage_complete
+        truncated = stopped_reason == "max_results"
 
         markdown = cls._render_markdown(
             query,
@@ -435,9 +505,11 @@ class ScopedSearch:
             max_scanned_files=max_scanned_files,
             overflow=overflow,
             per_file_cap=per_file_cap,
+            total_files=total_candidate_files,
+            stopped_reason=stopped_reason,
+            coverage_complete=coverage_complete,
         )
 
-        partial = bool(timed_out or total_scanned_files >= max_scanned_files)
         if partial and not matches:
             markdown += (
                 "\n_Scan stopped at its safety budget, so coverage was partial: the match may live "
@@ -454,21 +526,148 @@ class ScopedSearch:
             "query": query,
             "scope": scope,
             "source": "disk_scan",
+            "path_is_file": False,
             "total_matches": len(matches),
             "overflow_matches": sum(overflow.values()),
             "per_file_cap": per_file_cap,
             "files_matched": len(hit_files),
             "scanned_files": total_scanned_files,
+            "total_files": total_candidate_files,
             "timed_out": timed_out,
             "partial": partial,
+            "truncated": truncated,
             "coverage": {
+                "complete": coverage_complete,
+                "stopped_reason": stopped_reason,
+                "source": "disk_scan",
                 "file_budget": max_scanned_files,
                 "time_budget_seconds": timeout_seconds,
-                "stopped_early": partial,
             },
             "matches": matches,
             "markdown": markdown,
         }
+
+    @classmethod
+    def _search_single_file(
+        cls,
+        query: str,
+        target_file: str,
+        root_dir: str,
+        scope: str,
+        pattern: Any,
+        regex_mode: bool,
+        auto_regex: bool,
+        max_results: int,
+        per_file: int,
+    ) -> Dict[str, Any]:
+        """Searches exactly the requested file, never its parent directory."""
+        if not os.path.isfile(target_file):
+            return {
+                "success": False,
+                "error": f"target file not found: {target_file}",
+                "matches": [],
+                "total_matches": 0,
+                "markdown": f"Target file not found: {target_file}",
+            }
+        rel = os.path.relpath(target_file, root_dir).replace("\\", "/")
+        per_file_cap = cls._resolve_per_file(per_file, max_results)
+        matches: List[Dict[str, Any]] = []
+        overflow = 0
+        try:
+            with open(target_file, "r", encoding="utf-8", errors="replace") as f:
+                for line_idx, line in enumerate(f, 1):
+                    if len(line) > 8192:
+                        continue
+                    if not pattern.search(line):
+                        continue
+                    if len(matches) >= max_results:
+                        overflow += 1
+                        continue
+                    clean_line = line.strip()
+                    if len(clean_line) > 100:
+                        clean_line = clean_line[:97] + "..."
+                    matches.append({"file": rel, "line": line_idx, "text": clean_line})
+        except OSError as e:
+            return {
+                "success": False,
+                "error": f"cannot read target file: {e}",
+                "matches": [],
+                "total_matches": 0,
+                "markdown": f"Cannot read target file: {e}",
+            }
+        stopped_reason = "max_results" if overflow else "complete"
+        markdown = cls._render_markdown(
+            query, matches, 1, False, max_results,
+            hit_files={rel}, scope=scope, root_dir=root_dir,
+            auto_regex=auto_regex, regex_mode=regex_mode,
+            overflow={rel: overflow} if overflow else None,
+            per_file_cap=per_file_cap,
+            total_files=1,
+            stopped_reason=stopped_reason,
+            coverage_complete=True,
+            coverage_source="file_scan",
+            path_is_file=True,
+            query_path=rel,
+        )
+        return {
+            "success": True,
+            "query": query,
+            "scope": scope,
+            "source": "file_scan",
+            "path_is_file": True,
+            "path_file": rel,
+            "files_matched": 1 if matches else 0,
+            "scanned_files": 1,
+            "total_files": 1,
+            "total_matches": len(matches),
+            "overflow_matches": overflow,
+            "per_file_cap": per_file_cap,
+            "timed_out": False,
+            "partial": False,
+            "truncated": bool(overflow),
+            "coverage": {
+                "complete": True,
+                "stopped_reason": stopped_reason,
+                "source": "file_scan",
+                "file": rel,
+            },
+            "matches": matches,
+            "markdown": markdown,
+        }
+
+    @classmethod
+    def _count_candidate_files(cls, root_dir: str, scope: str, budget_s: float = 1.5) -> Tuple[Optional[int], bool]:
+        """Name-only walk that counts the files the scan would consider.
+
+        Runs only when the search stopped early, so coverage can say
+        "scanned 240/1,940" instead of presenting 240 as the whole repo.
+        Returns (count, complete); count is None when the budget cut the walk.
+        """
+        start = time.monotonic()
+        count = 0
+        allowed_dot = (".github", ".gitlab", ".claude", ".gemini", ".agents")
+        for dirpath, dirnames, filenames in os.walk(root_dir):
+            if time.monotonic() - start > budget_s:
+                return None, False
+            dirnames[:] = [
+                d for d in sorted(dirnames)
+                if d not in IGNORED_DIRS and (not d.startswith(".") or d in allowed_dot)
+            ]
+            for fname in filenames:
+                if time.monotonic() - start > budget_s:
+                    return None, False
+                full_path = os.path.join(dirpath, fname)
+                rel_path = os.path.relpath(full_path, root_dir).replace("\\", "/")
+                if not cls.is_match_file(fname, rel_path, scope):
+                    continue
+                try:
+                    st = os.stat(full_path)
+                except OSError:
+                    continue
+                if not stat.S_ISREG(st.st_mode) or st.st_size > 1024 * 1024:
+                    continue
+                count += 1
+        return count, True
 
     @classmethod
     def _render_markdown(
@@ -487,6 +686,12 @@ class ScopedSearch:
         max_scanned_files: int = 2500,
         overflow: Optional[Dict[str, int]] = None,
         per_file_cap: int = 0,
+        total_files: Optional[int] = None,
+        stopped_reason: str = "complete",
+        coverage_complete: bool = True,
+        coverage_source: str = "disk_scan",
+        path_is_file: bool = False,
+        query_path: str = "",
     ) -> str:
         """Generates compact bounded Markdown output for both FTS5 and disk search paths.
 
@@ -502,11 +707,16 @@ class ScopedSearch:
         count_label = f"{len(matches)} match{'es' if len(matches) != 1 else ''}"
         if more_hidden:
             count_label = f"{len(matches)} shown, {more_hidden} more"
+        if path_is_file:
+            target_label = f"file: `{query_path}`"
+        else:
+            target_label = f"dir: `{display_root}`"
         lines = [
-            f"### TokenSafe Scoped Search: '{query}' ({count_label} in {len(hit_files)} file{'s' if len(hit_files) != 1 else ''}, dir: `{display_root}`, scope: {scope}{mode_suffix})"
+            f"### TokenSafe Scoped Search: '{query}' ({count_label} in {len(hit_files)} file{'s' if len(hit_files) != 1 else ''}, {target_label}, scope: {scope}{mode_suffix})"
         ]
         if not matches:
-            lines.append(f"_No matches found across {total_scanned_files} scanned files in `{root_dir}`._")
+            where = f"file `{query_path}`" if path_is_file else f"{total_scanned_files} scanned files in `{root_dir}`"
+            lines.append(f"_No matches found in {where}._")
             if auto_regex and regex_mode:
                 lines.append("_Auto-regex mode found nothing; pass use_regex=false to force a literal search._")
         else:
@@ -535,5 +745,24 @@ class ScopedSearch:
             lines.append(f"_Search bounded at {timeout_seconds}s safety limit ({total_scanned_files} files scanned). Narrow 'project_path' for exhaustive scan._")
         elif total_scanned_files >= max_scanned_files:
             lines.append(f"_Scan bounded at {max_scanned_files} files limit. Narrow 'project_path' if needed._")
+
+        source_suffix = "" if coverage_source == "disk_scan" else f" · source: {coverage_source}"
+        if path_is_file:
+            lines.append(f"_coverage: file `{query_path}`, complete{source_suffix}._")
+        elif total_files is None:
+            lines.append(
+                f"_coverage: scanned {total_scanned_files:,} files, total unknown "
+                f"({stopped_reason}){source_suffix}._"
+            )
+        elif coverage_complete:
+            cap_note = ", results capped" if stopped_reason == "max_results" else ""
+            lines.append(f"_coverage: scanned {total_scanned_files:,}/{total_files:,} files, complete{cap_note}{source_suffix}._")
+        else:
+            lines.append(
+                f"_coverage: scanned {total_scanned_files:,}/{total_files:,} files, "
+                f"partial: {stopped_reason}{source_suffix}._"
+            )
+        if coverage_source in ("fts_trigram", "graph_symbol_index"):
+            lines.append("_Index-only answer: pass `use_regex=true` to force a bounded disk scan._")
 
         return "\n".join(lines)

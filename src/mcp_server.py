@@ -41,11 +41,12 @@ from src import route_index
 from src import oumv_policy
 from src.license_manager import LicenseManager
 from src.paths import get_active_workspace, is_plugin_or_system_dir
+from src.workspace_roots import known_roots, rebase_edits, register_roots, resolve_input_path
 from src.session_context import current_root, current_session_id
 
 SERVER_INFO = {
     "name": "tokensafe-mcp",
-    "version": "4.12.4"
+    "version": "4.13.0"
 }
 
 # MCP client attribution: the initialize handshake carries clientInfo, which
@@ -786,7 +787,9 @@ TOOLS = [{'name': 'smart_read_file',
                                                        'properties': {'path': {'type': 'string'},
                                                                       'symbol': {'type': 'string'}},
                                                        'required': ['path']}},
-                                 'package_name': {'type': 'string', 'description': '.d.ts npm package'}},
+                                 'package_name': {'type': 'string', 'description': '.d.ts npm package'},
+                                 'root': {'type': 'string',
+                                          'description': 'Workspace root for relative paths (default: session root)'}},
                   'anyOf': [{'required': ['path']}, {'required': ['endpoint']}, {'required': ['package_name']},
                             {'required': ['targets']}]}},
  {'name': 'scoped_search',
@@ -800,6 +803,8 @@ TOOLS = [{'name': 'smart_read_file',
                                            'description': "code|config|all|ext|subfolder"},
                                  'path': {'type': 'string'},
                                  'cwd': {'type': 'string'},
+                                 'root': {'type': 'string',
+                                          'description': 'Workspace root for relative paths (default: session root)'},
                                  'max_results': {'type': 'integer', 'description': 'default 25'},
                                  'per_file': {'type': 'integer'},
                                  'queries': {'type': 'array',
@@ -829,6 +834,10 @@ TOOLS = [{'name': 'smart_read_file',
                                                      'required': ['path']}},
                                  'dry_run': {'type': 'boolean'},
                                  'best_effort': {'type': 'boolean'},
+                                 'cwd': {'type': 'string',
+                                         'description': 'Repo root for relative edit paths; absolute paths '
+                                                        'inside a known root are rebased automatically'},
+                                 'root': {'type': 'string', 'description': 'Alias of cwd'},
                                  'verify': {'type': 'string',
                                             'description': "Command run after the edit; 'auto' = the "
                                                            "project's declared test command"}},
@@ -842,6 +851,8 @@ TOOLS = [{'name': 'smart_read_file',
                                  'project_path': {'type': 'string',
                                                   'description': 'Absolute path in multi-repo setups'},
                                  'path': {'type': 'string'},
+                                 'root': {'type': 'string',
+                                          'description': 'Workspace root for relative paths (default: session root)'},
                                  'depth': {'type': 'integer'}}}},
  {'name': 'session_context',
   'annotations': {'readOnlyHint': False},
@@ -854,7 +865,8 @@ TOOLS = [{'name': 'smart_read_file',
                                  'transcript_path': {'type': 'string'}}}},
  {'name': 'oumv',
   'annotations': {'readOnlyHint': False},
-  'description': "OUMV runtime: 'status'|'observe' L0-L4|'understand'|'verify'|'mutate' (OCC edit)|'graph'|'index' "
+  'description': "OUMV runtime: 'status'|'observe' L0-L4|'brief' (skeleton + call sites + props + module "
+                 "state in one call)|'understand'|'verify'|'mutate' (OCC edit)|'graph'|'index' "
                  "(repo-wide symbol search: query, kinds?, limit?)|'preview' (dry-run diff, no write)|'build' "
                  "(run the runtime's build/test command, §14.3)|'cancel' (cooperative, by requestId). "
                  "Observation is free on every plan; the write actions (verify, mutate, preview, build) "
@@ -863,6 +875,7 @@ TOOLS = [{'name': 'smart_read_file',
                   'properties': {'action': {'type': 'string',
                                             'enum': ['status',
                                                      'observe',
+                                                     'brief',
                                                      'understand',
                                                      'verify',
                                                      'mutate',
@@ -901,7 +914,8 @@ TOOLS = [{'name': 'smart_read_file',
                                                                   'also accepted as path'}}}},
  {'name': 'run_helper',
   'annotations': {'readOnlyHint': False},
-  'description': "Utilities: 'sanitize','guard','diff','deps','web','expand','image','compress','dict'.",
+  'description': "Utilities: 'sanitize','guard','diff','deps','web','expand','image','compress','dict','bundle-probe' "
+                 "(live entry + hashed chunks + expect/reject table).",
   'inputSchema': {'type': 'object',
                   'properties': {'action': {'type': 'string',
                                             'enum': ['sanitize',
@@ -912,7 +926,8 @@ TOOLS = [{'name': 'smart_read_file',
                                                      'expand',
                                                      'image',
                                                      'compress',
-                                                     'dict']},
+                                                     'dict',
+                                                     'bundle-probe']},
                                  'command': {'type': 'string'},
                                  'code': {'type': 'string'},
                                  'file_path': {'type': 'string'},
@@ -923,7 +938,18 @@ TOOLS = [{'name': 'smart_read_file',
                                  'hash': {'type': 'string'},
                                  'image_path': {'type': 'string'},
                                  'max_edge': {'type': 'integer'},
-                                 'prompt': {'type': 'string'}}}}]
+                                 'prompt': {'type': 'string'},
+                                 'expect': {'type': 'array',
+                                            'items': {'type': 'string'},
+                                            'description': 'bundle-probe: strings that must be present'},
+                                 'reject': {'type': 'array',
+                                            'items': {'type': 'string'},
+                                            'description': 'bundle-probe: strings that must be absent'},
+                                 'chunks': {'type': 'array',
+                                            'items': {'type': 'string'},
+                                            'description': 'bundle-probe: explicit chunk URLs (default: auto-discover from the entry)'},
+                                 'timeout_ms': {'type': 'integer',
+                                                'description': 'bundle-probe: total budget (default 6000, max 15000)'}}}}]
 
 
 def _tighten_apply_edits_schema() -> None:
@@ -1074,7 +1100,7 @@ def _resolve_project_root(args: dict) -> Tuple[Optional[str], Optional[str]]:
     """
     Safely resolves the target project root without falling back to system root dirs or plugin dirs.
     """
-    target = args.get("project_path") or args.get("root_dir") or args.get("path") or args.get("directory")
+    target = args.get("root") or args.get("project_path") or args.get("root_dir") or args.get("path") or args.get("directory")
     active_ws = _workspace_root()
 
     if target:
@@ -1082,7 +1108,10 @@ def _resolve_project_root(args: dict) -> Tuple[Optional[str], Optional[str]]:
             if active_ws and os.path.isdir(os.path.join(active_ws, target)):
                 target_abs = os.path.abspath(os.path.join(active_ws, target))
             else:
-                target_abs = os.path.abspath(target)
+                resolved, _meta, _resolve_err = resolve_input_path(
+                    target, base=active_ws, mode="read", must_exist=True
+                )
+                target_abs = resolved or os.path.abspath(target)
         else:
             target_abs = os.path.abspath(target)
 
@@ -1180,7 +1209,18 @@ def _oumv_workspace_arg(args: dict, allow_path: bool = False) -> Tuple[Optional[
         raw = str(args.get("path") or "").strip()
     if not raw:
         return _oumv_default_workspace(), None
-    ws = os.path.abspath(raw)
+    if os.path.isabs(raw):
+        ws = os.path.abspath(raw)
+    else:
+        # A relative repo name resolves against this server's workspace or the
+        # one registered root that contains it; ambiguity is an error, never a
+        # silent pick between open folders.
+        resolved, _meta, resolve_err = resolve_input_path(
+            raw, base=_oumv_default_workspace(), mode="read", must_exist=True
+        )
+        if not resolved:
+            return None, resolve_err
+        ws = resolved
     if os.path.isfile(ws):
         ws = os.path.dirname(ws)
     if not os.path.isdir(ws):
@@ -1977,6 +2017,7 @@ _OUMV_ACTIONS = {
     "status": "oumv_status",
     "observe": "oumv_observe",
     "understand": "oumv_understand",
+    "brief": "oumv_brief",
     "mutate": "oumv_mutate",
     "verify": "oumv_verify",
     "graph": "oumv_graph",
@@ -1995,6 +2036,7 @@ _HELPER_ACTIONS = {
     "image": "optimize_image",
     "compress": "compress_prompt",
     "dict": "dict_catalog",
+    "bundle-probe": "bundle_probe",
 }
 
 
@@ -2080,7 +2122,7 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
         # (dirname) produced target:null and a whole-repo dump.
         file_target: Optional[str] = None
         raw_path = str(args.get("path") or "").strip()
-        if action in ("observe", "understand") and raw_path:
+        if action in ("observe", "understand", "brief") and raw_path:
             probe_base = str(args.get("workspace_dir") or "").strip() or _oumv_default_workspace() or os.getcwd()
             probe = raw_path if os.path.isabs(raw_path) else os.path.join(probe_base, raw_path)
             if os.path.isfile(probe):
@@ -2089,7 +2131,7 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
             args,
             allow_path=(
                 not file_target
-                and action in ("status", "observe", "understand", "verify", "graph", "index", "preview", "build", "cancel")
+                and action in ("status", "observe", "brief", "understand", "verify", "graph", "index", "preview", "build", "cancel")
             ),
         )
         if ws_err:
@@ -2166,13 +2208,16 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                 return {"content": [{"type": "text", "text": rendered}]}
 
         active_ws = _workspace_root()
-        if path and not os.path.isabs(path):
-            if active_ws and os.path.exists(os.path.join(active_ws, path)):
-                path = os.path.abspath(os.path.join(active_ws, path))
-            else:
-                path = os.path.abspath(path)
-        elif path:
-            path = os.path.abspath(path)
+        if path:
+            resolved, _meta_info, resolve_err = resolve_input_path(
+                path,
+                base=args.get("root") or active_ws,
+                mode="read",
+                must_exist=True,
+            )
+            if resolve_err:
+                return {"isError": True, "content": [{"type": "text", "text": f"File not found: {path}. {resolve_err}"}]}
+            path = resolved
 
         if not path or not os.path.exists(path):
             return {"isError": True, "content": [{"type": "text", "text": f"File not found: {path}"}]}
@@ -2685,7 +2730,7 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
             window_tokens = None
         budget = ContextBudget.estimate(
             tracker, session_id=session_id, model=model, window_tokens=window_tokens,
-            transcript_path=transcript_path
+            transcript_path=transcript_path, discover_transcript=True
         )
         try:
             from src.quality_score import ContextQualityScore
@@ -3140,7 +3185,10 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                 return os.path.abspath(value)
             if active_ws and os.path.isdir(os.path.join(active_ws, value)):
                 return os.path.abspath(os.path.join(active_ws, value))
-            return os.path.abspath(value)
+            resolved, _meta, _resolve_err = resolve_input_path(
+                value, base=active_ws, mode="read", must_exist=False
+            )
+            return resolved or os.path.abspath(value)
 
         base_dir = _abs_candidate(str(explicit_root)) if explicit_root else None
         if base_dir and not os.path.isdir(base_dir):
@@ -3193,7 +3241,7 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
         # repo outside the session workspace pass cwd + a repo-relative path, and
         # anchoring that path to the active workspace used to surface as a bare
         # "Invalid project path" for a directory that exists under cwd.
-        raw_cwd = args.get("cwd")
+        raw_cwd = args.get("root") or args.get("cwd")
         if raw_cwd:
             if not os.path.isabs(str(raw_cwd)) and active_ws and os.path.isdir(os.path.join(active_ws, str(raw_cwd))):
                 base_dir = os.path.abspath(os.path.join(active_ws, str(raw_cwd)))
@@ -3205,6 +3253,7 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
             base_dir = active_ws
 
         # 1. Resolve base directory safely without scanning plugin or system roots
+        single_file: Optional[str] = None
         if raw_path:
             if not os.path.isabs(raw_path):
                 if base_dir and os.path.isdir(os.path.join(base_dir, raw_path)):
@@ -3222,7 +3271,16 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                 target_path = os.path.abspath(raw_path)
 
             if os.path.isfile(target_path):
-                target_path = os.path.dirname(target_path)
+                single_file = target_path
+                # Keep repo-relative display paths when the file sits inside the
+                # explicit root; otherwise fall back to its parent directory.
+                try:
+                    inside_base = bool(base_dir) and os.path.commonpath(
+                        [os.path.abspath(str(base_dir)), os.path.abspath(single_file)]
+                    ) == os.path.abspath(str(base_dir))
+                except ValueError:
+                    inside_base = False
+                target_path = os.path.abspath(str(base_dir)) if inside_base else os.path.dirname(single_file)
             if is_plugin_or_system_dir(target_path):
                 return _fallback_error("scoped_search", f"refusing to search system root or plugin dir '{raw_path}'")
         else:
@@ -3250,6 +3308,9 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                     if not within_base or is_plugin_or_system_dir(candidate_subdir):
                         return _fallback_error("scoped_search", f"refusing to search outside target directory via scope '{raw_scope}'")
                     target_path = candidate_subdir
+                    if os.path.isfile(target_path):
+                        single_file = target_path
+                        target_path = os.path.dirname(target_path)
                     scope = "all"
 
         max_res = _safe_int(args.get("max_results"), 25, lo=1, hi=100)
@@ -3270,7 +3331,8 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
             max_results=max_res,
             case_sensitive=c_sens,
             use_regex=u_regex,
-            per_file=_safe_int(args.get("per_file"), 0, lo=0, hi=100)
+            per_file=_safe_int(args.get("per_file"), 0, lo=0, hi=100),
+            target_file=single_file
         )
         md_text = res["markdown"]
         if not res.get("success", True):
@@ -3341,6 +3403,30 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
             return {"content": [{"type": "text", "text": content}]}
         except Exception as e:
             return _fallback_error("read_web_page", f"error reading web page: {e}")
+
+    elif name == "bundle_probe":
+        target_url = str(args.get("url") or "").strip()
+        if not target_url:
+            return _fallback_error("bundle_probe", "missing required 'url' argument")
+        expect = args.get("expect") if isinstance(args.get("expect"), list) else []
+        reject = args.get("reject") if isinstance(args.get("reject"), list) else []
+        chunks = args.get("chunks") if isinstance(args.get("chunks"), list) else None
+        try:
+            from src.bundle_probe import probe_bundle
+            res = probe_bundle(target_url, expect=expect, reject=reject, chunks=chunks,
+                               timeout_ms=args.get("timeout_ms"))
+            md_text = str(res.get("markdown") or "")
+            tracker.record_event(
+                session_id=_mcp_session_id(),
+                event_type="DEPLOY_PROBE",
+                original_tokens=max(1500, count_tokens(md_text) * 8),
+                optimized_tokens=count_tokens(md_text),
+                details={"url": target_url[:100], "ok": bool(res.get("ok")),
+                         "chunks": len(res.get("chunks") or [])}
+            )
+            return {"content": [{"type": "text", "text": md_text}]}
+        except Exception as e:
+            return _fallback_error("bundle_probe", f"bundle probe failed: {e}")
 
     elif name == "query_dependency":
         pkg = str(args.get("package_name") or args.get("package") or "").strip()
@@ -3504,6 +3590,20 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
         except Exception as e:
             return _fallback_error("oumv_observe", f"failed to observe OUMV runtime: {e}")
 
+    elif name == "oumv_brief":
+        try:
+            from src.oumv_gateway import OUMVGateway
+            tgt = str(args.get("target") or "").strip() or None
+            sym = str(args.get("symbol") or "").strip() or None
+            raw_path = str(args.get("path") or "").strip() or None
+            ws, ws_err = _oumv_workspace_arg(args)
+            if ws_err:
+                return _fallback_error("oumv_brief", ws_err)
+            res = OUMVGateway.brief(target=tgt, symbol=sym, workspace_dir=ws, path=raw_path)
+            return {"content": [{"type": "text", "text": json.dumps(res, indent=2, ensure_ascii=False)}]}
+        except Exception as e:
+            return _fallback_error("oumv_brief", f"failed to build brief: {e}")
+
     elif name == "oumv_understand":
         try:
             from src.oumv_gateway import OUMVGateway
@@ -3639,13 +3739,19 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
             dry_run = bool(args.get("dry_run", False))
             verify = args.get("verify")
             verify_timeout = int(args.get("verify_timeout_sec") or 30)
-            raw_cwd = args.get("cwd")
+            raw_cwd = args.get("root") or args.get("cwd")
             active_ws = _workspace_root()
-            if raw_cwd:
-                if not os.path.isabs(str(raw_cwd)) and active_ws and os.path.isdir(os.path.join(active_ws, str(raw_cwd))):
-                    cwd = os.path.abspath(os.path.join(active_ws, str(raw_cwd)))
-                else:
-                    cwd = os.path.abspath(str(raw_cwd))
+            if raw_cwd and not os.path.isabs(str(raw_cwd)) and active_ws and os.path.isdir(os.path.join(active_ws, str(raw_cwd))):
+                raw_cwd = os.path.abspath(os.path.join(active_ws, str(raw_cwd)))
+            # Absolute edit paths are accepted when they all live inside one root:
+            # the resolver rebases them to repo-relative values and names the root.
+            edits, abs_base, abs_err = rebase_edits(edits, cwd=raw_cwd)
+            if abs_err:
+                return _fallback_error("apply_edits", abs_err)
+            if abs_base:
+                cwd = abs_base
+            elif raw_cwd:
+                cwd = os.path.abspath(str(raw_cwd))
             else:
                 cwd, err = _resolve_project_root(args)
                 if err or not cwd:
@@ -3766,13 +3872,15 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
             if not queries:
                 return _fallback_error("batch_search", "missing required 'queries' list")
 
-            raw_cwd = args.get("cwd") or args.get("project_path") or args.get("path")
+            raw_cwd = args.get("root") or args.get("cwd") or args.get("project_path") or args.get("path")
             active_ws = _workspace_root()
             if raw_cwd:
-                if not os.path.isabs(raw_cwd) and active_ws and os.path.isdir(os.path.join(active_ws, raw_cwd)):
-                    cwd = os.path.abspath(os.path.join(active_ws, raw_cwd))
-                else:
-                    cwd = os.path.abspath(raw_cwd)
+                resolved, _meta_info, resolve_err = resolve_input_path(
+                    raw_cwd, base=active_ws, mode="read", must_exist=True
+                )
+                if resolve_err:
+                    return _fallback_error("batch_search", resolve_err)
+                cwd = os.path.dirname(resolved) if os.path.isfile(resolved) else resolved
             else:
                 cwd, err = _resolve_project_root(args)
                 if err or not cwd:
@@ -4121,6 +4229,14 @@ def _tool_timeout(tool_name: str, tool_args: dict) -> float:
         # Graph-backed calls may pay a one-time cold crawl; it is cached on disk, so
         # the next call is milliseconds. TOKENSAFE_MCP_GRAPH_TIMEOUT tunes the ceiling.
         return max(MCP_TOOL_TIMEOUT, MCP_GRAPH_TIMEOUT)
+    if tool_name == "run_helper" and str(tool_args.get("action") or "").lower() in ("bundle-probe", "bundle_probe"):
+        # Network probe: honour the caller's declared budget plus a margin so the
+        # transport never cuts the call after its chunks were already fetched.
+        try:
+            declared_ms = int(tool_args.get("timeout_ms") or 6000)
+        except (TypeError, ValueError):
+            declared_ms = 6000
+        return min(max(MCP_TOOL_TIMEOUT, declared_ms / 1000.0 + 2.0), 20.0)
     return MCP_TOOL_TIMEOUT
 
 
@@ -4242,6 +4358,7 @@ def run_mcp_server():
                 extra_roots = workspace_roots_from_env() + workspace_roots_from_payload(params)
                 seen_roots = set()
                 extra_roots = [r for r in extra_roots if not (r in seen_roots or seen_roots.add(r))]
+                register_roots([_oumv_default_workspace() or os.getcwd()] + extra_roots)
                 brief = build_workspace_brief(
                     _oumv_default_workspace() or os.getcwd(),
                     include_live=False,

@@ -1244,9 +1244,11 @@ class TestContextBudgetHUD(unittest.TestCase):
         self.assertEqual(b["used_estimated"], 1000)
         self.assertEqual(b["used_pct"], 100.0)
         self.assertEqual(b["breakdown"], {"tools": 600, "history": 300, "prompts": 100, "other": 0})
-        self.assertEqual(b["threshold"], "critical")
+        # Cumulative totals are a floor: they may say "heavy", never "critical".
+        self.assertEqual(b["threshold"], "notice")
         self.assertEqual(b["measurement"], "estimated")
-        self.assertIn("Floor estimate", b["caveat"])
+        self.assertTrue(b["used_pct_is_estimate"])
+        self.assertIn("Estimated floor", b["caveat"])
 
     def test_mcp_tool_dispatch(self):
         from src import mcp_server
@@ -1260,14 +1262,22 @@ class TestContextBudgetHUD(unittest.TestCase):
         self.assertEqual(d["window_tokens"], 200_000)
 
     def test_hook_warns_once_at_80pct(self):
-        # Seed the session beyond 80% of the 200k default window (>=3 events)
-        for i in range(3):
-            self.tracker.record_event("warn_sess", "TOOL_READ", 60000, 55000 + i * 1000)
+        # Only a measured prompt size may wake the hook; cumulative event totals
+        # are a floor and stay quiet (they used to fire a false "critical").
+        transcript = os.path.join(self._tmp, "model-io-session.jsonl")
+        with open(transcript, "w", encoding="utf-8") as tf:
+            tf.write(json.dumps({
+                "model": {"modelId": "claude-x"},
+                "response": {
+                    "usage": {"inputTokens": 170000, "cacheReadTokens": 160000, "outputTokens": 100},
+                    "text": "ok",
+                },
+            }) + "\n")
         payload = json.dumps({
             "lastUserInput": "hello",
             "conversationId": "warn_sess",
             "invocationNum": 5,
-            "transcriptPath": ""
+            "transcriptPath": transcript
         })
         env = {**os.environ, "AGY_MODEL": "claude-x"}
 

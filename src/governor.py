@@ -331,15 +331,17 @@ class ContextBudget:
     @classmethod
     def estimate(cls, tracker: MetricsTracker, session_id: str = "mcp_session",
                  model: str = "", window_tokens: Optional[int] = None,
-                 history_tokens: int = 0, transcript_path: str = "") -> Dict[str, Any]:
-        """Estimate context-window usage for the session.
+                 history_tokens: int = 0, transcript_path: str = "",
+                 prompt_tokens: Optional[int] = None,
+                 discover_transcript: bool = False) -> Dict[str, Any]:
+        """Estimate how full the context window is.
 
-        history_tokens / transcript_path upgrade the HUD from a pure
-        instrumented floor to a semi-real estimate: the REAL mass of past
-        conversation turns (measured from the transcript by the caller via
-        HistoryCompactor) is counted into the history bucket. Callers that
-        only know the transcript path can pass transcript_path instead; the
-        transcript is probed with HistoryCompactor.measure_transcript."""
+        The primary figure is the last request's prompt size (`prompt_tokens`,
+        else the agent transcript's usage block). Cumulative instrumented
+        events and transcript text are a labelled floor only: summing them
+        across a session answers "how much did this session read", not "how
+        full is the window now", and must never trigger a critical threshold.
+        With neither source available the measurement is reported as unknown."""
         window = cls.resolve_window(model, window_tokens)
         breakdown = {"tools": 0, "history": 0, "prompts": 0, "other": 0}
         instrumented_events = 0
@@ -362,53 +364,127 @@ class ContextBudget:
         except Exception:
             pass
 
-        # Real history mass (estimated label per METRICS.md): the transcript
-        # content genuinely sits in the model context even though no TokenSafe
-        # instrument metered it.
-        transcript_mass = int(history_tokens or 0)
-        if transcript_mass <= 0 and transcript_path:
+        # Measured prompt size of the last request: the only figure that answers
+        # "how full is the window". Cumulative event/history totals answer "how
+        # much did this session read", which is how 764k/200k (382%) happened.
+        measured: Optional[int] = None
+        measured_source = ""
+        measured_from = ""
+        if prompt_tokens is not None:
             try:
-                from src.history_compactor import HistoryCompactor
-                transcript_mass = HistoryCompactor.measure_transcript(transcript_path)
+                candidate = int(prompt_tokens)
+            except (TypeError, ValueError):
+                candidate = 0
+            if candidate > 0:
+                measured = candidate
+                measured_source = "caller.prompt_tokens"
+        if measured is None and (transcript_path or discover_transcript):
+            try:
+                from src.burn_monitor import collect_live_burn_snapshot
+                snap = collect_live_burn_snapshot(
+                    agent="auto",
+                    session_id=session_id or "",
+                    transcript_path=transcript_path or "",
+                ) or {}
+                candidate = int(snap.get("last_input_tokens") or 0)
+                if candidate <= 0 and transcript_path:
+                    try:
+                        from src.transcript_analyzer import analyze_transcript
+                        candidate = int(analyze_transcript(transcript_path).get("last_input_tokens") or 0)
+                    except Exception:
+                        candidate = 0
+                if candidate > 0:
+                    measured = candidate
+                    measured_source = f"transcript_usage:{snap.get('agent') or 'auto'}"
+                    measured_from = str(snap.get("file_path") or transcript_path or "")
             except Exception:
-                transcript_mass = 0
-        if transcript_mass > breakdown["history"]:
-            breakdown["history"] = transcript_mass
+                measured = None
 
-        used = sum(breakdown.values())
-        pct = round(used / window * 100.0, 1) if window > 0 else 0.0
-        if pct >= 95:
-            threshold, recommendation = "critical", (
-                "Context nearly exhausted. Call tokensafe:session_context(action='compact', ...) on the "
-                "session transcript now, or start a fresh session carrying the ledger.")
-        elif pct >= 80:
-            threshold, recommendation = "warning", (
-                "Context is heavy. Prefer tokensafe:smart_read_file with symbol= for "
-                "further reads and consider tokensafe:session_context(action='compact', ...).")
-        elif pct >= 50:
-            threshold, recommendation = "notice", (
-                "Half the estimated window is used. Keep reads surgical (symbol=, include_deps=false).")
-        else:
-            threshold, recommendation = "healthy", "Context budget healthy."
+        transcript_mass = 0
+        if measured is None:
+            # Real history mass (estimated label per METRICS.md): the transcript
+            # content genuinely sits in the model context even though no TokenSafe
+            # instrument metered it.
+            transcript_mass = int(history_tokens or 0)
+            if transcript_mass <= 0 and transcript_path:
+                try:
+                    from src.history_compactor import HistoryCompactor
+                    transcript_mass = HistoryCompactor.measure_transcript(transcript_path)
+                except Exception:
+                    transcript_mass = 0
+            if transcript_mass > breakdown["history"]:
+                breakdown["history"] = transcript_mass
 
-        if transcript_mass > 0:
-            caveat = ("Semi-real estimate: history mass is measured from the session "
-                      "transcript; agent reasoning and output tokens stay invisible to "
-                      "local hooks, so this remains a lower bound.")
+        def _band(p: float) -> Tuple[str, str]:
+            if p >= 95:
+                return "critical", (
+                    "Context nearly exhausted. Call tokensafe:session_context(action='compact', ...) on the "
+                    "session transcript now, or start a fresh session carrying the ledger.")
+            if p >= 80:
+                return "warning", (
+                    "Context is heavy. Prefer tokensafe:smart_read_file with symbol= for "
+                    "further reads and consider tokensafe:session_context(action='compact', ...).")
+            if p >= 50:
+                return "notice", (
+                    "Half the estimated window is used. Keep reads surgical (symbol=, include_deps=false).")
+            return "healthy", "Context budget healthy."
+
+        estimate_used = sum(breakdown.values())
+        if measured is not None:
+            used: Optional[int] = measured
+            pct: Optional[float] = round(measured / window * 100.0, 1) if window > 0 else 0.0
+            measurement = "measured"
+            used_source = measured_source
+            threshold, recommendation = _band(pct or 0.0)
+            caveat = (
+                "Measured: prompt tokens of the last request, read from the agent "
+                "transcript usage block."
+            )
+        elif estimate_used > 0:
+            used = estimate_used
+            pct = round(estimate_used / window * 100.0, 1) if window > 0 else 0.0
+            measurement = "estimated"
+            used_source = "instrumented_events"
+            threshold, recommendation = _band(pct)
+            if threshold in ("critical", "warning"):
+                threshold = "notice"
+                recommendation = (
+                    "Context size is an estimate (a floor, not the current prompt size), so no "
+                    "compaction is triggered. Pass transcript_path or prompt_tokens for a measured figure.")
+            elif threshold == "notice":
+                recommendation = (
+                    "Half the estimated window is used (floor estimate); keep reads surgical "
+                    "(symbol=, include_deps=false).")
+            caveat = (
+                "Estimated floor: only TokenSafe-instrumented flows and transcript text are counted; "
+                "agent reasoning and output tokens are invisible, so this never triggers a critical "
+                "or warning threshold."
+            )
         else:
-            caveat = ("Floor estimate: only TokenSafe-instrumented flows are counted "
-                      "(agent reasoning/output is invisible to local hooks).")
+            used = None
+            pct = None
+            measurement = "unknown"
+            used_source = ""
+            threshold = "unknown"
+            recommendation = (
+                "Context size is unknown: no transcript usage and no instrumented events were found. "
+                "Pass transcript_path (or prompt_tokens) to measure the last request.")
+            caveat = "Unknown: no measured prompt size is available."
 
         res = {
             "window_tokens": window,
-            "used_estimated": used,
+            "used_tokens": used,
+            "used_estimated": used if used is not None else 0,
             "used_pct": pct,
+            "used_pct_is_estimate": measurement != "measured",
+            "measurement": measurement,
+            "used_source": used_source,
+            "measured_from": measured_from,
             "breakdown": breakdown,
             "instrumented_events": instrumented_events,
             "threshold": threshold,
             "recommendation": recommendation,
             "caveat": caveat,
-            "measurement": "estimated",
         }
         try:
             from src.quality_score import ContextQualityScore

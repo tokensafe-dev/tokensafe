@@ -854,6 +854,16 @@ class OUMVGateway:
             graph = GraphEngine.get_instance(ws)
             return graph.get_static_oumv_slice(level=level, target=target)
 
+    # 2.5 Tool: oumv_brief — one call for skeleton + call sites + props + state
+    @classmethod
+    def brief(cls, target: Optional[str] = None, symbol: Optional[str] = None,
+              workspace_dir: Optional[str] = None, path: Optional[str] = None) -> Any:
+        cls.mark_oumv_used(workspace_dir)
+        target = cls._observe_target(target, path, workspace_dir)
+        from src.oumv_brief import build_brief
+        ws = workspace_dir or get_active_workspace() or os.getcwd()
+        return build_brief(ws, target or "", symbol=symbol)
+
     # 3. Tool: oumv_understand
     @classmethod
     def understand(cls, query: str = "causality", target: Optional[str] = None, runtime: str = "auto",

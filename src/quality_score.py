@@ -46,12 +46,17 @@ class ContextQualityScore:
     ) -> Dict[str, Any]:
         """Calculates letter grade and detailed health metrics from budget and audit data."""
         # 1. Dynamic Headroom (0 to 70 pts)
-        used_pct = float(budget.get("used_pct", 0.0) or 0.0)
+        used_pct_raw = budget.get("used_pct")
+        used_pct = float(used_pct_raw) if used_pct_raw is not None else None
         used_estimated = int(budget.get("used_estimated", 0) or 0)
         window_tokens = int(budget.get("window_tokens", 200_000) or 200_000)
-        headroom_pct = max(0.0, round(100.0 - used_pct, 1))
-
-        headroom_score = (headroom_pct / 100.0) * 70.0
+        measurement = str(budget.get("measurement") or "measured")
+        if used_pct is None:
+            headroom_pct = None
+            headroom_score = 0.0
+        else:
+            headroom_pct = max(0.0, round(100.0 - used_pct, 1))
+            headroom_score = (headroom_pct / 100.0) * 70.0
 
         # 2. Static Context Tax (0 to 20 pts)
         audit = audit or {}
@@ -96,29 +101,44 @@ class ContextQualityScore:
         total_score = max(0, min(100, int(round(headroom_score + static_score + hygiene_score))))
 
         # Determine Letter Grade & Label
-        if total_score >= 88:
-            grade = "S"
-            label = "Optimal"
-            desc = "Pristine context, maximal headroom (>90%)"
-        elif total_score >= 75:
-            grade = "A"
-            label = "Healthy"
-            desc = "Healthy context, ample headroom"
-        elif total_score >= 60:
-            grade = "B"
-            label = "Moderate"
-            desc = "Moderate load, surgical reads advised"
-        elif total_score >= 40:
-            grade = "C"
-            label = "Constrained"
-            desc = "Constrained context, compaction recommended"
+        estimate_limited = False
+        if used_pct is None:
+            total_score = None
+            grade = "?"
+            label = "Unknown"
+            desc = "Context size unknown: no measured prompt size or instrumented traffic"
         else:
-            grade = "F"
-            label = "Critical"
-            desc = "Critical exhaustion or severe bloat, immediate compaction required"
+            if measurement == "estimated" and total_score < 40:
+                # An estimate is a floor, not the prompt size: it must never
+                # produce a false "Critical" that triggers a compaction.
+                total_score = 40
+                estimate_limited = True
+            if total_score >= 88:
+                grade = "S"
+                label = "Optimal"
+                desc = "Pristine context, maximal headroom (>90%)"
+            elif total_score >= 75:
+                grade = "A"
+                label = "Healthy"
+                desc = "Healthy context, ample headroom"
+            elif total_score >= 60:
+                grade = "B"
+                label = "Moderate"
+                desc = "Moderate load, surgical reads advised"
+            elif total_score >= 40:
+                grade = "C"
+                label = "Constrained"
+                desc = "Constrained context, compaction recommended"
+            else:
+                grade = "F"
+                label = "Critical"
+                desc = "Critical exhaustion or severe bloat, immediate compaction required"
 
         tax_str = f"~{static_tokens:,} tok/turn" if static_tokens else "0 tok/turn"
-        summary = f"Grade: {grade} ({label}, {headroom_pct:.0f}% headroom · static tax: {tax_str})"
+        if headroom_pct is None:
+            summary = f"Grade: ? (unknown headroom · static tax: {tax_str})"
+        else:
+            summary = f"Grade: {grade} ({label}, {headroom_pct:.0f}% headroom · static tax: {tax_str})"
 
         return {
             "grade": grade,
@@ -133,6 +153,8 @@ class ContextQualityScore:
             "has_mcp_bloat": bool(bloated_servers),
             "has_ghost_tokens": bool(ghost.get("has_ghost_tokens")),
             "deductions": deductions,
+            "grade_basis": measurement,
+            "estimate_limited": estimate_limited,
             "summary": summary,
         }
 

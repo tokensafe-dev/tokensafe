@@ -27,6 +27,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Dict, Any, List, Optional, Tuple
 
 from src.scoped_search import ScopedSearch, IGNORED_DIRS, IGNORED_EXTENSIONS, CODE_EXTENSIONS
+from src.globmatch import GlobPatternError, compile_patterns, matches_any
 from src.format_parsers.ansi import strip_ansi
 
 MAX_BATCH_QUERIES = 20
@@ -361,25 +362,30 @@ def _run_python_text_search(
     return matches
 
 
-def _run_glob_search(pattern: str, cwd: str, path_filter: Optional[str] = None, max_results: int = 50) -> List[str]:
-    """Finds matching files by glob pattern."""
+def _run_glob_search(pattern: str, cwd: str, path_filter: Optional[str] = None, max_results: int = 50) -> Tuple[List[str], int, int]:
+    """Finds matching files by a brace-aware glob.
+
+    Returns (hits, scanned, total); the walk always completes so the caller can
+    report honest coverage even when the result list is capped.
+    """
+    patterns = compile_patterns(pattern)
     search_root = os.path.normpath(os.path.join(cwd, path_filter)) if path_filter else cwd
     if not os.path.exists(search_root):
-        return []
+        raise FileNotFoundError(search_root)
 
     if os.path.isfile(search_root):
-        rel_p = os.path.relpath(search_root, cwd)
-        if fnmatch.fnmatch(rel_p, pattern) or fnmatch.fnmatch(os.path.basename(search_root), pattern):
-            return [rel_p]
-        return []
+        rel_p = os.path.relpath(search_root, cwd).replace("\\", "/")
+        return ([rel_p] if matches_any(patterns, rel_p) else []), 1, 1
 
-    results = []
+    results: List[str] = []
+    scanned = 0
     for full_path, rel_p in _iter_search_files(search_root, cwd):
-        if fnmatch.fnmatch(rel_p, pattern) or fnmatch.fnmatch(os.path.basename(full_path), pattern):
-            results.append(rel_p)
-            if len(results) >= max_results:
-                return results
-    return results
+        scanned += 1
+        rel_p = rel_p.replace("\\", "/")
+        if matches_any(patterns, rel_p, os.path.basename(full_path)):
+            if len(results) < max_results:
+                results.append(rel_p)
+    return results, scanned, scanned
 
 
 def _run_fuzzy_search(pattern: str, cwd: str, path_filter: Optional[str] = None, max_results: int = 30) -> List[str]:
@@ -435,10 +441,27 @@ def _execute_single_query(query_dict: Dict[str, Any], cwd: str) -> Dict[str, Any
         return {"type": "git", "pattern": pattern, **res}
 
     if q_type == "glob":
-        matched_paths = _run_glob_search(pattern, cwd, path_filter=path_filter, max_results=max_res)
+        try:
+            matched_paths, scanned, total = _run_glob_search(
+                pattern, cwd, path_filter=path_filter, max_results=max_res
+            )
+        except GlobPatternError as e:
+            return {
+                "type": "glob", "pattern": pattern,
+                "error": f"invalid glob pattern: {e}",
+                "matches": [], "count": 0,
+                "scanned_files": 0, "total_files": None, "partial": False,
+            }
+        base = {
+            "type": "glob", "pattern": pattern,
+            "scanned_files": scanned, "total_files": total,
+            "partial": False, "truncated": len(matched_paths) >= max_res,
+        }
+        if not matched_paths:
+            base["note"] = "glob matched no files (braces are expanded; ** is accepted)"
         if output_mode == "count":
-            return {"type": "glob", "pattern": pattern, "count": len(matched_paths)}
-        return {"type": "glob", "pattern": pattern, "matches": matched_paths, "count": len(matched_paths)}
+            return {**base, "count": len(matched_paths)}
+        return {**base, "matches": matched_paths, "count": len(matched_paths)}
 
     if q_type == "fuzzy":
         matched_paths = _run_fuzzy_search(pattern, cwd, path_filter=path_filter, max_results=max_res)
