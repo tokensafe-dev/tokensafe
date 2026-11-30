@@ -112,9 +112,36 @@ class TestReportRendering(unittest.TestCase):
         self.assertEqual(rows["baseline"]["output_per_call"], 15.0)
         self.assertEqual(rows["baseline"]["output_per_solved"], 20.0)
         self.assertEqual(rows["baseline"]["reasoning_per_solved"], 10.0)
+        self.assertEqual(rows["baseline"]["reasoning_per_call"], 2.5)
+        self.assertEqual(rows["baseline"]["reasoning_share_pct"], 16.7)
         markdown = render_markdown(report)
         self.assertIn("Output / call", markdown)
         self.assertIn("Output / solved", markdown)
+        self.assertIn("Reasoning / call", markdown)
+
+    def test_reasoning_effort_and_max_tokens_land_in_request_body(self):
+        from src.bench.driver import DeepSeekClient
+
+        with patch.dict(os.environ, {
+            "DEEPSEEK_API_KEY": "test-key",
+            "TOKENSAFE_BENCH_REASONING_EFFORT": "low",
+            "TOKENSAFE_BENCH_MAX_TOKENS": "2048",
+        }):
+            client = DeepSeekClient(model="deepseek-chat")
+            body = client.build_body([{"role": "user", "content": "hi"}], None)
+        self.assertEqual(body["reasoning_effort"], "low")
+        self.assertEqual(body["max_tokens"], 2048)
+
+    def test_no_effort_knob_leaves_body_clean(self):
+        from src.bench.driver import DeepSeekClient
+
+        with patch.dict(os.environ, {"DEEPSEEK_API_KEY": "test-key"}, clear=False):
+            os.environ.pop("TOKENSAFE_BENCH_REASONING_EFFORT", None)
+            os.environ.pop("TOKENSAFE_BENCH_MAX_TOKENS", None)
+            client = DeepSeekClient(model="deepseek-chat")
+            body = client.build_body([{"role": "user", "content": "hi"}], None)
+        self.assertNotIn("reasoning_effort", body)
+        self.assertNotIn("max_tokens", body)
 
 
 @unittest.skipUnless(shutil.which("npx") and react_target.PACKAGE.is_dir(), "node/npx or benchmark package missing")

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 import time
 from pathlib import Path
@@ -81,6 +82,8 @@ def _matrix_report(
         "arms": arms,
         "runs": runs,
         "model": model,
+        "reasoning_effort": (os.environ.get("TOKENSAFE_BENCH_REASONING_EFFORT") or "").strip() or None,
+        "max_tokens": (os.environ.get("TOKENSAFE_BENCH_MAX_TOKENS") or "").strip() or None,
         "budget_usd": budget_usd,
         "spent_usd": round(spent, 6),
         "aborted": aborted,
@@ -228,6 +231,8 @@ def run_react_matrix(
         "arms": arms,
         "runs": runs,
         "model": model,
+        "reasoning_effort": (os.environ.get("TOKENSAFE_BENCH_REASONING_EFFORT") or "").strip() or None,
+        "max_tokens": (os.environ.get("TOKENSAFE_BENCH_MAX_TOKENS") or "").strip() or None,
         "budget_usd": budget_usd,
         "spent_usd": round(spent, 6),
         "aborted": aborted,
@@ -307,6 +312,12 @@ def summarize(report: Dict[str, Any]) -> List[Dict[str, Any]]:
         row["reasoning_per_solved"] = (
             round(row["reasoning_solved"] / row["solved"], 1) if row["solved"] else 0.0
         )
+        row["reasoning_per_call"] = (
+            round(row["reasoning"] / row["calls"], 1) if row["calls"] else 0.0
+        )
+        row["reasoning_share_pct"] = (
+            round(row["reasoning"] / row["output"] * 100.0, 1) if row["output"] else 0.0
+        )
     return sorted(rows.values(), key=lambda r: r["arm"])
 
 
@@ -327,7 +338,8 @@ def render_markdown(report: Dict[str, Any]) -> str:
     lines = [
         f"# OUMV benchmark — {target} sandbox (measured)",
         "",
-        f"> Model: `{report['model']}` · runs: {report['runs']} · budget: ${report['budget_usd']} · "
+        f"> Model: `{report['model']}` · reasoning: `{report.get('reasoning_effort') or 'default'}` · "
+        f"runs: {report['runs']} · budget: ${report['budget_usd']} · "
         f"spent: ${report['spent_usd']} · {report['generated_at']}",
         "",
         "## Methodology",
@@ -341,14 +353,15 @@ def render_markdown(report: Dict[str, Any]) -> str:
         "",
         "## Results",
         "",
-        "| Arm | Runs | Solved | Mean steps | Mean wall clock | Mean input tokens | Mean output tokens | Output / call | Output / solved | Cost |",
-        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| Arm | Runs | Solved | Mean steps | Mean wall clock | Mean input tokens | Mean output tokens | Output / call | Output / solved | Reasoning / call | Cost |",
+        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for row in summarize(report):
         lines.append(
             f"| `{row['arm']}` | {row['runs']} | {row['solved']}/{row['runs']} | {row['mean_steps']} | "
             f"{row['mean_seconds']}s | {row['mean_input']:,} | {row['mean_output']:,} | "
-            f"{row['output_per_call']:,} | {row['output_per_solved']:,} | ${row['usd']:.4f} |"
+            f"{row['output_per_call']:,} | {row['output_per_solved']:,} | "
+            f"{row['reasoning_per_call']:,} | ${row['usd']:.4f} |"
         )
     if report.get("aborted"):
         lines += ["", f"> Stopped early: {report['aborted']}"]

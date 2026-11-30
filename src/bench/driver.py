@@ -117,6 +117,10 @@ class DeepSeekClient:
         self.base_url = (base_url or os.environ.get("DEEPSEEK_BASE_URL") or DEFAULT_BASE_URL).rstrip("/")
         self.timeout = timeout
         self.retries = max(1, int(retries))
+        # A/B knob: hold the reasoning budget constant across arms. Providers
+        # that do not understand reasoning_effort ignore it; the artifact records
+        # which value was requested so a run is never ambiguous.
+        self.reasoning_effort = (os.environ.get("TOKENSAFE_BENCH_REASONING_EFFORT") or "").strip()
         self.api_key = resolve_api_key()
         if not self.api_key:
             raise RuntimeError(
@@ -129,13 +133,18 @@ class DeepSeekClient:
         # 5s, 15s, 30s: a paid matrix must survive a flaky read, not restart.
         return min(30.0, 5.0 * (3 ** (attempt - 1)))
 
-    def chat(self, messages: List[Dict[str, Any]], tools: Optional[List[Dict[str, Any]]] = None) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    def build_body(
+        self, messages: List[Dict[str, Any]], tools: Optional[List[Dict[str, Any]]] = None
+    ) -> Dict[str, Any]:
+        """Request body shared by chat() and tests, so effort/max_tokens knobs
+        are verifiable without a network call."""
         body: Dict[str, Any] = {
             "model": self.model,
             "messages": messages,
             "temperature": self.temperature,
         }
-        # Optional A/B knob: hold output size constant across arms.
+        if self.reasoning_effort:
+            body["reasoning_effort"] = self.reasoning_effort
         max_tokens = os.environ.get("TOKENSAFE_BENCH_MAX_TOKENS", "").strip()
         if max_tokens:
             try:
@@ -145,7 +154,10 @@ class DeepSeekClient:
         if tools:
             body["tools"] = tools
             body["tool_choice"] = "auto"
-        data = json.dumps(body).encode()
+        return body
+
+    def chat(self, messages: List[Dict[str, Any]], tools: Optional[List[Dict[str, Any]]] = None) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        data = json.dumps(self.build_body(messages, tools)).encode()
         last_error = ""
         for attempt in range(1, self.retries + 1):
             req = urllib.request.Request(
@@ -310,6 +322,7 @@ def run_agent(
     return {
         "model": client.model,
         "temperature": client.temperature,
+        "reasoning_effort": getattr(client, "reasoning_effort", ""),
         "price_snapshot": PRICE_SNAPSHOT,
         "prices_usd_per_mtok": PRICES.get(client.model),
         "stop_reason": stop_reason,
