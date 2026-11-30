@@ -44,9 +44,13 @@ def _parse_zcode(line: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     if not (out or inp or cache):
         return None
     req = line.get("request") if isinstance(line.get("request"), dict) else {}
+    # ZCode reports the whole prompt in inputTokens; cacheReadTokens is the
+    # cached subset, so the uncached rest is what the provider bills at full price.
     return {
         "input": inp,
         "cache_read": cache,
+        "context": inp,
+        "miss": max(0, inp - cache),
         "output": out,
         "reasoning_chars": len(str(resp.get("reasoningText") or "")),
         "visible_chars": len(str(resp.get("text") or "")),
@@ -67,6 +71,7 @@ def _parse_claude_like(line: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     out = _int(usage.get("output_tokens"))
     inp = _int(usage.get("input_tokens"))
     cache = _int(usage.get("cache_read_input_tokens"))
+    cache_write = _int(usage.get("cache_creation_input_tokens"))
     if not (out or inp or cache):
         return None
     reasoning = 0
@@ -84,9 +89,13 @@ def _parse_claude_like(line: Dict[str, Any]) -> Optional[Dict[str, Any]]:
                 visible += len(str(block.get("text") or ""))
             elif kind in ("tool_use", "toolUse"):
                 tools += 1
+    # Claude-style usage splits the prompt: input_tokens is the uncached part,
+    # cache_read/cache_creation are billed differently, so the context is their sum.
     return {
         "input": inp,
         "cache_read": cache,
+        "context": inp + cache + cache_write,
+        "miss": inp,
         "output": out,
         "reasoning_chars": reasoning,
         "visible_chars": visible,
@@ -155,6 +164,11 @@ def update_from_transcript(
         "output_tokens": _int(prev.get("output_tokens")),
         "reasoning_chars": _int(prev.get("reasoning_chars")),
         "visible_chars": _int(prev.get("visible_chars")),
+        "peak_context_tokens": _int(prev.get("peak_context_tokens")),
+        "last_context_tokens": _int(prev.get("last_context_tokens")),
+        "compactions": _int(prev.get("compactions")),
+        "miss_tokens": _int(prev.get("miss_tokens")),
+        "miss_events": _int(prev.get("miss_events")),
     }
     model = str(prev.get("model") or "")
 
@@ -177,6 +191,19 @@ def update_from_transcript(
         totals["output_tokens"] += parsed["output"]
         totals["reasoning_chars"] += parsed["reasoning_chars"]
         totals["visible_chars"] += parsed["visible_chars"]
+        context = _int(parsed.get("context"))
+        miss = _int(parsed.get("miss"))
+        if context:
+            # A host compaction rewrites the prompt: the next request comes back
+            # at a fraction of the previous context and is billed uncached once.
+            if totals["last_context_tokens"] >= 50_000 and context < totals["last_context_tokens"] * 0.5:
+                totals["compactions"] += 1
+            totals["last_context_tokens"] = context
+            totals["peak_context_tokens"] = max(totals["peak_context_tokens"], context)
+        if miss:
+            totals["miss_tokens"] += miss
+            if miss > 20_000:
+                totals["miss_events"] += 1
         if parsed["model"]:
             model = parsed["model"]
 
@@ -193,6 +220,11 @@ def update_from_transcript(
         reasoning_chars=totals["reasoning_chars"],
         visible_chars=totals["visible_chars"],
         offset=new_offset,
+        peak_context_tokens=totals["peak_context_tokens"],
+        last_context_tokens=totals["last_context_tokens"],
+        compactions=totals["compactions"],
+        miss_tokens=totals["miss_tokens"],
+        miss_events=totals["miss_events"],
     )
     return {
         "session_id": session_id,

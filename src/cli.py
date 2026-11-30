@@ -109,6 +109,7 @@ def _print_help():
     print("  init [--template ...]          Initialize TokenSafe stack in current directory")
     print("  stats / markdown / html        Savings analytics (terminal / .md report / dashboard)")
     print("  savings [--json]               Canonical totals + last event (cite these numbers, never guess)")
+    print("  usage [--json] [--session ID]  Per-session context report: peak, host compactions, cache-miss events")
     print("  bench-oumv [--target go|react] [--tasks all] [--arms baseline,oumv] [--runs N] [--budget USD]   Measured agent benchmark")
     print("  dict lint|coverage|show|apply String catalogs: suspect keys only, byte-preserving write-back")
     print("  status                         One-screen health check: hooks, weekly savings, tier, sync")
@@ -394,9 +395,11 @@ def main(argv: Optional[List[str]] = None):
                 print(f"\n  Default: {cal['default']}" + (f" · written: {written}" if written else "") + "\n")
             return
         session_filter = ""
-        for a in args[1:]:
+        for i, a in enumerate(args):
             if a.startswith("--session="):
                 session_filter = a.split("=", 1)[1]
+            elif a == "--session" and i + 1 < len(args):
+                session_filter = str(args[i + 1])
         if session_filter:
             row = tracker.get_usage_session(session_filter)
             if "--json" in args:
@@ -417,6 +420,17 @@ def main(argv: Optional[List[str]] = None):
                 print(f"  Model:               {row.get('model') or 'unknown'}")
                 print(f"  Output tokens:       {out:,}")
                 print(f"  Model calls / tools: {turns:,} / {tools:,}")
+                peak = int(row.get("peak_context_tokens") or 0)
+                last_ctx = int(row.get("last_context_tokens") or 0)
+                comps = int(row.get("compactions") or 0)
+                miss = int(row.get("miss_tokens") or 0)
+                miss_events = int(row.get("miss_events") or 0)
+                cache_read = int(row.get("cache_read_tokens") or 0)
+                total_in = int(row.get("input_tokens") or 0)
+                cache_pct = round(cache_read / total_in * 100, 1) if total_in else None
+                cache_label = f"{cache_pct}%" if cache_pct is not None else "unknown"
+                print(f"  Context:             last {last_ctx:,} · peak {peak:,} · compactions {comps}")
+                print(f"  Cache:               read {cache_read:,} ({cache_label}) · miss {miss:,} · miss events {miss_events}")
                 print(f"  Output / call:       {round(out / turns, 1) if turns else 'unknown'}")
                 print(f"  Output / tool call:  {round(out / tools, 1) if tools else 'unknown'}")
                 print(f"  Reasoning share:     {f'{share}%' if share is not None else 'unknown'}\n")

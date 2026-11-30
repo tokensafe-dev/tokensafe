@@ -217,6 +217,27 @@ class MetricsTracker:
         except Exception:
             pass
 
+    @staticmethod
+    def _ensure_usage_context_columns(cursor) -> None:
+        """Adds the user_version 6 context/cache columns to an existing table.
+
+        Both init branches reach an existing ``usage_sessions`` table: the
+        legacy one through user_version >= 2 and the fresh one when events is
+        missing. ALTER is idempotent here because the duplicate column raises
+        OperationalError, which is swallowed per statement.
+        """
+        for alter_sql in (
+            "ALTER TABLE usage_sessions ADD COLUMN peak_context_tokens INTEGER NOT NULL DEFAULT 0;",
+            "ALTER TABLE usage_sessions ADD COLUMN last_context_tokens INTEGER NOT NULL DEFAULT 0;",
+            "ALTER TABLE usage_sessions ADD COLUMN compactions INTEGER NOT NULL DEFAULT 0;",
+            "ALTER TABLE usage_sessions ADD COLUMN miss_tokens INTEGER NOT NULL DEFAULT 0;",
+            "ALTER TABLE usage_sessions ADD COLUMN miss_events INTEGER NOT NULL DEFAULT 0;",
+        ):
+            try:
+                cursor.execute(alter_sql)
+            except sqlite3.OperationalError:
+                pass
+
     def _init_db(self):
         with _METRICS_INIT_LOCK:
             if self.db_path in _INITIALIZED_METRICS_DBS and os.path.exists(self.db_path) and os.path.getsize(self.db_path) > 0:
@@ -228,7 +249,7 @@ class MetricsTracker:
                     user_ver = int(uv_row[0]) if uv_row else 0
                 except Exception:
                     user_ver = 0
-                if user_ver >= 5:
+                if user_ver >= 6:
                     _INITIALIZED_METRICS_DBS.add(self.db_path)
                     return
                 if user_ver >= 2:
@@ -269,8 +290,12 @@ class MetricsTracker:
                                 offset INTEGER NOT NULL DEFAULT 0
                             )
                         """)
+                        # Context/cache accounting arrived in user_version 6: a
+                        # session's peak prompt, its host compactions and the
+                        # uncached reads are what a long session is billed for.
+                        self._ensure_usage_context_columns(cursor)
                         try:
-                            cursor.execute("PRAGMA user_version = 5;")
+                            cursor.execute("PRAGMA user_version = 6;")
                         except sqlite3.Error:
                             pass
                         _INITIALIZED_METRICS_DBS.add(self.db_path)
@@ -369,10 +394,16 @@ class MetricsTracker:
                         output_tokens INTEGER NOT NULL DEFAULT 0,
                         reasoning_chars INTEGER NOT NULL DEFAULT 0,
                         visible_chars INTEGER NOT NULL DEFAULT 0,
+                        peak_context_tokens INTEGER NOT NULL DEFAULT 0,
+                        last_context_tokens INTEGER NOT NULL DEFAULT 0,
+                        compactions INTEGER NOT NULL DEFAULT 0,
+                        miss_tokens INTEGER NOT NULL DEFAULT 0,
+                        miss_events INTEGER NOT NULL DEFAULT 0,
                         offset INTEGER NOT NULL DEFAULT 0
                     )
                 """)
                 cursor.execute("CREATE INDEX IF NOT EXISTS idx_usage_updated ON usage_sessions(updated_at)")
+                self._ensure_usage_context_columns(cursor)
                 cursor.execute("""
                     CREATE TABLE IF NOT EXISTS quota_daily (
                         day_key TEXT PRIMARY KEY,
@@ -392,7 +423,7 @@ class MetricsTracker:
                         GROUP BY substr(timestamp, 1, 10)
                     """, (cutoff_30,))
                 try:
-                    cursor.execute("PRAGMA user_version = 5;")
+                    cursor.execute("PRAGMA user_version = 6;")
                 except sqlite3.Error:
                     pass
             _INITIALIZED_METRICS_DBS.add(self.db_path)
@@ -862,6 +893,11 @@ class MetricsTracker:
         reasoning_chars: int,
         visible_chars: int,
         offset: int,
+        peak_context_tokens: int = 0,
+        last_context_tokens: int = 0,
+        compactions: int = 0,
+        miss_tokens: int = 0,
+        miss_events: int = 0,
     ) -> None:
         """Upserts one session's measured transcript totals plus the byte offset."""
         now = datetime.now().isoformat()
@@ -871,8 +907,9 @@ class MetricsTracker:
                 INSERT INTO usage_sessions (
                     session_id, updated_at, agent, model, source, llm_turns, tool_calls,
                     input_tokens, cache_read_tokens, output_tokens, reasoning_chars,
-                    visible_chars, offset
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    visible_chars, offset, peak_context_tokens, last_context_tokens,
+                    compactions, miss_tokens, miss_events
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(session_id) DO UPDATE SET
                     updated_at = excluded.updated_at,
                     agent = excluded.agent,
@@ -885,12 +922,19 @@ class MetricsTracker:
                     output_tokens = excluded.output_tokens,
                     reasoning_chars = excluded.reasoning_chars,
                     visible_chars = excluded.visible_chars,
-                    offset = excluded.offset
+                    offset = excluded.offset,
+                    peak_context_tokens = excluded.peak_context_tokens,
+                    last_context_tokens = excluded.last_context_tokens,
+                    compactions = excluded.compactions,
+                    miss_tokens = excluded.miss_tokens,
+                    miss_events = excluded.miss_events
                 """,
                 (
                     session_id, now, agent, model, source, int(llm_turns), int(tool_calls),
                     int(input_tokens), int(cache_read_tokens), int(output_tokens),
                     int(reasoning_chars), int(visible_chars), int(offset),
+                    int(peak_context_tokens), int(last_context_tokens), int(compactions),
+                    int(miss_tokens), int(miss_events),
                 ),
             )
 

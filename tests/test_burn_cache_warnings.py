@@ -54,6 +54,19 @@ class TestCacheWarnings(unittest.TestCase):
         self.assertNotIn("cache_ttl_idle", codes)
         self.assertNotIn("cold_restart", codes)
 
+    def test_300k_context_asks_for_a_handoff_instead_of_bloat(self):
+        """Past 300k the next host compaction re-bills the whole prompt once;
+        the warning has to say that, not just 'consider compacting'."""
+        codes = _warnings(last_input_tokens=320_000)
+        self.assertIn("context_handoff", codes)
+        self.assertNotIn("context_bloat", codes)
+        self.assertIn("re-bills it once", codes["context_handoff"])
+
+    def test_handoff_threshold_is_configurable(self):
+        with patch.dict(os.environ, {"TOKENSAFE_CONTEXT_HANDOFF": "1000"}):
+            codes = _warnings(last_input_tokens=5000)
+        self.assertIn("context_handoff", codes)
+
     def test_existing_warnings_still_fire(self):
         codes = _warnings(last_input_tokens=150_000, tool_schema_tokens=20_000,
                           active_parallel_sessions=2)

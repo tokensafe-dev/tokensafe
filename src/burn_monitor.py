@@ -481,6 +481,14 @@ def _output_budget_for(agent: str) -> int:
     return 2000
 
 
+def _context_handoff_threshold() -> int:
+    """Context size at which a fresh session is cheaper than the next compaction."""
+    try:
+        return max(1, int(os.environ.get("TOKENSAFE_CONTEXT_HANDOFF", "") or 300000))
+    except (TypeError, ValueError):
+        return 300000
+
+
 def evaluate_burn_warnings(
     snapshot: Optional[Dict[str, Any]],
     now: Optional[datetime.datetime] = None,
@@ -505,7 +513,19 @@ def evaluate_burn_warnings(
     rl_hits = snapshot.get("rate_limit_hits") or {}
     max_gap = float(snapshot.get("max_gap_seconds") or 0.0)
 
-    if in_tok >= 120000:
+    handoff_at = _context_handoff_threshold()
+    if in_tok >= handoff_at:
+        # One warning, not two: past the handoff line the compaction cost is the
+        # message that matters (sess_ba3e8135 compacted at 874k and re-billed
+        # 848k tokens in a single request).
+        warnings.append({
+            "code": "context_handoff",
+            "message": (
+                f"Session context is {in_tok:,} tokens; the host's next compaction rewrites the "
+                f"prompt and re-bills it once. Write a short state file and start a fresh session."
+            ),
+        })
+    elif in_tok >= 120000:
         warnings.append({
             "code": "context_bloat",
             "message": (

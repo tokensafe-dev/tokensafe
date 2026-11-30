@@ -138,6 +138,29 @@ class TestUsageLedger(unittest.TestCase):
         with open(path, "r", encoding="utf-8") as f:
             self.assertEqual(json.load(f)["agents"]["zcode"], 2000)
 
+    def test_context_peak_compactions_and_miss_events(self):
+        """One row must answer what a long session is billed for: the peak
+        prompt, the host compactions, and the uncached reads."""
+        self._append(_zcode_line(output=10, input_tokens=100_000, cache=95_000))   # miss 5k
+        self._append(_zcode_line(output=10, input_tokens=300_000, cache=270_000))  # peak, miss 30k
+        self._append(_zcode_line(output=10, input_tokens=80_000, cache=70_000))    # compaction
+        row = update_from_transcript(self.path, "zcode", "s6")
+        self.assertEqual(row["peak_context_tokens"], 300_000)
+        self.assertEqual(row["last_context_tokens"], 80_000)
+        self.assertEqual(row["compactions"], 1)
+        self.assertEqual(row["miss_tokens"], 45_000)
+        self.assertEqual(row["miss_events"], 1)
+        stored = MetricsTracker().get_usage_session("s6")
+        self.assertEqual(stored["peak_context_tokens"], 300_000)
+        self.assertEqual(stored["compactions"], 1)
+        self.assertEqual(stored["miss_events"], 1)
+
+    def test_claude_context_sums_the_cached_and_uncached_prompt(self):
+        self._append(_claude_line(output=10, input_tokens=2_000, cache=48_000))
+        row = update_from_transcript(self.path, "claude_code", "s7")
+        self.assertEqual(row["last_context_tokens"], 50_000)
+        self.assertEqual(row["miss_tokens"], 2_000)
+
     def test_summary_reports_per_call_and_per_tool_call(self):
         self._append(_zcode_line(output=100, tools=1), _zcode_line(output=200, tools=1))
         update_from_transcript(self.path, "zcode", "s5")

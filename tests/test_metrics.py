@@ -194,5 +194,49 @@ class TestMetricsConnectionsAndBatching(unittest.TestCase):
             pass
         self.assertEqual(list(tracker._conns.values())[0][0], conn)
 
+class TestUsageSessionsContextSchema(unittest.TestCase):
+    """A v5 database must gain the context/cache columns without losing rows."""
+
+    def test_v5_database_gains_columns_and_keeps_rows(self):
+        tmp = tempfile.mkdtemp(prefix="tokensafe_metrics_v5_")
+        self.addCleanup(__import__("shutil").rmtree, tmp, True)
+        db = os.path.join(tmp, "metrics.db")
+        con = sqlite3.connect(db)
+        con.execute(
+            "CREATE TABLE events (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, timestamp TEXT, "
+            "event_type TEXT, original_tokens INTEGER, optimized_tokens INTEGER, saved_tokens INTEGER, "
+            "reduction_pct REAL, est_usd_saved REAL, details TEXT, measurement TEXT)"
+        )
+        con.execute(
+            "CREATE TABLE usage_sessions (session_id TEXT PRIMARY KEY, updated_at TEXT NOT NULL, "
+            "agent TEXT NOT NULL DEFAULT '', model TEXT NOT NULL DEFAULT '', source TEXT NOT NULL DEFAULT 'measured', "
+            "llm_turns INTEGER NOT NULL DEFAULT 0, tool_calls INTEGER NOT NULL DEFAULT 0, "
+            "input_tokens INTEGER NOT NULL DEFAULT 0, cache_read_tokens INTEGER NOT NULL DEFAULT 0, "
+            "output_tokens INTEGER NOT NULL DEFAULT 0, reasoning_chars INTEGER NOT NULL DEFAULT 0, "
+            "visible_chars INTEGER NOT NULL DEFAULT 0, offset INTEGER NOT NULL DEFAULT 0)"
+        )
+        con.execute("INSERT INTO usage_sessions (session_id, updated_at, output_tokens) VALUES ('old', '2026-01-01', 123)")
+        con.execute("PRAGMA user_version = 5")
+        con.commit()
+        con.close()
+
+        tracker = MetricsTracker(db_path=db)
+        self.addCleanup(tracker.close)
+        row = tracker.get_usage_session("old")
+        self.assertEqual(row["output_tokens"], 123)
+        for column in ("peak_context_tokens", "last_context_tokens", "compactions", "miss_tokens", "miss_events"):
+            self.assertEqual(row[column], 0)
+
+        tracker.upsert_usage(
+            session_id="old", agent="zcode", model="m", source="measured", llm_turns=1, tool_calls=0,
+            input_tokens=10, cache_read_tokens=9, output_tokens=1, reasoning_chars=0, visible_chars=0, offset=1,
+            peak_context_tokens=874_012, last_context_tokens=451_797, compactions=6, miss_tokens=1000, miss_events=2,
+        )
+        updated = tracker.get_usage_session("old")
+        self.assertEqual(updated["peak_context_tokens"], 874_012)
+        self.assertEqual(updated["compactions"], 6)
+        self.assertEqual(updated["miss_events"], 2)
+
+
 if __name__ == "__main__":
     unittest.main()
