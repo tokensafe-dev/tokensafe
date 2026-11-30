@@ -62,10 +62,9 @@ class InstallerHostMatrixTest(unittest.TestCase):
             hooks_data = json.load(handle)
         command = hooks_data["token-optimizer"]["SessionStart"][0]["command"]
         self.assertIn("session_start.py", command)
-        if os.name == "nt":
-            self.assertNotIn("python3 ", command)
-        else:
-            self.assertIn("python3 ", command)
+        # The interpreter is PYTHON_BIN, which is `python`, `python3` or an
+        # absolute path depending on the runner; only the script is contract.
+        self.assertIn(os.path.basename(installer.PYTHON_BIN), command)
 
 
 if __name__ == "__main__":
