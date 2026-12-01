@@ -74,6 +74,17 @@ Filename: "{cmd}"; Parameters: "/c ""{app}\bin\tokensafe.cmd"" login"; \
     Description: "Log in to activate the free Community license"; \
     Flags: postinstall nowait skipifsilent
 
+[UninstallRun]
+; Inno runs [UninstallRun] before it deletes any file, so the engine is still
+; on disk: unwire every agent config (hooks, MCP entries, rules, proxy routing)
+; that points into {app}. Without this the agents kept launching deleted files
+; after an uninstall. `uninstall --all` is non-interactive (force=True), so a
+; hidden console cannot block on a prompt; a failure (engine never provisioned)
+; just returns an exit code and the file removal proceeds.
+Filename: "{cmd}"; Parameters: "/c ""{app}\bin\tokensafe.cmd"" uninstall --all"; \
+    WorkingDir: "{app}"; Flags: runhidden waituntilterminated; \
+    RunOnceId: "TokenSafeUnwireAgents"
+
 [Code]
 const
   BootstrapRelative = 'installer\bootstrap.ps1';

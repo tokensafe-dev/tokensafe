@@ -43,6 +43,18 @@ _DEFAULT_DATA_DIR = DATA_DIR
 _DEFAULT_CACHE_FILE = CACHE_FILE
 CLOUD_CHECK_URL = os.environ.get("TOKENSAFE_VERSION_URL", "https://api.tokensafe.dev/api/version/check")
 
+# The command an "Update Now" click runs is decided locally, never by the
+# network. The version-check response (and its on-disk cache) may carry an
+# `update_command`, but it is only honored when it is byte-for-byte one of
+# these fixed strings; anything else falls back to DEFAULT_UPDATE_COMMAND.
+# Executing a server-supplied string would turn a compromised or spoofed API
+# into remote code execution on every client that clicks the dialog.
+DEFAULT_UPDATE_COMMAND = "tokensafe update"
+ALLOWED_UPDATE_COMMANDS = (
+    "tokensafe update",
+    "npx -y tokensafe@latest update",
+)
+
 # ANSI color codes
 RESET = "\033[0m"
 BOLD = "\033[1m"
@@ -70,6 +82,32 @@ class VersionChecker:
         dd = cls._effective_data_dir()
         os.makedirs(dd, exist_ok=True)
         return os.path.join(dd, "version_cache.json")
+
+    @staticmethod
+    def safe_update_command(candidate: Any = None) -> str:
+        """Maps an untrusted `update_command` (API response / cache) to a local one.
+
+        Only exact members of ALLOWED_UPDATE_COMMANDS pass through; every other
+        value, including near-misses with extra arguments, separators or
+        whitespace, yields DEFAULT_UPDATE_COMMAND.
+        """
+        if isinstance(candidate, str) and candidate in ALLOWED_UPDATE_COMMANDS:
+            return candidate
+        return DEFAULT_UPDATE_COMMAND
+
+    _VERSION_RE = re.compile(r"v?\d{1,6}(?:\.\d{1,6}){0,3}(?:[-+][0-9A-Za-z.]{1,32})?")
+
+    @classmethod
+    def safe_version(cls, candidate: Any, fallback: str = CURRENT_VERSION) -> str:
+        """Returns `candidate` only when it is a plain version string.
+
+        Version strings from the API are interpolated into AppleScript / dialog
+        text; a value carrying quotes or newlines could break out of the
+        AppleScript string literal, so anything non-semver becomes `fallback`.
+        """
+        if isinstance(candidate, str) and cls._VERSION_RE.fullmatch(candidate):
+            return candidate
+        return fallback
 
     @classmethod
     def load_cache(cls) -> Optional[Dict[str, Any]]:
@@ -173,7 +211,12 @@ class VersionChecker:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 if resp.status == 200:
                     data = json.loads(resp.read().decode("utf-8"))
+                    if not isinstance(data, dict):
+                        raise ValueError("version check response is not an object")
                     data["checked_at"] = now
+                    # Never let the network choose what runs locally.
+                    data["update_command"] = cls.safe_update_command(data.get("update_command"))
+                    data["latest_version"] = cls.safe_version(data.get("latest_version"), current_version)
                     # Guarantee client_version is recorded in cache
                     if not data.get("client_version"):
                         data["client_version"] = current_version
@@ -229,7 +272,7 @@ class VersionChecker:
         force_update = info.get("force_update", False)
         update_available = info.get("update_available", False)
         latest = info.get("latest_version", current_version)
-        cmd = info.get("update_command", "tokensafe update")
+        cmd = cls.safe_update_command(info.get("update_command"))
 
         # Sanity check: never show banner for downgrade or equal version
         if update_available and not cls.is_newer_version(latest, current_version):
@@ -266,7 +309,13 @@ class VersionChecker:
         """
         Displays a native OS desktop popup dialog with English texts and 'Update Now' / 'Later' buttons.
         Uses zero external third-party packages (macOS AppleScript, Windows ctypes/PowerShell, Linux zenity/notify-send).
+
+        `update_command` is re-validated here (defense in depth): whatever the
+        caller passes, only an ALLOWED_UPDATE_COMMANDS entry is ever executed.
         """
+        update_command = cls.safe_update_command(update_command)
+        current_version = cls.safe_version(current_version)
+        latest_version = cls.safe_version(latest_version, current_version)
         plat = sys.platform
 
         if plat == "darwin":
@@ -317,8 +366,10 @@ class VersionChecker:
                 def _win_worker():
                     res = ctypes.windll.user32.MessageBoxW(0, msg, title, flags)
                     if res == 6:  # IDYES
+                        # `start ""`: the first quoted token is the window title,
+                        # so pass an empty one and the allowlisted argv after /k.
                         subprocess.Popen(
-                            ["cmd.exe", "/c", "start", "cmd.exe", "/k", update_command],
+                            ["cmd.exe", "/c", "start", "", "cmd.exe", "/k", *shlex.split(update_command)],
                             creationflags=getattr(subprocess, "DETACHED_PROCESS", 0)
                         )
 
@@ -341,7 +392,7 @@ class VersionChecker:
 
                 def _zenity_wait():
                     if p.wait() == 0:
-                        cmd_argv = shlex.split(update_command) or [update_command]
+                        cmd_argv = shlex.split(update_command)
                         for term in (
                             ["x-terminal-emulator", "-e", *cmd_argv],
                             ["gnome-terminal", "--", *cmd_argv],
@@ -387,7 +438,7 @@ class VersionChecker:
         info = cls.check_version(current_version=current_version, license_key=license_key, timeout=timeout)
         update_available = info.get("update_available", False)
         latest = info.get("latest_version", current_version)
-        cmd = info.get("update_command", "tokensafe update")
+        cmd = cls.safe_update_command(info.get("update_command"))
 
         # Sanity check: never notify if latest is not strictly newer (prevents downgrades)
         if not cls.is_newer_version(latest, current_version) and not force:
