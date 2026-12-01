@@ -2807,9 +2807,13 @@ def _parse_if_modified_since(value: Any) -> Optional[tuple]:
         from datetime import datetime
 
         iso = raw.replace("Z", "+00:00")
+        fraction = re.search(r"([T ]\d{2}:\d{2}:\d{2})[.,](\d+)", iso)
+        digits = min(len(fraction.group(2)), 6) if fraction else 0
+        if fraction:
+            # Python < 3.11 fromisoformat only takes exactly 3 or 6 fraction
+            # digits after a '.': normalize to 6 before parsing.
+            iso = iso[:fraction.start()] + fraction.group(1) + "." + fraction.group(2)[:6].ljust(6, "0") + iso[fraction.end():]
         parsed = datetime.fromisoformat(iso)
-        fraction = re.search(r"[T ]\d{2}:\d{2}:\d{2}[.,](\d+)", iso)
-        digits = min(len(fraction.group(1)), 6) if fraction else 0
         unit = 10 ** (9 - digits)
         # Integer arithmetic: float timestamp() * 1e9 is off by hundreds of ns.
         whole = int(parsed.replace(microsecond=0).timestamp())
