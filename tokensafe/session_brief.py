@@ -16,7 +16,7 @@ import json
 import os
 from typing import Any, Dict, List, Optional
 
-from tokensafe.backend_release import BACKEND_RELEASE_TAG
+from tokensafe.backend_release import BACKEND_NPM_VERSION, BACKEND_RELEASE_TAG
 
 MAX_BRIEF_CHARS = 1200
 
@@ -288,7 +288,15 @@ def _activation(workspace: str, stack: Dict[str, Any]) -> List[str]:
         return hints
 
     readiness = doctor.get("adapter_readiness") or {}
-    for profile, item in readiness.items():
+    for slot, item in readiness.items():
+        # The entry's own profile: Next.js fills the frontend slot but runs on the
+        # Node backend adapter, so `tokensafe dev` is the wrong hint for it.
+        profile = item.get("profile") or slot
+        if item.get("stale"):
+            hints.append(
+                f"{profile} runtime descriptor is stale ({item.get('runtime_reason') or 'no live handshake'}); "
+                "restart the dev server or `tokensafe oumv doctor --prune`"
+            )
         if item.get("ready"):
             continue
         framework = str(item.get("framework") or "")
@@ -314,6 +322,13 @@ def _activation(workspace: str, stack: Dict[str, Any]) -> List[str]:
             hints.append("activate frontend: run `tokensafe dev` (installs nothing into the repo)")
         elif framework in ("fastapi", "starlette"):
             hints.append('activate backend: `pip install "tokensafe-backend-python @ git+https://github.com/tokensafe-dev/tokensafe-backend.git#subdirectory=python"` then run the server via `tokensafe run-backend ...`')
+        elif item.get("provider") in ("node", "elysia", "bun"):
+            hints.append(
+                f"activate {profile}: `npm install -D tokensafe-backend-node@{BACKEND_NPM_VERSION}` "
+                "then `tokensafe inject` (reversible)"
+            )
+        elif item.get("provider") == "dotnet":
+            hints.append("activate backend: `tokensafe inject` (adds the TokenSafe.Oumv.AspNetCore package and one reversible block)")
         elif item.get("provider") == "go":
             hints.append(
                 f"activate backend: `go get github.com/tokensafe-dev/tokensafe-backend/go@{BACKEND_RELEASE_TAG}` "

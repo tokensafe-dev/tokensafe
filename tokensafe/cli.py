@@ -1158,18 +1158,28 @@ def main(argv: Optional[List[str]] = None):
                 return
             doc = run_doctor(workspace)
             print(f"\n\033[1m\033[36m⚡ TOKENSAFE OUMV DOCTOR ⚡\033[0m\n")
-            print(f"  Config (.tokensafe/oumv.json):     {'✔ Present' if doc['config_present'] else '○ Not found (run tokensafe integrate)'}")
-            print(f"  Runtime Beacon (.tokensafe/...):   {'✔ Active' if doc['runtime_beacon_present'] else '○ Offline (DevServer not running)'}")
+            print(f"  Config (.tokensafe/oumv.json):     {'✔ Present' if doc['config_present'] else '○ Not found (optional: zero-footprint mode needs none)'}")
+            runtimes = doc.get('runtimes') or {}
+            if not runtimes:
+                print("  Runtime:                          ○ Offline (no runtime descriptor)")
+            for kind, rt in sorted(runtimes.items()):
+                if rt.get('state') == 'live':
+                    print(f"  Runtime {kind:<10}               ✔ live (handshake OK): {rt.get('url')}")
+                else:
+                    print(f"  Runtime {kind:<10}               ⚠ stale: {rt.get('reason')} (clean up: tokensafe oumv doctor --prune)")
             fe = doc['detected_stack'].get('frontend')
             be = doc['detected_stack'].get('backend')
             print(f"  Detected Frontend:                 {fe['framework'] if fe else 'None'}")
             print(f"  Detected Backend:                  {be['framework'] if be else 'None'}")
+            obs = doc['permissions'].get('observe', True)
             mut = doc['permissions'].get('mutate', True)
+            print(f"  Observe Permission:               {'✔ Enabled' if obs else '○ Denied (policy: observe=false)'}")
             print(f"  Mutation Permission:              {'✔ Enabled (out-of-the-box, guarded)' if mut else '○ Read-only (mutate: false)'}")
-            for profile, item in (doc.get('adapter_readiness') or {}).items():
+            for slot, item in (doc.get('adapter_readiness') or {}).items():
                 state = "✔ ready" if item["ready"] else "○ not ready"
-                live = " (live)" if item["live"] else ""
-                print(f"  Adapter {profile:<10}             {state}{live}: {item['provider']}/{item['framework']} — {item['evidence']}")
+                live = " (live)" if item["live"] else (" (stale runtime)" if item.get("stale") else "")
+                label = slot if item.get("profile", slot) == slot else f"{slot}->{item['profile']}"
+                print(f"  Adapter {label:<10}             {state}{live}: {item['provider']}/{item['framework']} — {item['evidence']}")
             print(f"  Ready for agent:                  {'✔ yes' if doc.get('ready_for_agent') else '○ no'}")
             for reason in doc.get('blocking') or []:
                 print(f"    - {reason}")

@@ -48,6 +48,8 @@ def _is_unbounded_root(path: str) -> bool:
     except Exception:
         return False
 
+_PROJECT_MARKERS = (".git", "package.json", "pyproject.toml", "go.mod", "Cargo.toml", "requirements.txt")
+
 IGNORED_DIRS = {
     ".git", ".hg", ".svn", "node_modules", "dist", "build", "venv", ".venv",
     "__pycache__", ".idea", ".vscode", "data", "coverage", ".pytest_cache",
@@ -3224,6 +3226,10 @@ class GraphEngine:
     # while it waited for a repo it never asked about.
     _scan_locks: Dict[str, threading.Lock] = {}
     _warming: Set[str] = set()
+    # Lone files outside any project (see for_file): one cache per file.
+    _single_file_instances: Dict[str, CodeGraph] = {}
+    _LONE_DIR_MAX_FILES = int(os.environ.get("TOKENSAFE_LONE_DIR_MAX_FILES", "2000"))
+    _LONE_DIR_MAX_SEC = 0.5
     _CACHE_MAX_FILES = int(os.environ.get("TOKENSAFE_GRAPH_CACHE_MAX", "400"))
     _CACHE_MAX_BYTES = int(float(os.environ.get("TOKENSAFE_GRAPH_CACHE_MAX_MB", "2048")) * 1024 * 1024)
 
@@ -3236,7 +3242,7 @@ class GraphEngine:
 
         root = os.path.abspath(os.sep)
         while curr and curr != root:
-            for marker in (".git", "package.json", "pyproject.toml", "go.mod", "Cargo.toml", "requirements.txt"):
+            for marker in _PROJECT_MARKERS:
                 if os.path.exists(os.path.join(curr, marker)):
                     return curr
             parent = os.path.dirname(curr)
@@ -3376,12 +3382,89 @@ class GraphEngine:
         return removed
 
     @classmethod
+    def _has_project_marker(cls, root: str) -> bool:
+        return any(os.path.exists(os.path.join(root, m)) for m in _PROJECT_MARKERS)
+
+    @classmethod
+    def _crawl_is_bounded(cls, root: str) -> bool:
+        """Whether a marker-less directory is small enough to crawl as a project.
+
+        Counts indexable files the way `_plan_scan` would walk them and stops at
+        the first of `_LONE_DIR_MAX_FILES` files or `_LONE_DIR_MAX_SEC` seconds, so
+        the check itself stays cheap on a `$TMPDIR` or `~/Downloads` with
+        tens of thousands of entries.
+        """
+        if _is_unbounded_root(root):
+            return False
+        deadline = time.monotonic() + cls._LONE_DIR_MAX_SEC
+        count = 0
+        for _dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = [
+                d for d in dirnames
+                if d not in IGNORED_DIRS and d not in _SNAPSHOT_DIRS and not d.startswith(".")
+            ]
+            for filename in filenames:
+                if os.path.splitext(filename)[1].lower() in SUPPORTED_EXTS:
+                    count += 1
+                    if count > cls._LONE_DIR_MAX_FILES:
+                        return False
+            if time.monotonic() > deadline:
+                return False
+        return True
+
+    @classmethod
+    def _single_file_graph(cls, file_abs: str) -> CodeGraph:
+        """A graph of one lone file (no directory crawl, no on-disk index)."""
+        with cls._instances_lock:
+            graph = cls._single_file_instances.get(file_abs)
+            if graph is None:
+                graph = _SingleFileGraph(file_abs)
+                cls._single_file_instances[file_abs] = graph
+                while len(cls._single_file_instances) > 64:
+                    cls._single_file_instances.pop(next(iter(cls._single_file_instances)))
+        graph.scan()  # one stat + at most one parse
+        return graph
+
+    @classmethod
     def for_file(cls, file_path: str) -> Tuple[CodeGraph, str]:
-        """Resolves the owning project graph and relative file path for any arbitrary file."""
-        root = cls.find_project_root(file_path)
+        """Resolves the owning project graph and relative file path for any arbitrary file.
+
+        A file with no project marker above it (a scratch file in `$TMPDIR`, a
+        download) used to make its whole directory the root: a recursive crawl of
+        such a directory ran for 18 minutes. Marker-less directories are crawled
+        only when small; otherwise the graph holds just that file.
+        """
+        file_abs = os.path.abspath(file_path)
+        root = cls.find_project_root(file_abs)
+        if os.path.isfile(file_abs) and not cls._has_project_marker(root):
+            with cls._instances_lock:
+                known = root in cls._instances
+            if not known and not cls._crawl_is_bounded(root):
+                graph = cls._single_file_graph(file_abs)
+                return graph, os.path.basename(file_abs)
         graph = cls.get_instance(root)
-        rel_path = os.path.relpath(os.path.abspath(file_path), root).replace("\\", "/")
+        rel_path = os.path.relpath(file_abs, root).replace("\\", "/")
         return graph, rel_path
+
+
+class _SingleFileGraph(CodeGraph):
+    """CodeGraph whose walk is a single file: `scan()` never lists the directory."""
+
+    def __init__(self, file_path: str):
+        self._only_file = os.path.abspath(file_path)
+        super().__init__(os.path.dirname(self._only_file), use_disk_cache=False)
+
+    def _plan_scan(self, force: bool) -> Tuple[Set[str], List[Tuple[str, str, Tuple[float, int]]], List[str]]:
+        rel_path = os.path.basename(self._only_file)
+        try:
+            st = os.stat(self._only_file)
+        except OSError:
+            return set(), [], [rel_path] if rel_path in self.file_stats else []
+        if not stat.S_ISREG(st.st_mode) or st.st_size > 2 * 1024 * 1024:
+            return {rel_path}, [], [rel_path] if rel_path in self.file_stats else []
+        sig = (st.st_mtime, st.st_size)
+        to_index = [] if (not force and self.file_stats.get(rel_path) == sig) else [(self._only_file, rel_path, sig)]
+        return {rel_path}, to_index, []
 
 
 def main():

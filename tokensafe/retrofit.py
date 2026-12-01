@@ -7,6 +7,7 @@ incrementally without migrating frameworks or restructuring codebases.
 import glob
 import os
 import json
+import re
 import time
 from pathlib import Path
 from typing import Dict, Any, List, Optional, Tuple
@@ -1026,65 +1027,391 @@ def get_adapters_catalog() -> List[Dict[str, Any]]:
     ]
 
 
-def _adapter_presence(workspace_dir: str, profile: str, provider: str, framework: str) -> Dict[str, Any]:
-    """Best-effort, side-effect-free check whether an adapter is available locally.
+_NODE_ADAPTER_PACKAGE = "tokensafe-backend-node"
+_UI_ADAPTER_PACKAGE = "tokensafe-ui"
+_PYTHON_ADAPTER_DIST = "tokensafe-backend-python"
+_PYTHON_ADAPTER_MODULE = "tokensafe_python"
+_PYTHON_INSTALL_HINT = (
+    'pip install "tokensafe-backend-python @ '
+    'git+https://github.com/tokensafe-dev/tokensafe-backend.git#subdirectory=python"'
+)
+_NODE_PROVIDERS = ("node", "elysia", "bun")
+_PYTHON_PROVIDERS = ("fastapi", "python")
+_SIDECAR_PROVIDERS = ("spring", "php")
 
-    Returns {"installed": bool, "evidence": str} where evidence names what was
-    actually found — never a bare True.
-    """
-    ws = os.path.abspath(workspace_dir)
-    if profile == "frontend":
-        pkg_json = os.path.join(ws, "node_modules", "tokensafe-ui", "package.json")
-        if os.path.isfile(pkg_json):
-            return {"installed": True, "evidence": "node_modules/tokensafe-ui"}
-        return {"installed": False, "evidence": "node_modules/tokensafe-ui missing (run: npm install -D tokensafe-ui)"}
 
-    if provider in ("fastapi", "python"):
+def _entry_dir(workspace_dir: str, entry: Dict[str, Any]) -> str:
+    root = entry.get("root") or "."
+    return os.path.normpath(os.path.join(os.path.abspath(workspace_dir), root))
+
+
+def _rel_to(workspace_dir: str, path: str) -> str:
+    try:
+        return os.path.relpath(path, os.path.abspath(workspace_dir)).replace("\\", "/")
+    except ValueError:
+        return path
+
+
+def _display_path(workspace_dir: str, path: str) -> str:
+    """Workspace-relative when inside the workspace, absolute otherwise."""
+    rel = _rel_to(workspace_dir, path)
+    return path if rel.startswith("..") else rel
+
+
+def _npm_presence(workspace_dir: str, pkg_dir: str, package: str, install_hint: str) -> Dict[str, Any]:
+    """`node_modules/<package>` resolved the way Node does (walking up, so a
+    hoisted monorepo install counts), else a declaration in the package.json."""
+    curr = os.path.abspath(pkg_dir)
+    while True:
+        candidate = os.path.join(curr, "node_modules", package, "package.json")
+        if os.path.isfile(candidate):
+            return {"installed": True, "evidence": f"{_rel_to(workspace_dir, os.path.dirname(candidate))} installed"}
+        parent = os.path.dirname(curr)
+        if parent == curr:
+            break
+        curr = parent
+    manifest = os.path.join(pkg_dir, "package.json")
+    try:
+        with open(manifest, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        for field in ("dependencies", "devDependencies"):
+            if isinstance(data.get(field), dict) and package in data[field]:
+                return {
+                    "installed": True,
+                    "evidence": f"{_rel_to(workspace_dir, manifest)} declares {package} in {field} "
+                                f"(node_modules/{package} not found yet: run the package manager's install)",
+                }
+    except Exception:
+        pass
+    return {"installed": False, "evidence": f"node_modules/{package} missing (run: {install_hint})"}
+
+
+def _normalize_dist_name(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def _is_python_adapter_requirement(spec: str) -> bool:
+    """A PEP 508 / pip requirement naming the TokenSafe Python adapter."""
+    text = spec.strip()
+    if not text or text.startswith("#"):
+        return False
+    if " #" in text:
+        text = text.split(" #", 1)[0].strip()
+    lowered = text.lower()
+    if "tokensafe-backend" in lowered and "subdirectory=python" in lowered and (
+        "git+" in lowered or "://" in lowered
+    ):
+        return True
+    match = re.match(r"^([A-Za-z0-9][A-Za-z0-9._-]*)", text)
+    return bool(match and _normalize_dist_name(match.group(1)) == _PYTHON_ADAPTER_DIST)
+
+
+def _pyproject_requirements(path: str) -> List[str]:
+    """Dependency strings of a pyproject (PEP 621, dependency groups, Poetry)."""
+    with open(path, "rb") as fh:
+        raw = fh.read()
+    try:
+        import tomllib  # Python 3.11+
+        data = tomllib.loads(raw.decode("utf-8", errors="replace"))
+    except Exception:
+        # No TOML parser (or a broken file): every quoted string is a candidate.
+        found = re.findall(r"\"([^\"\n]+)\"|'([^'\n]+)'", raw.decode("utf-8", errors="replace"))
+        return [a or b for a, b in found]
+    out: List[str] = []
+    project = data.get("project") if isinstance(data.get("project"), dict) else {}
+    out.extend(str(d) for d in project.get("dependencies") or [] if isinstance(d, str))
+    for group in (project.get("optional-dependencies") or {}).values():
+        out.extend(str(d) for d in group or [] if isinstance(d, str))
+    for group in (data.get("dependency-groups") or {}).values():
+        out.extend(str(d) for d in group or [] if isinstance(d, str))
+    poetry = ((data.get("tool") or {}).get("poetry") or {})
+    poetry_tables = [poetry.get("dependencies"), poetry.get("dev-dependencies")]
+    poetry_tables.extend((g or {}).get("dependencies") for g in (poetry.get("group") or {}).values() if isinstance(g, dict))
+    for table in poetry_tables:
+        if not isinstance(table, dict):
+            continue
+        for name, value in table.items():
+            if isinstance(value, dict) and value.get("git"):
+                out.append(f"{name} @ git+{value['git']}#subdirectory={value.get('subdirectory', '')}")
+            else:
+                out.append(str(name))
+    return out
+
+
+def _python_declared(workspace_dir: str, pkg_dir: str) -> Optional[str]:
+    for name in ("requirements.txt", "requirements-dev.txt", "pyproject.toml"):
+        path = os.path.join(pkg_dir, name)
+        if not os.path.isfile(path):
+            continue
         try:
-            import importlib.util
-            if importlib.util.find_spec("tokensafe_python") is not None:
-                return {"installed": True, "evidence": "tokensafe_python importable"}
+            if name.endswith(".toml"):
+                specs = _pyproject_requirements(path)
+            else:
+                with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                    specs = fh.read().splitlines()
+        except Exception:
+            continue
+        if any(_is_python_adapter_requirement(spec) for spec in specs):
+            return f"{_rel_to(workspace_dir, path)} declares {_PYTHON_ADAPTER_DIST}"
+    return None
+
+
+def _project_interpreter(workspace_dir: str, pkg_dir: str) -> Optional[str]:
+    """The project's own Python: a local venv first, then $VIRTUAL_ENV."""
+    bins = (os.path.join("bin", "python"), os.path.join("Scripts", "python.exe"))
+    roots: List[str] = []
+    for base in (pkg_dir, os.path.abspath(workspace_dir)):
+        for venv in (".venv", "venv"):
+            roots.append(os.path.join(base, venv))
+    if os.environ.get("VIRTUAL_ENV"):
+        roots.append(os.environ["VIRTUAL_ENV"])
+    for root in roots:
+        for rel in bins:
+            candidate = os.path.join(root, rel)
+            if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                return candidate
+    return None
+
+
+def _interpreter_can_import(python: str, module: str, timeout: float = 3.0) -> Optional[bool]:
+    """True/False from a `find_spec` probe in `python`; None if the probe failed."""
+    import subprocess
+    code = (
+        "import importlib.util, sys; "
+        f"sys.exit(0 if importlib.util.find_spec({module!r}) else 3)"
+    )
+    try:
+        proc = subprocess.run(
+            [python, "-c", code],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=timeout, check=False,
+        )
+    except Exception:
+        return None
+    if proc.returncode == 0:
+        return True
+    if proc.returncode == 3:
+        return False
+    return None
+
+
+def _tokensafe_interpreter_can_import(module: str) -> bool:
+    try:
+        import importlib.util
+        return importlib.util.find_spec(module) is not None
+    except Exception:
+        return False
+
+
+def _python_presence(workspace_dir: str, pkg_dir: str) -> Dict[str, Any]:
+    declared = _python_declared(workspace_dir, pkg_dir)
+    if declared:
+        return {"installed": True, "evidence": declared}
+    python = _project_interpreter(workspace_dir, pkg_dir)
+    if python:
+        found = _interpreter_can_import(python, _PYTHON_ADAPTER_MODULE)
+        shown = _display_path(workspace_dir, python)
+        if found:
+            return {"installed": True, "evidence": f"{_PYTHON_ADAPTER_MODULE} importable in the project interpreter {shown}"}
+        if found is False:
+            return {
+                "installed": False,
+                "evidence": f"{_PYTHON_ADAPTER_MODULE} not importable in the project interpreter {shown} "
+                            f"and not declared (run: {_PYTHON_INSTALL_HINT})",
+            }
+    if _tokensafe_interpreter_can_import(_PYTHON_ADAPTER_MODULE):
+        return {
+            "installed": True,
+            "evidence": f"{_PYTHON_ADAPTER_MODULE} importable in TokenSafe's own interpreter only "
+                        "(fallback: no project interpreter found; the app's may differ)",
+        }
+    return {
+        "installed": False,
+        "evidence": f"{_PYTHON_ADAPTER_DIST} not declared and no project interpreter can import "
+                    f"{_PYTHON_ADAPTER_MODULE} (run: {_PYTHON_INSTALL_HINT})",
+    }
+
+
+def _go_presence(workspace_dir: str, pkg_dir: str) -> Dict[str, Any]:
+    ws = os.path.abspath(workspace_dir)
+    candidates = [os.path.join(pkg_dir, "go.mod"), os.path.join(ws, "go.mod"), os.path.join(ws, "go", "go.mod")]
+    seen = set()
+    for path in candidates:
+        if path in seen:
+            continue
+        seen.add(path)
+        try:
+            if os.path.isfile(path):
+                with open(path, encoding="utf-8", errors="replace") as fh:
+                    if "tokensafe-backend/go" in fh.read():
+                        return {"installed": True, "evidence": f"{_rel_to(ws, path)} requires tokensafe-backend/go"}
         except Exception:
             pass
-        for req in ("requirements.txt", "pyproject.toml"):
-            path = os.path.join(ws, req)
-            try:
-                if os.path.isfile(path):
-                    with open(path, encoding="utf-8", errors="replace") as fh:
-                        if "tokensafe" in fh.read():
-                            return {"installed": True, "evidence": f"{req} declares tokensafe"}
-            except Exception:
-                pass
-        return {"installed": False, "evidence": 'tokensafe_python not importable (run: pip install "tokensafe-backend-python @ git+https://github.com/tokensafe-dev/tokensafe-backend.git#subdirectory=python")'}
+    return {"installed": False, "evidence": "tokensafe-backend/go not in go.mod (run: go get github.com/tokensafe-dev/tokensafe-backend/go@vX.Y.Z)"}
 
+
+def _sidecar_presence(workspace_dir: str, provider: str) -> Dict[str, Any]:
+    """Spring/PHP adapters are sidecars: nothing is installed into the project."""
+    kind = "java" if provider == "spring" else "php"
+    run = None
+    try:
+        from tokensafe import auto_inject
+        path, _note = auto_inject.sidecar_cached(provider)
+        if path:
+            run = auto_inject.sidecar_run_command(provider, path, os.path.abspath(workspace_dir))
+    except Exception:
+        run = None
+    if run:
+        how = f"start it with `{run}`"
+    else:
+        how = f"`tokensafe inject` caches it, then start it with `tokensafe run-backend {kind} …`"
+    return {
+        "installed": True,
+        "mode": "sidecar",
+        "evidence": f"sidecar adapter: no project install needed; {how} (not checked whether it is running)",
+    }
+
+
+def _dotnet_presence(workspace_dir: str, pkg_dir: str) -> Dict[str, Any]:
+    pattern = re.compile(r"<(?:PackageReference|ProjectReference)\b[^>]*Include\s*=\s*\"[^\"]*TokenSafe\.Oumv", re.I)
+    for csproj in sorted(glob.glob(os.path.join(pkg_dir, "**", "*.csproj"), recursive=True)):
+        if any(part in ("bin", "obj", "node_modules") for part in Path(csproj).parts):
+            continue
+        try:
+            with open(csproj, "r", encoding="utf-8", errors="replace") as fh:
+                if pattern.search(fh.read()):
+                    return {"installed": True, "evidence": f"{_rel_to(workspace_dir, csproj)} references TokenSafe.Oumv"}
+        except Exception:
+            continue
+    return {
+        "installed": False,
+        "evidence": "no TokenSafe.Oumv PackageReference in a *.csproj "
+                    "(run: dotnet add package TokenSafe.Oumv.AspNetCore)",
+    }
+
+
+def _adapter_presence(workspace_dir: str, profile: str, provider: str, framework: str,
+                      entry: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Best-effort, side-effect-free check whether an adapter is available locally.
+
+    `profile` is the entry's own profile (Next.js is a `backend` entry even though
+    it fills the frontend slot). Returns {"installed": bool, "evidence": str}
+    where evidence names what was actually found — never a bare True.
+    """
+    entry = entry or {}
+    pkg_dir = _entry_dir(workspace_dir, entry)
+    if provider in _NODE_PROVIDERS:
+        return _npm_presence(
+            workspace_dir, pkg_dir, _NODE_ADAPTER_PACKAGE,
+            f"npm install -D {_NODE_ADAPTER_PACKAGE}@{BACKEND_NPM_VERSION}",
+        )
+    if profile == "frontend" and provider in ("react", "vue", "solid", "angular"):
+        return _npm_presence(workspace_dir, pkg_dir, _UI_ADAPTER_PACKAGE, f"npm install -D {_UI_ADAPTER_PACKAGE}")
+    if provider in _PYTHON_PROVIDERS:
+        return _python_presence(workspace_dir, pkg_dir)
     if provider == "go":
-        for rel in ("go.mod", os.path.join("go", "go.mod")):
-            path = os.path.join(ws, rel)
-            try:
-                if os.path.isfile(path):
-                    with open(path, encoding="utf-8", errors="replace") as fh:
-                        if "tokensafe-backend/go" in fh.read():
-                            return {"installed": True, "evidence": f"{rel} requires tokensafe-backend/go"}
-            except Exception:
-                pass
-        return {"installed": False, "evidence": "tokensafe-backend/go not in go.mod (run: go get github.com/tokensafe-dev/tokensafe-backend/go@vX.Y.Z)"}
+        return _go_presence(workspace_dir, pkg_dir)
+    if provider in _SIDECAR_PROVIDERS:
+        return _sidecar_presence(workspace_dir, provider)
+    if provider == "dotnet":
+        return _dotnet_presence(workspace_dir, pkg_dir)
+    return {"installed": False, "evidence": f"{provider}/{framework}: OUMV adapter not supported yet"}
 
-    return {"installed": False, "evidence": f"no adapter published for {provider}/{framework}"}
+
+def _runtime_liveness(workspace_dir: str) -> Dict[str, Dict[str, Any]]:
+    """Per runtime kind ("frontend"/"backend"): live / stale / absent.
+
+    Every descriptor the gateway reads (.oumv/runtime.json, .tokensafe/runtime.json
+    and the global registry) is confirmed by a real `oumv/handshake`; a descriptor
+    without one is `stale` and never makes a profile ready. One handshake per
+    (url, token), each bounded by the gateway's short handshake budget.
+    """
+    try:
+        from tokensafe import oumv_home
+        from tokensafe.oumv_gateway import OUMVGateway, _is_loopback_url, _remote_runtimes_allowed
+    except Exception:
+        return {}
+    ws = os.path.abspath(workspace_dir)
+    paths = [
+        os.path.join(ws, ".oumv", "runtime.json"),
+        os.path.join(ws, ".tokensafe", "runtime.json"),
+        OUMVGateway.global_runtime_file(ws),
+    ]
+    out: Dict[str, Dict[str, Any]] = {}
+    handshakes: Dict[Tuple[str, Optional[str]], bool] = {}
+    now = time.time()
+
+    def _note(kind: str, record: Dict[str, Any]) -> None:
+        # Later descriptors win (the global registry is authoritative), but a
+        # live answer is never replaced by a stale one.
+        prev = out.get(kind)
+        if prev and prev["state"] == "live" and record["state"] != "live":
+            return
+        out[kind] = record
+
+    for path in paths:
+        if not os.path.isfile(path):
+            continue
+        shown = _display_path(ws, path)
+        try:
+            trusted = OUMVGateway._descriptor_path_is_trusted(path, ws)
+        except Exception:
+            trusted = True
+        if not trusted:
+            continue
+        try:
+            if now - os.path.getmtime(path) > OUMVGateway._DESCRIPTOR_MAX_AGE_SEC:
+                for kind in ("frontend", "backend"):
+                    _note(kind, {"state": "stale", "descriptor": shown, "url": None,
+                                 "reason": f"{shown} is older than 12 h"})
+                continue
+            with open(path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            if not isinstance(data, dict):
+                raise ValueError("descriptor root is not an object")
+        except Exception as exc:
+            for kind in ("frontend", "backend"):
+                _note(kind, {"state": "stale", "descriptor": shown, "url": None,
+                             "reason": f"{shown} is unreadable: {exc}"})
+            continue
+        for kind, info in data.items():
+            if not isinstance(info, dict) or not info.get("url"):
+                continue
+            url = str(info["url"])
+            if not _is_loopback_url(url) and not _remote_runtimes_allowed():
+                _note(kind, {"state": "stale", "descriptor": shown, "url": url,
+                             "reason": "descriptor points at a non-loopback host (refused)"})
+                continue
+            token = (
+                info.get("session_token") or info.get("sessionToken")
+                or oumv_home.read_session_token(ws, kind)
+            )
+            key = (url, token)
+            if key not in handshakes:
+                try:
+                    handshakes[key] = OUMVGateway._handshake(url, token) is not None
+                except Exception:
+                    handshakes[key] = False
+            if handshakes[key]:
+                _note(kind, {"state": "live", "descriptor": shown, "url": url, "reason": "live OUMV handshake"})
+            else:
+                _note(kind, {"state": "stale", "descriptor": shown, "url": url,
+                             "reason": f"{shown} names {url}, but no live OUMV handshake answers there"})
+    return out
+
+
+def _detected_entries(stack: Dict[str, Any]) -> List[Tuple[str, Dict[str, Any]]]:
+    """(slot, entry) for every detected stack entry, whatever its slot name."""
+    return [
+        (slot, entry) for slot, entry in stack.items()
+        if isinstance(entry, dict) and entry.get("framework") and "provider" in entry
+    ]
 
 
 def run_doctor(workspace_dir: str) -> Dict[str, Any]:
     """Diagnostics for OUMV configuration, detected adapters and agent readiness."""
     stack = detect_project_stack(workspace_dir)
     conf_path = os.path.join(workspace_dir, ".tokensafe", "oumv.json")
-    runtime_paths = [
-        os.path.join(workspace_dir, ".tokensafe", "runtime.json"),
-    ]
-    try:
-        from tokensafe.oumv_gateway import OUMVGateway
-        runtime_paths.insert(0, OUMVGateway.global_runtime_file(workspace_dir))
-    except Exception:
-        pass
-    runtime_path = next((p for p in runtime_paths if os.path.isfile(p)), runtime_paths[-1])
 
     has_config = os.path.isfile(conf_path)
     config_data: Dict[str, Any] = {}
@@ -1095,63 +1422,93 @@ def run_doctor(workspace_dir: str) -> Dict[str, Any]:
         except Exception:
             pass
 
-    has_runtime = os.path.isfile(runtime_path)
-    runtime_data: Dict[str, Any] = {}
-    if has_runtime:
-        try:
-            with open(runtime_path, "r", encoding="utf-8") as f:
-                runtime_data = json.load(f)
-        except Exception:
-            pass
+    runtimes = _runtime_liveness(workspace_dir)
 
-    # Per-profile readiness: a config file alone is not "ready for agent".
+    # Per-entry readiness, keyed by stack slot for compatibility; presence and
+    # liveness use the entry's own profile (Next.js fills the frontend slot but is
+    # served by the Node backend adapter).
     readiness: Dict[str, Any] = {}
-    for profile, key in (("frontend", "frontend"), ("backend", "backend")):
-        detected = stack.get(key)
-        if not detected:
-            continue
+    for slot, detected in _detected_entries(stack):
+        profile = detected.get("profile") or slot
         provider = detected.get("provider", "")
         framework = detected.get("framework", "")
         supported = bool(detected.get("oumv_supported", True))
-        presence = _adapter_presence(workspace_dir, profile, provider, framework)
-        live = has_runtime and runtime_data.get("type", profile) in (profile, None)
-        readiness[profile] = {
+        if supported:
+            presence = _adapter_presence(workspace_dir, profile, provider, framework, detected)
+        else:
+            presence = {"installed": False, "evidence": f"{provider}/{framework}: OUMV adapter not supported yet"}
+        runtime = runtimes.get(profile) or {"state": "absent", "descriptor": None, "url": None, "reason": "no runtime descriptor"}
+        live = runtime["state"] == "live"
+        evidence = presence["evidence"]
+        if runtime["state"] == "stale":
+            evidence = f"{evidence}; stale runtime: {runtime['reason']}"
+        readiness[slot] = {
+            "profile": profile,
             "provider": provider,
             "framework": framework,
             "supported": supported,
             "status": detected.get("status", "ready"),
             "installed": presence["installed"],
-            "evidence": presence["evidence"],
-            "live": bool(live),
+            "mode": presence.get("mode", "in-process"),
+            "evidence": evidence,
+            "live": live,
+            "stale": runtime["state"] == "stale",
+            "runtime_state": runtime["state"],
+            "runtime_url": runtime.get("url"),
+            "runtime_reason": runtime.get("reason"),
             # A planned stack is never "ready": an installed npm package does not
-            # create an adapter that does not exist yet.
+            # create an adapter that does not exist yet. A stale descriptor is not
+            # a runtime.
             "ready": bool(supported and (presence["installed"] or live)),
         }
 
-    permissions = config_data.get("permissions", {"observe": True, "mutate": True})
-    config_enabled = bool(config_data.get("oumv", {}).get("enabled", has_config))
+    permissions = dict(config_data.get("permissions") or {"observe": True, "mutate": True})
+    policy_denials: Dict[str, str] = {}
+    try:
+        from tokensafe import oumv_home
+        for action in ("observe", "mutate"):
+            denial = oumv_home.permission_denial(workspace_dir, action)
+            if denial:
+                policy_denials[action] = denial
+                permissions[action] = False
+    except Exception:
+        pass
+    config_enabled = bool((config_data.get("oumv") or {}).get("enabled", True))
+    observe_ok = bool(permissions.get("observe", True)) and "observe" not in policy_denials
+    supported_items = [item for item in readiness.values() if item["supported"]]
     ready_for_agent = bool(
-        has_config
-        and config_enabled
-        and permissions.get("observe", True)
-        and all(item["ready"] for item in readiness.values())
+        config_enabled
+        and observe_ok
+        and supported_items
+        and all(item["ready"] for item in supported_items)
     )
 
+    blocking = [
+        f"{slot}: {item['evidence']}"
+        for slot, item in readiness.items()
+        if not item["ready"]
+    ]
+    if not observe_ok:
+        blocking.insert(0, policy_denials.get("observe") or "observe is disabled (.tokensafe/oumv.json: permissions.observe=false)")
+    if not config_enabled:
+        blocking.insert(0, "OUMV is disabled (.tokensafe/oumv.json: oumv.enabled=false)")
+
+    live_kinds = sorted(kind for kind, rt in runtimes.items() if rt["state"] == "live")
     return {
         "workspace": workspace_dir,
         "detected_stack": stack,
         "config_present": has_config,
         "config": config_data,
-        "runtime_beacon_present": has_runtime,
-        "runtime_beacon": runtime_data,
+        # Compatibility: "present" now means a descriptor answered a handshake.
+        "runtime_beacon_present": bool(live_kinds),
+        "runtime_beacon": {kind: rt.get("url") for kind, rt in runtimes.items() if rt["state"] == "live"},
+        "runtimes": runtimes,
+        "stale_runtimes": {kind: rt for kind, rt in runtimes.items() if rt["state"] == "stale"},
         "permissions": permissions,
+        "policy_denials": policy_denials,
         "adapter_readiness": readiness,
         "ready_for_agent": ready_for_agent,
-        "blocking": [
-            f"{profile}: {item['evidence']}"
-            for profile, item in readiness.items()
-            if not item["ready"]
-        ],
+        "blocking": blocking,
     }
 
 
