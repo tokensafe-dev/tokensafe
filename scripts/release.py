@@ -387,7 +387,17 @@ def generate_release_notes(new_version: str) -> str:
 
 
 def _sh(args: List[str], timeout: int = 120, cwd: Optional[str] = None) -> Tuple[int, str]:
-    res = subprocess.run(args, cwd=cwd or PROJECT_ROOT, capture_output=True, text=True, timeout=timeout)
+    # A hung network call (`npm view` against a slow registry) must read as a
+    # failed probe the pipeline can retry, not crash the whole release run.
+    try:
+        res = subprocess.run(args, cwd=cwd or PROJECT_ROOT, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        partial = exc.stdout or ""
+        if isinstance(partial, bytes):
+            partial = partial.decode("utf-8", errors="replace")
+        return 124, f"{partial}\n[timeout after {timeout}s: {' '.join(args)}]"
+    except OSError as exc:
+        return 127, f"[failed to run {args[0]}: {exc}]"
     return res.returncode, (res.stdout or "") + (res.stderr or "")
 
 
