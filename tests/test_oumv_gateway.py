@@ -34,6 +34,14 @@ class TestOUMVGateway(unittest.TestCase):
             st["last_scan"] = 9999999999.0
         st["fe"] = fe
         st["be"] = be
+        # A seeded endpoint stands for a live runtime: the gateway now drops any
+        # endpoint whose port is closed, probe-found ones included.
+        for entry in (fe, be):
+            if entry and entry.get("url"):
+                from urllib.parse import urlparse
+                parsed = urlparse(entry["url"])
+                if parsed.port:
+                    OUMVGateway._port_liveness[(parsed.hostname, parsed.port)] = (9999999999.0, True)
         return st
 
     def _listener_port(self):
@@ -196,7 +204,7 @@ class TestOUMVGateway(unittest.TestCase):
                 f.write("def hello(): return 'old'")
 
             # Out-of-the-box edit without .tokensafe/oumv.json and with devserver offline
-            res = OUMVGateway.mutate(path=file_path, replacement="def hello(): return 'new'")
+            res = OUMVGateway.mutate(path=file_path, replacement="def hello(): return 'new'", expected_version=OUMVGateway._hash_version(full_path))
             self.assertTrue(res["success"])
             self.assertEqual(res["mode"], "OUT_OF_THE_BOX_DIRECT_EDIT")
             with open(full_path, "r", encoding="utf-8") as f:
@@ -223,7 +231,7 @@ class TestOUMVGateway(unittest.TestCase):
                 f.write(original)
 
             with self.assertRaises(RuntimeError) as cm:
-                OUMVGateway.mutate(path=file_path, replacement="def broken(: return 'oops'")
+                OUMVGateway.mutate(path=file_path, replacement="def broken(: return 'oops'", expected_version=OUMVGateway._hash_version(full_path))
             self.assertIn("-32002", str(cm.exception))
             # File must remain untouched when the syntax guard rejects the edit
             with open(full_path, "r", encoding="utf-8") as f:
@@ -237,7 +245,7 @@ class TestOUMVGateway(unittest.TestCase):
             with open(full_path, "w", encoding="utf-8") as f:
                 f.write("def value(): return 1")
 
-            res = OUMVGateway.mutate(path=file_path, replacement="def value(): return 2")
+            res = OUMVGateway.mutate(path=file_path, replacement="def value(): return 2", expected_version=OUMVGateway._hash_version(full_path))
             self.assertTrue(res["success"])
             self.assertEqual(res["syntaxCheck"]["status"], "passed")
             self.assertEqual(res["syntaxCheck"]["tool"], "python-ast")
@@ -256,7 +264,7 @@ class TestOUMVGateway(unittest.TestCase):
             with open(full_path, "w", encoding="utf-8") as f:
                 f.write("export const A = () => <div/>")
 
-            res = OUMVGateway.mutate(path=file_path, replacement="export const A = () => <span/>")
+            res = OUMVGateway.mutate(path=file_path, replacement="export const A = () => <span/>", expected_version=OUMVGateway._hash_version(full_path))
             self.assertTrue(res["success"])
             # Honest reporting: TSX has no checker, must not imply validation
             self.assertEqual(res["syntaxCheck"]["status"], "skipped")
@@ -389,7 +397,7 @@ class TestOUMVGateway(unittest.TestCase):
                 with open(full_path, "w", encoding="utf-8") as f:
                     f.write("value = 1\n")
 
-                res = OUMVGateway.mutate(path=file_path, replacement="value = 2\n", runtime="frontend")
+                res = OUMVGateway.mutate(path=file_path, replacement="value = 2\n", runtime="frontend", expected_version=OUMVGateway._hash_version(full_path))
                 self.assertEqual(res["mode"], "RUNTIME_LACKS_APPLYEDIT_OFFLINE_FALLBACK")
                 self.assertIn("Unknown method", res["runtimeFallbackReason"])
                 self.assertEqual(res["syntaxCheck"]["status"], "passed")
@@ -643,6 +651,14 @@ class TestOumvIndexAndPreview(unittest.TestCase):
             st["last_scan"] = 9999999999.0
         st["fe"] = fe
         st["be"] = be
+        # A seeded endpoint stands for a live runtime: the gateway now drops any
+        # endpoint whose port is closed, probe-found ones included.
+        for entry in (fe, be):
+            if entry and entry.get("url"):
+                from urllib.parse import urlparse
+                parsed = urlparse(entry["url"])
+                if parsed.port:
+                    OUMVGateway._port_liveness[(parsed.hostname, parsed.port)] = (9999999999.0, True)
         return st
 
     def _write(self, rel, content):

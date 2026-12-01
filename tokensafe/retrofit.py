@@ -1167,6 +1167,9 @@ class OUMVProjectContext:
         """Determines whether a target belongs to the frontend or backend profile."""
         if not target:
             return "auto"
+        # Component files first: an absolute `/…/App.tsx` also starts with "/".
+        if target.endswith((".tsx", ".jsx", ".vue", ".svelte")):
+            return "frontend"
         # Backend hints
         if any(target.startswith(m) for m in ["GET ", "POST ", "PUT ", "DELETE ", "PATCH "]) or "/api/" in target or target.startswith("/"):
             return "backend"

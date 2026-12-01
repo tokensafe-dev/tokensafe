@@ -5450,6 +5450,15 @@ def _tool_timeout(tool_name: str, tool_args: dict) -> float:
             declared = fallback if has_verify else 0
         if declared > 0:
             return min(max(MCP_TOOL_TIMEOUT, declared + 5.0), 180.0)
+    if tool_name == "oumv" and str(tool_args.get("action") or "").lower() == "build":
+        # oumv build forwards timeout_ms to the runtime; the transport must outlive
+        # it or the build keeps running after the caller was told it failed.
+        try:
+            declared_ms = int(tool_args.get("timeout_ms") or 0)
+        except (TypeError, ValueError):
+            declared_ms = 0
+        if declared_ms > 0:
+            return min(max(MCP_GRAPH_TIMEOUT, declared_ms / 1000.0 + 10.0), 180.0)
     if tool_name in _GRAPH_TOOLS:
         # Graph-backed calls may pay a one-time cold crawl; it is cached on disk, so
         # the next call is milliseconds. TOKENSAFE_MCP_GRAPH_TIMEOUT tunes the ceiling.

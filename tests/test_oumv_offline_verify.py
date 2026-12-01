@@ -59,7 +59,7 @@ class OfflineVerifyTest(unittest.TestCase):
 
     def test_a_parsable_file_passes_the_static_checks(self):
         result = self._verify(self.app)
-        self.assertEqual(result["status"], "PASSED")
+        self.assertEqual(result["status"], "STATIC_PASSED")
         self.assertEqual(result["mode"], "OFFLINE_STATIC_VERIFY")
         self.assertTrue(result["requiresRuntime"])
         self.assertTrue(result["checks"]["file"]["exists"])
@@ -76,7 +76,7 @@ class OfflineVerifyTest(unittest.TestCase):
 
     def test_a_named_symbol_must_be_declared(self):
         ok = self._verify(self.app, payload={"symbol": "list_orders"})
-        self.assertEqual(ok["status"], "PASSED")
+        self.assertEqual(ok["status"], "STATIC_PASSED")
         self.assertTrue(ok["checks"]["symbol"]["found"])
 
         missing = self._verify(self.app, payload={"symbol": "does_not_exist"})
@@ -93,7 +93,7 @@ class OfflineVerifyTest(unittest.TestCase):
 
     def test_a_route_target_is_resolved_by_path_and_method(self):
         found = self._verify("GET /api/orders")
-        self.assertEqual(found["status"], "PASSED")
+        self.assertEqual(found["status"], "STATIC_PASSED")
         self.assertTrue(found["checks"]["route"]["methodMatch"])
         self.assertEqual(found["checks"]["staticSurface"]["endpoints"][0]["path"], "/api/orders")
 

@@ -101,6 +101,7 @@ class OfflineMutateSymbolTest(unittest.TestCase):
                 path=self.rel,
                 symbol="NoSuchSymbol",
                 replacement="func NoSuchSymbol() {}",
+                expected_version=self.version(SOURCE),
                 workspace_dir=self.ws,
             )
         self.assertIn("SYMBOL_NOT_FOUND", str(ctx.exception))
@@ -109,7 +110,9 @@ class OfflineMutateSymbolTest(unittest.TestCase):
 
     def test_a_whole_file_edit_still_works_without_a_symbol(self):
         replacement = "package store\n\n// rewritten wholesale\n"
-        res = OUMVGateway.mutate(path=self.rel, replacement=replacement, workspace_dir=self.ws)
+        res = OUMVGateway.mutate(
+            path=self.rel, replacement=replacement, expected_version=self.version(SOURCE), workspace_dir=self.ws
+        )
         self.assertTrue(res["success"], res)
         self.assertEqual(self.read(), replacement)
 

@@ -48,6 +48,7 @@ class ReadOnlyRuntimeRefusalTest(unittest.TestCase):
             return OUMVGateway.mutate(
                 path=self.rel,
                 replacement="VALUE = 2\n",
+                expected_version=OUMVGateway._hash_version(self.abs),
                 workspace_dir=self.ws,
             )
 
@@ -95,6 +96,7 @@ class ReadOnlyRuntimeRefusalTest(unittest.TestCase):
             result = OUMVGateway.mutate(
                 path=self.rel,
                 replacement="VALUE = 2\n",
+                expected_version=OUMVGateway._hash_version(self.abs),
                 workspace_dir=self.ws,
             )
 
