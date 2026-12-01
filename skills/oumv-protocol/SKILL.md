@@ -3,7 +3,7 @@ name: oumv-protocol
 description: "OUMV (Observe, Understand, Mutate, Verify) protocol guide for agents working on a running frontend or backend through tokensafe:oumv or an OUMV JSON-RPC endpoint (/__oumv/rpc). Use when a workspace has an OUMV-supported stack, when asked why a UI state or request fails, before editing with an OCC expectedVersion, when verifying an endpoint or UI action, or when handling an OUMV error code (-32001 to -32012)."
 ---
 
-# OUMV protocol (wire 1.8.0, spec revision v1.21, release v1.16.0)
+# OUMV protocol (wire 1.8.0, spec revision v1.22, release v1.17.0)
 
 One protocol, two profiles: **frontend** (components, surface, signals) and **backend** (endpoints, DTOs, traces). JSON-RPC 2.0; HTTP `POST <base>/__oumv/rpc` is mandatory, SSE/WebSocket are optional and advertised, stdio serves CLI/MCP bridges.
 
@@ -33,7 +33,7 @@ Supported stacks (`adapters/*.json`): React, Vue, Solid, Angular (Vite) via `tok
 
 1. **Observe** progressively: L0 pulse (route/health), L1 surface (elements or endpoints, paged by `limit`/`cursor`), then L2 contract or L3 source only for a named `target` (required there). L4 = traces/events.
 2. **Understand** before editing: `impact` for blast radius, `causality`/`why_state` for "why is X disabled / why does this request fail". `observed: false` means no runtime evidence, so no root cause.
-3. **Mutate** under OCC: take `version` (`sha256:` of the whole file, even for a slice) from L3/`getSource`/`observe` and send it as `expectedVersion`. Prefer `symbol` or `patch` edits over whole-file `replace`.
+3. **Mutate** under OCC: take `version` (`sha256:` of the whole file, even for a slice) from L3/`getSource`/`observe` and send it as `expectedVersion`. Prefer `symbol` or `patch` edits over whole-file `replace`. A scoped edit must name its mode: `symbol`, `hunks` or `renameTo` with `mode` absent or `replace` is `-32602` (`mode_required_with_*`), never a silent whole-file replace.
 4. **Verify** behaviour, then read `scope` (what was and was not executed). A rollback happened only when `rollbackStatus: "verified"`.
 
 Wire methods: `oumv/handshake`, `observe`, `understand`, `getSource` `{path, symbol?, startLine?, endLine?, ifVersion?}`, `applyEdit` `{path, mode, replacement?, expectedVersion?, symbol?, hunks?, renameTo?, verify?}` or `{edits: [...]}` (atomic batch), `previewEdit`, `verify` `{target, steps?, sandbox?: {mode: "rollback"}}`, `index`, `query` (read-only SQL), `build`, `graph`, `cancel`, `disconnect`. Modes: `replace`, `create` (no expectedVersion), `symbol`, `patch` (hunks in order, atomic), `delete`, `rename`. `filePath`/`source` are deprecated aliases of `path`/`replacement`.
