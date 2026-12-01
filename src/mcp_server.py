@@ -915,6 +915,9 @@ TOOLS = [{'name': 'smart_read_file',
                                  'if_modified_since': {'type': 'string',
                                                        'description': 'ISO timestamp or nanosecond mtime from a previous '
                                                                       'response; an unchanged file returns a one-line stub'},
+                                 'diff_since': {'type': 'string',
+                                                'description': 'ISO timestamp, ns mtime, or sha256 version from a '
+                                                               'previous read; a changed file returns only the hunks'},
                                  'targets': {'type': 'array',
                                              'maxItems': 8,
                                              'items': {'type': 'object',
@@ -2318,19 +2321,43 @@ def handle_tool_call(name: str, args: dict) -> dict:
                 else:
                     abs_path = os.path.abspath(path)
                 cur_hash = AgentFirewall._file_content_hash(abs_path)
-                _remember_delivered(abs_path, symbol, eff_dep_mode, cur_hash)
-                # Never overwrite cached skeleton with a firewall header or pointer hit
-                if not text_out.startswith("// [TokenSafe Subagent Firewall:"):
-                    try:
-                        AgentFirewall.record_cache(
-                            session_id=_mcp_session_id(),
-                            file_path=abs_path,
-                            content=text_out,
-                            symbol=cache_sym,
-                            tracker=_get_safe_tracker()
-                        )
-                    except Exception:
-                        pass
+                # `// [TS: unchanged]` and `// [TS diff ...]` are delta views, not
+                # the file body: recording them as delivered content poisons both
+                # the pointer cache and the diff baseline.
+                is_ts_payload = text_out.startswith("// [TS:")
+                if not is_ts_payload:
+                    _remember_delivered(abs_path, symbol, eff_dep_mode, cur_hash)
+                    # Never overwrite cached skeleton with a firewall header or pointer hit
+                    if not text_out.startswith("// [TokenSafe Subagent Firewall:"):
+                        try:
+                            AgentFirewall.record_cache(
+                                session_id=_mcp_session_id(),
+                                file_path=abs_path,
+                                content=text_out,
+                                symbol=cache_sym,
+                                tracker=_get_safe_tracker()
+                            )
+                        except Exception:
+                            pass
+                        # Raw baseline for the next diff_since read. Only plain
+                        # reads qualify; symbol/range responses are not full bodies.
+                        if not symbol:
+                            try:
+                                from src.read_baseline import store as _store_baseline
+                                st = os.stat(abs_path)
+                                if st.st_size <= 128 * 1024:
+                                    with open(abs_path, "r", encoding="utf-8", errors="replace") as fh:
+                                        raw_text = fh.read()
+                                    _store_baseline(
+                                        _mcp_session_id(),
+                                        abs_path,
+                                        raw_text,
+                                        mtime_ns=st.st_mtime_ns,
+                                        sha256=cur_hash,
+                                        tracker=_get_safe_tracker(),
+                                    )
+                            except Exception:
+                                pass
                 try:
                     from src.adapter_core import get_oumv_read_edit_advisory
                     oumv_note = get_oumv_read_edit_advisory(active_ws or os.path.dirname(abs_path), abs_path, _mcp_session_id())
@@ -2423,6 +2450,70 @@ def _parse_if_modified_since(value: Any) -> Optional[int]:
         return int(parsed.timestamp() * 1_000_000_000)
     except Exception:
         return None
+
+
+def _parse_diff_since(value: Any) -> Optional[tuple]:
+    """Parse `diff_since` into ('time', ns) or ('hash', hex)."""
+    if value is None:
+        return None
+    raw = str(value).strip()
+    if not raw:
+        return None
+    lower = raw.lower()
+    if lower.startswith("sha256:"):
+        return ("hash", lower[7:])
+    if lower.startswith("ver="):
+        return ("hash", lower[4:])
+    if raw.isdigit():
+        parsed = _parse_if_modified_since(raw)
+        return ("time", parsed) if parsed is not None else None
+    if re.fullmatch(r"[0-9a-fA-F]{8,64}", raw):
+        return ("hash", lower)
+    parsed = _parse_if_modified_since(raw)
+    return ("time", parsed) if parsed is not None else None
+
+
+def _render_diff_read(
+    baseline: str,
+    current: str,
+    rel: str,
+    stamp: str,
+    max_hunks: int = 5,
+    max_lines: int = 400,
+) -> tuple:
+    """Render a bounded unified diff, or (None, stats) when it would not pay off."""
+    import difflib
+
+    old_lines = baseline.splitlines()
+    new_lines = current.splitlines()
+    diff_lines = list(
+        difflib.unified_diff(
+            old_lines,
+            new_lines,
+            fromfile=f"a/{rel}",
+            tofile=f"b/{rel}",
+            n=3,
+            lineterm="",
+        )
+    )
+    hunks = sum(1 for line in diff_lines if line.startswith("@@"))
+    added = sum(1 for line in diff_lines if line.startswith("+") and not line.startswith("+++"))
+    removed = sum(1 for line in diff_lines if line.startswith("-") and not line.startswith("---"))
+    changed = added + removed
+    stats = {"hunks": hunks, "added": added, "removed": removed, "lines": len(diff_lines)}
+    if not diff_lines:
+        return "", stats
+    # A diff that touches most of the file is not a delta view; the caller is
+    # better served by a normal (skeleton) read.
+    if changed > max(20, int(len(new_lines) * 0.4)):
+        return None, stats
+    if hunks > max_hunks or len(diff_lines) > max_lines:
+        return None, stats
+    header = (
+        f"// [TS diff since {stamp}] {rel} "
+        f"(+{added}/-{removed}, {hunks} hunk{'s' if hunks != 1 else ''})\n"
+    )
+    return header + "\n".join(diff_lines), stats
 
 
 def _dispatch_tool_call(name: str, args: dict) -> dict:
@@ -2660,6 +2751,91 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                         ),
                     }]
                 }
+
+        # Diff-on-change: when a raw baseline exists for this session, a changed
+        # file returns only the unified-diff hunks instead of a full body.
+        diff_raw = args.get("diff_since")
+        if diff_raw and not symbol and start_line is None and end_line is None and not force_full:
+            parsed_diff = _parse_diff_since(diff_raw)
+            if parsed_diff:
+                try:
+                    rel = os.path.relpath(path, active_ws) if active_ws else path
+                except ValueError:
+                    rel = path
+                if rel.startswith(".."):
+                    rel = os.path.basename(path)
+                kind, diff_value = parsed_diff
+                raw_diff = str(diff_raw).strip()
+                second_precision = (
+                    ("T" in raw_diff and "." not in raw_diff)
+                    or (raw_diff.isdigit() and len(raw_diff) <= 10)
+                )
+                if kind == "time":
+                    unchanged = (
+                        st.st_mtime_ns // 1_000_000_000 <= diff_value // 1_000_000_000
+                        if second_precision
+                        else st.st_mtime_ns <= diff_value
+                    )
+                    current_hash = ""
+                else:
+                    current_hash = AgentFirewall._file_content_hash(path)
+                    unchanged = bool(diff_value) and current_hash.startswith(diff_value)
+                if unchanged:
+                    from datetime import datetime
+
+                    mtime_iso = datetime.fromtimestamp(st.st_mtime_ns / 1_000_000_000).isoformat(timespec="seconds")
+                    return {
+                        "content": [{
+                            "type": "text",
+                            "text": (
+                                f"// [TS: unchanged] {rel} (mtime {mtime_iso}, size {st.st_size:,})\n"
+                                "No diff: the file matches the version you already have."
+                            ),
+                        }]
+                    }
+                from src.read_baseline import get as _get_read_baseline
+
+                baseline = _get_read_baseline(_mcp_session_id(), path, tracker=tracker)
+                hash_matches = (
+                    kind != "hash"
+                    or str((baseline or {}).get("sha256") or "").startswith(diff_value)
+                )
+                if baseline and baseline.get("content") is not None and hash_matches:
+                    try:
+                        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                            current_text = fh.read()
+                    except OSError:
+                        current_text = ""
+                    if current_text:
+                        rendered_diff, diff_stats = _render_diff_read(
+                            str(baseline.get("content") or ""),
+                            current_text,
+                            rel,
+                            raw_diff,
+                        )
+                        if rendered_diff is not None:
+                            tracker.record_event(
+                                session_id=_mcp_session_id(),
+                                event_type="DIFF_READ",
+                                original_tokens=count_tokens(current_text),
+                                optimized_tokens=count_tokens(rendered_diff),
+                                details={"file": rel, **diff_stats},
+                            )
+                            if rendered_diff == "":
+                                return {
+                                    "content": [{
+                                        "type": "text",
+                                        "text": f"// [TS: unchanged] {rel} (no textual diff)",
+                                    }]
+                                }
+                            return {"content": [{"type": "text", "text": rendered_diff}]}
+                        tracker.record_event(
+                            session_id=_mcp_session_id(),
+                            event_type="DIFF_READ_FALLBACK",
+                            original_tokens=count_tokens(current_text),
+                            optimized_tokens=0,
+                            details={"file": rel, **diff_stats},
+                        )
 
         if _is_binary_file(path):
             return _fallback_error("smart_read_file", f"'{os.path.basename(path)}' appears to be a binary file")
@@ -4325,6 +4501,58 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                     lines.append("```text\n" + v["output"] + "\n```")
                 elif v.get("error"):
                     lines.append(f"Error: {v['error']}")
+
+            # Static blast radius (warm graph only): one advisory line, no crawl
+            # and no mandatory follow-up call.
+            try:
+                if res.get("success") and applied_files and not res.get("dry_run"):
+                    warm = GraphEngine.get_cached(cwd)
+                    if warm is not None:
+                        session_id = _mcp_session_id()
+                        total_importers = 0
+                        total_callers = 0
+                        examples = []
+                        unread = []
+                        for item in applied_files[:5]:
+                            rel_file = str(item.get("path") or "").strip()
+                            if not rel_file:
+                                continue
+                            summary = warm.get_file_impact_summary(rel_file, limit=3)
+                            counts = summary.get("counts") or {}
+                            total_importers += int(counts.get("importers") or 0)
+                            total_callers += int(counts.get("callers") or 0)
+                            for importer in summary.get("importers") or []:
+                                examples.append(importer)
+                                if not AgentFirewall.was_delivered(session_id, os.path.join(cwd, importer)):
+                                    unread.append(importer)
+                        if total_importers or total_callers:
+                            parts = []
+                            if total_importers:
+                                parts.append(f"{total_importers} importer(s)")
+                            if total_callers:
+                                parts.append(f"{total_callers} static caller(s)")
+                            impact_line = f"  ↳ impact (static): {', '.join(parts)}"
+                            if examples:
+                                impact_line += f" — e.g. {', '.join(sorted(set(examples))[:3])}"
+                            if unread:
+                                impact_line += (
+                                    "; importers not read this session — "
+                                    "repo_map(view='importers', path=...)"
+                                )
+                            lines.append(impact_line)
+                            tracker.record_event(
+                                session_id=session_id,
+                                event_type="IMPACT_HINT",
+                                original_tokens=0,
+                                optimized_tokens=0,
+                                details={
+                                    "files": [str(i.get("path")) for i in applied_files[:5]],
+                                    "importers": total_importers,
+                                    "callers": total_callers,
+                                },
+                            )
+            except Exception:
+                pass
 
             out_msg = {"content": [{"type": "text", "text": "\n".join(lines)}]}
             if applied_files:

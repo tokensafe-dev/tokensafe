@@ -2197,6 +2197,46 @@ class CodeGraph:
                     return hits, {"scanned_files": scanned, "total_files": total, "partial": True}
         return hits, {"scanned_files": scanned, "total_files": total, "partial": scanned < total}
 
+    def get_file_impact_summary(self, rel_path: str, limit: int = 5) -> Dict[str, Any]:
+        """Cheap post-edit impact: direct importers, static callers, endpoints.
+
+        Pure in-memory lookups; callers must only use a warm graph (never trigger
+        a scan for a one-line hint).
+        """
+        raw = (rel_path or "").strip().replace("\\", "/")
+        if not raw:
+            return {"file": "", "importers": [], "callers": [], "endpoints": 0,
+                    "counts": {"importers": 0, "callers": 0}, "provenance": "static"}
+        if os.path.isabs(raw):
+            try:
+                raw = os.path.relpath(raw, self.root_dir)
+            except ValueError:
+                pass
+        raw = os.path.normpath(raw).replace("\\", "/")
+        while raw.startswith("./"):
+            raw = raw[2:]
+        raw = raw.lstrip("/")
+
+        importers = sorted({
+            edge[5:] for edge in self.rev_edges.get(f"file:{raw}", set())
+            if isinstance(edge, str) and edge.startswith("file:")
+        })
+        callers = set()
+        for symbol_key in self.file_symbols.get(raw, []):
+            name = str(symbol_key).split("::")[-1].split(".")[-1]
+            for caller in self.rev_edges.get(f"call:{name}", set()):
+                if isinstance(caller, str) and "::" in caller:
+                    callers.add(caller.split("::")[0])
+        caller_files = sorted(callers)
+        return {
+            "file": raw,
+            "importers": importers[: max(1, int(limit or 5))],
+            "callers": caller_files[: max(1, int(limit or 5))],
+            "endpoints": len(self.file_endpoints.get(raw, [])),
+            "counts": {"importers": len(importers), "callers": len(caller_files)},
+            "provenance": "static",
+        }
+
     def get_import_neighborhood(self, rel_path: str, limit: int = 40) -> Dict[str, Any]:
         """Direct importers and imported files for one file (file-level edges).
 

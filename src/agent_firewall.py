@@ -252,6 +252,24 @@ class AgentFirewall:
         return False, None, 0
 
     @classmethod
+    def was_delivered(cls, session_id: str, file_path: str, tracker: MetricsTracker = None) -> bool:
+        """Cheap read-history probe (no metrics, no hit increments)."""
+        if not session_id or not file_path or not os.path.exists(file_path):
+            return False
+        try:
+            tracker = tracker or MetricsTracker()
+            cls._ensure_table(tracker)
+            with tracker._get_connection() as conn:
+                row = conn.execute(
+                    "SELECT 1 FROM subagent_file_cache "
+                    "WHERE session_id = ? AND file_path = ? LIMIT 1",
+                    (session_id, os.path.abspath(file_path)),
+                ).fetchone()
+            return row is not None
+        except Exception:
+            return False
+
+    @classmethod
     def record_cache(
         cls,
         session_id: str,
