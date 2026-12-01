@@ -71,6 +71,7 @@ class RuntimeLifecycleTest(unittest.TestCase):
         registry.update(profiles)
         with open(path, "w", encoding="utf-8") as handle:
             json.dump(registry, handle)
+        os.chmod(path, 0o600)
         return path
 
     def test_a_port_that_accepts_but_never_answers_is_not_live(self):

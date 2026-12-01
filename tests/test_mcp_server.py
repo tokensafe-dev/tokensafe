@@ -1,6 +1,7 @@
 import unittest
 import json
 import io
+import os
 import time
 from unittest.mock import patch
 from tokensafe.mcp_server import handle_tool_call, _execute_with_timeout, run_mcp_server, TOOLS, FULL_TOOLS
@@ -330,6 +331,9 @@ class TestMCPServer(unittest.TestCase):
         """The edit is on disk before verify runs: cutting the call at the 8s transport
         default loses the verdict and reports 'could not complete' about work that did."""
         from tokensafe.mcp_server import _tool_timeout, MCP_TOOL_TIMEOUT, MCP_GRAPH_TIMEOUT
+        # A 30 s client: the inline budget is capped below it by design.
+        self.addCleanup(os.environ.pop, "TOKENSAFE_TOOL_TIMEOUT", None)
+        os.environ["TOKENSAFE_TOOL_TIMEOUT"] = "130"
         # Cheap tools keep the transport default...
         self.assertEqual(_tool_timeout("list_dir", {}), MCP_TOOL_TIMEOUT)
         # ...while a cold AST crawl may take ~15 s on a monorepo and is cached afterwards.

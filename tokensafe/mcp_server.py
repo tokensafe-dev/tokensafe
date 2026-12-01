@@ -908,15 +908,21 @@ FULL_TOOLS = [   {   'annotations': {'readOnlyHint': True},
                                                                           'applying edits (e.g. npm test, pytest, cargo '
                                                                           'test, go test, python3 -m unittest), validated '
                                                                           'via TokenSafeGuard without a shell. Defaults to '
-                                                                          '"auto": the project own declared test command. '
-                                                                          'Pass "off" to skip.',
+                                                                          '"auto": the project own declared test command, '
+                                                                          'preferring its installed runner binary over a '
+                                                                          'package manager. The run is bounded by '
+                                                                          'TOKENSAFE_TOOL_TIMEOUT (default 30 s) and '
+                                                                          'answers verify status=skipped when it cannot '
+                                                                          'finish in that budget. Pass "off" to skip.',
                                                            'type': 'string'},
                                              'strict_verify': {   'description': 'Restore the edited files when verify '
                                                                                  'fails (default false: the edits stay '
                                                                                  'and the verdict is reported)',
                                                                   'type': 'boolean'},
                                              'verify_timeout_sec': {   'description': 'Verification timeout in seconds '
-                                                                                      '(default 120, hard cap 120)',
+                                                                                      '(default min(120, '
+                                                                                      'TOKENSAFE_TOOL_TIMEOUT-5); hard '
+                                                                                      'cap 120)',
                                                                        'type': 'integer'}},
                            'required': ['edits'],
                            'type': 'object'},
@@ -5529,10 +5535,21 @@ def _verify_default_enabled() -> bool:
 
 
 def _default_verify_timeout() -> int:
+    """Inline-verify budget, bounded by the caller's own tool-call deadline.
+
+    The client cuts an MCP call at ~30 s; a 120 s verify therefore reported
+    "timed out" while the edits were already on disk and the suite kept running.
+    TOKENSAFE_TOOL_TIMEOUT lets the caller declare a different budget.
+    """
     try:
-        return max(1, min(int(os.environ.get("TOKENSAFE_VERIFY_TIMEOUT", "120")), 120))
+        configured = int(os.environ.get("TOKENSAFE_VERIFY_TIMEOUT", "120"))
     except (TypeError, ValueError):
-        return 120
+        configured = 120
+    try:
+        client_budget = int(os.environ.get("TOKENSAFE_TOOL_TIMEOUT", "30"))
+    except (TypeError, ValueError):
+        client_budget = 30
+    return max(1, min(configured, max(5, client_budget - 5)))
 
 
 def _tool_timeout(tool_name: str, tool_args: dict) -> float:

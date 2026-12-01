@@ -232,7 +232,8 @@ class LivenessAndReadinessTest(_Base):
         path = OUMVGateway.global_runtime_file(self.ws)
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "w", encoding="utf-8") as fh:
-            json.dump({"frontend": {"url": self._dead_url(), "workspaceRoot": self.ws}}, fh)
+            json.dump({"workspaceRoot": self.ws, "frontend": {"url": self._dead_url()}}, fh)
+        os.chmod(path, 0o600)
         doc = run_doctor(self.ws)
         item = doc["adapter_readiness"]["frontend"]
         self.assertFalse(item["live"])
@@ -245,7 +246,11 @@ class LivenessAndReadinessTest(_Base):
 
     def test_live_handshake_makes_the_profile_ready_without_oumv_json(self):
         self._react_app()
-        self.write(".oumv/runtime.json", {"frontend": {"url": self._live_url()}})
+        path = OUMVGateway.global_runtime_file(self.ws)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump({"workspaceRoot": self.ws, "frontend": {"url": self._live_url()}}, fh)
+        os.chmod(path, 0o600)
         started = time.monotonic()
         doc = run_doctor(self.ws)
         self.assertLess(time.monotonic() - started, 5.0)

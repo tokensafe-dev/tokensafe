@@ -218,12 +218,42 @@ class TestTokenSafeGuard(unittest.TestCase):
         self.assertFalse(res_legit.blocked)
         self.assertFalse(res_legit.warning_only)
 
+    def test_a_single_existing_file_is_a_cheap_search(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            target = os.path.join(tmp, "StatsView.tsx")
+            with open(target, "w", encoding="utf-8") as handle:
+                handle.write("export const StatsView = () => null;\n")
+            previous = os.getcwd()
+            os.chdir(tmp)
+            try:
+                res = TokenSafeGuard.inspect_command('grep -n -C 15 "<LuckyWheelTab" StatsView.tsx')
+            finally:
+                os.chdir(previous)
+        self.assertFalse(res.blocked, "one existing file is not a directory crawl")
+
     def test_raw_code_search_blocked(self):
-        # 1. Single file grep for component in JSX/TSX
+        # 1. A code path that is not a single existing file stays blocked
         res = TokenSafeGuard.inspect_command('cd paidz-frontend && grep -n -C 15 "<LuckyWheelTab" src/views/StatsView.tsx')
         self.assertTrue(res.blocked)
         self.assertEqual(res.check_name, "RAW_CODE_SEARCH")
         self.assertIn("tokensafe:smart_read_file", res.reason)
+
+    def test_raw_code_search_wrapper_bypasses_are_blocked(self):
+        for command in (
+            "cat src/app.py | grep foo",
+            "git grep foo",
+            "xargs grep foo",
+            'sh -c "grep -rn foo src"',
+            "find . -exec grep foo {} +",
+        ):
+            res = TokenSafeGuard.inspect_command(command)
+            self.assertTrue(res.blocked, command)
+            self.assertEqual(res.check_name, "RAW_CODE_SEARCH", command)
+
+    def test_rg_version_is_not_a_search(self):
+        self.assertFalse(TokenSafeGuard.inspect_command("rg --version").blocked)
 
         # 2. Recursive grep in src
         res2 = TokenSafeGuard.inspect_command('grep -rn "areSectorEqual" src/')

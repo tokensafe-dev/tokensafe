@@ -95,10 +95,22 @@ class TestIngressStaging(unittest.TestCase):
     def test_compact_for_injection_marks_ingress(self):
         from tokensafe.adapter_core import compact_for_injection
 
-        context, meta = compact_for_injection(PROMPT, "claude_code", "s1")
+        # Injection is only honest when the host replaces the prompt; put the
+        # adapter in that mode explicitly (the default is advisory).
+        with mock.patch.dict(os.environ, {"TOKENSAFE_TOCP_MODE": "replace"}, clear=False):
+            context, meta = compact_for_injection(PROMPT, "claude_code", "s1")
         self.assertTrue(meta.get("ingress_staged"))
         self.assertIn("[Ingress staged #", context)
         self.assertEqual(meta.get("tier"), "INGRESS")
+
+    def test_advisory_mode_never_injects_additive_context(self):
+        from tokensafe.adapter_core import compact_for_injection
+
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("TOKENSAFE_TOCP_MODE", None)
+            context, meta = compact_for_injection(PROMPT, "claude_code", "s1")
+        self.assertEqual(context, "")
+        self.assertEqual(meta.get("skipped"), "additive_injection")
 
     def test_short_prompt_keeps_the_old_path(self):
         from tokensafe.adapter_core import compact_for_injection

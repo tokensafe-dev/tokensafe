@@ -757,6 +757,16 @@ class TokenSafeGuard:
         Quote-aware splitting catches piped bypasses (rg foo src/ | head) while
         allowing safe process pipe filters (ps aux | grep node, cat server.log | grep app).
         """
+        # Wrapper bypasses: the payload hides the search one level down.
+        lowered = cmd.lower()
+        hidden_search = (
+            re.search(r"\bxargs\s+(?:grep|egrep|rg|ripgrep)\b", lowered)
+            or re.search(r"\b(?:sh|bash|zsh)\s+-c\b[^|;]*\b(?:grep|egrep|rg|ripgrep)\b", lowered)
+            or re.search(r"-exec\s+(?:grep|egrep|rg|ripgrep)\b", lowered)
+        )
+        if hidden_search:
+            return cls._raw_search_blocked(cmd)
+
         pairs = CommandSanitizer.split_stages(cmd)
         # Group pipeline chains separated by && / || / ; / \n
         pipelines: List[List[str]] = []
@@ -775,8 +785,11 @@ class TokenSafeGuard:
                 if first_tok in ("grep", "egrep", "rg", "ripgrep", "find") or (first_tok == "git" and "grep" in first_args[:3]):
                     targets_to_check.append(pipe_parts[0])
                 if first_tok in ("cat", "less", "more"):
+                    # `cat src/app.py | grep foo`: the reading stage names the code
+                    # file, so the pipeline is a raw code search even though the
+                    # grep stage itself carries no path.
                     if any(any(a.lower().endswith(ext) for ext in cls.CODE_EXTENSIONS) for a in first_args):
-                        targets_to_check.append(pipe_parts[-1])
+                        return cls._raw_search_blocked(" | ".join(pipe_parts))
 
             for sub_cmd in targets_to_check:
                 cmd_tok, cmd_args = cls._stage_cmd_tokens(sub_cmd)
@@ -784,25 +797,40 @@ class TokenSafeGuard:
 
                 if cmd_tok in ("grep", "egrep", "rg", "ripgrep") or is_git_grep:
                     effective_args = cmd_args[cmd_args.index("grep") + 1:] if is_git_grep else cmd_args
-                    # Whole extension only: a substring test took `.js` in
-                    # `package.json`, `.c` in `.cfg` and `.h` in `.html` for code.
-                    has_code_ext = cls._mentions_code_ext(sub_cmd)
-                    has_code_dir = cls._has_code_target_in_args("grep" if is_git_grep else cmd_tok, effective_args)
+                    # `rg --version` is not a search at all.
+                    if any(a in ("--version", "-V") for a in effective_args) and not any(
+                        not a.startswith("-") for a in effective_args
+                    ):
+                        continue
+                    # Path positionals only: the first is the pattern, the rest are
+                    # targets. A single existing file is a cheap search and stays
+                    # allowed; directories, globs, recursion and repo-wide git grep
+                    # are what the MCP search replaces.
+                    positionals = [a for a in effective_args if not a.startswith("-")]
+                    path_args = positionals[1:] if positionals else []
                     is_recursive_grep = (cmd_tok in ("grep", "egrep") or is_git_grep) and any(
                         (a.startswith("-") and not a.startswith("--") and ("r" in a or "R" in a)) or a == "--recursive"
                         for a in effective_args
                     )
                     is_rg = cmd_tok in ("rg", "ripgrep")
-
-                    if has_code_ext or has_code_dir or is_recursive_grep or is_rg:
-                        return (
-                            f"Raw terminal code search blocked: '{sub_cmd}'. "
-                            f"TokenSafe Protocol mandates using MCP tools to prevent context window bloat:\n"
-                            f"• To search keywords, symbols, or configs: call 'tokensafe:scoped_search(query, scope)'\n"
-                            f"• To inspect definitions/symbols in a file: call 'tokensafe:smart_read_file(path, symbol)'\n"
-                            f"• To locate God Nodes & architecture: call 'tokensafe:repo_map(view=\"graph\", project_path=...)'\n"
-                            f"• To inspect project exports & types: call 'tokensafe:repo_map(view=\"api\", project_path=...)'"
-                        )
+                    # A flag value (`-C 15`) is a positional too: judge by the one
+                    # positional that resolves to an existing file.
+                    existing_files = [
+                        p for p in path_args if os.path.isfile(os.path.join(os.getcwd(), p))
+                    ]
+                    single_file = (
+                        len(existing_files) == 1
+                        and not is_recursive_grep
+                        and not any(ch in existing_files[0] for ch in "*?[")
+                        and not any(os.path.isdir(os.path.join(os.getcwd(), p)) for p in path_args)
+                    )
+                    if single_file:
+                        continue
+                    has_code_ext = any(cls._mentions_code_ext(p) for p in path_args)
+                    has_code_dir = cls._has_code_target_in_args("grep" if is_git_grep else cmd_tok, effective_args)
+                    # git grep without a single-file target is a repo-wide search.
+                    if has_code_ext or has_code_dir or is_recursive_grep or is_rg or is_git_grep:
+                        return cls._raw_search_blocked(sub_cmd)
 
                 elif cmd_tok == "find":
                     # Whole extension only: a substring test took `.js` in
@@ -818,6 +846,17 @@ class TokenSafeGuard:
                         )
 
         return None
+
+    @staticmethod
+    def _raw_search_blocked(command: str) -> str:
+        return (
+            f"Raw terminal code search blocked: '{command}'. "
+            f"TokenSafe Protocol mandates using MCP tools to prevent context window bloat:\n"
+            f"• To search keywords, symbols, or configs: call 'tokensafe:scoped_search(query, scope)'\n"
+            f"• To inspect definitions/symbols in a file: call 'tokensafe:smart_read_file(path, symbol)'\n"
+            f"• To locate God Nodes & architecture: call 'tokensafe:repo_map(view=\"graph\", project_path=...)'\n"
+            f"• To inspect project exports & types: call 'tokensafe:repo_map(view=\"api\", project_path=...)'"
+        )
 
     @classmethod
     def _find_unignored_sensitive_file(cls, target_dir: str) -> Optional[str]:

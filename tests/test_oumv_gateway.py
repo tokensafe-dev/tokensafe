@@ -50,6 +50,17 @@ class TestOUMVGateway(unittest.TestCase):
                     OUMVGateway._port_liveness[(parsed.hostname, parsed.port)] = (9999999999.0, True)
         return st
 
+    def _write_global_descriptor(self, workspace, payload):
+        """Writes the trusted (0600, workspace-bound) descriptor the gateway adopts."""
+        path = OUMVGateway.global_runtime_file(workspace)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        payload = dict(payload)
+        payload.setdefault("workspaceRoot", os.path.realpath(workspace))
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(payload, f)
+        os.chmod(path, 0o600)
+        return path
+
     def _listener_port(self):
         """A loopback JSON-RPC server that answers a handshake (§9.2 liveness)."""
         import http.server
@@ -122,23 +133,18 @@ class TestOUMVGateway(unittest.TestCase):
         # Descriptor adoption now requires the advertised port to be listening.
         fe_port = self._listener_port()
         be_port = self._listener_port()
-        oumv_dir = os.path.join(self.test_dir, ".oumv")
-        os.makedirs(oumv_dir, exist_ok=True)
-        runtime_file = os.path.join(oumv_dir, "runtime.json")
-
-        with open(runtime_file, "w", encoding="utf-8") as f:
-            json.dump({
-                "frontend": {
-                    "name": "tokensafe-ui",
-                    "version": "1.0.0",
-                    "url": f"http://127.0.0.1:{fe_port}/__oumv/rpc"
-                },
-                "backend": {
-                    "name": "tokensafe-python",
-                    "version": "0.1.0",
-                    "url": f"http://127.0.0.1:{be_port}/__oumv/rpc"
-                }
-            }, f)
+        self._write_global_descriptor(self.test_dir, {
+            "frontend": {
+                "name": "tokensafe-ui",
+                "version": "1.0.0",
+                "url": f"http://127.0.0.1:{fe_port}/__oumv/rpc"
+            },
+            "backend": {
+                "name": "tokensafe-python",
+                "version": "0.1.0",
+                "url": f"http://127.0.0.1:{be_port}/__oumv/rpc"
+            }
+        })
 
         status = OUMVGateway.status(workspace_dir=self.test_dir)
         self.assertEqual(status["frontend"]["name"], "tokensafe-ui")
@@ -152,10 +158,9 @@ class TestOUMVGateway(unittest.TestCase):
         dead_port = srv.getsockname()[1]
         srv.close()
 
-        oumv_dir = os.path.join(self.test_dir, ".oumv")
-        os.makedirs(oumv_dir, exist_ok=True)
-        with open(os.path.join(oumv_dir, "runtime.json"), "w", encoding="utf-8") as f:
-            json.dump({"frontend": {"name": "dead", "url": f"http://127.0.0.1:{dead_port}/__oumv/rpc"}}, f)
+        self._write_global_descriptor(self.test_dir, {
+            "frontend": {"name": "dead", "url": f"http://127.0.0.1:{dead_port}/__oumv/rpc"}
+        })
 
         with patch.object(OUMVGateway, "_probe_candidates", return_value=None):
             status = OUMVGateway.status(workspace_dir=self.test_dir)
@@ -488,6 +493,7 @@ class TestOUMVGateway(unittest.TestCase):
                 os.makedirs(os.path.dirname(global_rt), exist_ok=True)
                 with open(global_rt, "w", encoding="utf-8") as f:
                     json.dump({
+                        "workspaceRoot": os.path.realpath(self.test_dir),
                         "frontend": {
                             "name": "react",
                             "version": "19.0.0",
@@ -495,6 +501,7 @@ class TestOUMVGateway(unittest.TestCase):
                             "sessionToken": "zf-token",
                         }
                     }, f)
+                os.chmod(global_rt, 0o600)
 
                 OUMVGateway._workspace_states.clear()
                 st = OUMVGateway._check_workspace_runtime_files(self.test_dir)
@@ -506,10 +513,10 @@ class TestOUMVGateway(unittest.TestCase):
             shutil.rmtree(tmp_home, ignore_errors=True)
 
     def test_corrupt_descriptor_is_reported_and_not_adopted(self):
-        oumv_dir = os.path.join(self.test_dir, ".oumv")
-        os.makedirs(oumv_dir, exist_ok=True)
-        with open(os.path.join(oumv_dir, "runtime.json"), "w", encoding="utf-8") as f:
+        corrupt = self._write_global_descriptor(self.test_dir, {})
+        with open(corrupt, "w", encoding="utf-8") as f:
             f.write("{not json")
+        os.chmod(corrupt, 0o600)
         with patch.object(OUMVGateway, "_probe_candidates", return_value=None):
             status = OUMVGateway.status(workspace_dir=self.test_dir)
         self.assertEqual(status["frontend"]["status"], "DISCONNECTED")
@@ -518,11 +525,9 @@ class TestOUMVGateway(unittest.TestCase):
 
     def test_expired_descriptor_is_stale_in_status(self):
         port = self._listener_port()
-        oumv_dir = os.path.join(self.test_dir, ".oumv")
-        os.makedirs(oumv_dir, exist_ok=True)
-        path = os.path.join(oumv_dir, "runtime.json")
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump({"frontend": {"name": "old", "url": f"http://127.0.0.1:{port}/__oumv/rpc"}}, f)
+        path = self._write_global_descriptor(self.test_dir, {
+            "frontend": {"name": "old", "url": f"http://127.0.0.1:{port}/__oumv/rpc"}
+        })
         old = time.time() - OUMVGateway._DESCRIPTOR_MAX_AGE_SEC - 60
         os.utime(path, (old, old))
         with patch.object(OUMVGateway, "_probe_candidates", return_value=None):
@@ -538,10 +543,9 @@ class TestOUMVGateway(unittest.TestCase):
         self.addCleanup(raw.close)
         port = raw.getsockname()[1]
 
-        oumv_dir = os.path.join(self.test_dir, ".oumv")
-        os.makedirs(oumv_dir, exist_ok=True)
-        with open(os.path.join(oumv_dir, "runtime.json"), "w", encoding="utf-8") as f:
-            json.dump({"frontend": {"name": "impostor", "url": f"http://127.0.0.1:{port}/__oumv/rpc"}}, f)
+        self._write_global_descriptor(self.test_dir, {
+            "frontend": {"name": "impostor", "url": f"http://127.0.0.1:{port}/__oumv/rpc"}
+        })
 
         with patch.object(OUMVGateway, "_probe_candidates", return_value=None):
             status = OUMVGateway.status(workspace_dir=self.test_dir)
@@ -588,10 +592,9 @@ class TestOUMVGateway(unittest.TestCase):
 
         fe_port = self._listener_port()
         # Root A advertises a live frontend via its workspace descriptor
-        a_dir = os.path.join(ws_a, ".tokensafe")
-        os.makedirs(a_dir, exist_ok=True)
-        with open(os.path.join(a_dir, "runtime.json"), "w", encoding="utf-8") as f:
-            json.dump({"frontend": {"name": "a-ui", "url": f"http://127.0.0.1:{fe_port}/__oumv/rpc"}}, f)
+        self._write_global_descriptor(ws_a, {
+            "frontend": {"name": "a-ui", "url": f"http://127.0.0.1:{fe_port}/__oumv/rpc"}
+        })
 
         with patch.object(OUMVGateway, "_probe_candidates", return_value=None):
             fe_a, be_a = OUMVGateway.get_endpoints(workspace_dir=ws_a)

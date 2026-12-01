@@ -182,6 +182,17 @@ def compact_for_injection(prompt: str, agent: str, session_id: str, transcript_p
     meta: Dict[str, Any] = {"agent": agent, "compacted": False}
     if not prompt or len(prompt.strip()) < 5:
         return "", meta
+    # Host hooks inject this text as *additional* context next to the original
+    # prompt, so it is strictly additive and can never save tokens. Only a host
+    # that replaces the prompt (TOKENSAFE_TOCP_MODE=replace) may inject; advisory
+    # (default) and off return nothing and claim nothing.
+    mode = os.environ.get("TOKENSAFE_TOCP_MODE", "advisory").strip().lower()
+    if mode in ("off", "disabled", "0", "false", "no"):
+        meta["skipped"] = "tocp_off"
+        return "", meta
+    if mode != "replace":
+        meta["skipped"] = "additive_injection"
+        return "", meta
     # Lossless ingress staging: a long prompt gets a compact summary plus a
     # recovery handle, so the exact text stays retrievable instead of being
     # irreversibly summarized.
