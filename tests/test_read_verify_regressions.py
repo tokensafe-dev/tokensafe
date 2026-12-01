@@ -284,12 +284,14 @@ class TestVerifyAutoSelectsTests(unittest.TestCase):
 
         calls = []
 
+        from tokensafe.proc_run import ProcResult
+
         def fake_run(argv, **kwargs):
             calls.append(list(argv))
-            return subprocess.CompletedProcess(argv, 5, stdout="no tests ran in 0.01s\n")
+            return ProcResult("exited", 5, "no tests ran in 0.01s\n", "", 0.01, 0)
 
         edits = [{"path": "pkg/calc.py", "hunks": [{"target": "return a + b", "replacement": "return (a + b)"}]}]
-        with patch("tokensafe.batch_editor.subprocess.run", side_effect=fake_run):
+        with patch("tokensafe.proc_run.run_cancellable", side_effect=fake_run):
             res = execute_batch_edits(edits=edits, verify="auto", strict_verify=True, cwd=self.tmp)
         self.assertEqual(calls, [["python3", "-m", "pytest", "-q", "tests/test_calc.py"]])
         self.assertTrue(res["success"])
@@ -300,11 +302,13 @@ class TestVerifyAutoSelectsTests(unittest.TestCase):
     def test_a_real_failure_is_still_a_failure(self):
         import subprocess
 
+        from tokensafe.proc_run import ProcResult
+
         def fake_run(argv, **kwargs):
-            return subprocess.CompletedProcess(argv, 1, stdout="1 failed\n")
+            return ProcResult("exited", 1, "1 failed\n", "", 0.01, 0)
 
         edits = [{"path": "pkg/calc.py", "hunks": [{"target": "return a + b", "replacement": "return a - b"}]}]
-        with patch("tokensafe.batch_editor.subprocess.run", side_effect=fake_run):
+        with patch("tokensafe.proc_run.run_cancellable", side_effect=fake_run):
             res = execute_batch_edits(edits=edits, verify="auto", cwd=self.tmp)
         self.assertFalse(res["success"])
         self.assertIs(res["verify"]["passed"], False)

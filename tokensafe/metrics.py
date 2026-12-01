@@ -563,32 +563,17 @@ class MetricsTracker:
         os.makedirs(parent, exist_ok=True)
         lock_path = mirror_path + ".lock"
         fh = open(lock_path, "a+")
-        locked_posix = False
-        locked_win = False
+        kind = ""
         try:
-            try:
-                import fcntl
-                fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-                locked_posix = True
-            except ImportError:
-                try:
-                    import msvcrt
-                    msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
-                    locked_win = True
-                except Exception:
-                    pass
+            # Bounded: the lock file is shared with hook processes, and a hung
+            # hook must not stall every tool call. Past 2 s the merge runs
+            # unlocked (as it already did where no lock primitive exists).
+            from tokensafe.bounded_flock import lock_file
+            kind = lock_file(fh, 2.0)
             return mutate_fn()
         finally:
-            try:
-                if locked_posix:
-                    import fcntl
-                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-                elif locked_win:
-                    import msvcrt
-                    fh.seek(0)
-                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
-            except Exception:
-                pass
+            from tokensafe.bounded_flock import unlock_file
+            unlock_file(fh, kind)
             fh.close()
 
     def _sync_quota_mirror(self, day_key: str, delta_measured: int = 0) -> int:

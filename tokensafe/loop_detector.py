@@ -48,30 +48,18 @@ class LoopDetector:
         os.makedirs(os.path.dirname(state_file) or ".", exist_ok=True)
         lock_path = state_file + ".lock"
         handle = open(lock_path, "a+")
-        locked_posix = False
-        locked_win = False
+        kind = ""
         try:
-            try:
-                import fcntl
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-                locked_posix = True
-            except ImportError:
-                try:
-                    import msvcrt
-                    msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
-                    locked_win = True
-                except Exception:
-                    pass
+            # Bounded (1 s): a hung holder must not stall smart_read_file. Past
+            # the deadline the check runs unlocked; the state file is replaced
+            # atomically, so the worst case is one lost repeat count.
+            from tokensafe.bounded_flock import lock_file
+            kind = lock_file(handle, 1.0)
             yield
         finally:
             try:
-                if locked_posix:
-                    import fcntl
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-                elif locked_win:
-                    import msvcrt
-                    handle.seek(0)
-                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                from tokensafe.bounded_flock import unlock_file
+                unlock_file(handle, kind)
             except Exception:
                 pass
             handle.close()

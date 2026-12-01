@@ -20,6 +20,7 @@ import os
 import re
 from dataclasses import dataclass, field
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+from tokensafe.call_context import check_cancelled
 
 # Callee names that are syntax, not project functions.
 _NON_CALLEES = frozenset({
@@ -423,6 +424,7 @@ _CODE_EXTS = frozenset({
 def _walk_code_files(root: str, limit: int = 3000) -> List[str]:
     out: List[str] = []
     for dirpath, dirnames, filenames in os.walk(root):
+        check_cancelled()  # cooperative: stops a cancelled/timed-out tools/call
         dirnames[:] = [d for d in dirnames if d not in _NOISE_DIRS and not d.startswith(".")]
         for name in filenames:
             if os.path.splitext(name)[1].lower() in _CODE_EXTS:

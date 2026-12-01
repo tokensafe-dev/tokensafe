@@ -73,12 +73,22 @@ class SearchBudget:
     def __init__(self, seconds: float):
         self.deadline = time.monotonic() + max(0.0, float(seconds))
         self._cancelled = threading.Event()
+        # The tools/call that owns this search (None outside the MCP server). Its
+        # cancellation or timeout reaches the worker threads through `expired()`,
+        # which they already poll between files.
+        from tokensafe.call_context import current
+        self._call = current()
+        if self._call is not None and self._call.deadline is not None:
+            self.deadline = min(self.deadline, self._call.deadline)
 
     def cancel(self) -> None:
         self._cancelled.set()
 
     def expired(self) -> bool:
         if self._cancelled.is_set():
+            return True
+        if self._call is not None and self._call.cancelled:
+            self._cancelled.set()
             return True
         if time.monotonic() >= self.deadline:
             self._cancelled.set()

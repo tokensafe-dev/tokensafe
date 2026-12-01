@@ -55,12 +55,18 @@ def check_syntax(abs_path: str, content: str) -> Dict[str, str]:
         try:
             with os.fdopen(tmp_fd, "w", encoding="utf-8") as f:
                 f.write(content)
-            proc = subprocess.run(
+            # Reachable from write handlers (apply_edits, oumv mutate): cancellable
+            # with the tools/call, and a timeout stops the whole process group.
+            from tokensafe.proc_run import run_cancellable
+            proc = run_cancellable(
                 [node_bin, "--check", tmp_path],
-                capture_output=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
                 timeout=_NODE_TIMEOUT_SEC,
             )
+            if proc.status != "exited":
+                return {"status": "skipped", "tool": "node-check", "error": proc.status}
             if proc.returncode == 0:
                 return {"status": "passed", "tool": "node --check"}
             err_lines = (proc.stderr or proc.stdout or "").strip().splitlines()

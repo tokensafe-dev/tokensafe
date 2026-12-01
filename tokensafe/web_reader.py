@@ -147,6 +147,55 @@ class _HTMLToMarkdownParser(HTMLParser):
         return cleaned
 
 
+_DNS_TIMEOUT_SEC = 3.0
+
+
+def _getaddrinfo_bounded(host, port, timeout: float = _DNS_TIMEOUT_SEC, **kwargs):
+    """socket.getaddrinfo with a deadline (the resolver has none of its own).
+
+    The lookup runs on a daemon thread; past `timeout` the caller gets an
+    OSError instead of waiting on a hung resolver.
+    """
+    box: Dict[str, Any] = {}
+
+    def _run() -> None:
+        try:
+            box["infos"] = socket.getaddrinfo(host, port, **kwargs)
+        except BaseException as exc:  # handed back to the caller below
+            box["error"] = exc
+
+    worker = threading.Thread(target=_run, name="tokensafe-dns", daemon=True)
+    worker.start()
+    worker.join(max(0.05, float(timeout)))
+    if worker.is_alive():
+        # gaierror (an OSError): callers that fail closed on an unresolvable
+        # host treat a hung resolver the same way.
+        raise socket.gaierror(socket.EAI_AGAIN, f"TokenSafe: DNS lookup for {host} exceeded {timeout:.1f}s")
+    if "error" in box:
+        raise box["error"]
+    return box["infos"]
+
+
+def _read_bounded(resp, max_bytes: int, timeout: float) -> bytes:
+    """Reads at most `max_bytes` with an overall deadline.
+
+    urllib's timeout bounds each socket read, not the body: a server that
+    trickles a byte at a time kept a read going indefinitely.
+    """
+    deadline = time.monotonic() + max(0.1, float(timeout))
+    chunks: List[bytes] = []
+    total = 0
+    while total < max_bytes:
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"TokenSafe: response body exceeded {timeout:.1f}s")
+        chunk = resp.read(min(64 * 1024, max_bytes - total))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+    return b"".join(chunks)
+
+
 def _guarded_create_connection(address, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, source_address=None, *args, **kwargs):
     """socket.create_connection that refuses non-public addresses at connect time.
 
@@ -157,7 +206,7 @@ def _guarded_create_connection(address, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, 
     the connection's host, not the IP).
     """
     host, port = address[0], address[1]
-    infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    infos = _getaddrinfo_bounded(host, port, type=socket.SOCK_STREAM)
     checked = []
     for family, socktype, proto, _canon, sockaddr in infos:
         ip = ipaddress.ip_address(str(sockaddr[0]).split("%", 1)[0])
@@ -484,7 +533,7 @@ class WebReader:
                 pass  # hostname, not a literal IP
             # DNS SSRF protection: reject hostnames resolving to internal/private IPs
             try:
-                infos = socket.getaddrinfo(raw_host, None, type=socket.SOCK_STREAM)
+                infos = _getaddrinfo_bounded(raw_host, None, type=socket.SOCK_STREAM)
                 for info in infos:
                     sockaddr = info[4]
                     addr = str(sockaddr[0]).split("%", 1)[0]
@@ -559,7 +608,7 @@ class WebReader:
                 if status >= 400:
                     return "", False, f"HTTP Error {status}"
                 content_type = resp.headers.get("Content-Type", "").lower()
-                raw_bytes = resp.read(2 * 1024 * 1024)  # 2MB max
+                raw_bytes = _read_bounded(resp, 2 * 1024 * 1024, timeout)  # 2MB max, whole-body deadline
                 charset = "utf-8"
                 if "charset=" in content_type:
                     charset = content_type.split("charset=")[-1].split(";")[0].strip()
@@ -605,7 +654,7 @@ class WebReader:
             opener = _safe_opener()
             with opener.open(req, timeout=timeout) as resp:
                 status = int(getattr(resp, "status", 0) or 0)
-                raw = resp.read(max_bytes + 1)
+                raw = _read_bounded(resp, max_bytes + 1, timeout)
                 if len(raw) > max_bytes:
                     raw = raw[:max_bytes]
                 hdrs = {k.lower(): v for k, v in resp.headers.items()}

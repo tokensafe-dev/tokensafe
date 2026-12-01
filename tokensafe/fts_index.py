@@ -47,6 +47,7 @@ CODE_EXTS = {
 
 
 from tokensafe.paths import resolve_data_dir, ensure_tokensafe_gitignore
+from tokensafe.call_context import check_cancelled
 
 
 def _resolve_fts_db_path(project_root: str) -> str:
@@ -139,6 +140,7 @@ class CodeFTSIndex:
                 files_to_index = []
 
                 for root, dirs, files in os.walk(self.project_root):
+                    check_cancelled()  # cooperative: stops a cancelled/timed-out tools/call
                     dirs[:] = [d for d in dirs if d not in IGNORED_DIRS and not d.startswith(".")]
                     for f in files:
                         ext = os.path.splitext(f)[1].lower()
@@ -169,6 +171,7 @@ class CodeFTSIndex:
 
                 # Index modified/new files in batches
                 for rel_path, full_path, f_mtime, f_size in files_to_index:
+                    check_cancelled()  # cooperative: stops a cancelled/timed-out tools/call
                     try:
                         with open(full_path, "r", encoding="utf-8", errors="replace") as fp:
                             lines = fp.splitlines() if hasattr(fp, "splitlines") else fp.read().splitlines()

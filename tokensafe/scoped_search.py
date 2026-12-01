@@ -9,6 +9,7 @@ import stat
 import fnmatch
 import time
 from typing import Dict, List, Optional, Any, Tuple
+from tokensafe.call_context import check_cancelled
 
 IGNORED_DIRS = {
     ".git", ".hg", ".svn", "node_modules", ".venv", "venv", "__pycache__", "dist", "build",
@@ -552,6 +553,7 @@ class ScopedSearch:
         stopped_reason = "complete"
 
         for dirpath, dirnames, filenames in os.walk(root_dir):
+            check_cancelled()  # cooperative: stops a cancelled/timed-out tools/call
             if time.monotonic() - start_time > timeout_seconds:
                 timed_out = True
                 stopped_reason = "time_budget"

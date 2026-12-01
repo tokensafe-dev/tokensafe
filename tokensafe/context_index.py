@@ -27,6 +27,7 @@ import time
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 from tokensafe.paths import resolve_data_dir
+from tokensafe.call_context import check_cancelled
 
 #: Bumped only when the physical layout below changes incompatibly.
 #: v2: ``code_line_spans`` maps each file to the rowid range of its
@@ -738,6 +739,7 @@ class ContextIndex:
                 found_paths: Set[str] = set()
                 files_to_index: List[Tuple[str, str, float, int]] = []
                 for dirpath, dirnames, filenames in os.walk(self.root):
+                    check_cancelled()  # cooperative: stops a cancelled/timed-out tools/call
                     dirnames[:] = [
                         d for d in dirnames if d not in IGNORED_DIRS and not d.startswith(".")
                     ]
@@ -764,6 +766,7 @@ class ContextIndex:
                             files_to_index.append((rel_path, full_path, st.st_mtime, st.st_size))
 
                 for rel_path, full_path, f_mtime, f_size in files_to_index:
+                    check_cancelled()  # cooperative: stops a cancelled/timed-out tools/call
                     try:
                         with open(full_path, "r", encoding="utf-8", errors="replace") as fh:
                             lines = fh.read().splitlines()

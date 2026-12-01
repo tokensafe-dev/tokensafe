@@ -32,6 +32,7 @@ import tempfile
 import time
 from typing import Dict, Any, List, Optional, Tuple
 
+from tokensafe.call_context import check_cancelled, mark_write_phase_done
 from tokensafe.guard import TokenSafeGuard
 from tokensafe.paths import is_plugin_or_system_dir
 from tokensafe.secret_redactor import SecretRedactor
@@ -640,6 +641,10 @@ def _is_doc_or_asset(rel: str) -> bool:
 _MODULE_PROBE_CACHE: Dict[Tuple[str, str, str], bool] = {}
 
 
+class _VerifyCancelled(Exception):
+    """The verify command was stopped because its tools/call was cancelled."""
+
+
 def _python_module_available(module: str, base_dir: str, interpreter: str = "python3") -> Optional[bool]:
     """Whether ``interpreter`` (as found on PATH, the one verify runs) can import ``module``.
 
@@ -652,7 +657,9 @@ def _python_module_available(module: str, base_dir: str, interpreter: str = "pyt
     if key in _MODULE_PROBE_CACHE:
         return _MODULE_PROBE_CACHE[key]
     try:
-        proc = subprocess.run(
+        # Runs inside apply_edits' write lock: cancellable, whole group stopped.
+        from tokensafe.proc_run import run_cancellable
+        proc = run_cancellable(
             [exe, "-c", "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec(sys.argv[1]) else 1)", module],
             cwd=base_dir or None,
             stdout=subprocess.DEVNULL,
@@ -660,6 +667,8 @@ def _python_module_available(module: str, base_dir: str, interpreter: str = "pyt
             timeout=10,
         )
     except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.status != "exited":
         return None
     available = proc.returncode == 0
     _MODULE_PROBE_CACHE[key] = available
@@ -977,6 +986,9 @@ def _execute_batch_edits_impl(
     total_payload_chars = 0
 
     for item in edits:
+        # Cooperative cancellation: a timed-out or cancelled call stops while it
+        # is still validating, before any byte reaches the disk.
+        check_cancelled()
         if not isinstance(item, dict):
             failed_files.append({"path": "unknown", "error": f"Invalid edit entry: expected object, got {type(item).__name__}"})
             continue
@@ -1276,6 +1288,10 @@ def _execute_batch_edits_impl(
 
     # Write files to disk if not dry_run (atomic rollback on write/verify failure when best_effort=False)
     if not dry_run:
+        # Last cancellation point. Once the first file is written the batch runs to
+        # the end (or rolls back): never stop between a write and its rename, and
+        # never leave a multi-file edit half-applied.
+        check_cancelled()
         write_aborted = False
         for abs_p, p_info in prepared_files.items():
             try:
@@ -1347,6 +1363,9 @@ def _execute_batch_edits_impl(
     # Writes are done: the verify command must not hold other writers off.
     if release_locks is not None:
         release_locks()
+    if not dry_run:
+        # The bytes are on disk; an EOF drain may stop waiting for this call now.
+        mark_write_phase_done()
 
     total_changed_hunks = sum(int(p.get("hunk_count") or 0) for p in prepared_files.values())
     result: Dict[str, Any] = {
@@ -1389,15 +1408,22 @@ def _execute_batch_edits_impl(
         cmd_str = str(verify).strip()
         t0 = time.time()
         try:
-            proc = subprocess.run(
+            # Own process group, polled against the tools/call context: a cancelled
+            # or timed-out call stops the whole test-runner tree within ~2 s instead
+            # of holding the workspace write lock for the full verify budget.
+            from tokensafe.proc_run import run_cancellable
+            proc = run_cancellable(
                 verified_argv,
-                shell=False,
                 cwd=real_base,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
-                timeout=max(1, min(verify_timeout_sec, 120))
+                timeout=max(1, min(verify_timeout_sec, 120)),
             )
+            if proc.status == "timeout":
+                raise subprocess.TimeoutExpired(verified_argv, verify_timeout_sec, output=proc.stdout)
+            if proc.status == "cancelled":
+                raise _VerifyCancelled(proc.stdout or "")
             elapsed = time.time() - t0
             raw_out = strip_ansi(proc.stdout or "")
             if len(raw_out) > MAX_VERIFY_OUTPUT_CHARS:
@@ -1451,6 +1477,19 @@ def _execute_batch_edits_impl(
             }
             result["success"] = False
             _rollback_after_verify_failure()
+        except _VerifyCancelled:
+            # The call was cancelled (client) or ran out of its tool budget: the
+            # verify process group was stopped. Nothing was tested, nothing is
+            # rolled back: the edits stay on disk, unverified.
+            result["verify"] = {
+                "command": cmd_str,
+                "passed": None,
+                "exit_code": None,
+                "cancelled": True,
+                "duration_seconds": round(time.time() - t0, 2),
+                "note": "cancelled: the verify command was stopped; the edits are on disk, unverified",
+            }
+            result["edits_kept"] = True
         except FileNotFoundError:
             result["verify"] = {
                 "command": cmd_str,

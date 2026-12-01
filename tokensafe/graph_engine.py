@@ -30,6 +30,7 @@ import time
 from contextlib import contextmanager
 from typing import Dict, Set, List, Optional, Tuple, Any
 
+from tokensafe.call_context import check_cancelled
 from tokensafe.paths import resolve_data_dir
 from tokensafe.context_index import ContextIndex, index_db_path, legacy_graph_db_path
 from tokensafe.globmatch import GlobPatternError, compile_patterns, matches_any, split_negations
@@ -1215,6 +1216,9 @@ class CodeGraph:
         # Marker-less fallback roots (temp dir, ~, /) are indexed one level deep only.
         shallow = _is_unbounded_root(self.root_dir)
         for dirpath, dirnames, filenames in os.walk(self.root_dir):
+            # A cancelled/timed-out tool call stops the crawl here (no-op outside
+            # a tools/call); nothing has been published yet.
+            check_cancelled()
             if shallow:
                 dirnames[:] = []
             dirnames[:] = [
@@ -1295,6 +1299,9 @@ class CodeGraph:
             self.last_scanned = time.time()
             return 0
 
+        # Cancellation below discards `work` (a private fork): a cancelled scan
+        # never publishes a partial version. No check runs after `_adopt`.
+        check_cancelled()
         work = self._fork()
         work.backend = backend
         work._walked_files = current_files
@@ -1303,6 +1310,7 @@ class CodeGraph:
             work._drop_file(rel_path)
             reindexed += 1
         for full_path, rel_path, sig in to_index:
+            check_cancelled()
             work._index_file(full_path, rel_path)
             work.file_stats[rel_path] = sig
             work.file_mtimes[rel_path] = sig[0]
@@ -1313,7 +1321,9 @@ class CodeGraph:
 
         if reindexed > 0 or stale or force:
             work._resolve_local_imports()
+            check_cancelled()
             work._link_api_routes()
+            check_cancelled()
 
         work.last_scanned = time.time()
         if work._dirty_edge_sources is not None:
@@ -2016,6 +2026,7 @@ class CodeGraph:
 
         ts_resolver = _TsPathResolver(self.root_dir)
         for rel_path, mods in self.file_imports.items():
+            check_cancelled()
             src_node = f"file:{rel_path}"
             src_dir = os.path.dirname(rel_path)
             ext = os.path.splitext(rel_path)[1].lower()
@@ -2032,6 +2043,7 @@ class CodeGraph:
         # Expand `import.meta.glob` patterns last: the indexed file set is now
         # known, and brace patterns must be expanded rather than fnmatched.
         for rel_path, patterns in self.glob_imports.items():
+            check_cancelled()
             src_node = f"file:{rel_path}"
             src_dir = os.path.dirname(rel_path)
             positive, negative = split_negations(patterns)
@@ -2517,6 +2529,7 @@ class CodeGraph:
 
         sections: List[Tuple[str, List[str]]] = []
         for rel_path, sym_keys in sorted(self.file_symbols.items()):
+            check_cancelled()  # cooperative: stops a cancelled/timed-out tools/call
             if not sym_keys or self._surface_skip_path(rel_path):
                 continue
             sym_lines = []

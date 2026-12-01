@@ -70,6 +70,7 @@ _RPC_TIMEOUTS = {
 }
 _RPC_DEFAULT_TIMEOUT = 10.0
 _RPC_MAX_TIMEOUT = 175.0
+_RPC_MAX_REPLY_BYTES = 16 * 1024 * 1024
 
 _LOOPBACK_NAMES = frozenset({"localhost", "ip6-localhost", "ip6-loopback"})
 
@@ -765,9 +766,17 @@ class OUMVGateway:
 
     @classmethod
     def _rpc_send(cls, req: urllib.request.Request, endpoint_url: str, timeout: float) -> Any:
+        # A tools/call that was cancelled or timed out sends no further RPC.
+        from tokensafe.call_context import check_cancelled
+        check_cancelled()
         try:
             with _RPC_OPENER.open(req, timeout=timeout) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
+                # Bounded body: loopback-only, but a runaway runtime reply must not
+                # be buffered whole (16 MB is far above any OUMV answer).
+                body = resp.read(_RPC_MAX_REPLY_BYTES + 1)
+                if len(body) > _RPC_MAX_REPLY_BYTES:
+                    raise OUMVRpcError(f"reply from {endpoint_url} exceeds {_RPC_MAX_REPLY_BYTES} bytes")
+                data = json.loads(body.decode("utf-8"))
                 if not isinstance(data, dict):
                     raise OUMVRpcError(f"non-JSON-RPC reply from {endpoint_url}")
                 if "error" in data and data["error"]:

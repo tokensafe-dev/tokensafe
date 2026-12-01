@@ -22,6 +22,7 @@ from typing import List, Tuple, Optional, Any, Dict
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, BASE_DIR)
 
+from tokensafe import call_context as _call_context
 from tokensafe.compactor import PromptCompactor
 from tokensafe.skeletonizer import Skeletonizer
 from tokensafe.slicer import ToolSlicer
@@ -5495,7 +5496,7 @@ def _tool_timeout(tool_name: str, tool_args: dict) -> float:
             declared = fallback if has_verify else 0
         if declared > 0:
             return min(max(MCP_TOOL_TIMEOUT, declared + 5.0), 180.0)
-    if tool_name == "oumv" and str(tool_args.get("action") or "").lower() == "build":
+    if tool_name == "oumv_build" or (tool_name == "oumv" and str(tool_args.get("action") or "").lower() == "build"):
         # oumv build forwards timeout_ms to the runtime; the transport must outlive
         # it or the build keeps running after the caller was told it failed.
         try:
@@ -5504,6 +5505,11 @@ def _tool_timeout(tool_name: str, tool_args: dict) -> float:
             declared_ms = 0
         if declared_ms > 0:
             return min(max(MCP_GRAPH_TIMEOUT, declared_ms / 1000.0 + 10.0), 180.0)
+    if tool_name in ("oumv_mutate", "oumv_preview", "oumv_verify", "oumv_build"):
+        # Internal oumv names (full profile) get the public oumv budget: their
+        # runtime RPCs are allowed 20-25 s (oumv_gateway._RPC_TIMEOUTS), and an
+        # 8 s cut reported a write as failed while it still held the workspace lock.
+        return max(MCP_TOOL_TIMEOUT, MCP_GRAPH_TIMEOUT)
     if tool_name in _GRAPH_TOOLS:
         # Graph-backed calls may pay a one-time cold crawl; it is cached on disk, so
         # the next call is milliseconds. TOKENSAFE_MCP_GRAPH_TIMEOUT tunes the ceiling.
@@ -5590,8 +5596,8 @@ def _reload_due(now: Optional[float] = None) -> bool:
     """True when a pending upgrade may take the server down: armed AND idle."""
     if not _RELOAD_PENDING or not _auto_reload_enabled():
         return False
-    if _in_flight_count():
-        # Never take the process down under a running tool call.
+    if _in_flight_count() or _write_in_progress():
+        # Never take the process down under a running tool call or a write.
         return False
     return (time.time() if now is None else now) - _LAST_ACTIVITY >= _reload_idle_seconds()
 
@@ -5609,12 +5615,7 @@ def _start_reload_watchdog(idle_sec: float) -> None:
             if not _SERVER_ACTIVE:
                 return
             if _reload_due():
-                with _STDOUT_LOCK:
-                    try:
-                        sys.stdout.flush()
-                    except Exception:
-                        pass
-                    os._exit(0)
+                _exit_for_restart("", still_due=_reload_due)
 
     threading.Thread(target=_watch, name="tokensafe-mcp-reload", daemon=True).start()
 
@@ -5695,14 +5696,86 @@ def _drain_seconds() -> float:
 
 
 _WORKER_SLOTS: Optional[threading.Semaphore] = None
-_ACTIVE_LOCK = threading.Lock()
+# Guards _ACTIVE_CALLS (answer pending) and _LIVE_RUNNERS (handler thread alive).
+# Reentrant: the restart path re-evaluates _reload_due() while holding it.
+_ACTIVE_LOCK = threading.RLock()
 _ACTIVE_CALLS: Dict[str, "_ToolCall"] = {}
+# Calls whose handler is running, answered or not: a timed-out handler stays
+# here (and keeps its workspace lock) until it really returns.
+_LIVE_RUNNERS: Dict[int, "_ToolCall"] = {}
 _SERVER_CLOSED = False
-_WS_WRITE_LOCKS: Dict[str, threading.Lock] = {}
-_WS_WRITE_LOCKS_GUARD = threading.Lock()
+_WS_LOCKS: Dict[str, "_RWLock"] = {}
+_WS_LOCKS_GUARD = threading.Lock()
 
 # Tool names (public and internal) whose oumv action mutates workspace files.
 _OUMV_WRITE_ACTIONS = frozenset({"mutate", "preview"})
+# oumv actions that observe the built/running workspace: ordered against writes
+# (shared side of the per-root lock) so they never see a half-applied edit.
+_OUMV_SHARED_ACTIONS = frozenset({"build", "verify"})
+# A started write is awaited on EOF up to its own timeout plus this margin.
+_WRITE_DRAIN_MARGIN_SEC = 10.0
+# Hard bound on waiting for an in-progress file write/rename before exiting.
+_WRITE_IO_EXIT_WAIT_SEC = 30.0
+
+
+class _RWLock:
+    """Per-workspace reader/writer lock with writer preference.
+
+    Writers (apply_edits, oumv mutate/preview, dict apply) are exclusive; the
+    shared side (oumv build, oumv verify) admits any number of holders at once
+    but never alongside a writer. A waiting writer blocks new readers, so a
+    stream of verifies cannot starve a write. Acquisition polls `abort` so a
+    queued call that was cancelled or timed out leaves the queue.
+    """
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition(threading.Lock())
+        self.readers = 0
+        self.writer = False
+        self.waiting_writers = 0
+
+    def acquire_read(self, abort=lambda: False) -> bool:
+        with self._cond:
+            while self.writer or self.waiting_writers:
+                if abort():
+                    return False
+                self._cond.wait(0.05)
+            self.readers += 1
+            return True
+
+    def release_read(self) -> None:
+        with self._cond:
+            self.readers -= 1
+            self._cond.notify_all()
+
+    def acquire_write(self, abort=lambda: False) -> bool:
+        with self._cond:
+            self.waiting_writers += 1
+            try:
+                while self.writer or self.readers:
+                    if abort():
+                        return False
+                    self._cond.wait(0.05)
+                self.writer = True
+                return True
+            finally:
+                self.waiting_writers -= 1
+                # A writer that gave up must wake readers it was holding off.
+                self._cond.notify_all()
+
+    def release_write(self) -> None:
+        with self._cond:
+            self.writer = False
+            self._cond.notify_all()
+
+    def acquire(self, mode: str, abort=lambda: False) -> bool:
+        return self.acquire_write(abort) if mode == "write" else self.acquire_read(abort)
+
+    def release(self, mode: str) -> None:
+        if mode == "write":
+            self.release_write()
+        else:
+            self.release_read()
 
 
 def _call_key(msg_id: Any) -> str:
@@ -5712,12 +5785,12 @@ def _call_key(msg_id: Any) -> str:
         return repr(msg_id)
 
 
-def _workspace_write_lock(root: str) -> threading.Lock:
-    with _WS_WRITE_LOCKS_GUARD:
-        lock = _WS_WRITE_LOCKS.get(root)
+def _workspace_lock(root: str) -> "_RWLock":
+    with _WS_LOCKS_GUARD:
+        lock = _WS_LOCKS.get(root)
         if lock is None:
-            lock = threading.Lock()
-            _WS_WRITE_LOCKS[root] = lock
+            lock = _RWLock()
+            _WS_LOCKS[root] = lock
         return lock
 
 
@@ -5736,15 +5809,27 @@ def _is_write_call(tool_name: str, args: dict) -> bool:
     return False
 
 
-def _write_lock_roots(tool_name: str, args: dict) -> List[str]:
-    """Workspace roots a call writes (sorted, realpath'd); [] for a read.
+def _is_shared_call(tool_name: str, args: dict) -> bool:
+    """oumv build / verify: observe the workspace, so they wait out a write."""
+    if tool_name in ("oumv_build", "oumv_verify"):
+        action = "build" if tool_name == "oumv_build" else "verify"
+    elif tool_name == "oumv":
+        action = str(args.get("action") or "").strip().lower()
+    else:
+        return False
+    if action not in _OUMV_SHARED_ACTIONS:
+        return False
+    # An explicitly static verify reads the source only, like observe.
+    return not (action == "verify" and str(args.get("runtime") or "").strip().lower() == "static")
+
+
+def _lock_roots(tool_name: str, args: dict, mode: str) -> List[str]:
+    """Workspace roots a call locks (sorted, realpath'd).
 
     Each target path maps to its project root (the same marker walk the graph
     uses), so `root=sub/dir` and an absolute path into the same repo share one
     lock. When nothing names a path, the server's workspace is the root.
     """
-    if not _is_write_call(tool_name, args):
-        return []
     base = str(
         args.get("workspace_dir") or args.get("root") or args.get("cwd") or args.get("project_path") or ""
     ).strip()
@@ -5760,12 +5845,18 @@ def _write_lock_roots(tool_name: str, args: dict) -> List[str]:
         for edit in args.get("edits") or []:
             if isinstance(edit, dict) and str(edit.get("path") or "").strip():
                 targets.append(str(edit["path"]).strip())
-    else:
+    elif mode == "write":
         for key in ("path", "target"):
             value = str(args.get(key) or "").strip()
             if value and ("/" in value or os.sep in value or "." in os.path.basename(value)):
                 targets.append(value)
                 break
+    else:
+        # build/verify: `target` is a route or a symbol, never a lock path. A
+        # `path` only counts when no workspace was named.
+        value = str(args.get("path") or "").strip()
+        if value and not str(args.get("workspace_dir") or "").strip():
+            targets.append(value)
     roots = set()
     for target in targets or [base]:
         absolute = target if os.path.isabs(target) else os.path.join(base, target)
@@ -5774,6 +5865,22 @@ def _write_lock_roots(tool_name: str, args: dict) -> List[str]:
         except Exception:
             roots.add(os.path.realpath(os.path.dirname(absolute) or absolute))
     return sorted(roots)
+
+
+def _write_lock_roots(tool_name: str, args: dict) -> List[str]:
+    """Workspace roots a call writes (sorted, realpath'd); [] for anything else."""
+    if not _is_write_call(tool_name, args):
+        return []
+    return _lock_roots(tool_name, args, "write")
+
+
+def _lock_plan(tool_name: str, args: dict) -> Tuple[str, List[str]]:
+    """("write", roots) | ("read", roots) for build/verify | ("", []) for reads."""
+    if _is_write_call(tool_name, args):
+        return "write", _lock_roots(tool_name, args, "write")
+    if _is_shared_call(tool_name, args):
+        return "read", _lock_roots(tool_name, args, "read")
+    return "", []
 
 
 def _oumv_call_request_id(tool_name: str, args: dict) -> Tuple[dict, Optional[str]]:
@@ -5816,12 +5923,22 @@ class _ToolCall:
         self.slot_held = False
         self.result: Any = None
         self.error: Optional[str] = None
+        self.interrupted = False  # the handler stopped itself via check_cancelled()
+        self.lock_mode = ""  # "write" | "read" (build/verify) | "" (no workspace lock)
+        self.holds_write = False
+        self.timeout = MCP_TOOL_TIMEOUT
+        self.started_at: Optional[float] = None  # time.monotonic() when the handler started
+        self.ctx = _call_context.CallContext(tool_name)
 
     def release_slot(self) -> None:
         with self.lock:
             held, self.slot_held = self.slot_held, False
         if held and _WORKER_SLOTS is not None:
             _WORKER_SLOTS.release()
+
+    def write_pending(self) -> bool:
+        """Holds the write side and its bytes may not all be on disk yet."""
+        return self.holds_write and not self.ctx.write_phase_done
 
 
 def _forward_oumv_cancel(request_id: Optional[str]) -> None:
@@ -5835,15 +5952,23 @@ def _forward_oumv_cancel(request_id: Optional[str]) -> None:
 
 
 def _run_call(call: _ToolCall, roots: List[str]) -> None:
-    """Runner thread: workspace write locks -> worker slot -> handler."""
-    acquired: List[threading.Lock] = []
+    """Runner thread: workspace locks (write or shared) -> worker slot -> handler.
+
+    The workspace locks are held until the handler really returns, also after
+    the supervisor answered with a timeout, so a write that outlived its budget
+    still excludes the next write and every build/verify of that workspace.
+    """
+    mode = call.lock_mode
+    acquired: List["_RWLock"] = []
+    abort = lambda: call.abandoned  # noqa: E731
     try:
         for root in roots:
-            lock = _workspace_write_lock(root)
-            while not lock.acquire(timeout=0.05):
-                if call.abandoned:
-                    return
+            lock = _workspace_lock(root)
+            if not lock.acquire(mode, abort):
+                return
             acquired.append(lock)
+        if mode == "write" and roots:
+            call.holds_write = True
         slots = _WORKER_SLOTS
         while slots is not None and not slots.acquire(timeout=0.05):
             if call.abandoned:
@@ -5854,19 +5979,29 @@ def _run_call(call: _ToolCall, roots: List[str]) -> None:
                 start = False
             else:
                 call.started = start = True
+                call.started_at = time.monotonic()
+                call.ctx.deadline = call.started_at + call.timeout
         if not start:
             call.release_slot()
             return
+        with _ACTIVE_LOCK:
+            _LIVE_RUNNERS[id(call)] = call
         call.changed.set()
         try:
-            call.result = handle_tool_call(call.tool_name, call.args)
+            with _call_context.bind(call.ctx):
+                call.result = handle_tool_call(call.tool_name, call.args)
+        except _call_context.CallCancelled:
+            call.interrupted = True
         except Exception as exc:
             call.error = f"{type(exc).__name__}: {str(exc)}"
         finally:
             call.release_slot()
     finally:
+        call.holds_write = False
         for lock in reversed(acquired):
-            lock.release()
+            lock.release(mode)
+        with _ACTIVE_LOCK:
+            _LIVE_RUNNERS.pop(id(call), None)
         call.done = True
         call.changed.set()
 
@@ -5901,54 +6036,60 @@ def _supervise_call(call: _ToolCall) -> None:
     result: Optional[dict] = None
     try:
         timeout = _tool_timeout(tool_name, call.args)
+        call.timeout = timeout
         try:
-            roots = _write_lock_roots(tool_name, call.args)
+            call.lock_mode, roots = _lock_plan(tool_name, call.args)
         except Exception:
-            roots = []
+            call.lock_mode, roots = "", []
         runner = threading.Thread(
             target=_run_call, args=(call, roots), name=f"tokensafe-mcp-run-{call.key[:24]}", daemon=True
         )
         runner.start()
 
-        # 1. Queued: behind a write of the same workspace or a full worker pool.
+        # 1. Queued: behind a write (or build/verify) of the same workspace or a full pool.
         deadline = time.monotonic() + _queue_wait_seconds()
         while True:
             call.changed.clear()
             with call.lock:
                 if call.started:
                     break
-                if call.cancelled or time.monotonic() >= deadline:
+                if call.cancelled or call.abandoned or time.monotonic() >= deadline:
                     call.abandoned = True
                     break
             call.changed.wait(max(0.0, min(0.5, deadline - time.monotonic())))
         if call.abandoned:
             if not call.cancelled:
-                reason = (
-                    "another write to this workspace is still running"
-                    if roots else "all MCP worker slots stayed busy"
-                )
+                if call.lock_mode == "write":
+                    reason = "another write, build or verify of this workspace is still running"
+                elif call.lock_mode == "read":
+                    reason = "a write to this workspace is still running"
+                else:
+                    reason = "all MCP worker slots stayed busy"
                 result = _shape_result(tool_name, _fallback_error(
                     tool_name, f"{reason} (queued {_queue_wait_seconds():.1f}s); nothing was run",
                     hint="retry after the running call finishes",
                 ))
             return
 
-        # 2. Running: the tool's own budget starts once it actually runs.
-        deadline = time.monotonic() + timeout
+        # 2. Running: the tool's own budget starts once it actually runs
+        #    (call.ctx.deadline, set by the runner when the handler starts).
         while True:
             call.changed.clear()
             if call.done or call.cancelled:
                 break
-            remaining = deadline - time.monotonic()
+            remaining = (call.ctx.deadline or 0.0) - time.monotonic()
             if remaining <= 0:
                 break
             call.changed.wait(min(0.5, remaining))
         if call.cancelled:
+            call.ctx.cancel("cancelled by the client")
             return
-        if not call.done:
-            # Stop waiting; the handler cannot be killed. A live OUMV runtime is
-            # asked to stop, and the worker slot is handed to the next call (the
-            # workspace write lock stays with the runner until it returns).
+        if not call.done or call.interrupted:
+            # Stop waiting; the handler cannot be killed. It is told to stop at
+            # its next check_cancelled(), a live OUMV runtime is asked to stop,
+            # and the worker slot is handed to the next call (the workspace lock
+            # stays with the runner until it returns).
+            call.ctx.cancel("timeout")
             if call.oumv_request_id:
                 threading.Thread(
                     target=_forward_oumv_cancel, args=(call.oumv_request_id,), daemon=True
@@ -6009,8 +6150,9 @@ def _start_tool_call(msg_id: Any, params: dict) -> None:
 def _cancel_call(request_id: Any) -> bool:
     """Handles `notifications/cancelled`: the call gets no response (MCP spec).
 
-    An in-flight oumv call is also cancelled at the runtime (`oumv/cancel`),
-    forwarded off the read loop. Unknown or already-answered ids are ignored.
+    The handler is told to stop at its next `check_cancelled()`; an in-flight
+    oumv call is also cancelled at the runtime (`oumv/cancel`), forwarded off the
+    read loop. Unknown or already-answered ids are ignored.
     """
     if request_id is None:
         return False
@@ -6019,6 +6161,7 @@ def _cancel_call(request_id: Any) -> bool:
         if call is None or call.finished:
             return False
         call.cancelled = True
+    call.ctx.cancel("cancelled by the client")
     call.changed.set()
     if call.oumv_request_id:
         threading.Thread(target=_forward_oumv_cancel, args=(call.oumv_request_id,), daemon=True).start()
@@ -6030,22 +6173,198 @@ def _in_flight_count() -> int:
         return len(_ACTIVE_CALLS)
 
 
+def _write_in_progress_locked() -> bool:
+    """Caller holds _ACTIVE_LOCK. A write whose bytes may not all be on disk."""
+    if _call_context.write_io_count():
+        return True
+    return any(c.write_pending() for c in _LIVE_RUNNERS.values())
+
+
+def _write_in_progress() -> bool:
+    with _ACTIVE_LOCK:
+        return _write_in_progress_locked()
+
+
+def _write_await_deadline(call: _ToolCall) -> float:
+    """How long EOF waits for a started write: its own timeout plus a margin."""
+    started = call.started_at if call.started_at is not None else time.monotonic()
+    return started + call.timeout + _WRITE_DRAIN_MARGIN_SEC
+
+
 def _drain_calls(grace: float) -> None:
-    """After EOF: let in-flight calls answer for up to `grace` seconds, then close."""
+    """After EOF: finish what must finish, drop what may be dropped, then close.
+
+    - A write that has not started (queued behind a lock or a worker slot) is
+      cancelled with no response: nothing of it ran.
+    - A started write (holding the write side of its workspace lock) is awaited
+      until its bytes are on disk (apply_edits: the write phase, not the verify
+      after it), bounded by its own timeout + _WRITE_DRAIN_MARGIN_SEC. This
+      includes a write whose caller was already answered with a timeout.
+    - Every other call (reads, build/verify, a write already in its verify) gets
+      `grace` seconds; a late result is dropped and the handler told to stop.
+    - The process never exits while an atomic write/rename is in progress.
+    """
     global _SERVER_CLOSED
-    deadline = time.monotonic() + max(0.0, grace)
-    while _in_flight_count() and time.monotonic() < deadline:
+    read_deadline = time.monotonic() + max(0.0, grace)
+    queued_writes: List[_ToolCall] = []
+    with _ACTIVE_LOCK:
+        for call in list(_ACTIVE_CALLS.values()):
+            # Classified from the arguments: the supervisor may not have set
+            # lock_mode yet when EOF follows the request immediately.
+            try:
+                is_write = _is_write_call(call.tool_name, call.args)
+            except Exception:
+                is_write = call.lock_mode == "write"
+            if not is_write:
+                continue
+            with call.lock:
+                if call.started:
+                    continue
+                call.abandoned = True
+            call.finished = True
+            _ACTIVE_CALLS.pop(call.key, None)
+            queued_writes.append(call)
+    for call in queued_writes:
+        call.changed.set()
+
+    while True:
+        now = time.monotonic()
+        with _ACTIVE_LOCK:
+            writes_pending = [
+                c for c in _LIVE_RUNNERS.values() if c.write_pending() and now < _write_await_deadline(c)
+            ]
+            others = [c for c in _ACTIVE_CALLS.values() if not c.write_pending()]
+            if now >= read_deadline and others:
+                # Grace is over: late results of reads (and of a write that is
+                # past its write phase, e.g. in its verify) are dropped.
+                for c in others:
+                    c.finished = True
+                    _ACTIVE_CALLS.pop(c.key, None)
+            if now >= read_deadline:
+                for c in others:
+                    with c.lock:
+                        c.abandoned = True
+                    c.ctx.cancel("server closing")
+                    c.changed.set()
+                others = []
+            answered = not _ACTIVE_CALLS
+        if not writes_pending and (answered or (now >= read_deadline and not others)):
+            break
         time.sleep(0.02)
+
     with _ACTIVE_LOCK:
         _SERVER_CLOSED = True
         pending = list(_ACTIVE_CALLS.values())
         _ACTIVE_CALLS.clear()
     for call in pending:
         # A call still queued never starts; one already running is not killed,
-        # but its late result is never written (the server is closed).
+        # but it is told to stop and its late result is never written.
         with call.lock:
             call.abandoned = True
+        call.ctx.cancel("server closing")
         call.changed.set()
+    # Never let the process end between a temp-file write and its rename.
+    _call_context.wait_write_io_idle(_WRITE_IO_EXIT_WAIT_SEC)
+
+
+# --------------------------------------------------------------------------- #
+# Stuck-handler watchdog. A handler still alive past its timeout plus
+# TOKENSAFE_MCP_HARD_KILL_SEC holds a thread (and maybe a worker slot's worth of
+# CPU) forever. When such threads exist and the server is otherwise idle (no
+# call awaiting an answer, no write in progress) the process exits through the
+# same restart path as an upgrade drain; the host respawns it.
+# --------------------------------------------------------------------------- #
+
+def _hard_kill_seconds() -> float:
+    """0 disables the stuck-handler restart."""
+    return _env_float("TOKENSAFE_MCP_HARD_KILL_SEC", 300.0, 0.0, 86400.0)
+
+
+def _stuck_calls(now: Optional[float] = None) -> List[_ToolCall]:
+    hard = _hard_kill_seconds()
+    if hard <= 0:
+        return []
+    now = time.monotonic() if now is None else now
+    with _ACTIVE_LOCK:
+        return [
+            c for c in _LIVE_RUNNERS.values()
+            if not c.done and c.started_at is not None and now - c.started_at > c.timeout + hard
+        ]
+
+
+def _stuck_restart_due(now: Optional[float] = None) -> List[_ToolCall]:
+    """Stuck handlers, when a restart may take them down now; [] otherwise."""
+    stuck = _stuck_calls(now)
+    if not stuck:
+        return []
+    with _ACTIVE_LOCK:
+        if _ACTIVE_CALLS or _write_in_progress_locked():
+            return []
+    return stuck
+
+
+def _hard_exit(code: int = 0) -> None:
+    """Process exit for a restart (patched in tests)."""
+    os._exit(code)
+
+
+def _exit_for_restart(reason: str, still_due=None) -> bool:
+    """The one restart path (upgrade drain, stuck handler): flush and exit.
+
+    The host respawns the server. Re-checks under the call registry lock that no
+    call arrived and no write is in progress, so a new tools/call can never be
+    registered between the check and the exit. False when the exit was refused.
+    """
+    with _ACTIVE_LOCK:
+        if _ACTIVE_CALLS or _write_in_progress_locked():
+            return False
+        if still_due is not None and not still_due():
+            return False
+        if reason:
+            try:
+                sys.stderr.write(f"tokensafe-mcp: restarting ({reason})\n")
+                sys.stderr.flush()
+            except Exception:
+                pass
+        with _STDOUT_LOCK:
+            try:
+                sys.stdout.flush()
+            except Exception:
+                pass
+            _hard_exit(0)
+    return True
+
+
+def _watchdog_tick(now: Optional[float] = None) -> bool:
+    """One stuck-handler check. True when the restart path was taken."""
+    stuck = _stuck_restart_due(now)
+    if not stuck:
+        return False
+    names = sorted({c.tool_name or "?" for c in stuck})
+    return _exit_for_restart(
+        f"stuck handler past timeout + {_hard_kill_seconds():.0f}s: {', '.join(names)}"
+    )
+
+
+_WATCHDOG_GEN = [0]
+
+
+def _start_stuck_watchdog() -> None:
+    """One watchdog per served session (a newer run_mcp_server retires it)."""
+    _WATCHDOG_GEN[0] += 1
+    gen = _WATCHDOG_GEN[0]
+
+    def _watch() -> None:
+        while _SERVER_ACTIVE and _WATCHDOG_GEN[0] == gen:
+            time.sleep(_env_float("TOKENSAFE_MCP_WATCHDOG_SEC", 5.0, 0.05, 300.0))
+            if not _SERVER_ACTIVE or _WATCHDOG_GEN[0] != gen:
+                return
+            try:
+                _watchdog_tick()
+            except Exception:
+                pass
+
+    threading.Thread(target=_watch, name="tokensafe-mcp-watchdog", daemon=True).start()
 
 
 def _initialize_result(params: dict) -> dict:
@@ -6117,9 +6436,11 @@ def run_mcp_server():
     Protocol methods (initialize, tools/list, ping, roots answers, notifications)
     are answered inline and in order; each tools/call runs concurrently and its
     response may arrive out of order (ids correlate). `notifications/cancelled`
-    suppresses the cancelled call's response. On EOF the loop stops reading and
-    in-flight calls get a short grace period; an armed upgrade still drains only
-    when idle.
+    suppresses the cancelled call's response and tells its handler to stop
+    (call_context.check_cancelled). On EOF the loop stops reading: reads get a
+    short grace period, queued writes are cancelled, started writes are awaited
+    until their bytes are on disk (see _drain_calls); an armed upgrade or a
+    stuck-handler restart drains only when idle and never during a write.
     """
     global _MCP_CLIENT_NAME, _TOOLS_LISTED, _EPOCH_GEN, _DELIVERED_SESSION
     global _LAST_ACTIVITY, _RELOAD_PENDING, _SERVER_ACTIVE, _CLIENT_HAS_ROOTS
@@ -6147,6 +6468,7 @@ def run_mcp_server():
     _SERVER_ACTIVE = True
     if auto_reload:
         _start_reload_watchdog(_reload_idle_seconds())
+    _start_stuck_watchdog()
 
     try:
         while True:

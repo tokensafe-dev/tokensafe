@@ -105,8 +105,9 @@ class TestMissingRunnerIsUnverified(_Workspace):
         self.assertIn("command not found", _verify_runner_missing(["npm", "test"], 127, "sh: vitest: command not found"))
 
     def test_execute_reports_missing_module_as_unverified(self):
-        missing = type("P", (), {"returncode": 1, "stdout": "/usr/bin/python3: No module named pytest\n"})()
-        with patch("tokensafe.batch_editor.subprocess.run", return_value=missing):
+        from tokensafe.proc_run import ProcResult
+        missing = ProcResult("exited", 1, "/usr/bin/python3: No module named pytest\n", "", 0.01, 0)
+        with patch("tokensafe.proc_run.run_cancellable", return_value=missing):
             res = execute_batch_edits(edits=self._edit(), verify="python3 -m pytest -q", cwd=self.ws)
         self.assertTrue(res["success"])
         self.assertIsNone(res["verify"]["passed"])
@@ -114,7 +115,7 @@ class TestMissingRunnerIsUnverified(_Workspace):
         self.assertTrue(res["edits_applied"])
 
     def test_execute_reports_binary_not_on_path_as_unverified(self):
-        with patch("tokensafe.batch_editor.subprocess.run", side_effect=FileNotFoundError("ctest")):
+        with patch("tokensafe.proc_run.run_cancellable", side_effect=FileNotFoundError("ctest")):
             res = execute_batch_edits(edits=self._edit(), verify="ctest", cwd=self.ws)
         self.assertTrue(res["success"])
         self.assertIsNone(res["verify"]["passed"])
