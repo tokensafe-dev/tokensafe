@@ -31,6 +31,7 @@
     "proto/",
     "extensions/",
     "assets/",
+    "!assets/social/**",
     ".codex-plugin/",
     ".claude-plugin/",
     ".mcp.json",
