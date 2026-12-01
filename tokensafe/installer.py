@@ -36,6 +36,15 @@ PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 MCP_SERVER_PATH = os.path.join(PROJECT_ROOT, "tokensafe", "mcp_server.py")
 PYTHON_BIN = sys.executable
 
+# Skills shipped in <package>/skills/ and linked into every agent that gets
+# token-optimizer. A registry entry's skills_path names the token-optimizer link;
+# the other skills land beside it in the same skills directory. oumv-protocol is a
+# copy of oumv/skills/oumv-protocol (scripts/sync_oumv_skill.py keeps them equal).
+BUNDLED_SKILLS = ("token-optimizer", "oumv-protocol")
+# Written into a skill directory the installer had to copy (no symlink support),
+# so uninstall can tell its own copy from a user's directory of the same name.
+SKILL_COPY_MARKER = ".tokensafe-managed"
+
 def _app_data_dir(*parts: str) -> str:
     if sys.platform == "darwin":
         base = os.path.join(HOME, "Library", "Application Support")
@@ -1821,7 +1830,7 @@ WantedBy=default.target
                     if mutated:
                         cls._atomic_write_json(config_file, data)
 
-            cls._remove_path_safely(info.get("skills_path"))
+            cls._remove_skills(info.get("skills_path"))
             cls._remove_path_safely(info.get("extension_path"))
             cls._remove_path_safely(info.get("rules_path"))
             cls._remove_global_rule(os.path.join(HOME, ".cursorrules"))
@@ -1843,7 +1852,7 @@ WantedBy=default.target
                         cls._atomic_write_json(config_file, data)
 
             if "skills_path" in info:
-                cls._remove_path_safely(info["skills_path"])
+                cls._remove_skills(info["skills_path"])
 
             if "rules_path" in info:
                 if info["rules_path"].endswith("Rule_TokenSafe.md"):
@@ -1868,7 +1877,7 @@ WantedBy=default.target
                     pass
 
             if "skills_path" in info:
-                cls._remove_path_safely(info["skills_path"])
+                cls._remove_skills(info["skills_path"])
 
             if "plugin_path" in info:
                 cls._remove_path_safely(info["plugin_path"])
@@ -1897,7 +1906,7 @@ WantedBy=default.target
                 cls._remove_global_rule(info["agents_md_path"])
 
             if "skills_path" in info:
-                cls._remove_path_safely(info["skills_path"])
+                cls._remove_skills(info["skills_path"])
 
             return True, f"Removed MCP, Rule & Skill for Claude Code ({info.get('agents_md_path')})"
 
@@ -1935,7 +1944,7 @@ WantedBy=default.target
                             cls._atomic_write_json(config_file, data)
 
             if "skills_path" in info:
-                cls._remove_path_safely(info["skills_path"])
+                cls._remove_skills(info["skills_path"])
 
             if "plugin_path" in info:
                 cls._remove_path_safely(info["plugin_path"])
@@ -1975,7 +1984,7 @@ WantedBy=default.target
                     cls._atomic_write_json(installed_json, inst_data)
 
             if "skills_path" in info:
-                cls._remove_path_safely(info["skills_path"])
+                cls._remove_skills(info["skills_path"])
 
             if "agents_md_path" in info:
                 cls._remove_global_rule(info["agents_md_path"])
@@ -2156,11 +2165,61 @@ WantedBy=default.target
         except Exception:
             return False
 
+    @staticmethod
+    def _bundled_skill_links(skills_path: str) -> List[Tuple[str, str]]:
+        """(skill name, link path) for every bundled skill. The first skill is
+        linked at skills_path itself, the others beside it."""
+        parent = os.path.dirname(skills_path)
+        return [
+            (name, skills_path if i == 0 else os.path.join(parent, name))
+            for i, name in enumerate(BUNDLED_SKILLS)
+        ]
+
+    @staticmethod
+    def _skill_owned_by_tokensafe(link_path: str, name: str) -> bool:
+        """True when link_path is a skill this installer put there: a symlink to
+        <some tokensafe package>/skills/<name> (this one or an older install,
+        e.g. under another Node version), a dangling symlink, or a marked copy.
+        A user's own directory or a link to another checkout is not ours."""
+        if os.path.islink(link_path):
+            resolved = os.path.realpath(link_path)
+            if not os.path.exists(resolved):
+                return True
+            if os.path.basename(resolved) != name:
+                return False
+            package_root = os.path.dirname(os.path.dirname(resolved))
+            return os.path.isfile(os.path.join(package_root, "tokensafe", "installer.py"))
+        return os.path.isfile(os.path.join(link_path, SKILL_COPY_MARKER))
+
     @classmethod
     def _symlink_skill(cls, target_path: str):
-        """Symlinks the TokenSafe skill into the target agent's skills directory."""
-        skill_src = os.path.join(PROJECT_ROOT, "skills", "token-optimizer")
-        cls._symlink_dir(skill_src, target_path)
+        """Links every bundled skill into the target agent's skills directory.
+
+        token-optimizer is (re)linked at target_path unconditionally, as before.
+        A sibling skill only replaces a missing entry or one this installer owns,
+        so a user's own directory of the same name is left alone."""
+        for i, (name, link_path) in enumerate(cls._bundled_skill_links(target_path)):
+            skill_src = os.path.join(PROJECT_ROOT, "skills", name)
+            if not os.path.isdir(skill_src):
+                continue
+            if i > 0 and os.path.lexists(link_path) and not cls._skill_owned_by_tokensafe(link_path, name):
+                continue
+            cls._symlink_dir(skill_src, link_path)
+            if os.path.isdir(link_path) and not os.path.islink(link_path):
+                try:
+                    with open(os.path.join(link_path, SKILL_COPY_MARKER), "w", encoding="utf-8") as f:
+                        f.write("Copied by the TokenSafe installer; removed by `tokensafe uninstall`.\n")
+                except OSError:
+                    pass
+
+    @classmethod
+    def _remove_skills(cls, skills_path: Optional[str]) -> None:
+        """Removes the bundled skills installed by _symlink_skill(skills_path)."""
+        if not skills_path:
+            return
+        for i, (name, link_path) in enumerate(cls._bundled_skill_links(skills_path)):
+            if i == 0 or cls._skill_owned_by_tokensafe(link_path, name):
+                cls._remove_path_safely(link_path)
 
     @classmethod
     def _global_rule_installed(cls) -> bool:

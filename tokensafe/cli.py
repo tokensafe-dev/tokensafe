@@ -368,9 +368,11 @@ def main(argv: Optional[List[str]] = None):
             print("\n\033[1m\033[36m⚡ TOKENSAFE SAVINGS (canonical) ⚡\033[0m\n")
             print(f"  Data dir:            {report['data_dir']}")
             print(f"  Events / sessions:   {report['total_events']} / {report['sessions']}")
-            print(f"  Saved (live):        {report['saved_tokens_live']:,} tokens")
+            print(f"  Measured saved:      {report['saved_tokens_measured']:,} tokens")
+            print(f"  Estimated (not measured): {report['saved_tokens_estimated']:,} tokens")
+            if report.get("saved_tokens_legacy_unclassified"):
+                print(f"  Legacy (unclassified): {report['saved_tokens_legacy_unclassified']:,} tokens")
             print(f"  Synced to cloud:     {report['pruned_synced_saved_tokens']:,} tokens (subset of live)")
-            print(f"  Cumulative:          {report['cumulative_saved_tokens']:,} tokens")
             if last:
                 print(f"  Last event:          {last.get('event_type')} — {last.get('saved_tokens'):,} tokens at {last.get('timestamp')}")
             print()

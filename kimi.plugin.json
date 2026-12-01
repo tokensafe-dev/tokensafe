@@ -1,6 +1,6 @@
 {
   "name": "tokensafe",
-  "version": "5.0.1",
+  "version": "5.0.2",
   "description": "Your AI agent is smart enough to code all day. Now it actually can. Local runtime firewall & zero-loss context optimizer for AI coding agents.",
   "homepage": "https://tokensafe.dev",
   "license": "Apache-2.0",
@@ -19,7 +19,8 @@
     "iconUrl": "https://tokensafe.dev/ts-logo-black-256.png"
   },
   "skills": [
-    "skills/token-optimizer"
+    "skills/token-optimizer",
+    "skills/oumv-protocol"
   ],
   "mcpServers": {
     "tokensafe": {

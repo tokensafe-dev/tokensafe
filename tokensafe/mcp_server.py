@@ -59,7 +59,7 @@ from tokensafe.session_context import current_root, current_session_id
 
 SERVER_INFO = {
     "name": "tokensafe-mcp",
-    "version": "5.0.1"
+    "version": "5.0.2"
 }
 
 # MCP client attribution: the initialize handshake carries clientInfo, which
@@ -4299,7 +4299,7 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
         tree_output = build_dir_tree(abs_path, max_depth=depth, max_entries=max_entries)
         tree_tokens = count_tokens(tree_output)
         # Estimate equivalent tokens from multiple verbose ls -la calls (at least ~800 tokens)
-        est_orig_tokens = max(800, tree_tokens * 6)
+        est_orig_tokens = tree_tokens * 6  # counterfactual multiplier, labelled estimated; no constant floor
         tracker.record_event(
             session_id=_mcp_session_id(),
             event_type="DIR_LIST",

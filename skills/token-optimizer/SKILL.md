@@ -81,7 +81,7 @@ Quick reference:
 - `tokensafe:apply_edits(edits=[...], verify="...")`
 - `tokensafe:repo_map(view="graph"|"api"|"tree", project_path=".")`
 - `tokensafe:session_context(action="budget"|"compact"|"prune"|"mistakes"|"metrics", ...)`
-- `tokensafe:oumv(action="status"|"observe"|"understand"|"verify"|"mutate"|"graph", ...)`
+- `tokensafe:oumv(action="status"|"brief"|"observe"|"understand"|"index"|"graph"|"mutate"|"preview"|"verify"|"build"|"cancel", ...)` (full protocol: the `oumv-protocol` skill)
 - `tokensafe:run_helper(action="sanitize"|"guard"|"diff"|"deps"|"web"|"expand"|"image"|"compress"|"dict", ...)`
 
 ---
@@ -143,7 +143,7 @@ TokenSafe integrates the **Universal Agent-Runtime Protocol (UARP / OUMV)** to i
 4. **SANDBOXED ACTION VERIFICATION (`oumv(action="verify")`)**:
    - Sub-millisecond to low-millisecond local action verification inside transactional sandbox.
    - **For backend endpoints**: call `tokensafe:oumv(action="verify", target="POST /api/products", payload={...})` — executes in-memory with automatic DB rollback (`rolledBack: true`).
-   - **For frontend UI**: call `tokensafe:oumv(action="verify", target="cart", verify_action="addItem", payload={...})` — executes synthetic events/store actions in memory without browser automation.
+   - **For frontend UI**: call `tokensafe:oumv(action="verify", target="cart", verify_action="invoke"|"click"|"submit", payload={...})` (`verify_action` is the action kind; the store action/handler name goes in `target`/`payload`) — executes synthetic events/store actions in memory without browser automation.
 
 5. **OPTIMISTIC CONCURRENCY MUTATIONS (`oumv(action="mutate")`)**:
    - Submits surgical edits verified against `expectedVersion` with built-in Babel AST TSX/JSX syntax guards and security leak prevention.

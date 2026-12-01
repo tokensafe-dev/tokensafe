@@ -17,7 +17,7 @@ Both labels appear in every surface that aggregates savings:
 - the cloud dashboard (`metrics.saved_tokens_measured` / `metrics.saved_tokens_estimated`)
 - the public landing stats (`saved_tokens_measured` / `saved_tokens_estimated` in `/api/public/stats`)
 
-**`total_saved_tokens` is always the sum of both.** When in doubt, quote the `measured` number.
+**Reports lead with the `measured` number.** Estimated (counterfactual) savings, and legacy rollup mass that predates the split (see rule 3), are shown on their own labelled lines and are never summed into the headline or its USD value. `total_saved_tokens` (all bases summed) survives only as an API field for compatibility; quote `total_saved_tokens_measured`.
 
 ## Event types
 
@@ -26,12 +26,13 @@ Both labels appear in every surface that aggregates savings:
 | `TOOL_READ` | measured | Full file content vs. the sliced window the model received |
 | `COMMAND_FILTER` | estimated | The command is *rewritten before execution*; "original" is a heuristic estimate of the verbose output the original command would have printed (lockfile dumps, unbounded logs) |
 | `GRAPH_SKELETON` / `AST_SKELETON` | measured | Full source vs. the folded skeleton the model received |
-| `SCOPED_SEARCH` | measured | What a raw recursive search would have returned vs. the ranked matches |
-| `DIR_LIST` | measured | Verbose `ls -la`-style listing vs. the pruned tree |
+| `SCOPED_SEARCH` | estimated | What a raw recursive search would have returned vs. the ranked matches (the raw search never ran) |
+| `DIR_LIST` | estimated | Verbose `ls -la`-style listing vs. the pruned tree (the verbose listing never ran) |
 | `CONTEXT_GOVERNOR` | measured | Unmanaged context mass vs. governor-trimmed mass actually submitted (tail-only in epoch mode; cascading in explicit-ceiling mode) |
 | `EPOCH_ROLLOVER` | measured | Context mass before vs. after atomic epoch consolidation at 80% of model window |
-| `OUTPUT_GUARD` | measured | Write content the model produced and would have committed wholesale; the blocked bytes are real, generated output |
-| `GUARD_*`, `SECRET_GUARD` | estimated | Blocked commands/reads never run, so their "would-have-entered-context" mass is a heuristic (constant floor or `len/4`), not metered I/O |
+| `OUTPUT_GUARD` | estimated | Write content the model would have committed wholesale vs. the steered Edit; the alternative is a counterfactual |
+| `STALE_EDIT_ASK` | estimated | Re-read mass of a file changed on disk, `bytes/4` of the file (the re-read never ran) |
+| `GUARD_*`, `SECRET_GUARD` | estimated | Blocked commands/reads never run, so their "would-have-entered-context" mass is a heuristic, not metered I/O. `GUARD_JUNK_READ` uses `bytes/4` of the blocked file capped at 25k tokens (one host Read), else a 4,000-token floor; command guards use `max(50, len(cmd)/4)`. `details.estimate_basis` names which. |
 | `LOOP_GUARD` | estimated | Identical repeat call is paused; its duplicate output mass is a fixed 5,000-token estimate |
 | `GRAPH_TOPOLOGY` | estimated | A hypothetical full-file crawl the graph made unnecessary |
 | `HISTORY_FOLD` | estimated | The folded digest is **injected** as a system message; the raw history physically remains in the context window, so the event records the injected digest mass with **zero** savings (`history_tokens` in details is the history it summarizes). |
@@ -42,8 +43,8 @@ Both labels appear in every surface that aggregates savings:
 
 1. **No synthetic fallback numbers.** If a live value (e.g. npm weekly downloads) is unavailable, the API returns `null` and the UI renders `—` — never a plausible-looking constant. Zero is a value; a fabricated number is a lie.
 2. **Injection ≠ replacement.** An optimization only graduates from `estimated` to `measured` when the compact form *replaces* the original bytes in what the model actually sees.
-3. **Lifetime rollups are conservative.** `lifetime_aggregates` (local) and `ROLLUP_LIFETIME` (cloud) carry pruned event mass of mixed provenance and are always labelled `estimated`.
-4. **USD figures are derived**, not billed: `saved_tokens × $3.00 / 1M` (Claude Sonnet baseline). They approximate developer cost avoided, not an invoice.
+3. **Lifetime rollups keep the split.** Since metrics schema v7, pruning rolls events into `lifetime_aggregates.measured_*` / `estimated_*` columns. Rollup mass from before v7 has no trustworthy split and is reported as **legacy (unclassified)**, never as measured. `ROLLUP_LIFETIME` (cloud) is always labelled `estimated`.
+4. **USD figures are derived**, not billed: `saved_tokens × $3.00 / 1M` (Claude Sonnet baseline), shown per basis (the headline uses measured tokens only). They approximate developer cost avoided, not an invoice.
 5. **Benchmarks are labelled.** See `BENCHMARK_REPORT.md`: sections are explicitly `MEASURED` (deterministic tool I/O deltas on real files) or `SIMULATED` (modeled agent behavior). We never present a simulated number as a measured one.
 
 ## Data flow

@@ -127,7 +127,19 @@ class TestMetricsTracker(unittest.TestCase):
 
     def test_weekly_saved_empty_db(self):
         weekly = self.tracker.get_weekly_saved()
-        self.assertEqual(weekly, {"events": 0, "saved_tokens": 0, "usd_saved": 0.0})
+        self.assertEqual(weekly, {
+            "events": 0, "saved_tokens": 0, "usd_saved": 0.0,
+            "events_estimated": 0, "saved_tokens_estimated": 0, "usd_saved_estimated": 0.0,
+        })
+
+    def test_weekly_saved_headline_is_measured_only(self):
+        self.tracker.record_event("w", "TOOL_READ", 300, 100)        # +200 measured
+        self.tracker.record_event("w", "GUARD_JUNK_READ", 4000, 0)   # +4000 estimated
+        weekly = self.tracker.get_weekly_saved()
+        self.assertEqual(weekly["saved_tokens"], 200)
+        self.assertEqual(weekly["events"], 1)
+        self.assertEqual(weekly["saved_tokens_estimated"], 4000)
+        self.assertEqual(weekly["events_estimated"], 1)
 
     def test_vacuum(self):
         self.tracker.record_event("s1", "PROMPT", 100, 40)

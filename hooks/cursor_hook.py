@@ -74,7 +74,7 @@ def handle(event: str, payload: dict) -> dict:
 
     if event == "beforeReadFile":
         file_path = str(payload.get("file_path") or "")
-        verdict = guard_read(file_path, AGENT, session_id, transcript_path=str(payload.get("transcript_path") or ""))
+        verdict = guard_read(file_path, AGENT, session_id, transcript_path=str(payload.get("transcript_path") or ""), cwd=cwd)
         if verdict["decision"] == "deny":
             return {"permission": "deny", "user_message": verdict["reason"]}
         return {"permission": "allow"}

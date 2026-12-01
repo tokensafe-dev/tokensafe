@@ -14,7 +14,7 @@ BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
-from tokensafe.metrics import MetricsTracker
+from tokensafe.metrics import MetricsTracker, USD_PER_TOKEN, source_basis
 from tokensafe.license_manager import LicenseManager
 try:
     from tokensafe.version_checker import VersionChecker
@@ -61,6 +61,44 @@ EVENT_NAMES = {
     "CACHE_OBS": "Cache Stability (proxy)"
 }
 
+USD_RATE_LABEL = f"${USD_PER_TOKEN * 1_000_000:.2f}/M"
+
+
+def honest_totals(summary: Dict[str, Any]) -> Dict[str, Any]:
+    """Measured / estimated / legacy split of a get_summary() result.
+
+    Every report leads with the measured figure; estimated (counterfactual)
+    and legacy-unclassified mass are shown on their own labelled lines and
+    are never summed into the headline.
+    """
+    measured = int(summary.get("total_saved_tokens_measured", 0) or 0)
+    estimated = int(summary.get("total_saved_tokens_estimated", 0) or 0)
+    legacy = int(summary.get("total_saved_tokens_legacy", 0) or 0)
+    m_orig = int(summary.get("total_original_tokens_measured", 0) or 0)
+    return {
+        "measured": measured,
+        "estimated": estimated,
+        "legacy": legacy,
+        "measured_orig": m_orig,
+        "measured_opt": max(0, m_orig - measured),
+        "measured_pct": float(summary.get("measured_reduction_pct", 0.0) or 0.0),
+        "usd_measured": float(summary.get("total_usd_saved_measured", 0.0) or 0.0),
+        "usd_estimated": float(summary.get("total_usd_saved_estimated", 0.0) or 0.0),
+        "usd_legacy": float(summary.get("total_usd_saved_legacy", 0.0) or 0.0),
+    }
+
+
+def basis_label(source: str, data: Dict[str, Any]) -> str:
+    """Per-row honesty marker for the source breakdown."""
+    basis = source_basis(source, data)
+    if basis == "mixed":
+        saved = int(data.get("saved", 0) or 0)
+        est = int(data.get("estimated_saved", 0) or 0)
+        share = round(est / saved * 100.0) if saved else 0
+        return f"mixed ({share}% est.)"
+    return basis
+
+
 class Dashboard:
     """Generates visual terminal, markdown, and interactive HTML dashboards."""
 
@@ -72,9 +110,7 @@ class Dashboard:
         summary = self.tracker.get_summary()
         recent = self.tracker.get_recent_events(limit=6)
 
-        total_saved = summary["total_saved_tokens"]
-        pct = summary["overall_reduction_pct"]
-        usd = summary["total_usd_saved"]
+        ht = honest_totals(summary)
         orig = summary["total_original_tokens"]
         opt = summary["total_optimized_tokens"]
         events_count = summary["total_events"]
@@ -112,11 +148,18 @@ class Dashboard:
             out.append(f"  {BOLD}Subscription Tier:{RESET}   {GREEN}{BOLD}{tier_upper} (Unlimited){RESET}{email_info}")
         out.append("")
 
-        out.append(f"  {BOLD}Total Tokens Saved:{RESET}  {GREEN}{BOLD}{total_saved:,}{RESET} tokens")
-        out.append(f"  {BOLD}Efficiency Gain:{RESET}     {YELLOW}{BOLD}{render_bar(pct)}{RESET}")
-        out.append(f"  {BOLD}Estimated Savings:{RESET}   {GREEN}≈${usd:.4f} USD{RESET} {DIM}(derived: tokens × $3.0/M Claude Sonnet baseline — approximation, not a bill){RESET}")
+        out.append(f"  {BOLD}Measured Tokens Saved:{RESET} {GREEN}{BOLD}{ht['measured']:,}{RESET} tokens {DIM}(metered I/O reduction){RESET}")
+        out.append(f"  {BOLD}Measured Reduction:{RESET}  {YELLOW}{BOLD}{render_bar(ht['measured_pct'])}{RESET} {DIM}({ht['measured_orig']:,} raw ➔ {ht['measured_opt']:,}){RESET}")
+        out.append(f"  {BOLD}Measured Value:{RESET}      {GREEN}≈${ht['usd_measured']:.2f} USD{RESET} {DIM}(measured tokens × {USD_RATE_LABEL} baseline — approximation, not a bill){RESET}")
+        out.append(f"  {BOLD}Estimated (not measured):{RESET} {ht['estimated']:,} tokens ≈${ht['usd_estimated']:.2f} {DIM}(counterfactual: blocked/redirected calls, injected folds — not added to the measured total){RESET}")
+        if ht["legacy"]:
+            out.append(f"  {BOLD}Legacy (unclassified):{RESET} {ht['legacy']:,} tokens ≈${ht['usd_legacy']:.2f} {DIM}(rolled up before the measured/estimated split was tracked — not counted as measured){RESET}")
         weekly = self.tracker.get_weekly_saved()
-        out.append(f"  {BOLD}This Week:{RESET}          {GREEN}{BOLD}{weekly['saved_tokens']:,}{RESET} tokens saved across {weekly['events']:,} events (≈${weekly['usd_saved']:.2f})")
+        out.append(
+            f"  {BOLD}This Week:{RESET}          {GREEN}{BOLD}{weekly['saved_tokens']:,}{RESET} measured tokens saved across "
+            f"{weekly['events']:,} events (≈${weekly['usd_saved']:.2f})"
+            f" {DIM}+{weekly.get('saved_tokens_estimated', 0):,} estimated{RESET}"
+        )
 
         # Per-agent breakdown (honest Cumulative Total across ALL agents)
         by_agent = summary.get("by_agent") or {}
@@ -129,7 +172,7 @@ class Dashboard:
                     f"≈${stats['est_usd_saved']:.2f}"
                 )
             out.append("")
-        out.append(f"  {BOLD}Context Traffic:{RESET}     {orig:,} raw ➔ {opt:,} optimized ({events_count} events)\n")
+        out.append(f"  {BOLD}Context Traffic:{RESET}     {orig:,} raw ➔ {opt:,} optimized ({events_count} events, all bases incl. estimated)\n")
 
         # Egress economy (v3.0.0): output tokens cost ~4x input — surfaced apart
         breakdown_early = summary.get("breakdown", {})
@@ -185,7 +228,10 @@ class Dashboard:
                 if source == "CACHE_OBS":
                     continue  # zero-savings observability event — has its own panel above
                 s_name = EVENT_NAMES.get(source, source)
-                out.append(f"  • {BOLD}{s_name:<32}{RESET} : {GREEN}{data['saved']:,} tokens saved{RESET} ({data['count']} events)")
+                out.append(
+                    f"  • {BOLD}{s_name:<32}{RESET} : {GREEN}{data['saved']:,} tokens saved{RESET} "
+                    f"({data['count']} events) {DIM}[{basis_label(source, data)}]{RESET}"
+                )
             out.append("")
 
         # Recent events log
@@ -223,9 +269,7 @@ class Dashboard:
         summary = self.tracker.get_summary()
         recent = self.tracker.get_recent_events(limit=10)
 
-        total_saved = summary["total_saved_tokens"]
-        pct = summary["overall_reduction_pct"]
-        usd = summary["total_usd_saved"]
+        ht = honest_totals(summary)
         orig = summary["total_original_tokens"]
         opt = summary["total_optimized_tokens"]
 
@@ -238,13 +282,30 @@ class Dashboard:
             m_limit = int(quota.get("monthly_limit") or (50_000 if quota.get("tier") == "guest" else 500_000))
             status_tag = "QUOTA REACHED — Optimizers paused" if quota.get("is_quota_exceeded") else "Active"
             md.append(f"> **Plan:** {plan_name} (`{m_saved:,} / {m_limit:,}` measured tokens/mo · **{status_tag}**)\n")
-        md.append(f"> **Cumulative Resource Efficiency:** **{pct:.1f}% Reduction** across {summary['total_events']} events.\n")
+        md.append(
+            f"> **Measured savings:** **{ht['measured']:,} tokens** "
+            f"({ht['measured_pct']:.1f}% reduction of metered I/O). "
+            f"Estimated and legacy figures below are reported separately and are NOT part of this total.\n"
+        )
         md.append("| Metric | Value |")
         md.append("| :--- | :--- |")
-        md.append(f"| **Total Tokens Saved** | **{total_saved:,} tokens** |")
-        md.append(f"| **Context Ratio** | {orig:,} raw ➔ {opt:,} optimized |")
-        md.append(f"| **Net Efficiency Gain** | `{render_bar(pct)}` |")
-        md.append(f"| **Estimated Value Saved** | **≈${usd:.4f} USD** (derived approximation) |\n")
+        md.append(f"| **Measured Tokens Saved** | **{ht['measured']:,} tokens** (metered I/O reduction) |")
+        md.append(f"| **Measured Context Ratio** | {ht['measured_orig']:,} raw ➔ {ht['measured_opt']:,} optimized |")
+        md.append(f"| **Measured Reduction** | `{render_bar(ht['measured_pct'])}` |")
+        md.append(
+            f"| **Measured Value** | **≈${ht['usd_measured']:.2f} USD** "
+            f"(measured tokens × {USD_RATE_LABEL} baseline; approximation, not a bill) |"
+        )
+        md.append(
+            f"| Estimated savings (counterfactual, not measured) | {ht['estimated']:,} tokens ≈${ht['usd_estimated']:.2f} "
+            f"— guessed size of blocked/redirected calls and injected folds |"
+        )
+        if ht["legacy"]:
+            md.append(
+                f"| Legacy rollup (unclassified) | {ht['legacy']:,} tokens ≈${ht['usd_legacy']:.2f} "
+                f"— history rolled up before measured/estimated were tracked separately; not counted as measured |"
+            )
+        md.append(f"| Context traffic (all bases) | {orig:,} raw ➔ {opt:,} across {summary['total_events']:,} events |\n")
 
         try:
             usage = self.tracker.get_usage_summary()
@@ -259,14 +320,14 @@ class Dashboard:
             md.append(f"| **Output / tool call** | {usage['output_per_tool_call']} |")
             md.append(f"| **Reasoning share** | {usage['reasoning_share_pct']}% |")
 
-        md.append("### Source Breakdown\n")
-        md.append("| Pipeline Stage | Events | Tokens Saved |")
-        md.append("| :--- | :--- | :--- |")
+        md.append("\n### Source Breakdown\n")
+        md.append("| Pipeline Stage | Basis | Events | Tokens Saved |")
+        md.append("| :--- | :--- | :--- | :--- |")
         for source, data in summary.get("breakdown", {}).items():
             if source == "CACHE_OBS":
                 continue  # zero-savings observability event — has its own panel below
             s_name = EVENT_NAMES.get(source, source)
-            md.append(f"| **{s_name}** | {data['count']} | `{data['saved']:,}` |")
+            md.append(f"| **{s_name}** | {basis_label(source, data)} | {data['count']} | `{data['saved']:,}` |")
 
         try:
             cache_obs = self.tracker.get_cache_obs()
@@ -284,14 +345,15 @@ class Dashboard:
             md.append(f"| Mutated (folded) | {mut_c.get('n', 0)} | {f'{mut_pct:.1f}%' if mut_pct is not None else '—'} |")
 
         md.append("\n### Recent Optimization Events\n")
-        md.append("| Timestamp | Event Type | Scope | Tokens Before ➔ After | Saved |")
-        md.append("| :--- | :--- | :--- | :--- | :--- |")
+        md.append("| Timestamp | Event Type | Basis | Scope | Tokens Before ➔ After | Saved |")
+        md.append("| :--- | :--- | :--- | :--- | :--- | :--- |")
         for ev in recent:
             t_str = ev["timestamp"].split("T")[1][:8] if "T" in ev["timestamp"] else ev["timestamp"]
             raw_details = ev.get("details")
             details = raw_details if isinstance(raw_details, dict) else {}
             scope = details.get("target_file") or details.get("action") or "General"
-            md.append(f"| `{t_str}` | `{ev['event_type']}` | `{scope}` | {ev['original_tokens']} ➔ {ev['optimized_tokens']} | **+{ev['saved_tokens']:,} (-{ev['reduction_pct']}%)** |")
+            basis = ev.get("measurement") or "measured"
+            md.append(f"| `{t_str}` | `{ev['event_type']}` | {basis} | `{scope}` | {ev['original_tokens']} ➔ {ev['optimized_tokens']} | **+{ev['saved_tokens']:,} (-{ev['reduction_pct']}%)** |")
 
         return "\n".join(md)
 
@@ -300,12 +362,10 @@ class Dashboard:
         summary = self.tracker.get_summary()
         recent = self.tracker.get_recent_events(limit=15)
 
-        total_saved = summary["total_saved_tokens"]
-        pct = summary["overall_reduction_pct"]
-        usd = summary["total_usd_saved"]
+        ht = honest_totals(summary)
+        total_saved = summary["total_saved_tokens"]  # share denominator only, never shown as a headline
         orig = summary["total_original_tokens"]
         opt = summary["total_optimized_tokens"]
-        events_count = summary["total_events"]
 
         breakdown_rows = ""
         for source, data in summary.get("breakdown", {}).items():
@@ -323,7 +383,7 @@ class Dashboard:
                 <div class="progress-fill" style="width: {s_pct}%;"></div>
               </div>
               <div class="source-footer">
-                <span>{data['count']} events</span>
+                <span>{data['count']} events · {html_lib.escape(basis_label(source, data))}</span>
                 <span>{s_pct}% of total savings</span>
               </div>
             </div>
@@ -441,19 +501,27 @@ class Dashboard:
 
     <div class="stats-grid">
       <div class="stat-card">
-        <div class="stat-label">Total Tokens Saved</div>
-        <div id="val-total-saved" class="stat-value highlight">{total_saved:,}</div>
+        <div class="stat-label">Measured Tokens Saved</div>
+        <div id="val-total-saved" class="stat-value highlight">{ht['measured']:,}</div>
       </div>
       <div class="stat-card">
-        <div class="stat-label">Net Efficiency Gain</div>
-        <div id="val-efficiency-gain" class="stat-value">{pct:.1f}%</div>
+        <div class="stat-label">Measured Reduction</div>
+        <div id="val-efficiency-gain" class="stat-value">{ht['measured_pct']:.1f}%</div>
       </div>
       <div class="stat-card">
-        <div class="stat-label">Estimated Value Saved</div>
-        <div id="val-usd-saved" class="stat-value highlight">${usd:.4f}</div>
+        <div class="stat-label">Measured Value (≈{USD_RATE_LABEL})</div>
+        <div id="val-usd-saved" class="stat-value highlight">≈${ht['usd_measured']:.2f}</div>
       </div>
       <div class="stat-card">
-        <div class="stat-label">Context Traffic</div>
+        <div class="stat-label">Estimated (not measured)</div>
+        <div id="val-estimated" class="stat-value" style="font-size: 20px; line-height: 38px;">{ht['estimated']:,}</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">Legacy (unclassified)</div>
+        <div id="val-legacy" class="stat-value" style="font-size: 20px; line-height: 38px;">{ht['legacy']:,}</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">Context Traffic (all bases)</div>
         <div id="val-traffic" class="stat-value" style="font-size: 20px; line-height: 38px;">{orig:,} ➔ {opt:,}</div>
       </div>
     </div>
@@ -495,17 +563,25 @@ class Dashboard:
       const applyStats = (e) => {{
         try {{
           const data = JSON.parse(e.data);
-          if (data.total_saved_tokens !== undefined) {{
+          if (data.total_saved_tokens_measured !== undefined) {{
             const el = document.getElementById('val-total-saved');
-            if (el) el.innerText = Number(data.total_saved_tokens).toLocaleString();
+            if (el) el.innerText = Number(data.total_saved_tokens_measured).toLocaleString();
           }}
-          if (data.overall_reduction_pct !== undefined) {{
+          if (data.measured_reduction_pct !== undefined) {{
             const el = document.getElementById('val-efficiency-gain');
-            if (el) el.innerText = data.overall_reduction_pct.toFixed(1) + '%';
+            if (el) el.innerText = data.measured_reduction_pct.toFixed(1) + '%';
           }}
-          if (data.total_usd_saved !== undefined) {{
+          if (data.total_usd_saved_measured !== undefined) {{
             const el = document.getElementById('val-usd-saved');
-            if (el) el.innerText = '≈$' + data.total_usd_saved.toFixed(4);
+            if (el) el.innerText = '≈$' + data.total_usd_saved_measured.toFixed(2);
+          }}
+          if (data.total_saved_tokens_estimated !== undefined) {{
+            const el = document.getElementById('val-estimated');
+            if (el) el.innerText = Number(data.total_saved_tokens_estimated).toLocaleString();
+          }}
+          if (data.total_saved_tokens_legacy !== undefined) {{
+            const el = document.getElementById('val-legacy');
+            if (el) el.innerText = Number(data.total_saved_tokens_legacy).toLocaleString();
           }}
           if (data.total_original_tokens !== undefined && data.total_optimized_tokens !== undefined) {{
             const el = document.getElementById('val-traffic');

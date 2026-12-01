@@ -62,6 +62,7 @@ def build_savings_report(tracker: Optional[MetricsTracker] = None) -> Dict[str, 
             "saved_tokens": int(event.get("saved_tokens") or 0),
             "original_tokens": int(event.get("original_tokens") or 0),
             "optimized_tokens": int(event.get("optimized_tokens") or 0),
+            "measurement": event.get("measurement") or "measured",
         }
 
     return {
@@ -73,15 +74,22 @@ def build_savings_report(tracker: Optional[MetricsTracker] = None) -> Dict[str, 
         "saved_tokens_live": live_saved,
         "saved_tokens_measured": int(summary.get("total_saved_tokens_measured", 0)),
         "saved_tokens_estimated": int(summary.get("total_saved_tokens_estimated", 0)),
+        "saved_tokens_legacy_unclassified": int(summary.get("total_saved_tokens_legacy", 0)),
         "saved_tokens_basis": summary.get("total_saved_tokens_basis", "estimated"),
         "pruned_synced_saved_tokens": pruned["saved_tokens"],
         "cumulative_saved_tokens": cumulative,
         "usd_saved_approx": summary.get("total_usd_saved", 0.0),
+        "usd_saved_measured_approx": summary.get("total_usd_saved_measured", 0.0),
+        "usd_saved_estimated_approx": summary.get("total_usd_saved_estimated", 0.0),
         "reduction_pct": summary.get("overall_reduction_pct", 0.0),
+        "measured_reduction_pct": summary.get("measured_reduction_pct", 0.0),
         "last_event": last_event,
         "note": (
-            "cumulative = live events incl. locally pruned rollups; pruned_synced_* "
-            "is the already-synced subset, not additive; "
+            "quote saved_tokens_measured as the savings figure; "
+            "saved_tokens_estimated is counterfactual and saved_tokens_legacy_unclassified "
+            "is pre-split rollup mass, both reported apart, never added to the measured figure; "
+            "cumulative = measured + estimated + legacy (all sources) incl. locally pruned rollups; "
+            "pruned_synced_* is the already-synced subset, not additive; "
             "per-turn delta must be read from last_event, never guessed"
         ),
     }

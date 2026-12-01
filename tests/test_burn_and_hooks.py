@@ -454,7 +454,9 @@ class TestMultiAgentBurnMonitor(unittest.TestCase):
         for mod in (claude_code_hook, zcode_hook, kimi_hook):
             out = mod.handle("SessionStart", {"session_id": "s_cum"})
             ctx = out["hookSpecificOutput"]["additionalContext"]
-            self.assertIn("[TokenSafe Cumulative: 18.0K tokens saved", ctx)
+            # SCOPED_SEARCH is a counterfactual: the banner leads with the
+            # measured figure and names the estimated mass apart.
+            self.assertIn("[TokenSafe Cumulative: 0 measured tokens saved (+18.0K estimated, not measured)", ctx)
             self.assertIn("| 1 step]", ctx)
             self.assertNotIn("$", ctx)
 
@@ -466,7 +468,7 @@ class TestMultiAgentBurnMonitor(unittest.TestCase):
             session_start.main()
         ag_data = json.loads(out_ag.getvalue())
         ag_text = ag_data["injectSteps"][0]["systemMessage"]["systemMessage"]
-        self.assertIn("[TokenSafe Cumulative: 18.0K tokens saved", ag_text)
+        self.assertIn("[TokenSafe Cumulative: 0 measured tokens saved (+18.0K estimated, not measured)", ag_text)
         self.assertIn("| 1 step]", ag_text)
         self.assertNotIn("$", ag_text)
 

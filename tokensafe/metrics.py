@@ -46,7 +46,34 @@ ESTIMATED_EVENT_TYPES = frozenset({
     "GUARD_JUNK_READ",
     "GUARD_INFINITE",
     "GUARD_RAW_CODE_SEARCH",
+    # Re-read mass of a stale file is a bytes/4 guess of a read that never ran.
+    "STALE_EDIT_ASK",
 })
+
+# PRAGMA user_version this module migrates to. v7 split the lifetime rollup
+# into measured / estimated columns; mass rolled up before v7 has no reliable
+# split and is reported as "legacy unclassified", never as measured.
+SCHEMA_VERSION = 7
+
+# Lifetime rollup split columns (user_version 7). Pre-v7 rollup mass is
+# total_* minus these, i.e. legacy.
+_LIFETIME_SPLIT_COLUMNS = (
+    ("measured_original_tokens", "INTEGER NOT NULL DEFAULT 0"),
+    ("measured_saved_tokens", "INTEGER NOT NULL DEFAULT 0"),
+    ("measured_usd_saved", "REAL NOT NULL DEFAULT 0.0"),
+    ("estimated_original_tokens", "INTEGER NOT NULL DEFAULT 0"),
+    ("estimated_saved_tokens", "INTEGER NOT NULL DEFAULT 0"),
+    ("estimated_usd_saved", "REAL NOT NULL DEFAULT 0.0"),
+)
+
+# v7 relabel: every GUARD_* event is a counterfactual (blocked payloads never
+# reach the model) and STALE_EDIT_ASK is a bytes/4 guess; rows recorded before
+# those rules existed carried the old 'measured' default.
+_V7_RELABEL_SQL = (
+    "UPDATE events SET measurement = 'estimated' "
+    "WHERE measurement = 'measured' AND "
+    "(event_type LIKE 'GUARD\\_%' ESCAPE '\\' OR event_type = 'STALE_EDIT_ASK');"
+)
 
 def resolve_measurement(event_type: str, explicit: Optional[str] = None) -> str:
     """Resolves the measurement label for an event: explicit override wins,
@@ -58,6 +85,27 @@ def resolve_measurement(event_type: str, explicit: Optional[str] = None) -> str:
     if event_type.startswith("GUARD_"):
         return "estimated"
     return "estimated" if event_type in ESTIMATED_EVENT_TYPES else "measured"
+
+
+def source_basis(event_type: str, data: Dict[str, Any]) -> str:
+    """Honesty marker for one breakdown row: 'measured', 'estimated' or 'mixed'.
+
+    `data` is a breakdown entry ({saved, estimated_saved}). GUARD_* rows are
+    always estimated (any 'measured' share there is a pre-relabel legacy label);
+    otherwise the recorded split decides, falling back to the type's rule.
+    """
+    rule = resolve_measurement(event_type)
+    if event_type.startswith("GUARD_"):
+        return "estimated"
+    saved = int((data or {}).get("saved", 0) or 0)
+    est = int((data or {}).get("estimated_saved", 0) or 0)
+    if saved <= 0:
+        return rule
+    if est >= saved:
+        return "estimated"
+    if est == 0:
+        return rule
+    return "mixed"
 
 _METRICS_INIT_LOCK = threading.Lock()
 _INITIALIZED_METRICS_DBS: set = set()
@@ -273,6 +321,20 @@ class MetricsTracker:
             except sqlite3.OperationalError:
                 pass
 
+    @staticmethod
+    def _ensure_lifetime_split_columns(cursor) -> None:
+        """Adds the user_version 7 measured/estimated rollup columns.
+
+        Idempotent: a duplicate column (or a legacy DB without the table)
+        raises OperationalError, swallowed per statement. Defaults are 0, so a
+        migrated database keeps its pre-v7 totals as legacy unclassified.
+        """
+        for column, decl in _LIFETIME_SPLIT_COLUMNS:
+            try:
+                cursor.execute(f"ALTER TABLE lifetime_aggregates ADD COLUMN {column} {decl};")
+            except sqlite3.OperationalError:
+                pass
+
     def _init_db(self):
         with _METRICS_INIT_LOCK:
             if self.db_path in _INITIALIZED_METRICS_DBS and os.path.exists(self.db_path) and os.path.getsize(self.db_path) > 0:
@@ -284,7 +346,7 @@ class MetricsTracker:
                     user_ver = int(uv_row[0]) if uv_row else 0
                 except Exception:
                     user_ver = 0
-                if user_ver >= 6:
+                if user_ver >= SCHEMA_VERSION:
                     _INITIALIZED_METRICS_DBS.add(self.db_path)
                     return
                 if user_ver >= 2:
@@ -329,8 +391,14 @@ class MetricsTracker:
                         # session's peak prompt, its host compactions and the
                         # uncached reads are what a long session is billed for.
                         self._ensure_usage_context_columns(cursor)
+                        # user_version 7: measured/estimated lifetime split.
+                        # New columns start at 0, so all pre-v7 rollup mass
+                        # reads as legacy unclassified (total minus split).
+                        self._ensure_lifetime_split_columns(cursor)
+                        if user_ver < 7:
+                            cursor.execute(_V7_RELABEL_SQL)
                         try:
-                            cursor.execute("PRAGMA user_version = 6;")
+                            cursor.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
                         except sqlite3.Error:
                             pass
                         _INITIALIZED_METRICS_DBS.add(self.db_path)
@@ -383,6 +451,7 @@ class MetricsTracker:
                     "'GUARD_SECRET', 'GUARD_DESTRUCTIVE', 'GUARD_TLS_VERIFY_BYPASS', "
                     "'GUARD_JUNK_READ', 'GUARD_INFINITE', 'GUARD_RAW_CODE_SEARCH');"
                 )
+                cursor.execute(_V7_RELABEL_SQL)
                 cursor.execute("""
                     CREATE TABLE IF NOT EXISTS lifetime_aggregates (
                         id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -394,9 +463,16 @@ class MetricsTracker:
                         breakdown TEXT DEFAULT '{}',
                         pruned_synced_orig_tokens INTEGER NOT NULL DEFAULT 0,
                         pruned_synced_saved_tokens INTEGER NOT NULL DEFAULT 0,
-                        pruned_synced_usd REAL NOT NULL DEFAULT 0.0
+                        pruned_synced_usd REAL NOT NULL DEFAULT 0.0,
+                        measured_original_tokens INTEGER NOT NULL DEFAULT 0,
+                        measured_saved_tokens INTEGER NOT NULL DEFAULT 0,
+                        measured_usd_saved REAL NOT NULL DEFAULT 0.0,
+                        estimated_original_tokens INTEGER NOT NULL DEFAULT 0,
+                        estimated_saved_tokens INTEGER NOT NULL DEFAULT 0,
+                        estimated_usd_saved REAL NOT NULL DEFAULT 0.0
                     )
                 """)
+                self._ensure_lifetime_split_columns(cursor)
                 for alter_sql in (
                     "ALTER TABLE lifetime_aggregates ADD COLUMN pruned_synced_orig_tokens INTEGER NOT NULL DEFAULT 0;",
                     "ALTER TABLE lifetime_aggregates ADD COLUMN pruned_synced_saved_tokens INTEGER NOT NULL DEFAULT 0;",
@@ -458,7 +534,7 @@ class MetricsTracker:
                         GROUP BY substr(timestamp, 1, 10)
                     """, (cutoff_30,))
                 try:
-                    cursor.execute("PRAGMA user_version = 6;")
+                    cursor.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
                 except sqlite3.Error:
                     pass
             _INITIALIZED_METRICS_DBS.add(self.db_path)
@@ -740,16 +816,26 @@ class MetricsTracker:
     def get_weekly_saved(self, days: int = 7) -> Dict[str, Any]:
         """Rolling-window savings totals for the quick `tokensafe status` view.
         Reads raw events only (lifetime rollups have no timestamp and are
-        deliberately excluded — this is the recent-activity signal)."""
+        deliberately excluded — this is the recent-activity signal).
+
+        ``events`` / ``saved_tokens`` / ``usd_saved`` are MEASURED only; the
+        counterfactual share is reported apart under the ``*_estimated`` keys."""
         days = max(1, int(days))
         cutoff = (datetime.now() - timedelta(days=days)).isoformat()
+        empty = {
+            "events": 0, "saved_tokens": 0, "usd_saved": 0.0,
+            "events_estimated": 0, "saved_tokens_estimated": 0, "usd_saved_estimated": 0.0,
+        }
         try:
             with self._get_connection() as conn:
                 row = conn.cursor().execute(
                     """
-                    SELECT COUNT(*) AS events,
-                           COALESCE(SUM(saved_tokens), 0) AS saved_tokens,
-                           COALESCE(SUM(est_usd_saved), 0.0) AS usd_saved
+                    SELECT COALESCE(SUM(CASE WHEN measurement = 'measured' THEN 1 ELSE 0 END), 0) AS events,
+                           COALESCE(SUM(CASE WHEN measurement = 'measured' THEN saved_tokens ELSE 0 END), 0) AS saved_tokens,
+                           COALESCE(SUM(CASE WHEN measurement = 'measured' THEN est_usd_saved ELSE 0.0 END), 0.0) AS usd_saved,
+                           COALESCE(SUM(CASE WHEN measurement = 'measured' THEN 0 ELSE 1 END), 0) AS events_est,
+                           COALESCE(SUM(CASE WHEN measurement = 'measured' THEN 0 ELSE saved_tokens END), 0) AS saved_est,
+                           COALESCE(SUM(CASE WHEN measurement = 'measured' THEN 0.0 ELSE est_usd_saved END), 0.0) AS usd_est
                     FROM events
                     WHERE timestamp >= ? AND saved_tokens > 0
                     """, (cutoff,)
@@ -758,9 +844,12 @@ class MetricsTracker:
                     "events": int(row["events"] or 0),
                     "saved_tokens": int(row["saved_tokens"] or 0),
                     "usd_saved": round(float(row["usd_saved"] or 0.0), 4),
+                    "events_estimated": int(row["events_est"] or 0),
+                    "saved_tokens_estimated": int(row["saved_est"] or 0),
+                    "usd_saved_estimated": round(float(row["usd_est"] or 0.0), 4),
                 }
         except Exception:
-            return {"events": 0, "saved_tokens": 0, "usd_saved": 0.0}
+            return dict(empty)
 
     def get_cache_obs(self, limit: int = 300) -> Dict[str, Any]:
         """Aggregates CACHE_OBS proxy events into clean-vs-mutated cache-hit
@@ -828,8 +917,19 @@ class MetricsTracker:
             life_saved = life_row["total_saved_tokens"] if life_row else 0
             life_usd = life_row["total_usd_saved"] if life_row else 0.0
             life_breakdown = json.loads(life_row["breakdown"] or "{}") if life_row else {}
+            life_keys = set(life_row.keys()) if life_row else set()
 
-            # 2. Active events
+            def _life(col: str, default=0):
+                return (life_row[col] or default) if col in life_keys else default
+
+            life_m_orig = int(_life("measured_original_tokens"))
+            life_m_saved = int(_life("measured_saved_tokens"))
+            life_m_usd = float(_life("measured_usd_saved", 0.0))
+            life_e_orig = int(_life("estimated_original_tokens"))
+            life_e_saved = int(_life("estimated_saved_tokens"))
+            life_e_usd = float(_life("estimated_usd_saved", 0.0))
+
+            # 2. Active events (anything not labelled 'measured' counts as estimated)
             cursor.execute("""
                 SELECT
                     COUNT(*) as active_events,
@@ -838,7 +938,10 @@ class MetricsTracker:
                     COALESCE(SUM(saved_tokens), 0) as active_saved,
                     COALESCE(SUM(est_usd_saved), 0.0) as active_usd,
                     COALESCE(SUM(CASE WHEN measurement = 'measured' THEN saved_tokens ELSE 0 END), 0) as active_saved_measured,
-                    COALESCE(SUM(CASE WHEN measurement = 'estimated' THEN saved_tokens ELSE 0 END), 0) as active_saved_estimated
+                    COALESCE(SUM(CASE WHEN measurement = 'measured' THEN 0 ELSE saved_tokens END), 0) as active_saved_estimated,
+                    COALESCE(SUM(CASE WHEN measurement = 'measured' THEN original_tokens ELSE 0 END), 0) as active_orig_measured,
+                    COALESCE(SUM(CASE WHEN measurement = 'measured' THEN est_usd_saved ELSE 0.0 END), 0.0) as active_usd_measured,
+                    COALESCE(SUM(CASE WHEN measurement = 'measured' THEN 0.0 ELSE est_usd_saved END), 0.0) as active_usd_estimated
                 FROM events
             """)
             ev_row = cursor.fetchone()
@@ -873,16 +976,26 @@ class MetricsTracker:
         total_usd = life_usd + (ev_row["active_usd"] if ev_row else 0.0)
         overall_reduction = (total_saved / total_orig * 100.0) if total_orig > 0 else 0.0
 
-        # Honesty split: lifetime rollup breakdown carries per-type estimated mass
-        # (see prune); active events are split directly by the measurement column.
-        life_estimated = sum(int(v.get("estimated_saved", 0) or 0) for v in life_breakdown.values())
-        saved_measured = (ev_row["active_saved_measured"] if ev_row else 0) + (
-            life_saved - life_estimated
-        )
-        saved_estimated = (ev_row["active_saved_estimated"] if ev_row else 0) + life_estimated
-        if saved_estimated and saved_measured:
+        # Honesty split. Active events are split by their measurement column;
+        # the lifetime rollup by the user_version 7 split columns (filled by
+        # prune). Rollup mass from before v7 has no trustworthy split (labels
+        # were looser then), so it is reported as legacy unclassified — never
+        # folded into the measured figure.
+        def _ev(col: str, default=0):
+            return (ev_row[col] or default) if ev_row else default
+
+        saved_measured = int(_ev("active_saved_measured")) + life_m_saved
+        saved_estimated = int(_ev("active_saved_estimated")) + life_e_saved
+        saved_legacy = max(0, int(life_saved or 0) - life_m_saved - life_e_saved)
+        orig_measured = int(_ev("active_orig_measured")) + life_m_orig
+        orig_legacy = max(0, int(life_orig or 0) - life_m_orig - life_e_orig)
+        usd_measured = float(_ev("active_usd_measured", 0.0)) + life_m_usd
+        usd_estimated = float(_ev("active_usd_estimated", 0.0)) + life_e_usd
+        usd_legacy = max(0.0, float(life_usd or 0.0) - life_m_usd - life_e_usd)
+        measured_reduction = (saved_measured / orig_measured * 100.0) if orig_measured > 0 else 0.0
+        if saved_measured and (saved_estimated or saved_legacy):
             savings_basis = "mixed"
-        elif saved_estimated:
+        elif saved_estimated or saved_legacy:
             savings_basis = "estimated"
         else:
             savings_basis = "measured"
@@ -892,12 +1005,21 @@ class MetricsTracker:
             "total_events": total_events,
             "total_original_tokens": total_orig,
             "total_optimized_tokens": total_opt,
+            # Sum of measured + estimated + legacy: kept for API compatibility,
+            # never a headline (see dashboard.py).
             "total_saved_tokens": total_saved,
             "total_saved_tokens_measured": saved_measured,
             "total_saved_tokens_estimated": saved_estimated,
+            "total_saved_tokens_legacy": saved_legacy,
             "total_saved_tokens_basis": savings_basis,
+            "total_original_tokens_measured": orig_measured,
+            "total_original_tokens_legacy": orig_legacy,
+            "measured_reduction_pct": round(measured_reduction, 1),
             "overall_reduction_pct": round(overall_reduction, 1),
             "total_usd_saved": round(total_usd, 4),
+            "total_usd_saved_measured": round(usd_measured, 4),
+            "total_usd_saved_estimated": round(usd_estimated, 4),
+            "total_usd_saved_legacy": round(usd_legacy, 4),
             "total_usd_saved_approx": True,  # USD is a derived estimate (~$3.0/M Claude Sonnet baseline), never a bill
             "by_agent": self.get_by_agent(),
             "breakdown": combined_breakdown
@@ -1192,7 +1314,13 @@ class MetricsTracker:
                     COALESCE(SUM(original_tokens), 0) as orig,
                     COALESCE(SUM(optimized_tokens), 0) as opt,
                     COALESCE(SUM(saved_tokens), 0) as saved,
-                    COALESCE(SUM(est_usd_saved), 0.0) as usd
+                    COALESCE(SUM(est_usd_saved), 0.0) as usd,
+                    COALESCE(SUM(CASE WHEN measurement = 'measured' THEN original_tokens ELSE 0 END), 0) as m_orig,
+                    COALESCE(SUM(CASE WHEN measurement = 'measured' THEN saved_tokens ELSE 0 END), 0) as m_saved,
+                    COALESCE(SUM(CASE WHEN measurement = 'measured' THEN est_usd_saved ELSE 0.0 END), 0.0) as m_usd,
+                    COALESCE(SUM(CASE WHEN measurement = 'measured' THEN 0 ELSE original_tokens END), 0) as e_orig,
+                    COALESCE(SUM(CASE WHEN measurement = 'measured' THEN 0 ELSE saved_tokens END), 0) as e_saved,
+                    COALESCE(SUM(CASE WHEN measurement = 'measured' THEN 0.0 ELSE est_usd_saved END), 0.0) as e_usd
                 FROM events
                 WHERE {combined_where}
             """, params)
@@ -1266,13 +1394,21 @@ class MetricsTracker:
                         breakdown = ?,
                         pruned_synced_orig_tokens = COALESCE(pruned_synced_orig_tokens, 0) + ?,
                         pruned_synced_saved_tokens = COALESCE(pruned_synced_saved_tokens, 0) + ?,
-                        pruned_synced_usd = COALESCE(pruned_synced_usd, 0.0) + ?
+                        pruned_synced_usd = COALESCE(pruned_synced_usd, 0.0) + ?,
+                        measured_original_tokens = COALESCE(measured_original_tokens, 0) + ?,
+                        measured_saved_tokens = COALESCE(measured_saved_tokens, 0) + ?,
+                        measured_usd_saved = COALESCE(measured_usd_saved, 0.0) + ?,
+                        estimated_original_tokens = COALESCE(estimated_original_tokens, 0) + ?,
+                        estimated_saved_tokens = COALESCE(estimated_saved_tokens, 0) + ?,
+                        estimated_usd_saved = COALESCE(estimated_usd_saved, 0.0) + ?
                     WHERE id = 1
                 """, (
                     agg_row["cnt"], agg_row["orig"], agg_row["opt"],
                     agg_row["saved"], agg_row["usd"],
                     json.dumps(current_breakdown, ensure_ascii=False),
                     synced_orig, synced_saved, synced_usd,
+                    agg_row["m_orig"], agg_row["m_saved"], agg_row["m_usd"],
+                    agg_row["e_orig"], agg_row["e_saved"], agg_row["e_usd"],
                 ))
 
                 # 5. Delete pruned events
@@ -1326,7 +1462,13 @@ class MetricsTracker:
                     breakdown = '{}',
                     pruned_synced_orig_tokens = 0,
                     pruned_synced_saved_tokens = 0,
-                    pruned_synced_usd = 0.0
+                    pruned_synced_usd = 0.0,
+                    measured_original_tokens = 0,
+                    measured_saved_tokens = 0,
+                    measured_usd_saved = 0.0,
+                    estimated_original_tokens = 0,
+                    estimated_saved_tokens = 0,
+                    estimated_usd_saved = 0.0
                 WHERE id = 1
             """)
         self.vacuum()

@@ -232,8 +232,10 @@ def compact_for_injection(prompt: str, agent: str, session_id: str, transcript_p
 
 def guard_command(command: str, agent: str, session_id: str = "", cwd: str = "", transcript_path: str = "") -> Dict[str, Any]:
     """Pre-execution shell guard. Returns:
-    {decision: allow|deny|ask, reason, saved_tokens} where saved_tokens is the
-    MEASURED mass of blocked output (0 for allowed commands)."""
+    {decision: allow|deny|ask, reason, saved_tokens} where saved_tokens is an
+    ESTIMATED floor for the blocked call (0 for allowed commands): the output a
+    blocked command would have produced is unknowable, so the event records
+    max(50, len(cmd)/4) labelled estimated, never measured."""
     result = {"decision": "allow", "reason": "", "saved_tokens": 0}
     if not command or not command.strip():
         return result
@@ -241,7 +243,7 @@ def guard_command(command: str, agent: str, session_id: str = "", cwd: str = "",
     text = cmd
 
     def blocked(kind: str, reason: str, decision: str = "deny"):
-        est = max(50, len(cmd) // 4)  # blocked mass never reaches the model
+        est = max(50, len(cmd) // 4)  # floor: the blocked output size is unknowable
         tracker = _get_tracker()
         if tracker:
             try:
@@ -251,7 +253,9 @@ def guard_command(command: str, agent: str, session_id: str = "", cwd: str = "",
                     original_tokens=est,
                     optimized_tokens=0,
                     details={"agent": agent, "command": cmd[:120],
+                             "estimate_basis": "command_length_floor",
                              "model": resolve_event_model(transcript_path, session_id)},
+                    measurement="estimated",
                 )
             except Exception:
                 pass
@@ -290,16 +294,39 @@ def guard_command(command: str, agent: str, session_id: str = "", cwd: str = "",
     return result
 
 
-def guard_read(file_path: str, agent: str, session_id: str = "", transcript_path: str = "") -> Dict[str, Any]:
+# Counterfactual for a blocked junk read. The read never ran, so the figure is
+# always labelled estimated: bytes/4 of the real file when it can be stat'ed,
+# capped at what one host Read returns (Claude Code truncates a single Read at
+# ~25k tokens), else the historic 4,000-token lockfile floor.
+_JUNK_READ_FALLBACK_TOKENS = 4000
+_JUNK_READ_CAP_TOKENS = 25_000
+
+
+def _junk_read_counterfactual(file_path: str, cwd: str = "") -> Tuple[int, str]:
+    """Returns (tokens, basis) for a blocked junk read: basis is
+    'file_size_bytes/4' when the file exists, else 'constant_floor'."""
+    try:
+        path = os.path.expanduser(file_path)
+        if not os.path.isabs(path) and cwd:
+            path = os.path.join(cwd, path)
+        if os.path.isfile(path):
+            return min(_JUNK_READ_CAP_TOKENS, os.path.getsize(path) // 4), "file_size_bytes/4"
+    except Exception:
+        pass
+    return _JUNK_READ_FALLBACK_TOKENS, "constant_floor"
+
+
+def guard_read(file_path: str, agent: str, session_id: str = "", transcript_path: str = "", cwd: str = "") -> Dict[str, Any]:
     """Pre-read guard: denies lockfiles/bundles/dist junk that would burn the
-    context window. Blocked reads are recorded as measured savings."""
+    context window. Blocked reads are recorded as ESTIMATED savings (the read
+    never ran): the blocked file's size when known, else a constant floor."""
     result = {"decision": "allow", "reason": "", "saved_tokens": 0}
     if not file_path:
         return result
     normalized = file_path.replace("\\", "/")
     for pat in _JUNK_READ_PATTERNS:
         if re.search(pat, normalized):
-            est = 4000  # typical lockfile dump size floor
+            est, basis = _junk_read_counterfactual(file_path, cwd)
             tracker = _get_tracker()
             if tracker:
                 try:
@@ -309,14 +336,17 @@ def guard_read(file_path: str, agent: str, session_id: str = "", transcript_path
                         original_tokens=est,
                         optimized_tokens=0,
                         details={"agent": agent, "file": os.path.basename(normalized),
+                                 "estimate_basis": basis,
                                  "model": resolve_event_model(transcript_path, session_id)},
+                        measurement="estimated",
                     )
                 except Exception:
                     pass
+            size_hint = f"~{est / 1000:.1f}k tokens" if est >= 1000 else f"~{est} tokens"
             result.update({
                 "decision": "deny",
                 "reason": f"TokenSafe: '{os.path.basename(normalized)}' is machine-generated bulk "
-                          f"(~{est // 1000}k tokens). Inspect it via 'tokensafe:scoped_search' or grep a symbol instead.",
+                          f"({size_hint}). Inspect it via 'tokensafe:scoped_search' or grep a symbol instead.",
                 "saved_tokens": est,
             })
             return result
@@ -880,7 +910,7 @@ def evaluate_cc_pre_tool_use(payload: Dict[str, Any], agent: str) -> Dict[str, A
 
     if canon == "read":
         file_path = _extract_path(tool_input)
-        verdict = guard_read(file_path, agent, session_id, transcript_path=tp)
+        verdict = guard_read(file_path, agent, session_id, transcript_path=tp, cwd=cwd)
         if verdict["decision"] == "deny":
             return _cc_decision("deny", verdict["reason"])
         advisories = [
@@ -905,27 +935,41 @@ def evaluate_cc_pre_tool_use(payload: Dict[str, Any], agent: str) -> Dict[str, A
     return {}
 
 
+def _fmt_tokens(n: int) -> str:
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.2f}M"
+    if n >= 1_000:
+        return f"{n / 1_000:.1f}K"
+    return f"{n:,}"
+
+
 def format_cumulative_banner(tracker: Optional[Any] = None) -> str:
-    """One-line cumulative savings summary injected once at SessionStart."""
+    """One-line cumulative savings summary injected once at SessionStart.
+
+    Leads with MEASURED savings (the number a model may quote); estimated
+    (counterfactual) and legacy-unclassified mass are named apart and never
+    summed into the headline."""
     try:
         tr = tracker or _get_tracker()
         if not tr:
             return ""
         s = tr.get_summary()
-        saved = int(s.get("total_saved_tokens") or 0)
-        if saved <= 0:
+        measured = int(s.get("total_saved_tokens_measured") or 0)
+        estimated = int(s.get("total_saved_tokens_estimated") or 0)
+        legacy = int(s.get("total_saved_tokens_legacy") or 0)
+        if measured + estimated + legacy <= 0:
             return ""
         steps = int(s.get("total_events") or 0)
-        if saved >= 1_000_000:
-            tok_str = f"{saved / 1_000_000:.2f}M"
-        elif saved >= 1_000:
-            tok_str = f"{saved / 1_000:.1f}K"
-        else:
-            tok_str = f"{saved:,}"
+        extras = []
+        if estimated:
+            extras.append(f"+{_fmt_tokens(estimated)} estimated, not measured")
+        if legacy:
+            extras.append(f"+{_fmt_tokens(legacy)} legacy unclassified")
+        extra_str = f" ({'; '.join(extras)})" if extras else ""
         # Tokens and steps only: no dollar estimate is shown, since a saved
         # token is a counterfactual delta whose price depends on the provider
         # (cache hit vs miss vs output) and is not knowable locally.
         suffix = f" | {steps:,} step" + ("" if steps == 1 else "s") if steps else ""
-        return f"[TokenSafe Cumulative: {tok_str} tokens saved{suffix}]"
+        return f"[TokenSafe Cumulative: {_fmt_tokens(measured)} measured tokens saved{extra_str}{suffix}]"
     except Exception:
         return ""
