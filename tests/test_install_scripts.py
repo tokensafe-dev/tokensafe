@@ -487,6 +487,15 @@ class InstallerBootstrapTest(unittest.TestCase):
         self.assertNotIn("Failed to install required 'cryptography>=42.0'", text)
         self.assertNotIn("venv/bin/python3\" -m pip", text)
 
+    def test_site_installer_uses_the_launcher_that_ships_in_the_tree(self):
+        """v5 dropped src/installer.py: the stale path killed every 4.x -> 5.x
+        upgrade (git pull removes the file) right before agent configuration."""
+        if not SITE_INSTALLER.is_file():
+            self.skipTest(f"sibling checkout not present: {SITE_INSTALLER}")
+        text = SITE_INSTALLER.read_text(encoding="utf-8")
+        self.assertNotIn("src/installer.py", text)
+        self.assertIn('"$INSTALL_DIR/bin/tokensafe" install', text)
+
 
 if __name__ == "__main__":
     unittest.main()
