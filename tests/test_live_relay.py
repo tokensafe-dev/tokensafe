@@ -17,6 +17,8 @@ class TestLiveRelay(unittest.TestCase):
         # The opt-out is a global switch other tests set; this class tests the
         # relay itself, so a leaked value must not silence it.
         self._old_disabled = os.environ.pop("TOKENSAFE_TELEMETRY_DISABLED", None)
+        self._old_data_dir = os.environ.get("TOKENSAFE_DATA_DIR")
+        os.environ["TOKENSAFE_DATA_DIR"] = tempfile.mkdtemp()
 
     def tearDown(self):
         if self._old_db is None:
@@ -25,6 +27,10 @@ class TestLiveRelay(unittest.TestCase):
             os.environ["TOKENSAFE_DB_PATH"] = self._old_db
         if self._old_disabled is not None:
             os.environ["TOKENSAFE_TELEMETRY_DISABLED"] = self._old_disabled
+        if self._old_data_dir is None:
+            os.environ.pop("TOKENSAFE_DATA_DIR", None)
+        else:
+            os.environ["TOKENSAFE_DATA_DIR"] = self._old_data_dir
 
     def test_record_clamps_and_whitelists(self):
         relay = LiveRelay()
@@ -36,6 +42,16 @@ class TestLiveRelay(unittest.TestCase):
         self.assertLessEqual(len(ev["model"]), 40)
         self.assertNotIn("prompt", ev)
         self.assertNotIn("SECRET", json.dumps(ev))
+
+    def test_spool_survives_a_short_lived_process(self):
+        first = LiveRelay()
+        first.record("stats_update", {"tokens_saved": 7})
+        # A hook process dies with its daemon thread; the next one resumes the
+        # spooled event instead of losing the window.
+        second = LiveRelay()
+        with second._lock:
+            events = list(second._ring)
+        self.assertTrue(any(ev.get("saved_tokens") == 7 for ev in events), events)
 
     def test_machine_hash_stable_and_short(self):
         h1 = _machine_hash()

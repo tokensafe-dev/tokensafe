@@ -80,6 +80,25 @@ class TeamCache:
             return True, key
         return False, ""
 
+    # These entries describe a repository's own structure, so a teammate's copy
+    # from a different checkout must not answer for this one. PROMPT stays
+    # global: a distilled prompt is useful across projects.
+    REPO_SCOPED_TYPES = frozenset({"SKELETON", "ARCH_INDEX", "TEAM_MISTAKE"})
+
+    @classmethod
+    def _repo_scope(cls) -> str:
+        try:
+            root = os.path.realpath(os.getcwd())
+        except OSError:
+            return ""
+        return hashlib.sha256(root.encode("utf-8", "ignore")).hexdigest()[:16]
+
+    @classmethod
+    def scoped_key(cls, cache_type: str, key_text: str) -> str:
+        if (cache_type or "").strip().upper() in cls.REPO_SCOPED_TYPES:
+            return f"repo:{cls._repo_scope()}|{key_text}"
+        return key_text
+
     @classmethod
     def hash_key(cls, key_text: str) -> str:
         """Returns lowercase SHA-256 hash of normalized text."""
@@ -113,7 +132,7 @@ class TeamCache:
         if norm_type not in cls.ALLOWED_CACHE_TYPES:
             return None
 
-        h = cls.hash_key(key_text)
+        h = cls.hash_key(cls.scoped_key(norm_type, key_text))
         miss_key = (norm_type, h, lic_key or "")
         now = time.time()
         if cls._miss_cache.get(miss_key, 0.0) > now:
@@ -241,7 +260,7 @@ class TeamCache:
         if len(safe_value) > 262_144:
             return
 
-        h = cls.hash_key(key_text)
+        h = cls.hash_key(cls.scoped_key(norm_type, key_text))
 
         def _worker():
             payload = {

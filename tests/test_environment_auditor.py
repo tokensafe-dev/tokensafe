@@ -263,5 +263,39 @@ class TestAuditorWorkspaceAndRules(unittest.TestCase):
                 self.assertTrue(ena["success"])
                 self.assertEqual(EnvironmentAuditor.audit(workspace_root=tmp)["total_skills"], 1)
 
+class TestProdChecklist(unittest.TestCase):
+    def _status(self, checks, name):
+        return next(item["status"] for item in checks if item["check"] == name)
+
+    def test_plain_http_cloud_url_fails_outside_loopback(self):
+        with patch.dict(os.environ, {"TOKENSAFE_CLOUD_URL": "http://api.example.com"}, clear=False):
+            checks = EnvironmentAuditor.prod_checklist()
+        self.assertEqual(self._status(checks, "cloud_url"), "fail")
+
+    def test_https_cloud_url_passes(self):
+        with patch.dict(os.environ, {"TOKENSAFE_CLOUD_URL": "https://staging.example.com"}, clear=False):
+            checks = EnvironmentAuditor.prod_checklist()
+        self.assertEqual(self._status(checks, "cloud_url"), "pass")
+
+    def test_world_readable_license_fails_then_the_fix_tightens_it(self):
+        from tokensafe.license_manager import LicenseManager
+        tmpdir = tempfile.mkdtemp()
+        path = os.path.join(tmpdir, "license.json")
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write("{}")
+        os.chmod(path, 0o644)
+        with patch.object(LicenseManager, "_candidate_license_files", return_value=[path]), \
+             patch("tokensafe.paths.resolve_data_dir", return_value=tmpdir):
+            checks = EnvironmentAuditor.prod_checklist()
+            self.assertEqual(self._status(checks, "license_permissions"), "fail")
+            self.assertIn(path, EnvironmentAuditor.fix_prod_permissions())
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+
+    def test_oumv_token_is_reported(self):
+        with patch.dict(os.environ, {"TOKENSAFE_OUMV_AUTH_TOKEN": "tok"}, clear=False):
+            checks = EnvironmentAuditor.prod_checklist()
+        self.assertEqual(self._status(checks, "oumv_token"), "pass")
+
+
 if __name__ == "__main__":
     unittest.main()

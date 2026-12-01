@@ -36,6 +36,60 @@ def _machine_hash() -> str:
     return _MACHINE_HASH
 
 
+def _spool_path() -> str:
+    from tokensafe.paths import resolve_data_dir
+    return os.path.join(resolve_data_dir(), "live_spool.jsonl")
+
+
+def _append_spool(event: Dict) -> None:
+    """Durably queue an event before it enters the in-memory ring.
+    Hooks are short-lived processes: a daemon flush thread dies with them, so
+    without a spool the last window of events was lost on every tool call."""
+    path = _spool_path()
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps(event, separators=(",", ":")) + "\n")
+    except OSError:
+        pass
+
+
+def _rewrite_spool(events) -> None:
+    path = _spool_path()
+    try:
+        tmp = f"{path}.tmp.{os.getpid()}"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            for payload in list(events)[-600:]:
+                handle.write(json.dumps(payload, separators=(",", ":")) + "\n")
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def _load_spool(limit: int = 600):
+    path = _spool_path()
+    events = []
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            for line in handle:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    payload = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(payload, dict):
+                    events.append(payload)
+    except OSError:
+        return []
+    events = events[-limit:]
+    _rewrite_spool(events)
+    return events
+
+
 class LiveRelay:
     """Records anonymized live events and flushes bounded batches to the cloud."""
 
@@ -47,6 +101,9 @@ class LiveRelay:
         self._lock = threading.Lock()
         self._last_flush = time.time()  # grace window before the first flush
         self._flushing = False
+        # Resume whatever a previous (short-lived) process queued.
+        for pending in _load_spool(self.RING_MAX):
+            self._ring.append(pending)
 
     def record(self, event_type: str, data: Dict) -> None:
         """Queues a whitelisted, clamped event; flushes when the window elapses."""
@@ -66,6 +123,7 @@ class LiveRelay:
             }
         except Exception:
             return
+        _append_spool(ev)
         with self._lock:
             self._ring.append(ev)
             due = bool(self._ring) and (time.time() - self._last_flush) >= self.FLUSH_SECONDS
@@ -103,6 +161,9 @@ class LiveRelay:
             }, method="POST")
             with urllib.request.urlopen(req, timeout=4.0, context=shared_ssl_context()) as resp:
                 resp.read(65536)
+            with self._lock:
+                remaining = list(self._ring)
+            _rewrite_spool(remaining)
         except Exception:
             pass  # live telemetry is best-effort and must never block the proxy
         finally:

@@ -897,6 +897,141 @@ class EnvironmentAuditor:
         return "\n".join(lines)
 
     @classmethod
+    def prod_checklist(cls) -> List[Dict[str, str]]:
+        """Production-readiness checks the generic audit does not cover.
+
+        Every item is a property that silently degrades safety when wrong:
+        plain-HTTP cloud traffic, a world-readable license file, a shared host
+        without an OUMV token, or telemetry nobody decided to enable.
+        """
+        checks: List[Dict[str, str]] = []
+
+        def add(name: str, status: str, detail: str, fix: str = "") -> None:
+            checks.append({"check": name, "status": status, "detail": detail, "fix": fix})
+
+        raw = (os.environ.get("TOKENSAFE_CLOUD_URL") or "").strip()
+        if raw:
+            from urllib.parse import urlsplit
+            parts = urlsplit(raw)
+            loopback = (parts.hostname or "") in ("localhost", "127.0.0.1", "::1")
+            if parts.scheme == "http" and not loopback:
+                add("cloud_url", "fail", f"TOKENSAFE_CLOUD_URL uses plain HTTP: {raw}",
+                    "use https:// or unset it")
+            else:
+                add("cloud_url", "pass", raw)
+        else:
+            add("cloud_url", "pass", "default HTTPS origin")
+
+        try:
+            from tokensafe.license_manager import LicenseManager
+            license_files = [p for p in LicenseManager._candidate_license_files() if os.path.exists(p)]
+        except Exception:
+            license_files = []
+        bad_modes = []
+        for path in license_files:
+            try:
+                mode = os.stat(path).st_mode & 0o777
+            except OSError:
+                continue
+            if mode & 0o077:
+                bad_modes.append(f"{path} {oct(mode)}")
+        if bad_modes:
+            add("license_permissions", "fail", "; ".join(bad_modes), "chmod 600 the license file")
+        else:
+            add("license_permissions", "pass", "no group/world-readable license files")
+
+        token = (os.environ.get("TOKENSAFE_OUMV_AUTH_TOKEN")
+                 or os.environ.get("OUMV_TOKEN") or "").strip()
+        if token:
+            add("oumv_token", "pass", "OUMV session token configured")
+        else:
+            add("oumv_token", "warn", "no OUMV session token; runtimes are loopback-only",
+                "set TOKENSAFE_OUMV_AUTH_TOKEN when the dev server is reachable from a LAN")
+
+        try:
+            from tokensafe.paths import resolve_data_dir
+            descriptor_dir = os.path.join(resolve_data_dir(), "runtimes")
+        except Exception:
+            descriptor_dir = ""
+        descriptor_problems = []
+        if descriptor_dir and os.path.isdir(descriptor_dir):
+            for name in os.listdir(descriptor_dir):
+                if not name.endswith(".json"):
+                    continue
+                path = os.path.join(descriptor_dir, name)
+                try:
+                    mode = os.stat(path).st_mode & 0o777
+                except OSError:
+                    continue
+                if mode & 0o077:
+                    descriptor_problems.append(f"{name} {oct(mode)}")
+        if descriptor_problems:
+            add("descriptor_permissions", "fail", "; ".join(descriptor_problems),
+                "chmod 600 ~/.tokensafe/runtimes/*.json")
+        else:
+            add("descriptor_permissions", "pass", "runtime descriptors are private or absent")
+
+        disabled = os.environ.get("TOKENSAFE_TELEMETRY_DISABLED", "").strip().lower() in ("1", "true", "yes")
+        if disabled:
+            add("telemetry", "pass", "outbound telemetry disabled")
+        else:
+            add("telemetry", "warn", "telemetry enabled; counters leave the machine over HTTPS",
+                "set TOKENSAFE_TELEMETRY_DISABLED=1 on air-gapped hosts")
+
+        return checks
+
+    @classmethod
+    def fix_prod_permissions(cls) -> List[str]:
+        """Tighten license and descriptor files to 0600. Returns what changed."""
+        fixed: List[str] = []
+        try:
+            from tokensafe.license_manager import LicenseManager
+            candidates = LicenseManager._candidate_license_files()
+        except Exception:
+            candidates = []
+        for path in candidates:
+            if not os.path.exists(path):
+                continue
+            try:
+                if os.stat(path).st_mode & 0o077:
+                    os.chmod(path, 0o600)
+                    fixed.append(path)
+            except OSError:
+                continue
+        try:
+            from tokensafe.paths import resolve_data_dir
+            descriptor_dir = os.path.join(resolve_data_dir(), "runtimes")
+        except Exception:
+            descriptor_dir = ""
+        if descriptor_dir and os.path.isdir(descriptor_dir):
+            for name in os.listdir(descriptor_dir):
+                if not name.endswith(".json"):
+                    continue
+                path = os.path.join(descriptor_dir, name)
+                try:
+                    if os.stat(path).st_mode & 0o077:
+                        os.chmod(path, 0o600)
+                        fixed.append(path)
+                except OSError:
+                    continue
+        return fixed
+
+    @classmethod
+    def format_prod_report(cls) -> str:
+        checks = cls.prod_checklist()
+        icons = {"pass": "\033[32m✔\033[0m", "warn": "\033[33m⚠\033[0m", "fail": "\033[31m✖\033[0m"}
+        lines = ["\n\033[1m\033[36m⚡ TOKENSAFE PRODUCTION READINESS ⚡\033[0m\n"]
+        for item in checks:
+            lines.append(f"  {icons.get(item['status'], '•')} {item['check']}: {item['detail']}")
+            if item["status"] != "pass" and item.get("fix"):
+                lines.append(f"      fix: {item['fix']}")
+        failed = sum(1 for item in checks if item["status"] == "fail")
+        warned = sum(1 for item in checks if item["status"] == "warn")
+        lines.append("")
+        lines.append(f"  {'FAIL' if failed else 'OK'}: {failed} failing, {warned} warning(s)")
+        return "\n".join(lines)
+
+    @classmethod
     def format_cli_report(cls, workspace_root: Optional[str] = None) -> str:
         """Formats visual CLI report for tokensafe doctor (pure static environment score)."""
         report = cls.audit(workspace_root)
