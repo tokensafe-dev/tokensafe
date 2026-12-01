@@ -10,7 +10,7 @@ from __future__ import annotations
 
 # Backend tag (`vX.Y.Z`); the Go module resolves against the matching `go/vX.Y.Z`,
 # which the backend release workflow creates alongside it.
-BACKEND_RELEASE_TAG = "v0.23.4"
+BACKEND_RELEASE_TAG = "v0.23.5"
 
 # Wire version that tag speaks. Printed in briefs so an agent never mixes a
 # backend release with an older protocol line.
@@ -19,7 +19,7 @@ BACKEND_WIRE_VERSION = "1.8.0"
 # npm release of `tokensafe-backend-node` that ships the same adapters. The
 # package has its own semver line (`node/package.json`), so it is pinned
 # separately from the Go tag; `tokensafe inject` installs exactly this version.
-BACKEND_NPM_VERSION = "0.17.3"
+BACKEND_NPM_VERSION = "0.17.1"
 
 # NuGet release of `TokenSafe.Oumv.AspNetCore`. It has its own semver line too
 # (`dotnet/src/TokenSafe.Oumv/TokenSafe.Oumv.csproj`), so tying it to the Go tag
