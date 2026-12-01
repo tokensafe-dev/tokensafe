@@ -5162,7 +5162,10 @@ def _tool_timeout(tool_name: str, tool_args: dict) -> float:
         raw_verify = tool_args.get("verify")
         implicit = raw_verify in (None, "") and _verify_default_enabled()
         has_verify = bool(raw_verify) or implicit
-        fallback = _default_verify_timeout() if implicit else 30
+        # The handler gives an explicit verify the same _default_verify_timeout()
+        # budget as the implicit one; a 30 s fallback here cut a 40-120 s suite at
+        # 35 s while its edits were already on disk and its worker kept running.
+        fallback = _default_verify_timeout()
         try:
             declared = int(tool_args.get("verify_timeout_sec") or (fallback if has_verify else 0))
         except (TypeError, ValueError):

@@ -47,7 +47,7 @@ class HookFastPathTest(unittest.TestCase):
         entries = MistakesLedger.list_mistakes(project_root=self.ws)
         self.assertEqual(len(entries), 1)
 
-    def test_a_verified_license_is_reused_across_processes(self):
+    def test_a_new_process_reverifies_the_signature(self):
         payload = json.dumps({"tier": "solo", "expires_at": int(time.time()) + 3600}).encode()
         import base64
 
@@ -55,16 +55,15 @@ class HookFastPathTest(unittest.TestCase):
         key = f"TS2.{b64}.{base64.urlsafe_b64encode(b'sig').decode().rstrip('=')}"
 
         with patch("src.license_manager._ed25519_verify_bytes", return_value=True):
-            ok1, _p1, reason1 = LicenseManager.validate_license(key)
-            # A hook is a fresh interpreter: drop the in-process memo to exercise
-            # the cross-process cache the same way the next tool call would.
-            LicenseManager._VALIDATION_CACHE.clear()
-            ok2, _p2, reason2 = LicenseManager.validate_license(key)
-
+            ok1, _p1, _reason1 = LicenseManager.validate_license(key)
         self.assertTrue(ok1)
-        self.assertTrue(ok2)
-        self.assertNotIn("disk cache", reason1)
-        self.assertIn("disk cache", reason2)
+
+        # A hook is a fresh interpreter: drop the in-process memo. Nothing on
+        # disk may vouch for the key, so the forged signature is checked and fails.
+        LicenseManager._VALIDATION_CACHE.clear()
+        ok2, _p2, reason2 = LicenseManager.validate_license(key)
+        self.assertFalse(ok2)
+        self.assertIn("signature", reason2.lower())
 
     def test_a_search_tool_short_circuits_before_quota(self):
         sys.path.insert(0, ROOT)

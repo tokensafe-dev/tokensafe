@@ -1024,8 +1024,12 @@ class OUMVGateway:
         return {"edges": edges[:30], "count": len(edges), "evidence": evidence}
 
     @staticmethod
-    def _file_symbols(ws: str, rel_path: str) -> List[Any]:
-        """Symbols declared in one file, parsed without crawling the repository."""
+    def _file_symbol_items(ws: str, rel_path: str) -> List[Tuple[str, Any]]:
+        """(qualified name, symbol) pairs declared in one file, e.g. ("UserService::save", sym).
+
+        Parsed without crawling the repository. The qualified name is the graph key
+        minus its `<rel_path>::` prefix, so nesting (class -> method) is kept.
+        """
         try:
             from src.graph_engine import CodeGraph
             full = os.path.join(ws, rel_path)
@@ -1035,33 +1039,81 @@ class OUMVGateway:
             graph._index_file(full, rel_path)
         except Exception:
             return []
-        return [graph.symbols[k] for k in graph.file_symbols.get(rel_path, []) if k in graph.symbols]
+        prefix = f"{rel_path}::"
+        items: List[Tuple[str, Any]] = []
+        for key in graph.file_symbols.get(rel_path, []):
+            sym = graph.symbols.get(key)
+            if sym is None:
+                continue
+            qual = key[len(prefix):] if key.startswith(prefix) else sym.name
+            items.append((qual, sym))
+        return items
+
+    @classmethod
+    def _file_symbols(cls, ws: str, rel_path: str) -> List[Any]:
+        """Symbols declared in one file, parsed without crawling the repository."""
+        return [sym for _qual, sym in cls._file_symbol_items(ws, rel_path)]
 
     @classmethod
     def _resolve_symbol_range(cls, ws: str, rel_path: str, symbol: str) -> Optional[tuple]:
-        """Line range of a declaration: exact name, then case-insensitive, then suffix."""
-        syms = cls._file_symbols(ws, rel_path)
-        if not syms:
+        """Line range of exactly one declaration, or None when absent or ambiguous.
+
+        `UserService.save` / `UserService::save` must name that method: the old
+        lookup dropped the qualifier, matched every `save` (and, as a last resort,
+        any name ending in it, e.g. `autosave`) and kept the tightest range, so
+        `mutate` could overwrite `OrderRepo.save` instead. Now:
+          1. exact qualified path (`save` = top-level, `UserService::save` = method);
+          2. a qualified path ending in the requested one (`Outer::UserService::save`);
+          3. the bare name, then case-insensitively, only when a single declaration
+             carries it (functions/methods outrank same-named locals).
+        Several remaining candidates are ambiguous and return None, never a guess.
+        """
+        items = cls._file_symbol_items(ws, rel_path)
+        if not items:
             return None
         wanted = (symbol or "").strip()
-        short = wanted.split("::")[-1].split(".")[-1]
-        matches = [s for s in syms if s.name in (wanted, short)]
-        if not matches:
-            matches = [s for s in syms if s.name.lower() == short.lower()]
-        if not matches:
-            matches = [s for s in syms if s.name.lower().endswith(short.lower())]
-        if not matches:
+        parts = [p for p in re.split(r"::|\.", wanted) if p]
+        if not parts:
             return None
-        # A method outranks a same-named local; among equals the tightest range wins.
-        matches.sort(key=lambda s: (0 if s.kind in ("function", "method") else 1, s.line_end - s.line_start))
-        best = matches[0]
-        if best.line_start < 1 or best.line_end < best.line_start:
+        qualified = "::".join(parts)
+        short = parts[-1]
+
+        def _pick(cands: List[Tuple[str, Any]]) -> Optional[Any]:
+            if not cands:
+                return None
+            funcs = [c for c in cands if c[1].kind in ("function", "method")]
+            pool = funcs or cands
+            spans = {(s.line_start, s.line_end) for _q, s in pool}
+            return pool[0][1] if len(spans) == 1 else None
+
+        stages = [
+            [c for c in items if c[0] == qualified],
+            [c for c in items if c[0].endswith("::" + qualified)],
+        ]
+        if len(parts) == 1:
+            stages.append([c for c in items if c[1].name == short])
+            stages.append([c for c in items if c[1].name.lower() == short.lower()])
+        else:
+            # Languages whose graph keys carry no class nesting (e.g. Go receivers)
+            # still resolve a qualified request when the bare name is unique.
+            stages.append([c for c in items if c[1].name == short])
+
+        best = None
+        for cands in stages:
+            if cands:
+                best = _pick(cands)
+                break
+        if best is None or best.line_start < 1 or best.line_end < best.line_start:
             return None
         return best.line_start, best.line_end
 
     @classmethod
     def _file_symbol_names(cls, ws: str, rel_path: str) -> List[str]:
         return [s.name for s in cls._file_symbols(ws, rel_path)]
+
+    @classmethod
+    def _file_symbol_qualified_names(cls, ws: str, rel_path: str) -> List[str]:
+        return [qual.replace("::", ".") for qual, _s in cls._file_symbol_items(ws, rel_path)]
 
     @staticmethod
     def _splice_range(content: str, start_line: int, end_line: int, replacement: str) -> str:
@@ -1154,10 +1206,11 @@ class OUMVGateway:
                     rel_path = os.path.relpath(abs_path, os.path.abspath(ws)).replace("\\", "/")
                     symbol_range = cls._resolve_symbol_range(ws, rel_path, symbol)
                     if not symbol_range:
-                        known = cls._file_symbol_names(ws, rel_path)
+                        known = cls._file_symbol_qualified_names(ws, rel_path)
                         raise RuntimeError(
-                            f"[OUMV SYMBOL_NOT_FOUND] '{symbol}' is not declared in {path}. "
-                            f"Known symbols: {', '.join(known[:8]) or 'none'}. "
+                            f"[OUMV SYMBOL_NOT_FOUND] '{symbol}' is not declared in {path}, "
+                            f"or several declarations share that name (qualify it, e.g. Class.method). "
+                            f"Known symbols: {', '.join(known[:12]) or 'none'}. "
                             f"For a non-declaration range use apply_edits(start_line/end_line) instead."
                         )
                     start_line, end_line = symbol_range

@@ -317,63 +317,9 @@ class LicenseManager:
         sig = hmac.new(hmac_key.encode("utf-8"), payload_bytes, hashlib.sha256).hexdigest()[:32]
         return f"TS1.{payload_b64}.{sig}"
 
-    @classmethod
-    def _disk_cache_path(cls) -> str:
-        try:
-            return os.path.join(resolve_data_dir(), "license_state.json")
-        except Exception:
-            return ""
-
     @staticmethod
     def _cache_slot(cache_key: str) -> str:
         return hashlib.sha256(cache_key.encode("utf-8")).hexdigest()[:16]
-
-    @classmethod
-    def _disk_cache_get(cls, cache_key: str) -> Optional[Dict[str, Any]]:
-        """Cross-process verified-license cache (hooks are short-lived processes)."""
-        path = cls._disk_cache_path()
-        if not path:
-            return None
-        try:
-            with open(path, "r", encoding="utf-8") as fh:
-                data = json.load(fh)
-            entry = (data.get("entries") or {}).get(cls._cache_slot(cache_key))
-            if not isinstance(entry, dict) or float(entry.get("expires", 0)) <= time.time():
-                return None
-            payload = entry.get("payload")
-            return dict(payload) if isinstance(payload, dict) else None
-        except Exception:
-            return None
-
-    @classmethod
-    def _disk_cache_put(cls, cache_key: str, payload: Dict[str, Any], expires: float) -> None:
-        path = cls._disk_cache_path()
-        if not path:
-            return
-        try:
-            data: Dict[str, Any] = {}
-            try:
-                with open(path, "r", encoding="utf-8") as fh:
-                    loaded = json.load(fh)
-                if isinstance(loaded, dict):
-                    data = loaded
-            except Exception:
-                data = {}
-            entries = data.get("entries") if isinstance(data.get("entries"), dict) else {}
-            now = time.time()
-            alive = {
-                key: value
-                for key, value in entries.items()
-                if isinstance(value, dict) and float(value.get("expires", 0)) > now
-            }
-            alive[cls._cache_slot(cache_key)] = {"payload": payload, "expires": expires}
-            payload_out = {"version": 1, "entries": dict(list(alive.items())[-8:])}
-            tmp = f"{path}.tmp.{os.getpid()}"
-            with open(tmp, "w", encoding="utf-8") as fh:
-                json.dump(payload_out, fh)
-            os.replace(tmp, path)
-        except Exception:
-            pass
 
     # --- Quota aggregate cache -------------------------------------------
     # check_quota() runs on every hook invocation and reads a 30-day SQL
@@ -521,8 +467,12 @@ class LicenseManager:
 
         license_key = license_key.strip()
 
-        # Fast path: recently verified signature (avoids ~0.6s pure-Python Ed25519
-        # verification on every hook invocation when the 'cryptography' package is absent)
+        # Fast path: a signature this process already verified. There is no
+        # cross-process cache on purpose: a JSON file in the user-writable data
+        # dir was trusted without re-checking the signature, so writing one entry
+        # turned any `TS2.<payload>.<junk>` key into a valid license. With the
+        # required `cryptography` package a fresh check costs ~9 ms of import plus
+        # ~0.2 ms of verification per hook process.
         now = time.time()
         effective_pub = public_key or DEFAULT_ED25519_PUBLIC_KEY
         cache_key = f"{effective_pub}|{int(bool(allow_legacy_ts1))}|{license_key}"
@@ -530,12 +480,6 @@ class LicenseManager:
             cached = cls._VALIDATION_CACHE.get(cache_key)
             if cached and now < cached[1]:
                 return True, dict(cached[0]), "License is active and valid (cached)"
-
-        # Same fast path across processes: every hook is a fresh interpreter,
-        # so the in-process memo above never survives to the next tool call.
-        disk_cached = cls._disk_cache_get(cache_key)
-        if disk_cached is not None:
-            return True, disk_cached, "License is active and valid (disk cache)"
 
         parts = license_key.split(".")
         if len(parts) != 3 or parts[0] not in ("TS1", "TS2"):
@@ -608,8 +552,6 @@ class LicenseManager:
                 oldest = min(cls._VALIDATION_CACHE, key=lambda k: cls._VALIDATION_CACHE[k][1])
                 cls._VALIDATION_CACHE.pop(oldest, None)
             cls._VALIDATION_CACHE[cache_key] = (payload, now + ttl)
-
-        cls._disk_cache_put(cache_key, payload, now + ttl)
 
         return True, payload, "License is active and valid"
 

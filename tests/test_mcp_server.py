@@ -310,6 +310,15 @@ class TestMCPServer(unittest.TestCase):
         self.assertEqual(_tool_timeout("repo_map", {}), max(MCP_TOOL_TIMEOUT, MCP_GRAPH_TIMEOUT))
         self.assertEqual(_tool_timeout("oumv", {"action": "observe"}), max(MCP_TOOL_TIMEOUT, MCP_GRAPH_TIMEOUT))
         self.assertGreater(_tool_timeout("apply_edits", {"verify": "auto"}), MCP_TOOL_TIMEOUT)
+        # An explicit verify gets the same budget the handler hands the subprocess
+        # (_default_verify_timeout, 120 s), not a 30 s cut that outran the suite.
+        from src.mcp_server import _default_verify_timeout
+        for verify in ("auto", "python3 -m unittest"):
+            with self.subTest(verify=verify):
+                self.assertGreater(
+                    _tool_timeout("apply_edits", {"verify": verify, "edits": []}),
+                    _default_verify_timeout(),
+                )
         self.assertGreater(_tool_timeout("apply_edits", {"verify": "go test", "verify_timeout_sec": 60}), 60)
         self.assertLessEqual(_tool_timeout("apply_edits", {"verify": "x", "verify_timeout_sec": 900}), 180.0)
         # An omitted verify now means "auto", so the transport must cover the verify
