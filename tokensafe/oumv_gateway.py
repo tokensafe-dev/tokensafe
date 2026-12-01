@@ -934,6 +934,7 @@ class OUMVGateway:
 
         # Out-of-the-box stack detection
         stack_info = {}
+        from tokensafe.stack_summary import compact_detected_stack
         try:
             from tokensafe.retrofit import detect_project_stack_cached
             stack_info = detect_project_stack_cached(ws)
@@ -962,7 +963,9 @@ class OUMVGateway:
             }),
             "adapters": cls._adapter_lifecycle(stack_info, fe, be),
             "staticIntelligence": "ACTIVE (L0/L1/L2 AST observation & cross-stack linking ready)",
-            "detectedStack": stack_info,
+            # Actionable rows verbatim; tooling/library packages folded into one
+            # line per role (the full list stays in detect_project_stack).
+            "detectedStack": compact_detected_stack(stack_info),
             "workspace": ws,
         }
         if dropped:

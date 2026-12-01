@@ -20,6 +20,28 @@ _FRONTEND_SOURCE_DIRS = frozenset({
     "views", "stores", "store", "utils", "layouts", "router", "routes", "api",
 })
 
+# Manifest fields that make a package a publishable library (an import target),
+# not an app with a page to observe. `main` alone is not one: Electron and Expo
+# apps declare it too.
+_LIBRARY_ENTRY_FIELDS = ("exports", "module", "types", "typings", "bin")
+# Files that mark a directory as a runnable UI app (a page a dev server serves).
+_APP_ENTRY_FILES = (
+    "index.html", "public/index.html", "src/index.html", "angular.json",
+    "vite.config.ts", "vite.config.js", "vite.config.mts", "vite.config.mjs", "vite.config.cjs",
+    "next.config.js", "next.config.mjs", "next.config.ts",
+    "nuxt.config.ts", "nuxt.config.js", "svelte.config.js", "astro.config.mjs",
+    "app.config.ts", "app.config.js",
+)
+
+
+def _is_library_package(pkg_data: Dict[str, Any], pkg_dir: str) -> bool:
+    """True for a package that ships code to import (exports/types/bin) and has
+    no app entry of its own. A UI framework in its deps is then what it builds
+    against (tests, peer typing), not a page OUMV can attach to."""
+    if not any(pkg_data.get(field) for field in _LIBRARY_ENTRY_FIELDS):
+        return False
+    return not any(os.path.isfile(os.path.join(pkg_dir, rel)) for rel in _APP_ENTRY_FILES)
+
 
 def _detect_package_json_entry(pkg_json_path: str, rel_dir: str = ".") -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]], List[str]]:
     """Inspects a single package.json for frontend or Node.js backend stack."""
@@ -29,9 +51,12 @@ def _detect_package_json_entry(pkg_json_path: str, rel_dir: str = ".") -> Tuple[
     try:
         with open(pkg_json_path, "r", encoding="utf-8") as f:
             pkg_data = json.load(f)
+        # Only this package's own manifest decides its stack: nothing is
+        # inherited from the workspace root or guessed from internal packages.
         deps = {
-            **pkg_data.get("dependencies", {}),
-            **pkg_data.get("devDependencies", {}),
+            **(pkg_data.get("peerDependencies") or {}),
+            **(pkg_data.get("devDependencies") or {}),
+            **(pkg_data.get("dependencies") or {}),
         }
 
         state_managers = []
@@ -70,7 +95,9 @@ def _detect_package_json_entry(pkg_json_path: str, rel_dir: str = ".") -> Tuple[
             fe_info.update({"framework": "react", "provider": "react", "adapter": "tokensafe-ui/oumv/react", "version": deps.get("react"), "oumv_supported": has_vite, "status": "ready" if has_vite else "needs-vite"})
         elif "vue" in deps:
             fe_info.update({"framework": "vue", "provider": "vue", "adapter": "tokensafe-ui/oumv/vue", "version": deps.get("vue"), "oumv_supported": has_vite, "status": "ready" if has_vite else "needs-vite"})
-        elif "solid-js" in deps or "@tokensafe-ui/core" in deps:
+        elif "solid-js" in deps:
+            # `@tokensafe-ui/core` is NOT a Solid marker: the monorepo's MCP,
+            # observer and oumv packages depend on it and have no UI at all.
             # Solid has no DOM-attached component registry: the bridge reads the dev
             # build's owner tree (DEV.hooks.afterCreateOwner), so it needs a Vite dev
             # server like React/Vue do.
@@ -78,7 +105,7 @@ def _detect_package_json_entry(pkg_json_path: str, rel_dir: str = ".") -> Tuple[
                 "framework": "solid",
                 "provider": "solid",
                 "adapter": "tokensafe-ui/solid",
-                "version": deps.get("solid-js") or deps.get("@tokensafe-ui/core"),
+                "version": deps.get("solid-js"),
                 "oumv_supported": has_vite,
                 "status": "ready" if has_vite else "needs-vite",
                 "note": "component discovery uses the Solid dev build's owner tree; the in-page bridge is the shared bridge-core generator",
@@ -101,6 +128,11 @@ def _detect_package_json_entry(pkg_json_path: str, rel_dir: str = ".") -> Tuple[
                 "note": "requires the Vite dev server with @analogjs/vite-plugin-angular 3.x (Angular 20+); discovery reads the Angular dev build's window.ng, and the Angular CLI dev server (ng serve / @angular/build) is out of scope",
             })
 
+        pkg_dir = os.path.dirname(pkg_json_path)
+        if "framework" in fe_info and fe_info.get("provider") != "node" and _is_library_package(pkg_data, pkg_dir):
+            # A component/tooling library: React/Solid in its deps is what it
+            # builds or tests against, not a page a dev server serves.
+            fe_info.update({"role": "library", "oumv_supported": False, "status": "library"})
         if "framework" in fe_info:
             fe_out = fe_info
 
@@ -123,7 +155,6 @@ def _detect_package_json_entry(pkg_json_path: str, rel_dir: str = ".") -> Tuple[
         # all. They used to vanish from `packages` even though their manifest was
         # listed in `detected_files`, so a monorepo looked fully covered when 4 of
         # its 6 packages had no OUMV adapter.
-        pkg_dir = os.path.dirname(pkg_json_path)
         bun_marker = (
             any(key in deps for key in ("@types/bun", "bun-types", "elysia"))
             or os.path.isfile(os.path.join(pkg_dir, "bun.lockb"))
@@ -231,7 +262,18 @@ def detect_project_stack(workspace_dir: str) -> Dict[str, Any]:
             for manager in pkg_managers:
                 if manager not in stack["package_managers"]:
                     stack["package_managers"].append(manager)
-            if fe_info:
+            if fe_info and fe_info.get("role") == "library":
+                _add_package({
+                    "role": "library",
+                    "path": rel,
+                    "framework": fe_info["framework"],
+                    "provider": fe_info["provider"],
+                    "adapter": None,
+                    "oumvSupported": False,
+                    "status": "library",
+                    "reason": "publishable library (exports/types/bin, no app entry): no page to observe",
+                })
+            elif fe_info:
                 if not stack["frontend"]:
                     stack["frontend"] = fe_info
                 _add_package({

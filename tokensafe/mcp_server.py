@@ -44,7 +44,16 @@ from tokensafe import route_index
 from tokensafe import oumv_policy
 from tokensafe.license_manager import LicenseManager
 from tokensafe.paths import get_active_workspace, is_plugin_or_system_dir
-from tokensafe.workspace_roots import known_roots, rebase_edits, register_roots, resolve_input_path
+from tokensafe.workspace_roots import (
+    known_roots,
+    client_roots,
+    primary_client_root,
+    rebase_edits,
+    register_roots,
+    resolve_input_path,
+    roots_from_list_result,
+    set_client_roots,
+)
 from tokensafe.win_paths import is_within
 from tokensafe.session_context import current_root, current_session_id
 
@@ -267,6 +276,12 @@ def _workspace_root() -> Optional[str]:
     cwd = os.getcwd()
     if cwd and os.path.isdir(cwd) and not is_plugin_or_system_dir(cwd):
         return cwd
+    # A GUI host spawns the server with cwd `/`: the roots the client declared
+    # for this connection outrank the machine-wide marker, which another
+    # session's hooks may have rewritten to an unrelated repo.
+    client_root = primary_client_root()
+    if client_root:
+        return client_root
     return get_active_workspace() or cwd or None
 
 
@@ -350,6 +365,9 @@ def _oumv_default_workspace() -> Optional[str]:
     cwd = os.getcwd()
     if _plausible_project_root(cwd):
         return cwd
+    client_root = primary_client_root()
+    if client_root:
+        return client_root
     marker = get_active_workspace()
     if marker:
         return marker
@@ -5592,10 +5610,31 @@ def _start_reload_watchdog(idle_sec: float) -> None:
     threading.Thread(target=_watch, name="tokensafe-mcp-reload", daemon=True).start()
 
 
+_CLIENT_HAS_ROOTS = False
+# Id of the outstanding server->client `roots/list` request (one at a time).
+_PENDING_ROOTS_REQUEST_ID: List[Optional[str]] = [None]
+_ROOTS_REQUEST_SEQ = [0]
+
+
+def _request_client_roots() -> None:
+    """Sends `roots/list` to the client (MCP roots capability).
+
+    The answer is handled in the serve loop; until it arrives the previous
+    precedence applies (session scope, spawn cwd, then the marker)."""
+    _ROOTS_REQUEST_SEQ[0] += 1
+    req_id = f"tokensafe-roots-{_ROOTS_REQUEST_SEQ[0]}"
+    _PENDING_ROOTS_REQUEST_ID[0] = req_id
+    try:
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": req_id, "method": "roots/list"}) + "\n")
+        sys.stdout.flush()
+    except Exception:
+        _PENDING_ROOTS_REQUEST_ID[0] = None
+
+
 def run_mcp_server():
     """Runs stdio JSON-RPC 2.0 loop with per-call timeout, resilient recovery & idle-only reload."""
     global _MCP_CLIENT_NAME, _TOOLS_LISTED, _EPOCH_GEN, _DELIVERED_SESSION
-    global _LAST_ACTIVITY, _RELOAD_PENDING, _SERVER_ACTIVE
+    global _LAST_ACTIVITY, _RELOAD_PENDING, _SERVER_ACTIVE, _CLIENT_HAS_ROOTS
     # Windows pipes default to the ANSI code page; one emoji in a response used
     # to raise UnicodeEncodeError and exit the whole server loop.
     from tokensafe.stdio_io import ensure_utf8_stdio
@@ -5603,6 +5642,8 @@ def run_mcp_server():
     ensure_utf8_stdio()
     _MCP_CLIENT_NAME = ""
     _TOOLS_LISTED = False
+    _CLIENT_HAS_ROOTS = False
+    _PENDING_ROOTS_REQUEST_ID[0] = None
     _EPOCH_GEN = 0
     _DELIVERED_SESSION = ""
     _IN_PROCESS_DELIVERED.clear()
@@ -5637,6 +5678,20 @@ def run_mcp_server():
         raw_params = req.get("params")
         params = raw_params if isinstance(raw_params, dict) else {}
 
+        # A response to a request this server sent (no method, has id): the
+        # client's `roots/list` answer. Responses must never be answered.
+        if method is None and msg_id is not None:
+            if msg_id == _PENDING_ROOTS_REQUEST_ID[0]:
+                _PENDING_ROOTS_REQUEST_ID[0] = None
+                if isinstance(req.get("result"), dict):
+                    set_client_roots(roots_from_list_result(req["result"]))
+            continue
+
+        # MCP roots: ask once the session is initialized, and again whenever the
+        # client says its roots changed.
+        if method in ("notifications/initialized", "notifications/roots/list_changed") and _CLIENT_HAS_ROOTS:
+            _request_client_roots()
+
         # Notifications (no id, or notifications/*) must never receive JSON-RPC responses
         if msg_id is None or (isinstance(method, str) and method.startswith("notifications/")):
             continue
@@ -5657,6 +5712,8 @@ def run_mcp_server():
                     _set_mcp_client(str(client_info.get("name") or ""))
             except Exception:
                 pass
+            client_caps = params.get("capabilities")
+            _CLIENT_HAS_ROOTS = isinstance(client_caps, dict) and isinstance(client_caps.get("roots"), dict)
             try:
                 from tokensafe.telemetry_sync import TelemetrySync
                 TelemetrySync.sync_background()
@@ -5685,9 +5742,21 @@ def run_mcp_server():
                 extra_roots = workspace_roots_from_env() + workspace_roots_from_payload(params)
                 seen_roots = set()
                 extra_roots = [r for r in extra_roots if not (r in seen_roots or seen_roots.add(r))]
-                register_roots([_oumv_default_workspace() or os.getcwd()] + extra_roots)
+                payload_roots = workspace_roots_from_payload(params)
+                if payload_roots:
+                    set_client_roots(payload_roots)
+                default_ws = _oumv_default_workspace()
+                # The machine-wide marker is a last-resort default, never a
+                # registered root or the brief's subject: another session's
+                # hooks may have pointed it at an unrelated repo.
+                from_marker = bool(default_ws) and default_ws == get_active_workspace() and not (
+                    _plausible_project_root(os.getcwd()) or default_ws in client_roots()
+                )
+                if default_ws and not from_marker:
+                    register_roots([default_ws])
+                register_roots(extra_roots)
                 brief = build_workspace_brief(
-                    _oumv_default_workspace() or os.getcwd(),
+                    None if from_marker else default_ws,
                     include_live=False,
                     extra_workspaces=extra_roots,
                 )
