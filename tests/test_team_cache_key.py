@@ -24,6 +24,23 @@ class TestTeamCacheKey(unittest.TestCase):
         self.assertEqual(key_a, key_b)
         self.assertTrue(key_a.startswith("src/svc.py::alpha::signature::"))
 
+    def test_key_invalidates_when_an_imported_module_changes(self):
+        root = tempfile.mkdtemp(prefix="repo_dep_")
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        os.makedirs(os.path.join(root, ".git"))
+        dep = os.path.join(root, "dep.py")
+        main = os.path.join(root, "main.py")
+        with open(dep, "w", encoding="utf-8") as f:
+            f.write("VALUE = 1\n")
+        with open(main, "w", encoding="utf-8") as f:
+            f.write("from dep import VALUE\n\n\ndef use():\n    return VALUE\n")
+
+        before = mcp_server._team_cache_key(main, "use")
+        with open(dep, "w", encoding="utf-8") as f:
+            f.write("VALUE = 2\n")
+        after = mcp_server._team_cache_key(main, "use")
+        self.assertNotEqual(before, after, "a dependency edit must invalidate the skeleton")
+
     def test_key_invalidates_on_file_edit_and_separates_dep_modes(self):
         root = tempfile.mkdtemp(prefix="repo_edit_")
         self.addCleanup(shutil.rmtree, root, ignore_errors=True)
