@@ -371,16 +371,44 @@ class AgentInstaller:
         script = os.path.join(PROJECT_ROOT, "hooks", script_name)
         return quote_hook_command([PYTHON_BIN, script])
 
+    BACKUP_KEEP = 5
+
+    @classmethod
+    def _backup_config(cls, config_file: str) -> None:
+        """Keeps the last BACKUP_KEEP distinct copies (.backup, .backup.1 ...).
+
+        A single .backup overwritten on every run lost the user's original
+        config after the second install. Identical content is not rotated, so
+        repeated runs never push the pre-TokenSafe copy out.
+        """
+        try:
+            with open(config_file, "rb") as f:
+                current = f.read()
+        except OSError:
+            return
+        first = f"{config_file}.backup"
+        try:
+            with open(first, "rb") as f:
+                if f.read() == current:
+                    return
+        except OSError:
+            pass
+        try:
+            for i in range(cls.BACKUP_KEEP - 1, 0, -1):
+                src = first if i == 1 else f"{first}.{i - 1}"
+                if os.path.exists(src):
+                    os.replace(src, f"{first}.{i}")
+            shutil.copy2(config_file, first)
+        except OSError:
+            pass
+
     @staticmethod
     def _load_json_with_backup(config_file: str) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
         """Reads a JSON config file after creating a .backup copy.
         If parsing fails or root is non-dict, refuses to overwrite existing data."""
         if not os.path.exists(config_file):
             return {}, None
-        try:
-            shutil.copy2(config_file, f"{config_file}.backup")
-        except Exception:
-            pass
+        AgentInstaller._backup_config(config_file)
         try:
             with open(config_file, "r", encoding="utf-8") as f:
                 data = json.load(f)
@@ -433,15 +461,13 @@ class AgentInstaller:
             os.makedirs(os.path.dirname(config_file), exist_ok=True)
             content = ""
             if os.path.exists(config_file):
-                try:
-                    shutil.copy2(config_file, f"{config_file}.backup")
-                except Exception:
-                    pass
+                cls._backup_config(config_file)
                 try:
                     with open(config_file, "r", encoding="utf-8") as f:
                         content = f.read()
-                except Exception:
-                    pass
+                except Exception as e:
+                    # Writing after a failed read would replace the user's config.
+                    return False, f"Could not read {config_file} ({e}); left untouched"
 
             toml_hook_cmd = json.dumps(kimi_cmd)
 
@@ -686,6 +712,27 @@ class AgentInstaller:
         cls._atomic_write_json(config_file, data)
         return True, "guards registered (shell + junk-read + prompt pipeline)"
 
+    # Any TOML table header: [table], [[array]], dotted/quoted keys included.
+    _TOML_HEADER_RE = re.compile(r'(?m)^(?=[ \t]*\[)')
+
+    @classmethod
+    def _strip_kimi_hook_tables(cls, content: str) -> Tuple[str, bool]:
+        """Drops only the [[hooks]] tables whose command runs kimi_hook.py.
+
+        Splitting on ``[[hooks]]`` alone glued every following table (``[mcp]``,
+        the user's own settings) onto the last TokenSafe hook, so uninstall
+        deleted them too.
+        """
+        keep = []
+        removed = False
+        for chunk in cls._TOML_HEADER_RE.split(content):
+            header = chunk.lstrip().split("\n", 1)[0].strip()
+            if re.match(r'\[\[\s*hooks\s*\]\]', header) and "kimi_hook.py" in chunk:
+                removed = True
+                continue
+            keep.append(chunk)
+        return "".join(keep), removed
+
     @classmethod
     def uninstall_hooks_config(cls, agent_key: str) -> Tuple[bool, str]:
         """Removes TokenSafe lifecycle hooks from agents that support them."""
@@ -696,26 +743,14 @@ class AgentInstaller:
             config_file = os.path.join(HOME, ".kimi-code", "config.toml")
             if not os.path.exists(config_file):
                 return True, "Kimi Code config.toml not found"
-            try:
-                shutil.copy2(config_file, f"{config_file}.backup")
-            except Exception:
-                pass
+            cls._backup_config(config_file)
             try:
                 with open(config_file, "r", encoding="utf-8") as f:
                     content = f.read()
             except Exception:
                 return False, f"Could not read {config_file}"
 
-            sections = re.split(r'(?m)^(?=\[\[hooks\]\])', content)
-            keep = []
-            removed = False
-            for s in sections:
-                if "kimi_hook.py" in s:
-                    removed = True
-                    continue
-                keep.append(s)
-
-            new_content = "".join(keep)
+            new_content, removed = cls._strip_kimi_hook_tables(content)
             new_content = re.sub(r'(?m)^[ \t]*#[ \t]*TokenSafe[^\n]*\n?', '', new_content)
             cleaned = new_content.strip()
             if not cleaned:
@@ -725,8 +760,9 @@ class AgentInstaller:
                 except Exception:
                     pass
 
-            with open(config_file, "w", encoding="utf-8") as f:
-                f.write(cleaned + "\n" if cleaned else "")
+            if not removed:
+                return True, "No TokenSafe hooks in config.toml"
+            cls._atomic_write_text(config_file, cleaned + "\n")
             return True, "Removed TokenSafe hooks from ~/.kimi-code/config.toml" if removed else "No TokenSafe hooks in config.toml"
 
         if agent_key == "claude_code":
@@ -1555,15 +1591,13 @@ WantedBy=default.target
 
             content = ""
             if os.path.exists(config_file):
-                try:
-                    shutil.copy2(config_file, f"{config_file}.backup")
-                except Exception:
-                    pass
+                cls._backup_config(config_file)
                 try:
                     with open(config_file, "r", encoding="utf-8") as f:
                         content = f.read()
-                except Exception:
-                    pass
+                except Exception as e:
+                    # Writing after a failed read would replace the user's config.
+                    return False, f"Could not read {config_file} ({e}); left untouched"
 
             toml_cmd = json.dumps(PYTHON_BIN)
             toml_srv = json.dumps(MCP_SERVER_PATH)
@@ -1672,7 +1706,7 @@ WantedBy=default.target
                 os.makedirs(os.path.dirname(mcp_file), exist_ok=True)
                 data, err = cls._load_json_with_backup(mcp_file)
                 if err or data is None:
-                    data = {}
+                    return False, err or f"Failed to parse {mcp_file}"
                 if "mcpServers" not in data or not isinstance(data["mcpServers"], dict):
                     data["mcpServers"] = {}
                 data["mcpServers"]["tokensafe"] = {
@@ -1691,7 +1725,7 @@ WantedBy=default.target
                 os.makedirs(os.path.dirname(installed_json), exist_ok=True)
                 inst_data, err = cls._load_json_with_backup(installed_json)
                 if err or inst_data is None:
-                    inst_data = {"version": 1, "plugins": []}
+                    return False, err or f"Failed to parse {installed_json}"
                 if "plugins" not in inst_data or not isinstance(inst_data["plugins"], list):
                     inst_data["plugins"] = []
 
@@ -1826,7 +1860,7 @@ WantedBy=default.target
                     with open(config_file, "r", encoding="utf-8") as f:
                         content = f.read()
                     if re.search(r'(?m)^\[mcp_servers\.tokensafe\]\s*$', content) or cls._CODEX_ORPHAN_LINE_RE.search(content):
-                        shutil.copy2(config_file, f"{config_file}.backup")
+                        cls._backup_config(config_file)
                         content = cls._clean_codex_orphans(content)
                         content = cls._CODEX_SECTION_RE.sub("", content)
                         cls._atomic_write_text(config_file, content.strip() + "\n" if content.strip() else "")
@@ -1966,7 +2000,7 @@ WantedBy=default.target
                     data = json.load(f)
                 servers = data.get("mcpServers")
                 if isinstance(servers, dict) and "tokensafe" in servers:
-                    shutil.copy2(config_path, f"{config_path}.backup")
+                    AgentInstaller._backup_config(config_path)
                     servers.pop("tokensafe")
                     with open(config_path, "w", encoding="utf-8") as f:
                         json.dump(data, f, indent=2)

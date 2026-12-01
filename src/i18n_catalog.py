@@ -154,34 +154,46 @@ def list_locales(messages_dir: str) -> List[str]:
         return []
 
 
-_LOCALE_CACHE: "OrderedDict[Tuple[str, str, float], LocaleCatalog]" = OrderedDict()
+_LOCALE_CACHE: "OrderedDict[Tuple[str, str, Tuple], LocaleCatalog]" = OrderedDict()
 _LOCALE_CACHE_MAX = 24
 
 
 def load_locale(messages_dir: str, locale: str) -> LocaleCatalog:
-    """Parses every catalog file of a locale. Cached by directory mtime."""
+    """Parses every catalog file of a locale.
+
+    Cached by each file's (name, mtime_ns, size). A directory mtime only
+    changes when files are added or removed, so an edit made in place (an
+    editor save, git checkout) kept serving the old text and `dict apply`
+    wrote that stale text back over the fresh edit.
+    """
     messages_dir = os.path.abspath(messages_dir)
     locale_dir = os.path.join(messages_dir, locale)
     try:
-        mtime = os.path.getmtime(locale_dir)
+        names = sorted(
+            (d for d in os.scandir(locale_dir)
+             if d.is_file() and d.name.lower().endswith(CATALOG_EXTS)),
+            key=lambda d: d.name,
+        )
     except OSError:
-        mtime = 0.0
-    key = (messages_dir, locale, mtime)
+        names = []
+    signature = []
+    for dirent in names:
+        try:
+            st = dirent.stat()
+        except OSError:
+            continue
+        signature.append((dirent.name, st.st_mtime_ns, st.st_size))
+    key = (messages_dir, locale, tuple(signature))
     cached = _LOCALE_CACHE.get(key)
     if cached is not None:
         _LOCALE_CACHE.move_to_end(key)
         return cached
 
     catalog = LocaleCatalog(messages_dir=messages_dir, locale=locale)
-    try:
-        names = sorted(os.scandir(locale_dir), key=lambda d: d.name)
-    except OSError:
-        names = []
     for dirent in names:
-        if not dirent.is_file() or not dirent.name.lower().endswith(CATALOG_EXTS):
-            continue
         try:
-            with open(dirent.path, "r", encoding="utf-8", errors="replace") as handle:
+            # newline="" keeps CRLF catalogs CRLF when apply writes them back.
+            with open(dirent.path, "r", encoding="utf-8", errors="replace", newline="") as handle:
                 text = handle.read()
         except OSError:
             continue
@@ -546,8 +558,21 @@ def apply(
         diffs.extend(diff)
         if not dry_run:
             abspath = os.path.join(catalog.messages_dir, relpath)
+            try:
+                with open(abspath, "r", encoding="utf-8", errors="replace", newline="") as handle:
+                    on_disk = handle.read()
+            except OSError:
+                on_disk = None
+            if on_disk != text:
+                # Changed since it was parsed: writing would revert that edit.
+                for c in changed:
+                    if c["file"] == relpath:
+                        refused[c["path"]] = "refused: file changed on disk since it was read; re-run"
+                changed = [c for c in changed if c["file"] != relpath]
+                del diffs[len(diffs) - len(diff):]
+                continue
             tmp = abspath + ".tokensafe.tmp"
-            with open(tmp, "w", encoding="utf-8") as handle:
+            with open(tmp, "w", encoding="utf-8", newline="") as handle:
                 handle.write(new_text)
             os.replace(tmp, abspath)
             written.append(relpath)

@@ -184,8 +184,40 @@ Inert unless TOKENSAFE_OUMV_AUTOMOUNT=1, which `tokensafe run-backend` sets.
 TOKENSAFE_OUMV_READ_ONLY=1 mounts the spec §8.5 read-only deployment: the writing
 methods are not registered at all, so applyEdit/previewEdit/verify/build answer
 -32601 instead of being refused by a handler.
+
+Python imports only the first `sitecustomize` on sys.path, and this directory is
+prepended to PYTHONPATH, so the one it shadows (a venv's, a distro's, the
+project's own) is located and run below.
 """
 import os
+
+
+def _tokensafe_chain_sitecustomize():
+    import sys
+    import importlib.machinery
+    import importlib.util
+
+    try:
+        here = os.path.dirname(os.path.realpath(__file__))
+    except NameError:
+        return
+    rest = [p for p in sys.path if os.path.realpath(p or os.curdir) != here]
+    try:
+        spec = importlib.machinery.PathFinder.find_spec("sitecustomize", rest)
+    except Exception:
+        return
+    if spec is None or spec.loader is None or not spec.origin:
+        return
+    if os.path.realpath(spec.origin) == os.path.realpath(__file__):
+        return
+    try:
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+    except Exception as exc:  # the shadowed hook's own failure stays visible
+        print(f"[tokensafe] chained sitecustomize {spec.origin} failed: {exc}", file=sys.stderr)
+
+
+_tokensafe_chain_sitecustomize()
 
 if os.environ.get("TOKENSAFE_OUMV_AUTOMOUNT") == "1":
     _READ_ONLY = os.environ.get("TOKENSAFE_OUMV_READ_ONLY") in ("1", "true", "yes", "on")

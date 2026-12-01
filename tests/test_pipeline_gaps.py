@@ -54,7 +54,7 @@ class TestCompoundStageRewrites(unittest.TestCase):
     def test_pipe_stage_preserved(self):
         new_cmd, _, _ = self.cs.sanitize("cd /tmp && ls -la")
         self.assertIsNotNone(new_cmd)
-        self.assertEqual(new_cmd, "cd /tmp && ls -1 -p")
+        self.assertEqual(new_cmd, "cd /tmp && ls -1 -p -a")
 
     def test_excludes_never_leak_into_next_stage(self):
         # Regression: excludes used to be appended to the tail of the command

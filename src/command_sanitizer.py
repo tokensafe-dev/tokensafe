@@ -69,7 +69,7 @@ class CommandSanitizer:
     _GIT_DIFF_LIMIT_RE = re.compile(r"(?:\s-[0-9]+|\s-n\s*\d+|\s--max-count[=\s]\d+)")
     _GIT_SHOW_SHORT_RE = re.compile(r"--stat|--name-only|--name-status|\s-s\b|--oneline")
     _CURL_FILE_RE = re.compile(r"-o\s|-O\b|--output|-F\b|--form|-T\b|--upload-file|-I\b|--head")
-    _LS_VERBOSE_RE = re.compile(r"\bls\s+-[lah1pF]*(?:l|a)[lah1pF]*(?=\s|$)")
+    _LS_VERBOSE_RE = re.compile(r"\bls\s+-([lahA1pF]*l[lahA1pF]*)(?=\s|$)")
     _PKG_MANAGER_TEST_RE = re.compile(r"\b(?:yarn|npm|pnpm|bun)\s+(?:run\s+)?test(?:[:_-][\w.-]+)?\b")
     _NPM_TEST_RE = re.compile(r"\bnpm\s+(?:run\s+)?test[\w:./-]*")
     _CD_RE = re.compile(r'^\s*(?:cd|pushd)\s+(?:--\s+)?(["\']?)(.+?)\1\s*$')
@@ -263,6 +263,53 @@ class CommandSanitizer:
                 return True
         return False
 
+    _FIND_COMPLEX_ARGS = frozenset({
+        "-o", "-or", "-exec", "-execdir", "-ok", "-okdir", "-delete", "(", "\\(", "!",
+        "-print", "-print0", "-printf", "-fprint", "-fprint0", "-fprintf", "-ls", "-fls",
+        "-prune", "-quit",
+    })
+    _FIND_PRUNE = (
+        "-not -path '*/.git' -not -path '*/.git/*' -not -path '*/node_modules/*' "
+        "-not -path '*/venv/*' -not -path '*/.venv/*'"
+    )
+    # git diff modes whose result is an exit status or a list of files: hiding
+    # lockfiles there changes the answer (diff --quiet passes on a lock change).
+    _GIT_DIFF_FILE_MODES = (
+        "--quiet", "--exit-code", "--name-only", "--name-status", "--stat", "--numstat",
+        "--shortstat", "--dirstat", "--summary", "--check", "--raw", "--no-patch",
+    )
+    # curl short options that consume the rest of a clustered flag as their value.
+    _CURL_ARG_SHORT = frozenset("AbcCdDeEFHKmoPQrTuUwxXyYz")
+
+    @classmethod
+    def _git_diff_reports_files(cls, arg: str) -> bool:
+        return arg == "-s" or any(arg == m or arg.startswith(m + "=") for m in cls._GIT_DIFF_FILE_MODES)
+
+    @staticmethod
+    def _python_module(cmd_args: List[str]) -> str:
+        """Module run by `python -m <module>` (empty when not -m)."""
+        for i, a in enumerate(cmd_args):
+            if a == "-m":
+                return cmd_args[i + 1] if i + 1 < len(cmd_args) else ""
+            if a.startswith("-m") and len(a) > 2:
+                return a[2:]
+            if not a.startswith("-"):
+                return ""
+        return ""
+
+    @classmethod
+    def _curl_fails_on_http_error(cls, cmd_args: List[str]) -> bool:
+        for a in cmd_args:
+            if a in ("--fail", "--fail-with-body", "--fail-early"):
+                return True
+            if a.startswith("-") and not a.startswith("--"):
+                for ch in a[1:]:
+                    if ch == "f":
+                        return True
+                    if ch in cls._CURL_ARG_SHORT:
+                        break
+        return False
+
     @classmethod
     def _optimize_stage(cls, stage: str, cwd: Optional[str] = None) -> Optional[Tuple[str, int, str, Optional[Tuple[str, int]]]]:
         """
@@ -299,7 +346,8 @@ class CommandSanitizer:
 
             # git diff: exclude lockfiles/bundles when diffing unscoped repository
             if subcmd == "diff":
-                if not any(a.startswith(":!") for a in sub_args) and ":!" not in stage:
+                if not any(a.startswith(":!") for a in sub_args) and ":!" not in stage \
+                        and not any(cls._git_diff_reports_files(a) for a in sub_args):
                     has_path = any(not a.startswith("-") and not cls._GIT_REF_RE.match(a) for a in sub_args)
                     if not has_path:
                         excludes_str = " ".join(cls.LOCKFILE_EXCLUDES)
@@ -312,7 +360,15 @@ class CommandSanitizer:
             # git log: cap unbounded commit history
             elif subcmd == "log":
                 has_limit = bool(cls._GIT_DIFF_LIMIT_RE.search(stage))
-                if not has_limit:
+                # -n 10 --reverse prints the 10 NEWEST commits oldest-first, not the
+                # first 10; date bounds and A..B ranges are already bounded.
+                bounded = any(
+                    a == "--reverse"
+                    or a.startswith(("--since", "--after", "--until", "--before"))
+                    or (".." in a and not a.startswith("-"))
+                    for a in sub_args
+                )
+                if not has_limit and not bounded:
                     if "--oneline" not in sub_args:
                         new_stage = re.sub(r"\b(git(?:\s+-C\s+\S+)?\s+log)\b", r"\1 -n 10 --oneline", stage, count=1)
                     else:
@@ -357,12 +413,12 @@ class CommandSanitizer:
                     return wrapped, 2500, "Wrapped git commit with tokensafe wrap to compact pre-commit hooks and test output", None
 
         # pytest (or python -m pytest): compact quiet traceback
-        if cmd_tok == "pytest" or (cmd_tok.startswith("python") and "-m" in cmd_args and "pytest" in cmd_args):
+        if cmd_tok == "pytest" or (cmd_tok.startswith("python") and cls._python_module(cmd_args) == "pytest"):
             if "--tb=" not in stage and "-q" not in cmd_args and "--quiet" not in cmd_args:
                 return f"{stage} -q --tb=short", 800, "Applied short traceback to pytest", None
 
         # python -m unittest (or python3 -m unittest): wrap with tokensafe wrap to fold test noise
-        if cmd_tok.startswith("python") and "-m" in cmd_args and "unittest" in cmd_args:
+        if cmd_tok.startswith("python") and cls._python_module(cmd_args) == "unittest":
             if cls._is_tokensafe_available() and not cls._TOKENSAFE_WRAP_RE.search(stage):
                 wrapped = f"tokensafe wrap {shlex.quote(stage)}"
                 return wrapped, 2000, "Wrapped python unittest with tokensafe wrap to compact test results into one-line summary", None
@@ -395,12 +451,14 @@ class CommandSanitizer:
 
         # find: prune unbounded recursion on simple directory crawls (avoid breaking -o / -exec / -delete expressions)
         if cmd_tok == "find" and "node_modules" not in stage and ".git" not in stage:
-            has_complex = any(a in ("-o", "-or", "-exec", "-execdir", "-delete", "(") for a in cmd_args)
+            # An action before the appended tests would run on pruned paths too.
+            has_complex = any(a in cls._FIND_COMPLEX_ARGS for a in cmd_args)
             if not has_complex and (
                 re.search(r"\bfind\s+(\.|\/|[\w./-]+)\s*$", stage)
                 or re.search(r"\bfind\s+\.\s+-name\b", stage)
             ):
-                new_stage = f"{stage} -not -path '*/.*' -not -path '*/node_modules/*' -not -path '*/venv/*'"
+                # '*/.*' also hid the dot-files being searched for (find . -name .env).
+                new_stage = f"{stage} {cls._FIND_PRUNE}"
                 return new_stage, 1500, "Pruned .git, node_modules, and venv from find", None
 
         # grep / egrep recursive search: exclude junk dirs and cap output
@@ -462,12 +520,17 @@ class CommandSanitizer:
 
         # curl printing to stdout
         if cmd_tok == "curl":
-            if not cls._CURL_FILE_RE.search(stage):
+            if not cls._CURL_FILE_RE.search(stage) and not cls._curl_fails_on_http_error(cmd_args):
                 return stage, 3000, "Capped curl stdout to 4096 bytes", cls._CAP_BYTES_4K
 
         # ls: replace verbose flags (-l, -a, -la, -lah) while preserving functional flags like -R, -t, -S
         if cmd_tok == "ls" and cls._LS_VERBOSE_RE.search(stage):
-            new_stage = cls._LS_VERBOSE_RE.sub("ls -1 -p", stage, count=1)
+            # -a/-A select WHICH entries are listed; dropping them hid dotfiles.
+            def _compact_ls(m: "re.Match[str]") -> str:
+                flags = m.group(1)
+                keep = "".join(f for f in "aA" if f in flags)
+                return "ls -1 -p" + (f" -{keep}" if keep else "")
+            new_stage = cls._LS_VERBOSE_RE.sub(_compact_ls, stage, count=1)
             return new_stage, 380, "Replaced verbose ls flags with compact, secret-safe format (-1 -p)", None
 
         return None
