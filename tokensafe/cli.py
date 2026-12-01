@@ -1011,8 +1011,8 @@ def main(argv: Optional[List[str]] = None):
             token_roots.append(os.path.abspath(root_flag))
         if os.path.basename(tool) in ("java", "php", "node", "npm", "npx"):
             print(f"⚡ Launching {os.path.basename(tool)} with the Sextant runtime")
-            # Go/Node/.NET and the PHP sidecar read the env; Java takes the CLI
-            # flag, which `sidecar_run_command` already appends.
+            # Every adapter (Java and PHP sidecars included) reads the token from
+            # the env, so it never lands on argv where `ps` would show it.
             env, argv_rest = oumv_policy.with_session_token(
                 oumv_policy.spawn_env(), token_roots, "backend", argv=argv_rest, tool=tool
             )

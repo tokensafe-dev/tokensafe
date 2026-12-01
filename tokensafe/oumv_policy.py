@@ -107,9 +107,10 @@ def spawn_env(env: Optional[Dict[str, str]] = None) -> Dict[str, str]:
     return base
 
 
-# Session-token inputs each adapter actually reads (verified against the
-# adapters): Python/Go/Node read TOKENSAFE_OUMV_AUTH_TOKEN, the PHP sidecar
-# reads OUMV_TOKEN (or --token), the Java sidecar only takes --token.
+# Session-token inputs the adapters read: Python/Go/Node/.NET, the Vite plugin,
+# the Angular bridge and the Java sidecar read TOKENSAFE_OUMV_AUTH_TOKEN (then
+# OUMV_TOKEN); the PHP sidecar reads OUMV_TOKEN first. Both are always set, and
+# the token never goes on a command line, where `ps` would show it.
 TOKEN_ENV = "TOKENSAFE_OUMV_AUTH_TOKEN"
 PHP_TOKEN_ENV = "OUMV_TOKEN"
 
@@ -134,8 +135,9 @@ def with_session_token(
 
     A token the user already chose (``--token`` on the command line, or either
     env var) is kept; otherwise a fresh ``secrets.token_hex(16)`` is generated.
-    It reaches the runtime through the input its adapter reads (both env vars,
-    plus ``--token`` for Java) and is recorded, mode 0600, in
+    It reaches the runtime through the environment only (both env vars, for
+    every language, Java included); argv is never extended, so the token does
+    not show up in ``ps``. It is recorded, mode 0600, in
     ``TOKENSAFE_HOME/tokens/<ws_id>.json`` for every root in ``workspaces`` so
     the gateway can send it even when the adapter's descriptor omits it.
     The token is never printed. Returns ``(env, argv)``.
@@ -151,9 +153,6 @@ def with_session_token(
     for name in (TOKEN_ENV, PHP_TOKEN_ENV):
         if not str(out_env.get(name) or "").strip():
             out_env[name] = token
-    if tool_name == "java" and _flag_value(out_argv, "--token") is None:
-        # The Java sidecar reads no token env; an argv flag is its only input.
-        out_argv += ["--token", token]
     from tokensafe import oumv_home
     seen = set()
     for root in workspaces:

@@ -75,16 +75,20 @@ class SessionTokenTest(_Base):
         env2, _ = oumv_policy.with_session_token({}, [self.ws], "backend")
         self.assertNotEqual(env2["TOKENSAFE_OUMV_AUTH_TOKEN"], token)
 
-    def test_java_gets_the_flag_and_a_user_token_is_kept(self):
-        _, argv = oumv_policy.with_session_token({}, [self.ws], "backend",
-                                                 argv=["java", "OumvSpring.java", "--root", "."])
-        self.assertEqual(argv[-2], "--token")
-        self.assertEqual(argv[-1], oumv_home.read_session_token(self.ws, "backend"))
+    def test_java_gets_the_token_in_env_never_on_argv_and_a_user_token_is_kept(self):
+        env, argv = oumv_policy.with_session_token({}, [self.ws], "backend",
+                                                   argv=["java", "OumvSpring.java", "--root", "."])
+        token = oumv_home.read_session_token(self.ws, "backend")
+        self.assertEqual(argv, ["java", "OumvSpring.java", "--root", "."])
+        self.assertNotIn("--token", argv)
+        self.assertNotIn(token, " ".join(argv))
+        self.assertEqual(env["TOKENSAFE_OUMV_AUTH_TOKEN"], token)
+        self.assertEqual(env["OUMV_TOKEN"], token)
 
         env, argv = oumv_policy.with_session_token({"TOKENSAFE_OUMV_AUTH_TOKEN": "mine"}, [self.ws], "backend",
                                                    argv=["java", "X.java"])
         self.assertEqual(env["TOKENSAFE_OUMV_AUTH_TOKEN"], "mine")
-        self.assertEqual(argv[-2:], ["--token", "mine"])
+        self.assertEqual(argv, ["java", "X.java"])
         self.assertEqual(oumv_home.read_session_token(self.ws, "backend"), "mine")
 
         env, argv = oumv_policy.with_session_token({}, [self.ws], "backend",
@@ -112,6 +116,70 @@ class SessionTokenTest(_Base):
                 cli.main(["run-backend", "php", "-S", "127.0.0.1:7332", "oumv-php", "--root", self.ws])
         token = captured["env"]["OUMV_TOKEN"]
         self.assertEqual(oumv_home.read_session_token(self.ws, "backend"), token)
+        self.assertNotIn(token, " ".join(str(c) for c in printed.call_args_list))
+
+    def _run_backend(self, tool_path, argv):
+        from tokensafe import cli
+
+        captured = {}
+
+        def fake_exec(path, exec_argv, env):
+            captured.update(path=path, argv=exec_argv, env=env)
+            raise SystemExit(0)
+
+        cwd = os.getcwd()
+        os.chdir(self.ws)
+        self.addCleanup(os.chdir, cwd)
+        with patch("tokensafe.cli.shutil.which", return_value=tool_path), \
+                patch("tokensafe.cli.os.execvpe", side_effect=fake_exec), \
+                patch("tokensafe.auto_inject.ensure_python_autoload", return_value=None), \
+                patch("tokensafe.oumv_policy.current", return_value=("full", "solo")), \
+                patch("builtins.print"):
+            with self.assertRaises(SystemExit):
+                cli.main(["run-backend", *argv])
+        return captured
+
+    def test_run_backend_java_passes_the_token_in_env_not_argv(self):
+        captured = self._run_backend("/usr/bin/java",
+                                     ["java", "OumvSpring.java", "--root", self.ws, "--port", "7331"])
+        token = captured["env"]["TOKENSAFE_OUMV_AUTH_TOKEN"]
+        self.assertRegex(token, r"^[0-9a-f]{32}$")
+        self.assertEqual(captured["argv"], ["java", "OumvSpring.java", "--root", self.ws, "--port", "7331"])
+        self.assertNotIn("--token", captured["argv"])
+        self.assertFalse(any(token in str(arg) for arg in captured["argv"]))
+        self.assertEqual(oumv_home.read_session_token(self.ws, "backend"), token)
+
+    def test_run_backend_dotnet_gets_the_env_token(self):
+        captured = self._run_backend("/usr/local/bin/dotnet", ["dotnet", "run"])
+        token = captured["env"]["TOKENSAFE_OUMV_AUTH_TOKEN"]
+        self.assertTrue(token)
+        self.assertEqual(captured["argv"], ["dotnet", "run"])
+        self.assertEqual(oumv_home.read_session_token(self.ws, "backend"), token)
+
+    def test_dev_runs_vite_with_the_token_in_env_only(self):
+        from tokensafe import cli
+
+        captured = {}
+
+        def fake_run(cmd, cwd=None, env=None, **_kwargs):
+            captured.update(cmd=cmd, cwd=cwd, env=env)
+            return type("Done", (), {"returncode": 0})()
+
+        stack = {"frontend": {"framework": "react", "vite": True, "root": "."}, "packages": []}
+        with patch("tokensafe.retrofit.detect_project_stack", return_value=stack), \
+                patch("tokensafe.retrofit.resolve_zero_footprint_vite_command",
+                      return_value=(["npx", "tokensafe-ui", "dev", self.ws], "test")), \
+                patch("tokensafe.cli.subprocess.run", side_effect=fake_run), \
+                patch("tokensafe.oumv_policy.current", return_value=("full", "solo")), \
+                patch("builtins.print") as printed:
+            with self.assertRaises(SystemExit) as done:
+                cli.main(["dev", self.ws])
+        self.assertEqual(done.exception.code, 0)
+        token = captured["env"]["TOKENSAFE_OUMV_AUTH_TOKEN"]
+        self.assertRegex(token, r"^[0-9a-f]{32}$")
+        self.assertEqual(captured["env"]["OUMV_TOKEN"], token)
+        self.assertFalse(any(token in str(arg) for arg in captured["cmd"]))
+        self.assertEqual(oumv_home.read_session_token(self.ws, "frontend"), token)
         self.assertNotIn(token, " ".join(str(c) for c in printed.call_args_list))
 
     def test_gateway_sends_the_recorded_token_when_the_descriptor_has_none(self):
