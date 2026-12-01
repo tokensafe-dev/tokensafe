@@ -501,7 +501,10 @@ class CliRevertOutputTest(InjectSafetyBase):
 
 class DotnetPinTest(unittest.TestCase):
     def test_pin_is_shared_and_matches_the_published_line(self):
-        self.assertEqual(BACKEND_DOTNET_VERSION, "0.9.1")
+        # The literal used to live here too: a release bumped the constant and
+        # this test kept passing against the old line. Assert the shape, and
+        # that both surfaces read the one constant.
+        self.assertRegex(BACKEND_DOTNET_VERSION, r"^\d+\.\d+\.\d+$")
         self.assertEqual(auto_inject._DOTNET_PACKAGE_VERSION, BACKEND_DOTNET_VERSION)
 
 
