@@ -205,6 +205,14 @@ Rules:
 
     HISTORY_DISTILL_TIMEOUT = 8.0
 
+    @staticmethod
+    def _history_cache_key(raw_text: str) -> str:
+        # The key used to be the first 4000 characters, so two long transcripts
+        # that shared a prefix collided and one received the other's ledger.
+        import hashlib
+        digest = hashlib.sha256(raw_text.encode("utf-8", "ignore")).hexdigest()
+        return f"HIST:{len(raw_text)}:{digest}"
+
     @classmethod
     def distill_history(cls, raw_text: str) -> Optional[str]:
         """
@@ -218,7 +226,7 @@ Rules:
             return None
         if cls._cooldown_active():
             return None
-        cache_key_text = "HIST:" + raw_text[:4000]
+        cache_key_text = cls._history_cache_key(raw_text)
         cached = DistillationCache.get(cache_key_text)
         if cached:
             return cached
