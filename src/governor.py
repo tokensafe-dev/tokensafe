@@ -120,45 +120,136 @@ class ContextGovernor:
             return any(isinstance(b, dict) and b.get("type") == "tool_result" for b in c)
         return False
 
+    @staticmethod
+    def _first_text_line(content: Any) -> str:
+        """First non-empty line of a message's text, for string or block content.
+
+        `"".splitlines()[0]` raised IndexError on an empty user message (ingest
+        emits one for a message holding only a document block), and the governor
+        is not wrapped in a try, so the proxy request died with no response.
+        """
+        texts: List[str] = []
+        if isinstance(content, str):
+            texts.append(content)
+        elif isinstance(content, list):
+            for blk in content:
+                if isinstance(blk, dict) and blk.get("type") == "text" and isinstance(blk.get("text"), str):
+                    texts.append(blk["text"])
+        for text in texts:
+            for line in text.splitlines():
+                if line.strip():
+                    return line.strip()[:80]
+        return ""
+
+    @classmethod
+    def _epoch_summary(cls, middle_turns: List[Dict[str, Any]], label: str) -> str:
+        """Deterministic ledger for folded turns: same turns in, same bytes out."""
+        intents: List[str] = []
+        tool_counts: Dict[str, int] = {}
+        tool_results = 0
+        tool_errors = 0
+        for m in middle_turns:
+            role = m.get("role")
+            if role == "user" and not cls._starts_with_tool_result(m):
+                line = cls._first_text_line(m.get("content", ""))
+                if line:
+                    intents.append(f"- {line}")
+            for tc in m.get("tool_calls") or []:
+                if isinstance(tc, dict):
+                    name = str((tc.get("function") or {}).get("name") or "tool")
+                    tool_counts[name] = tool_counts.get(name, 0) + 1
+            if role == "tool":
+                tool_results += 1
+                if m.get("_tokensafe_is_error"):
+                    tool_errors += 1
+        lines = [f"[{label}: Consolidated {len(middle_turns)} turns]", "Historical turn goals:"]
+        lines.extend(intents[:8] or ["- (none recorded)"])
+        if tool_counts:
+            used = ", ".join(f"{n}×{c}" for n, c in sorted(tool_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:12])
+            lines.append(f"Tools used: {used}")
+        if tool_results:
+            lines.append(
+                f"Tool results folded: {tool_results}"
+                + (f" ({tool_errors} failed)" if tool_errors else "")
+                + ". Their full output is no longer in context; re-run or re-read what you still need."
+            )
+        lines.append("...")
+        return "\n".join(lines)
+
+    @classmethod
+    def _rollover_cut(cls, governed_messages: List[Dict[str, Any]]) -> int:
+        sys_offset = 1 if governed_messages[0].get("role") in ("system", "developer") else 0
+        start_idx = max(sys_offset, len(governed_messages) - 3)
+        # Never cut inside a tool_use -> tool_result boundary
+        while start_idx > sys_offset and cls._starts_with_tool_result(governed_messages[start_idx]):
+            start_idx -= 1
+        return start_idx
+
     @classmethod
     def _consolidate_middle_turns(
         cls,
         governed_messages: List[Dict[str, Any]],
         label: str = "Context Governor Ledger",
+        cut: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
         sys_msg = (
             governed_messages[0]
             if governed_messages[0].get("role") in ("system", "developer")
             else None
         )
-        start_idx = max(1 if sys_msg else 0, len(governed_messages) - 3)
-        # Never cut inside a tool_use -> tool_result boundary
-        while start_idx > (1 if sys_msg else 0) and cls._starts_with_tool_result(governed_messages[start_idx]):
-            start_idx -= 1
+        start_idx = cls._rollover_cut(governed_messages) if cut is None else cut
 
         recent_turns = governed_messages[start_idx:]
         middle_turns = governed_messages[(1 if sys_msg else 0):start_idx]
         if not middle_turns:
             return governed_messages
 
-        middle_user_intents = []
-        for m in middle_turns:
-            c = m.get("content", "")
-            if m.get("role") == "user" and isinstance(c, str):
-                first_line = c.splitlines()[0][:80]
-                if first_line:
-                    middle_user_intents.append(f"- {first_line}")
-
-        summary_note = (
-            f"[{label}: Consolidated {len(middle_turns)} turns]\n"
-            f"Historical turn goals:\n" + "\n".join(middle_user_intents[:8]) + "\n..."
-        )
+        summary_note = cls._epoch_summary(middle_turns, label)
         consolidated = []
         if sys_msg:
             consolidated.append(sys_msg)
         consolidated.append({"role": "system", "content": summary_note})
         consolidated.extend(recent_turns)
         return consolidated
+
+    # Append-only epochs: the client resends its FULL history every turn, so a
+    # rollover recomputed per request moved the cut and rewrote the ledger each
+    # time ("Consolidated N turns" changed), breaking the prompt cache right after
+    # the system prompt on every call. The boundary of the last rollover is kept
+    # per conversation; while the folded prefix is byte-identical, the same cut is
+    # reused and only turns appended after it change.
+    _EPOCHS: "Dict[str, Dict[str, Any]]" = {}
+    _EPOCHS_MAX = 32
+
+    @staticmethod
+    def _digest(obj: Any) -> str:
+        import hashlib
+        return hashlib.sha256(
+            json.dumps(obj, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")
+        ).hexdigest()
+
+    @classmethod
+    def _conversation_key(cls, session_id: str, messages: List[Dict[str, Any]]) -> str:
+        return f"{session_id}:{cls._digest(messages[:2])}"
+
+    @classmethod
+    def _reuse_epoch(cls, key: str, messages: List[Dict[str, Any]]) -> Optional[int]:
+        epoch = cls._EPOCHS.get(key)
+        if not epoch:
+            return None
+        cut = int(epoch.get("cut", 0))
+        if cut <= 0 or cut >= len(messages):
+            return None
+        if cls._digest(messages[:cut]) != epoch.get("prefix"):
+            return None
+        return cut
+
+    @classmethod
+    def _store_epoch(cls, key: str, messages: List[Dict[str, Any]], cut: int) -> None:
+        cls._EPOCHS.pop(key, None)
+        cls._EPOCHS[key] = {"cut": cut, "prefix": cls._digest(messages[:cut])}
+        while len(cls._EPOCHS) > cls._EPOCHS_MAX:
+            cls._EPOCHS.pop(next(iter(cls._EPOCHS)), None)
 
     @classmethod
     def govern_messages(
@@ -213,14 +304,35 @@ class ContextGovernor:
                 current_tokens = cls._calculate_total_tokens(governed_messages)
                 actions_taken.append("ast_fold_tail_code")
 
-            # Atomic Epoch Rollover only when still above epoch limit
+            # Atomic Epoch Rollover only when still above epoch limit. An earlier
+            # rollover of this conversation is reused while its folded prefix is
+            # unchanged, so the ledger and everything before the cut stay
+            # byte-identical across turns (prompt cache holds). A new cut is taken
+            # only when the reused epoch is itself over the limit again.
             if current_tokens > max_budget and len(governed_messages) > 6:
-                governed_messages = cls._consolidate_middle_turns(
-                    governed_messages, label="Epoch Ledger"
-                )
-                actions_taken.append("epoch_rollover")
-                epoch_rollover = True
-                current_tokens = cls._calculate_total_tokens(governed_messages)
+                conv_key = cls._conversation_key(session_id, governed_messages)
+                cut = cls._reuse_epoch(conv_key, governed_messages)
+                if cut is not None:
+                    candidate = cls._consolidate_middle_turns(governed_messages, label="Epoch Ledger", cut=cut)
+                    candidate_tokens = cls._calculate_total_tokens(candidate)
+                    if candidate_tokens <= max_budget:
+                        governed_messages = candidate
+                        current_tokens = candidate_tokens
+                        actions_taken.append("epoch_reuse")
+                        epoch_rollover = True
+                    else:
+                        cut = None
+                if cut is None:
+                    new_cut = cls._rollover_cut(governed_messages)
+                    consolidated = cls._consolidate_middle_turns(
+                        governed_messages, label="Epoch Ledger", cut=new_cut
+                    )
+                    if consolidated is not governed_messages:
+                        cls._store_epoch(conv_key, governed_messages, new_cut)
+                    governed_messages = consolidated
+                    actions_taken.append("epoch_rollover")
+                    epoch_rollover = True
+                    current_tokens = cls._calculate_total_tokens(governed_messages)
         else:
             # Explicit tight-budget cascading reduction
             folded_any = False

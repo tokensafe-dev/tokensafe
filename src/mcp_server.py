@@ -1613,6 +1613,83 @@ def _is_binary_file(path: str, probe_bytes: int = 4096) -> bool:
 _LAST_READ_WINDOWS: Dict[str, List[Tuple[int, int]]] = {}
 _LAST_READ_WINDOWS_LOCK = threading.Lock()
 _MAX_READ_WINDOWS = 8
+# The file's lines when its windows were recorded: windows are always line
+# numbers in THIS snapshot. Once the file changes (apply_edits, the agent's own
+# Edit tool, a formatter), the windows are carried to the new line numbers by a
+# line diff, so a window read at 100-140 follows its text after 30 lines are
+# inserted above it instead of pointing at whatever now sits at 100-140.
+_READ_SNAPSHOTS: Dict[str, Tuple[Tuple[int, int], List[str]]] = {}
+_MAX_READ_SNAPSHOTS = 64
+
+
+def _file_signature(path: str) -> Optional[Tuple[int, int]]:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_size)
+
+
+def _remap_windows(windows: List[Tuple[int, int]], old: List[str], new: List[str]) -> List[Tuple[int, int]]:
+    """Carries 1-based line windows from `old` to `new` lines.
+
+    Unchanged lines move with their text; a boundary on a replaced line snaps to
+    the edge of the replacement; a window whose every line was deleted is dropped.
+    """
+    if old == new:
+        return list(windows)
+    import difflib
+    opcodes = difflib.SequenceMatcher(None, old, new, autojunk=False).get_opcodes()
+
+    def _map(line: int, is_start: bool) -> int:
+        idx = line - 1
+        for tag, i1, i2, j1, j2 in opcodes:
+            if i1 <= idx < i2:
+                if tag == "equal":
+                    return j1 + (idx - i1) + 1
+                return j1 + 1 if is_start else j2
+        # Past the end of the old file: clamp to the new end.
+        return len(new) if not is_start else len(new) + 1
+
+    out: List[Tuple[int, int]] = []
+    for start, end in windows:
+        end = min(end, len(old))
+        if start > end:
+            continue
+        new_start, new_end = _map(start, True), _map(end, False)
+        if new_start <= new_end and (new_start, new_end) not in out:
+            out.append((new_start, new_end))
+    return out
+
+
+def _sync_read_windows(key: str, lines: Optional[List[str]] = None) -> List[Tuple[int, int]]:
+    """Returns `key`'s windows expressed in the file's current lines.
+
+    Caller holds _LAST_READ_WINDOWS_LOCK. `lines` may pass the current content
+    when the caller already read it; otherwise the file is read only when its
+    signature differs from the snapshot's.
+    """
+    windows = _LAST_READ_WINDOWS.get(key) or []
+    snap = _READ_SNAPSHOTS.get(key)
+    signature = _file_signature(key)
+    if lines is None:
+        if snap is not None and signature is not None and snap[0] == signature:
+            return list(windows)
+        try:
+            with open(key, "r", encoding="utf-8", errors="replace") as handle:
+                lines = handle.read().splitlines()
+        except OSError:
+            return list(windows)
+    if snap is not None and windows and snap[1] != lines:
+        windows = _remap_windows(windows, snap[1], lines)
+        _LAST_READ_WINDOWS[key] = windows
+    _READ_SNAPSHOTS.pop(key, None)
+    _READ_SNAPSHOTS[key] = (signature or (0, 0), lines)
+    while len(_READ_SNAPSHOTS) > _MAX_READ_SNAPSHOTS:
+        stale = next(iter(_READ_SNAPSHOTS))
+        _READ_SNAPSHOTS.pop(stale, None)
+        _LAST_READ_WINDOWS.pop(stale, None)
+    return list(windows)
 
 
 def _remember_read_window(path: str, start: Any, end: Any) -> None:
@@ -1627,6 +1704,9 @@ def _remember_read_window(path: str, start: Any, end: Any) -> None:
     except OSError:
         key = os.path.abspath(path)
     with _LAST_READ_WINDOWS_LOCK:
+        # Bring older windows up to the current file first, so every stored
+        # window shares one coordinate system (the snapshot taken here).
+        _sync_read_windows(key)
         windows = _LAST_READ_WINDOWS.setdefault(key, [])
         entry = (first, last)
         if entry in windows:
@@ -1661,8 +1741,8 @@ def _autoscope_edits(edits: Any, cwd: str) -> Tuple[Any, List[str]]:
         abs_path = rel if os.path.isabs(rel) else os.path.join(cwd, rel)
         key = os.path.realpath(abs_path)
         with _LAST_READ_WINDOWS_LOCK:
-            windows = list(_LAST_READ_WINDOWS.get(key) or [])
-        if not windows:
+            has_windows = bool(_LAST_READ_WINDOWS.get(key))
+        if not has_windows:
             out.append(edit)
             continue
         try:
@@ -1672,6 +1752,14 @@ def _autoscope_edits(edits: Any, cwd: str) -> Tuple[Any, List[str]]:
             out.append(edit)
             continue
         lines = content.splitlines()
+        # Windows were recorded against the file as it was read; if it changed
+        # since (an earlier apply_edits inserted lines above them), move them
+        # with their text before scoping, or a hunk lands on another occurrence.
+        with _LAST_READ_WINDOWS_LOCK:
+            windows = _sync_read_windows(key, lines)
+        if not windows:
+            out.append(edit)
+            continue
         new_hunks: List[Any] = []
         changed = False
         for hunk in edit["hunks"]:

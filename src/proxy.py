@@ -284,6 +284,13 @@ def _blocks_from_content(content: Any, role: str = "user") -> List[Dict[str, Any
                     blocks.append({"type": "image", "source": {"type": "base64", "media_type": media, "data": b64}})
             elif url:
                 blocks.append({"type": "image", "source": {"type": "url", "url": url}})
+        elif btype == "_tokensafe_block" and isinstance(blk.get("block"), dict):
+            # Anthropic-only block (e.g. `document`) carried through the OpenAI-form
+            # pipeline by ingest; a cache breakpoint set on the wrapper moves onto it.
+            nb = dict(blk["block"])
+            if isinstance(blk.get("cache_control"), dict):
+                nb["cache_control"] = blk["cache_control"]
+            blocks.append(nb)
     return blocks
 
 
@@ -369,14 +376,24 @@ def _translate_openai_payload_to_anthropic(payload: Dict[str, Any]) -> Dict[str,
         elif role == "tool":
             tc_content = msg.get("content")
             text = tc_content if isinstance(tc_content, str) else json.dumps(tc_content, ensure_ascii=False)
-            out_messages.append({
-                "role": "user",
-                # tool_result.content goes out as a plain STRING: the Anthropic
-                # API accepts both shapes, but the Z.ai /api/anthropic mirror
-                # (code 1214 / "Input should be a valid dictionary") rejects
-                # the block-list form — proven by live probes 2026-11-18.
-                "content": [{"type": "tool_result", "tool_use_id": msg.get("tool_call_id") or "toolu_call", "content": text}],
-            })
+            # tool_result.content goes out as a plain STRING: the Anthropic
+            # API accepts both shapes, but the Z.ai /api/anthropic mirror
+            # (code 1214 / "Input should be a valid dictionary") rejects
+            # the block-list form — proven by live probes 2026-11-18. The list
+            # form is used only when the result carries images/documents, which
+            # a string cannot hold and which were dropped outright before.
+            media = msg.get("_tokensafe_media") if isinstance(msg.get("_tokensafe_media"), list) else []
+            result_content: Any = text
+            if media:
+                result_content = ([{"type": "text", "text": text}] if text else []) + [dict(b) for b in media]
+            result_block: Dict[str, Any] = {
+                "type": "tool_result",
+                "tool_use_id": msg.get("tool_call_id") or "toolu_call",
+                "content": result_content,
+            }
+            if msg.get("_tokensafe_is_error") is True:
+                result_block["is_error"] = True
+            out_messages.append({"role": "user", "content": [result_block]})
         elif role == "user":
             blocks = _blocks_from_content(msg.get("content"), "user")
             if not blocks:
@@ -526,6 +543,91 @@ def _translate_openai_error_body_to_anthropic(err_bytes: bytes) -> bytes:
     return err_bytes
 
 
+_TOOL_RESULT_MEDIA_TYPES = ("image", "document")
+
+# Anthropic request headers a client may set that change how upstream reads the
+# body: beta features (extended context, interleaved thinking, OAuth) and the
+# API version. Dropping them made beta-gated requests fail or silently degrade.
+_ANTHROPIC_PASSTHROUGH_HEADERS = ("anthropic-beta", "anthropic-version")
+_ANTHROPIC_DEFAULT_VERSION = "2023-06-01"
+
+
+def _anthropic_upstream_headers(client_headers: Any, auth_header: str, resolved_key: str) -> Dict[str, str]:
+    """Auth and protocol headers for an Anthropic(-compatible) upstream.
+
+    - `x-api-key` from the client wins.
+    - An OAuth access token (Claude subscription, `sk-ant-oat…`) must stay
+      `Authorization: Bearer`; re-sending it as `x-api-key` is rejected.
+    - Any other bearer value is an API key sent OpenAI-style and is moved to
+      `x-api-key`, which is what the Anthropic API expects.
+    - `anthropic-beta` / `anthropic-version` are forwarded; the version defaults.
+    """
+    def _get(name: str) -> str:
+        try:
+            return str(client_headers.get(name, "") or "") if hasattr(client_headers, "get") else ""
+        except Exception:
+            return ""
+
+    out: Dict[str, str] = {}
+    x_api_key = _get("x-api-key").strip()
+    raw_auth = (auth_header or "").strip()
+    bearer = raw_auth[7:].strip() if raw_auth.lower().startswith("bearer ") else raw_auth
+    if x_api_key:
+        out["x-api-key"] = x_api_key
+    elif bearer and bearer.startswith("sk-ant-oat"):
+        out["Authorization"] = f"Bearer {bearer}"
+    elif bearer:
+        out["x-api-key"] = bearer
+    elif resolved_key:
+        out["x-api-key"] = resolved_key
+    for name in _ANTHROPIC_PASSTHROUGH_HEADERS:
+        value = _get(name).strip()
+        if value:
+            out[name] = value
+    out.setdefault("anthropic-version", _ANTHROPIC_DEFAULT_VERSION)
+    return out
+
+
+def _upstream_timeout(is_stream: bool) -> float:
+    """Socket timeout for the upstream call.
+
+    Streaming: the gap allowed between chunks. Non-streaming: the whole answer
+    arrives at once, so the read waits for the full generation; long or
+    extended-thinking completions take minutes, and the old 30 s cut them off as
+    `502 Upstream proxy error: timed out`. 600 s matches the official SDKs'
+    default; TOKENSAFE_UPSTREAM_TIMEOUT overrides it.
+    """
+    if is_stream:
+        return 120.0
+    try:
+        return max(30.0, float(os.environ.get("TOKENSAFE_UPSTREAM_TIMEOUT", "600")))
+    except (TypeError, ValueError):
+        return 600.0
+
+
+def _strip_anthropic_side_channels(payload: Dict[str, Any]) -> None:
+    """Removes ingest-only side-channel keys before an OpenAI-dialect upstream.
+
+    `_tokensafe_is_error` becomes a visible text marker, because the OpenAI tool
+    message has no error flag and the model must still learn the tool failed.
+    """
+    payload.pop("_tokensafe_thinking_cfg", None)
+    payload.pop("_tokensafe_output_config", None)
+    for msg in payload.get("messages") or []:
+        if not isinstance(msg, dict):
+            continue
+        msg.pop("_tokensafe_thinking", None)
+        msg.pop("_tokensafe_media", None)
+        if msg.pop("_tokensafe_is_error", None) and msg.get("role") == "tool":
+            body = msg.get("content")
+            msg["content"] = "[tool error]\n" + (body if isinstance(body, str) else json.dumps(body, ensure_ascii=False))
+        content = msg.get("content")
+        if isinstance(content, list):
+            kept = [b for b in content if not (isinstance(b, dict) and b.get("type") == "_tokensafe_block")]
+            if len(kept) != len(content):
+                msg["content"] = kept if kept else ""
+
+
 def _translate_anthropic_payload_to_openai(payload: Dict[str, Any]) -> Dict[str, Any]:
     """Converts an Anthropic /v1/messages request payload into the OpenAI chat-completions
     shape used by the internal optimization pipeline (ledger fold, governor, cache
@@ -605,7 +707,23 @@ def _translate_anthropic_payload_to_openai(payload: Dict[str, Any]) -> Dict[str,
                     _flush_user_parts()
                     tc = blk.get("content")
                     text = tc if isinstance(tc, str) else _text_blocks(tc) if isinstance(tc, list) else json.dumps(tc, ensure_ascii=False)
-                    pending_results.append({"role": "tool", "tool_call_id": blk.get("tool_use_id") or "toolu_call", "content": text})
+                    tool_msg: Dict[str, Any] = {"role": "tool", "tool_call_id": blk.get("tool_use_id") or "toolu_call", "content": text}
+                    # Side-channels, restored by the outbound Anthropic translation:
+                    # is_error tells the model the tool FAILED (without it a failed
+                    # Bash reads as a success), and image/document blocks inside the
+                    # result (a Read of a PNG/PDF, a screenshot) have no OpenAI
+                    # tool-message equivalent. The text pipeline still sees `text`.
+                    if blk.get("is_error") is True:
+                        tool_msg["_tokensafe_is_error"] = True
+                    if isinstance(tc, list):
+                        media = [b for b in tc if isinstance(b, dict) and b.get("type") in _TOOL_RESULT_MEDIA_TYPES]
+                        if media:
+                            tool_msg["_tokensafe_media"] = media
+                    pending_results.append(tool_msg)
+                elif btype == "document" and isinstance(blk.get("source"), dict):
+                    # No OpenAI chat equivalent: carried verbatim for an Anthropic
+                    # upstream (and stripped before an OpenAI-dialect one).
+                    user_parts.append({"type": "_tokensafe_block", "block": blk})
                 elif btype == "text" and isinstance(blk.get("text"), str):
                     user_parts.append({"type": "text", "text": blk["text"]})
                 elif btype == "image" and isinstance(blk.get("source"), dict):
@@ -1471,13 +1589,9 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
             # OpenAI form, and this puts it back into Anthropic shape for upstream.
             payload = _translate_openai_payload_to_anthropic(payload)
         else:
-            # The ingest thinking/effort side-channels are Anthropic-only — never leak
-            # them into an OpenAI-dialect upstream request.
-            payload.pop("_tokensafe_thinking_cfg", None)
-            payload.pop("_tokensafe_output_config", None)
-            for _m in payload.get("messages") or []:
-                if isinstance(_m, dict):
-                    _m.pop("_tokensafe_thinking", None)
+            # The ingest side-channels are Anthropic-only — never leak them into
+            # an OpenAI-dialect upstream request.
+            _strip_anthropic_side_channels(payload)
 
         # Ask OpenAI-dialect providers to emit the trailing usage chunk; without
         # it a streaming session reports no input/cache numbers at all, and the
@@ -1487,12 +1601,7 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
 
         headers = {"Content-Type": "application/json", "Accept-Encoding": "identity"}
         if provider == "anthropic":
-            x_api_key = self.headers.get("x-api-key", "") if hasattr(self.headers, "get") else ""
-            bearer_key = auth_header[7:].strip() if auth_header.lower().startswith("bearer ") else auth_header.strip()
-            api_key_val = x_api_key or bearer_key or resolved_key
-            if api_key_val:
-                headers["x-api-key"] = api_key_val
-            headers["anthropic-version"] = "2023-06-01"
+            headers.update(_anthropic_upstream_headers(self.headers, auth_header, resolved_key))
         elif auth_header:
             headers["Authorization"] = auth_header
         elif resolved_key:
@@ -1505,7 +1614,7 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
         )
 
         is_stream = bool(payload.get("stream"))
-        req_timeout = 120.0 if is_stream else 30.0
+        req_timeout = _upstream_timeout(is_stream)
         try:
             with urllib.request.urlopen(req, timeout=req_timeout) as resp:
                 self.send_response(resp.status)
