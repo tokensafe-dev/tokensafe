@@ -26,6 +26,10 @@ IGNORED_EXTENSIONS = {
     ".sqlite3", ".wasm"
 }
 
+# Obvious regex syntax in a query sent as a literal: an unescaped '|', a
+# backslash class or escaped metachar (\b \d \w \s \( \. ...), or '.*' / '.+'.
+_REGEX_SYNTAX_HINT = re.compile(r"(?<!\\)\||\\[dwsbDWSB().\[\]{}+*?^$]|\.[*+]")
+
 LOCKFILES = {
     "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "poetry.lock",
     "Pipfile.lock", "composer.lock", "Cargo.lock", "flake.lock"
@@ -337,6 +341,76 @@ class ScopedSearch:
                     "markdown": f"Regex compilation error: {str(e)}"
                 }
 
+        res = cls._dispatch(
+            query, root_dir, scope, pattern, regex_mode, auto_regex,
+            case_sensitive, max_results, per_file, target_file,
+        )
+        # A literal pass that found nothing for a pattern written in regex
+        # syntax ('A|B', '\bfoo', 'a.*b') almost always meant the regex: retry
+        # once as regex and label it, instead of a silent "0 matches". An
+        # explicit use_regex=False keeps its literal contract and gets a hint.
+        if (
+            not regex_mode
+            and res.get("success", True)
+            and not res.get("total_matches")
+            and not res.get("partial")
+            and cls.looks_like_intended_regex(query)
+        ):
+            if use_regex is False:
+                res["markdown"] = (
+                    str(res.get("markdown") or "")
+                    + f"\n_0 matches for literal '{query}'; pass use_regex=true "
+                    "(mode='regex') for alternation/regex syntax._"
+                )
+                return res
+            retry = cls._dispatch(
+                query, root_dir, scope, re.compile(query, flags), True, False,
+                case_sensitive, max_results, per_file, target_file,
+                timeout_seconds=2.5,
+            )
+            if retry.get("success", True) and retry.get("total_matches"):
+                retry["retried_as_regex"] = True
+                retry["markdown"] = (
+                    f"_[auto-retried as regex: literal '{query}' had 0 matches]_\n"
+                    + str(retry.get("markdown") or "")
+                )
+                return retry
+            res["markdown"] = (
+                str(res.get("markdown") or "")
+                + f"\n_0 matches for '{query}' as literal and as regex._"
+            )
+        return res
+
+    @classmethod
+    def looks_like_intended_regex(cls, query: str) -> bool:
+        """True when a literal query is written in obvious regex syntax and
+        compiles: an unescaped '|', a backslash class/escape (\\b, \\d, \\(, \\.),
+        or a quantified dot ('.*', '.+'). Used only after a literal pass found
+        nothing, so a literal that genuinely occurs is never reinterpreted."""
+        if not query or not _REGEX_SYNTAX_HINT.search(query):
+            return False
+        try:
+            re.compile(query)
+        except re.error:
+            return False
+        return True
+
+    @classmethod
+    def _dispatch(
+        cls,
+        query: str,
+        root_dir: str,
+        scope: str,
+        pattern: Any,
+        regex_mode: bool,
+        auto_regex: bool,
+        case_sensitive: bool,
+        max_results: int,
+        per_file: int,
+        target_file: Optional[str],
+        timeout_seconds: float = 4.0,
+    ) -> Dict[str, Any]:
+        """Runs one compiled pattern: single file, symbol index + text, or text."""
         # `path` pointing at a file must search that file, never its parent
         # directory: the old dirname fallback returned sibling hits as if they
         # matched the requested file.
@@ -364,6 +438,7 @@ class ScopedSearch:
             return cls._text_search(
                 query, root_dir, scope, pattern, regex_mode, auto_regex,
                 case_sensitive, max_results, per_file,
+                timeout_seconds=timeout_seconds,
             )
         if len(symbol_result["matches"]) >= max_results:
             return symbol_result

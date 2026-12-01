@@ -131,10 +131,14 @@ def handle(event: str, payload: dict, agent: str = AGENT) -> dict:
             pass
         try:
             from tokensafe.burn_monitor import get_burn_warnings
+            # Only this session's own transcript is measured (never the newest
+            # file in the projects folder); a fresh `startup` with no transcript
+            # yet gets no size-based alert.
             burn_warn = get_burn_warnings(
                 agent=agent,
                 session_id=session_id,
-                transcript_path=str(payload.get("transcript_path") or ""),
+                transcript_path=transcript_path,
+                source=str(payload.get("source") or ""),
             )
             if burn_warn:
                 extra = f"{extra}\n\n{burn_warn}"

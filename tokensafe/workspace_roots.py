@@ -57,7 +57,84 @@ def reset_roots(paths: Iterable[Any] = ()) -> List[str]:
     """Replaces the registry (tests and a host that re-sends workspacePaths)."""
     with _LOCK:
         _ROOTS.clear()
+        _CLIENT_ROOTS.clear()
     return register_roots(paths)
+
+
+# Roots the MCP client itself declared for THIS connection: the `roots/list`
+# answer (MCP roots capability) or a multi-root initialize payload. They are
+# per-connection truth, unlike the machine-wide `.active_workspace` marker,
+# which the hooks of every concurrent session rewrite. A server launched by a
+# GUI host with cwd `/` used to fall straight through to that marker and serve
+# another session's project as its own root.
+_CLIENT_ROOTS: List[str] = []
+
+
+def _root_to_path(value: Any) -> Optional[str]:
+    """A root entry (`{"uri": "file:///x"}`, a file:// URI or a plain path) as a path."""
+    if isinstance(value, dict):
+        value = value.get("uri") or value.get("path")
+    text = str(value or "").strip()
+    if not text:
+        return None
+    if text.lower().startswith("file://"):
+        from urllib.parse import unquote, urlparse
+
+        text = unquote(urlparse(text).path or "")
+        # file:///C:/repo parses to /C:/repo on Windows.
+        if os.name == "nt" and len(text) >= 3 and text[0] == "/" and text[2] == ":":
+            text = text[1:]
+    elif "://" in text:
+        return None  # only file roots name a local workspace
+    return text or None
+
+
+def roots_from_list_result(result: Any) -> List[str]:
+    """Paths from a `roots/list` result (`{"roots": [{"uri": ...}, ...]}`), in order."""
+    entries = result.get("roots") if isinstance(result, dict) else None
+    if not isinstance(entries, list):
+        return []
+    out: List[str] = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue  # the spec's Root is an object with a `uri`
+        path = _root_to_path(entry.get("uri"))
+        if path and path not in out:
+            out.append(path)
+    return out
+
+
+def set_client_roots(values: Iterable[Any]) -> List[str]:
+    """Replaces the client-declared roots (a fresh `roots/list` answer or
+    `notifications/roots/list_changed`) and puts them first in the registry.
+
+    Returns the usable roots, primary first. An empty or unusable answer clears
+    the client roots, so a stale list never outlives the client's own update."""
+    cleaned: List[str] = []
+    for value in values or ():
+        path = _clean(_root_to_path(value))
+        if path and path not in cleaned:
+            cleaned.append(path)
+    with _LOCK:
+        _CLIENT_ROOTS[:] = cleaned
+        for path in reversed(cleaned):
+            if path in _ROOTS:
+                _ROOTS.remove(path)
+            _ROOTS.insert(0, path)
+    return list(cleaned)
+
+
+def client_roots() -> List[str]:
+    with _LOCK:
+        return list(_CLIENT_ROOTS)
+
+
+def primary_client_root() -> Optional[str]:
+    """The first client-declared root that still exists, else None."""
+    for root in client_roots():
+        if os.path.isdir(root):
+            return root
+    return None
 
 
 def _within(root: str, path: str) -> bool:

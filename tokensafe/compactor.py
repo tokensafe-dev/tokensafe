@@ -8,7 +8,7 @@ Supports 3-Tier Routing: Pass-through -> Multilingual Regex Compactor -> Univers
 import os
 import json
 import re
-from typing import Dict, List, Optional, Any
+from typing import Dict, List, Optional, Any, Tuple
 from tokensafe.tokenizer import count_tokens
 from tokensafe.distiller import UniversalDistiller
 from tokensafe.secret_redactor import SecretRedactor
@@ -264,17 +264,20 @@ class PromptCompactor:
             r"cré\w*|ajout\w*|écr\w*|"
             r"adicion\w*|escrev\w*|"
             r"creare|aggiung\w*|"
-            r"созда\w*|добав\w*|напиш\w*|реализу\w*|сдела\w*)\b|"
+            # Imperative/infinitive forms only: the participles 'создано',
+            # 'добавлен', 'сделано' describe existing state ("всё ли правильно
+            # сделано?") and made audit questions compile to CREATE.
+            r"созда(?!н)\w*|добав(?!лен)\w*|напиш\w*|реализу\w*|сдела(?:й|йте|ть|ем|ешь))\b|"
             r"(创建|添加|实现|编写|新建|生成|作成|追加|実装|書く|新規)",
             re.I
         )),
         ("AUDIT", re.compile(
-            r"\b(audit|review|check|security|analyze|verify|"
+            r"\b(audit|review|check|security|analyze|verify|assess\w*|evaluat\w*|"
             r"auditar|revisar|verificar|analizar|"
             r"überprüf\w*|prüf\w*|analysier\w*|auditier\w*|"
             r"auditer|inspect\w*|vérifi\w*|"
             r"ispezion\w*|"
-            r"провер\w*|проанализируй\w*|аудит\w*|ревью)\b|"
+            r"провер\w*|проанализируй\w*|аудит\w*|ревью|оцени\w*)\b|"
             r"(审查|审核|检查|分析|验证|監査|レビュー|確認|診断|解析|検証)",
             re.I
         )),
@@ -412,6 +415,78 @@ class PromptCompactor:
     SYMBOL_REGEX_CJK_SUFFIX = re.compile(r"([a-zA-Z_][a-zA-Z0-9_]*)[\s`'\"\)]*" + SYMBOL_CJK_KW)
     SYMBOL_REGEX_BACKTICK = re.compile(r"`([a-zA-Z_][a-zA-Z0-9_]*)`")
     SYMBOL_REGEX_CALL = re.compile(r"\b([a-zA-Z_][a-zA-Z0-9_]*)\(\)")
+
+    # Question / review shape. A mutating verb that occurs only inside question
+    # sentences ("How do I add X?", "Всё ли правильно сделано?") does not ask
+    # for that mutation, so it must not compile to CREATE/REFACTOR/...
+    _QUESTION_LEAD = re.compile(
+        r"^\s*(?:\d+[.)]\s*)?(?:"
+        r"how|what|why|which|where|when|who|is|are|does|did|was|were|has|"
+        r"как\w*|что|почему|зачем|где|когда|какой|какая|какие|каков\w*)\b",
+        re.I,
+    )
+    # Russian interrogative particle: "засинкано ли", "всё ли", "есть ли".
+    _RU_LI_PARTICLE = re.compile(r"\w\s+ли\b", re.I)
+    _REVIEW_LEAD = re.compile(
+        r"^\s*(?:\d+[.)]\s*)?(?:check|verify|review|assess|evaluate|audit|"
+        r"провер\w*|оцени\w*)\b",
+        re.I,
+    )
+    _POLITE_REQUEST = re.compile(
+        r"\b(?:can|could|would|will)\s+you\b|\bplease\b|"
+        r"\b(?:можешь|можете|сможешь|сможете|пожалуйста)\b",
+        re.I,
+    )
+    _QUESTION_DEMOTABLE = frozenset(("CREATE", "REFACTOR", "UPDATE", "CLEAN", "CONFIG", "DEPLOY"))
+    _SENTENCE_SPLIT = re.compile(r"(?<=[.!?])\s+|\n+|(?<=\?)")
+
+    @classmethod
+    def _sentences(cls, text: str) -> List[str]:
+        return [s for s in cls._SENTENCE_SPLIT.split(text or "") if s and s.strip()]
+
+    @classmethod
+    def _is_question_sentence(cls, sentence: str) -> bool:
+        s = sentence.strip()
+        if cls._POLITE_REQUEST.search(s):
+            return False  # "Can you add X?" is a request, not a question
+        return (
+            s.endswith("?")
+            or bool(cls._QUESTION_LEAD.search(s))
+            or bool(cls._RU_LI_PARTICLE.search(s))
+        )
+
+    @classmethod
+    def _demote_question_action(cls, text: str, action: str, regex: Any) -> Tuple[str, Any]:
+        """A mutating action matched only inside question sentences becomes
+        AUDIT (check/verify/assess wording present) or EXPLAIN."""
+        if action not in cls._QUESTION_DEMOTABLE or regex is None:
+            return action, regex
+        hit_sentences = [s for s in cls._sentences(text) if regex.search(s)]
+        if not hit_sentences or not all(cls._is_question_sentence(s) for s in hit_sentences):
+            return action, regex
+        for name, rx in cls.ACTION_PATTERNS:
+            if name == "AUDIT" and rx.search(text):
+                return name, rx
+        for name, rx in cls.ACTION_PATTERNS:
+            if name == "EXPLAIN":
+                return name, (rx if rx.search(text) else None)
+        return "EXPLAIN", None
+
+    @classmethod
+    def _merely_mentioned(cls, text: str, target_file: str) -> bool:
+        """True when the file is one item of an enumeration inside a question
+        sentence ("check skill, agents.md, mcp and proxy?"): a mention, not
+        the object of an edit."""
+        esc = re.escape(target_file)
+        enum_rx = re.compile(
+            r"(?:,|\b(?:and|or|и|или)\b)\s*" + esc + r"|" + esc + r"\s*(?:,|\s(?:and|or|и|или)\b)",
+            re.I,
+        )
+        return any(
+            target_file in s and enum_rx.search(s)
+            and (cls._is_question_sentence(s) or cls._REVIEW_LEAD.search(s))
+            for s in cls._sentences(text)
+        )
 
     DEFAULT_MIN_DISTILL_TOKENS = 100
 
@@ -583,6 +658,11 @@ class PromptCompactor:
                 action = act_name
                 matched_action_regex = regex
                 break
+        action, matched_action_regex = cls._demote_question_action(raw_text, action, matched_action_regex)
+        if action == "TASK" and any(cls._is_question_sentence(s) for s in cls._sentences(raw_text)):
+            action = "EXPLAIN"  # an unclassified question asks for an answer
+        if target_file and action in ("AUDIT", "EXPLAIN") and cls._merely_mentioned(raw_text, target_file):
+            target_file = ""
 
         traits = []
         for regex, tag in cls.TRAIT_MAPPINGS:
@@ -605,7 +685,9 @@ class PromptCompactor:
 
             # Protect remaining secondary filenames and inline backtick code spans
             delta = re.sub(r"`[^`\n]+`", _mask_span, delta)
-            for extra_f in files[1:]:
+            # A file that is not the target (dropped as a mere mention) still
+            # needs protection from the punctuation pass ('agents.md' -> 'agents md').
+            for extra_f in (files[1:] if target_file else files):
                 if extra_f and extra_f in delta:
                     tok = f"__TSPH_{len(protected_spans)}__"
                     protected_spans[tok] = extra_f

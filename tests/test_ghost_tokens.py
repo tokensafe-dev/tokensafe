@@ -98,5 +98,50 @@ class TestGhostTokensAudit(unittest.TestCase):
         self.assertIn("Consolidate redundant rule files", report_text)
 
 
+class TestHomeDirIsNotAProject(unittest.TestCase):
+    """`doctor --fix` run from ~ once rewrote ~/.claude/CLAUDE.md (the agent-GLOBAL
+    rule file) and ~/CLAUDE.md into AGENTS.md pointer stubs."""
+
+    def setUp(self):
+        self.home = tempfile.mkdtemp(prefix="tokensafe_fake_home_")
+        self._old_home = os.environ.get("HOME")
+        os.environ["HOME"] = self.home
+        os.makedirs(os.path.join(self.home, ".claude"))
+        self.global_rule = os.path.join(self.home, ".claude", "CLAUDE.md")
+        self.home_claude = os.path.join(self.home, "CLAUDE.md")
+        for p in (self.global_rule, self.home_claude, os.path.join(self.home, "AGENTS.md")):
+            with open(p, "w") as f:
+                f.write("# User rules\n" + "Keep this text.\n" * 200)
+
+    def tearDown(self):
+        os.environ["HOME"] = self._old_home
+        shutil.rmtree(self.home, ignore_errors=True)
+
+    def test_audit_skips_home(self):
+        res = EnvironmentAuditor.audit_ghost_tokens(self.home)
+        self.assertEqual(res["ghost_files"], [])
+        self.assertFalse(res["has_ghost_tokens"])
+
+    def test_auto_fix_leaves_global_rule_files_untouched(self):
+        EnvironmentAuditor.auto_fix(workspace_root=self.home)
+        for p in (self.global_rule, self.home_claude):
+            with open(p) as f:
+                self.assertTrue(f.read().startswith("# User rules\n"), p)
+
+
+class TestUniqueBackupPath(unittest.TestCase):
+    def test_second_backup_never_overwrites_first(self):
+        from tokensafe.environment_auditor import _unique_backup_path
+        d = tempfile.mkdtemp(prefix="tokensafe_bak_")
+        try:
+            first = _unique_backup_path(d, os.path.join(".claude", "CLAUDE.md"))
+            open(first, "w").close()
+            second = _unique_backup_path(d, os.path.join(".claude", "CLAUDE.md"))
+            self.assertNotEqual(first, second)
+            self.assertTrue(os.path.basename(first).startswith(".claude__CLAUDE.md."))
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+
 if __name__ == "__main__":
     unittest.main()

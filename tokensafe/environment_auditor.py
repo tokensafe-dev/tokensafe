@@ -11,6 +11,7 @@ import re
 import json
 import hashlib
 import shutil
+import time
 from typing import Dict, List, Any, Optional, Tuple
 
 from tokensafe.tokenizer import count_tokens
@@ -27,6 +28,23 @@ POINTER_RULE_MAX_TOKENS = 250
 # rules.md contract limits
 RULE_FILE_LIMIT_BYTES = 24000   # per rule file, after @[label](path) expansion
 RULES_BUDGET_TOKENS = 20000     # shared always-on/global rules budget
+
+def _is_home_dir(path: str) -> bool:
+    try:
+        return os.path.realpath(path) == os.path.realpath(os.path.expanduser("~"))
+    except Exception:
+        return False
+
+
+def _unique_backup_path(backup_dir: str, rel: str) -> str:
+    """Timestamped backup name: a second --fix run must never overwrite the only
+    copy of the user's original file with an already-rewritten one."""
+    base = os.path.join(backup_dir, f"{rel.replace(os.sep, '__')}.{time.strftime('%Y%m%d-%H%M%S')}")
+    target, n = base + ".bak", 1
+    while os.path.exists(target):
+        target, n = f"{base}-{n}.bak", n + 1
+    return target
+
 
 _RULE_INCLUDE_RE = re.compile(r"@\[[^\]]*\]\(([^)]+)\)")
 _SUBTABLE_RE = re.compile(r'^\s*\[mcp_servers\.(?:"([^"]+)"|\'([^\']+)\'|([A-Za-z0-9_-]+))(?:\.|\])')
@@ -405,6 +423,16 @@ class EnvironmentAuditor:
         4. Oversized prompt config files (>2,500 tokens).
         """
         root = workspace_root or os.getcwd()
+        # The home directory is not a project: ~/.claude/CLAUDE.md there is the
+        # agent-GLOBAL instruction file, never a cross-IDE duplicate to fold.
+        if _is_home_dir(root):
+            return {
+                "ghost_tokens_per_turn": 0,
+                "ghost_files": [],
+                "total_rule_files": 0,
+                "has_ghost_tokens": False,
+                "skipped": "home directory is not a project root",
+            }
 
         rule_candidates = [
             ("AGENTS.md", os.path.join(root, "AGENTS.md"), "Universal"),
@@ -700,7 +728,7 @@ class EnvironmentAuditor:
             if gtype == "DUPLICATE_CROSS_IDE_RULE" and has_agents_md and rel != "AGENTS.md":
                 try:
                     os.makedirs(backup_dir, exist_ok=True)
-                    bak_target = os.path.join(backup_dir, rel.replace(os.sep, "__") + ".bak")
+                    bak_target = _unique_backup_path(backup_dir, rel)
                     shutil.copy2(abs_p, bak_target)
                     with open(abs_p, "w", encoding="utf-8") as f:
                         f.write(pointer_stub)
@@ -722,7 +750,7 @@ class EnvironmentAuditor:
                     new_txt = re.sub(r"\n{3,}", "\n\n", new_txt).strip() + "\n"
                     if new_txt != txt:
                         os.makedirs(backup_dir, exist_ok=True)
-                        bak_target = os.path.join(backup_dir, rel.replace(os.sep, "__") + ".bak")
+                        bak_target = _unique_backup_path(backup_dir, rel)
                         shutil.copy2(abs_p, bak_target)
                         with open(abs_p, "w", encoding="utf-8") as f:
                             f.write(new_txt)

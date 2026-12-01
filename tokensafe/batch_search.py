@@ -998,6 +998,44 @@ def _execute_single_query(
     except ValueError as e:
         return {"type": q_type, "pattern": pattern, "error": str(e), "matches": [], "count": 0}
 
+    # 'A|B' sent as text (the default type) searched the literal string and
+    # answered a silent "0 match(es)". When a complete literal pass finds
+    # nothing and the pattern is obvious regex syntax, retry once as regex and
+    # label it; a literal that genuinely occurs is never reinterpreted.
+    zero_note: Optional[str] = None
+    if (
+        q_type == "text"
+        and not matches
+        and str(stats.get("stopped_reason") or "complete") == "complete"
+        and not budget.expired()
+        and ScopedSearch.looks_like_intended_regex(pattern)
+    ):
+        retry_stats: Dict[str, Any] = {}
+        try:
+            retry_matches = _run_rg_query(
+                pattern=pattern, cwd=cwd, path_filter=path_filter, is_regex=True,
+                case_sensitive=case_sensitive, file_type=file_type,
+                glob_filter=glob_filter, max_results=max_res, scope=scope,
+                budget=budget, stats=retry_stats,
+            )
+            retry_source = "ripgrep"
+            if retry_matches is None:
+                retry_stats = {}
+                retry_matches = _run_python_text_search(
+                    pattern=pattern, cwd=cwd, path_filter=path_filter, is_regex=True,
+                    case_sensitive=case_sensitive, scope=scope, glob_filter=glob_filter,
+                    file_type=file_type, max_results=max_res, budget=budget,
+                    stats=retry_stats,
+                )
+                retry_source = "python"
+        except ValueError:
+            retry_matches = []
+        if retry_matches:
+            matches, stats, source = retry_matches, retry_stats, retry_source
+            zero_note = f"_[auto-retried as regex: literal '{pattern}' had 0 matches]_"
+        else:
+            zero_note = f"_0 matches for '{pattern}' as literal and as regex._"
+
     # Caps are reported the way glob reports them: `truncated` for the result
     # cap, `partial` (+ stopped_reason) when a budget cut the search short.
     stopped_reason = str(stats.get("stopped_reason") or "complete")
@@ -1008,6 +1046,9 @@ def _execute_single_query(
     }
     if stopped_reason != "complete":
         meta["stopped_reason"] = stopped_reason
+    if zero_note:
+        meta["regex_note"] = zero_note
+        meta["retried_as_regex"] = bool(matches)
     if source == "python":
         meta["scanned_files"] = stats.get("scanned_files", 0)
         if stats.get("files_cut"):
@@ -1177,6 +1218,8 @@ def execute_batch_search(
                     md_lines.append(f"- `{f_name}:{l_num}`: {content}")
                 elif isinstance(m, str):
                     md_lines.append(f"- `{m}`")
+        if res.get("regex_note"):
+            md_lines.append(str(res["regex_note"]))
         note = _coverage_note(res)
         if note:
             md_lines.append(note)

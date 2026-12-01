@@ -221,6 +221,8 @@ mount_tokensafe(app, port=8000)
 ## Proof-of-Savings Turn Footer (always in English)
 
 At the end of any response where tools were executed, files were inspected, commands were sanitized, or prompts were compacted, append a compact 1-line footer in English:
-`⚡ **TokenSafe Turn Savings**: +<tokens> tokens saved on this turn (<breakdown>) | Cumulative Total: <total> tokens (≈$<usd> approx)`
+`⚡ **TokenSafe**: +<tokens> tokens / <steps> steps | Total <total> tokens`
+
+Take `<tokens>` and `<total>` from `session_context(action='metrics')` or a tool's own savings line; when the turn was not measured, write `n/a` — never estimate.
 
 The USD figure is **derived** (tokens × $1.5/M blended rate) — an approximation for planning, never a bill. Cumulative analytics distinguish `measured` (metered I/O delta) from `estimated` (counterfactual baseline) savings — see METRICS.md.

@@ -1278,7 +1278,7 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
             openai_payload = _translate_anthropic_payload_to_openai(payload)
         except Exception as e:
             try:
-                sys.stderr.write(f"[TokenSafe][debug] translate fail body[:800]={json.dumps(payload)[:800]}\n")
+                sys.stderr.write(_debug_payload_line("translate fail", payload, preview_chars=800))
             except Exception:
                 pass
             self._send_json_error(400, f"Failed to translate Anthropic payload: {e}")
@@ -1848,16 +1848,14 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
             # to the client without any server-side trace, making incidents like
             # z.ai 1214 undiagnosable from proxy.log alone.
             try:
+                # Upstream error text can echo request fragments: secrets are
+                # redacted before it reaches the plain-text proxy.log.
+                err_preview = SecretRedactor.redact_text(err_body[:400].decode("utf-8", "replace"))[0]
                 sys.stderr.write(
-                    f"[TokenSafe] {self.command} {self.path} -> upstream {e.code}: "
-                    f"{err_body[:400].decode('utf-8', 'replace')}\n"
+                    f"[TokenSafe] {self.command} {self.path} -> upstream {e.code}: {err_preview}\n"
                 )
                 if e.code == 400:
-                    sys.stderr.write(
-                        "[TokenSafe][debug] upstream-400 payload preview: "
-                        f"model={payload.get('model')!r} msgs={len(payload.get('messages') or [])} "
-                        f"body[:1200]={json.dumps(payload, ensure_ascii=False)[:1200]}\n"
-                    )
+                    sys.stderr.write(_debug_payload_line("upstream-400", payload, preview_chars=1200))
             except Exception:
                 pass
             if provider == "anthropic" and not client_anthropic:
@@ -1916,6 +1914,78 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
         if "googleapis.com" in custom_url:
             return custom_url, (gemini_key or generic_upstream_key)
         return custom_url, (deepseek_key or generic_upstream_key or openai_key)
+
+_DEBUG_BODY_ENV = "TOKENSAFE_PROXY_DEBUG_BODY"
+
+
+def _debug_body_enabled() -> bool:
+    """Raw request-body previews in proxy.log are strictly opt-in."""
+    return str(os.environ.get(_DEBUG_BODY_ENV, "")).strip().lower() in ("1", "true", "yes", "on")
+
+
+def _payload_shape_summary(payload: Any) -> str:
+    """Structural metadata of a request body, never its text.
+
+    model, message count, per-message role and content block types, total
+    serialized bytes, top-level keys and max_tokens: enough to diagnose an
+    upstream 400 (shape, size, ordering) without writing prompts, tool inputs
+    or tool results to a plain-text log."""
+    if not isinstance(payload, dict):
+        return f"type={type(payload).__name__}"
+    try:
+        body_bytes = len(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+    except Exception:
+        body_bytes = -1
+    messages = payload.get("messages")
+    messages = messages if isinstance(messages, list) else []
+    shapes: List[str] = []
+    for msg in messages[:40]:
+        if not isinstance(msg, dict):
+            shapes.append(type(msg).__name__)
+            continue
+        role = str(msg.get("role") or "?")[:16]
+        content = msg.get("content")
+        if isinstance(content, list):
+            kinds = [
+                str(b.get("type") or "?")[:24] if isinstance(b, dict) else type(b).__name__
+                for b in content[:12]
+            ]
+            if len(content) > 12:
+                kinds.append(f"+{len(content) - 12}")
+            shapes.append(f"{role}[{','.join(kinds)}]")
+        elif isinstance(content, str):
+            shapes.append(f"{role}[text]")
+        else:
+            shapes.append(f"{role}[{type(content).__name__}]")
+        if msg.get("tool_calls"):
+            shapes[-1] += f"+tool_calls:{len(msg.get('tool_calls') or [])}"
+    if len(messages) > 40:
+        shapes.append(f"...+{len(messages) - 40}")
+    keys = ",".join(sorted(str(k) for k in payload.keys()))
+    tools = payload.get("tools")
+    n_tools = len(tools) if isinstance(tools, list) else 0
+    return (
+        f"model={str(payload.get('model') or '')[:80]!r} msgs={len(messages)} "
+        f"roles={' '.join(shapes)} bytes={body_bytes} tools={n_tools} "
+        f"max_tokens={payload.get('max_tokens', payload.get('max_completion_tokens'))!r} keys={keys}"
+    )
+
+
+def _debug_payload_line(label: str, payload: Any, preview_chars: int = 1200) -> str:
+    """One proxy.log line describing a rejected payload.
+
+    Default: structural metadata only. With TOKENSAFE_PROXY_DEBUG_BODY=1 a
+    raw body preview is appended, secrets redacted first."""
+    line = f"[TokenSafe][debug] {label} payload shape: {_payload_shape_summary(payload)}"
+    if _debug_body_enabled():
+        try:
+            raw = json.dumps(payload, ensure_ascii=False)
+        except Exception:
+            raw = repr(payload)
+        redacted = SecretRedactor.redact_text(raw)[0]
+        line += f" body[:{preview_chars}]={redacted[:preview_chars]}"
+    return line + "\n"
+
 
 def _key_fingerprint(api_key: str) -> str:
     """Stable fingerprint of a client API key (never store the key itself)."""

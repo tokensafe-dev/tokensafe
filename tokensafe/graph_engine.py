@@ -33,6 +33,21 @@ from tokensafe.paths import resolve_data_dir
 from tokensafe.context_index import ContextIndex, index_db_path, legacy_graph_db_path
 from tokensafe.globmatch import GlobPatternError, compile_patterns, matches_any, split_negations
 
+
+def _is_unbounded_root(path: str) -> bool:
+    """True for a directory that is never a project: the OS scratch dir itself,
+    the user's home, or a filesystem/system root. find_project_root falls back to
+    a marker-less file's own directory, and a recursive walk of e.g. the macOS
+    temp dir (tens of thousands of entries) or ~ ran for many minutes."""
+    try:
+        from tokensafe.win_paths import is_system_root, transient_roots
+        real = os.path.realpath(path)
+        if is_system_root(real):
+            return True
+        return any(real == os.path.realpath(r) for r in transient_roots())
+    except Exception:
+        return False
+
 IGNORED_DIRS = {
     ".git", ".hg", ".svn", "node_modules", "dist", "build", "venv", ".venv",
     "__pycache__", ".idea", ".vscode", "data", "coverage", ".pytest_cache",
@@ -1120,7 +1135,11 @@ class CodeGraph:
         to_index: List[Tuple[str, str, Tuple[float, int]]] = []
         to_drop: List[str] = []
         known = self.file_stats
+        # Marker-less fallback roots (temp dir, ~, /) are indexed one level deep only.
+        shallow = _is_unbounded_root(self.root_dir)
         for dirpath, dirnames, filenames in os.walk(self.root_dir):
+            if shallow:
+                dirnames[:] = []
             dirnames[:] = [
                 d for d in dirnames
                 if d not in IGNORED_DIRS and d not in _SNAPSHOT_DIRS and not d.startswith(".")

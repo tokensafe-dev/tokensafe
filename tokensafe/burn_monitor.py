@@ -410,6 +410,34 @@ def _scan_generic_transcript_tail(transcript_path: str, agent: str) -> Optional[
     }
 
 
+def _is_host_session_id(session_id: str) -> bool:
+    """True for a real host session id (not the hook's `hook_<agent>` placeholder)."""
+    sid = (session_id or "").strip()
+    return bool(sid) and not sid.startswith("hook_")
+
+
+def _claude_transcript_for_session(home: str, session_id: str) -> str:
+    """`~/.claude/projects/*/<session_id>.jsonl` for this exact session, or ''."""
+    if not _is_host_session_id(session_id) or not re.fullmatch(r"[A-Za-z0-9_.-]+", session_id):
+        return ""
+    hits = [
+        fp for fp in glob.glob(os.path.join(home, ".claude", "projects", "*", f"{session_id}.jsonl"))
+        if os.path.isfile(fp)
+    ]
+    return max(hits, key=os.path.getmtime) if hits else ""
+
+
+# Alerts derived from the measured context size: only meaningful when the
+# snapshot provably belongs to the current session.
+SIZE_BASED_CODES = frozenset({
+    "context_handoff",
+    "context_bloat",
+    "cache_ttl_idle",
+    "cold_restart",
+    "cache_crash",
+})
+
+
 def collect_live_burn_snapshot(
     agent: str = "auto",
     session_id: str = "",
@@ -427,11 +455,24 @@ def collect_live_burn_snapshot(
         if transcript_path and os.path.isfile(transcript_path):
             return _scan_claude_or_kimi_tail(transcript_path, ag)
         if ag in ("claude_code", "claude"):
+            own = _claude_transcript_for_session(home, session_id)
+            if own:
+                return _scan_claude_or_kimi_tail(own, "claude_code")
+            if transcript_path or _is_host_session_id(session_id):
+                # The host named this session (its transcript may simply not
+                # exist yet on a fresh startup). The newest file in the folder
+                # belongs to some other session: measuring it produced a
+                # 321k-token handoff alert inside a brand-new session.
+                return None
             proj_files = glob.glob(os.path.join(home, ".claude", "projects", "*", "*.jsonl"))
             if proj_files:
                 newest = max(proj_files, key=os.path.getmtime)
                 if time.time() - os.path.getmtime(newest) <= 3600:
-                    return _scan_claude_or_kimi_tail(newest, "claude_code")
+                    snap = _scan_claude_or_kimi_tail(newest, "claude_code")
+                    if snap is not None:
+                        # Not provably this session: size-based alerts are off.
+                        snap["guessed_transcript"] = True
+                    return snap
         return None
 
     if transcript_path and os.path.isfile(transcript_path):
@@ -634,12 +675,29 @@ def get_burn_warnings(
     transcript_path: str = "",
     cooldown_seconds: float = 300.0,
     home_dir: Optional[str] = None,
+    source: str = "",
 ) -> Optional[str]:
-    """Returns a concise formatted burn alert banner (rate-limited per session+code), or None."""
+    """Returns a concise formatted burn alert banner (rate-limited per session+code), or None.
+
+    `source` is the SessionStart source (startup/resume/clear/compact) when
+    called from a SessionStart hook. A `startup` session whose own transcript
+    is absent or empty has no context to measure, so size-based alerts are
+    suppressed; resume/compact may warn, but only from their own transcript."""
     snap = collect_live_burn_snapshot(
         agent=agent, session_id=session_id, transcript_path=transcript_path, home_dir=home_dir
     )
     warnings = evaluate_burn_warnings(snap)
+    suppress_size = bool((snap or {}).get("guessed_transcript"))
+    if (source or "").strip().lower() == "startup":
+        own = transcript_path or str((snap or {}).get("file_path") or "")
+        try:
+            empty = not own or not os.path.isfile(own) or os.path.getsize(own) == 0
+        except OSError:
+            empty = True
+        if empty:
+            suppress_size = True
+    if suppress_size:
+        warnings = [w for w in warnings if w.get("code") not in SIZE_BASED_CODES]
     if not warnings:
         return None
 

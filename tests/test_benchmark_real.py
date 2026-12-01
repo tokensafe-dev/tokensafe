@@ -81,13 +81,18 @@ class TestRegistryPreRegistration(unittest.TestCase):
 
 class TestSymbolReadGates(unittest.TestCase):
     def setUp(self):
-        fd, self.path = tempfile.mkstemp(suffix=".py")
-        with os.fdopen(fd, "w") as f:
+        # Own directory: measure_symbol_read indexes the file's parent, and the
+        # bare system temp dir can hold tens of thousands of entries (the scan
+        # then ran for 8+ minutes).
+        self._dir = tempfile.mkdtemp(prefix="tokensafe_bench_real_")
+        self.path = os.path.join(self._dir, "fat_source.py")
+        with open(self.path, "w") as f:
             f.write(FAT_SOURCE)
         self.full_text = FAT_SOURCE
 
     def tearDown(self):
-        os.remove(self.path)
+        import shutil
+        shutil.rmtree(self._dir, ignore_errors=True)
 
     def test_skeleton_measured_and_lossless(self):
         bench = RealRepoBenchmark()
