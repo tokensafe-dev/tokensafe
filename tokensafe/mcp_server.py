@@ -198,7 +198,7 @@ def _resolve_read_cache_path(path: str, root: Any = None) -> str:
     try:
         resolved, _meta_info, err = resolve_input_path(
             raw,
-            base=root or _workspace_root(),
+            base=[root, _workspace_root()],
             mode="read",
             must_exist=True,
         )
@@ -2663,7 +2663,7 @@ def handle_tool_call(name: str, args: dict) -> dict:
             # Same resolution as the read (the call's `root` first): rebuilding the
             # path from the session root recorded worktree B's content under
             # worktree A's file and later served it there as a pointer hit.
-            abs_path = _resolve_read_cache_path(path, args.get("root")) if path else ""
+            abs_path = _resolve_read_cache_path(path, args.get("root") or args.get("cwd")) if path else ""
             if text_out and abs_path and not is_ranged and not is_quota_truncated:
                 active_ws = _workspace_root()
                 cur_hash = AgentFirewall._file_content_hash(abs_path)
@@ -2954,7 +2954,7 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
             elif raw_sc and raw_sc.lower() not in ("all", "code", "config"):
                 q_spec["file_type"] = raw_sc.lstrip(".")
             rerouted = {"queries": [q_spec]}
-            explicit_root = args.get("cwd") or args.get("project_path")
+            explicit_root = args.get("root") or args.get("cwd") or args.get("project_path")
             if explicit_root:
                 rerouted["cwd"] = explicit_root
             args = rerouted
@@ -3089,7 +3089,7 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
         if path:
             resolved, _meta_info, resolve_err = resolve_input_path(
                 path,
-                base=args.get("root") or active_ws,
+                base=[args.get("root") or args.get("cwd"), active_ws],
                 mode="read",
                 must_exist=True,
             )
@@ -3600,22 +3600,43 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
         max_tokens = _safe_int(os.environ.get("TOKENSAFE_BUNDLE_MAX_TOKENS"), 6000, lo=1000, hi=50000)
 
         active_ws = _workspace_root()
+        # `root`/`cwd` were ignored here: a relative target joined the session
+        # root (possibly another repo) and then the process cwd (`/` for a
+        # GUI-spawned server), answering "File(s) not found: /pkg/x.py".
+        explicit_root = args.get("root") or args.get("cwd")
+        bundle_bases = [explicit_root, active_ws]
         by_file: Dict[str, List[str]] = {}
+        unresolved: List[str] = []
         for t in targets:
             if not isinstance(t, dict) or not str(t.get("path") or "").strip():
                 return _fallback_error("smart_bundle", "each target must be {path: str, symbol?: str}")
             raw_p = str(t["path"]).strip()
-            if not os.path.isabs(raw_p) and active_ws and os.path.exists(os.path.join(active_ws, raw_p)):
-                target_p = os.path.abspath(os.path.join(active_ws, raw_p))
-            else:
+            if os.path.isabs(raw_p):
                 target_p = os.path.abspath(raw_p)
+            else:
+                resolved_p, _meta_info, _resolve_err = resolve_input_path(
+                    raw_p, base=bundle_bases, mode="read", must_exist=True
+                )
+                if not resolved_p:
+                    unresolved.append(raw_p)
+                    continue
+                target_p = resolved_p
             if is_plugin_or_system_dir(target_p):
                 return _fallback_error("smart_bundle", f"refusing to read from system root or plugin dir '{raw_p}'")
             by_file.setdefault(target_p, []).append(str(t.get("symbol") or "").strip())
 
-        missing = [p for p in by_file if not os.path.isfile(p)]
+        missing = unresolved + [p for p in by_file if not os.path.isfile(p)]
         if missing:
-            return {"isError": True, "content": [{"type": "text", "text": f"File(s) not found: {', '.join(missing)}"}]}
+            base_note = next(
+                (b for b in bundle_bases if b and os.path.dirname(os.path.abspath(str(b))) != os.path.abspath(str(b))),
+                None,
+            )
+            where = (
+                f" (relative paths resolved against '{os.path.abspath(str(base_note))}')"
+                if unresolved and base_note
+                else (" (no root: pass 'root' or 'cwd' with repo-relative paths)" if unresolved else "")
+            )
+            return {"isError": True, "content": [{"type": "text", "text": f"File(s) not found: {', '.join(missing)}{where}"}]}
 
         bundle_max_bytes = 512 * 1024
         file_sections: List[Tuple[str, str, List[str]]] = []  # (abs_path, skeleton, import_lines)
@@ -4282,17 +4303,27 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
         single_file: Optional[str] = None
         if raw_path:
             if not os.path.isabs(raw_path):
-                if base_dir and os.path.isdir(os.path.join(base_dir, raw_path)):
-                    target_path = os.path.abspath(os.path.join(base_dir, raw_path))
-                else:
-                    target_path = os.path.abspath(raw_path)
-                if not os.path.exists(target_path):
-                    scope_root = base_dir or active_ws or os.getcwd()
+                # A FILE path used to join `cwd` only when the join was a
+                # directory and otherwise fell back to the process cwd, which is
+                # `/` for a GUI-spawned server: `tokensafe/x.py` became
+                # `/tokensafe/x.py`. Files and directories now resolve the same
+                # way: explicit cwd/root, then the session root, never `/`.
+                resolved, _meta_info, _resolve_err = resolve_input_path(
+                    raw_path, base=[base_dir, active_ws], mode="read", must_exist=True
+                )
+                if not resolved:
+                    scope_root = next(
+                        (b for b in (base_dir, active_ws) if b and os.path.dirname(os.path.abspath(b)) != os.path.abspath(b)),
+                        None,
+                    )
+                    tried = os.path.abspath(os.path.join(scope_root, raw_path)) if scope_root else raw_path
                     return _fallback_error(
                         "scoped_search",
-                        f"path '{raw_path}' does not exist (resolved to '{target_path}' from '{scope_root}'). "
-                        f"Pass the repo root as 'cwd' plus a repo-relative path, or an absolute path.",
+                        f"path '{raw_path}' does not exist (resolved to '{tried}' from '{scope_root or 'no root'}'). "
+                        f"Pass the repo root as 'cwd' plus a repo-relative path, or an absolute path."
+                        + (f" {_resolve_err}" if _resolve_err and "ambiguous" in _resolve_err else ""),
                     )
+                target_path = resolved
             else:
                 target_path = os.path.abspath(raw_path)
 
@@ -4309,6 +4340,13 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                 target_path = os.path.abspath(str(base_dir)) if inside_base else os.path.dirname(single_file)
             if is_plugin_or_system_dir(target_path):
                 return _fallback_error("scoped_search", f"refusing to search system root or plugin dir '{raw_path}'")
+        elif raw_cwd and base_dir:
+            # An explicit cwd/root is the search root. `_resolve_project_root`
+            # never reads `cwd`, so `scoped_search(cwd=X, query=...)` searched
+            # the session root (possibly another repo) instead of X.
+            target_path = base_dir
+            if is_plugin_or_system_dir(target_path):
+                return _fallback_error("scoped_search", f"refusing to search system root or plugin dir '{raw_cwd}'")
         else:
             resolved_path, err = _resolve_project_root(args)
             if err or not resolved_path:
@@ -5003,7 +5041,7 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                     "pattern": args.get("query") or args.get("pattern"),
                     "type": args.get("type", "text"),
                 }
-                has_explicit_root = bool(args.get("cwd") or args.get("project_path"))
+                has_explicit_root = bool(args.get("root") or args.get("cwd") or args.get("project_path"))
                 for key in ("path", "glob", "file_type", "scope", "output_mode",
                             "case_sensitive", "max_results", "use_regex"):
                     if key == "path" and not has_explicit_root:

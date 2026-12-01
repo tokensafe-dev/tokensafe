@@ -93,6 +93,43 @@ def _not_found_error(raw: str, tried: List[str], roots: List[str]) -> str:
     )
 
 
+def _is_fs_root(path: str) -> bool:
+    """`/` (or a drive root): never a base for a relative path.
+
+    An MCP server spawned by a GUI host often runs with cwd `/`, and an empty
+    root normalizes to it too; joining a repo-relative path there produced
+    `/tokensafe/batch_search.py` instead of the file under the explicit cwd.
+    """
+    try:
+        p = os.path.abspath(path)
+    except (TypeError, ValueError):
+        return False
+    return os.path.dirname(p) == p
+
+
+def _ordered_bases(base: Any) -> List[str]:
+    """Explicit base(s) in caller order: one value or a list (cwd/root first,
+    then the session root). Empty values and filesystem roots are dropped."""
+    raw_bases = base if isinstance(base, (list, tuple)) else [base]
+    out: List[str] = []
+    for item in raw_bases:
+        text = str(item or "").strip()
+        if not text:
+            continue
+        if text.lower().startswith("file://"):
+            # Hosts report roots as file:// URIs; a bare join would treat the
+            # scheme as a directory name.
+            from urllib.parse import unquote, urlparse
+            text = unquote(urlparse(text).path or "")
+            if not text:
+                continue
+        b = os.path.abspath(os.path.expanduser(text))
+        if _is_fs_root(b) or b in out:
+            continue
+        out.append(b)
+    return out
+
+
 def resolve_input_path(
     raw: Any,
     *,
@@ -103,8 +140,10 @@ def resolve_input_path(
 ) -> Tuple[Optional[str], Dict[str, Any], Optional[str]]:
     """Resolves one caller-supplied path to an absolute path.
 
-    Resolution order: explicit ``base``, the server's process cwd, then exactly
-    one registered root. An absolute path is accepted only inside a registered
+    Resolution order: explicit ``base`` (one path, or a list tried in order:
+    the call's cwd/root, then the session root), the server's process cwd, then
+    exactly one registered root. A filesystem root (``/``) or an empty value is
+    never a base for a relative path. An absolute path is accepted only inside a registered
     root (or the explicit base) when ``mode='write'``. Ambiguity is an error,
     never a silent pick: a relative path that exists under two open folders
     cannot be guessed correctly.
@@ -121,10 +160,11 @@ def resolve_input_path(
         real = os.path.abspath(raw_s)
         if mode == "write":
             root = None
-            if base:
-                b = _clean(base) or os.path.abspath(os.path.expanduser(str(base)))
+            for explicit in _ordered_bases(base):
+                b = _clean(explicit) or explicit
                 if _within(b, real):
                     root = b
+                    break
             if not root:
                 root = next((r for r in sorted(known, key=len, reverse=True) if _within(r, real)), None)
             if not root:
@@ -135,11 +175,12 @@ def resolve_input_path(
         return real, _meta(real, next((r for r in known if _within(r, real)), None), raw_s, True), None
 
     tried: List[str] = []
-    bases: List[str] = []
-    if base:
-        bases.append(os.path.abspath(os.path.expanduser(str(base))))
-    cwd = os.getcwd()
-    if cwd and os.path.isdir(cwd):
+    bases: List[str] = _ordered_bases(base)
+    try:
+        cwd = os.getcwd()
+    except OSError:
+        cwd = ""
+    if cwd and os.path.isdir(cwd) and not _is_fs_root(cwd):
         real_cwd = os.path.realpath(cwd)
         if real_cwd not in bases:
             bases.append(real_cwd)
