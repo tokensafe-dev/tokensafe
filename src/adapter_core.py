@@ -182,6 +182,28 @@ def compact_for_injection(prompt: str, agent: str, session_id: str, transcript_p
     meta: Dict[str, Any] = {"agent": agent, "compacted": False}
     if not prompt or len(prompt.strip()) < 5:
         return "", meta
+    # Lossless ingress staging: a long prompt gets a compact summary plus a
+    # recovery handle, so the exact text stays retrievable instead of being
+    # irreversibly summarized.
+    try:
+        from src.ingress_staging import stage as _stage_ingress
+
+        staged = _stage_ingress(prompt, agent=agent, session_id=session_id)
+        if staged:
+            meta.update({
+                "compacted": True,
+                "ingress_staged": True,
+                "ingress_hash": staged["hash"],
+                "ingress_sections": len(staged["sections"]),
+                "original_tokens": staged["original_tokens"],
+                "injected_tokens": staged["injected_tokens"],
+                "saved_tokens": staged["saved_tokens"],
+                "reduction_pct": staged["reduction_pct"],
+                "tier": "INGRESS",
+            })
+            return staged["context_text"], meta
+    except Exception:
+        pass
     try:
         from src.compactor import PromptCompactor
         from src.tokenizer import count_tokens

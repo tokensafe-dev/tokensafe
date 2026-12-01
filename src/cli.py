@@ -111,6 +111,8 @@ def _print_help():
     print("  savings [--json]               Canonical totals + last event (cite these numbers, never guess)")
     print("  usage [--json] [--session ID]  Per-session context report: peak, host compactions, cache-miss events")
     print("  recall <query> [--sessions this|project|all] [--json] [--id S:N]  BM25 search over prior session transcripts")
+    print("  ingress show <hash> [--section N|--query TEXT]  Read an exact section of a staged long prompt")
+    print("  ingress stats                  Ingress staging/fetch counters and fetch rate")
     print("  statusline                     Zero-token savings line for the host status bar")
     print("  bench-oumv [--target go|react] [--tasks all] [--arms baseline,oumv] [--runs N] [--budget USD]   Measured agent benchmark")
     print("  dict lint|coverage|show|apply String catalogs: suspect keys only, byte-preserving write-back")
@@ -378,6 +380,62 @@ def main(argv: Optional[List[str]] = None):
         line = render_statusline()
         if line:
             print(line)
+
+    elif command in ("ingress", "ingress-staging"):
+        sub = args[1] if len(args) > 1 else "stats"
+        as_json = "--json" in args
+        if sub in ("show", "get"):
+            hash_ref = args[2] if len(args) > 2 else ""
+            if not hash_ref:
+                print("Usage: tokensafe ingress show <hash> [--section N] [--query TEXT] [--max-tokens N] [--json]")
+                sys.exit(1)
+            section = None
+            query = ""
+            max_tokens = 1500
+            idx = 3
+            while idx < len(args):
+                arg = args[idx]
+                if arg in ("--section", "--query", "--max-tokens") and idx + 1 < len(args):
+                    value = args[idx + 1]
+                    idx += 1
+                    if arg == "--section":
+                        try:
+                            section = int(value)
+                        except ValueError:
+                            pass
+                    elif arg == "--query":
+                        query = value
+                    else:
+                        try:
+                            max_tokens = int(value)
+                        except ValueError:
+                            pass
+                idx += 1
+            from src.ingress_staging import show
+            result = show(hash_ref, section=section, query=query, max_tokens=max_tokens)
+            if as_json:
+                import json as _json
+                print(_json.dumps(result, indent=2, ensure_ascii=False))
+            elif result.get("ok") and result.get("text"):
+                print(result["text"])
+            elif result.get("ok"):
+                for item in result.get("sections") or []:
+                    lines = item.get("lines") or ["", ""]
+                    print(f"  {item['index']}. {item.get('title') or 'section'} "
+                          f"(~{item.get('tokens')} tok, L{lines[0]}-L{lines[1]})")
+            else:
+                print(result.get("reason") or "not found")
+        else:
+            from src.ingress_staging import stats
+            result = stats()
+            if as_json:
+                import json as _json
+                print(_json.dumps(result, indent=2, ensure_ascii=False))
+            else:
+                print(
+                    f"Ingress: {result['staged']} staged · {result['fetched']} fetched · "
+                    f"fetch rate {result['fetch_rate_pct']}%"
+                )
 
     elif command in ("recall", "transcript-recall"):
         query, scope, turn_id = "", "project", ""

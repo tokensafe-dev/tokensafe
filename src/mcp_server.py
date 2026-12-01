@@ -1004,11 +1004,13 @@ TOOLS = [{'name': 'smart_read_file',
   'description': "Context hygiene: 'budget' (score S-F), 'compact' (fold transcript), 'prune' (drop "
                  "superseded reads), 'mistakes', 'metrics', 'remember' (store a decision/note/preference), "
                  "'recall' (read project memory), 'forget' (remove one entry by id), "
-                 "'recall_transcript' (BM25 search over prior session transcripts).",
+                 "'recall_transcript' (BM25 search over prior session transcripts), "
+                 "'ingress_show' (exact section of a staged long prompt), 'ingress_stats'.",
   'inputSchema': {'type': 'object',
                   'properties': {'action': {'type': 'string',
                                             'enum': ['budget', 'compact', 'prune', 'mistakes', 'metrics',
-                                                     'remember', 'recall', 'forget', 'recall_transcript']},
+                                                     'remember', 'recall', 'forget', 'recall_transcript',
+                                                     'ingress_show', 'ingress_stats']},
                                  'model': {'type': 'string'},
                                  'transcript_path': {'type': 'string'},
                                  'kind': {'type': 'string',
@@ -1021,6 +1023,12 @@ TOOLS = [{'name': 'smart_read_file',
                                            'description': 'remember: files this decision touches'},
                                  'id': {'type': 'string',
                                         'description': 'forget: entry id; recall_transcript: <session>:<index> drill-down'},
+                                 'hash': {'type': 'string',
+                                          'description': 'ingress_show: staged prompt handle (e.g. a1b2c3d4)'},
+                                 'section': {'type': 'integer',
+                                             'description': 'ingress_show: section index (omit for the index list)'},
+                                 'max_tokens': {'type': 'integer',
+                                                'description': 'ingress_show: section budget (default 1500, max 6000)'},
                                  'query': {'type': 'string',
                                            'description': 'recall: optional filter; recall_transcript: search terms'},
                                  'scope': {'type': 'string',
@@ -2296,6 +2304,32 @@ def _transcript_recall_action(args: dict) -> dict:
     return {"content": [{"type": "text", "text": json.dumps(payload, indent=2, ensure_ascii=False)}]}
 
 
+def _ingress_action(args: dict) -> dict:
+    """`session_context(ingress_show|ingress_stats)` for staged long prompts."""
+    from src.ingress_staging import show, stats
+
+    action = str(args.get("action") or "").strip().lower()
+    if action == "ingress_stats":
+        payload = stats()
+        payload["ok"] = True
+    else:
+        hash_ref = str(args.get("hash") or args.get("id") or "").strip()
+        if not hash_ref:
+            return _fallback_error("session_context", "ingress_show needs `hash`")
+        try:
+            max_tokens = int(args.get("max_tokens") or 1500)
+        except (TypeError, ValueError):
+            max_tokens = 1500
+        payload = show(
+            hash_ref,
+            section=args.get("section"),
+            query=str(args.get("query") or ""),
+            max_tokens=max_tokens,
+            session_id=_mcp_session_id(),
+        )
+    return {"content": [{"type": "text", "text": json.dumps(payload, indent=2, ensure_ascii=False)}]}
+
+
 def handle_tool_call(name: str, args: dict) -> dict:
     if args is None or not isinstance(args, dict):
         args = {}
@@ -2587,6 +2621,8 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
             return _project_memory_action(action, args)
         if action == "recall_transcript":
             return _transcript_recall_action(args)
+        if action in ("ingress_show", "ingress_stats"):
+            return _ingress_action(args)
         if action not in _SESSION_CONTEXT_ACTIONS:
             return _fallback_error("session_context", f"unknown action '{action}'")
         name = _SESSION_CONTEXT_ACTIONS[action]

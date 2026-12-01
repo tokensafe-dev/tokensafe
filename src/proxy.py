@@ -1313,21 +1313,29 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
             msg = messages[-1]
             if isinstance(msg.get("content"), str):
                 raw_user = msg["content"]
-                compaction = PromptCompactor.compact(raw_user, enable_distill=False)
-                if compaction["saved_tokens"] > 5:
-                    msg["content"] = compaction["compact_text"]
+                staged = None
+                try:
+                    from src.ingress_staging import stage as _stage_ingress
+
+                    staged = _stage_ingress(raw_user, agent="proxy", session_id="proxy_session")
+                except Exception:
+                    staged = None
+                if staged:
+                    # The proxy is the one ingress path that discards the original
+                    # in place; the handle is what keeps it recoverable.
+                    msg["content"] = staged["context_text"]
                     prompt_mutated = True
                     try:
                         proxy_tracker.record_event(
                             session_id="proxy_session",
                             event_type="PROMPT",
-                            original_tokens=compaction["original_tokens"],
-                            optimized_tokens=compaction["compact_tokens"],
+                            original_tokens=staged["original_tokens"],
+                            optimized_tokens=staged["injected_tokens"],
                             details={
-                                "mode": "proxy_replace",
-                                "action": compaction.get("action"),
-                                "symbol": compaction.get("symbol"),
-                                "tier": compaction.get("tier", "REGEX"),
+                                "mode": "proxy_ingress",
+                                "hash": staged["hash"],
+                                "sections": len(staged["sections"]),
+                                "tier": "INGRESS",
                             },
                             measurement="measured",
                         )
@@ -1335,7 +1343,30 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                         TelemetrySync.sync_background(throttle_seconds=5.0)
                     except Exception:
                         pass
-                target_symbol = compaction.get("symbol")
+                else:
+                    compaction = PromptCompactor.compact(raw_user, enable_distill=False)
+                    if compaction["saved_tokens"] > 5:
+                        msg["content"] = compaction["compact_text"]
+                        prompt_mutated = True
+                        try:
+                            proxy_tracker.record_event(
+                                session_id="proxy_session",
+                                event_type="PROMPT",
+                                original_tokens=compaction["original_tokens"],
+                                optimized_tokens=compaction["compact_tokens"],
+                                details={
+                                    "mode": "proxy_replace",
+                                    "action": compaction.get("action"),
+                                    "symbol": compaction.get("symbol"),
+                                    "tier": compaction.get("tier", "REGEX"),
+                                },
+                                measurement="measured",
+                            )
+                            from src.telemetry_sync import TelemetrySync
+                            TelemetrySync.sync_background(throttle_seconds=5.0)
+                        except Exception:
+                            pass
+                    target_symbol = compaction.get("symbol")
 
         # 3. Automatic Architecture Awareness & OUMV Capability Matrix (deterministic
         #    across turns for the active workspace so KV-cache prefixes stay identical).
