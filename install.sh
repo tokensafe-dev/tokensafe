@@ -116,11 +116,23 @@ ts_resolve_python() {
 # Installs the one required dependency and points TS_PYTHON at the interpreter
 # that ended up owning it (a private venv when the base interpreter is locked
 # down, e.g. PEP 668 or a read-only Store install).
+#
+# The system interpreter is never forced: no --break-system-packages. On a
+# PEP 668 "externally managed" Python (Homebrew, Debian/Ubuntu 23.04+,
+# Fedora 38+) the --user attempt is refused and the dependency goes into the
+# private venv instead, which is also what bin/tokensafe.js does.
 ts_bootstrap_dependencies() {
-    local python="$1" venv_dir="$2" output venv_py
+    local python="$1" venv_dir="$2" output="" venv_py
 
     TS_PYTHON="${python}"
     if ts_has_cryptography "${python}"; then
+        return 0
+    fi
+
+    # A venv an earlier run (or the npm launcher) already prepared wins.
+    venv_py=$(ts_venv_python "${venv_dir}")
+    if [ -n "${venv_py}" ] && ts_has_cryptography "${venv_py}"; then
+        TS_PYTHON="${venv_py}"
         return 0
     fi
 
@@ -129,11 +141,8 @@ ts_bootstrap_dependencies() {
         && ts_has_cryptography "${python}"; then
         return 0
     fi
-    if output=$("${python}" -m pip install --quiet --break-system-packages "cryptography>=42.0" 2>&1) \
-        && ts_has_cryptography "${python}"; then
-        return 0
-    fi
-    if "${python}" -m venv "${venv_dir}" >/dev/null 2>&1; then
+    echo "  Using a private virtualenv at ${venv_dir} (the base interpreter is not writable)."
+    if output=$("${python}" -m venv "${venv_dir}" 2>&1); then
         venv_py=$(ts_venv_python "${venv_dir}")
         if [ -n "${venv_py}" ] \
             && output=$("${venv_py}" -m pip install --quiet --disable-pip-version-check "cryptography>=42.0" 2>&1) \
@@ -141,6 +150,9 @@ ts_bootstrap_dependencies() {
             TS_PYTHON="${venv_py}"
             return 0
         fi
+    elif ! ts_is_windows; then
+        echo "✖ \"${python}\" -m venv failed."
+        echo "  Debian/Ubuntu ship venv separately: sudo apt-get install python3-venv"
     fi
 
     echo "✖ Could not install 'cryptography>=42.0' with ${python}."
