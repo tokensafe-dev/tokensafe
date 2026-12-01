@@ -265,17 +265,24 @@ class DistillationCache:
                     except Exception:
                         pass
 
-        # 4. Check L3 Shared Team Cache (exact, then parametric template)
+        # 4. Check L3 Shared Team Cache (exact + parametric template in one budget)
         try:
             from tokensafe.team_cache import TeamCache
-            team_val = TeamCache.get("PROMPT", prompt_text)
+            exact_key = ("PROMPT", prompt_text)
+            lookups = [exact_key]
+            if tmpl_hash:
+                lookups.append(("PROMPT_TMPL", tmpl_prompt))
+            # Parallel under one shared deadline: two sequential 1.2 s lookups used
+            # to add up before the prompt could proceed.
+            batch = TeamCache.get_many(lookups)
+            team_val = batch.get(exact_key)
             if team_val:
                 cls.set(prompt_text, team_val, provider="team_cache", sync_remote=False)
                 with cls._lock:
                     cls._hits += 1
                 return team_val
             if tmpl_hash:
-                team_tmpl = TeamCache.get("PROMPT_TMPL", tmpl_prompt)
+                team_tmpl = batch.get(("PROMPT_TMPL", tmpl_prompt))
                 instantiated = cls._instantiate_template(team_tmpl, slots) if team_tmpl else None
                 if instantiated:
                     with cls._lock:

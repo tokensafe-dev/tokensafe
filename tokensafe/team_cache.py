@@ -12,7 +12,8 @@ import threading
 import urllib.request
 import urllib.error
 import urllib.parse
-from typing import Optional, Dict, Any, Tuple, List
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from typing import Optional, Dict, Any, Tuple, List, Sequence
 from tokensafe.license_manager import LicenseManager
 from tokensafe.ssl_context import shared_ssl_context
 
@@ -145,6 +146,49 @@ class TeamCache:
             return None
 
         return None
+
+    @classmethod
+    def get_many(
+        cls,
+        lookups: Sequence[Tuple[str, str]],
+        timeout: Optional[float] = None,
+        lic_key: Optional[str] = None,
+    ) -> Dict[Tuple[str, str], Optional[str]]:
+        """Fetches several entries concurrently under ONE shared deadline.
+
+        The prompt hot path used to issue its exact and template lookups one
+        after the other, so a slow cloud cost twice the timeout (2.4 s) before
+        the prompt could proceed. The batch now shares a single budget: every
+        request gets only the time left, so the total wait stays bounded.
+        """
+        results: Dict[Tuple[str, str], Optional[str]] = {item: None for item in lookups}
+        if not lookups:
+            return results
+        if not lic_key:
+            is_team, resolved_key = cls._is_team_tier()
+            if not is_team:
+                return results
+            lic_key = resolved_key
+        eff_timeout = cls.DEFAULT_TIMEOUT if timeout is None else max(0.05, float(timeout))
+        deadline = time.monotonic() + eff_timeout
+
+        def _fetch(item: Tuple[str, str]) -> Tuple[Tuple[str, str], Optional[str]]:
+            remaining = max(0.05, deadline - time.monotonic())
+            return item, cls.get(item[0], item[1], timeout=remaining, lic_key=lic_key)
+
+        with ThreadPoolExecutor(max_workers=min(4, len(lookups))) as pool:
+            futures = [pool.submit(_fetch, item) for item in lookups]
+            try:
+                for future in as_completed(futures, timeout=eff_timeout + 0.05):
+                    try:
+                        item, value = future.result(timeout=0)
+                    except Exception:
+                        continue
+                    results[item] = value
+            except Exception:
+                # Deadline reached: whatever answered stays, the rest are misses.
+                pass
+        return results
 
     @classmethod
     def put(

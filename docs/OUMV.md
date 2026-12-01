@@ -20,9 +20,9 @@ the recommended path and are not documented as a product surface.
 | Backend | Go / Gin | `oumvgin.AutoMount(r)` | `tokensafe inject` | one line + one import (marker-delimited, revertible) **and** `go.mod`/`go.sum` dependency entries |
 | Backend | Go / Chi | `oumvchi.AutoMount(r)` | `tokensafe inject` | same |
 | Backend | Go / net/http | `stdhttp.NewServeMux(rt)` | `tokensafe inject --status` prints the manual recipe (the mux is constructed by the adapter, so nothing is auto-patched) | adapter-owned mux |
-| Backend | Node.js / Express, Fastify | `mountTokensafe(app)` / `registerTokensafe(app)` | `tokensafe inject` | one line (marker-delimited, revertible) **and** `tokensafe inject` installs `tokensafe-backend-node@0.17.1` through the app's own package manager (npm/pnpm/yarn/bun) |
+| Backend | Node.js / Express, Fastify | `mountTokensafe(app)` / `registerTokensafe(app)` | `tokensafe inject` | one line (marker-delimited, revertible) **and** `tokensafe inject` installs `tokensafe-backend-node@0.17.2` through the app's own package manager (npm/pnpm/yarn/bun) |
 | Backend | Next.js (App Router) | `createNextRouteHandlers()` Route Handler + browser bridge | `tokensafe inject` | three generated files (`route.ts`, `bridge/route.ts`, `instrumentation-client.ts` on Next ≥ 15.3) |
-| Backend | Elysia (Bun) | `app.use(oumv())` from `tokensafe-backend-node/elysia` | `tokensafe inject` | one line (marker-delimited, revertible) **and** `tokensafe inject` installs `tokensafe-backend-node@0.17.1` with `bun add` |
+| Backend | Elysia (Bun) | `app.use(oumv())` from `tokensafe-backend-node/elysia` | `tokensafe inject` | one line (marker-delimited, revertible) **and** `tokensafe inject` installs `tokensafe-backend-node@0.17.2` with `bun add` |
 | Backend | Spring Boot | single-file sidecar (`OumvSpring.java`), cached and SHA-256 pinned; `--app-url <running app>` makes `verify` dispatch and records L4 traces, `--db <jdbc-url>` adds read-only `oumv/query` (driver from the classpath) | `tokensafe inject` / `tokensafe run-backend` | **none** in the project |
 | Backend | Laravel / Symfony | single-file PHP sidecar (`oumv-php`), content-addressed; `--app-url` (or `OUMV_APP_URL`) enables the same dispatch and L4 traces, `--db <dsn>` adds read-only `oumv/query` over PDO | `tokensafe inject` / `tokensafe run-backend` | **none** in the project |
 
