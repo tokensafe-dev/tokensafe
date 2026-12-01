@@ -4837,9 +4837,11 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
             verify_off = isinstance(verify, str) and verify.strip().lower() in (
                 "off", "none", "skip", "false", "0",
             )
+            verify_implicit = False
             if verify_off:
                 verify = None
             elif verify in (None, "") and _verify_default_enabled():
+                verify_implicit = True
                 # The strongest convergence lever: the edit and its verdict arrive in
                 # one call. A red suite is reported, not rolled back, unless the
                 # caller sets strict_verify.
@@ -4897,16 +4899,27 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                 return _fallback_error("apply_edits", str(res.get("error") or "verify command blocked"))
             applied_files = res.get("applied_files") or []
             lines = []
+            verify_red = isinstance(res.get("verify"), dict) and res["verify"].get("passed") is False
+            edit_errors = int(res.get("failed_count") or 0)
             if res.get("success"):
                 action_desc = "Validated" if dry_run else "Applied"
                 lines.append(f"✔ {action_desc} {res.get('applied_count', 0)} file(s) successfully.")
+            elif verify_red and not edit_errors and res.get("edits_applied"):
+                # The edit landed; only the verdict is red. "Batch edits failed (0 error(s))"
+                # sent agents into re-applying an edit that was already on disk.
+                lines.append(
+                    f"✔ Applied {res.get('applied_count', 0)} file(s); ✖ inline verify failed — edits kept "
+                    "(strict_verify=true rolls back on a red verify)."
+                )
+            elif verify_red and not edit_errors and res.get("rolled_back"):
+                lines.append("✖ Inline verify failed — edits rolled back (strict_verify).")
             else:
-                lines.append(f"✖ Batch edits failed ({res.get('failed_count', 0)} error(s)).")
+                lines.append(f"✖ Batch edits failed ({edit_errors} error(s)).")
                 for f in res.get("failed_files", []):
                     lines.append(f"  - `{f.get('path')}`: {f.get('error')}")
 
             if res.get("applied_files"):
-                if not res.get("success"):
+                if not res.get("success") and edit_errors:
                     lines.append(f"Applied {len(res['applied_files'])} file(s) before error/verify:")
                 for f in res.get("applied_files", []):
                     h_cnt = f.get("hunks", 0)
@@ -4936,6 +4949,8 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                     lines.append(f"\nInline Verify ({v.get('command')}): {status_sym} (exit {v.get('exit_code')}, {v.get('duration_seconds', 0)}s)")
                     if v.get("note"):
                         lines.append(f"  ↳ {v['note']}")
+                if verify_implicit:
+                    lines.append("  ↳ verify ran by default (verify='auto'); pass verify='off' to skip it")
                 if v.get("output"):
                     lines.append("```text\n" + v["output"] + "\n```")
                 elif v.get("error"):
@@ -4944,7 +4959,7 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
             # Static blast radius (warm graph only): one advisory line, no crawl
             # and no mandatory follow-up call.
             try:
-                if res.get("success") and applied_files and not res.get("dry_run"):
+                if res.get("edits_applied") and applied_files:
                     warm = GraphEngine.get_cached(cwd)
                     if warm is not None:
                         session_id = _mcp_session_id()

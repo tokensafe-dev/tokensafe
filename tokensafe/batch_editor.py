@@ -26,6 +26,7 @@ import stat
 import sys
 import difflib
 import shlex
+import shutil
 import subprocess
 import tempfile
 import time
@@ -64,11 +65,22 @@ _VERIFY_SUBCOMMAND_ALLOWLIST = {
     "swift": frozenset({"test", "build"}),
     "tokensafe": frozenset({"tests"}),
 }
+# Flags that execute arbitrary code or fetch packages whatever the runner. Short
+# flags are runner-specific: `-c` is `python -c` but also `pytest -c pytest.ini`,
+# `dotnet test -c Release` and `jest -c jest.config.js`; `-p` is `node -p` but
+# also `tsc -p tsconfig.json` and `cargo test -p crate`. Interpreters are already
+# limited to `python -m <module>` (and `node` is not a runner at all), so the
+# short forms are only banned where they reach a JS runtime.
 _VERIFY_FORBIDDEN_FLAGS = frozenset({
-    "-c", "-e", "--eval", "-p", "--print", "-r", "--require",
-    "--import", "--loader", "-exec", "--exec", "-toolexec",
-    "--yes", "--package", "--registry",
+    "--eval", "-exec", "--exec", "-toolexec", "--registry",
 })
+_VERIFY_FORBIDDEN_FLAG_PREFIXES = ("--eval=", "-exec=", "-toolexec=", "--registry=")
+# npm/pnpm/yarn/bun forward these to the JS runtime or the package fetcher.
+_VERIFY_JS_FORBIDDEN_FLAGS = frozenset({
+    "-c", "-e", "-p", "--print", "-r", "--require", "--import", "--loader",
+    "-y", "--yes", "--package", "--preload",
+})
+_VERIFY_JS_FORBIDDEN_FLAG_PREFIXES = ("--require=", "--import=", "--loader=", "--package=", "--preload=")
 _DISALLOWED_SYSTEM_DIRS = frozenset({"/etc", "/usr", "/bin", "/sbin", "/System", "/private/etc"})
 
 
@@ -151,10 +163,20 @@ def validate_verify_command(
         exe = exe[:-4]
 
     args_rest = argv[1:]
-    if any(a in _VERIFY_FORBIDDEN_FLAGS or a.startswith("--eval=") or a.startswith("-exec=") for a in args_rest):
+    banned = next(
+        (a for a in args_rest if a in _VERIFY_FORBIDDEN_FLAGS or a.startswith(_VERIFY_FORBIDDEN_FLAG_PREFIXES)),
+        None,
+    )
+    if banned is None and (exe in _VERIFY_JS_PKG_MANAGERS or exe == "bun"):
+        banned = next(
+            (a for a in args_rest
+             if a in _VERIFY_JS_FORBIDDEN_FLAGS or a.startswith(_VERIFY_JS_FORBIDDEN_FLAG_PREFIXES)),
+            None,
+        )
+    if banned is not None:
         return (
             None,
-            f"Flag '{next(a for a in args_rest if a in _VERIFY_FORBIDDEN_FLAGS or a.startswith(('--eval=', '-exec=')))}' is disallowed in apply_edits.verify.",
+            f"Flag '{banned}' is disallowed for '{exe}' in apply_edits.verify.",
             "VERIFY_COMMAND_BLOCKED",
         )
 
@@ -247,7 +269,7 @@ def validate_verify_command(
 
     return (
         None,
-        f"Executable '{raw_exe}' is not in the allowlisted verification runners for apply_edits.verify.",
+        f"Executable '{raw_exe}' is disallowed: it is not in the allowlisted verification runners for apply_edits.verify.",
         "VERIFY_COMMAND_BLOCKED",
     )
 
@@ -567,6 +589,14 @@ def _select_python_test_targets(base_dir: str, files: List[str]) -> Tuple[Option
 
 def resolve_auto_verify(base_dir: str, files: Optional[List[str]] = None) -> Tuple[Optional[List[str]], str]:
     """`verify="auto"` resolution: ``(argv, note)``; argv None means skip, note says why."""
+    edited = [str(f) for f in (files or []) if str(f).strip()]
+    if edited and all(_is_doc_or_asset(f) for f in edited):
+        # A README or an image cannot change a test verdict; running the whole
+        # suite for it cost up to the full verify budget on every docs edit.
+        return None, (
+            "only documentation/asset files were edited; auto-verify skipped "
+            "(pass verify='<command>' to run tests anyway)"
+        )
     argv = detect_verify_command(base_dir, files=files)
     if argv is None:
         skip_note = _python_verify_skip_note(base_dir, files)
@@ -578,8 +608,106 @@ def resolve_auto_verify(base_dir: str, files: Optional[List[str]] = None) -> Tup
         )
     note = ""
     if _is_pytest_argv(argv):
-        _targets, note = _select_python_test_targets(base_dir, list(files or []))
+        targets, note = _select_python_test_targets(base_dir, list(files or []))
+        if _python_module_available("pytest", base_dir) is False:
+            # The project's interpreter has no pytest: running it only produced
+            # "No module named pytest", reported as a failed verify of a good edit.
+            fallback = _unittest_argv(base_dir, targets or [])
+            if fallback is None:
+                return None, (
+                    "pytest is not installed for python3 and the tests are not unittest-based; "
+                    "auto-verify skipped (install pytest or pass verify='<command>')"
+                )
+            argv = fallback
+            note = "; ".join(part for part in ("pytest is not installed for python3: ran unittest", note) if part)
     return argv, note
+
+
+_DOC_ASSET_EXTS = frozenset({
+    ".md", ".mdx", ".markdown", ".rst", ".txt", ".adoc",
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico",
+})
+_DOC_BASENAMES = frozenset({"license", "notice", "authors", "changelog", "contributing", ".gitignore"})
+
+
+def _is_doc_or_asset(rel: str) -> bool:
+    name = os.path.basename(str(rel)).lower()
+    if name in _DOC_BASENAMES:
+        return True
+    return os.path.splitext(name)[1] in _DOC_ASSET_EXTS
+
+
+_MODULE_PROBE_CACHE: Dict[Tuple[str, str, str], bool] = {}
+
+
+def _python_module_available(module: str, base_dir: str, interpreter: str = "python3") -> Optional[bool]:
+    """Whether ``interpreter`` (as found on PATH, the one verify runs) can import ``module``.
+
+    None means the probe itself could not run; callers keep the declared command then.
+    """
+    exe = shutil.which(interpreter)
+    if not exe:
+        return False
+    key = (exe, module, os.path.realpath(base_dir or "."))
+    if key in _MODULE_PROBE_CACHE:
+        return _MODULE_PROBE_CACHE[key]
+    try:
+        proc = subprocess.run(
+            [exe, "-c", "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec(sys.argv[1]) else 1)", module],
+            cwd=base_dir or None,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    available = proc.returncode == 0
+    _MODULE_PROBE_CACHE[key] = available
+    return available
+
+
+_UNITTEST_IMPORT_RE = re.compile(r"^\s*(?:import\s+unittest\b|from\s+unittest\b)", re.MULTILINE)
+
+
+def _uses_unittest(path: str) -> bool:
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as handle:
+            return bool(_UNITTEST_IMPORT_RE.search(handle.read(200_000)))
+    except OSError:
+        return False
+
+
+def _unittest_argv(base_dir: str, targets: List[str]) -> Optional[List[str]]:
+    """``python3 -m unittest`` for the same tests, or None when they are not unittest-based.
+
+    pytest-style tests (bare ``def test_x(): assert``) collect nothing under unittest,
+    and before Python 3.12 that is exit 0 — a pass nobody earned — so they are
+    never handed to unittest.
+    """
+    if targets:
+        if not all(_uses_unittest(os.path.join(base_dir, t)) for t in targets):
+            return None
+        return ["python3", "-m", "unittest", "-q"] + list(targets)
+    for test_dir in _PY_TEST_DIRS:
+        root = os.path.join(base_dir, test_dir)
+        if not os.path.isdir(root):
+            continue
+        seen = 0
+        for dirpath, _dirs, names in os.walk(root):
+            for name in names:
+                if not _is_python_test_file(name):
+                    continue
+                seen += 1
+                if _uses_unittest(os.path.join(dirpath, name)):
+                    argv = ["python3", "-m", "unittest", "discover", "-q", "-s", test_dir]
+                    if os.path.isfile(os.path.join(root, "__init__.py")):
+                        # A package test dir imports as `tests.x`; anchor at the repo root.
+                        argv += ["-t", "."]
+                    return argv
+                if seen >= 200:
+                    return None
+        return None
+    return None
 
 
 def _python_verify_skip_note(base_dir: str, files: Optional[List[str]]) -> str:
@@ -1212,11 +1340,19 @@ def execute_batch_edits(
             # Exit 5 is pytest's (and Python 3.12+ unittest's) "no tests ran":
             # nothing was verified, which is not the same as a red suite, so the
             # edit is reported unverified and never rolled back for it.
+            missing = _verify_runner_missing(verified_argv, proc.returncode, raw_out)
             if proc.returncode == 5 and (_is_pytest_argv(verified_argv) or _is_unittest_argv(verified_argv)):
                 result["verify"]["passed"] = None
                 result["verify"]["no_tests_collected"] = True
                 result["verify"]["note"] = "; ".join(
                     part for part in ("no tests collected (exit 5): the edit is unverified, not failed", auto_run_note) if part
+                )
+            elif missing:
+                # The runner never started, so nothing was tested: unverified, not red.
+                result["verify"]["passed"] = None
+                result["verify"]["runner_missing"] = True
+                result["verify"]["note"] = "; ".join(
+                    part for part in (f"{missing}: the edit is unverified, not failed", auto_run_note) if part
                 )
             elif proc.returncode != 0:
                 result["success"] = False
@@ -1230,6 +1366,14 @@ def execute_batch_edits(
             }
             result["success"] = False
             _rollback_after_verify_failure()
+        except FileNotFoundError:
+            result["verify"] = {
+                "command": cmd_str,
+                "passed": None,
+                "exit_code": None,
+                "runner_missing": True,
+                "note": f"'{verified_argv[0]}' is not on PATH: the edit is unverified, not failed",
+            }
         except Exception as e:
             result["verify"] = {
                 "command": cmd_str,
@@ -1247,4 +1391,25 @@ def execute_batch_edits(
     if best_effort and applied_files_info:
         result.setdefault("edits_kept", True)
 
+    # `success` folds in the verify verdict; callers that report the edit itself
+    # need to know whether bytes landed (a red verify with edits kept is not a
+    # failed edit).
+    result["edits_applied"] = bool(result.get("applied_files")) and not result.get("rolled_back") and not dry_run
     return result
+
+
+def _verify_runner_missing(argv: Optional[List[str]], returncode: int, output: str) -> str:
+    """Why the verify runner itself never started, or "" when it ran."""
+    if not argv or returncode == 0:
+        return ""
+    head = "\n".join((output or "").strip().splitlines()[:3])
+    if "-m" in argv[:3]:
+        idx = argv.index("-m")
+        module = argv[idx + 1] if idx + 1 < len(argv) else ""
+        if module and re.search(rf"No module named {re.escape(module)}\b", head):
+            return f"'{module}' is not installed for {argv[0]}"
+    # 127 is the shell's "command not found" (npm/pnpm scripts run through sh);
+    # cmd.exe says it in words with exit 1.
+    if returncode == 127 or "is not recognized as an internal or external command" in head:
+        return "the test runner is not installed (command not found)"
+    return ""
