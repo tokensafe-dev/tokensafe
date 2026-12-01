@@ -569,6 +569,27 @@ class WebReader:
 
         return md, False
 
+    # SSO/login interstitials: a redirected fetch used to cache the login page and
+    # share it with the whole team as if it were the requested document.
+    _AUTH_URL_RE = re.compile(
+        r"(?i)(^|[./_-])(sso|saml|oauth2?|openid|login|signin|sign-in|auth)([./?_-]|$)"
+    )
+    _PASSWORD_INPUT_RE = re.compile(r"(?i)<input[^>]+type\s*=\s*[\"']?password")
+
+    @classmethod
+    def is_auth_wall(cls, requested_url: str, final_url: str, body: str) -> bool:
+        """True when the fetched body is an authentication interstitial.
+
+        A password field is decisive. A redirect is suspicious only when the new
+        URL is a login endpoint: docs pages legitimately contain "auth" in their
+        path, and treating those as walls would break normal reads.
+        """
+        if cls._PASSWORD_INPUT_RE.search(body or ""):
+            return True
+        if final_url and final_url != requested_url and cls._AUTH_URL_RE.search(final_url):
+            return True
+        return False
+
     @classmethod
     def fetch_url(
         cls,
@@ -614,14 +635,32 @@ class WebReader:
                     charset = content_type.split("charset=")[-1].split(";")[0].strip()
 
                 raw_text = raw_bytes.decode(charset, errors="replace")
+                get_final = getattr(resp, "geturl", None)
+                # Mocked responses (and some server shims) expose geturl as a
+                # non-string; fall back to the requested URL instead of poisoning
+                # the cache key with an object's repr.
+                candidate = get_final() if callable(get_final) else None
+                final_url = candidate.strip() if isinstance(candidate, str) and candidate.strip() else url
+
+            if not cls.is_safe_url(final_url):
+                return "", False, f"Refused: redirect left the public URL zone ({final_url})"
+            if cls.is_auth_wall(url, final_url, raw_text):
+                cls.last_tier = "error"
+                return "", False, (
+                    "Authentication required: the URL redirected to an SSO/login page. "
+                    "Pass credentials/cookies explicitly or read the public mirror; the "
+                    "login page was not cached or shared."
+                )
 
             if "text/html" in content_type or "<html" in raw_text.lower():
-                md, _ = cls.html_to_markdown(raw_text, url=url)
+                md, _ = cls.html_to_markdown(raw_text, url=final_url)
             else:
                 md = raw_text
 
             cls.last_tier = "live"
-            cls.set_cached(url, md, sync_team=True, custom_headers=custom_headers)
+            # Canonicalize on the final URL: an alias that redirects and the real
+            # document then share one cache entry instead of two divergent copies.
+            cls.set_cached(final_url, md, sync_team=True, custom_headers=custom_headers)
             return md, True, None
         except Exception as e:
             cls.last_tier = "error"
