@@ -199,6 +199,10 @@ class OUMVGateway:
     # (multi-root sessions), so root A's live runtime must never leak into
     # root B's status/observe answer.
     _workspace_states: Dict[str, Dict[str, Any]] = {}
+    # The MCP server runs tool calls concurrently: one thread adding a root's
+    # state while another iterates every root raised "dictionary changed size
+    # during iteration". Inserts and whole-dict walks go through this lock.
+    _states_lock = threading.Lock()
     _SCAN_INTERVAL_SEC: float = 5.0
     # Liveness cache for descriptor-derived ports: the bash guard runs per command,
     # so a TCP probe must be memoized instead of blocking every invocation.
@@ -251,9 +255,15 @@ class OUMVGateway:
     @classmethod
     def _state_for(cls, workspace_dir: Optional[str] = None) -> Dict[str, Any]:
         """Per-workspace endpoint state: {"fe", "be", "last_scan"}."""
-        return cls._workspace_states.setdefault(
-            cls._ws_key(workspace_dir), {"fe": None, "be": None, "last_scan": 0.0}
-        )
+        key = cls._ws_key(workspace_dir)
+        with cls._states_lock:
+            return cls._workspace_states.setdefault(key, {"fe": None, "be": None, "last_scan": 0.0})
+
+    @classmethod
+    def _states_snapshot(cls) -> List[Tuple[str, Dict[str, Any]]]:
+        """(ws key, state) pairs, copied under the lock so callers may iterate."""
+        with cls._states_lock:
+            return list(cls._workspace_states.items())
 
     @classmethod
     def _drop_stale_descriptor_endpoints(cls, workspace_dir: Optional[str] = None) -> List[Dict[str, Any]]:
@@ -269,7 +279,7 @@ class OUMVGateway:
         if workspace_dir is not None:
             states = [cls._state_for(workspace_dir)]
         elif cls._workspace_states:
-            states = list(cls._workspace_states.values())
+            states = [st for _key, st in cls._states_snapshot()]
         else:
             states = [cls._state_for(None)]
         for st in states:
@@ -290,7 +300,7 @@ class OUMVGateway:
         """Drops every cached endpoint at `url` (it refused a connection)."""
         if not url:
             return
-        for st in cls._workspace_states.values():
+        for _key, st in cls._states_snapshot():
             for slot in ("fe", "be"):
                 entry = st.get(slot)
                 if entry and entry.get("url") == url:
@@ -671,7 +681,7 @@ class OUMVGateway:
                 return os.path.realpath(os.path.abspath(reported)) == want
             except Exception:
                 return False
-        for ws_key, st in cls._workspace_states.items():
+        for ws_key, st in cls._states_snapshot():
             if ws_key == want:
                 continue
             for slot in ("fe", "be"):
@@ -722,7 +732,7 @@ class OUMVGateway:
         # unambiguously, so scan every root's state for a match. A descriptor probe
         # passes the token before the entry is adopted.
         if token is None:
-            for st in cls._workspace_states.values():
+            for _key, st in cls._states_snapshot():
                 for slot in ("fe", "be"):
                     entry = st.get(slot)
                     if entry and entry.get("url") == endpoint_url and entry.get("sessionToken"):
@@ -2201,6 +2211,27 @@ class OUMVGateway:
             if "evidence" not in res:
                 res["evidence"] = {"provenance": "runtime", "confidence": "confirmed", "sourceAdapter": "live-devserver"}
         return res
+
+    @classmethod
+    def cancel_inflight(cls, request_id: str) -> Optional[Any]:
+        """Forwards `oumv/cancel` for `request_id` if it is in flight in any workspace.
+
+        Used by the MCP transport when the client sends `notifications/cancelled`
+        (or a call times out): the transport knows the requestId it assigned, not
+        the workspace key. Returns the runtime's answer, or None when nothing with
+        that id is in flight (the call never reached a runtime). Never raises.
+        """
+        rid = str(request_id or "").strip()
+        if not rid:
+            return None
+        with _INFLIGHT_LOCK:
+            url = next((per_ws[rid]["url"] for per_ws in _INFLIGHT.values() if rid in per_ws), None)
+        if not url:
+            return None
+        try:
+            return cls._rpc_call(url, "oumv/cancel", {"requestId": rid})
+        except Exception:
+            return None
 
     @classmethod
     def inflight(cls, workspace_dir: Optional[str] = None) -> List[Dict[str, Any]]:

@@ -104,6 +104,13 @@ def _delivered_key(path: str, symbol: str, dep_mode: str) -> str:
 
 def _ensure_delivered_loaded() -> None:
     """Loads this session's delivered snapshot once per process."""
+    # Tool calls run concurrently: two reads must not clear and reload the map
+    # (and the epoch) under each other. The lock is reentrant.
+    with _DELIVERED_LOCK:
+        _ensure_delivered_loaded_locked()
+
+
+def _ensure_delivered_loaded_locked() -> None:
     global _EPOCH_GEN, _DELIVERED_SESSION
     session_id = str(_mcp_session_id() or "")
     if _DELIVERED_SESSION == session_id:
@@ -3447,9 +3454,10 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
 
         if start_line is None and end_line is None:
             cur_hash = AgentFirewall._file_content_hash(abs_path)
-            _ensure_delivered_loaded()
-            delivered = _IN_PROCESS_DELIVERED.get((abs_path, sym_clean, eff_dep_mode))
-            already_here = bool(delivered and cur_hash and delivered == (cur_hash, _EPOCH_GEN))
+            with _DELIVERED_LOCK:
+                _ensure_delivered_loaded()
+                delivered = _IN_PROCESS_DELIVERED.get((abs_path, sym_clean, eff_dep_mode))
+                already_here = bool(delivered and cur_hash and delivered == (cur_hash, _EPOCH_GEN))
             allow_pointer = (not force_full) and _client_supports_pointers() and already_here
             is_hit, cached_text, saved_dedup = AgentFirewall.check_cache(
                 _mcp_session_id(),
@@ -3698,21 +3706,22 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                 try:
                     graph, rel = GraphEngine.for_file(p)
                     if graph and rel:
-                        for sym in keep:
-                            # A class target's call edges live on its methods:
-                            # resolve every qual key under the target symbol.
-                            keys = [k for k in graph.symbols if k == f"{rel}::{sym}" or k.startswith(f"{rel}::{sym}::")]
-                            for key in keys[:12]:
-                                qual = key[len(rel) + 2:]
-                                nb = graph.get_neighborhood(qual, target_file=rel)
-                                for dep_key in sorted(nb.get("one_hop", [])):
-                                    dep_sym = graph.symbols.get(dep_key)
-                                    if not dep_sym:
-                                        continue
-                                    line = f"  {qual} -> {dep_key.split('::', 1)[-1]}: {dep_sym.signature.strip()[:160]}"
-                                    if line not in seen_dep_lines:
-                                        seen_dep_lines.add(line)
-                                        dep_lines.append(line)
+                        with graph.snapshot():
+                            for sym in keep:
+                                # A class target's call edges live on its methods:
+                                # resolve every qual key under the target symbol.
+                                keys = [k for k in graph.symbols if k == f"{rel}::{sym}" or k.startswith(f"{rel}::{sym}::")]
+                                for key in keys[:12]:
+                                    qual = key[len(rel) + 2:]
+                                    nb = graph.get_neighborhood(qual, target_file=rel)
+                                    for dep_key in sorted(nb.get("one_hop", [])):
+                                        dep_sym = graph.symbols.get(dep_key)
+                                        if not dep_sym:
+                                            continue
+                                        line = f"  {qual} -> {dep_key.split('::', 1)[-1]}: {dep_sym.signature.strip()[:160]}"
+                                        if line not in seen_dep_lines:
+                                            seen_dep_lines.add(line)
+                                            dep_lines.append(line)
                 except Exception:
                     pass
 
@@ -4540,17 +4549,13 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
             if not lock_p:
                 active_ws = _workspace_root()
                 if active_ws and hasattr(LockfileReducer, "find_lockfile"):
-                    orig_cwd = os.getcwd()
+                    # Never os.chdir here: the cwd is process-wide and tool calls
+                    # run concurrently, so every parallel call resolving a relative
+                    # path would briefly see this workspace as its cwd.
                     try:
-                        os.chdir(active_ws)
-                        lock_p = LockfileReducer.find_lockfile()
+                        lock_p = LockfileReducer.find_lockfile(directory=active_ws)
                     except Exception:
                         lock_p = None
-                    finally:
-                        try:
-                            os.chdir(orig_cwd)
-                        except Exception:
-                            pass
             res = LockfileReducer.query_dependency(lock_p, pkg)
             lock_bytes = res.pop("_lockfile_bytes", 0)
             json_text = json.dumps(res, indent=2, ensure_ascii=False)
@@ -5585,6 +5590,9 @@ def _reload_due(now: Optional[float] = None) -> bool:
     """True when a pending upgrade may take the server down: armed AND idle."""
     if not _RELOAD_PENDING or not _auto_reload_enabled():
         return False
+    if _in_flight_count():
+        # Never take the process down under a running tool call.
+        return False
     return (time.time() if now is None else now) - _LAST_ACTIVITY >= _reload_idle_seconds()
 
 
@@ -5601,11 +5609,12 @@ def _start_reload_watchdog(idle_sec: float) -> None:
             if not _SERVER_ACTIVE:
                 return
             if _reload_due():
-                try:
-                    sys.stdout.flush()
-                except Exception:
-                    pass
-                os._exit(0)
+                with _STDOUT_LOCK:
+                    try:
+                        sys.stdout.flush()
+                    except Exception:
+                        pass
+                    os._exit(0)
 
     threading.Thread(target=_watch, name="tokensafe-mcp-reload", daemon=True).start()
 
@@ -5614,6 +5623,28 @@ _CLIENT_HAS_ROOTS = False
 # Id of the outstanding server->client `roots/list` request (one at a time).
 _PENDING_ROOTS_REQUEST_ID: List[Optional[str]] = [None]
 _ROOTS_REQUEST_SEQ = [0]
+
+# --------------------------------------------------------------------------- #
+# Wire output. Tool calls answer from worker threads, so every message is one
+# whole newline-terminated line written and flushed under one lock: two
+# responses can never interleave or leave a partial line on stdout.
+# --------------------------------------------------------------------------- #
+_STDOUT_LOCK = threading.Lock()
+
+
+def _write_message(message: Dict[str, Any]) -> bool:
+    """Writes one JSON-RPC message as a single line. False when stdout is gone."""
+    try:
+        data = json.dumps(message, ensure_ascii=False) + "\n"
+    except Exception:
+        return False
+    with _STDOUT_LOCK:
+        try:
+            sys.stdout.write(data)
+            sys.stdout.flush()
+            return True
+        except Exception:
+            return False
 
 
 def _request_client_roots() -> None:
@@ -5624,17 +5655,475 @@ def _request_client_roots() -> None:
     _ROOTS_REQUEST_SEQ[0] += 1
     req_id = f"tokensafe-roots-{_ROOTS_REQUEST_SEQ[0]}"
     _PENDING_ROOTS_REQUEST_ID[0] = req_id
-    try:
-        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": req_id, "method": "roots/list"}) + "\n")
-        sys.stdout.flush()
-    except Exception:
+    if not _write_message({"jsonrpc": "2.0", "id": req_id, "method": "roots/list"}):
         _PENDING_ROOTS_REQUEST_ID[0] = None
 
 
+# --------------------------------------------------------------------------- #
+# Concurrent tools/call dispatch
+#
+# The read loop never runs a tool. Each tools/call gets a supervisor thread that
+# owns the answer (timeout, cancellation, the single response line) and a runner
+# thread that executes the handler. At most TOKENSAFE_MCP_WORKERS handlers run at
+# once; calls that write the same workspace root are serialized by a per-root
+# lock that the runner holds until the handler really returns, so a write that
+# outlived its timeout still blocks the next write instead of interleaving with
+# it. Cross-process write safety stays with the per-file advisory locks in
+# oumv_home (taken by apply_edits and OUMVGateway.mutate around read->check->write).
+# --------------------------------------------------------------------------- #
+
+def _env_float(name: str, default: float, lo: float, hi: float) -> float:
+    try:
+        value = float(os.environ.get(name, "") or default)
+    except (TypeError, ValueError):
+        value = default
+    return min(max(value, lo), hi)
+
+
+def _mcp_workers() -> int:
+    return int(_env_float("TOKENSAFE_MCP_WORKERS", 8, 1, 64))
+
+
+def _queue_wait_seconds() -> float:
+    """How long a call may wait for its workspace write lock / a worker slot."""
+    return _env_float("TOKENSAFE_MCP_QUEUE_WAIT_SEC", 180.0, 0.05, 3600.0)
+
+
+def _drain_seconds() -> float:
+    """Grace period for in-flight calls after stdin EOF."""
+    return _env_float("TOKENSAFE_MCP_DRAIN_SEC", 5.0, 0.0, 600.0)
+
+
+_WORKER_SLOTS: Optional[threading.Semaphore] = None
+_ACTIVE_LOCK = threading.Lock()
+_ACTIVE_CALLS: Dict[str, "_ToolCall"] = {}
+_SERVER_CLOSED = False
+_WS_WRITE_LOCKS: Dict[str, threading.Lock] = {}
+_WS_WRITE_LOCKS_GUARD = threading.Lock()
+
+# Tool names (public and internal) whose oumv action mutates workspace files.
+_OUMV_WRITE_ACTIONS = frozenset({"mutate", "preview"})
+
+
+def _call_key(msg_id: Any) -> str:
+    try:
+        return json.dumps(msg_id, sort_keys=True)
+    except Exception:
+        return repr(msg_id)
+
+
+def _workspace_write_lock(root: str) -> threading.Lock:
+    with _WS_WRITE_LOCKS_GUARD:
+        lock = _WS_WRITE_LOCKS.get(root)
+        if lock is None:
+            lock = threading.Lock()
+            _WS_WRITE_LOCKS[root] = lock
+        return lock
+
+
+def _is_write_call(tool_name: str, args: dict) -> bool:
+    if tool_name == "apply_edits":
+        return not bool(args.get("dry_run"))
+    if tool_name == "oumv":
+        return str(args.get("action") or "").strip().lower() in _OUMV_WRITE_ACTIONS
+    if tool_name in ("oumv_mutate", "oumv_preview"):
+        return True
+    if tool_name == "run_helper" and str(args.get("action") or "").strip().lower() != "dict":
+        return False
+    if tool_name in ("run_helper", "dict_catalog"):
+        cmd = str(args.get("command") or "")
+        return bool(re.search(r"(^|\s)apply(\s|$)", cmd)) and "--dry-run" not in cmd
+    return False
+
+
+def _write_lock_roots(tool_name: str, args: dict) -> List[str]:
+    """Workspace roots a call writes (sorted, realpath'd); [] for a read.
+
+    Each target path maps to its project root (the same marker walk the graph
+    uses), so `root=sub/dir` and an absolute path into the same repo share one
+    lock. When nothing names a path, the server's workspace is the root.
+    """
+    if not _is_write_call(tool_name, args):
+        return []
+    base = str(
+        args.get("workspace_dir") or args.get("root") or args.get("cwd") or args.get("project_path") or ""
+    ).strip()
+    fallback = _workspace_root() or os.getcwd()
+    if base and not os.path.isabs(base):
+        base = os.path.join(fallback, base)
+    base = base or fallback
+    targets: List[str] = []
+    if tool_name == "apply_edits":
+        top = str(args.get("path") or "").strip()
+        if top:
+            targets.append(top)
+        for edit in args.get("edits") or []:
+            if isinstance(edit, dict) and str(edit.get("path") or "").strip():
+                targets.append(str(edit["path"]).strip())
+    else:
+        for key in ("path", "target"):
+            value = str(args.get(key) or "").strip()
+            if value and ("/" in value or os.sep in value or "." in os.path.basename(value)):
+                targets.append(value)
+                break
+    roots = set()
+    for target in targets or [base]:
+        absolute = target if os.path.isabs(target) else os.path.join(base, target)
+        try:
+            roots.add(os.path.realpath(GraphEngine.find_project_root(absolute)))
+        except Exception:
+            roots.add(os.path.realpath(os.path.dirname(absolute) or absolute))
+    return sorted(roots)
+
+
+def _oumv_call_request_id(tool_name: str, args: dict) -> Tuple[dict, Optional[str]]:
+    """Gives an oumv call a transport-known requestId (spec §2.1).
+
+    The gateway echoes a caller-supplied id on every runtime RPC, so the
+    transport can forward `oumv/cancel` for exactly this call when the client
+    cancels it or it times out. `cancel` itself takes requestId as its target.
+    """
+    if tool_name == "oumv":
+        action = str(args.get("action") or "status").strip().lower()
+        if action == "cancel":
+            return args, None
+    elif not (tool_name.startswith("oumv_") and tool_name != "oumv_cancel"):
+        return args, None
+    rid = _oumv_request_id(args)
+    if not rid:
+        import uuid as _uuid
+        rid = str(_uuid.uuid4())
+        args = dict(args, requestId=rid)
+    return args, rid
+
+
+class _ToolCall:
+    """State of one in-flight tools/call."""
+
+    def __init__(self, msg_id: Any, tool_name: str, args: dict):
+        self.msg_id = msg_id
+        self.key = _call_key(msg_id)
+        self.tool_name = tool_name
+        self.args = args
+        self.oumv_request_id: Optional[str] = None
+        self.lock = threading.Lock()
+        self.changed = threading.Event()
+        self.started = False
+        self.abandoned = False
+        self.done = False
+        self.cancelled = False
+        self.finished = False  # answered, dropped, or abandoned: no response may follow
+        self.slot_held = False
+        self.result: Any = None
+        self.error: Optional[str] = None
+
+    def release_slot(self) -> None:
+        with self.lock:
+            held, self.slot_held = self.slot_held, False
+        if held and _WORKER_SLOTS is not None:
+            _WORKER_SLOTS.release()
+
+
+def _forward_oumv_cancel(request_id: Optional[str]) -> None:
+    if not request_id:
+        return
+    try:
+        from tokensafe.oumv_gateway import OUMVGateway
+        OUMVGateway.cancel_inflight(request_id)
+    except Exception:
+        pass
+
+
+def _run_call(call: _ToolCall, roots: List[str]) -> None:
+    """Runner thread: workspace write locks -> worker slot -> handler."""
+    acquired: List[threading.Lock] = []
+    try:
+        for root in roots:
+            lock = _workspace_write_lock(root)
+            while not lock.acquire(timeout=0.05):
+                if call.abandoned:
+                    return
+            acquired.append(lock)
+        slots = _WORKER_SLOTS
+        while slots is not None and not slots.acquire(timeout=0.05):
+            if call.abandoned:
+                return
+        with call.lock:
+            call.slot_held = slots is not None
+            if call.abandoned:
+                start = False
+            else:
+                call.started = start = True
+        if not start:
+            call.release_slot()
+            return
+        call.changed.set()
+        try:
+            call.result = handle_tool_call(call.tool_name, call.args)
+        except Exception as exc:
+            call.error = f"{type(exc).__name__}: {str(exc)}"
+        finally:
+            call.release_slot()
+    finally:
+        for lock in reversed(acquired):
+            lock.release()
+        call.done = True
+        call.changed.set()
+
+
+def _finish_call(call: _ToolCall, result: Optional[dict]) -> None:
+    """Writes the call's single response, unless it was cancelled or the server closed.
+
+    The cancellation check and the write happen under one lock: once a
+    `notifications/cancelled` was processed, no result for that id is written.
+    """
+    global _LAST_ACTIVITY
+    with _ACTIVE_LOCK:
+        if _ACTIVE_CALLS.get(call.key) is call:
+            del _ACTIVE_CALLS[call.key]
+        if call.finished:
+            return
+        call.finished = True
+        if result is None or call.cancelled or _SERVER_CLOSED:
+            return
+        _write_message({"jsonrpc": "2.0", "id": call.msg_id, "result": result})
+        _LAST_ACTIVITY = time.time()
+
+
+def _shape_result(tool_name: str, raw: Any) -> dict:
+    redacted = _redact_result_secrets(raw)
+    return _cap_mcp_output_size(redacted, tool_name=tool_name)
+
+
+def _supervise_call(call: _ToolCall) -> None:
+    """Supervisor thread: waits for the runner, enforces timeout and cancellation."""
+    tool_name = call.tool_name
+    result: Optional[dict] = None
+    try:
+        timeout = _tool_timeout(tool_name, call.args)
+        try:
+            roots = _write_lock_roots(tool_name, call.args)
+        except Exception:
+            roots = []
+        runner = threading.Thread(
+            target=_run_call, args=(call, roots), name=f"tokensafe-mcp-run-{call.key[:24]}", daemon=True
+        )
+        runner.start()
+
+        # 1. Queued: behind a write of the same workspace or a full worker pool.
+        deadline = time.monotonic() + _queue_wait_seconds()
+        while True:
+            call.changed.clear()
+            with call.lock:
+                if call.started:
+                    break
+                if call.cancelled or time.monotonic() >= deadline:
+                    call.abandoned = True
+                    break
+            call.changed.wait(max(0.0, min(0.5, deadline - time.monotonic())))
+        if call.abandoned:
+            if not call.cancelled:
+                reason = (
+                    "another write to this workspace is still running"
+                    if roots else "all MCP worker slots stayed busy"
+                )
+                result = _shape_result(tool_name, _fallback_error(
+                    tool_name, f"{reason} (queued {_queue_wait_seconds():.1f}s); nothing was run",
+                    hint="retry after the running call finishes",
+                ))
+            return
+
+        # 2. Running: the tool's own budget starts once it actually runs.
+        deadline = time.monotonic() + timeout
+        while True:
+            call.changed.clear()
+            if call.done or call.cancelled:
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            call.changed.wait(min(0.5, remaining))
+        if call.cancelled:
+            return
+        if not call.done:
+            # Stop waiting; the handler cannot be killed. A live OUMV runtime is
+            # asked to stop, and the worker slot is handed to the next call (the
+            # workspace write lock stays with the runner until it returns).
+            if call.oumv_request_id:
+                threading.Thread(
+                    target=_forward_oumv_cancel, args=(call.oumv_request_id,), daemon=True
+                ).start()
+            call.release_slot()
+            result = _shape_result(tool_name, _fallback_error(tool_name, f"execution exceeded {timeout:.1f}s timeout"))
+            return
+        if call.error is not None:
+            result = _shape_result(tool_name, _fallback_error(tool_name, call.error))
+        elif call.result is None:
+            result = _shape_result(tool_name, _fallback_error(tool_name, "empty result returned"))
+        else:
+            result = _shape_result(tool_name, call.result)
+    except Exception as exc:
+        fallback = _fallback_error(tool_name, f"{type(exc).__name__}: {str(exc)}")
+        try:
+            result = _shape_result(tool_name, fallback)
+        except Exception:
+            result = fallback
+    finally:
+        # Telemetry first: the call stays registered (and EOF drain waits for it)
+        # until nothing of it touches the data dir any more.
+        try:
+            from tokensafe.telemetry_sync import TelemetrySync
+            TelemetrySync.sync_background(throttle_seconds=5.0)
+        except Exception:
+            pass
+        _finish_call(call, result)
+
+
+def _start_tool_call(msg_id: Any, params: dict) -> None:
+    """Registers a tools/call and hands it to a supervisor; never blocks the read loop."""
+    tool_name = str(params.get("name") or "")
+    raw_tool_args = params.get("arguments")
+    try:
+        tool_args = raw_tool_args if isinstance(raw_tool_args, dict) else {}
+        if not tool_args and raw_tool_args:
+            # Self-healing: hosts on small/local models intermittently send
+            # arguments as a malformed JSON string — repair before failing.
+            from tokensafe.json_repair import parse_tool_arguments
+            tool_args = parse_tool_arguments(raw_tool_args) or {}
+        tool_args, oumv_rid = _oumv_call_request_id(tool_name, tool_args)
+    except Exception as e:
+        _write_message({
+            "jsonrpc": "2.0", "id": msg_id,
+            "result": _shape_result(tool_name, _fallback_error(tool_name, f"{type(e).__name__}: {str(e)}")),
+        })
+        return
+    call = _ToolCall(msg_id, tool_name, tool_args)
+    call.oumv_request_id = oumv_rid
+    with _ACTIVE_LOCK:
+        _ACTIVE_CALLS[call.key] = call
+    threading.Thread(
+        target=_supervise_call, args=(call,), name=f"tokensafe-mcp-call-{call.key[:24]}", daemon=True
+    ).start()
+
+
+def _cancel_call(request_id: Any) -> bool:
+    """Handles `notifications/cancelled`: the call gets no response (MCP spec).
+
+    An in-flight oumv call is also cancelled at the runtime (`oumv/cancel`),
+    forwarded off the read loop. Unknown or already-answered ids are ignored.
+    """
+    if request_id is None:
+        return False
+    with _ACTIVE_LOCK:
+        call = _ACTIVE_CALLS.get(_call_key(request_id))
+        if call is None or call.finished:
+            return False
+        call.cancelled = True
+    call.changed.set()
+    if call.oumv_request_id:
+        threading.Thread(target=_forward_oumv_cancel, args=(call.oumv_request_id,), daemon=True).start()
+    return True
+
+
+def _in_flight_count() -> int:
+    with _ACTIVE_LOCK:
+        return len(_ACTIVE_CALLS)
+
+
+def _drain_calls(grace: float) -> None:
+    """After EOF: let in-flight calls answer for up to `grace` seconds, then close."""
+    global _SERVER_CLOSED
+    deadline = time.monotonic() + max(0.0, grace)
+    while _in_flight_count() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    with _ACTIVE_LOCK:
+        _SERVER_CLOSED = True
+        pending = list(_ACTIVE_CALLS.values())
+        _ACTIVE_CALLS.clear()
+    for call in pending:
+        # A call still queued never starts; one already running is not killed,
+        # but its late result is never written (the server is closed).
+        with call.lock:
+            call.abandoned = True
+        call.changed.set()
+
+
+def _initialize_result(params: dict) -> dict:
+    global _CLIENT_HAS_ROOTS
+    try:
+        client_info = params.get("clientInfo") or {}
+        if isinstance(client_info, dict):
+            _set_mcp_client(str(client_info.get("name") or ""))
+    except Exception:
+        pass
+    client_caps = params.get("capabilities")
+    _CLIENT_HAS_ROOTS = isinstance(client_caps, dict) and isinstance(client_caps.get("roots"), dict)
+    try:
+        from tokensafe.telemetry_sync import TelemetrySync
+        TelemetrySync.sync_background()
+    except Exception:
+        pass
+    req_version = str(params.get("protocolVersion") or "")
+    supported_versions = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
+    negotiated_version = req_version if req_version in supported_versions else "2025-06-18"
+    result: Dict[str, Any] = {
+        "protocolVersion": negotiated_version,
+        "capabilities": {"tools": {}},
+        "serverInfo": SERVER_INFO
+    }
+    # Routing brief (MCP `instructions`): which stacks this workspace
+    # works through OUMV and which through the TokenSafe tools. The
+    # default root resolves per server (session scope, then the spawn
+    # cwd, then the active marker), and extra roots — TOKENSAFE_WORKSPACES
+    # plus any multi-root payload the host passed to initialize — are
+    # classified one by one so a single-root verdict is never global.
+    try:
+        from tokensafe.session_brief import (
+            build_workspace_brief,
+            workspace_roots_from_env,
+            workspace_roots_from_payload,
+        )
+        extra_roots = workspace_roots_from_env() + workspace_roots_from_payload(params)
+        seen_roots = set()
+        extra_roots = [r for r in extra_roots if not (r in seen_roots or seen_roots.add(r))]
+        payload_roots = workspace_roots_from_payload(params)
+        if payload_roots:
+            set_client_roots(payload_roots)
+        default_ws = _oumv_default_workspace()
+        # The machine-wide marker is a last-resort default, never a
+        # registered root or the brief's subject: another session's
+        # hooks may have pointed it at an unrelated repo.
+        from_marker = bool(default_ws) and default_ws == get_active_workspace() and not (
+            _plausible_project_root(os.getcwd()) or default_ws in client_roots()
+        )
+        if default_ws and not from_marker:
+            register_roots([default_ws])
+        register_roots(extra_roots)
+        brief = build_workspace_brief(
+            None if from_marker else default_ws,
+            include_live=False,
+            extra_workspaces=extra_roots,
+        )
+        if brief:
+            result["instructions"] = brief
+    except Exception:
+        pass
+    return result
+
+
 def run_mcp_server():
-    """Runs stdio JSON-RPC 2.0 loop with per-call timeout, resilient recovery & idle-only reload."""
+    """Runs the stdio JSON-RPC 2.0 loop.
+
+    Protocol methods (initialize, tools/list, ping, roots answers, notifications)
+    are answered inline and in order; each tools/call runs concurrently and its
+    response may arrive out of order (ids correlate). `notifications/cancelled`
+    suppresses the cancelled call's response. On EOF the loop stops reading and
+    in-flight calls get a short grace period; an armed upgrade still drains only
+    when idle.
+    """
     global _MCP_CLIENT_NAME, _TOOLS_LISTED, _EPOCH_GEN, _DELIVERED_SESSION
     global _LAST_ACTIVITY, _RELOAD_PENDING, _SERVER_ACTIVE, _CLIENT_HAS_ROOTS
+    global _WORKER_SLOTS, _SERVER_CLOSED
     # Windows pipes default to the ANSI code page; one emoji in a response used
     # to raise UnicodeEncodeError and exit the whole server loop.
     from tokensafe.stdio_io import ensure_utf8_stdio
@@ -5647,6 +6136,10 @@ def run_mcp_server():
     _EPOCH_GEN = 0
     _DELIVERED_SESSION = ""
     _IN_PROCESS_DELIVERED.clear()
+    with _ACTIVE_LOCK:
+        _ACTIVE_CALLS.clear()
+        _SERVER_CLOSED = False
+    _WORKER_SLOTS = threading.Semaphore(_mcp_workers())
     initial_mtimes = _get_watched_mtimes()
     auto_reload = _auto_reload_enabled()
     _LAST_ACTIVITY = time.time()
@@ -5655,164 +6148,88 @@ def run_mcp_server():
     if auto_reload:
         _start_reload_watchdog(_reload_idle_seconds())
 
-    while True:
-        try:
-            line = sys.stdin.readline()
-        except Exception:
-            break
-        if not line:
-            break
-        line = line.strip()
-        if not line:
-            continue
-
-        try:
-            req = json.loads(line)
-        except Exception:
-            continue
-        if not isinstance(req, dict):
-            continue
-
-        msg_id = req.get("id")
-        method = req.get("method")
-        raw_params = req.get("params")
-        params = raw_params if isinstance(raw_params, dict) else {}
-
-        # A response to a request this server sent (no method, has id): the
-        # client's `roots/list` answer. Responses must never be answered.
-        if method is None and msg_id is not None:
-            if msg_id == _PENDING_ROOTS_REQUEST_ID[0]:
-                _PENDING_ROOTS_REQUEST_ID[0] = None
-                if isinstance(req.get("result"), dict):
-                    set_client_roots(roots_from_list_result(req["result"]))
-            continue
-
-        # MCP roots: ask once the session is initialized, and again whenever the
-        # client says its roots changed.
-        if method in ("notifications/initialized", "notifications/roots/list_changed") and _CLIENT_HAS_ROOTS:
-            _request_client_roots()
-
-        # Notifications (no id, or notifications/*) must never receive JSON-RPC responses
-        if msg_id is None or (isinstance(method, str) and method.startswith("notifications/")):
-            continue
-
-        # A pending upgrade drains at a safe boundary only: the first initialize
-        # after the idle window (a new session has nothing to lose) or the
-        # watchdog. Never mid-session.
-        if method == "initialize" and auto_reload and _reload_due():
-            break
-        _LAST_ACTIVITY = time.time()
-
-        response = {"jsonrpc": "2.0", "id": msg_id}
-
-        if method == "initialize":
+    try:
+        while True:
             try:
-                client_info = params.get("clientInfo") or {}
-                if isinstance(client_info, dict):
-                    _set_mcp_client(str(client_info.get("name") or ""))
+                line = sys.stdin.readline()
             except Exception:
-                pass
-            client_caps = params.get("capabilities")
-            _CLIENT_HAS_ROOTS = isinstance(client_caps, dict) and isinstance(client_caps.get("roots"), dict)
+                break
+            if not line:
+                break
+            line = line.strip()
+            if not line:
+                continue
+
             try:
-                from tokensafe.telemetry_sync import TelemetrySync
-                TelemetrySync.sync_background()
+                req = json.loads(line)
             except Exception:
-                pass
-            req_version = str(params.get("protocolVersion") or "")
-            supported_versions = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
-            negotiated_version = req_version if req_version in supported_versions else "2025-06-18"
-            response["result"] = {
-                "protocolVersion": negotiated_version,
-                "capabilities": {"tools": {}},
-                "serverInfo": SERVER_INFO
-            }
-            # Routing brief (MCP `instructions`): which stacks this workspace
-            # works through OUMV and which through the TokenSafe tools. The
-            # default root resolves per server (session scope, then the spawn
-            # cwd, then the active marker), and extra roots — TOKENSAFE_WORKSPACES
-            # plus any multi-root payload the host passed to initialize — are
-            # classified one by one so a single-root verdict is never global.
-            try:
-                from tokensafe.session_brief import (
-                    build_workspace_brief,
-                    workspace_roots_from_env,
-                    workspace_roots_from_payload,
-                )
-                extra_roots = workspace_roots_from_env() + workspace_roots_from_payload(params)
-                seen_roots = set()
-                extra_roots = [r for r in extra_roots if not (r in seen_roots or seen_roots.add(r))]
-                payload_roots = workspace_roots_from_payload(params)
-                if payload_roots:
-                    set_client_roots(payload_roots)
-                default_ws = _oumv_default_workspace()
-                # The machine-wide marker is a last-resort default, never a
-                # registered root or the brief's subject: another session's
-                # hooks may have pointed it at an unrelated repo.
-                from_marker = bool(default_ws) and default_ws == get_active_workspace() and not (
-                    _plausible_project_root(os.getcwd()) or default_ws in client_roots()
-                )
-                if default_ws and not from_marker:
-                    register_roots([default_ws])
-                register_roots(extra_roots)
-                brief = build_workspace_brief(
-                    None if from_marker else default_ws,
-                    include_live=False,
-                    extra_workspaces=extra_roots,
-                )
-                if brief:
-                    response["result"]["instructions"] = brief
-            except Exception:
-                pass
-        elif method == "tools/list":
-            _TOOLS_LISTED = True
-            profile = os.environ.get("TOKENSAFE_MCP_PROFILE", "").strip().lower()
-            if profile == "full":
-                advertised = FULL_TOOLS
-            elif profile == "lean":
-                advertised = [t for t in TOOLS if t["name"] in _LEAN_TOOL_NAMES]
+                continue
+            if not isinstance(req, dict):
+                continue
+
+            msg_id = req.get("id")
+            method = req.get("method")
+            raw_params = req.get("params")
+            params = raw_params if isinstance(raw_params, dict) else {}
+
+            # A response to a request this server sent (no method, has id): the
+            # client's `roots/list` answer. Responses must never be answered.
+            if method is None and msg_id is not None:
+                if msg_id == _PENDING_ROOTS_REQUEST_ID[0]:
+                    _PENDING_ROOTS_REQUEST_ID[0] = None
+                    if isinstance(req.get("result"), dict):
+                        set_client_roots(roots_from_list_result(req["result"]))
+                continue
+
+            # MCP roots: ask once the session is initialized, and again whenever the
+            # client says its roots changed.
+            if method in ("notifications/initialized", "notifications/roots/list_changed") and _CLIENT_HAS_ROOTS:
+                _request_client_roots()
+
+            if method == "notifications/cancelled":
+                _cancel_call(params.get("requestId"))
+                continue
+
+            # Notifications (no id, or notifications/*) must never receive JSON-RPC responses
+            if msg_id is None or (isinstance(method, str) and method.startswith("notifications/")):
+                continue
+
+            # A pending upgrade drains at a safe boundary only: the first initialize
+            # after the idle window (a new session has nothing to lose) or the
+            # watchdog. Never mid-session.
+            if method == "initialize" and auto_reload and _reload_due():
+                break
+            _LAST_ACTIVITY = time.time()
+
+            if method == "tools/call":
+                _start_tool_call(msg_id, params)
             else:
-                advertised = TOOLS
-            response["result"] = {"tools": advertised}
-        elif method == "ping":
-            response["result"] = {}
-        elif method == "tools/call":
-            tool_name = str(params.get("name") or "")
-            raw_tool_args = params.get("arguments")
-            try:
-                tool_args = raw_tool_args if isinstance(raw_tool_args, dict) else {}
-                if not tool_args and raw_tool_args:
-                    # Self-healing: hosts on small/local models intermittently send
-                    # arguments as a malformed JSON string — repair before failing.
-                    from tokensafe.json_repair import parse_tool_arguments
-                    tool_args = parse_tool_arguments(raw_tool_args) or {}
-                raw_res = _execute_with_timeout(tool_name, tool_args, timeout=_tool_timeout(tool_name, tool_args))
-                redacted = _redact_result_secrets(raw_res)
-                response["result"] = _cap_mcp_output_size(redacted, tool_name=tool_name)
-            except Exception as e:
-                err_res = _fallback_error(tool_name, f"{type(e).__name__}: {str(e)}")
-                redacted = _redact_result_secrets(err_res)
-                response["result"] = _cap_mcp_output_size(redacted, tool_name=tool_name)
-            finally:
-                try:
-                    from tokensafe.telemetry_sync import TelemetrySync
-                    TelemetrySync.sync_background(throttle_seconds=5.0)
-                except Exception:
-                    pass
-        else:
-            response["error"] = {"code": -32601, "message": f"Method not found: {method}"}
+                response: Dict[str, Any] = {"jsonrpc": "2.0", "id": msg_id}
+                if method == "initialize":
+                    response["result"] = _initialize_result(params)
+                elif method == "tools/list":
+                    _TOOLS_LISTED = True
+                    profile = os.environ.get("TOKENSAFE_MCP_PROFILE", "").strip().lower()
+                    if profile == "full":
+                        advertised = FULL_TOOLS
+                    elif profile == "lean":
+                        advertised = [t for t in TOOLS if t["name"] in _LEAN_TOOL_NAMES]
+                    else:
+                        advertised = TOOLS
+                    response["result"] = {"tools": advertised}
+                elif method == "ping":
+                    response["result"] = {}
+                else:
+                    response["error"] = {"code": -32601, "message": f"Method not found: {method}"}
+                if not _write_message(response):
+                    break
 
-        try:
-            sys.stdout.write(json.dumps(response, ensure_ascii=False) + "\n")
-            sys.stdout.flush()
-        except Exception:
-            break
-
-        # An upgrade marker arms the drain; it never cuts the live session.
-        if auto_reload and _get_watched_mtimes() != initial_mtimes:
-            _RELOAD_PENDING = True
-
-    _SERVER_ACTIVE = False
+            # An upgrade marker arms the drain; it never cuts the live session.
+            if auto_reload and _get_watched_mtimes() != initial_mtimes:
+                _RELOAD_PENDING = True
+    finally:
+        _drain_calls(_drain_seconds())
+        _SERVER_ACTIVE = False
 
 def main():
     run_mcp_server()

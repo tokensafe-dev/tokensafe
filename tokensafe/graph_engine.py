@@ -27,6 +27,7 @@ import sqlite3
 import stat
 import threading
 import time
+from contextlib import contextmanager
 from typing import Dict, Set, List, Optional, Tuple, Any
 
 from tokensafe.paths import resolve_data_dir
@@ -773,6 +774,56 @@ class CodeSymbol:
         )
 
 
+_GRAPH_STATE_FIELDS = (
+    "symbols", "file_symbols", "edges", "rev_edges", "file_mtimes", "file_stats",
+    "file_imports", "glob_imports", "file_endpoints", "file_api_calls",
+    "file_mounts", "api_links",
+)
+
+
+class _GraphState:
+    """One graph version: every container a reader may combine.
+
+    A published version is never mutated again. Holding all containers in one
+    object makes publishing a single attribute store (see CodeGraph._adopt), so
+    a reader that pins a version sees `symbols`, `file_symbols`, `edges`, ...
+    from the same scan, never `file_symbols` of the new version with
+    `symbols` of the old one (a renamed function's key then raised KeyError).
+    """
+    __slots__ = _GRAPH_STATE_FIELDS
+
+
+def _graph_state_property(name: str) -> property:
+    def fget(self):
+        pinned = getattr(self._pin, "state", None)
+        return getattr(pinned if pinned is not None else self._state, name)
+
+    def fset(self, value):
+        # Writers only build unpublished versions (construction, or a fork).
+        setattr(self._state, name, value)
+
+    return property(fget, fset, doc=f"`{name}` of the pinned (else current) graph version.")
+
+
+def _reads_snapshot(fn):
+    """Runs a reader against one pinned graph version (reentrant, per thread)."""
+    import functools
+
+    @functools.wraps(fn)
+    def wrapper(self, *args, **kwargs):
+        pin = self._pin
+        if getattr(pin, "state", None) is not None:
+            return fn(self, *args, **kwargs)
+        pin.state = self._state
+        try:
+            return fn(self, *args, **kwargs)
+        finally:
+            pin.state = None
+
+    wrapper.__tokensafe_snapshot__ = True
+    return wrapper
+
+
 class CodeGraph:
     """
     Deterministic In-Memory Knowledge Graph of a software repository.
@@ -783,6 +834,9 @@ class CodeGraph:
     def __init__(self, root_dir: str = ".", use_disk_cache: bool = False):
         self.root_dir = os.path.abspath(root_dir)
         self.use_disk_cache = use_disk_cache
+        # Graph containers live in one version object; readers pin it per call.
+        self._state = _GraphState()
+        self._pin = threading.local()
         self.symbols: Dict[str, CodeSymbol] = {}
         self.file_symbols: Dict[str, List[str]] = {}       # file_rel_path -> [symbol_keys]
         self.edges: Dict[str, Set[str]] = {}               # caller/importer -> set(callees/imported)
@@ -1051,11 +1105,26 @@ class CodeGraph:
 
     # Containers that together form one graph version. A rescan builds the next
     # version in copies of these and swaps them in at once (see `scan`).
-    _GRAPH_STATE_ATTRS = (
-        "symbols", "file_symbols", "edges", "rev_edges", "file_mtimes", "file_stats",
-        "file_imports", "glob_imports", "file_endpoints", "file_api_calls",
-        "file_mounts", "api_links",
-    )
+    _GRAPH_STATE_ATTRS = _GRAPH_STATE_FIELDS
+
+    @contextmanager
+    def snapshot(self):
+        """Pins the current graph version for this thread (reentrant).
+
+        Public readers pin automatically. Code outside this class that combines
+        several containers (e.g. `file_symbols` keys looked up in `symbols`)
+        wraps the sequence in `with graph.snapshot():` so a concurrent rescan
+        cannot swap the version between two reads.
+        """
+        pin = self._pin
+        if getattr(pin, "state", None) is not None:
+            yield self
+            return
+        pin.state = self._state
+        try:
+            yield self
+        finally:
+            pin.state = None
 
     def _fork(self) -> "CodeGraph":
         """A private copy of the graph state that a rescan may mutate freely.
@@ -1063,20 +1132,25 @@ class CodeGraph:
         Symbols are shared: a rescan never mutates an existing CodeSymbol, it
         replaces the entries of re-indexed files with new objects.
         """
+        current = self._state
         work = copy.copy(self)
-        work.symbols = dict(self.symbols)
+        # Own version and own pin: copy.copy shares both with `self`, and the
+        # setters below would otherwise write into the published version.
+        work._state = _GraphState()
+        work._pin = threading.local()
+        work.symbols = dict(current.symbols)
         work._sym_index = None
-        work.file_symbols = {k: list(v) for k, v in self.file_symbols.items()}
-        work.edges = {k: set(v) for k, v in self.edges.items()}
-        work.rev_edges = {k: set(v) for k, v in self.rev_edges.items()}
-        work.file_mtimes = dict(self.file_mtimes)
-        work.file_stats = dict(self.file_stats)
-        work.file_imports = {k: set(v) for k, v in self.file_imports.items()}
-        work.glob_imports = {k: set(v) for k, v in self.glob_imports.items()}
-        work.file_endpoints = {k: list(v) for k, v in self.file_endpoints.items()}
-        work.file_api_calls = {k: list(v) for k, v in self.file_api_calls.items()}
-        work.file_mounts = {k: list(v) for k, v in self.file_mounts.items()}
-        work.api_links = list(self.api_links)
+        work.file_symbols = {k: list(v) for k, v in current.file_symbols.items()}
+        work.edges = {k: set(v) for k, v in current.edges.items()}
+        work.rev_edges = {k: set(v) for k, v in current.rev_edges.items()}
+        work.file_mtimes = dict(current.file_mtimes)
+        work.file_stats = dict(current.file_stats)
+        work.file_imports = {k: set(v) for k, v in current.file_imports.items()}
+        work.glob_imports = {k: set(v) for k, v in current.glob_imports.items()}
+        work.file_endpoints = {k: list(v) for k, v in current.file_endpoints.items()}
+        work.file_api_calls = {k: list(v) for k, v in current.file_api_calls.items()}
+        work.file_mounts = {k: list(v) for k, v in current.file_mounts.items()}
+        work.api_links = list(current.api_links)
         work._dirty_files = set(self._dirty_files)
         work._deleted_files = set(self._deleted_files)
         work._dirty_edge_sources = (
@@ -1087,13 +1161,14 @@ class CodeGraph:
     def _adopt(self, work: "CodeGraph") -> None:
         """Publishes a forked graph version in one step.
 
-        A single `__dict__.update` runs under the GIL without executing Python
-        code, so a reader sees either every old container or every new one; the
-        old containers are never mutated again, so an iteration that started on
-        them finishes on a consistent snapshot.
+        Every container moves in one `_state` store, so a reader pinned to a
+        version (public readers pin per call, see `snapshot`) keeps combining
+        containers of that one version until it returns; the old version is
+        never mutated again. The bookkeeping attributes are only read by the
+        scan itself, under `_scan_mutex`.
         """
-        state = {name: getattr(work, name) for name in self._GRAPH_STATE_ATTRS}
-        state.update(
+        state = dict(
+            _state=work._state,
             backend=work.backend,
             last_scanned=work.last_scanned,
             _dirty_files=work._dirty_files,
@@ -1192,8 +1267,16 @@ class CodeGraph:
         if is_system_root(self.root_dir):
             return 0
 
-        with self._scan_mutex:
-            return self._scan_locked(force)
+        # A scan reads and publishes the newest version, even when this thread
+        # is inside a reader that pinned an older one.
+        pin = self._pin
+        pinned = getattr(pin, "state", None)
+        pin.state = None
+        try:
+            with self._scan_mutex:
+                return self._scan_locked(force)
+        finally:
+            pin.state = pinned
 
     def _scan_locked(self, force: bool) -> int:
         backend = self._detect_backend()
@@ -3214,6 +3297,25 @@ class CodeGraph:
                 "Runtime-confirmed call order and dynamic dispatch are not included while dev-servers are offline.",
             ],
         }
+
+
+# Every public reader (and the private helpers other modules call) runs on one
+# pinned graph version. Writers (`scan`, indexing helpers) are left unwrapped.
+_SNAPSHOT_PRIVATE_READERS = (
+    "_as_repo_rel", "_file_facts", "_suggest_targets", "_text_references",
+    "_match_target_keys", "_resolve_callee_keys",
+)
+for _name, _member in list(vars(CodeGraph).items()):
+    if not callable(_member) or isinstance(_member, (staticmethod, classmethod)):
+        continue
+    if _name in ("scan", "add_edge", "snapshot") or (
+        _name.startswith("_") and _name not in _SNAPSHOT_PRIVATE_READERS
+    ):
+        continue
+    setattr(CodeGraph, _name, _reads_snapshot(_member))
+for _name in _GRAPH_STATE_FIELDS:
+    setattr(CodeGraph, _name, _graph_state_property(_name))
+del _name, _member
 
 
 class GraphEngine:

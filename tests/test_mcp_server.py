@@ -5,6 +5,32 @@ import time
 from unittest.mock import patch
 from tokensafe.mcp_server import handle_tool_call, _execute_with_timeout, run_mcp_server, TOOLS, FULL_TOOLS
 
+
+class _LockstepStdin:
+    """A sequential client: each request line is released only after every
+    earlier request was answered. Tool calls now run concurrently, so a test
+    that depends on call N seeing call N-1's effects must wait like a client."""
+
+    def __init__(self, text, out, timeout=30.0):
+        self._lines = [ln for ln in text.splitlines() if ln.strip()]
+        self._out = out
+        self._sent = 0
+        self._timeout = timeout
+
+    def _answered(self):
+        return len([ln for ln in self._out.getvalue().splitlines() if ln.strip()])
+
+    def readline(self):
+        deadline = time.time() + self._timeout
+        while self._answered() < self._sent and time.time() < deadline:
+            time.sleep(0.005)
+        if not self._lines:
+            return ""
+        line = self._lines.pop(0)
+        if json.loads(line).get("id") is not None:
+            self._sent += 1
+        return line + "\n"
+
 class TestMCPServer(unittest.TestCase):
     def setUp(self):
         import os
@@ -255,8 +281,9 @@ class TestMCPServer(unittest.TestCase):
 
         lines = [line for line in fake_out.getvalue().strip().splitlines() if line]
         # Both requests are served: an upgrade never cuts a live session.
+        # (Tool calls run concurrently, so the two answers may arrive in either order.)
         self.assertEqual(len(lines), 2)
-        self.assertEqual([json.loads(line)["id"] for line in lines], [1, 2])
+        self.assertEqual(sorted(json.loads(line)["id"] for line in lines), [1, 2])
 
     def test_only_the_update_marker_is_watched(self):
         import os
@@ -586,8 +613,8 @@ class TestMCPServer(unittest.TestCase):
                     json.dumps({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "compact_conversation", "arguments": {"transcript_path": transcript, "invocation_num": 5}}}),
                     json.dumps({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "smart_read_file", "arguments": {"path": target}}}),
                 ]) + "\n"
-                fake_in = io.StringIO(stdin_data)
                 fake_out = io.StringIO()
+                fake_in = _LockstepStdin(stdin_data, fake_out)
                 with patch("sys.stdin", fake_in), patch("sys.stdout", fake_out):
                     run_mcp_server()
                 resps = [json.loads(ln) for ln in fake_out.getvalue().strip().splitlines() if ln.strip()]

@@ -389,6 +389,14 @@ def build_brief(workspace: str, target: str, symbol: Optional[str] = None) -> Di
 
     graph = GraphEngine.get_instance(workspace)
     graph.scan()
+    # One graph version for the whole brief: tool calls run concurrently, and a
+    # rescan publishing between two lookups mixed file_symbols of one version
+    # with symbols of another.
+    with graph.snapshot():
+        return _build_brief_from_graph(graph, raw, symbol, evidence)
+
+
+def _build_brief_from_graph(graph: Any, raw: str, symbol: Optional[str], evidence: Dict[str, Any]) -> Dict[str, Any]:
     rel = graph._as_repo_rel(raw)
     target_symbol = (symbol or "").strip() or None
     warnings: List[str] = []
