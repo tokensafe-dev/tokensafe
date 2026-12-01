@@ -1,0 +1,75 @@
+"""B8: the shared-cache hot path fetches its entries in parallel under one budget.
+
+Two lookups used to run one after the other, so a slow cloud cost 2 x the
+timeout before a prompt could proceed. The batch now gives every request only
+the time left in a single deadline.
+"""
+
+import time
+import unittest
+from unittest import mock
+
+from tokensafe.team_cache import TeamCache
+
+
+class TeamCacheBatchTest(unittest.TestCase):
+    def test_lookups_run_in_parallel_under_one_budget(self):
+        seen_timeouts = []
+
+        def fake_get(cache_type, key_text, timeout=None, lic_key=None):
+            seen_timeouts.append(timeout)
+            time.sleep(0.3)
+            return f"{cache_type}:{key_text}"
+
+        with mock.patch.object(
+            TeamCache, "_is_team_tier", new=classmethod(lambda cls: (True, "TS2.test"))
+        ), mock.patch.object(TeamCache, "get", new=staticmethod(fake_get)):
+            started = time.monotonic()
+            result = TeamCache.get_many(
+                [("PROMPT", "a"), ("PROMPT_TMPL", "b")], timeout=1.0
+            )
+            elapsed = time.monotonic() - started
+
+        self.assertEqual(
+            result,
+            {("PROMPT", "a"): "PROMPT:a", ("PROMPT_TMPL", "b"): "PROMPT_TMPL:b"},
+        )
+        # Sequential would be 0.6 s; the parallel batch stays near one sleep.
+        self.assertLess(elapsed, 0.55)
+        self.assertTrue(all(timeout <= 1.0 for timeout in seen_timeouts))
+        # The shared budget shrinks: one request saw less than the full deadline.
+        self.assertLess(min(seen_timeouts), 1.0)
+
+    def test_a_non_team_license_never_touches_the_network(self):
+        def explode(*_args, **_kwargs):
+            raise AssertionError("TeamCache.get must not run without a team license")
+
+        with mock.patch.object(
+            TeamCache, "_is_team_tier", new=classmethod(lambda cls: (False, ""))
+        ), mock.patch.object(TeamCache, "get", new=staticmethod(explode)):
+            result = TeamCache.get_many([("PROMPT", "a")])
+
+        self.assertEqual(result, {("PROMPT", "a"): None})
+
+    def test_a_stalled_request_does_not_stack_the_deadline(self):
+        def slow_get(cache_type, key_text, timeout=None, lic_key=None):
+            time.sleep(0.35)
+            return "late"
+
+        with mock.patch.object(
+            TeamCache, "_is_team_tier", new=classmethod(lambda cls: (True, "TS2.test"))
+        ), mock.patch.object(TeamCache, "get", new=staticmethod(slow_get)):
+            started = time.monotonic()
+            result = TeamCache.get_many(
+                [("PROMPT", "a"), ("PROMPT_TMPL", "b")], timeout=0.1
+            )
+            elapsed = time.monotonic() - started
+
+        # The deadline fired before either answered: both are misses, and the
+        # wait is one response window, not two stacked budgets.
+        self.assertEqual(result, {("PROMPT", "a"): None, ("PROMPT_TMPL", "b"): None})
+        self.assertLess(elapsed, 0.6)
+
+
+if __name__ == "__main__":
+    unittest.main()
