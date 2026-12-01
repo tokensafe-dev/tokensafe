@@ -9,7 +9,7 @@ import re
 import ast
 import hashlib
 import json
-from typing import Optional, Tuple, Set
+from typing import List, Optional, Tuple, Set
 from src.tokenizer import count_tokens
 from src.paths import resolve_data_dir
 
@@ -184,6 +184,27 @@ class Skeletonizer:
         return out
 
     CACHE_DIR = os.path.join(resolve_data_dir(), "skeletons")
+    _CODE_VERSION: Optional[str] = None
+
+    @classmethod
+    def _code_version(cls) -> str:
+        """Fingerprint of the code that produces skeletons.
+
+        The on-disk cache was keyed on the source file's mtime and size only,
+        so a parser fix (e.g. tab-indented GDScript) kept serving the broken
+        skeleton until each file happened to change.
+        """
+        if cls._CODE_VERSION is None:
+            digest = hashlib.md5()
+            here = os.path.dirname(os.path.abspath(__file__))
+            for name in ("skeletonizer.py", "graph_engine.py"):
+                try:
+                    with open(os.path.join(here, name), "rb") as fh:
+                        digest.update(fh.read())
+                except OSError:
+                    digest.update(name.encode("utf-8"))
+            cls._CODE_VERSION = digest.hexdigest()[:12]
+        return cls._CODE_VERSION
 
     @classmethod
     def _collapse_import_lines(cls, skeleton: str, ext: str) -> str:
@@ -279,52 +300,92 @@ class Skeletonizer:
             return cls._skeletonize_css(code, ext, keep_symbols=keep_symbols)
         return code
 
-    _GD_FUNC_RE = re.compile(r"^(?:static\s+)?func\s+([A-Za-z_]\w*)")
+    _GD_FUNC_RE = re.compile(r"^(?:@\w+(?:\([^)]*\))?\s+)*(?:static\s+)?func\s+([A-Za-z_]\w*)")
     _GD_CLASS_RE = re.compile(r"^(?:class|inner\s+class)\s+([A-Za-z_]\w*)")
     _GD_DECL_RE = re.compile(
-        r"^(?:@?\w+\s*)*(?:class_name|extends|signal|enum|const|var)\b|^@(export|onready|tool)\b"
+        r"^(?:@?\w+\s*)*(?:class_name|extends|signal|enum|const|var)\b|^@\w+"
     )
+    _GD_TAB_WIDTH = 4  # Godot's default; only used to compare mixed tab/space indents
 
     @classmethod
     def _skeletonize_gdscript(cls, code: str, keep_symbols: Optional[Set[str]] = None) -> str:
         """GDScript skeleton: declarations and signatures, folded function bodies.
 
         GDScript is indentation-scoped (like Python), so the brace fallback would
-        mangle it. With `keep_symbols` the named functions keep their bodies; every
-        other body folds to a single `# ...` line.
+        mangle it. Indentation is measured on the leading whitespace with tabs
+        expanded (Godot indents with tabs by default), so tab-, space- and
+        consistently mixed-indented files fold the same way. Inner classes stay
+        open: their members and method signatures are listed, method bodies fold.
+        With `keep_symbols` the named functions (or `Class.method`, or a whole
+        class) keep their bodies; every other body folds to a single `# ...` line.
         """
         keep = {str(s).strip() for s in (keep_symbols or set())}
-        out = []
-        block_indent: Optional[int] = None
+        out: List[str] = []
+        classes: List[Tuple[int, str]] = []  # open inner classes: (indent width, name)
+        block_width: Optional[int] = None    # indent width of the open func (or kept class) header
         keep_block = False
         folded = 0
+        marker_ws = ""
+        sig_depth = 0  # unbalanced '(' of a signature that spans several lines
+
+        def width(ws: str) -> int:
+            return len(ws.expandtabs(cls._GD_TAB_WIDTH))
+
+        def paren_balance(text: str) -> int:
+            text = re.sub(r"\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*'", "", text.split("#", 1)[0])
+            return text.count("(") + text.count("[") - text.count(")") - text.count("]")
+
+        def close_block() -> None:
+            if folded and not keep_block:
+                out.append(marker_ws + "# ...")
+
         for raw in code.splitlines():
             if not raw.strip():
                 continue
-            indent = len(raw) - len(raw.lstrip(" "))
             stripped = raw.strip()
-            if block_indent is not None:
-                if indent > block_indent:
+            ws = raw[:len(raw) - len(raw.lstrip(" \t"))]
+            w = width(ws)
+            if sig_depth > 0:
+                out.append(raw.rstrip())
+                sig_depth = max(0, sig_depth + paren_balance(stripped))
+                continue
+            if block_width is not None:
+                if w > block_width:
                     if keep_block:
                         out.append(raw.rstrip())
                     else:
+                        if not folded:
+                            marker_ws = ws
                         folded += 1
                     continue
-                if folded and not keep_block:
-                    out.append(" " * block_indent + "    # ...")
+                close_block()
                 folded = 0
-                block_indent = None
+                block_width = None
                 keep_block = False
-            decl = cls._GD_FUNC_RE.match(stripped) or cls._GD_CLASS_RE.match(stripped)
-            if decl:
-                keep_block = bool(keep) and decl.group(1) in keep
-                block_indent = indent
+            while classes and w <= classes[-1][0]:
+                classes.pop()
+            qual_prefix = ".".join(name for _, name in classes)
+            fm = cls._GD_FUNC_RE.match(stripped)
+            cm = None if fm else cls._GD_CLASS_RE.match(stripped)
+            if fm or cm:
+                name = (fm or cm).group(1)
+                qual = f"{qual_prefix}.{name}" if qual_prefix else name
+                wanted = bool(keep) and (name in keep or qual in keep)
                 out.append(raw.rstrip())
+                if cm and not wanted:
+                    classes.append((w, name))  # stay open: list members, fold method bodies
+                    continue
+                block_width = w
+                keep_block = wanted
+                folded = 0
+                marker_ws = ws + "    "  # replaced by the first folded body line's own indent
+                if fm:
+                    sig_depth = max(0, paren_balance(stripped))
                 continue
             if stripped.startswith("#") or cls._GD_DECL_RE.match(stripped):
                 out.append(raw.rstrip())
-        if folded and block_indent is not None and not keep_block:
-            out.append(" " * block_indent + "    # ...")
+        if block_width is not None:
+            close_block()
         return "\n".join(out)
 
     @classmethod
@@ -867,7 +928,8 @@ class Skeletonizer:
                 with open(meta_path, "r", encoding="utf-8") as mf:
                     meta = json.load(mf)
                     # mtime alone can miss a same-tick rewrite; size guards against it
-                    if meta.get("mtime") == current_mtime and meta.get("size") == file_size:
+                    if (meta.get("mtime") == current_mtime and meta.get("size") == file_size
+                            and meta.get("code") == cls._code_version()):
                         # Cache hit! Return immediately in 0.05ms
                         return skeleton_path, meta.get("orig_tokens", 0), meta.get("skel_tokens", 0)
             except Exception:
@@ -937,6 +999,7 @@ class Skeletonizer:
             json.dump({
                 "mtime": current_mtime,
                 "size": file_size,
+                "code": cls._code_version(),
                 "orig_tokens": orig_tokens,
                 "skel_tokens": skel_tokens,
                 "lines_count": lines_count

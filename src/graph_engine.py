@@ -15,10 +15,12 @@ Powers:
 """
 
 import ast
+import copy
 import glob
 import hashlib
 import json
 import os
+import posixpath
 import re
 import sqlite3
 import stat
@@ -39,7 +41,7 @@ IGNORED_DIRS = {
 }
 
 SUPPORTED_EXTS = {
-    ".py", ".ts", ".js", ".tsx", ".jsx", ".mjs", ".cjs",
+    ".py", ".ts", ".js", ".tsx", ".jsx", ".mjs", ".cjs", ".mts", ".cts",
     ".go", ".rs", ".java", ".cs",
     ".c", ".cpp", ".cc", ".cxx", ".h", ".hpp",
     ".php", ".kt", ".kts", ".swift", ".rb",
@@ -56,7 +58,9 @@ _SKIP_CALLS = {
 
 # v8: JS/TS extraction learned dynamic `import('./X')`, `React.lazy(() => import(...))`
 # and literal `import.meta.glob` patterns; v7 caches have neither edge nor glob set.
-_CACHE_SCHEMA_VERSION = 8
+# v9: Python `from X import name` submodule candidates in file_imports and
+# decorator-inclusive symbol ranges; v8 rows of unchanged files lack both.
+_CACHE_SCHEMA_VERSION = 9
 
 _STATIC_ASSET_EXTS = {
     ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".webp",
@@ -125,6 +129,318 @@ def _glob_pattern_to_rel(root_dir: str, src_dir: str, pattern: str) -> str:
     base = os.path.join(root_dir, src_dir) if src_dir else root_dir
     joined = os.path.normpath(os.path.join(base, p))
     return os.path.relpath(joined, root_dir).replace("\\", "/")
+
+
+def _repo_rel_join(base_rel_dir: str, spec: str) -> Optional[str]:
+    """Joins a repo-relative directory and a relative specifier.
+
+    Returns None when the result climbs above the repository root: `../../x`
+    from a shallow file used to be normalised to `x` and linked to an unrelated
+    in-repo file.
+    """
+    joined = posixpath.normpath(posixpath.join(base_rel_dir or ".", spec.replace("\\", "/")))
+    if joined == ".." or joined.startswith("../") or joined.startswith("/"):
+        return None
+    return "" if joined == "." else joined
+
+
+def _abs_to_repo_rel(root_dir: str, abs_path: str) -> Optional[str]:
+    """Repo-relative form of an absolute path, or None when it lies outside the root."""
+    rel = os.path.relpath(os.path.normpath(abs_path), root_dir).replace("\\", "/")
+    if rel == ".." or rel.startswith("../") or os.path.isabs(rel):
+        return None
+    return "" if rel == "." else rel
+
+
+_JS_TS_EXTS = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts")
+_TS_SOURCE_EXTS = (".ts", ".tsx", ".mts", ".cts")
+# TS ESM imports name the emitted file (`./foo.js`) while the source is `foo.ts`.
+_JS_TO_TS_SOURCE = {
+    ".js": (".ts", ".tsx"),
+    ".jsx": (".tsx",),
+    ".mjs": (".mts",),
+    ".cjs": (".cts",),
+}
+
+
+def _js_ts_candidates(base: str, prefer_ts_source: bool) -> List[str]:
+    """Files a JS/TS module specifier (already joined to a repo path) may name."""
+    stem, ext = posixpath.splitext(base)
+    mapped = [stem + e for e in _JS_TO_TS_SOURCE.get(ext.lower(), ())]
+    head = (mapped + [base]) if prefer_ts_source else ([base] + mapped)
+    prefix = f"{base}/" if base else ""
+    return head + [base + e for e in _JS_TS_EXTS] + [
+        f"{prefix}index{e}" for e in (".ts", ".tsx", ".js", ".jsx", ".mjs", ".mts", ".cts")
+    ]
+
+
+_JSONC_COMMENT_RE = re.compile(r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*.*?\*/', re.DOTALL)
+_JSONC_TRAILING_COMMA_RE = re.compile(r'"(?:\\.|[^"\\])*"|,(\s*[}\]])')
+
+
+def _parse_jsonc(text: str) -> Any:
+    """json.loads for tsconfig/jsconfig: tolerates comments and trailing commas."""
+    text = text.lstrip("\ufeff")
+    no_comments = _JSONC_COMMENT_RE.sub(lambda m: m.group(0) if m.group(0).startswith('"') else "", text)
+    cleaned = _JSONC_TRAILING_COMMA_RE.sub(
+        lambda m: m.group(0) if m.group(0).startswith('"') else m.group(1), no_comments
+    )
+    return json.loads(cleaned)
+
+
+class _TsPathResolver:
+    """Resolves bare TS/JS specifiers through `compilerOptions.paths`/`baseUrl`.
+
+    The nearest `tsconfig.json` (or `jsconfig.json`) above the importing file wins,
+    following relative `extends` and, for solution-style configs, `references`.
+    With no config at all, the common `@/` -> `src/` alias is assumed when the
+    repository has a `src/` directory.
+    """
+
+    _CONFIG_NAMES = ("tsconfig.json", "jsconfig.json")
+
+    def __init__(self, root_dir: str):
+        self.root = os.path.abspath(root_dir)
+        self._dir_config: Dict[str, Optional[str]] = {}
+        self._options: Dict[str, Dict[str, Any]] = {}
+        self._has_src = os.path.isdir(os.path.join(self.root, "src"))
+
+    def _config_path(self, rel_dir: str) -> Optional[str]:
+        if rel_dir in self._dir_config:
+            return self._dir_config[rel_dir]
+        found: Optional[str] = None
+        abs_dir = os.path.join(self.root, rel_dir) if rel_dir else self.root
+        for name in self._CONFIG_NAMES:
+            cand = os.path.join(abs_dir, name)
+            if os.path.isfile(cand):
+                found = cand
+                break
+        if found is None and rel_dir:
+            found = self._config_path(posixpath.dirname(rel_dir))
+        self._dir_config[rel_dir] = found
+        return found
+
+    @staticmethod
+    def _extends_path(cfg_dir: str, spec: str) -> Optional[str]:
+        if not isinstance(spec, str) or not (spec.startswith(".") or os.path.isabs(spec)):
+            return None  # package-based extends (`@tsconfig/node20`) carry no repo aliases
+        path = os.path.normpath(os.path.join(cfg_dir, spec))
+        if os.path.isdir(path):
+            path = os.path.join(path, "tsconfig.json")
+        elif not os.path.isfile(path) and not path.endswith(".json"):
+            path += ".json"
+        return path if os.path.isfile(path) else None
+
+    def _load(self, cfg_path: str, depth: int = 0, follow_refs: bool = True) -> Dict[str, Any]:
+        key = f"{cfg_path}|{int(follow_refs)}"
+        if key in self._options:
+            return self._options[key]
+        self._options[key] = {}  # cycle guard
+        result: Dict[str, Any] = {}
+        try:
+            with open(cfg_path, "r", encoding="utf-8", errors="replace") as fh:
+                data = _parse_jsonc(fh.read())
+        except (OSError, ValueError):
+            data = None
+        if isinstance(data, dict):
+            cfg_dir = os.path.dirname(cfg_path)
+            parents = data.get("extends")
+            if depth < 8:
+                for parent in (parents if isinstance(parents, list) else [parents]):
+                    parent_path = self._extends_path(cfg_dir, parent) if parent else None
+                    if parent_path:
+                        result.update(self._load(parent_path, depth + 1, follow_refs=False))
+            co = data.get("compilerOptions")
+            if isinstance(co, dict):
+                if isinstance(co.get("baseUrl"), str):
+                    result["baseUrl"] = os.path.normpath(os.path.join(cfg_dir, co["baseUrl"]))
+                if isinstance(co.get("paths"), dict):
+                    result["paths"] = co["paths"]
+                    result["paths_dir"] = cfg_dir
+            if "paths" in result:
+                # `paths` resolve against the effective baseUrl, else the config
+                # that declared them.
+                result["paths_base"] = result.get("baseUrl") or result["paths_dir"]
+            refs = data.get("references")
+            if follow_refs and "paths" not in result and isinstance(refs, list) and depth < 8:
+                # Solution-style root config (Vite templates): aliases live in a
+                # referenced tsconfig.app.json.
+                for ref in refs:
+                    ref_spec = ref.get("path") if isinstance(ref, dict) else None
+                    ref_path = self._extends_path(cfg_dir, ref_spec) if ref_spec else None
+                    if not ref_path:
+                        continue
+                    ref_opts = self._load(ref_path, depth + 1, follow_refs=False)
+                    if "paths" in ref_opts:
+                        for name in ("paths", "paths_dir", "paths_base"):
+                            result[name] = ref_opts[name]
+                        break
+        self._options[key] = result
+        return result
+
+    def _to_rel(self, abs_path: str) -> Optional[str]:
+        return _abs_to_repo_rel(self.root, abs_path)
+
+    def bases(self, rel_dir: str, spec: str) -> List[str]:
+        """Repo-relative base paths a bare specifier may refer to (most specific first)."""
+        cfg = self._config_path(rel_dir)
+        if cfg is None:
+            if spec.startswith("@/") and self._has_src:
+                rel = _repo_rel_join("src", spec[2:])
+                return [rel] if rel else []
+            return []
+        opts = self._load(cfg)
+        out: List[str] = []
+        paths = opts.get("paths")
+        if isinstance(paths, dict):
+            paths_base = opts.get("paths_base") or os.path.dirname(cfg)
+            best_targets: Optional[List[Any]] = None
+            best_star = ""
+            best_prefix_len = -1
+            for pattern, targets in paths.items():
+                if not isinstance(pattern, str) or not isinstance(targets, list):
+                    continue
+                if "*" not in pattern:
+                    if pattern == spec:
+                        best_targets, best_star, best_prefix_len = targets, "", 10 ** 6
+                    continue
+                prefix, _, suffix = pattern.partition("*")
+                if (
+                    spec.startswith(prefix)
+                    and spec.endswith(suffix)
+                    and len(spec) >= len(prefix) + len(suffix)
+                    and len(prefix) > best_prefix_len
+                ):
+                    best_targets = targets
+                    best_star = spec[len(prefix):len(spec) - len(suffix)]
+                    best_prefix_len = len(prefix)
+            for target in best_targets or []:
+                if not isinstance(target, str):
+                    continue
+                rel = self._to_rel(os.path.join(paths_base, target.replace("*", best_star)))
+                if rel is not None:
+                    out.append(rel)
+        base_url = opts.get("baseUrl")
+        if base_url and not out:
+            rel = self._to_rel(os.path.join(base_url, spec))
+            if rel is not None:
+                out.append(rel)
+        return out
+
+
+_PY_FROM_IMPORT_RE = re.compile(
+    r"^[ \t]*from[ \t]+(\.+[\w.]*|[A-Za-z_][\w.]*)[ \t]+import[ \t]+(\([^)]*\)|(?:[^\n\\#;]|\\\n)+)",
+    re.MULTILINE,
+)
+
+
+def _py_submodule_candidate(module: str, name: str) -> str:
+    """`from <module> import <name>` may import the submodule `<module>.<name>`."""
+    return f"{module}{name}" if module.endswith(".") else f"{module}.{name}"
+
+
+def _python_from_import_candidates(code: str) -> Set[str]:
+    """Submodule candidates of every `from X import a, b` (text scan, any backend)."""
+    out: Set[str] = set()
+    for m in _PY_FROM_IMPORT_RE.finditer(code):
+        module = m.group(1)
+        names = re.sub(r"#[^\n]*", "", m.group(2)).replace("\\\n", " ").strip("()")
+        for part in names.split(","):
+            tokens = part.split()
+            name = tokens[0] if tokens else ""
+            if name != "*" and re.fullmatch(r"[A-Za-z_]\w*", name or ""):
+                out.add(_py_submodule_candidate(module, name))
+    return out
+
+
+_DECORATOR_EXTS = {".py"} | set(_JS_TS_EXTS)
+_DECORATOR_NAME_RE = re.compile(r"@\s*[A-Za-z_$][\w$]*(?:\s*\.\s*[A-Za-z_$][\w$]*)*")
+_DECORATOR_ATTR_RE = re.compile(r"\s*\.\s*[A-Za-z_$][\w$]*")
+_LINE_STRING_RE = re.compile(r'"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'|`(?:\\.|[^`\\\n])*`')
+
+
+def _strip_line_noise(line: str, ext: str) -> str:
+    """One source line with string literals emptied and the trailing comment dropped."""
+    s = _LINE_STRING_RE.sub('""', line)
+    marker = "#" if ext == ".py" else "//"
+    return s.split(marker, 1)[0]
+
+
+def _bracket_delta(text: str) -> int:
+    return sum(text.count(c) for c in "([{") - sum(text.count(c) for c in ")]}")
+
+
+def _match_bracket(text: str, open_idx: int) -> int:
+    depth = 0
+    for i in range(open_idx, len(text)):
+        ch = text[i]
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+            if depth == 0:
+                return i
+    return -1
+
+
+def _is_decorator_block(text: str) -> bool:
+    """True when `text` is nothing but one or more decorators (`@a.b(...)` ...)."""
+    i, n, seen = 0, len(text), False
+    while i < n:
+        if text[i].isspace():
+            i += 1
+            continue
+        m = _DECORATOR_NAME_RE.match(text, i)
+        if not m:
+            return False
+        i, seen = m.end(), True
+        while True:
+            j = i
+            while j < n and text[j] in " \t":
+                j += 1
+            if j < n and text[j] in "([":
+                end = _match_bracket(text, j)
+                if end < 0:
+                    return False
+                i = end + 1
+                attr = _DECORATOR_ATTR_RE.match(text, i)
+                if attr:
+                    i = attr.end()
+                continue
+            break
+    return seen
+
+
+def _decorated_start(lines: List[str], start: int, ext: str, max_lookback: int = 200) -> int:
+    """1-based first line of the decorators attached to the declaration at `start`.
+
+    Only a contiguous run of pure decorator lines counts (comment-only lines may
+    sit between them); a decorated *property* such as `@Input() name: string;`
+    above a method is not part of that method.
+    """
+    best = start
+    j = start - 2  # 0-based index of the line above the current start
+    floor = max(0, start - 1 - max_lookback)
+    pending_delta = 0  # bracket balance of the lines between j and best
+    while j >= floor:
+        raw = lines[j]
+        cleaned = _strip_line_noise(raw, ext).strip()
+        if not cleaned:
+            if raw.strip() or pending_delta < 0:
+                j -= 1  # comment-only line, or blank line inside decorator arguments
+                continue
+            break
+        pending_delta += _bracket_delta(cleaned)
+        if cleaned.startswith("@"):
+            block = "\n".join(_strip_line_noise(l, ext) for l in lines[j:best - 1])
+            if pending_delta != 0 or not _is_decorator_block(block):
+                break
+            best = j + 1
+            pending_delta = 0
+        elif pending_delta >= 0:
+            break  # not inside a multi-line decorator argument list
+        j -= 1
+    return best
 
 
 _BACKEND_ROUTE_PATTERNS = [
@@ -404,6 +720,11 @@ class CodeGraph:
         self._dirty_files: Set[str] = set()
         self._deleted_files: Set[str] = set()
         self._ctx_index: Optional[ContextIndex] = None
+        # Serialises rescans of this instance; readers never take it.
+        self._scan_mutex = threading.Lock()
+        # Files the last walk visited (None until the first scan): lets import
+        # resolution tell glob-registered assets from indexed sources.
+        self._walked_files: Optional[Set[str]] = None
 
         if self.use_disk_cache and os.environ.get("TOKENSAFE_GRAPH_DISK_CACHE", "1") != "0":
             self._load_disk_cache()
@@ -622,24 +943,87 @@ class CodeGraph:
         if target in self.rev_edges:
             self.rev_edges[target].discard(source)
 
-    def scan(self, force: bool = False) -> int:
+    # Containers that together form one graph version. A rescan builds the next
+    # version in copies of these and swaps them in at once (see `scan`).
+    _GRAPH_STATE_ATTRS = (
+        "symbols", "file_symbols", "edges", "rev_edges", "file_mtimes", "file_stats",
+        "file_imports", "glob_imports", "file_endpoints", "file_api_calls",
+        "file_mounts", "api_links",
+    )
+
+    def _fork(self) -> "CodeGraph":
+        """A private copy of the graph state that a rescan may mutate freely.
+
+        Symbols are shared: a rescan never mutates an existing CodeSymbol, it
+        replaces the entries of re-indexed files with new objects.
         """
-        Fast incremental scan of the workspace.
-        Parses modified files only (checked via `(mtime, size)`); returns number of files re-indexed.
+        work = copy.copy(self)
+        work.symbols = dict(self.symbols)
+        work.file_symbols = {k: list(v) for k, v in self.file_symbols.items()}
+        work.edges = {k: set(v) for k, v in self.edges.items()}
+        work.rev_edges = {k: set(v) for k, v in self.rev_edges.items()}
+        work.file_mtimes = dict(self.file_mtimes)
+        work.file_stats = dict(self.file_stats)
+        work.file_imports = {k: set(v) for k, v in self.file_imports.items()}
+        work.glob_imports = {k: set(v) for k, v in self.glob_imports.items()}
+        work.file_endpoints = {k: list(v) for k, v in self.file_endpoints.items()}
+        work.file_api_calls = {k: list(v) for k, v in self.file_api_calls.items()}
+        work.file_mounts = {k: list(v) for k, v in self.file_mounts.items()}
+        work.api_links = list(self.api_links)
+        work._dirty_files = set(self._dirty_files)
+        work._deleted_files = set(self._deleted_files)
+        return work
+
+    def _adopt(self, work: "CodeGraph") -> None:
+        """Publishes a forked graph version in one step.
+
+        A single `__dict__.update` runs under the GIL without executing Python
+        code, so a reader sees either every old container or every new one; the
+        old containers are never mutated again, so an iteration that started on
+        them finishes on a consistent snapshot.
         """
-        from src.win_paths import is_system_root
+        state = {name: getattr(work, name) for name in self._GRAPH_STATE_ATTRS}
+        state.update(
+            backend=work.backend,
+            last_scanned=work.last_scanned,
+            _dirty_files=work._dirty_files,
+            _deleted_files=work._deleted_files,
+            _walked_files=work._walked_files,
+        )
+        self.__dict__.update(state)
 
-        if is_system_root(self.root_dir):
-            return 0
+    def _drop_file(self, rel_path: str) -> None:
+        self._purge_file(rel_path)
+        self.file_stats.pop(rel_path, None)
+        self.file_mtimes.pop(rel_path, None)
+        self._deleted_files.add(rel_path)
 
-        current_backend = self._detect_backend()
-        if current_backend != self.backend:
-            self.backend = current_backend
-            force = True
+    def _is_unchanged_unwalked_file(self, rel_path: str) -> bool:
+        """True for a file the walk does not visit (an `import.meta.glob` asset
+        registered by `_resolve_local_imports`) that is still on disk unchanged.
 
-        reindexed = 0
-        current_files = set()
+        Such files were reported as removed on every scan and re-added by the
+        import resolution, so every TTL rescan rebuilt the graph and the cache.
+        """
+        prev = self.file_stats.get(rel_path)
+        if prev is None:
+            return False
+        try:
+            st = os.stat(os.path.join(self.root_dir, rel_path))
+        except OSError:
+            return False
+        return stat.S_ISREG(st.st_mode) and (st.st_mtime, st.st_size) == prev
 
+    def _plan_scan(self, force: bool) -> Tuple[Set[str], List[Tuple[str, str, Tuple[float, int]]], List[str]]:
+        """Walks the tree without touching graph state.
+
+        Returns (walked files, files to (re)index with their stat signature,
+        previously known files that must be dropped).
+        """
+        current_files: Set[str] = set()
+        to_index: List[Tuple[str, str, Tuple[float, int]]] = []
+        to_drop: List[str] = []
+        known = self.file_stats
         for dirpath, dirnames, filenames in os.walk(self.root_dir):
             dirnames[:] = [
                 d for d in dirnames
@@ -647,63 +1031,93 @@ class CodeGraph:
             ]
             for filename in filenames:
                 _, ext = os.path.splitext(filename)
-                if ext.lower() in SUPPORTED_EXTS:
-                    full_path = os.path.join(dirpath, filename)
-                    rel_path = os.path.relpath(full_path, self.root_dir).replace("\\", "/")
-                    if _is_generated_asset(rel_path, filename):
-                        if rel_path in self.file_symbols or rel_path in self.file_stats:
-                            self._purge_file(rel_path)
-                            self.file_stats.pop(rel_path, None)
-                            self.file_mtimes.pop(rel_path, None)
-                            self._deleted_files.add(rel_path)
-                            reindexed += 1
-                        continue
-                    current_files.add(rel_path)
+                if ext.lower() not in SUPPORTED_EXTS:
+                    continue
+                full_path = os.path.join(dirpath, filename)
+                rel_path = os.path.relpath(full_path, self.root_dir).replace("\\", "/")
+                if _is_generated_asset(rel_path, filename):
+                    if rel_path in self.file_symbols or rel_path in known:
+                        to_drop.append(rel_path)
+                    continue
+                current_files.add(rel_path)
+                try:
+                    st = os.stat(full_path)
+                except OSError:
+                    continue
+                if not stat.S_ISREG(st.st_mode) or st.st_size > 2 * 1024 * 1024:
+                    if rel_path in self.file_symbols or rel_path in known:
+                        to_drop.append(rel_path)
+                    continue
+                sig = (st.st_mtime, st.st_size)
+                prev_sig = known.get(rel_path)
+                prev_mtime = self.file_mtimes.get(rel_path)
+                if (
+                    force
+                    or prev_sig is None
+                    or prev_sig != sig
+                    or prev_mtime is None
+                    or prev_mtime < st.st_mtime
+                ):
+                    to_index.append((full_path, rel_path, sig))
+        return current_files, to_index, to_drop
 
-                    try:
-                        st = os.stat(full_path)
-                        if not stat.S_ISREG(st.st_mode) or st.st_size > 2 * 1024 * 1024:
-                            if rel_path in self.file_symbols or rel_path in self.file_stats:
-                                self._purge_file(rel_path)
-                                self.file_stats.pop(rel_path, None)
-                                self.file_mtimes.pop(rel_path, None)
-                                self._deleted_files.add(rel_path)
-                                reindexed += 1
-                            continue
-                        sig = (st.st_mtime, st.st_size)
-                    except OSError:
-                        continue
+    def scan(self, force: bool = False) -> int:
+        """
+        Fast incremental scan of the workspace.
+        Parses modified files only (checked via `(mtime, size)`); returns number of files re-indexed.
 
-                    prev_sig = self.file_stats.get(rel_path)
-                    prev_mtime = self.file_mtimes.get(rel_path)
-                    changed = (
-                        force
-                        or prev_sig is None
-                        or prev_sig != sig
-                        or prev_mtime is None
-                        or prev_mtime < st.st_mtime
-                    )
-                    if changed:
-                        self._index_file(full_path, rel_path)
-                        self.file_stats[rel_path] = sig
-                        self.file_mtimes[rel_path] = st.st_mtime
-                        self._dirty_files.add(rel_path)
-                        reindexed += 1
+        Readers may run concurrently: the next graph version is built in private
+        copies and published atomically, so a reader never sees a half-rebuilt
+        graph (empty dependency lists) or a container changing size under it.
+        """
+        from src.win_paths import is_system_root
 
-        # Purge removed files
-        deleted = (set(self.file_stats.keys()) | set(self.file_mtimes.keys())) - current_files
-        for del_path in deleted:
-            self._purge_file(del_path)
-            self.file_stats.pop(del_path, None)
-            self.file_mtimes.pop(del_path, None)
-            self._deleted_files.add(del_path)
+        if is_system_root(self.root_dir):
+            return 0
 
-        if reindexed > 0 or deleted or force:
-            self._resolve_local_imports()
-            self._link_api_routes()
+        with self._scan_mutex:
+            return self._scan_locked(force)
 
-        self.last_scanned = time.time()
-        if reindexed > 0 or deleted:
+    def _scan_locked(self, force: bool) -> int:
+        backend = self._detect_backend()
+        if backend != self.backend:
+            force = True
+
+        current_files, to_index, to_drop = self._plan_scan(force)
+        dropped = set(to_drop)
+        stale = [
+            p for p in sorted((set(self.file_stats) | set(self.file_mtimes)) - current_files - dropped)
+            if not self._is_unchanged_unwalked_file(p)
+        ]
+
+        if not (to_index or to_drop or stale or force):
+            self._walked_files = current_files
+            self.last_scanned = time.time()
+            return 0
+
+        work = self._fork()
+        work.backend = backend
+        work._walked_files = current_files
+        reindexed = 0
+        for rel_path in to_drop:
+            work._drop_file(rel_path)
+            reindexed += 1
+        for full_path, rel_path, sig in to_index:
+            work._index_file(full_path, rel_path)
+            work.file_stats[rel_path] = sig
+            work.file_mtimes[rel_path] = sig[0]
+            work._dirty_files.add(rel_path)
+            reindexed += 1
+        for del_path in stale:
+            work._drop_file(del_path)
+
+        if reindexed > 0 or stale or force:
+            work._resolve_local_imports()
+            work._link_api_routes()
+
+        work.last_scanned = time.time()
+        self._adopt(work)
+        if reindexed > 0 or self._deleted_files:
             self._save_disk_cache()
         return reindexed
 
@@ -755,18 +1169,46 @@ class CodeGraph:
         _, ext = os.path.splitext(full_path)
         ext = ext.lower()
 
-        if self._try_index_treesitter(content, rel_path, file_node, ext):
-            self._extract_api_routes_and_calls(content, rel_path)
-            return
+        try:
+            self._index_content(content, rel_path, file_node, ext)
+        except Exception:
+            # One unparsable file (NUL bytes, pathological nesting, a parser
+            # bug) must not abort the scan of the whole repository: keep the
+            # file as an empty node and move on.
+            self._purge_file(rel_path)
+            self.file_symbols[rel_path] = []
+            self.file_imports[rel_path] = set()
+            self.glob_imports[rel_path] = set()
 
-        if ext == ".py":
-            self._parse_python(content, rel_path, file_node)
-        elif ext == ".rb":
-            self._parse_ruby(content, rel_path, file_node)
-        elif ext in SUPPORTED_EXTS:
-            self._parse_braces(content, rel_path, file_node, ext)
+    def _index_content(self, content: str, rel_path: str, file_node: str, ext: str) -> None:
+        if not self._try_index_treesitter(content, rel_path, file_node, ext):
+            if ext == ".py":
+                self._parse_python(content, rel_path, file_node)
+            elif ext == ".rb":
+                self._parse_ruby(content, rel_path, file_node)
+            elif ext in SUPPORTED_EXTS:
+                self._parse_braces(content, rel_path, file_node, ext)
+        elif ext == ".py":
+            # Tree-sitter reports `from . import utils` as the module `.` only;
+            # record the submodule candidates the stdlib parser records too.
+            self.file_imports[rel_path].update(_python_from_import_candidates(content))
+
+        if ext in _DECORATOR_EXTS and "@" in content:
+            self._extend_decorated_ranges(content, rel_path, ext)
 
         self._extract_api_routes_and_calls(content, rel_path)
+
+    def _extend_decorated_ranges(self, content: str, rel_path: str, ext: str) -> None:
+        """Starts each symbol at its first decorator, so replacing the symbol's
+        range (OUMV `mutate`) replaces its decorators instead of duplicating them."""
+        lines = content.splitlines()
+        for sym_key in self.file_symbols.get(rel_path, []):
+            sym = self.symbols.get(sym_key)
+            if sym is None or sym.line_start <= 1 or sym.line_start > len(lines):
+                continue
+            new_start = _decorated_start(lines, sym.line_start, ext)
+            if new_start < sym.line_start:
+                sym.line_start = new_start
 
     def _find_enclosing_symbol(self, rel_path: str, line_no: int) -> Optional[str]:
         sym_keys = self.file_symbols.get(rel_path, [])
@@ -893,12 +1335,13 @@ class CodeGraph:
         """Resolves a relative import specifier to an indexed file, if any."""
         if not spec or not spec.startswith("."):
             return None
-        base = os.path.normpath(os.path.join(os.path.dirname(from_rel), spec)).replace("\\", "/")
-        candidates = [base]
-        for ext in (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".py", ".go", ".rs", ".php", ".java"):
+        base = _repo_rel_join(posixpath.dirname(from_rel), spec)
+        if not base:
+            return None
+        prefer_ts = os.path.splitext(from_rel)[1].lower() in _TS_SOURCE_EXTS
+        candidates = _js_ts_candidates(base, prefer_ts)
+        for ext in (".py", ".go", ".rs", ".php", ".java"):
             candidates.append(base + ext)
-        for ext in (".ts", ".tsx", ".js", ".jsx"):
-            candidates.append(base + "/index" + ext)
         for cand in candidates:
             if cand in self.file_symbols:
                 return cand
@@ -1060,7 +1503,9 @@ class CodeGraph:
     def _parse_python(self, code: str, rel_path: str, file_node: str):
         try:
             tree = ast.parse(code)
-        except SyntaxError:
+        except (SyntaxError, ValueError, RecursionError, MemoryError):
+            # ValueError: NUL bytes (Python < 3.12); RecursionError/MemoryError:
+            # pathologically nested code. The file stays an empty node.
             return
 
         lines = code.splitlines()
@@ -1080,12 +1525,18 @@ class CodeGraph:
                     for alias in child.names:
                         if alias.name != "*":
                             self.add_edge(file_node, f"sym:{alias.name}")
+                            if mod_name:
+                                # `from . import utils` imports the submodule `.utils`
+                                # when one exists; resolution keeps only real files.
+                                self.file_imports[rel_path].add(_py_submodule_candidate(mod_name, alias.name))
                 elif isinstance(child, ast.ClassDef):
-                    start = getattr(child, "lineno", 1)
-                    end = getattr(child, "end_lineno", start)
+                    def_line = getattr(child, "lineno", 1)
+                    end = getattr(child, "end_lineno", def_line)
+                    # Decorators belong to the declaration's range.
+                    start = min([def_line] + [getattr(d, "lineno", def_line) for d in child.decorator_list])
                     qual = f"{class_name}::{child.name}" if class_name else child.name
                     sym_key = f"{rel_path}::{qual}"
-                    sig = lines[start - 1].strip() if 0 < start <= len(lines) else child.name
+                    sig = lines[def_line - 1].strip() if 0 < def_line <= len(lines) else child.name
                     symbol = CodeSymbol(
                         name=child.name,
                         kind="class",
@@ -1097,11 +1548,13 @@ class CodeGraph:
                     self._register_symbol(rel_path, file_node, symbol, sym_key)
                     walk_py(child, class_name=qual, fn_key=None)
                 elif isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    start = getattr(child, "lineno", 1)
-                    end = getattr(child, "end_lineno", start)
+                    def_line = getattr(child, "lineno", 1)
+                    end = getattr(child, "end_lineno", def_line)
+                    # Decorators belong to the declaration's range.
+                    start = min([def_line] + [getattr(d, "lineno", def_line) for d in child.decorator_list])
                     qual = f"{class_name}::{child.name}" if class_name else child.name
                     sym_key = f"{rel_path}::{qual}"
-                    sig = lines[start - 1].strip() if 0 < start <= len(lines) else child.name
+                    sig = lines[def_line - 1].strip() if 0 < def_line <= len(lines) else child.name
                     symbol = CodeSymbol(
                         name=child.name,
                         kind="function",
@@ -1135,7 +1588,7 @@ class CodeGraph:
         # Strip comments only (keep string literals intact for import path extraction)
         no_block_comments = re.sub(r"/\*.*?\*/", "", code, flags=re.DOTALL)
         cleaned_text = re.sub(r"//.*$", "", no_block_comments, flags=re.MULTILINE)
-        if ext in (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"):
+        if ext in _JS_TS_EXTS:
             imp_re = re.compile(
                 r"""(?:(?:import|export)\s+(?:.*?\s+from\s+)?['"]([^'"]+)['"]|require\(\s*['"]([^'"]+)['"]\s*\))"""
             )
@@ -1215,7 +1668,7 @@ class CodeGraph:
                             if not clean.endswith(";"):
                                 pending_header = (matched_name, matched_kind, idx, matched_sig)
                             matched_name = None
-                    elif ext in (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs") and any(k == "class" for _, _, k in sym_stack):
+                    elif ext in _JS_TS_EXTS and any(k == "class" for _, _, k in sym_stack):
                         mm = ts_method_re.match(clean)
                         if mm and mm.group(1) not in _SKIP_CALLS:
                             matched_name = mm.group(1)
@@ -1351,15 +1804,20 @@ class CodeGraph:
             d = os.path.dirname(fp)
             dir_to_files.setdefault(d, []).append(fp)
 
+        ts_resolver = _TsPathResolver(self.root_dir)
         for rel_path, mods in self.file_imports.items():
             src_node = f"file:{rel_path}"
             src_dir = os.path.dirname(rel_path)
             ext = os.path.splitext(rel_path)[1].lower()
 
             for mod in mods:
-                for target_rel in self._resolve_single_import(mod, src_dir, ext, indexed_files, dir_to_files):
+                for target_rel in self._resolve_single_import(
+                    mod, src_dir, ext, indexed_files, dir_to_files, ts_resolver=ts_resolver
+                ):
                     if target_rel != rel_path:
                         self.add_edge(src_node, f"file:{target_rel}")
+
+        glob_assets: Set[str] = set()
 
         # Expand `import.meta.glob` patterns last: the indexed file set is now
         # known, and brace patterns must be expanded rather than fnmatched.
@@ -1421,7 +1879,15 @@ class CodeGraph:
                         self.file_stats[target_rel] = (st.st_mtime, st.st_size)
                         self.file_mtimes[target_rel] = st.st_mtime
                         self.file_symbols.setdefault(target_rel, [])
+                    glob_assets.add(target_rel)
                     self.add_edge(src_node, f"file:{target_rel}")
+
+        # Glob-registered assets no glob matches any more (pattern edited or the
+        # importing file removed) leave the graph; still-matched ones stay put.
+        walked = self._walked_files
+        if walked is not None:
+            for rel_path in [p for p in self.file_stats if p not in walked and p not in glob_assets]:
+                self._drop_file(rel_path)
 
     @staticmethod
     def _resolve_single_import(
@@ -1430,37 +1896,49 @@ class CodeGraph:
         ext: str,
         indexed_files: Set[str],
         dir_to_files: Dict[str, List[str]],
+        ts_resolver: Optional["_TsPathResolver"] = None,
     ) -> List[str]:
         if not mod:
             return []
+        src_dir = src_dir.replace("\\", "/")
 
         if ext == ".py":
             if mod.startswith("."):
                 dots = len(mod) - len(mod.lstrip("."))
                 rest = mod[dots:].replace(".", "/")
+                depth = len([p for p in src_dir.split("/") if p])
+                if dots - 1 > depth:
+                    return []  # relative import beyond the repository root
                 base_dir = src_dir
                 for _ in range(dots - 1):
-                    base_dir = os.path.dirname(base_dir)
-                prefix = os.path.normpath(os.path.join(base_dir, rest)).replace("\\", "/") if rest else base_dir
+                    base_dir = posixpath.dirname(base_dir)
+                prefixes = [_repo_rel_join(base_dir, rest) if rest else base_dir]
             else:
                 prefix = mod.replace(".", "/")
-            prefix = prefix.lstrip("./")
-            for cand in (f"{prefix}.py", f"{prefix}/__init__.py"):
-                if cand in indexed_files:
-                    return [cand]
+                # `src/` layout: `import mypkg.x` lives in `<root>/src/mypkg/x.py`.
+                prefixes = [prefix, f"src/{prefix}"]
+            for prefix in prefixes:
+                if prefix is None:
+                    continue
+                stem = f"{prefix}/" if prefix else ""
+                for cand in (f"{prefix}.py", f"{stem}__init__.py"):
+                    if cand in indexed_files:
+                        return [cand]
             return []
 
-        if ext in (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"):
-            if not mod.startswith("."):
-                return []
-            base = os.path.normpath(os.path.join(src_dir, mod)).replace("\\", "/").lstrip("./")
-            for cand in (
-                base,
-                f"{base}.ts", f"{base}.tsx", f"{base}.js", f"{base}.jsx", f"{base}.mjs", f"{base}.cjs",
-                f"{base}/index.ts", f"{base}/index.tsx", f"{base}/index.js", f"{base}/index.mjs",
-            ):
-                if cand in indexed_files:
-                    return [cand]
+        if ext in _JS_TS_EXTS:
+            prefer_ts = ext in _TS_SOURCE_EXTS
+            if mod.startswith("."):
+                base = _repo_rel_join(src_dir, mod)
+                bases = [base] if base is not None else []
+            elif ts_resolver is not None:
+                bases = ts_resolver.bases(src_dir, mod)
+            else:
+                bases = []
+            for base in bases:
+                for cand in _js_ts_candidates(base, prefer_ts):
+                    if cand in indexed_files:
+                        return [cand]
             return []
 
         if ext == ".go":
@@ -1471,8 +1949,8 @@ class CodeGraph:
             return []
 
         if ext in (".c", ".h", ".cpp", ".cc", ".cxx", ".hpp"):
-            cand = os.path.normpath(os.path.join(src_dir, mod)).replace("\\", "/").lstrip("./")
-            return [cand] if cand in indexed_files else []
+            cand = _repo_rel_join(src_dir, mod)
+            return [cand] if cand and cand in indexed_files else []
 
         if ext == ".rs" and mod.startswith(("crate::", "super::", "self::")):
             parts = mod.split("::")[1:]

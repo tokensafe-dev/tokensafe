@@ -164,13 +164,31 @@ def _extract_module_state(code: str, ext: str, lines: List[str]) -> List[Dict[st
     return out[:20]
 
 
+def _declaration_line(lines: List[str], sym: Any) -> str:
+    """The line that declares `sym`. A decorated symbol's range starts at its
+    first decorator (`@Component(...)`), so line_start alone would hide the
+    `export` keyword on the declaration below it."""
+    start = sym.line_start
+    if not 0 < start <= len(lines):
+        return ""
+    end = min(len(lines), max(start, sym.line_end or start), start + 40)
+    name_re = re.compile(rf"\b{re.escape(sym.name)}\b") if sym.name else None
+    for idx in range(start - 1, end):
+        text = lines[idx]
+        if text.lstrip().startswith("@"):
+            continue
+        if name_re is None or name_re.search(text):
+            return text
+    return lines[start - 1]
+
+
 def _file_symbols(graph: Any, rel: str, lines: List[str]) -> List[Dict[str, Any]]:
     out: List[Dict[str, Any]] = []
     for key in graph.file_symbols.get(rel, []):
         sym = graph.symbols.get(key)
         if not sym:
             continue
-        sig_line = lines[sym.line_start - 1] if 0 < sym.line_start <= len(lines) else ""
+        sig_line = _declaration_line(lines, sym)
         out.append({
             "name": sym.name,
             "kind": sym.kind,
