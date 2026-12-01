@@ -3396,7 +3396,7 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
         if game_kind:
             sliced_game, ginfo = GameAssetSlicer.slice_file(os.path.abspath(path), symbol or "")
             if sliced_game:
-                orig_t = max(1000, st.st_size // 4)
+                orig_t = st.st_size // 4
                 sliced_t = count_tokens(sliced_game)
                 tracker.record_event(
                     session_id=_mcp_session_id(),
@@ -3416,7 +3416,7 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
         if schema_kind:
             sliced, sinfo = SchemaSlicer.slice_file(os.path.abspath(path), target=(symbol or ""))
             if sliced:
-                orig_t = max(1000, st.st_size // 4)
+                orig_t = st.st_size // 4
                 sliced_t = count_tokens(sliced)
                 tracker.record_event(
                     session_id=_mcp_session_id(),
@@ -4527,7 +4527,7 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
             tracker.record_event(
                 session_id=_mcp_session_id(),
                 event_type="DEPLOY_PROBE",
-                original_tokens=max(1500, count_tokens(md_text) * 8),
+                original_tokens=count_tokens(md_text) * 8,
                 optimized_tokens=count_tokens(md_text),
                 details={"url": target_url[:100], "ok": bool(res.get("ok")),
                          "chunks": len(res.get("chunks") or [])}
@@ -4972,6 +4972,14 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                     is_cr = f.get("is_create", False)
                     label = "created" if is_cr else f"{h_cnt} hunk(s)"
                     lines.append(f"  - `{f.get('path')}` ({label})")
+                    for entry in f.get("relocated") or []:
+                        # A unique target outside the declared range is applied, but the
+                        # move is stated: the edit landed where the agent did not point.
+                        lines.append(
+                            f"  ↳ hunk #{entry.get('hunk')}: target was unique but lived on line "
+                            f"{entry.get('actual_line')} (declared "
+                            f"{entry.get('declared_start')}..{entry.get('declared_end')}); applied there."
+                        )
             for note in scope_notes:
                 lines.append(f"  ↳ {note}")
             for warning in res.get("warnings") or []:
@@ -5071,7 +5079,7 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                 tracker.record_event(
                     session_id=_mcp_session_id(),
                     event_type="BATCH_EDIT",
-                    original_tokens=max(1500, edit_tokens * 8),
+                    original_tokens=edit_tokens * 8,
                     optimized_tokens=edit_tokens,
                     details={
                         "files": len(applied_files),
@@ -5344,6 +5352,50 @@ def _fit_suffix(text: str, limit_bytes: int) -> str:
     return text[-1:]
 
 
+def _is_expand_call(tool_name: str, tool_args: Optional[Dict[str, Any]] = None) -> bool:
+    """True for `expand_ref` and `run_helper(action="expand")` — the same tool."""
+    if tool_name == "expand_ref":
+        return True
+    if tool_name == "run_helper" and isinstance(tool_args, dict):
+        return str(tool_args.get("action") or "").strip().lower() == "expand"
+    return False
+
+
+# Slices whose body sits AFTER the dependency/prelude block. When such a result has
+# to be folded, the prelude is dropped first: the requested symbol is the payload,
+# the 1-hop dependency bodies are not.
+_SLICE_TOOLS = frozenset({"smart_read_file"})
+
+
+def _drop_slice_prelude(text: str) -> str:
+    """Removes the 1-hop dependency block printed before a slice's requested body.
+
+    The skeleton header is kept (it names the symbol and version); only the
+    dependency bodies/signatures between it and the target are removed, so folding
+    a long result keeps the declaration the caller asked for.
+    """
+    lines = text.split("\n")
+    kept: List[str] = []
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        if "1-hop external dependencies" in line.lower():
+            i += 1
+            while i < len(lines):
+                stripped = lines[i].strip()
+                if stripped == "":
+                    i += 1
+                    break
+                if stripped.startswith(("#", "//", "-", "import ", "from ")):
+                    i += 1
+                    continue
+                break
+            continue
+        kept.append(line)
+        i += 1
+    return "\n".join(kept)
+
+
 def _fold_text_for_guard(text: str, limit_bytes: int, tool_name: str) -> str:
     """Folds `text` into at most `limit_bytes` WIRE bytes (JSON-escaped cost).
 
@@ -5360,6 +5412,15 @@ def _fold_text_for_guard(text: str, limit_bytes: int, tool_name: str) -> str:
         clean_text = text
     if _wire_bytes(clean_text) <= limit_bytes:
         return clean_text
+
+    if tool_name in _SLICE_TOOLS:
+        # The requested declaration is what the caller paid for; the dependency
+        # block printed before it is the first thing a fold may drop.
+        trimmed = _drop_slice_prelude(clean_text)
+        if trimmed and trimmed != clean_text:
+            clean_text = trimmed
+            if _wire_bytes(clean_text) <= limit_bytes:
+                return clean_text
 
     marker = ""
     try:
@@ -6025,8 +6086,13 @@ def _finish_call(call: _ToolCall, result: Optional[dict]) -> None:
         _LAST_ACTIVITY = time.time()
 
 
-def _shape_result(tool_name: str, raw: Any) -> dict:
+def _shape_result(tool_name: str, raw: Any, tool_args: Optional[Dict[str, Any]] = None) -> dict:
     redacted = _redact_result_secrets(raw)
+    if _is_expand_call(tool_name, tool_args):
+        # `expand_ref` restores exactly the bytes a fold marker pointed at. Capping
+        # it folds the same content again, so the caller is told to expand a result
+        # that is already a fold marker: an endless loop instead of the payload.
+        return redacted
     return _cap_mcp_output_size(redacted, tool_name=tool_name)
 
 
@@ -6068,7 +6134,7 @@ def _supervise_call(call: _ToolCall) -> None:
                 result = _shape_result(tool_name, _fallback_error(
                     tool_name, f"{reason} (queued {_queue_wait_seconds():.1f}s); nothing was run",
                     hint="retry after the running call finishes",
-                ))
+                ), call.args)
             return
 
         # 2. Running: the tool's own budget starts once it actually runs
@@ -6095,18 +6161,18 @@ def _supervise_call(call: _ToolCall) -> None:
                     target=_forward_oumv_cancel, args=(call.oumv_request_id,), daemon=True
                 ).start()
             call.release_slot()
-            result = _shape_result(tool_name, _fallback_error(tool_name, f"execution exceeded {timeout:.1f}s timeout"))
+            result = _shape_result(tool_name, _fallback_error(tool_name, f"execution exceeded {timeout:.1f}s timeout"), call.args)
             return
         if call.error is not None:
-            result = _shape_result(tool_name, _fallback_error(tool_name, call.error))
+            result = _shape_result(tool_name, _fallback_error(tool_name, call.error), call.args)
         elif call.result is None:
-            result = _shape_result(tool_name, _fallback_error(tool_name, "empty result returned"))
+            result = _shape_result(tool_name, _fallback_error(tool_name, "empty result returned"), call.args)
         else:
-            result = _shape_result(tool_name, call.result)
+            result = _shape_result(tool_name, call.result, call.args)
     except Exception as exc:
         fallback = _fallback_error(tool_name, f"{type(exc).__name__}: {str(exc)}")
         try:
-            result = _shape_result(tool_name, fallback)
+            result = _shape_result(tool_name, fallback, call.args)
         except Exception:
             result = fallback
     finally:

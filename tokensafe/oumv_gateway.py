@@ -1488,14 +1488,19 @@ class OUMVGateway:
         url: Optional[str] = None
         try:
             url = cls._resolve_client_url(runtime=runtime, target=path, workspace_dir=workspace_dir)
-            return cls._rpc_call(url, "oumv/applyEdit", {
-                "path": path,
-                "filePath": path,
-                "symbol": symbol,
-                "replacement": replacement,
-                "source": replacement,
-                "expectedVersion": expected_version,
-            })
+            # Spec §4.3: `mode` is mandatory when `symbol` is present. Sending only
+            # the symbol made the runtime default to replace and write the snippet
+            # as the WHOLE file — a one-function edit truncated every other symbol.
+            # The deprecated filePath/source aliases and null fields are gone: every
+            # runtime reads path/replacement, and a null never means "absent".
+            params: Dict[str, Any] = {"path": path, "mode": "symbol" if symbol else "replace"}
+            if symbol:
+                params["symbol"] = symbol
+            if replacement is not None:
+                params["replacement"] = replacement
+            if expected_version:
+                params["expectedVersion"] = expected_version
+            return cls._rpc_call(url, "oumv/applyEdit", params)
         except RuntimeError as e:
             fallback_reason: Optional[str] = None
             if isinstance(e, OUMVRpcError) and e.transport == "refused":
@@ -2057,14 +2062,16 @@ class OUMVGateway:
         batch_paths = [str(item.get("path") or item.get("filePath") or "")
                        for item in (batch or []) if isinstance(item, dict)]
         cls._enforce_write_policy(ws, "preview", [path, *batch_paths])
-        params: Dict[str, Any] = {
-            "path": path,
-            "filePath": path,
-            "symbol": symbol,
-            "replacement": replacement,
-            "source": replacement,
-            "expectedVersion": expected_version,
-        }
+        # Same wire shape as mutate (spec §4.3): an explicit mode, no deprecated
+        # aliases and no null fields, so a symbol preview cannot degrade into a
+        # whole-file diff.
+        params: Dict[str, Any] = {"path": path, "mode": "symbol" if symbol else "replace"}
+        if symbol:
+            params["symbol"] = symbol
+        if replacement is not None:
+            params["replacement"] = replacement
+        if expected_version:
+            params["expectedVersion"] = expected_version
         if batch:
             params["edits"] = batch
         try:

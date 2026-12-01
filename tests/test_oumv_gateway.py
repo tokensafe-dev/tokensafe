@@ -373,6 +373,43 @@ class TestOUMVGateway(unittest.TestCase):
             with open(full_path, "r", encoding="utf-8") as f:
                 self.assertEqual(f.read(), "export const App = () => <div/>;")
 
+    @patch.object(OUMVGateway, "_rpc_call", return_value={"status": "APPLIED"})
+    def test_mutate_by_symbol_sends_mode_symbol_and_drops_aliases(self, mock_rpc):
+        """P0: without mode the runtime defaulted to replace and truncated the file."""
+        with patch("tokensafe.oumv_gateway.get_active_workspace", return_value=self.test_dir):
+            self._prime_state(fe={"url": "http://localhost:5173/__oumv/rpc"})
+            OUMVGateway.mutate(
+                path="src/App.tsx",
+                symbol="App",
+                replacement="export const App = () => <span/>;",
+                expected_version="sha256:abc",
+                runtime="frontend",
+            )
+        params = mock_rpc.call_args[0][2]
+        self.assertEqual(params["mode"], "symbol")
+        self.assertEqual(params["symbol"], "App")
+        self.assertEqual(params["path"], "src/App.tsx")
+        self.assertEqual(params["replacement"], "export const App = () => <span/>;")
+        self.assertEqual(params["expectedVersion"], "sha256:abc")
+        self.assertNotIn("filePath", params)
+        self.assertNotIn("source", params)
+        self.assertNotIn(None, params.values())
+
+    @patch.object(OUMVGateway, "_rpc_call", return_value={"status": "APPLIED"})
+    def test_mutate_without_symbol_sends_mode_replace(self, mock_rpc):
+        with patch("tokensafe.oumv_gateway.get_active_workspace", return_value=self.test_dir):
+            self._prime_state(fe={"url": "http://localhost:5173/__oumv/rpc"})
+            OUMVGateway.mutate(
+                path="src/App.tsx",
+                replacement="export const App = () => <span/>;",
+                expected_version="sha256:abc",
+                runtime="frontend",
+            )
+        params = mock_rpc.call_args[0][2]
+        self.assertEqual(params["mode"], "replace")
+        self.assertNotIn("symbol", params)
+        self.assertNotIn(None, params.values())
+
     def test_mutate_falls_back_when_runtime_lacks_apply_edit(self):
         """A bridge that answers HTTP 400 "Unknown method" cannot mediate the edit.
 
@@ -674,6 +711,25 @@ class TestOumvIndexAndPreview(unittest.TestCase):
         os.makedirs(os.path.dirname(full), exist_ok=True)
         with open(full, "w", encoding="utf-8") as f:
             f.write(content)
+
+    @patch.object(OUMVGateway, "_rpc_call", return_value={"status": "PREVIEW"})
+    def test_preview_by_symbol_sends_mode_symbol_and_drops_aliases(self, mock_rpc):
+        """A preview must never ask for a whole-file diff of a one-symbol edit."""
+        with patch("tokensafe.oumv_gateway.get_active_workspace", return_value=self.test_dir):
+            self._prime_state(fe={"url": "http://localhost:5173/__oumv/rpc"})
+            OUMVGateway.preview(
+                path="src/App.tsx",
+                symbol="App",
+                replacement="export const App = () => <span/>;",
+                expected_version="sha256:abc",
+                runtime="frontend",
+            )
+        params = mock_rpc.call_args[0][2]
+        self.assertEqual(params["mode"], "symbol")
+        self.assertEqual(params["symbol"], "App")
+        self.assertNotIn("filePath", params)
+        self.assertNotIn("source", params)
+        self.assertNotIn(None, params.values())
 
     def test_index_ranks_exact_above_substring_with_refs(self):
         self._write("orders.py",

@@ -24,7 +24,7 @@ class TestFormatInvariants(unittest.TestCase):
         compacted = "200 rows; ids 0..199; keys: id, name"
         gated = invariants.gate(raw, compacted)
         self.assertIsNotNone(gated)
-        self.assertIn("expand_ref", gated)
+        self.assertIn('run_helper(action="expand"', gated)
         hash8 = gated.split("#", 1)[1][:8]
         self.assertEqual(retrieve_block(hash8), raw)
 

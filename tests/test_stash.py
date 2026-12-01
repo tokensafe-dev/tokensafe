@@ -37,7 +37,7 @@ class TestStash(unittest.TestCase):
         hash8, marker = stash_block(raw_content, source="unit_test")
         self.assertIn(hash8, marker)
         self.assertIn("TokenSafe folded: #", marker)
-        self.assertIn("call tokensafe:expand_ref", marker)
+        self.assertIn('call run_helper(action="expand"', marker)
 
         # Retrieve via bare hash
         restored = retrieve_block(hash8)
