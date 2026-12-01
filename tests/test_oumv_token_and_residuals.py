@@ -187,7 +187,8 @@ class SessionTokenTest(_Base):
         desc = OUMVGateway.global_runtime_file(self.ws)
         os.makedirs(os.path.dirname(desc), exist_ok=True)
         with open(desc, "w", encoding="utf-8") as fh:
-            json.dump({"workspaceRoot": self.ws, "backend": {"url": URL, "workspaceRoot": self.ws}}, fh)
+            json.dump({"workspaceRoot": self.ws, "backend": {"url": URL}}, fh)
+        os.chmod(desc, 0o600)
         seen = []
 
         def fake_handshake(url, token=None):
@@ -204,7 +205,8 @@ class SessionTokenTest(_Base):
         desc = OUMVGateway.global_runtime_file(self.ws)
         os.makedirs(os.path.dirname(desc), exist_ok=True)
         with open(desc, "w", encoding="utf-8") as fh:
-            json.dump({"backend": {"url": URL, "sessionToken": "desc-token", "workspaceRoot": self.ws}}, fh)
+            json.dump({"workspaceRoot": self.ws, "backend": {"url": URL, "sessionToken": "desc-token"}}, fh)
+        os.chmod(desc, 0o600)
         with patch.object(OUMVGateway, "_handshake",
                           return_value={"runtimeInfo": {}}) as hs:
             OUMVGateway._check_workspace_runtime_files(self.ws)

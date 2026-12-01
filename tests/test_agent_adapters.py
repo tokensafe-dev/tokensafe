@@ -55,6 +55,10 @@ class TestClaudeCodeAdapter(AdapterBase):
         return json.loads(res.stdout or "{}")
 
     def test_user_prompt_submit_injects_tocp_context(self):
+        # Advisory (the default) injects nothing because additionalContext is
+        # additive; this test exercises the host that replaces the prompt.
+        os.environ["TOKENSAFE_TOCP_MODE"] = "replace"
+        self.addCleanup(os.environ.pop, "TOKENSAFE_TOCP_MODE", None)
         out = self._run_hook({
             "hook_event_name": "UserPromptSubmit",
             "prompt": VERBOSE_PROMPT,
@@ -393,6 +397,8 @@ class TestAdapterCoreGuards(unittest.TestCase):
         self.addCleanup(os.environ.pop, "TOKENSAFE_TELEMETRY_DISABLED", None)
         from tokensafe import metrics as metrics_mod
         metrics_mod._INITIALIZED_METRICS_DBS.clear()
+        os.environ["TOKENSAFE_TOCP_MODE"] = "replace"
+        self.addCleanup(os.environ.pop, "TOKENSAFE_TOCP_MODE", None)
         ctx, meta = compact_for_injection(VERBOSE_PROMPT, "claude_code", "s2")
         self.assertTrue(meta["compacted"])
         self.assertIn("[TOCP Compressed Intent]", ctx)

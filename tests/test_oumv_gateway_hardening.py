@@ -203,20 +203,59 @@ class TestDescriptorTrust(_Base):
             st = OUMVGateway._check_workspace_runtime_files(self.ws)
         self.assertIsNone(st.get("be"))
         hs.assert_not_called()
-        self.assertTrue(any("non-loopback" in s["reason"] for s in st.get("stale", [])))
+        self.assertTrue(any("not trusted" in s["reason"] for s in st.get("stale", [])))
 
     def test_global_registry_wins_over_a_repo_descriptor(self):
         self.write(".oumv/runtime.json", json.dumps({"frontend": {"url": "http://127.0.0.1:4001/rpc"}}))
         global_file = OUMVGateway.global_runtime_file(self.ws)
         os.makedirs(os.path.dirname(global_file), exist_ok=True)
         with open(global_file, "w", encoding="utf-8") as fh:
-            json.dump({"frontend": {"url": "http://127.0.0.1:4002/rpc", "workspaceRoot": self.ws}}, fh)
+            json.dump({"workspaceRoot": self.ws, "frontend": {"url": "http://127.0.0.1:4002/rpc"}}, fh)
+        os.chmod(global_file, 0o600)
         caps = dict(HANDSHAKE, capabilities={"readOnly": True})
         with patch.object(OUMVGateway, "_handshake", return_value=caps):
             st = OUMVGateway._check_workspace_runtime_files(self.ws)
         self.assertEqual(st["fe"]["url"], "http://127.0.0.1:4002/rpc")
         # Capabilities come from the live handshake, not from the file.
         self.assertTrue(st["fe"]["capabilities"]["readOnly"])
+
+
+class TestSessionReuse(_Base):
+    def setUp(self):
+        super().setUp()
+        OUMVGateway._handshake_cache.clear()
+        self.addCleanup(OUMVGateway._handshake_cache.clear)
+
+    def test_handshake_is_memoised_and_reuses_its_session(self):
+        calls = []
+
+        def fake(cls, url, method, params=None, timeout=None, token=None):
+            calls.append((method, dict(params or {})))
+            return {"runtimeInfo": {"name": "t", "version": "1"}, "sessionId": "sess-1"}
+
+        with patch.object(OUMVGateway, "_rpc_call", classmethod(fake)):
+            first = OUMVGateway._handshake("http://127.0.0.1:1/rpc", "tok")
+            second = OUMVGateway._handshake("http://127.0.0.1:1/rpc", "tok")
+
+        self.assertEqual([c[0] for c in calls], ["oumv/handshake"], "a 5 s scan must not open a session every time")
+        self.assertIs(first, second)
+
+    def test_a_local_timeout_sends_oumv_cancel(self):
+        cancelled = []
+
+        def timeout(cls, req, url, budget):
+            raise OUMVRpcError("timed out", transport="timeout")
+
+        def record(cls, url, request_id, token):
+            cancelled.append((url, request_id))
+
+        with patch.object(OUMVGateway, "_rpc_send", classmethod(timeout)):
+            with patch.object(OUMVGateway, "_send_cancel", classmethod(record)):
+                with self.assertRaises(OUMVRpcError):
+                    OUMVGateway._rpc_call("http://127.0.0.1:1/rpc", "oumv/observe", {}, token="tok")
+
+        self.assertEqual(len(cancelled), 1, "a timed-out call must tell the runtime to stop")
+        self.assertEqual(cancelled[0][0], "http://127.0.0.1:1/rpc")
 
 
 class TestOfflineMutateContract(_Base):

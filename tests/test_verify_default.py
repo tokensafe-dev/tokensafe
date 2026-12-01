@@ -96,7 +96,8 @@ class TestVerifyDefaultWiring(unittest.TestCase):
             self.assertFalse(mcp._verify_default_enabled())
 
     def test_the_transport_budget_covers_an_implicit_verify(self):
-        with patch.dict(os.environ, {"TOKENSAFE_VERIFY_DEFAULT": "auto", "TOKENSAFE_VERIFY_TIMEOUT": "120"}):
+        with patch.dict(os.environ, {"TOKENSAFE_VERIFY_DEFAULT": "auto", "TOKENSAFE_VERIFY_TIMEOUT": "120",
+                                     "TOKENSAFE_TOOL_TIMEOUT": "130"}):
             budget = mcp._tool_timeout("apply_edits", {"edits": []})
         self.assertGreaterEqual(budget, 120.0)
         with patch.dict(os.environ, {"TOKENSAFE_VERIFY_DEFAULT": "off"}):
@@ -116,7 +117,8 @@ class TestVerifyDefaultWiring(unittest.TestCase):
             return {"success": True, "applied_count": 1, "applied_files": [], "changed_hunks": 1}
 
         with patch("tokensafe.batch_editor.execute_batch_edits", side_effect=fake_execute), \
-             patch.dict(os.environ, {"TOKENSAFE_VERIFY_DEFAULT": "auto", "TOKENSAFE_VERIFY_TIMEOUT": "120"}):
+             patch.dict(os.environ, {"TOKENSAFE_VERIFY_DEFAULT": "auto", "TOKENSAFE_VERIFY_TIMEOUT": "120",
+                                     "TOKENSAFE_TOOL_TIMEOUT": "130"}):
             mcp._dispatch_tool_call("apply_edits", {"edits": [{"path": "x.py", "hunks": []}]})
         self.assertEqual(calls.get("verify"), "auto")
         self.assertEqual(calls.get("verify_timeout_sec"), 120)

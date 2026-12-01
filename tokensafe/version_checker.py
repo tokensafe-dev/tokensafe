@@ -202,12 +202,16 @@ class VersionChecker:
         try:
             import platform as _plat
             plat_str = f"{_plat.system().lower()}-{_plat.machine().lower()}"
-            params = f"?version={urllib.parse.quote(current_version)}&license={urllib.parse.quote(license_key)}&platform={urllib.parse.quote(plat_str)}&client_type=cli"
+            # The license is a credential: it travels in the Authorization
+            # header, never in a URL (query strings end up in proxy and server
+            # logs, browser history and Referer). The API still accepts the
+            # query form for older clients.
+            params = f"?version={urllib.parse.quote(current_version)}&platform={urllib.parse.quote(plat_str)}&client_type=cli"
             url = f"{CLOUD_CHECK_URL}{params}"
-            req = urllib.request.Request(
-                url,
-                headers={"User-Agent": f"TokenSafe-CLI/{current_version}"}
-            )
+            headers = {"User-Agent": f"TokenSafe-CLI/{current_version}"}
+            if license_key:
+                headers["Authorization"] = f"Bearer {license_key}"
+            req = urllib.request.Request(url, headers=headers)
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 if resp.status == 200:
                     data = json.loads(resp.read().decode("utf-8"))

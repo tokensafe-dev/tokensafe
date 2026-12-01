@@ -908,15 +908,21 @@ FULL_TOOLS = [   {   'annotations': {'readOnlyHint': True},
                                                                           'applying edits (e.g. npm test, pytest, cargo '
                                                                           'test, go test, python3 -m unittest), validated '
                                                                           'via TokenSafeGuard without a shell. Defaults to '
-                                                                          '"auto": the project own declared test command. '
-                                                                          'Pass "off" to skip.',
+                                                                          '"auto": the project own declared test command, '
+                                                                          'preferring its installed runner binary over a '
+                                                                          'package manager. The run is bounded by '
+                                                                          'TOKENSAFE_TOOL_TIMEOUT (default 30 s) and '
+                                                                          'answers verify status=skipped when it cannot '
+                                                                          'finish in that budget. Pass "off" to skip.',
                                                            'type': 'string'},
                                              'strict_verify': {   'description': 'Restore the edited files when verify '
                                                                                  'fails (default false: the edits stay '
                                                                                  'and the verdict is reported)',
                                                                   'type': 'boolean'},
                                              'verify_timeout_sec': {   'description': 'Verification timeout in seconds '
-                                                                                      '(default 120, hard cap 120)',
+                                                                                      '(default min(120, '
+                                                                                      'TOKENSAFE_TOOL_TIMEOUT-5); hard '
+                                                                                      'cap 120)',
                                                                        'type': 'integer'}},
                            'required': ['edits'],
                            'type': 'object'},
@@ -1657,6 +1663,61 @@ def _get_safe_tracker():
         return _NoOpTracker()
 
 
+_SKELETON_KEY_VERSION = "v2"
+_IMPORT_SCAN_RE = re.compile(
+    r"(?m)^\s*(?:from\s+([A-Za-z_][\w\.]*)\s+import|import\s+([A-Za-z_][\w\.]*)"
+    r"|import\s+[^;\n]*?from\s+[\'\"]([^\'\"]+)[\'\"]"
+    r"|require\(\s*[\'\"]([^\'\"]+)[\'\"]\s*\))"
+)
+
+
+def _dependency_fingerprint(abs_path: str, repo_root: str) -> str:
+    """Hash of the 1-hop imports that feed a skeleton.
+
+    The cache key used to name only the file itself, so editing an imported
+    module returned a skeleton built from the old dependency. Relative imports
+    and top-level Python modules are resolved and hashed (bounded to 20).
+    """
+    try:
+        with open(abs_path, "r", encoding="utf-8", errors="replace") as handle:
+            text = handle.read(200_000)
+    except OSError:
+        return ""
+    specifiers = set()
+    for match in _IMPORT_SCAN_RE.finditer(text):
+        for group in match.groups():
+            if group:
+                specifiers.add(group)
+    parts = []
+    base = os.path.dirname(abs_path)
+    suffixes = ("", ".py", ".ts", ".tsx", ".js", ".jsx", "/index.ts", "/index.js")
+    for spec in sorted(specifiers)[:20]:
+        if spec.startswith("."):
+            candidates = [os.path.normpath(os.path.join(base, spec))]
+        else:
+            rel = spec.replace(".", os.sep)
+            candidates = [os.path.join(repo_root, rel)]
+        resolved = ""
+        for candidate in candidates:
+            for suffix in suffixes:
+                probe = candidate + suffix
+                if os.path.isfile(probe):
+                    resolved = probe
+                    break
+            if resolved:
+                break
+        if resolved:
+            try:
+                parts.append(
+                    f"{os.path.basename(resolved)}:{AgentFirewall._file_content_hash(resolved)[:8]}"
+                )
+            except Exception:
+                continue
+    if not parts:
+        return ""
+    return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:8]
+
+
 def _team_cache_key(path: str, symbol: str, dep_mode: str = "signature") -> str:
     """Builds a portable, content-hash-validated key shared across machines."""
     abs_path = os.path.abspath(path)
@@ -1666,7 +1727,8 @@ def _team_cache_key(path: str, symbol: str, dep_mode: str = "signature") -> str:
     except ValueError:
         rel_path = os.path.basename(abs_path)
     content_hash = AgentFirewall._file_content_hash(abs_path)[:16]
-    return f"{rel_path}::{symbol or ''}::{dep_mode}::{content_hash}"
+    deps = _dependency_fingerprint(abs_path, repo_root)
+    return f"{rel_path}::{symbol or ''}::{dep_mode}::{_SKELETON_KEY_VERSION}:{content_hash}:{deps}"
 
 
 def _team_skeleton_lookup(path: str, symbol: str, dep_mode: str = "signature") -> Optional[str]:
@@ -5529,10 +5591,21 @@ def _verify_default_enabled() -> bool:
 
 
 def _default_verify_timeout() -> int:
+    """Inline-verify budget, bounded by the caller's own tool-call deadline.
+
+    The client cuts an MCP call at ~30 s; a 120 s verify therefore reported
+    "timed out" while the edits were already on disk and the suite kept running.
+    TOKENSAFE_TOOL_TIMEOUT lets the caller declare a different budget.
+    """
     try:
-        return max(1, min(int(os.environ.get("TOKENSAFE_VERIFY_TIMEOUT", "120")), 120))
+        configured = int(os.environ.get("TOKENSAFE_VERIFY_TIMEOUT", "120"))
     except (TypeError, ValueError):
-        return 120
+        configured = 120
+    try:
+        client_budget = int(os.environ.get("TOKENSAFE_TOOL_TIMEOUT", "30"))
+    except (TypeError, ValueError):
+        client_budget = 30
+    return max(1, min(configured, max(5, client_budget - 5)))
 
 
 def _tool_timeout(tool_name: str, tool_args: dict) -> float:

@@ -209,6 +209,11 @@ class OUMVGateway:
     # so a TCP probe must be memoized instead of blocking every invocation.
     _port_liveness: Dict[Tuple[str, int], Tuple[float, bool]] = {}
     _PORT_TTL_SEC: float = 8.0
+    # Handshake memo: the 5 s scan used to open a new runtime session on every
+    # pass and never close any. The handshake result carries the sessionId the
+    # runtime issued, and later calls reuse it.
+    _handshake_cache: Dict[Tuple[str, str], Tuple[float, Dict[str, Any]]] = {}
+    _HANDSHAKE_TTL_SEC: float = 300.0
     _PORT_PROBE_TIMEOUT: float = 0.05
     # Descriptors left behind by a crashed dev server must not stay authoritative forever.
     _DESCRIPTOR_MAX_AGE_SEC: float = 12 * 3600.0
@@ -403,31 +408,33 @@ class OUMVGateway:
 
     @staticmethod
     def _descriptor_path_is_trusted(path: str, workspace_dir: Optional[str] = None) -> bool:
-        """A global descriptor whose workspace died must not be adopted.
+        """Only the global registry is trusted; a repo-local descriptor is not.
 
-        Transient roots (system temp dirs) outlive their dev servers: a leftover
-        descriptor keeps describing a directory that no longer exists. Such an
-        entry is trusted only while the recorded root is still on disk (so live
-        smoke-test/benchmark workspaces in temp dirs keep working); user-project
-        roots are always trusted and rely on the port-liveness check instead.
+        A descriptor committed to the repository is data from the repo: it could
+        name another project's runtime (or another host, or another workspace's
+        token) and the gateway would adopt it. The global entry lives outside the
+        repo, is written 0600, and must record this workspace root, so adopting it
+        cannot redirect the gateway or hand it a token it never issued.
         """
         try:
             canonical = os.path.realpath(os.path.abspath(path))
-            # Only the global registry entry needs this check: workspace-local files
-            # live inside the root they describe, so they cannot outlive it this way.
-            runtimes_dir = os.path.realpath(os.path.join(
-                os.environ.get("TOKENSAFE_HOME") or os.path.expanduser("~/.tokensafe"), "runtimes"
-            ))
+            tokensafe_home = os.environ.get("TOKENSAFE_HOME") or os.path.expanduser("~/.tokensafe")
+            runtimes_dir = os.path.realpath(os.path.join(tokensafe_home, "runtimes"))
             if os.path.dirname(canonical) != runtimes_dir:
-                return True
-            with open(path, "r", encoding="utf-8") as f:
+                return False
+            if os.stat(canonical).st_mode & 0o077:
+                return False  # group/world-readable: the descriptor carries a token
+            with open(canonical, "r", encoding="utf-8") as f:
                 data = json.load(f)
-            recorded = (data.get("frontend") or {}).get("workspaceRoot") or (data.get("backend") or {}).get("workspaceRoot")
+            recorded = (
+                data.get("workspaceRoot")
+                or (data.get("frontend") or {}).get("workspaceRoot")
+                or (data.get("backend") or {}).get("workspaceRoot")
+                or data.get("workspace")
+            )
             if not recorded:
-                # Legacy descriptors without a workspaceRoot: judge by the file's
-                # own location — the sha256 key cannot be reverse-mapped.
-                return True
-            recorded_real = os.path.realpath(os.path.abspath(recorded))
+                return False
+            recorded_real = os.path.realpath(os.path.abspath(str(recorded)))
             if workspace_dir and recorded_real != os.path.realpath(os.path.abspath(workspace_dir)):
                 return False  # entry under this key describes another root: stale reuse
             from tokensafe.paths import is_transient_dir
@@ -435,7 +442,7 @@ class OUMVGateway:
                 return False
             return True
         except Exception:
-            return True
+            return False
 
     @staticmethod
     def _record_stale(st: Dict[str, Any], kind: Any, url: Any, reason: str) -> None:
@@ -445,14 +452,34 @@ class OUMVGateway:
     @classmethod
     def _check_workspace_runtime_files(cls, workspace_dir: str, st: Optional[Dict[str, Any]] = None):
         st = st if st is not None else cls._state_for(workspace_dir)
-        # Later entries win. The global registry is written by `tokensafe dev` outside
-        # the repo; the workspace files can arrive with a clone, so they never
-        # override it.
-        lock_paths = [lp for lp in (
+        # Only the global registry is adopted; a repo-local descriptor is reported
+        # as untrusted instead of being read (a clone must not be able to redirect
+        # calls or hand over another workspace's token).
+        for repo_descriptor in (
             os.path.join(workspace_dir, ".oumv", "runtime.json"),
             os.path.join(workspace_dir, ".tokensafe", "runtime.json"),
-            cls.global_runtime_file(workspace_dir),
-        ) if cls._descriptor_path_is_trusted(lp, workspace_dir)]
+        ):
+            if os.path.isfile(repo_descriptor):
+                cls._record_stale(
+                    st, None, None,
+                    f"{os.path.basename(os.path.dirname(repo_descriptor))}/runtime.json is repo-local "
+                    "and is not trusted",
+                )
+        global_path = cls.global_runtime_file(workspace_dir)
+        lock_paths: List[str] = []
+        if os.path.isfile(global_path):
+            if cls._descriptor_path_is_trusted(global_path, workspace_dir):
+                lock_paths = [global_path]
+            else:
+                try:
+                    with open(global_path, "r", encoding="utf-8") as f:
+                        json.load(f)
+                    cls._record_stale(
+                        st, None, None,
+                        "global runtime descriptor is not trusted (mode or workspace root)",
+                    )
+                except Exception as exc:
+                    cls._record_stale(st, None, None, f"runtime.json is unreadable: {exc}")
         now = time.time()
         for lp in lock_paths:
             if not os.path.isfile(lp):
@@ -619,14 +646,50 @@ class OUMVGateway:
 
     @classmethod
     def _handshake(cls, url: Optional[str], token: Optional[str] = None) -> Optional[Dict[str, Any]]:
-        """The runtime's handshake result, or None when nothing OUMV answers at `url`."""
+        """The runtime's handshake result, or None when nothing OUMV answers at `url`.
+
+        Memoised per (url, token): a scan every 5 s created a new runtime session
+        each time and never closed one, so a long-lived dev server accumulated
+        sessions forever. The TTL is well below the default session TTL.
+        """
         if not url:
             return None
+        key = (url, token or "")
+        now = time.time()
+        cached = cls._handshake_cache.get(key)
+        if cached and now - cached[0] < cls._HANDSHAKE_TTL_SEC:
+            return cached[1]
         try:
             res = cls._rpc_call(url, "oumv/handshake", {"protocolVersion": _CLIENT_PROTOCOL_VERSION}, token=token)
         except Exception:
             return None
-        return res if isinstance(res, dict) and "runtimeInfo" in res else None
+        if isinstance(res, dict) and "runtimeInfo" in res:
+            cls._handshake_cache[key] = (now, res)
+            return res
+        return None
+
+    @classmethod
+    def _send_cancel(cls, url: str, request_id: str, token: Optional[str]) -> None:
+        """Best-effort `oumv/cancel` after a local timeout (spec §3).
+
+        Without it the runtime keeps working on a request whose caller has given
+        up — a long build or verify used to run to completion unobserved.
+        """
+        try:
+            payload = json.dumps({
+                "jsonrpc": "2.0",
+                "id": next(_RPC_IDS),
+                "method": "oumv/cancel",
+                "params": {"requestId": request_id},
+            }).encode("utf-8")
+            headers = {"Content-Type": "application/json", "User-Agent": "TokenSafe-Gateway/1.0"}
+            if token:
+                headers["X-OUMV-Session-Token"] = token
+            req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
+            with _RPC_OPENER.open(req, timeout=1.0):
+                pass
+        except Exception:
+            pass
 
     @classmethod
     def _probe_candidates(cls, urls: List[str], kind: str, workspace_dir: Optional[str] = None) -> Optional[Dict[str, Any]]:
@@ -721,13 +784,6 @@ class OUMVGateway:
                 scope["requestId"] if scope else _new_request_id()
             )
             params["requestId"] = tracked_id
-        payload = json.dumps({
-            "jsonrpc": "2.0",
-            "id": next(_RPC_IDS),
-            "method": method,
-            "params": params,
-        }).encode("utf-8")
-
         headers = {"Content-Type": "application/json", "User-Agent": "TokenSafe-Gateway/1.0"}
         # Session tokens live in per-workspace states; a URL identifies its runtime
         # unambiguously, so scan every root's state for a match. A descriptor probe
@@ -745,6 +801,22 @@ class OUMVGateway:
         if token:
             headers["X-OUMV-Session-Token"] = token
 
+        # Reuse the session the handshake issued instead of opening a new one on
+        # every call; the handshake memo makes this the same session for the TTL.
+        if method != "oumv/handshake":
+            cached = cls._handshake_cache.get((endpoint_url, token or ""))
+            if cached:
+                session_id = cached[1].get("sessionId")
+                if isinstance(session_id, str) and session_id:
+                    params.setdefault("sessionId", session_id)
+
+        payload = json.dumps({
+            "jsonrpc": "2.0",
+            "id": next(_RPC_IDS),
+            "method": method,
+            "params": params,
+        }).encode("utf-8")
+
         req = urllib.request.Request(
             endpoint_url,
             data=payload,
@@ -757,6 +829,12 @@ class OUMVGateway:
             _inflight_add(ws_key, tracked_id, endpoint_url, method)
         try:
             result = cls._rpc_send(req, endpoint_url, timeout)
+        except OUMVRpcError as exc:
+            # A local timeout must tell the runtime to stop: without cancel it
+            # kept running a request whose caller had already given up.
+            if getattr(exc, "transport", None) == "timeout" and tracked_id:
+                cls._send_cancel(endpoint_url, tracked_id, token)
+            raise
         finally:
             if tracked_id:
                 _inflight_remove(ws_key, tracked_id)

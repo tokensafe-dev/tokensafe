@@ -112,6 +112,7 @@ class ReadOnlyRuntimeRefusalTest(unittest.TestCase):
             "capabilities": {"observe": {"levels": ["L0"]}, "readOnly": True},
         }
 
+        OUMVGateway._handshake_cache.clear()
         with patch.object(OUMVGateway, "_rpc_call", _rpc_returning(payload)):
             probed = OUMVGateway._probe_candidates([URL], "backend")
 
@@ -125,6 +126,7 @@ class ReadOnlyRuntimeRefusalTest(unittest.TestCase):
             "capabilities": {"observe": {"levels": ["L0"]}, "mutate": {"occ": True}},
         }
 
+        OUMVGateway._handshake_cache.clear()
         with patch.object(OUMVGateway, "_rpc_call", _rpc_returning(payload)):
             probed = OUMVGateway._probe_candidates([URL], "backend")
 

@@ -24,6 +24,10 @@ class TeamCache:
     _cooldown_until: float = 0.0
     _cooldowns: Dict[str, float] = {}
     _cooldown_lock = threading.Lock()
+    # Negative cache: a repeated miss must not re-pay the 1.2 s network budget on
+    # every prompt on the hot path.
+    _miss_cache: Dict[Tuple[str, str, str], float] = {}
+    _MISS_TTL_SEC: float = 60.0
 
     ALLOWED_CACHE_TYPES = frozenset({
         "PROMPT", "PROMPT_TMPL", "SKELETON", "ARCH_INDEX",
@@ -103,6 +107,10 @@ class TeamCache:
             return None
 
         h = cls.hash_key(key_text)
+        miss_key = (norm_type, h, lic_key or "")
+        now = time.time()
+        if cls._miss_cache.get(miss_key, 0.0) > now:
+            return None
         endpoint = f"{cloud_url}/api/team/cache?type={urllib.parse.quote(norm_type)}&hash={h}"
 
         req = urllib.request.Request(
@@ -121,7 +129,11 @@ class TeamCache:
                     val = data.get("value") or data.get("cached_value")
                     cls._clear_cooldown(cloud_url)
                     if data.get("hit") and val:
+                        cls._miss_cache.pop(miss_key, None)
                         return val
+                    if len(cls._miss_cache) > 512:
+                        cls._miss_cache.clear()
+                    cls._miss_cache[miss_key] = now + cls._MISS_TTL_SEC
         except urllib.error.HTTPError as he:
             # Trip circuit breaker on auth rejection or server 5xx outage
             if he.code in (401, 403) or he.code >= 500:
@@ -166,12 +178,14 @@ class TeamCache:
         if len(value) > 262_144:
             return
 
-        safe_value = value
+        # Fail closed: an entry the scrubber could not inspect must never leave
+        # the machine. A redactor bug (or a missing import) used to leave the
+        # raw value in `safe_value` and upload it unscrubbed.
         try:
             from tokensafe.secret_redactor import SecretRedactor
             safe_value, _, _ = SecretRedactor.redact_text(value)
         except Exception:
-            pass
+            return
 
         if len(safe_value) > 262_144:
             return

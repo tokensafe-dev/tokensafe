@@ -57,6 +57,8 @@ _VERIFY_PYTHON_MODULES = frozenset({
     "unittest", "pytest", "py_compile", "compileall", "mypy", "ruff", "flake8", "doctest",
 })
 _VERIFY_JS_PKG_MANAGERS = frozenset({"npm", "pnpm", "yarn"})
+# Project-local runners a verify command may execute directly (node_modules/.bin).
+_VERIFY_LOCAL_RUNNERS = frozenset({"vitest", "jest", "mocha", "ava"})
 _VERIFY_SAFE_SCRIPT_PREFIXES = ("test", "lint", "check", "typecheck", "build")
 _VERIFY_SUBCOMMAND_ALLOWLIST = {
     "go": frozenset({"test", "vet", "build"}),
@@ -153,11 +155,24 @@ def validate_verify_command(
 
     raw_exe = argv[0]
     if "/" in raw_exe or "\\" in raw_exe:
-        return (
-            None,
-            f"Path-qualified executables ('{raw_exe}') are disallowed in apply_edits.verify.",
-            "VERIFY_COMMAND_BLOCKED",
+        # The project's own runner binary is allowed: a store-broken package
+        # manager must not be the only way to run vitest/jest.
+        local_bin = os.path.realpath(os.path.join(base_dir or ".", "node_modules", ".bin"))
+        candidate = os.path.realpath(
+            raw_exe if os.path.isabs(raw_exe) else os.path.join(base_dir or ".", raw_exe)
         )
+        runner = os.path.basename(candidate).lower()
+        if runner.endswith(".exe"):
+            runner = runner[:-4]
+        if os.path.dirname(candidate) != local_bin or runner not in _VERIFY_LOCAL_RUNNERS:
+            return (
+                None,
+                f"Path-qualified executables ('{raw_exe}') are disallowed in apply_edits.verify.",
+                "VERIFY_COMMAND_BLOCKED",
+            )
+        # Validate the runner name, not the path: argv[0] still executes the
+        # project's binary, while the allowlist check sees "vitest".
+        raw_exe = runner
 
     exe = raw_exe.lower()
     if exe.endswith(".exe"):
@@ -798,6 +813,26 @@ def detect_verify_command(base_dir: str, files: Optional[List[str]] = None) -> O
     def has(name: str) -> bool:
         return os.path.exists(os.path.join(base_dir, name))
 
+    # Per-repo override: a project whose suite is expensive (or whose runner needs
+    # flags) names the command once instead of timing out on the default.
+    override = os.path.join(base_dir, ".tokensafe", "verify.json")
+    if os.path.isfile(override):
+        try:
+            import json as _json
+            with open(override, "r", encoding="utf-8") as handle:
+                cfg = _json.load(handle)
+            command = cfg.get("command") if isinstance(cfg, dict) else None
+            if isinstance(command, list):
+                argv = [str(item) for item in command]
+            elif isinstance(command, str) and command.strip():
+                argv = shlex.split(command)
+            else:
+                argv = []
+            if argv:
+                return argv
+        except (OSError, ValueError):
+            pass
+
     if has("go.mod"):
         pkgs: List[str] = []
         for f in files or []:
@@ -811,7 +846,7 @@ def detect_verify_command(base_dir: str, files: Optional[List[str]] = None) -> O
                 pkgs.append(pkg)
         return ["go", "test"] + (pkgs or ["./..."])
     if has("Cargo.toml"):
-        return ["cargo", "test", "--quiet"]
+        return ["cargo", "test", "--quiet"] if shutil.which("cargo") else None
     pkg = os.path.join(base_dir, "package.json")
     if os.path.exists(pkg):
         try:
@@ -819,16 +854,30 @@ def detect_verify_command(base_dir: str, files: Optional[List[str]] = None) -> O
             with open(pkg, "r", encoding="utf-8") as f:
                 scripts = (_json.load(f) or {}).get("scripts") or {}
             if isinstance(scripts, dict) and scripts.get("test"):
-                # Run the project's own script through the package manager that owns
-                # the lockfile: `npm test` on a bun/pnpm/yarn checkout fails before it
-                # ever reaches the test script (and would roll a good edit back).
+                # Prefer the runner binary the project actually installed: a package
+                # manager that cannot start (pnpm with a root-owned store retried
+                # forever) turned every edit into a client-side timeout. Fall back to
+                # the lockfile's manager only when it is on PATH.
+                local_bin = os.path.join(base_dir, "node_modules", ".bin")
+                script = str(scripts.get("test") or "")
+                for runner, argv in (
+                    ("vitest", [os.path.join(local_bin, "vitest"), "run"]),
+                    ("jest", [os.path.join(local_bin, "jest")]),
+                    ("mocha", [os.path.join(local_bin, "mocha")]),
+                ):
+                    if runner in script and os.path.isfile(argv[0]):
+                        return argv
                 if has("bun.lock") or has("bun.lockb"):
-                    return ["bun", "run", "test"]
-                if has("pnpm-lock.yaml"):
-                    return ["pnpm", "test"]
-                if has("yarn.lock"):
-                    return ["yarn", "test"]
-                return ["npm", "test", "--silent"]
+                    managers = ["bun", "run", "test"]
+                elif has("pnpm-lock.yaml"):
+                    managers = ["pnpm", "test"]
+                elif has("yarn.lock"):
+                    managers = ["yarn", "test"]
+                else:
+                    managers = ["npm", "test", "--silent"]
+                if shutil.which(managers[0]):
+                    return managers
+                return None
         except (OSError, ValueError):
             pass
     if not _python_project_declared(base_dir):

@@ -161,7 +161,8 @@ class TestOumvEnforcementAndMonorepo(unittest.TestCase):
             rt = OUMVGateway.global_runtime_file(self.test_dir)
             os.makedirs(os.path.dirname(rt), exist_ok=True)
             with open(rt, "w", encoding="utf-8") as f:
-                json.dump({"frontend": {"name": "react", "url": f"http://127.0.0.1:{port}/__oumv/rpc"}}, f)
+                json.dump({"workspaceRoot": self.test_dir, "frontend": {"name": "react", "url": f"http://127.0.0.1:{port}/__oumv/rpc"}}, f)
+            os.chmod(rt, 0o600)
 
             blocked = TokenSafeGuard.inspect_command(f"curl http://127.0.0.1:{port}/api/users", cwd=self.test_dir)
             self.assertTrue(blocked.blocked)
@@ -204,7 +205,8 @@ class TestOumvEnforcementAndMonorepo(unittest.TestCase):
             rt = OUMVGateway.global_runtime_file(self.test_dir)
             os.makedirs(os.path.dirname(rt), exist_ok=True)
             with open(rt, "w", encoding="utf-8") as f:
-                json.dump({"frontend": {"name": "react", "url": f"http://127.0.0.1:{port}/__oumv/rpc"}}, f)
+                json.dump({"workspaceRoot": self.test_dir, "frontend": {"name": "react", "url": f"http://127.0.0.1:{port}/__oumv/rpc"}}, f)
+            os.chmod(rt, 0o600)
             old = time.time() - (OUMVGateway._DESCRIPTOR_MAX_AGE_SEC + 60)
             os.utime(rt, (old, old))
 
