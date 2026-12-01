@@ -766,13 +766,33 @@ def run_release(target: str, otp: Optional[str] = None, no_bump: bool = False, s
     print("── Phase 3: commit bump, push, tag")
     if subprocess.run(["git", "status", "--porcelain"], cwd=PROJECT_ROOT,
                       capture_output=True, text=True).stdout.strip():
-        # Stage tracked modifications only. `git add -A` used to sweep untracked
-        # foreign state (e.g. a concurrent session's `.claude-flow/` file) into
-        # the release commit; the version bump never creates new files.
-        subprocess.run(["git", "add", "-u"], cwd=PROJECT_ROOT, check=True)
-        subprocess.run(["git", "commit", "-m", f"chore(release): bump version to {next_v}"],
-                       cwd=PROJECT_ROOT, check=True)
-        print("  ✔ bump committed")
+        # Stage only the files the bumper owns. A bare `git add -A`/`-u` sweeps
+        # a concurrent session's untracked or in-flight edits into the release
+        # commit (observed 2026-12-01: `.claude-flow/` and two unrelated modules).
+        version_files = [
+            "package.json", "pyproject.toml", "plugin.json",
+            ".codex-plugin/plugin.json", "kimi.plugin.json",
+            ".claude-plugin/plugin.json", ".claude-plugin/marketplace.json",
+            "src/version_checker.py", "src/mcp_server.py",
+            "src/telemetry_sync.py", "server.json",
+            "src/cloud/config.py", "src/cloud/services.py",
+            "src/cloud/stripe.py", "tests/test_cloud_backend.py",
+        ]
+        staged_paths = [
+            path for path in version_files
+            if os.path.exists(os.path.join(PROJECT_ROOT, path))
+        ]
+        subprocess.run(["git", "add", "--", *staged_paths], cwd=PROJECT_ROOT, check=True)
+        staged = subprocess.run(
+            ["git", "diff", "--cached", "--name-only"],
+            cwd=PROJECT_ROOT, capture_output=True, text=True,
+        ).stdout.strip()
+        if staged:
+            subprocess.run(["git", "commit", "-m", f"chore(release): bump version to {next_v}"],
+                           cwd=PROJECT_ROOT, check=True)
+            print("  ✔ bump committed")
+        else:
+            print("  ℹ no version-owned changes to commit")
     else:
         print("  ℹ nothing to commit (resume run)")
     code, out = _sh(["git", "push", "origin", "main"])

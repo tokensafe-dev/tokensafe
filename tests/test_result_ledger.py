@@ -135,7 +135,10 @@ class TestResultLedger(unittest.TestCase):
         out, stats = fold_tool_results(msgs, record_metrics=False)
         self.assertEqual(stats["folded"], 1)
         tool_msg = [m for m in out if m.get("role") == "tool"][0]
-        self.assertIn("PASS:", tool_msg["content"], "verbose log folds to head/tail summary")
+        # Generic prose must be folded head/tail, never relabelled as test output.
+        self.assertIn("Log line 0", tool_msg["content"])
+        self.assertIn("Log line 159", tool_msg["content"])
+        self.assertNotIn("PASS:", tool_msg["content"])
         self.assertIn(FOLD_MARKER, tool_msg["content"])
 
 
