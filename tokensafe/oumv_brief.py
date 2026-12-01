@@ -41,6 +41,126 @@ def _braced_block(code: str, open_idx: int) -> Optional[str]:
     return None
 
 
+_DESTRUCTURE_LEAD_RE = re.compile(r"^\s*(?:\(\s*|function\s*[\w$]*\s*(?:<[^>]*>)?\s*\(\s*)?$")
+_OPENERS = {"{": "}", "[": "]", "(": ")", "<": ">"}
+_CLOSERS = {v: k for k, v in _OPENERS.items()}
+
+
+def _strip_js_comments(text: str) -> str:
+    """Drops `//` and `/* */` comments; string and template literals are kept."""
+    out: List[str] = []
+    i, n = 0, len(text)
+    quote: Optional[str] = None
+    while i < n:
+        ch = text[i]
+        if quote:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(text[i + 1])
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch in ("'", '"', "`"):
+            quote = ch
+            out.append(ch)
+            i += 1
+            continue
+        if text.startswith("//", i):
+            end = text.find("\n", i)
+            i = n if end == -1 else end
+            continue
+        if text.startswith("/*", i):
+            end = text.find("*/", i + 2)
+            i = n if end == -1 else end + 2
+            out.append(" ")
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _scan_top_level(text: str):
+    """Yields (index, char, depth) outside string literals; `=>` is not a `>`."""
+    depth = 0
+    quote: Optional[str] = None
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if quote:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch in ("'", '"', "`"):
+            quote = ch
+        elif ch in _OPENERS:
+            depth += 1
+        elif ch in _CLOSERS and not (ch == ">" and i > 0 and text[i - 1] == "="):
+            depth = max(0, depth - 1)
+        yield i, ch, depth
+        i += 1
+
+
+def _split_top_level(text: str, sep: str) -> List[str]:
+    """Splits on `sep` outside (), [], {}, <> and string literals."""
+    parts: List[str] = []
+    start = 0
+    for i, ch, depth in _scan_top_level(text):
+        if ch == sep and depth == 0:
+            parts.append(text[start:i])
+            start = i + 1
+    parts.append(text[start:])
+    return parts
+
+
+def _top_level_index(text: str, ch_wanted: str) -> int:
+    for i, ch, depth in _scan_top_level(text):
+        if ch == ch_wanted and depth == 0:
+            if ch_wanted == "=" and (text[i + 1:i + 2] in ("=", ">") or text[i - 1:i] in ("!", "<", ">", "=")):
+                continue
+            return i
+    return -1
+
+
+def _js_braced_block(code: str, open_idx: int) -> Optional[str]:
+    """Like `_braced_block`, but braces inside strings and comments do not count."""
+    depth = 0
+    i, n = open_idx, len(code)
+    quote: Optional[str] = None
+    while i < n:
+        ch = code[i]
+        if quote:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+        elif ch in ("'", '"', "`"):
+            quote = ch
+        elif code.startswith("//", i):
+            end = code.find("\n", i)
+            i = n if end == -1 else end
+            continue
+        elif code.startswith("/*", i):
+            end = code.find("*/", i + 2)
+            i = n if end == -1 else end + 2
+            continue
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return code[open_idx + 1:i]
+        i += 1
+    return None
+
+
 def _parse_members(body: str) -> List[Dict[str, Any]]:
     members: List[Dict[str, Any]] = []
     for raw_line in body.splitlines():
@@ -101,22 +221,30 @@ def _extract_public_props(code: str, component_names: List[str]) -> Optional[Dic
         open_idx = code.find("{", decl.end())
         if open_idx == -1:
             continue
-        body = _braced_block(code, open_idx)
-        if not body or "\n" in body:
+        # The brace must open the first parameter (`Foo({` / `memo(({` /
+        # `memo(function Foo({`), never the function body of `Foo(props) {`.
+        if not _DESTRUCTURE_LEAD_RE.match(_strip_js_comments(code[decl.end():open_idx])):
+            continue
+        body = _js_braced_block(code, open_idx)
+        if not body:
             continue
         members: List[Dict[str, Any]] = []
-        for part in body.split(","):
-            part = part.strip()
+        for part in _split_top_level(_strip_js_comments(body), ","):
+            part = " ".join(part.split())
             if not part or part.startswith("..."):
                 continue
-            raw_name = part.split(":", 1)[0].split("=", 1)[0].strip()
+            colon = _top_level_index(part, ":")
+            equals = _top_level_index(part, "=")
+            cut = min(i for i in (colon, equals, len(part)) if i >= 0)
+            raw_name = part[:cut].strip()
             if not re.match(r"^[A-Za-z_$][\w$]*$", raw_name):
                 continue
-            typed = part.split(":", 1)[1].strip() if ":" in part else ""
-            type_str = typed.split("=", 1)[0].strip() if typed else "unknown"
+            type_str = ""
+            if colon >= 0 and (equals < 0 or colon < equals):
+                type_str = part[colon + 1:equals if equals > colon else len(part)].strip()
             members.append({
                 "name": raw_name,
-                "optional": "=" in part,
+                "optional": equals >= 0,
                 "type": type_str or "unknown",
             })
         if members:

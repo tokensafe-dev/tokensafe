@@ -828,6 +828,26 @@ def _normalize_hunks(edits: List[Any]) -> None:
                     hunk[key] = _normalize_hunk_text(hunk[key])
 
 
+def _lock_targets(edits: Any, cwd: Optional[str]) -> List[str]:
+    """Real paths the batch may write (best-effort; validation decides the rest)."""
+    base_dir = os.path.abspath(cwd or os.getcwd())
+    targets: List[str] = []
+    if not isinstance(edits, list):
+        return targets
+    for item in edits:
+        if not isinstance(item, dict):
+            continue
+        rel_path = str(item.get("path") or "").strip()
+        if not rel_path:
+            continue
+        try:
+            joined = rel_path if os.path.isabs(rel_path) else os.path.join(base_dir, rel_path)
+            targets.append(os.path.realpath(os.path.normpath(joined)))
+        except (OSError, ValueError):
+            continue
+    return targets
+
+
 def execute_batch_edits(
     edits: List[Dict[str, Any]],
     best_effort: bool = False,
@@ -836,6 +856,48 @@ def execute_batch_edits(
     verify_timeout_sec: int = 120,
     strict_verify: bool = False,
     cwd: Optional[str] = None
+) -> Dict[str, Any]:
+    """Applies a batch under TokenSafe's per-file write locks.
+
+    Every target file is locked (``oumv_home.file_write_lock``, in canonical
+    order) from the first read through the last write, so a concurrent
+    ``oumv mutate`` or another ``apply_edits`` cannot land between this call's
+    read and its ``os.replace``. The locks are released before the verify
+    command runs. External editors do not take these advisory locks; the
+    write path re-compares each file with the bytes it read and refuses a
+    file that changed underneath it.
+    """
+    if dry_run:
+        return _execute_batch_edits_impl(edits, best_effort, dry_run, verify, verify_timeout_sec,
+                                         strict_verify, cwd, release_locks=None)
+    from contextlib import ExitStack
+    from tokensafe import oumv_home
+    with ExitStack() as stack:
+        try:
+            stack.enter_context(oumv_home.file_write_locks(_lock_targets(edits, cwd)))
+        except TimeoutError as exc:
+            return {
+                "success": False,
+                "error": str(exc),
+                "applied_count": 0,
+                "applied_files": [],
+                "failed_count": 0,
+                "failed_files": [],
+                "dry_run": dry_run,
+            }
+        return _execute_batch_edits_impl(edits, best_effort, dry_run, verify, verify_timeout_sec,
+                                         strict_verify, cwd, release_locks=stack.close)
+
+
+def _execute_batch_edits_impl(
+    edits: List[Dict[str, Any]],
+    best_effort: bool,
+    dry_run: bool,
+    verify: Optional[str],
+    verify_timeout_sec: int,
+    strict_verify: bool,
+    cwd: Optional[str],
+    release_locks: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """
     Applies multi-file, multi-hunk edits in memory, writes atomically or best-effort,
@@ -957,6 +1019,13 @@ def execute_batch_edits(
             continue
         abs_path = real_target
 
+        # The OUMV policy file is the user's, not the agent's: an agent that could
+        # rewrite it could grant itself every permission it denies.
+        from tokensafe import oumv_home
+        if oumv_home.is_policy_config_path(abs_path):
+            failed_files.append({"path": rel_path, "error": oumv_home.policy_edit_refusal(abs_path)})
+            continue
+
         # File creation vs hunk modification
         create_content = item.get("create")
         overwrite = bool(item.get("overwrite"))
@@ -1068,6 +1137,8 @@ def execute_batch_edits(
             is_create = False
             original_chars = len(current_text)
             original_lines = len(current_text.splitlines())
+        # What was on disk when this call read the file: the write re-checks it.
+        original_text = prior_prepared.get("original_text") if prior_prepared is not None else current_text
 
         file_failed = False
         applied_hunk_count = 0
@@ -1159,6 +1230,7 @@ def execute_batch_edits(
                 "clamped_hunks": prev_clamped_count + clamped_hunk_count,
                 "original_chars": original_chars,
                 "original_lines": original_lines,
+                "original_text": original_text,
             }
 
     if total_payload_chars > MAX_BATCH_CHARS:
@@ -1232,6 +1304,15 @@ def execute_batch_edits(
                         f"File '{p_info['rel_path']}' appeared on disk after validation; "
                         "refusing to overwrite without 'overwrite: true'."
                     )
+                # Final re-check: TokenSafe writers are serialized by the lock, an
+                # external editor is not. Never overwrite bytes this call did not read.
+                snapshot = p_info.get("original_text")
+                if snapshot is not None and orig_bytes is not None and \
+                        orig_bytes.decode("utf-8", errors="replace") != snapshot:
+                    raise RuntimeError(
+                        f"'{p_info['rel_path']}' changed on disk after it was read "
+                        "(another writer); re-read it and retry"
+                    )
                 # Register the restore point before any byte of this file changes.
                 backups.append((abs_p, orig_bytes))
                 os.makedirs(os.path.dirname(abs_p), exist_ok=True)
@@ -1262,6 +1343,10 @@ def execute_batch_edits(
                 "is_create": p_info["is_create"],
                 "dry_run": True
             })
+
+    # Writes are done: the verify command must not hold other writers off.
+    if release_locks is not None:
+        release_locks()
 
     total_changed_hunks = sum(int(p.get("hunk_count") or 0) for p in prepared_files.values())
     result: Dict[str, Any] = {

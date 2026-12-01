@@ -6,6 +6,9 @@ import tempfile
 import time
 import unittest
 
+from unittest.mock import patch
+
+from tokensafe import oumv_home
 from tokensafe.oumv_gateway import OUMVGateway
 
 
@@ -13,7 +16,14 @@ class BackupRetentionTest(unittest.TestCase):
     def setUp(self):
         self.ws = tempfile.mkdtemp(prefix="tokensafe_backups_")
         self.addCleanup(shutil.rmtree, self.ws, ignore_errors=True)
-        self.backups = os.path.join(self.ws, ".tokensafe", "backups")
+        home = tempfile.mkdtemp(prefix="tokensafe_home_")
+        self.addCleanup(shutil.rmtree, home, ignore_errors=True)
+        env = patch.dict(os.environ, {"TOKENSAFE_HOME": home}, clear=False)
+        env.start()
+        self.addCleanup(env.stop)
+        # Backups live outside the repo: TOKENSAFE_HOME/backups/<ws_id>/.
+        self.backups = oumv_home.backup_dir(self.ws)
+        self.assertTrue(self.backups.startswith(os.path.join(home, "backups")))
         os.makedirs(self.backups)
 
     def _write(self, name, *, age_seconds=0):

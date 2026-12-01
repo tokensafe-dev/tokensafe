@@ -20,6 +20,12 @@ class TestOUMVGateway(unittest.TestCase):
 
     def setUp(self):
         self.test_dir = tempfile.mkdtemp()
+        # Backups, locks and policy live under TOKENSAFE_HOME: never the real one.
+        self.home = tempfile.mkdtemp(prefix="ts_oumv_home_")
+        self.addCleanup(shutil.rmtree, self.home, ignore_errors=True)
+        env = patch.dict(os.environ, {"TOKENSAFE_HOME": self.home}, clear=False)
+        env.start()
+        self.addCleanup(env.stop)
         OUMVGateway._workspace_states.clear()
         OUMVGateway._port_liveness.clear()
 
@@ -250,7 +256,9 @@ class TestOUMVGateway(unittest.TestCase):
             self.assertEqual(res["syntaxCheck"]["status"], "passed")
             self.assertEqual(res["syntaxCheck"]["tool"], "python-ast")
             self.assertTrue(res["backupPath"])
-            self.assertIn(".tokensafe", res["backupPath"])
+            # Out of the repo: TOKENSAFE_HOME/backups/<ws_id>/
+            self.assertTrue(res["backupPath"].startswith(os.path.join(self.home, "backups") + os.sep))
+            self.assertFalse(os.path.isdir(os.path.join(self.test_dir, ".tokensafe", "backups")))
             self.assertTrue(res["rollbackHint"])
             # Backup contains the previous content
             with open(res["backupPath"], "r", encoding="utf-8") as f:

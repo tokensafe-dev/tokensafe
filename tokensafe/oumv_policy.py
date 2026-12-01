@@ -22,7 +22,8 @@ signed payload unfiltered.
 from __future__ import annotations
 
 import os
-from typing import Any, Dict, Optional, Tuple
+import secrets
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 PROFILE_READ_ONLY = "read_only"
 PROFILE_FULL = "full"
@@ -104,6 +105,69 @@ def spawn_env(env: Optional[Dict[str, str]] = None) -> Dict[str, str]:
     if app_url:
         base["OUMV_APP_URL"] = app_url
     return base
+
+
+# Session-token inputs each adapter actually reads (verified against the
+# adapters): Python/Go/Node read TOKENSAFE_OUMV_AUTH_TOKEN, the PHP sidecar
+# reads OUMV_TOKEN (or --token), the Java sidecar only takes --token.
+TOKEN_ENV = "TOKENSAFE_OUMV_AUTH_TOKEN"
+PHP_TOKEN_ENV = "OUMV_TOKEN"
+
+
+def _flag_value(argv: Sequence[str], flag: str) -> Optional[str]:
+    for index, arg in enumerate(argv):
+        if arg == flag and index + 1 < len(argv):
+            return argv[index + 1]
+        if arg.startswith(flag + "="):
+            return arg.split("=", 1)[1]
+    return None
+
+
+def with_session_token(
+    env: Dict[str, str],
+    workspaces: Sequence[str],
+    kind: str,
+    argv: Optional[Sequence[str]] = None,
+    tool: Optional[str] = None,
+) -> Tuple[Dict[str, str], List[str]]:
+    """Gives a runtime TokenSafe spawns a session token and tells the gateway.
+
+    A token the user already chose (``--token`` on the command line, or either
+    env var) is kept; otherwise a fresh ``secrets.token_hex(16)`` is generated.
+    It reaches the runtime through the input its adapter reads (both env vars,
+    plus ``--token`` for Java) and is recorded, mode 0600, in
+    ``TOKENSAFE_HOME/tokens/<ws_id>.json`` for every root in ``workspaces`` so
+    the gateway can send it even when the adapter's descriptor omits it.
+    The token is never printed. Returns ``(env, argv)``.
+    """
+    out_env = dict(env)
+    out_argv = list(argv or [])
+    tool_name = os.path.basename(tool or (out_argv[0] if out_argv else "")).lower()
+    php_first = tool_name.startswith("php")
+    candidates = [_flag_value(out_argv, "--token")]
+    env_order = (PHP_TOKEN_ENV, TOKEN_ENV) if php_first else (TOKEN_ENV, PHP_TOKEN_ENV)
+    candidates += [out_env.get(name) for name in env_order]
+    token = next((str(c).strip() for c in candidates if c and str(c).strip()), None) or secrets.token_hex(16)
+    for name in (TOKEN_ENV, PHP_TOKEN_ENV):
+        if not str(out_env.get(name) or "").strip():
+            out_env[name] = token
+    if tool_name == "java" and _flag_value(out_argv, "--token") is None:
+        # The Java sidecar reads no token env; an argv flag is its only input.
+        out_argv += ["--token", token]
+    from tokensafe import oumv_home
+    seen = set()
+    for root in workspaces:
+        if not root:
+            continue
+        key = os.path.realpath(os.path.abspath(root))
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            oumv_home.record_session_token(key, kind, token)
+        except OSError:
+            pass  # the runtime still starts token-protected; discovery may not authenticate
+    return out_env, out_argv
 
 
 def deny_text(target: str) -> str:

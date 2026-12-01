@@ -1001,13 +1001,24 @@ def main(argv: Optional[List[str]] = None):
         if not resolved:
             print(f"tokensafe run-backend: `{tool}` not found on PATH")
             return
+        # Every runtime TokenSafe launches is token-protected: a fresh token (or
+        # the user's own) goes to the adapter and to the gateway's token file.
+        token_roots = [os.getcwd()]
+        root_flag = oumv_policy._flag_value(argv_rest, "--root")
+        if root_flag:
+            token_roots.append(os.path.abspath(root_flag))
         if os.path.basename(tool) in ("java", "php", "node", "npm", "npx"):
             print(f"⚡ Launching {os.path.basename(tool)} with the Sextant runtime")
             # Go/Node/.NET and the PHP sidecar read the env; Java takes the CLI
             # flag, which `sidecar_run_command` already appends.
-            os.execvpe(resolved, argv_rest, oumv_policy.spawn_env())
+            env, argv_rest = oumv_policy.with_session_token(
+                oumv_policy.spawn_env(), token_roots, "backend", argv=argv_rest, tool=tool
+            )
+            os.execvpe(resolved, argv_rest, env)
         ensure_python_autoload()
-        env = backend_env()
+        env, argv_rest = oumv_policy.with_session_token(
+            backend_env(), token_roots, "backend", argv=argv_rest, tool=tool
+        )
         os.execvpe(resolved, argv_rest, env)
 
     elif command in ("inject", "wire"):
@@ -1271,6 +1282,7 @@ def main(argv: Optional[List[str]] = None):
                 sys.exit(2)
         # In a monorepo the frontend is a nested package: run the server there,
         # not at the root that has no index.html.
+        dev_root_arg = target_dir
         frontend_root = frontend.get("root")
         if frontend_root and frontend_root != ".":
             nested_dir = os.path.abspath(os.path.join(target_dir, frontend_root))
@@ -1282,8 +1294,12 @@ def main(argv: Optional[List[str]] = None):
         )
         print(f"⚡ Launching Zero-Footprint Vite OUMV server ({source})...")
         # The Vite bridge is a process-start profile: a free license must never
-        # advertise write methods the engine would refuse anyway.
-        proc = subprocess.run(cmd, cwd=target_dir, env=oumv_policy.spawn_env())
+        # advertise write methods the engine would refuse anyway. The session
+        # token is recorded for both the repo root and the nested frontend root.
+        dev_env, _ = oumv_policy.with_session_token(
+            oumv_policy.spawn_env(), [dev_root_arg, target_dir], "frontend"
+        )
+        proc = subprocess.run(cmd, cwd=target_dir, env=dev_env)
         sys.exit(proc.returncode)
 
     elif command in ("dict", "i18n"):

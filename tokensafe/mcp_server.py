@@ -715,6 +715,7 @@ FULL_TOOLS = [   {   'annotations': {'readOnlyHint': True},
                                                                           "/api/products'), or DOM element "
                                                                           "('#submit-btn')",
                                                            'type': 'string'},
+                                             'requestId': {'type': 'string', 'description': 'Optional OUMV requestId (cancellable; echoed by live results)'},
                                              'workspace_dir': {'type': 'string'}},
                            'type': 'object'},
         'name': 'oumv_observe'},
@@ -736,6 +737,7 @@ FULL_TOOLS = [   {   'annotations': {'readOnlyHint': True},
                                              'target': {   'description': 'Target component ID, state key, endpoint, '
                                                                           'or UI element',
                                                            'type': 'string'},
+                                             'requestId': {'type': 'string', 'description': 'Optional OUMV requestId (cancellable; echoed by live results)'},
                                              'workspace_dir': {'type': 'string'}},
                            'type': 'object'},
         'name': 'oumv_understand'},
@@ -756,6 +758,7 @@ FULL_TOOLS = [   {   'annotations': {'readOnlyHint': True},
                                                             'enum': ['frontend', 'backend', 'auto'],
                                                             'type': 'string'},
                                              'symbol': {'description': 'Target symbol to edit', 'type': 'string'},
+                                             'requestId': {'type': 'string', 'description': 'Optional OUMV requestId (cancellable; echoed by live results)'},
                                              'workspace_dir': {'type': 'string'}},
                            'required': ['path'],
                            'type': 'object'},
@@ -788,6 +791,7 @@ FULL_TOOLS = [   {   'annotations': {'readOnlyHint': True},
                                              'target': {   'description': "Action target (component ID, e.g. 'cart', "
                                                                           "or 'POST /api/v1/orders' or '#submit-btn')",
                                                            'type': 'string'},
+                                             'requestId': {'type': 'string', 'description': 'Optional OUMV requestId (cancellable; echoed by live results)'},
                                              'workspace_dir': {'type': 'string'}},
                            'required': ['target'],
                            'type': 'object'},
@@ -1187,7 +1191,12 @@ TOOLS = [{'name': 'smart_read_file',
                                                             "expectedVersion and symbol for the offline static "
                                                             'checks'},
                                  'requestId': {'type': 'string',
-                                               'description': 'cancel: the requestId echoed by the target call'},
+                                               'description': 'observe/understand/mutate/verify/preview/build: '
+                                                              'optional caller-chosen id sent to the runtime '
+                                                              '(a uuid is generated otherwise; live results echo '
+                                                              'it as requestId). cancel: the id to cancel; or '
+                                                              "pass target='last' for the most recent in-flight "
+                                                              'request'},
                                  'workspace_dir': {'type': 'string',
                                                    'description': 'Target repo root; for '
                                                                   'status/observe/understand/verify/graph/index/preview/build/cancel '
@@ -1482,6 +1491,13 @@ def _shared_batch_root(paths: List[str], real_cwd: str) -> Optional[str]:
     if not os.path.isdir(shared) or _swallows_cwd(shared) or is_plugin_or_system_dir(shared):
         return None
     return shared
+
+
+def _oumv_request_id(args: dict) -> Optional[str]:
+    """Caller-supplied OUMV requestId (spec §2.1), or None to have one generated."""
+    raw = args.get("requestId") if isinstance(args, dict) else None
+    value = str(raw or "").strip()
+    return value[:128] or None
 
 
 def _oumv_workspace_arg(args: dict, allow_path: bool = False) -> Tuple[Optional[str], Optional[str]]:
@@ -4649,7 +4665,8 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
             ws, ws_err = _oumv_workspace_arg(args)
             if ws_err:
                 return _fallback_error("oumv_observe", ws_err)
-            res = OUMVGateway.observe(level=lvl, target=tgt, runtime=rt, workspace_dir=ws, path=raw_path)
+            res = OUMVGateway.observe(level=lvl, target=tgt, runtime=rt, workspace_dir=ws, path=raw_path,
+                                     request_id=_oumv_request_id(args))
             try:
                 _observe_seed_read_cache(res, lvl, tgt, raw_path, ws)
             except Exception:
@@ -4686,7 +4703,8 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
             ws, ws_err = _oumv_workspace_arg(args)
             if ws_err:
                 return _fallback_error("oumv_understand", ws_err)
-            res = OUMVGateway.understand(query=qry, target=tgt, runtime=rt, workspace_dir=ws, path=raw_path)
+            res = OUMVGateway.understand(query=qry, target=tgt, runtime=rt, workspace_dir=ws, path=raw_path,
+                                        request_id=_oumv_request_id(args))
             return {"content": [{"type": "text", "text": json.dumps(res, indent=2, ensure_ascii=False)}]}
         except Exception as e:
             return _fallback_error("oumv_understand", f"failed to query OUMV understanding: {e}")
@@ -4702,7 +4720,8 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
             ws, ws_err = _oumv_workspace_arg(args)
             if ws_err:
                 return _fallback_error("oumv_mutate", ws_err)
-            res = OUMVGateway.mutate(path=p, symbol=sym, replacement=rep, expected_version=ev, runtime=rt, workspace_dir=ws)
+            res = OUMVGateway.mutate(path=p, symbol=sym, replacement=rep, expected_version=ev, runtime=rt,
+                                    workspace_dir=ws, request_id=_oumv_request_id(args))
             return {"content": [{"type": "text", "text": json.dumps(res, indent=2, ensure_ascii=False)}]}
         except Exception as e:
             return _fallback_error("oumv_mutate", f"failed to apply OUMV mutation: {e}")
@@ -4718,7 +4737,8 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
             if ws_err:
                 return _fallback_error("oumv_verify", ws_err)
             sandbox = args.get("sandbox") if isinstance(args.get("sandbox"), dict) else None
-            res = OUMVGateway.verify(target=tgt, action=act, payload=payload, runtime=rt, workspace_dir=ws, sandbox=sandbox)
+            res = OUMVGateway.verify(target=tgt, action=act, payload=payload, runtime=rt, workspace_dir=ws,
+                                    sandbox=sandbox, request_id=_oumv_request_id(args))
             return {"content": [{"type": "text", "text": json.dumps(res, indent=2, ensure_ascii=False)}]}
         except Exception as e:
             return _fallback_error(
@@ -4775,7 +4795,8 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
             if not p:
                 return _fallback_error("oumv_preview", "missing required 'path'")
             res = OUMVGateway.preview(path=p, symbol=sym, replacement=rep, expected_version=ev,
-                                      batch=batch, runtime=rt, workspace_dir=ws)
+                                      batch=batch, runtime=rt, workspace_dir=ws,
+                                      request_id=_oumv_request_id(args))
             return {"content": [{"type": "text", "text": json.dumps(res, indent=2, ensure_ascii=False)}]}
         except Exception as e:
             return _fallback_error("oumv_preview", f"failed to preview OUMV mutation: {e}")
@@ -4790,7 +4811,8 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
             ws, ws_err = _oumv_workspace_arg(args)
             if ws_err:
                 return _fallback_error("oumv_build", ws_err)
-            res = OUMVGateway.build(command=cmd, target=tgt, timeout_ms=tms, runtime=rt, workspace_dir=ws)
+            res = OUMVGateway.build(command=cmd, target=tgt, timeout_ms=tms, runtime=rt, workspace_dir=ws,
+                                   request_id=_oumv_request_id(args))
             return {"content": [{"type": "text", "text": json.dumps(res, indent=2, ensure_ascii=False)}]}
         except Exception as e:
             return _fallback_error("oumv_build", f"failed to run OUMV build: {e}")

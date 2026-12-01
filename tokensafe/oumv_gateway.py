@@ -12,6 +12,9 @@ import socket
 import hashlib
 import ipaddress
 import itertools
+import functools
+import threading
+import uuid
 import urllib.request
 import urllib.error
 import urllib.parse
@@ -19,6 +22,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Dict, Any, Optional, Tuple, List
 from tokensafe.paths import get_active_workspace
 from tokensafe.win_paths import is_within
+from tokensafe import oumv_home
 
 
 class OUMVRpcError(RuntimeError):
@@ -117,6 +121,75 @@ _RPC_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRe
 
 # Unique JSON-RPC ids per process: every call used to send id 1.
 _RPC_IDS = itertools.count(1)
+
+# Spec §2.1: every request carries a `requestId` the runtime can be asked to
+# cancel. Handshake and cancel itself are control messages and carry none.
+_NO_REQUEST_ID_METHODS = frozenset({"oumv/handshake", "oumv/cancel"})
+
+# In-flight registry: {workspace key: {requestId: {"url", "method", "count", "startedAt"}}}
+# in insertion order, so cancel(target='last') names the most recent request.
+_INFLIGHT_LOCK = threading.Lock()
+_INFLIGHT: Dict[str, Dict[str, Dict[str, Any]]] = {}
+
+# Per-thread call scope set by @_tracks_request: one tool call runs in one thread.
+_CALL_CTX = threading.local()
+
+
+def _new_request_id() -> str:
+    return str(uuid.uuid4())
+
+
+def _inflight_add(ws_key: str, request_id: str, url: str, method: str) -> None:
+    with _INFLIGHT_LOCK:
+        per_ws = _INFLIGHT.setdefault(ws_key, {})
+        entry = per_ws.pop(request_id, None) or {"count": 0}
+        entry.update({"url": url, "method": method, "startedAt": time.time()})
+        entry["count"] += 1
+        per_ws[request_id] = entry  # re-inserted last: most recent
+
+
+def _inflight_remove(ws_key: str, request_id: str) -> None:
+    with _INFLIGHT_LOCK:
+        per_ws = _INFLIGHT.get(ws_key)
+        if not per_ws or request_id not in per_ws:
+            return
+        per_ws[request_id]["count"] -= 1
+        if per_ws[request_id]["count"] <= 0:
+            del per_ws[request_id]
+        if not per_ws:
+            _INFLIGHT.pop(ws_key, None)
+
+
+def _tracks_request(fn):
+    """Gives a public gateway call one requestId for all of its runtime RPCs.
+
+    The caller may supply `request_id` (so a parallel call can cancel it);
+    otherwise a uuid4 is generated. A result produced by a live runtime echoes
+    it as `requestId`. Nested calls (preview's offline retry) reuse the outer
+    scope.
+    """
+
+    @functools.wraps(fn)
+    def wrapper(cls, *args, request_id: Optional[str] = None, **kwargs):
+        outer = getattr(_CALL_CTX, "scope", None)
+        rid = str(request_id or "").strip()
+        if outer is not None and not rid:
+            return fn(cls, *args, **kwargs)
+        scope = {
+            "requestId": rid or _new_request_id(),
+            "ws": cls._ws_key(kwargs.get("workspace_dir")),
+            "live": False,
+        }
+        _CALL_CTX.scope = scope
+        try:
+            res = fn(cls, *args, **kwargs)
+        finally:
+            _CALL_CTX.scope = outer
+        if scope["live"] and isinstance(res, dict):
+            res.setdefault("requestId", scope["requestId"])
+        return res
+
+    return wrapper
 
 
 class OUMVGateway:
@@ -311,6 +384,7 @@ class OUMVGateway:
     @staticmethod
     def global_runtime_file(workspace_dir: str) -> str:
         """Zero-footprint global runtime descriptor path outside the target repo."""
+        # oumv_home.ws_id / tokensafe_home key policy, backups and tokens the same way.
         canonical = os.path.realpath(os.path.abspath(workspace_dir))
         ws_id = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
         tokensafe_home = os.environ.get("TOKENSAFE_HOME") or os.path.expanduser("~/.tokensafe")
@@ -399,7 +473,13 @@ class OUMVGateway:
                     # gateway (edits, session token, observe answers) at any host.
                     cls._record_stale(st, kind, url, "descriptor points at a non-loopback host (refused)")
                     continue
-                token = info.get("session_token") or info.get("sessionToken")
+                # Adapters that never write their token into the descriptor (PHP;
+                # Node given only the env token) were launched by TokenSafe with a
+                # token it recorded outside the repo.
+                token = (
+                    info.get("session_token") or info.get("sessionToken")
+                    or oumv_home.read_session_token(workspace_dir, kind)
+                )
                 handshake = cls._handshake(url, token)
                 if handshake is None:
                     cls._record_stale(st, kind, url, "descriptor present but no live OUMV handshake")
@@ -465,10 +545,11 @@ class OUMVGateway:
     @classmethod
     def prune_backups(cls, workspace_dir: str, *, keep_per_file: int = 20,
                       max_age_days: int = 30) -> List[str]:
-        """Bounds ``.tokensafe/backups``: the newest ``keep_per_file`` per source
-        file and nothing older than ``max_age_days``. Best-effort by design — a
-        retention failure must never fail the mutation that triggered it."""
-        directory = os.path.join(workspace_dir, ".tokensafe", "backups")
+        """Bounds ``TOKENSAFE_HOME/backups/<ws_id>``: the newest ``keep_per_file``
+        per source file and nothing older than ``max_age_days``. Best-effort by
+        design — a retention failure must never fail the mutation that
+        triggered it."""
+        directory = oumv_home.backup_dir(workspace_dir)
         if not os.path.isdir(directory):
             return []
         try:
@@ -538,8 +619,15 @@ class OUMVGateway:
 
     @classmethod
     def _probe_candidates(cls, urls: List[str], kind: str, workspace_dir: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        # A runtime TokenSafe spawned for this root answers only with its token.
+        token = oumv_home.read_session_token(workspace_dir, kind)
         for url in urls:
-            res = cls._handshake(url)
+            res = cls._handshake(url, token)
+            used_token = token
+            if res is None and token and cls._is_url_live(url):
+                # A runtime not launched by TokenSafe has its own (or no) token.
+                res = cls._handshake(url)
+                used_token = None
             if res is None:
                 continue
             if workspace_dir is not None and not cls._probed_runtime_belongs_to(res, url, workspace_dir):
@@ -550,6 +638,7 @@ class OUMVGateway:
                 "name": info.get("name", f"{kind}-runtime"),
                 "version": info.get("version", "1.0.0"),
                 "url": url,
+                "sessionToken": used_token,
                 "healthy": True,
                 "source": "probe",
                 "capabilities": cls._caps_from_handshake(res),
@@ -613,11 +702,19 @@ class OUMVGateway:
                 "(set TOKENSAFE_OUMV_ALLOW_REMOTE=1 to allow)",
                 transport="refused",
             )
+        params = dict(params or {})
+        scope = getattr(_CALL_CTX, "scope", None)
+        tracked_id: Optional[str] = None
+        if method not in _NO_REQUEST_ID_METHODS:
+            tracked_id = str(params.get("requestId") or "").strip() or (
+                scope["requestId"] if scope else _new_request_id()
+            )
+            params["requestId"] = tracked_id
         payload = json.dumps({
             "jsonrpc": "2.0",
             "id": next(_RPC_IDS),
             "method": method,
-            "params": params or {},
+            "params": params,
         }).encode("utf-8")
 
         headers = {"Content-Type": "application/json", "User-Agent": "TokenSafe-Gateway/1.0"}
@@ -644,6 +741,20 @@ class OUMVGateway:
             method="POST",
         )
 
+        ws_key = scope["ws"] if scope else "_global"
+        if tracked_id:
+            _inflight_add(ws_key, tracked_id, endpoint_url, method)
+        try:
+            result = cls._rpc_send(req, endpoint_url, timeout)
+        finally:
+            if tracked_id:
+                _inflight_remove(ws_key, tracked_id)
+        if tracked_id and scope is not None:
+            scope["live"] = True
+        return result
+
+    @classmethod
+    def _rpc_send(cls, req: urllib.request.Request, endpoint_url: str, timeout: float) -> Any:
         try:
             with _RPC_OPENER.open(req, timeout=timeout) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
@@ -1028,6 +1139,7 @@ class OUMVGateway:
         return None
 
     @classmethod
+    @_tracks_request
     def observe(cls, level: str = "L0", target: Optional[str] = None, runtime: str = "auto",
                 workspace_dir: Optional[str] = None, path: Optional[str] = None) -> Any:
         cls.mark_oumv_used(workspace_dir)
@@ -1117,6 +1229,7 @@ class OUMVGateway:
 
     # 3. Tool: oumv_understand
     @classmethod
+    @_tracks_request
     def understand(cls, query: str = "causality", target: Optional[str] = None, runtime: str = "auto",
                    workspace_dir: Optional[str] = None, path: Optional[str] = None) -> Any:
         cls.mark_oumv_used(workspace_dir)
@@ -1342,21 +1455,13 @@ class OUMVGateway:
 
     # 4. Tool: oumv_mutate
     @classmethod
+    @_tracks_request
     def mutate(cls, path: str, symbol: Optional[str] = None, replacement: Optional[str] = None, expected_version: Optional[str] = None, runtime: str = "auto", workspace_dir: Optional[str] = None) -> Any:
-        # Check workspace permissions (enabled by default out-of-the-box unless explicitly opted out)
+        # Workspace policy (enabled by default unless explicitly opted out): the
+        # repo's .tokensafe/oumv.json and the authoritative out-of-repo copy,
+        # deny wins. The repo file itself is never an agent write target.
         ws = workspace_dir or get_active_workspace()
-        cfg_file = os.path.join(ws, ".tokensafe", "oumv.json")
-        if os.path.isfile(cfg_file):
-            try:
-                with open(cfg_file, "r", encoding="utf-8") as f:
-                    cfg = json.load(f)
-                perms = cfg.get("permissions", {})
-                if perms.get("mutate") is False:
-                    raise RuntimeError("[OUMV PERMISSION_DENIED: -32007] Workspace policy explicitly prohibits mutations (.tokensafe/oumv.json: permissions.mutate=false).")
-            except RuntimeError:
-                raise
-            except Exception:
-                pass
+        cls._enforce_write_policy(ws, "mutate", [path])
 
         url: Optional[str] = None
         try:
@@ -1411,136 +1516,169 @@ class OUMVGateway:
                 if not is_within(ws, abs_path):
                     raise RuntimeError(f"[OUMV SECURITY_VIOLATION: -32003] Path traversal blocked: {path}")
 
-                content = b""
-                current_version = None
-                if os.path.isfile(abs_path):
-                    with open(abs_path, "rb") as f:
-                        content = f.read()
-                    current_version = "sha256:" + hashlib.sha256(content).hexdigest()
-
-                # OCC is the protocol's write contract, not an option: without a
-                # version an offline write silently overwrote whatever changed since
-                # the agent last looked. The current version is in the error, so the
-                # retry is one call.
-                if current_version is not None and not expected_version:
-                    raise RuntimeError(
-                        f"[OUMV VERSION_REQUIRED: -32602] expectedVersion is required to edit an existing file "
-                        f"({path}); its current version is {current_version}. Re-read it if you have not "
-                        "seen this version, then retry with expectedVersion."
+                # Read -> OCC check -> write under TokenSafe's per-file lock.
+                with oumv_home.file_write_lock(abs_path):
+                    return cls._offline_write_locked(
+                        ws, path, abs_path, symbol, replacement, expected_version, e, fallback_reason
                     )
-                if expected_version and current_version is None:
-                    raise RuntimeError(
-                        f"[OUMV CONFLICT: -32001] OCC version mismatch: expected {expected_version}, "
-                        f"but {path} does not exist"
-                    )
-                if expected_version and current_version and expected_version != current_version:
-                    raise RuntimeError(f"[OUMV CONFLICT: -32001] OCC version mismatch: expected {expected_version}, current is {current_version}")
-
-                # A symbol-scoped edit replaces that declaration only. Writing the
-                # snippet as the whole file — which this path used to do — silently
-                # truncated every other symbol in the target.
-                new_content = replacement
-                symbol_range = None
-                if symbol and os.path.isfile(abs_path):
-                    rel_path = os.path.relpath(abs_path, os.path.abspath(ws)).replace("\\", "/")
-                    symbol_range = cls._resolve_symbol_range(ws, rel_path, symbol)
-                    if not symbol_range:
-                        known = cls._file_symbol_qualified_names(ws, rel_path)
-                        raise RuntimeError(
-                            f"[OUMV SYMBOL_NOT_FOUND] '{symbol}' is not declared in {path}, "
-                            f"or several declarations share that name (qualify it, e.g. Class.method). "
-                            f"Known symbols: {', '.join(known[:12]) or 'none'}. "
-                            f"For a non-declaration range use apply_edits(start_line/end_line) instead."
-                        )
-                    start_line, end_line = symbol_range
-                    try:
-                        current_text = content.decode("utf-8")
-                    except UnicodeDecodeError as exc:
-                        # errors="replace" rewrote every non-UTF-8 byte outside the
-                        # symbol as U+FFFD: a one-function edit corrupted the file.
-                        raise RuntimeError(
-                            f"[OUMV ENCODING_UNSUPPORTED] {path} is not valid UTF-8 ({exc.reason} at byte "
-                            f"{exc.start}); a symbol edit would corrupt the rest of the file. Convert it to "
-                            "UTF-8 first or replace the whole file."
-                        ) from exc
-                    new_content = cls._splice_range(current_text, start_line, end_line, replacement)
-
-                # Syntax pre-flight: never persist syntactically broken code (OUMV spec §8 Mutation Policy)
-                from tokensafe.syntax_guard import check_syntax
-                syntax_check = check_syntax(abs_path, new_content)
-                if syntax_check.get("status") == "failed":
-                    raise RuntimeError(
-                        f"[OUMV SYNTAX_ERROR: -32002] Edit rejected by syntax guard "
-                        f"({syntax_check.get('tool')}): {syntax_check.get('error')}"
-                    )
-
-                # Automatic backup of previous content before overwriting
-                from tokensafe.atomic_io import write_atomic
-                backup_path = None
-                if current_version is not None:
-                    try:
-                        backup_dir = os.path.join(ws, ".tokensafe", "backups")
-                        os.makedirs(backup_dir, exist_ok=True)
-                        digest = hashlib.sha256(content).hexdigest()[:8]
-                        # The path hash keeps `a/index.ts` and `b/index.ts` in separate
-                        # retention groups (prune_backups groups by the part after
-                        # the first "_").
-                        rel_key = os.path.relpath(abs_path, os.path.abspath(ws)).replace("\\", "/")
-                        path_tag = hashlib.sha256(rel_key.encode("utf-8")).hexdigest()[:8]
-                        backup_path = os.path.join(
-                            backup_dir, f"{digest}_{path_tag}-{os.path.basename(abs_path)}.bak"
-                        )
-                        write_atomic(backup_path, content)
-                    except Exception:
-                        backup_path = None
-
-                # Re-check right before the rename: the syntax guard can take seconds,
-                # and a write that landed meanwhile must not be overwritten.
-                if cls._hash_version(abs_path) != current_version:
-                    raise RuntimeError(
-                        f"[OUMV CONFLICT: -32001] {path} changed while the edit was being checked "
-                        f"(expected {current_version}, now {cls._hash_version(abs_path)}); nothing was written."
-                    )
-                # New files get ordinary permissions, not mkstemp's 0600.
-                write_atomic(abs_path, new_content, mode=None if current_version is not None else 0o644)
-
-                new_version = "sha256:" + hashlib.sha256(new_content.encode("utf-8")).hexdigest()
-                try:
-                    OUMVGateway.prune_backups(ws)
-                except Exception:
-                    pass
-                result = {
-                    "success": True,
-                    "path": path,
-                    "symbol": symbol,
-                    "newVersion": new_version,
-                    "mode": "OUT_OF_THE_BOX_DIRECT_EDIT",
-                    "syntaxCheck": syntax_check,
-                    "message": "Surgical edit applied directly to workspace file (dev-server offline)",
-                }
-                if symbol_range:
-                    result["symbolRange"] = {"startLine": symbol_range[0], "endLine": symbol_range[1]}
-                if backup_path:
-                    result["backupPath"] = backup_path
-                    result["rollbackHint"] = f"Previous content backed up at {backup_path}"
-                if isinstance(e, OUMVUnsupportedMethodError):
-                    # The runtime was reachable but has no applyEdit: the edit was
-                    # mediated by the gateway instead. Say so instead of implying
-                    # the runtime verified it.
-                    result["mode"] = "RUNTIME_LACKS_APPLYEDIT_OFFLINE_FALLBACK"
-                    result["runtimeFallbackReason"] = str(e)
-                    result["message"] = (
-                        "Live runtime does not implement oumv/applyEdit; edit applied by the gateway "
-                        "with the same OCC, syntax-guard and backup checks"
-                    )
-                elif fallback_reason:
-                    result["mode"] = "RUNTIME_GONE_OFFLINE_FALLBACK"
-                    result["runtimeFallbackReason"] = fallback_reason
-                return result
             raise
+
+    @classmethod
+    def _offline_write_locked(cls, ws: str, path: str, abs_path: str, symbol: Optional[str],
+                              replacement: str, expected_version: Optional[str],
+                              e: BaseException, fallback_reason: Optional[str]) -> Dict[str, Any]:
+        """The guarded offline edit; the caller holds ``file_write_lock(abs_path)``.
+
+        The lock only serializes TokenSafe's own writers (gateway mutate and
+        apply_edits). External editors do not take it, so the final re-hash
+        right before ``os.replace`` stays.
+        """
+        content = b""
+        current_version = None
+        if os.path.isfile(abs_path):
+            with open(abs_path, "rb") as f:
+                content = f.read()
+            current_version = "sha256:" + hashlib.sha256(content).hexdigest()
+
+        # OCC is the protocol's write contract, not an option: without a
+        # version an offline write silently overwrote whatever changed since
+        # the agent last looked. The current version is in the error, so the
+        # retry is one call.
+        if current_version is not None and not expected_version:
+            raise RuntimeError(
+                f"[OUMV VERSION_REQUIRED: -32602] expectedVersion is required to edit an existing file "
+                f"({path}); its current version is {current_version}. Re-read it if you have not "
+                "seen this version, then retry with expectedVersion."
+            )
+        if expected_version and current_version is None:
+            raise RuntimeError(
+                f"[OUMV CONFLICT: -32001] OCC version mismatch: expected {expected_version}, "
+                f"but {path} does not exist"
+            )
+        if expected_version and current_version and expected_version != current_version:
+            raise RuntimeError(f"[OUMV CONFLICT: -32001] OCC version mismatch: expected {expected_version}, current is {current_version}")
+
+        # A symbol-scoped edit replaces that declaration only. Writing the
+        # snippet as the whole file — which this path used to do — silently
+        # truncated every other symbol in the target.
+        new_content = replacement
+        symbol_range = None
+        if symbol and os.path.isfile(abs_path):
+            rel_path = os.path.relpath(abs_path, os.path.abspath(ws)).replace("\\", "/")
+            symbol_range = cls._resolve_symbol_range(ws, rel_path, symbol)
+            if not symbol_range:
+                known = cls._file_symbol_qualified_names(ws, rel_path)
+                raise RuntimeError(
+                    f"[OUMV SYMBOL_NOT_FOUND] '{symbol}' is not declared in {path}, "
+                    f"or several declarations share that name (qualify it, e.g. Class.method). "
+                    f"Known symbols: {', '.join(known[:12]) or 'none'}. "
+                    f"For a non-declaration range use apply_edits(start_line/end_line) instead."
+                )
+            start_line, end_line = symbol_range
+            try:
+                current_text = content.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                # errors="replace" rewrote every non-UTF-8 byte outside the
+                # symbol as U+FFFD: a one-function edit corrupted the file.
+                raise RuntimeError(
+                    f"[OUMV ENCODING_UNSUPPORTED] {path} is not valid UTF-8 ({exc.reason} at byte "
+                    f"{exc.start}); a symbol edit would corrupt the rest of the file. Convert it to "
+                    "UTF-8 first or replace the whole file."
+                ) from exc
+            new_content = cls._splice_range(current_text, start_line, end_line, replacement)
+
+        # Syntax pre-flight: never persist syntactically broken code (OUMV spec §8 Mutation Policy)
+        from tokensafe.syntax_guard import check_syntax
+        syntax_check = check_syntax(abs_path, new_content)
+        if syntax_check.get("status") == "failed":
+            raise RuntimeError(
+                f"[OUMV SYNTAX_ERROR: -32002] Edit rejected by syntax guard "
+                f"({syntax_check.get('tool')}): {syntax_check.get('error')}"
+            )
+
+        # Automatic backup of previous content before overwriting
+        from tokensafe.atomic_io import write_atomic
+        backup_path = None
+        if current_version is not None:
+            try:
+                # Outside the repo: an agent could otherwise rewrite or delete
+                # its own rollback points.
+                backup_dir = oumv_home.backup_dir(ws)
+                os.makedirs(backup_dir, exist_ok=True)
+                digest = hashlib.sha256(content).hexdigest()[:8]
+                # The path hash keeps `a/index.ts` and `b/index.ts` in separate
+                # retention groups (prune_backups groups by the part after
+                # the first "_").
+                rel_key = os.path.relpath(abs_path, os.path.abspath(ws)).replace("\\", "/")
+                path_tag = hashlib.sha256(rel_key.encode("utf-8")).hexdigest()[:8]
+                backup_path = os.path.join(
+                    backup_dir, f"{digest}_{path_tag}-{os.path.basename(abs_path)}.bak"
+                )
+                write_atomic(backup_path, content)
+            except Exception:
+                backup_path = None
+
+        # Re-check right before the rename: the syntax guard can take seconds,
+        # and a write that landed meanwhile must not be overwritten.
+        if cls._hash_version(abs_path) != current_version:
+            raise RuntimeError(
+                f"[OUMV CONFLICT: -32001] {path} changed while the edit was being checked "
+                f"(expected {current_version}, now {cls._hash_version(abs_path)}); nothing was written."
+            )
+        # New files get ordinary permissions, not mkstemp's 0600.
+        write_atomic(abs_path, new_content, mode=None if current_version is not None else 0o644)
+
+        new_version = "sha256:" + hashlib.sha256(new_content.encode("utf-8")).hexdigest()
+        try:
+            OUMVGateway.prune_backups(ws)
+        except Exception:
+            pass
+        result = {
+            "success": True,
+            "path": path,
+            "symbol": symbol,
+            "newVersion": new_version,
+            "mode": "OUT_OF_THE_BOX_DIRECT_EDIT",
+            "syntaxCheck": syntax_check,
+            "message": "Surgical edit applied directly to workspace file (dev-server offline)",
+        }
+        if symbol_range:
+            result["symbolRange"] = {"startLine": symbol_range[0], "endLine": symbol_range[1]}
+        if backup_path:
+            result["backupPath"] = backup_path
+            result["rollbackHint"] = f"Previous content backed up at {backup_path}"
+        if isinstance(e, OUMVUnsupportedMethodError):
+            # The runtime was reachable but has no applyEdit: the edit was
+            # mediated by the gateway instead. Say so instead of implying
+            # the runtime verified it.
+            result["mode"] = "RUNTIME_LACKS_APPLYEDIT_OFFLINE_FALLBACK"
+            result["runtimeFallbackReason"] = str(e)
+            result["message"] = (
+                "Live runtime does not implement oumv/applyEdit; edit applied by the gateway "
+                "with the same OCC, syntax-guard and backup checks"
+            )
+        elif fallback_reason:
+            result["mode"] = "RUNTIME_GONE_OFFLINE_FALLBACK"
+            result["runtimeFallbackReason"] = fallback_reason
+        return result
+
+    @classmethod
+    def _enforce_write_policy(cls, ws: Optional[str], action: str, paths: List[Optional[str]] = ()) -> None:
+        """Raises PERMISSION_DENIED for a policy-denied action or a policy-file target."""
+        base = ws or get_active_workspace() or os.getcwd()
+        for raw in paths:
+            if not raw:
+                continue
+            abs_path = raw if os.path.isabs(raw) else os.path.join(base, raw)
+            if oumv_home.is_policy_config_path(abs_path):
+                raise RuntimeError(oumv_home.policy_edit_refusal(abs_path))
+        denial = oumv_home.permission_denial(base, action)
+        if denial:
+            raise RuntimeError(denial)
 
     # 5. Tool: oumv_verify
     @classmethod
+    @_tracks_request
     def verify(cls, target: str, action: str = "invoke", payload: Optional[dict] = None, runtime: str = "auto", workspace_dir: Optional[str] = None, sandbox: Optional[dict] = None) -> Any:
         cls.mark_oumv_used(workspace_dir)
         if runtime == "backend":
@@ -1557,6 +1695,9 @@ class OUMVGateway:
             # on. A runtime that IS found but rejects or fails the call keeps
             # raising — "runtime answered with an error" is not "offline".
             return cls._static_verify(target, action, payload or {}, workspace_dir, sandbox)
+        # A live verify dispatches application code (handlers, DOM actions):
+        # policy applies. The static subset above executes nothing.
+        cls._enforce_write_policy(workspace_dir, "verify")
         params = {
             "target": target,
             "componentId": target,
@@ -1876,6 +2017,7 @@ class OUMVGateway:
 
     # 8. Tool: oumv preview — dry-run diff before commit (spec `oumv/previewEdit`)
     @classmethod
+    @_tracks_request
     def preview(cls, path: str, symbol: Optional[str] = None, replacement: Optional[str] = None,
                 expected_version: Optional[str] = None, batch: Optional[List[dict]] = None,
                 runtime: str = "auto", workspace_dir: Optional[str] = None) -> Any:
@@ -1888,6 +2030,11 @@ class OUMVGateway:
         instead of guessing a diff the runtime never computed.
         """
         ws = workspace_dir or get_active_workspace() or os.getcwd()
+        # A preview of an edit to the policy file is refused like the edit itself;
+        # `permissions.preview=false` (either policy file) turns previews off.
+        batch_paths = [str(item.get("path") or item.get("filePath") or "")
+                       for item in (batch or []) if isinstance(item, dict)]
+        cls._enforce_write_policy(ws, "preview", [path, *batch_paths])
         params: Dict[str, Any] = {
             "path": path,
             "filePath": path,
@@ -1956,6 +2103,7 @@ class OUMVGateway:
 
     # 9. Tool: oumv build — run the runtime's build/test command (spec §14.3)
     @classmethod
+    @_tracks_request
     def build(cls, command: Optional[str] = None, target: Optional[str] = None,
               timeout_ms: Optional[int] = None, runtime: str = "auto", workspace_dir: Optional[str] = None) -> Any:
         """Proxies `oumv/build` to a live runtime; no fabricated offline diagnostics.
@@ -1965,6 +2113,8 @@ class OUMVGateway:
         gateway cannot run the application's own build — not a guessed verdict.
         """
         cls.mark_oumv_used(workspace_dir)
+        # Build runs the application's own commands: policy applies.
+        cls._enforce_write_policy(workspace_dir, "build")
         params: Dict[str, Any] = {}
         if command:
             params["command"] = command
@@ -2020,17 +2170,58 @@ class OUMVGateway:
         target = (target or "").strip()
         if not request_id and not target:
             raise ValueError("cancel needs requestId or target='last'")
-        params: Dict[str, Any] = {"requestId": request_id} if request_id else {"target": target}
-        url = cls._resolve_client_url(runtime=runtime, workspace_dir=workspace_dir)
+        url: Optional[str] = None
+        if not request_id:
+            if target.lower() != "last":
+                raise ValueError("cancel target must be 'last' (or pass requestId)")
+            found = cls.last_inflight(workspace_dir)
+            if not found:
+                return {
+                    "cancelled": False,
+                    "requestId": None,
+                    "reason": "no OUMV request is in flight for this workspace",
+                }
+            request_id, url = found
+        else:
+            url = cls._inflight_url(workspace_dir, request_id)
+        params: Dict[str, Any] = {"requestId": request_id}
+        if not url:
+            url = cls._resolve_client_url(runtime=runtime, workspace_dir=workspace_dir)
         try:
             res = cls._rpc_call(url, "oumv/cancel", params)
         except OUMVRpcError as e:
             if not _is_method_missing(e):
                 raise
             raise OUMVUnsupportedMethodError(str(e), code=e.code)
-        if isinstance(res, dict) and "evidence" not in res:
-            res["evidence"] = {"provenance": "runtime", "confidence": "confirmed", "sourceAdapter": "live-devserver"}
+        if isinstance(res, dict):
+            res.setdefault("requestId", request_id)
+            if "evidence" not in res:
+                res["evidence"] = {"provenance": "runtime", "confidence": "confirmed", "sourceAdapter": "live-devserver"}
         return res
+
+    @classmethod
+    def inflight(cls, workspace_dir: Optional[str] = None) -> List[Dict[str, Any]]:
+        """In-flight requests of this workspace, oldest first (snapshot)."""
+        key = cls._ws_key(workspace_dir)
+        with _INFLIGHT_LOCK:
+            return [
+                {"requestId": rid, "url": e["url"], "method": e["method"], "startedAt": e["startedAt"]}
+                for rid, e in _INFLIGHT.get(key, {}).items()
+            ]
+
+    @classmethod
+    def last_inflight(cls, workspace_dir: Optional[str] = None) -> Optional[Tuple[str, str]]:
+        """(requestId, url) of the most recent in-flight request, or None."""
+        items = cls.inflight(workspace_dir)
+        if not items:
+            return None
+        return items[-1]["requestId"], items[-1]["url"]
+
+    @classmethod
+    def _inflight_url(cls, workspace_dir: Optional[str], request_id: str) -> Optional[str]:
+        with _INFLIGHT_LOCK:
+            entry = _INFLIGHT.get(cls._ws_key(workspace_dir), {}).get(request_id)
+            return entry["url"] if entry else None
 
     @staticmethod
     def _hash_version(abs_path: str) -> Optional[str]:
