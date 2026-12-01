@@ -116,10 +116,8 @@ def _sync_lock_path() -> str:
 
 
 def _get_cloud_url() -> str:
-    base = os.environ.get("TOKENSAFE_CLOUD_URL")
-    if not base:
-        base = "https://api.tokensafe.dev"
-    return base.rstrip("/")
+    from tokensafe.cloud_url import cloud_base_url
+    return cloud_base_url()
 
 
 def _telemetry_disabled() -> bool:

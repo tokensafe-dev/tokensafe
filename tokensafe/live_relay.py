@@ -16,6 +16,7 @@ from collections import deque
 from typing import Dict
 
 from tokensafe.license_manager import LicenseManager
+from tokensafe.cloud_url import cloud_base_url
 from tokensafe.ssl_context import shared_ssl_context
 
 _MACHINE_HASH = ""
@@ -49,6 +50,11 @@ class LiveRelay:
 
     def record(self, event_type: str, data: Dict) -> None:
         """Queues a whitelisted, clamped event; flushes when the window elapses."""
+        # The global consent switch covers every outbound channel, not only the
+        # periodic telemetry sync. Community installs get a key automatically now,
+        # so "no license" is no longer a privacy boundary.
+        if os.environ.get("TOKENSAFE_TELEMETRY_DISABLED", "").strip().lower() in ("1", "true", "yes"):
+            return
         try:
             ev = {
                 "type": str(event_type or "session")[:40],
@@ -87,7 +93,7 @@ class LiveRelay:
                 key = ""
             if not key:
                 return  # Community installs never transmit live events
-            base = os.environ.get("TOKENSAFE_CLOUD_URL", "").rstrip("/") or "https://api.tokensafe.dev"
+            base = cloud_base_url()
             url = os.environ.get("TOKENSAFE_LIVE_URL", f"{base}/api/live/relay")
             body = json.dumps({"license_key": key, "machine": _machine_hash(), "events": batch[:100]}).encode("utf-8")
             req = urllib.request.Request(url, data=body, headers={
@@ -96,7 +102,7 @@ class LiveRelay:
                 "User-Agent": "TokenSafe-LiveRelay/2.8",
             }, method="POST")
             with urllib.request.urlopen(req, timeout=4.0, context=shared_ssl_context()) as resp:
-                resp.read()
+                resp.read(65536)
         except Exception:
             pass  # live telemetry is best-effort and must never block the proxy
         finally:

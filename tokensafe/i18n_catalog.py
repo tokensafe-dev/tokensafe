@@ -156,6 +156,17 @@ def list_locales(messages_dir: str) -> List[str]:
 
 _LOCALE_CACHE: "OrderedDict[Tuple[str, str, Tuple], LocaleCatalog]" = OrderedDict()
 _LOCALE_CACHE_MAX = 24
+# A locale is one path component (pt-BR, zh-Hans). Anything with a separator
+# or a dot would let `--locale ../../..` read and rewrite files outside the
+# messages directory.
+_LOCALE_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$")
+
+
+def _safe_locale(locale: str) -> str:
+    value = (locale or "").strip()
+    if not _LOCALE_PATTERN.fullmatch(value):
+        raise ValueError(f"invalid locale: {locale!r}")
+    return value
 
 
 def load_locale(messages_dir: str, locale: str) -> LocaleCatalog:
@@ -167,11 +178,15 @@ def load_locale(messages_dir: str, locale: str) -> LocaleCatalog:
     wrote that stale text back over the fresh edit.
     """
     messages_dir = os.path.abspath(messages_dir)
+    locale = _safe_locale(locale)
     locale_dir = os.path.join(messages_dir, locale)
+    real_locale_dir = os.path.realpath(locale_dir)
     try:
         names = sorted(
             (d for d in os.scandir(locale_dir)
-             if d.is_file() and d.name.lower().endswith(CATALOG_EXTS)),
+             if d.is_file() and d.name.lower().endswith(CATALOG_EXTS)
+             # A symlinked catalog would otherwise read/write outside the tree.
+             and os.path.dirname(os.path.realpath(d.path)) == real_locale_dir),
             key=lambda d: d.name,
         )
     except OSError:

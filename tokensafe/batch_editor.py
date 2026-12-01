@@ -1381,14 +1381,25 @@ def _execute_batch_edits_impl(
 
     applied_files_info: List[Dict[str, Any]] = []
     # Restore points for atomic rollback: registered BEFORE a file can be truncated.
-    backups: List[Tuple[str, Optional[bytes]]] = []
+    backups: List[Tuple[str, Optional[bytes], Optional[bytes]]] = []
     rolled_back = False
+    rollback_conflicts: List[str] = []
 
     def _restore_backups() -> None:
-        for b_path, b_bytes in reversed(backups):
+        # Only undo bytes this call wrote. A strict_verify rollback used to
+        # overwrite whatever was on disk, including an edit another process made
+        # between our write and the failed verify.
+        for b_path, b_bytes, written_bytes in reversed(backups):
             try:
+                current: Optional[bytes] = None
+                if os.path.exists(b_path):
+                    with open(b_path, "rb") as cf:
+                        current = cf.read()
+                if written_bytes is not None and current != written_bytes:
+                    rollback_conflicts.append(b_path)
+                    continue
                 if b_bytes is None:
-                    if os.path.exists(b_path):
+                    if current is not None:
                         os.remove(b_path)
                 else:
                     with open(b_path, "wb") as rf:
@@ -1444,7 +1455,7 @@ def _execute_batch_edits_impl(
                         "(another writer); re-read it and retry"
                     )
                 # Register the restore point before any byte of this file changes.
-                backups.append((abs_p, orig_bytes))
+                backups.append((abs_p, orig_bytes, p_info["new_content"].encode("utf-8")))
                 os.makedirs(os.path.dirname(abs_p), exist_ok=True)
                 _write_atomic(abs_p, p_info["new_content"], orig_mode)
                 written_info = {
@@ -1483,6 +1494,14 @@ def _execute_batch_edits_impl(
     # Writes are done: the verify command must not hold other writers off.
     if release_locks is not None:
         release_locks()
+    if not dry_run and applied_files_info:
+        # The process just changed source files: the warm graph must re-index on
+        # the next observe/search instead of serving pre-edit symbols.
+        try:
+            from tokensafe.graph_engine import GraphEngine
+            GraphEngine.invalidate(cwd or ".")
+        except Exception:
+            pass
     if not dry_run:
         # The bytes are on disk; an EOF drain may stop waiting for this call now.
         mark_write_phase_done()
@@ -1516,6 +1535,8 @@ def _execute_batch_edits_impl(
             return
         _restore_backups()
         rolled_back = True
+        if rollback_conflicts:
+            result["rollback_conflicts"] = list(rollback_conflicts)
         result["rolled_back"] = True
         result["applied_count"] = 0
         result["applied_files"] = []

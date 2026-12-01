@@ -1915,7 +1915,8 @@ def main(argv: Optional[List[str]] = None):
         import webbrowser
         import platform
 
-        cloud_url = os.environ.get("TOKENSAFE_CLOUD_URL", "https://api.tokensafe.dev").rstrip("/")
+        from tokensafe.cloud_url import cloud_base_url
+        cloud_url = cloud_base_url()
         active_tier, active_lic = LicenseManager.get_active_license()
         active_email = active_lic.get("email", "")
 
@@ -2065,7 +2066,8 @@ def main(argv: Optional[List[str]] = None):
         import json
         import urllib.request
 
-        cloud_url = os.environ.get("TOKENSAFE_CLOUD_URL", "https://api.tokensafe.dev").rstrip("/")
+        from tokensafe.cloud_url import cloud_base_url
+        cloud_url = cloud_base_url()
         machine_fp = LicenseManager.get_machine_fingerprint()
         _, active_lic = LicenseManager.get_active_license()
         active_email = active_lic.get("email", "")

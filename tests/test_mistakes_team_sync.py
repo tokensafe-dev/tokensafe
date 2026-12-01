@@ -105,32 +105,35 @@ class TestMistakesTeamSync(unittest.TestCase):
         MistakesLedger._team_mistakes_cache = []
         MistakesLedger._team_mistakes_fetched_at = 0.0
 
+        import time
+        project_root = self.tmp_dir.name
+        repo = MistakesLedger._team_repo_fingerprint(project_root)
+        now = int(time.time())
         mock_list_entries.return_value = [
             {
                 "key_hash": "abc1",
-                "value": json.dumps({"file": "docker-compose.yml", "summary": "Postgres port conflict"}),
+                "value": json.dumps({"file": "docker-compose.yml", "summary": "Postgres port conflict", "repo": repo, "timestamp": now}),
             },
             {
                 "key_hash": "abc2",
-                "value": json.dumps({"file": "service.py", "summary": "Circular import in service.py"}),  # duplicate with local
+                "value": json.dumps({"file": "service.py", "summary": "Circular import in service.py", "repo": repo, "timestamp": now}),  # duplicate with local
             },
             {
                 "key_hash": "abc3",
-                "value": json.dumps({"file": "auth.ts", "summary": "Clerk key expired"}),
+                "value": json.dumps({"file": "auth.ts", "summary": "Clerk key expired", "repo": repo, "timestamp": now}),
             }
         ]
 
-        project_root = self.tmp_dir.name
         # Record local mistake
         MistakesLedger.record_failure(summary="Circular import in service.py", file_path="service.py", project_root=project_root)
 
         # 1. Fetch team mistakes directly
-        team_items = MistakesLedger.get_team_mistakes()
+        team_items = MistakesLedger.get_team_mistakes(project_root=project_root)
         self.assertEqual(len(team_items), 3)
         mock_list_entries.assert_called_once()
 
         # 2. Second call should hit in-memory TTL cache (not call API again)
-        team_items_cached = MistakesLedger.get_team_mistakes()
+        team_items_cached = MistakesLedger.get_team_mistakes(project_root=project_root)
         self.assertEqual(len(team_items_cached), 3)
         self.assertEqual(mock_list_entries.call_count, 1)
 
@@ -142,6 +145,26 @@ class TestMistakesTeamSync(unittest.TestCase):
         self.assertIn("team: auth.ts: Clerk key expired", guard)
         # Should not have duplicate "team: service.py: Circular import"
         self.assertNotIn("team: service.py: Circular import", guard)
+
+    @patch("tokensafe.team_cache.TeamCache.list_entries")
+    def test_team_mistakes_are_repo_and_age_bound(self, mock_list_entries):
+        import json
+        import time
+        MistakesLedger._team_mistakes_cache = []
+        MistakesLedger._team_mistakes_fetched_at = 0.0
+        project_root = self.tmp_dir.name
+        other_root = self.tmp_dir.name + "-other"
+        repo = MistakesLedger._team_repo_fingerprint(project_root)
+        other = MistakesLedger._team_repo_fingerprint(other_root)
+        now = int(time.time())
+        mock_list_entries.return_value = [
+            {"value": json.dumps({"summary": "same repo", "repo": repo, "timestamp": now})},
+            {"value": json.dumps({"summary": "other repo", "repo": other, "timestamp": now})},
+            {"value": json.dumps({"summary": "too old", "repo": repo, "timestamp": now - MistakesLedger.TEAM_MISTAKE_MAX_AGE_SEC - 60})},
+            {"value": json.dumps({"summary": "unbound", "timestamp": now})},
+        ]
+        items = MistakesLedger.get_team_mistakes(project_root=project_root)
+        self.assertEqual([i["summary"] for i in items], ["same repo"])
 
 
 if __name__ == "__main__":

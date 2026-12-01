@@ -16,6 +16,7 @@ import platform
 import uuid
 import threading
 from typing import Dict, Any, Tuple, Optional, List
+from tokensafe.cloud_url import cloud_base_url
 
 from tokensafe.paths import resolve_data_dir
 from tokensafe.ssl_context import shared_ssl_context
@@ -215,7 +216,7 @@ class LicenseManager:
 
             import urllib.request
 
-            cloud_url = os.environ.get("TOKENSAFE_CLOUD_URL", "https://api.tokensafe.dev").rstrip("/")
+            cloud_url = cloud_base_url()
             req = urllib.request.Request(
                 f"{cloud_url}/api/community/license",
                 data=json.dumps({
@@ -232,7 +233,7 @@ class LicenseManager:
             # hook) that can outlive the main thread; a lazily created context
             # there races OPENSSL_cleanup at interpreter exit (SIGSEGV).
             with urllib.request.urlopen(req, timeout=2.5, context=shared_ssl_context()) as resp:
-                data = json.loads(resp.read().decode("utf-8") or "{}")
+                data = json.loads(resp.read(1_048_576).decode("utf-8") or "{}")
             license_key = str(data.get("license_key", "") or "")
             if resp.status != 200 or not (data.get("success") or data.get("ok")) or not license_key:
                 raise ValueError(str(data.get("error") or "empty community license response"))
@@ -678,7 +679,7 @@ class LicenseManager:
             return False, "no_device_token"
         try:
             import urllib.request
-            cloud_url = os.environ.get("TOKENSAFE_CLOUD_URL", "https://api.tokensafe.dev").rstrip("/")
+            cloud_url = cloud_base_url()
             req = urllib.request.Request(
                 f"{cloud_url}/api/auth/device/refresh",
                 data=json.dumps({
@@ -689,7 +690,7 @@ class LicenseManager:
                 method="POST"
             )
             with urllib.request.urlopen(req, timeout=3.5, context=shared_ssl_context()) as resp:
-                data = json.loads(resp.read().decode("utf-8") or "{}")
+                data = json.loads(resp.read(1_048_576).decode("utf-8") or "{}")
             new_key = data.get("license_key", "")
             if resp.status == 200 and (data.get("success") or data.get("ok")) and new_key:
                 ok, msg = cls.save_license(new_key, device_token=device_token)
@@ -728,6 +729,12 @@ class LicenseManager:
                     os.makedirs(target_dir, exist_ok=True)
                 with open(tmp_path, "w", encoding="utf-8") as f:
                     json.dump(record, f, indent=2)
+                # The record carries the license key and the device refresh token:
+                # it must not be world-readable (default 0644 under a loose umask).
+                try:
+                    os.chmod(tmp_path, 0o600)
+                except OSError:
+                    pass
                 os.replace(tmp_path, target_file)
                 wrote_any = True
             except Exception as exc:

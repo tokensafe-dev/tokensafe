@@ -14,12 +14,17 @@ class TestLiveRelay(unittest.TestCase):
     def setUp(self):
         self._old_db = os.environ.get("TOKENSAFE_DB_PATH")
         os.environ["TOKENSAFE_DB_PATH"] = os.path.join(tempfile.mkdtemp(), "metrics.db")
+        # The opt-out is a global switch other tests set; this class tests the
+        # relay itself, so a leaked value must not silence it.
+        self._old_disabled = os.environ.pop("TOKENSAFE_TELEMETRY_DISABLED", None)
 
     def tearDown(self):
         if self._old_db is None:
             os.environ.pop("TOKENSAFE_DB_PATH", None)
         else:
             os.environ["TOKENSAFE_DB_PATH"] = self._old_db
+        if self._old_disabled is not None:
+            os.environ["TOKENSAFE_TELEMETRY_DISABLED"] = self._old_disabled
 
     def test_record_clamps_and_whitelists(self):
         relay = LiveRelay()
