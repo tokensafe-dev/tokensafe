@@ -2069,20 +2069,41 @@ def main(argv: Optional[List[str]] = None):
         machine_fp = LicenseManager.get_machine_fingerprint()
         _, active_lic = LicenseManager.get_active_license()
         active_email = active_lic.get("email", "")
+        active_key = LicenseManager.get_active_license_key()
 
-        # 1. Unlink on server to free up device slot
+        # 1. Unlink on server to free up device slot. The server identifies the
+        # caller only from the Authorization header (the body email is honoured
+        # for admins alone), so the license key must ride along.
+        slot_freed = False
+        unlink_error = ""
         if active_email and machine_fp and active_email != "community@tokensafe.dev":
-            try:
-                req = urllib.request.Request(
-                    f"{cloud_url}/api/auth/device/unlink",
-                    data=json.dumps({"email": active_email, "machine_fp": machine_fp}).encode("utf-8"),
-                    headers={"Content-Type": "application/json", "User-Agent": "TokenSafe/CLI-Logout"},
-                    method="POST"
-                )
-                with urllib.request.urlopen(req, timeout=4.0):
-                    pass
-            except Exception:
-                pass
+            if not active_key:
+                unlink_error = "no license key found to authenticate the request"
+            else:
+                import urllib.error
+                try:
+                    req = urllib.request.Request(
+                        f"{cloud_url}/api/auth/device/unlink",
+                        data=json.dumps({"email": active_email, "machine_fp": machine_fp}).encode("utf-8"),
+                        headers={
+                            "Content-Type": "application/json",
+                            "Authorization": f"Bearer {active_key}",
+                            "User-Agent": "TokenSafe/CLI-Logout",
+                        },
+                        method="POST"
+                    )
+                    with urllib.request.urlopen(req, timeout=4.0) as resp:
+                        body = json.loads(resp.read().decode("utf-8") or "{}")
+                    slot_freed = bool(body.get("success") or body.get("ok"))
+                    if not slot_freed:
+                        unlink_error = str(body.get("error") or "server did not confirm the unlink")
+                except urllib.error.HTTPError as exc:
+                    try:
+                        unlink_error = str(json.loads(exc.read().decode("utf-8") or "{}").get("error") or exc)
+                    except Exception:
+                        unlink_error = str(exc)
+                except Exception as exc:
+                    unlink_error = str(exc)
 
         # 2. Remove local license files
         for p in LicenseManager._candidate_license_files():
@@ -2092,10 +2113,16 @@ def main(argv: Optional[List[str]] = None):
             except Exception:
                 pass
 
-        print("\n\033[32m✔ Successfully unlinked this device and logged out.\033[0m")
+        if unlink_error:
+            print("\n\033[33m⚠ Logged out locally, but the server did not free this device slot.\033[0m")
+            print(f"  Reason: {unlink_error}")
+            print("  You can unlink it from the Devices list on https://tokensafe.dev/dashboard.")
+        else:
+            print("\n\033[32m✔ Successfully unlinked this device and logged out.\033[0m")
         if active_email and active_email != "community@tokensafe.dev":
             print(f"  Disconnected account: {active_email}")
-        print("  Your device slot has been freed.")
+        if slot_freed:
+            print("  Your device slot has been freed.")
         print("  Run \033[36mtokensafe login\033[0m anytime to connect again.\n")
 
     elif command == "activate":
