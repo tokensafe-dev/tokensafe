@@ -190,6 +190,146 @@ def _has_vscode_extension(prefixes: Tuple[str, ...]) -> bool:
     return False
 
 
+# ---------------------------------------------------------------------------
+# TokenSafe home state: stable package link, agent-sync marker, proxy opt-out.
+# ---------------------------------------------------------------------------
+
+# <TOKENSAFE_HOME>/current -> the package root this engine runs from. Agent
+# configs (hooks, MCP args, skill links, plugin links) are written through it,
+# so switching or removing a Node version (~/.nvm/versions/node/vX/...) never
+# leaves every agent pointing at a deleted directory: the next `tokensafe` run
+# (bin/tokensafe.js) or install re-points the link.
+STABLE_LINK_NAME = "current"
+# Version that last synchronized the agent configs (self-heal after a plain
+# `npm i -g tokensafe@latest`, which never runs `install --refresh`).
+AGENTS_SYNC_MARKER = "agents_synced_version"
+SELF_HEAL_LOCK = ".self_heal.lock"
+SELF_HEAL_LOCK_STALE_SECONDS = 600
+# Written by an explicit `tokensafe proxy off`; install/update respect it.
+PROXY_OPT_OUT_FILE = "proxy_opt_out.json"
+
+
+def _tokensafe_home() -> str:
+    return os.environ.get("TOKENSAFE_HOME") or os.path.join(HOME, ".tokensafe")
+
+
+def _is_dir_link(path: str) -> bool:
+    """A symlink or (Windows) a directory junction."""
+    try:
+        if os.path.islink(path):
+            return True
+        isjunction = getattr(os.path, "isjunction", None)
+        return bool(isjunction and isjunction(path))
+    except OSError:
+        return False
+
+
+def _same_path(a: str, b: str) -> bool:
+    try:
+        return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
+    except (OSError, ValueError):
+        return False
+
+
+def _remove_dir_link(path: str) -> None:
+    """Removes a symlink/junction without ever touching a real directory."""
+    try:
+        os.unlink(path)
+    except OSError:
+        os.rmdir(path)  # Windows directory symlink / junction
+
+
+def _replace_dir_link(link: str, target: str) -> bool:
+    """Atomically points ``link`` at ``target`` (temp link + rename).
+
+    Windows cannot rename over an existing directory link and may lack the
+    symlink privilege: the old link is removed first there, and a junction
+    (no privilege needed) is the fallback."""
+    tmp = f"{link}.tmp.{os.getpid()}"
+    try:
+        if os.path.lexists(tmp):
+            _remove_dir_link(tmp)
+    except OSError:
+        pass
+    try:
+        os.symlink(target, tmp, target_is_directory=True)
+    except (OSError, NotImplementedError, AttributeError):
+        if os.name != "nt":
+            return False
+        try:
+            import _winapi  # type: ignore[import-not-found]
+            if os.path.lexists(link):
+                _remove_dir_link(link)
+            _winapi.CreateJunction(target, link)
+            return True
+        except Exception:
+            return False
+    try:
+        os.replace(tmp, link)
+        return True
+    except OSError:
+        if os.name == "nt":
+            try:
+                if _is_dir_link(link):
+                    _remove_dir_link(link)
+                os.replace(tmp, link)
+                return True
+            except OSError:
+                pass
+        try:
+            _remove_dir_link(tmp)
+        except OSError:
+            pass
+        return False
+
+
+def ensure_stable_root(package_root: Optional[str] = None) -> str:
+    """Returns the version-independent path agents should reference.
+
+    ``<TOKENSAFE_HOME>/current`` when that link points (or could be re-pointed)
+    at ``package_root``; the real package root otherwise (a real directory
+    already sits there, links are unsupported, or the package itself lives at
+    or above TOKENSAFE_HOME, e.g. a git clone at ~/.tokensafe, which would make
+    the link point at its own parent)."""
+    root = package_root or PROJECT_ROOT
+    if os.environ.get("TOKENSAFE_NO_STABLE_LINK", "").strip().lower() in ("1", "true", "yes"):
+        return root
+    home = _tokensafe_home()
+    link = os.path.join(home, STABLE_LINK_NAME)
+    try:
+        real_root = os.path.normcase(os.path.realpath(root))
+        real_home = os.path.normcase(os.path.realpath(home))
+        if real_home == real_root or real_home.startswith(real_root.rstrip(os.sep) + os.sep):
+            return root
+        if _is_dir_link(link):
+            if _same_path(link, root):
+                return link
+        elif os.path.lexists(link):
+            return root  # not ours: never replace a real file/directory
+        os.makedirs(home, exist_ok=True)
+        if _replace_dir_link(link, real_root if os.name != "nt" else os.path.realpath(root)):
+            return link
+    except OSError:
+        pass
+    return root
+
+
+def _read_text_file(path: str) -> Optional[str]:
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+def _engine_version() -> str:
+    try:
+        from tokensafe.version_checker import CURRENT_VERSION
+        return str(CURRENT_VERSION)
+    except Exception:
+        return ""
+
+
 class AgentInstaller:
     """Manages multi-agent detection and configuration injection."""
 
@@ -342,13 +482,17 @@ class AgentInstaller:
         return False
 
     @classmethod
-    def refresh_installed_agents(cls) -> Dict[str, Any]:
-        """Re-synchronizes MCP, plugins, skills, rules, and hooks for genuinely installed or already-configured agents."""
+    def refresh_installed_agents(cls, configured_only: bool = False) -> Dict[str, Any]:
+        """Re-synchronizes MCP, plugins, skills, rules, and hooks for genuinely installed or already-configured agents.
+
+        configured_only (self-heal): touch only agents TokenSafe is already
+        wired into, never an installed agent the user left unconfigured."""
         agents = cls.detect_available_agents()
         synced_count = 0
         details: Dict[str, Any] = {}
         for key, info in agents.items():
-            if info.get("installed") or cls._is_agent_configured(key, info):
+            configured = cls._is_agent_configured(key, info)
+            if configured or (info.get("installed") and not configured_only):
                 ok, msg = cls.install_mcp_config(key)
                 if ok:
                     h_ok, h_msg = cls.install_hooks_config(key)
@@ -356,7 +500,164 @@ class AgentInstaller:
                         msg = f"{msg}; {h_msg}"
                     synced_count += 1
                 details[key] = {"name": info["name"], "success": ok, "message": msg}
+        cls.record_agents_synced()
         return {"synced_count": synced_count, "agents": details}
+
+    # ---- Stable install root + post-upgrade self-heal -----------------
+
+    @classmethod
+    def _install_root(cls) -> str:
+        """Package path written into agent configs (see ensure_stable_root)."""
+        return ensure_stable_root(PROJECT_ROOT)
+
+    @classmethod
+    def _mcp_server_path(cls) -> str:
+        return os.path.join(cls._install_root(), "tokensafe", "mcp_server.py")
+
+    @staticmethod
+    def _agents_sync_marker_path() -> str:
+        return os.path.join(_tokensafe_home(), AGENTS_SYNC_MARKER)
+
+    @classmethod
+    def record_agents_synced(cls, version: Optional[str] = None) -> None:
+        """Records which engine version last synchronized the agent configs."""
+        version = version or _engine_version()
+        if not version:
+            return
+        path = cls._agents_sync_marker_path()
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            cls._atomic_write_text(path, version + "\n")
+        except OSError:
+            pass
+
+    @classmethod
+    def any_agent_configured(cls) -> bool:
+        for key, info in AGENTS_REGISTRY.items():
+            try:
+                if cls._is_agent_configured(key, info):
+                    return True
+            except Exception:
+                continue
+        return False
+
+    @classmethod
+    def self_heal_needed(cls, version: Optional[str] = None) -> bool:
+        """Cheap gate: one small file read. True when the agents were last
+        synchronized by a different engine version (or never recorded)."""
+        if os.environ.get("TOKENSAFE_NO_SELF_HEAL", "").strip().lower() in ("1", "true", "yes"):
+            return False
+        version = version or _engine_version()
+        if not version:
+            return False
+        return _read_text_file(cls._agents_sync_marker_path()) != version
+
+    @classmethod
+    def _acquire_self_heal_lock(cls) -> Optional[str]:
+        lock = os.path.join(_tokensafe_home(), SELF_HEAL_LOCK)
+        try:
+            os.makedirs(os.path.dirname(lock), exist_ok=True)
+        except OSError:
+            return None
+        for _ in range(2):
+            try:
+                fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                with os.fdopen(fd, "w") as f:
+                    f.write(f"{os.getpid()} {int(time.time())}\n")
+                return lock
+            except FileExistsError:
+                try:
+                    if time.time() - os.path.getmtime(lock) > SELF_HEAL_LOCK_STALE_SECONDS:
+                        os.unlink(lock)
+                        continue
+                except OSError:
+                    continue
+                return None
+            except OSError:
+                return None
+        return None
+
+    @classmethod
+    def maybe_self_heal(cls, version: Optional[str] = None) -> Dict[str, Any]:
+        """Re-syncs the configured agents once after an upgrade that bypassed
+        `tokensafe update` (plain `npm i -g tokensafe@latest`).
+
+        Never configures anything on a machine where TokenSafe was never wired
+        into an agent (or was uninstalled): the marker is recorded and nothing
+        else happens. Concurrent hook/MCP/CLI processes race for one lock; the
+        losers skip. Prints nothing (safe for MCP stdio parents)."""
+        version = version or _engine_version()
+        if not cls.self_heal_needed(version):
+            return {"action": "up-to-date"}
+        lock = cls._acquire_self_heal_lock()
+        if not lock:
+            return {"action": "locked"}
+        try:
+            if not cls.self_heal_needed(version):
+                return {"action": "up-to-date"}
+            if not cls.any_agent_configured():
+                cls.record_agents_synced(version)
+                return {"action": "not-installed"}
+            res = cls.refresh_installed_agents(configured_only=True)
+            cls.record_agents_synced(version)
+            return {"action": "refreshed", "synced_count": res.get("synced_count", 0), "version": version}
+        except Exception as e:
+            return {"action": "error", "error": str(e)}
+        finally:
+            try:
+                os.unlink(lock)
+            except OSError:
+                pass
+
+    @classmethod
+    def spawn_self_heal_background(cls, version: Optional[str] = None) -> bool:
+        """Non-blocking self-heal for long-lived parents (MCP server): the
+        version gate runs in-process, the sync itself in a detached child whose
+        stdio is discarded, so it can never write into the MCP stdout stream."""
+        try:
+            if not cls.self_heal_needed(version):
+                return False
+            cmd = [PYTHON_BIN or sys.executable, os.path.join(PROJECT_ROOT, "bin", "tokensafe"), "install", "--self-heal"]
+            env = os.environ.copy()
+            env["PYTHONPATH"] = PROJECT_ROOT + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+            kwargs: Dict[str, Any] = {
+                "stdin": subprocess.DEVNULL,
+                "stdout": subprocess.DEVNULL,
+                "stderr": subprocess.DEVNULL,
+                "cwd": _tokensafe_home() if os.path.isdir(_tokensafe_home()) else HOME,
+                "env": env,
+                "close_fds": True,
+            }
+            if os.name == "nt":
+                kwargs["creationflags"] = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            else:
+                kwargs["start_new_session"] = True
+            subprocess.Popen(cmd, **kwargs)
+            return True
+        except Exception:
+            return False
+
+    # ---- Persistent proxy opt-out -----------------------------------
+
+    @staticmethod
+    def _proxy_opt_out_path() -> str:
+        return os.path.join(_tokensafe_home(), PROXY_OPT_OUT_FILE)
+
+    @classmethod
+    def proxy_opted_out(cls) -> bool:
+        return os.path.isfile(cls._proxy_opt_out_path())
+
+    @classmethod
+    def set_proxy_opt_out(cls, opted_out: bool) -> None:
+        path = cls._proxy_opt_out_path()
+        try:
+            if opted_out:
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                cls._atomic_write_json(path, {"opted_out": True, "at": int(time.time()), "via": "tokensafe proxy off"})
+            elif os.path.exists(path):
+                os.unlink(path)
+        except OSError:
+            pass
 
     @classmethod
     def detect_available_agents(cls) -> Dict[str, Dict[str, Any]]:
@@ -377,7 +678,7 @@ class AgentInstaller:
         treat ``'`` as quoting, so a Windows profile like ``C:\\Users\\Oleg
         Savelev`` registered a hook that could never start.
         """
-        script = os.path.join(PROJECT_ROOT, "hooks", script_name)
+        script = os.path.join(AgentInstaller._install_root(), "hooks", script_name)
         return quote_hook_command([PYTHON_BIN, script])
 
     BACKUP_KEEP = 5
@@ -429,24 +730,129 @@ class AgentInstaller:
 
     @staticmethod
     def _atomic_write_json(config_file: str, data: Dict[str, Any]) -> None:
-        parent = os.path.dirname(config_file)
-        if parent:
-            os.makedirs(parent, exist_ok=True)
-        tmp = f"{config_file}.tmp.{os.getpid()}"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2)
-        os.replace(tmp, config_file)
+        AgentInstaller._atomic_write_text(config_file, json.dumps(data, indent=2))
 
     @staticmethod
     def _atomic_write_text(config_file: str, content: str) -> None:
-        """Write via a temp file + rename so a crash never leaves a truncated config."""
-        parent = os.path.dirname(config_file)
+        """Write via a temp file + rename so a crash never leaves a truncated config.
+
+        A symlinked config (dotfiles repo) is written THROUGH to its target, so
+        the link survives; the original file mode is kept (a 0600 config that
+        holds an apiKey must not come back 0644)."""
+        target = config_file
+        if os.path.islink(config_file):
+            target = os.path.realpath(config_file)
+        parent = os.path.dirname(target)
         if parent:
             os.makedirs(parent, exist_ok=True)
-        tmp = f"{config_file}.tmp.{os.getpid()}"
-        with open(tmp, "w", encoding="utf-8") as f:
-            f.write(content)
-        os.replace(tmp, config_file)
+        mode: Optional[int] = None
+        try:
+            import stat as _stat
+            mode = _stat.S_IMODE(os.stat(target).st_mode)
+        except OSError:
+            mode = None
+        tmp = f"{target}.tmp.{os.getpid()}"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(content)
+                f.flush()
+                try:
+                    os.fsync(f.fileno())
+                except OSError:
+                    pass
+            if mode is not None:
+                try:
+                    os.chmod(tmp, mode)
+                except OSError:
+                    pass
+            os.replace(tmp, target)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+
+    # A plain tool-name alternation ("Write|Edit|MultiEdit"); anything else is
+    # a regex whose coverage we cannot prove, so such an entry is kept.
+    _SIMPLE_MATCHER_RE = re.compile(r'^[A-Za-z0-9_]+(?:\|[A-Za-z0-9_]+)*$')
+
+    @staticmethod
+    def _is_tokensafe_claude_hook(h: Any) -> bool:
+        return isinstance(h, dict) and "claude_code_hook.py" in str(h.get("command", ""))
+
+    @classmethod
+    def _sync_claude_event(cls, hooks: Dict[str, Any], event_name: str, canonical: List[dict], claude_cmd: str) -> bool:
+        """Brings one Claude Code hook event to the canonical TokenSafe entries.
+
+        - every TokenSafe hook command (any matcher, any older install path) is
+          rewritten to ``claude_cmd``;
+        - a legacy TokenSafe entry whose matcher is fully covered by the
+          canonical matchers (e.g. PostToolUse "Write|Edit|MultiEdit" vs
+          "Read|Edit|MultiEdit|Write") loses its TokenSafe hook, as do repeated
+          canonical entries, so one tool call never runs the hook twice;
+        - missing canonical entries are appended;
+        - user hooks (not claude_code_hook.py) are never touched; an entry that
+          mixes user and TokenSafe hooks keeps the user hooks.
+        Returns True when ``hooks`` changed."""
+        entries = hooks.get(event_name)
+        if not isinstance(entries, list):
+            hooks[event_name] = [json.loads(json.dumps(e)) for e in canonical]
+            return True
+        canon_matchers = [str(e.get("matcher") or "") for e in canonical]
+        match_all = any(m in ("", "*") for m in canon_matchers)
+        covered_tools = {t for m in canon_matchers for t in m.split("|") if t}
+
+        def _covered(matcher: str) -> bool:
+            if match_all:
+                return True
+            if not cls._SIMPLE_MATCHER_RE.match(matcher):
+                return False
+            return set(matcher.split("|")) <= covered_tools
+
+        seen: set = set()
+        dirty = False
+        new_entries: List[Any] = []
+        for entry in entries:
+            if not (isinstance(entry, dict) and isinstance(entry.get("hooks"), list)):
+                new_entries.append(entry)
+                continue
+            if not any(cls._is_tokensafe_claude_hook(h) for h in entry["hooks"]):
+                new_entries.append(entry)
+                continue
+            matcher = str(entry.get("matcher") or "")
+            if matcher in canon_matchers:
+                keep_ts = matcher not in seen
+                seen.add(matcher)
+            else:
+                keep_ts = not _covered(matcher)
+            new_hooks: List[Any] = []
+            kept_one = False
+            for h in entry["hooks"]:
+                if not cls._is_tokensafe_claude_hook(h):
+                    new_hooks.append(h)
+                    continue
+                if not keep_ts or kept_one:
+                    dirty = True
+                    continue
+                kept_one = True
+                if h.get("command") != claude_cmd:
+                    h["command"] = claude_cmd
+                    dirty = True
+                new_hooks.append(h)
+            if new_hooks:
+                entry["hooks"] = new_hooks
+                new_entries.append(entry)
+            else:
+                dirty = True
+        for matcher, entry in zip(canon_matchers, canonical):
+            if matcher not in seen:
+                new_entries.append(json.loads(json.dumps(entry)))
+                seen.add(matcher)
+                dirty = True
+        if dirty:
+            hooks[event_name] = new_entries
+        return dirty
 
     @classmethod
     def install_hooks_config(cls, agent_key: str) -> Tuple[bool, str]:
@@ -506,8 +912,7 @@ class AgentInstaller:
                     migrated = True
                 if not migrated:
                     return True, "TokenSafe Kimi Code hooks already registered in config.toml"
-                with open(config_file, "w", encoding="utf-8") as f:
-                    f.write(content)
+                cls._atomic_write_text(config_file, content)
                 return True, "Kimi Code hooks updated in ~/.kimi-code/config.toml (Edit/PostToolUse/Stop)"
 
             hook_sections = (
@@ -522,8 +927,7 @@ class AgentInstaller:
                 + _kimi_section("Stop")
             )
             content = (content.rstrip() + "\n" + hook_sections) if content.strip() else hook_sections.lstrip()
-            with open(config_file, "w", encoding="utf-8") as f:
-                f.write(content)
+            cls._atomic_write_text(config_file, content)
             return True, "hooks registered in ~/.kimi-code/config.toml (SessionStart + UserPromptSubmit + PreToolUse Bash/Write/Read + PostToolUse compact)"
 
         if agent_key == "claude_code":
@@ -536,7 +940,7 @@ class AgentInstaller:
             # or already ours; a user's custom statusline is left untouched.
             status_cmd = quote_hook_command([
                 PYTHON_BIN,
-                os.path.join(PROJECT_ROOT, "bin", "tokensafe"),
+                os.path.join(cls._install_root(), "bin", "tokensafe"),
                 "statusline",
             ])
             current_status = data.get("statusLine")
@@ -571,45 +975,14 @@ class AgentInstaller:
             precompact_entry = {"hooks": [{"type": "command", "command": claude_cmd, "timeout": 10}]}
             postcompact_entry = {"hooks": [{"type": "command", "command": claude_cmd, "timeout": 10}]}
 
-            def _sync_claude_event(event_name: str, default_entry: dict) -> bool:
-                entries = hooks.get(event_name)
-                if not isinstance(entries, list):
-                    hooks[event_name] = [default_entry]
-                    return True
-                default_matcher = str(default_entry.get("matcher") or "")
-                seen = False
-                dirty = False
-                for entry in entries:
-                    if isinstance(entry, dict) and isinstance(entry.get("hooks"), list):
-                        for h in entry["hooks"]:
-                            if isinstance(h, dict) and "claude_code_hook.py" in str(h.get("command", "")):
-                                # Matcher-aware sync: a legacy entry with a
-                                # DIFFERENT matcher covers only its own tool
-                                # set (e.g. PostToolUse "Write|Edit|MultiEdit"
-                                # never fires for Read), so the canonical
-                                # default entry must still be appended.
-                                if str(entry.get("matcher") or "") == default_matcher:
-                                    seen = True
-                                    if h.get("command") != claude_cmd:
-                                        h["command"] = claude_cmd
-                                        dirty = True
-                if not seen:
-                    entries.append(default_entry)
-                    dirty = True
-                return dirty
-
             changed = any([
-                _sync_claude_event("SessionStart", session_entry),
-                _sync_claude_event("UserPromptSubmit", prompt_entry),
-                _sync_claude_event("PreToolUse", bash_entry),
-                _sync_claude_event("PreToolUse", write_entry),
-                _sync_claude_event("PreToolUse", read_entry),
-                _sync_claude_event("PreToolUse", stale_edit_entry),
-                _sync_claude_event("PostToolUse", post_bash_entry),
-                _sync_claude_event("PostToolUse", post_track_entry),
-                _sync_claude_event("PreCompact", precompact_entry),
-                _sync_claude_event("PostCompact", postcompact_entry),
-                _sync_claude_event("Stop", stop_entry),
+                cls._sync_claude_event(hooks, "SessionStart", [session_entry], claude_cmd),
+                cls._sync_claude_event(hooks, "UserPromptSubmit", [prompt_entry], claude_cmd),
+                cls._sync_claude_event(hooks, "PreToolUse", [bash_entry, write_entry, read_entry, stale_edit_entry], claude_cmd),
+                cls._sync_claude_event(hooks, "PostToolUse", [post_bash_entry, post_track_entry], claude_cmd),
+                cls._sync_claude_event(hooks, "PreCompact", [precompact_entry], claude_cmd),
+                cls._sync_claude_event(hooks, "PostCompact", [postcompact_entry], claude_cmd),
+                cls._sync_claude_event(hooks, "Stop", [stop_entry], claude_cmd),
             ]) or status_changed
             if not changed:
                 return True, "TokenSafe Claude Code hooks already registered"
@@ -631,7 +1004,7 @@ class AgentInstaller:
             events = hooks_block.get("events") if isinstance(hooks_block.get("events"), dict) else {}
 
             legacy_scripts = ("session_start.py", "pre_invocation.py", "pre_tool_use.py", "post_tool_use.py", "stop_hook.py")
-            expected = os.path.join(PROJECT_ROOT, "hooks", "zcode_hook.py")
+            expected = os.path.join(cls._install_root(), "hooks", "zcode_hook.py")
 
             def _zcode_entry() -> dict:
                 return {"hooks": [{
