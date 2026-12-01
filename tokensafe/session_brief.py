@@ -14,39 +14,44 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from typing import Any, Dict, List, Optional
 
 from tokensafe.backend_release import BACKEND_NPM_VERSION, BACKEND_RELEASE_TAG
 
 MAX_BRIEF_CHARS = 1200
 
+# Canonical first call on an OUMV-ready root, shared by every surface (rules,
+# SessionStart directives, this brief, the read advisory, MCP tool description):
+# `brief` for a named file/symbol, `status` when unsure about the root, and
+# `observe` L1+ only for live UI/runtime state.
+FIRST_CALL = "tokensafe:oumv(action='brief', target='<file|symbol>')"
+_FIRST_CALL_HINT = f"Call {FIRST_CALL} before reading a file (observe L1+ for live UI state)"
+
 _FRONTEND_LINES = {
     "react": (
         "frontend {provider}/{framework}: OUMV live via `tokensafe dev` "
-        "(zero repo footprint, L0-L4, OCC edits). Call tokensafe:oumv(action='observe', level='L1') "
-        "before reading files; run `tokensafe dev` if no runtime is live."
+        "(zero repo footprint, L0-L4, OCC edits). " + _FIRST_CALL_HINT + "; "
+        "run `tokensafe dev` if no runtime is live."
     ),
     "solid": (
         "frontend solid/{framework}: OUMV live via `tokensafe dev --framework solid` "
-        "(zero repo footprint, L0-L4, OCC edits; certified L3 in a browser). Call "
-        "tokensafe:oumv(action='observe', level='L1') before reading files."
+        "(zero repo footprint, L0-L4, OCC edits; certified L3 in a browser). " + _FIRST_CALL_HINT + "."
     ),
     "angular": (
         "frontend angular/{framework}: OUMV live via `tokensafe dev --framework angular` "
         "on the Vite/Analog dev server (window.ng discovery, L0-L4, OCC edits; certified "
-        "L3 in a browser). Call tokensafe:oumv(action='observe', level='L1') before "
-        "reading files. `ng serve` is supported through `tokensafe inject` (the `tokensafe-ui:dev-server` builder); the Vite/Analog path stays zero-footprint."
+        "L3 in a browser). " + _FIRST_CALL_HINT + ". "
+        "`ng serve` is supported through `tokensafe inject` (the `tokensafe-ui:dev-server` builder); the Vite/Analog path stays zero-footprint."
     ),
     "vue": (
         "frontend {provider}/{framework}: OUMV live via `tokensafe dev --framework vue` "
-        "(zero repo footprint, L0-L4, OCC edits; certified L3 in a browser). Call "
-        "tokensafe:oumv(action='observe', level='L1') before reading files; run "
-        "`tokensafe dev --framework vue` if no runtime is live."
+        "(zero repo footprint, L0-L4, OCC edits; certified L3 in a browser). " + _FIRST_CALL_HINT + "; "
+        "run `tokensafe dev --framework vue` if no runtime is live."
     ),
     "nextjs": (
         "frontend {provider}/{framework}: OUMV via `tokensafe inject` (App Router handler + browser "
-        "bridge, three generated files) or `tokensafe dev` for live browser RPC. Call "
-        "tokensafe:oumv(action='observe', level='L1') before reading files."
+        "bridge, three generated files) or `tokensafe dev` for live browser RPC. " + _FIRST_CALL_HINT + "."
     ),
 }
 
@@ -63,7 +68,7 @@ _BACKEND_LINES = {
     "fastapi": (
         "backend fastapi/fastapi: OUMV auto-mounts when the dev server runs through "
         "`tokensafe run-backend uvicorn <module:app> --reload` (RPC at /__oumv/rpc). "
-        "Prefer tokensafe:oumv(action='observe'|'understand'|'mutate'|'verify') over grep/curl."
+        "Prefer tokensafe:oumv over grep/curl: action='brief' for a file/symbol, 'understand'/'verify' for endpoints."
     ),
     "starlette": (
         "backend {provider}/{framework}: OUMV auto-mounts via `tokensafe run-backend uvicorn "
@@ -207,7 +212,7 @@ def _routing_line(kind: str, entry: Dict[str, Any]) -> str:
         live = "; start live bridge via `tokensafe dev`" if entry.get("vite") else ""
         return (
             f"- {kind} {provider}/{framework}: OUMV ready{via}{live}; call "
-            "tokensafe:oumv(action='status'|'observe'|'mutate') before reading files."
+            f"{FIRST_CALL} before reading a file."
         )
     return (
         f"- {provider}/{framework}: OUMV has no adapter yet — use "
@@ -268,7 +273,7 @@ def _extra_root_lines(roots: List[str], seen: set) -> List[str]:
             if supported:
                 lines.append(
                     f"- {path}: {kind} {provider}/{framework} — OUMV ready; "
-                    f"tokensafe:oumv(workspace_dir='{path}') for status/observe/mutate."
+                    f"tokensafe:oumv(action='brief', target='<file|symbol>', workspace_dir='{path}')."
                 )
             else:
                 lines.append(
@@ -368,6 +373,131 @@ def _truncate_by_rank(entries: List[tuple], max_chars: int) -> str:
     return brief
 
 
+MAX_CONTAINER_CHILDREN = 12
+_CONTAINER_SCAN_LIMIT = 256       # depth-1 entries examined before giving up
+_CONTAINER_TIME_BUDGET = 2.0      # seconds for discovery + per-child classification
+_CONTAINER_SKIP_DIRS = frozenset({
+    "node_modules", "vendor", "venv", "env", "__pycache__", "site-packages",
+    "dist", "build", "out", "target", "coverage", "Library", "Applications",
+})
+
+
+def _container_eligible(path: str) -> bool:
+    """A folder may be treated as a container of repos (never home/system/plugin)."""
+    try:
+        from tokensafe.paths import is_plugin_or_system_dir
+        if is_plugin_or_system_dir(path):
+            return False
+        real = os.path.realpath(path)
+        home = os.path.realpath(os.path.expanduser("~"))
+        if real == home or real.startswith(home + os.sep + "."):
+            return False
+        return os.path.dirname(real) != real
+    except Exception:
+        return False
+
+
+def container_child_roots(
+    path: Optional[str],
+    max_children: int = MAX_CONTAINER_CHILDREN,
+    deadline: Optional[float] = None,
+) -> List[str]:
+    """Immediate child project roots of a folder that holds several repos.
+
+    Opening a parent folder (``~/code/app`` with ``frontend/``, ``backend/``, …
+    each its own repo) used to yield no brief at all. Discovery is depth 1 only,
+    sorted, skips hidden and vendor/build dirs, stops at ``max_children + 1``
+    hits (the extra one only signals "more") and at ``deadline``. The home dir,
+    hidden home subdirs, plugin/system dirs and the filesystem root never count
+    as containers, so plain chats stay brief-free.
+    """
+    if not path or not os.path.isdir(path) or not _container_eligible(path):
+        return []
+    if deadline is None:
+        deadline = time.monotonic() + _CONTAINER_TIME_BUDGET
+    names: List[str] = []
+    try:
+        with os.scandir(path) as it:
+            for idx, entry in enumerate(it):
+                if idx >= _CONTAINER_SCAN_LIMIT:
+                    break
+                name = entry.name
+                if name.startswith(".") or name in _CONTAINER_SKIP_DIRS:
+                    continue
+                try:
+                    if entry.is_dir():
+                        names.append(name)
+                except OSError:
+                    continue
+    except OSError:
+        return []
+    base = os.path.abspath(path)
+    roots: List[str] = []
+    for name in sorted(names, key=lambda n: (n.lower(), n)):
+        if len(roots) > max_children or time.monotonic() > deadline:
+            break
+        child = os.path.join(base, name)
+        if _is_root(child):
+            roots.append(child)
+    return roots
+
+
+def _child_verdict(container: str, child: str, deadline: float) -> tuple:
+    """(rank, line): one compact verdict per child repo of a container folder."""
+    name = os.path.relpath(child, container) + "/"
+    if time.monotonic() > deadline:
+        return (6, f"- {name}: not classified (time budget) → oumv(action='status', workspace_dir='<repo>')")
+    try:
+        from tokensafe.retrofit import detect_project_stack_cached
+        stack = detect_project_stack_cached(child)
+    except Exception:
+        stack = {}
+    labels = _stack_labels(stack or {})
+    if not labels:
+        return (5, f"- {name}: no frontend/backend stack detected → repo_map/scoped_search(project_path='<repo>')")
+    ready = any(label[3] for label in labels)
+    parts = ", ".join(
+        f"{kind} {provider}/{framework} ({'OUMV ready' if supported else 'no adapter'})"
+        for kind, provider, framework, supported, _adapter in labels
+    )
+    tail = (
+        "oumv(action='brief', target='<file|symbol>', workspace_dir='<repo>')"
+        if ready
+        else "repo_map/smart_read_file(project_path='<repo>')"
+    )
+    return (2 if ready else 4, f"- {name}: {parts} → {tail}")
+
+
+def _container_brief(
+    container: str,
+    children: List[str],
+    max_chars: int,
+    extra_workspaces: Optional[List[str]],
+    deadline: float,
+) -> str:
+    """Routing brief for a folder of repos: one verdict line per child root."""
+    shown = children[:MAX_CONTAINER_CHILDREN]
+    base = os.path.abspath(container)
+    entries: List[tuple] = [(0, "[TokenSafe OUMV routing brief]")]
+    entries.append((
+        1,
+        f"- scope: {base} is a folder of {len(shown)}{'+' if len(children) > len(shown) else ''} repos, "
+        f"not a project; verdicts are per repo (<repo> = {base}/<name>). Pass workspace_dir='<repo>' "
+        "to oumv and project_path='<repo>' to repo_map/scoped_search; oumv(action='status', "
+        "workspace_dir='<repo>') when unsure.",
+    ))
+    for child in shown:
+        entries.append(_child_verdict(base, child, deadline))
+    if len(children) > len(shown):
+        entries.append((3, f"- more repos under {base}: oumv(action='status', workspace_dir='<repo>')"))
+    seen = {os.path.realpath(base)} | {os.path.realpath(c) for c in shown}
+    extra_lines = _extra_root_lines(extra_workspaces or [], seen)
+    if extra_lines:
+        entries.append((5, "- other workspace roots:"))
+        entries.extend((6, line) for line in extra_lines)
+    return _truncate_by_rank(entries, max_chars)
+
+
 def build_workspace_brief(
     workspace: Optional[str] = None,
     include_live: bool = False,
@@ -380,11 +510,20 @@ def build_workspace_brief(
     session (ZCode ``workspacePaths[1:]``, ``TOKENSAFE_WORKSPACES``). Every root
     is classified on its own: the primary verdict must never be read as a
     statement about another repository, so the brief always states its scope.
+
+    A folder that is not a project itself but holds project roots one level down
+    (a "container" of repos) gets one verdict line per child repo instead of
+    nothing; this is the single entry point every hook and MCP ``initialize``
+    calls, so all hosts behave the same.
     """
     if not workspace or not os.path.isdir(workspace):
         return ""
     if not _is_root(workspace):
-        return ""
+        deadline = time.monotonic() + _CONTAINER_TIME_BUDGET
+        children = container_child_roots(workspace, deadline=deadline)
+        if not children:
+            return ""
+        return _container_brief(workspace, children, max_chars, extra_workspaces, deadline)
 
     try:
         from tokensafe.retrofit import detect_project_stack_cached
