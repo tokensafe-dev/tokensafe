@@ -6,8 +6,8 @@ import unittest
 import os
 import shutil
 import tempfile
-from src.mistakes import MistakesLedger
-from src.loop_detector import LoopDetector
+from tokensafe.mistakes import MistakesLedger
+from tokensafe.loop_detector import LoopDetector
 
 
 class TestMistakesLedger(unittest.TestCase):

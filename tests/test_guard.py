@@ -1,7 +1,7 @@
 import os
 import tempfile
 import unittest
-from src.guard import TokenSafeGuard, GuardResult
+from tokensafe.guard import TokenSafeGuard, GuardResult
 
 class TestTokenSafeGuard(unittest.TestCase):
 

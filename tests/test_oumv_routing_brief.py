@@ -6,7 +6,7 @@ import shutil
 import tempfile
 import unittest
 
-from src.session_brief import build_workspace_brief
+from tokensafe.session_brief import build_workspace_brief
 
 
 class TestOumvRoutingBrief(unittest.TestCase):
@@ -130,7 +130,7 @@ class TestOumvRoutingBrief(unittest.TestCase):
         self.assertIn("workspace_dir=", brief)
 
     def test_workspace_roots_helpers(self):
-        from src.session_brief import workspace_roots_from_env, workspace_roots_from_payload
+        from tokensafe.session_brief import workspace_roots_from_env, workspace_roots_from_payload
 
         payload = {"workspacePaths": [self.tmp, "/b"]}
         self.assertEqual(workspace_roots_from_payload(payload), [self.tmp, "/b"])

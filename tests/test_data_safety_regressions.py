@@ -13,11 +13,11 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from src import installer
-from src.installer import AgentInstaller
-from src.command_sanitizer import CommandSanitizer
-from src import i18n_catalog
-from src.auto_inject import _SITECUSTOMIZE
+from tokensafe import installer
+from tokensafe.installer import AgentInstaller
+from tokensafe.command_sanitizer import CommandSanitizer
+from tokensafe import i18n_catalog
+from tokensafe.auto_inject import _SITECUSTOMIZE
 
 
 class _TmpHome(unittest.TestCase):

@@ -1,5 +1,5 @@
 import unittest
-from src.tokenizer import TokenCounter, count_tokens
+from tokensafe.tokenizer import TokenCounter, count_tokens
 
 class TestTokenizer(unittest.TestCase):
     def test_empty_string(self):

@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from src.installer import AgentInstaller, AGENTS_REGISTRY
+from tokensafe.installer import AgentInstaller, AGENTS_REGISTRY
 
 
 class TestKimiIntegration(unittest.TestCase):
@@ -72,7 +72,7 @@ class TestKimiIntegration(unittest.TestCase):
         }
 
         with patch.dict(AGENTS_REGISTRY, {"kimi": custom_registry_entry}), \
-             patch("src.installer.HOME", fake_home):
+             patch("tokensafe.installer.HOME", fake_home):
             ok, msg = AgentInstaller.install_mcp_config("kimi")
             self.assertTrue(ok)
 
@@ -107,7 +107,7 @@ class TestKimiIntegration(unittest.TestCase):
         os.makedirs(kimi_dir, exist_ok=True)
         config_path = os.path.join(kimi_dir, "config.toml")
 
-        with patch("src.installer.HOME", fake_home):
+        with patch("tokensafe.installer.HOME", fake_home):
             ok, msg = AgentInstaller.install_hooks_config("kimi")
             self.assertTrue(ok)
             self.assertTrue(os.path.isfile(config_path))

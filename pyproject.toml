@@ -41,7 +41,7 @@ classifiers = [
     "Programming Language :: Python :: 3.13"
 ]
 # Required: cryptography. Everything below it is optional at runtime
-# (tree-sitter grammars -> src/treesitter_backend.py stdlib fallback,
+# (tree-sitter grammars -> tokensafe/treesitter_backend.py stdlib fallback,
 # Pillow -> macOS sips), but stays in the default install so
 # `pip install tokensafe` ships the complete tool.
 dependencies = [
@@ -70,11 +70,11 @@ Documentation = "https://tokensafe.dev"
 Issues = "https://github.com/tokensafe-dev/tokensafe/issues"
 
 [project.scripts]
-tokensafe = "src.cli:main"
-tokensafe-proxy = "src.proxy:main"
-tokensafe-mcp = "src.mcp_server:main"
-tokensafe-stats = "src.dashboard:main"
+tokensafe = "tokensafe.cli:main"
+tokensafe-proxy = "tokensafe.proxy:main"
+tokensafe-mcp = "tokensafe.mcp_server:main"
+tokensafe-stats = "tokensafe.dashboard:main"
 
 [tool.setuptools.packages.find]
-include = ["src*"]
-exclude = ["src.cloud_backend*", "src.cloud*", "src.mailer*", "src.weekly_digest*"]
+include = ["tokensafe*"]
+exclude = ["tokensafe.cloud_backend*", "tokensafe.cloud*", "tokensafe.mailer*", "tokensafe.weekly_digest*"]

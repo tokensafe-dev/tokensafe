@@ -3,7 +3,7 @@ import shutil
 import tempfile
 import unittest
 
-from src.competitors import CompetitorAuditor, COMPETITORS_SPEC
+from tokensafe.competitors import CompetitorAuditor, COMPETITORS_SPEC
 
 
 class TestCompetitorAuditor(unittest.TestCase):

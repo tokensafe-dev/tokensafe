@@ -8,8 +8,8 @@ from unittest.mock import patch
 
 from hooks.pre_tool_use import _handle as handle_pre_tool_use
 from hooks.pre_invocation import _handle as handle_pre_invocation
-from src.mistakes import MistakesLedger
-from src import metrics as metrics_mod
+from tokensafe.mistakes import MistakesLedger
+from tokensafe import metrics as metrics_mod
 
 
 class TestHooksGuard(unittest.TestCase):
@@ -170,7 +170,7 @@ class TestHooksGuard(unittest.TestCase):
         self.assertIn("Dead-End Loop", reason)
 
     def test_mcp_query_dependency_and_slice_type(self):
-        from src.mcp_server import handle_tool_call
+        from tokensafe.mcp_server import handle_tool_call
 
         # 1. Test query_dependency via MCP
         lock_path = os.path.join(self.tmp_dir.name, "package-lock.json")

@@ -10,7 +10,7 @@ import shutil
 import tempfile
 import unittest
 
-from src.graph_engine import GraphEngine
+from tokensafe.graph_engine import GraphEngine
 
 
 GO_SOURCE = """package store
@@ -121,7 +121,7 @@ class OumvFileTargetTest(unittest.TestCase):
         self.assertIn("apps/web/src/lib/api.ts", self.graph.file_symbols)
 
     def test_dispatch_accepts_path_as_the_observe_target(self):
-        from src.mcp_server import _dispatch_tool_call
+        from tokensafe.mcp_server import _dispatch_tool_call
         res = _dispatch_tool_call(
             "oumv",
             {"action": "observe", "level": "L1", "path": self.go_file},

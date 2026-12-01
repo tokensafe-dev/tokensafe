@@ -10,7 +10,7 @@ import shutil
 import tempfile
 import unittest
 
-from src.graph_engine import CodeGraph
+from tokensafe.graph_engine import CodeGraph
 
 
 class TestApiRouteLinking(unittest.TestCase):

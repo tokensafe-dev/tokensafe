@@ -5,7 +5,7 @@ import os
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, PROJECT_ROOT)
 
-from src.cli import summarize_unittest_output
+from tokensafe.cli import summarize_unittest_output
 
 
 class TestSummarizeUnittestOutput(unittest.TestCase):

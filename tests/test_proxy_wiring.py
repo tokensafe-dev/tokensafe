@@ -10,8 +10,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from src.installer import AgentInstaller
-from src import proxy as proxy_mod
+from tokensafe.installer import AgentInstaller
+from tokensafe import proxy as proxy_mod
 
 
 class TestProxyRouteTable(unittest.TestCase):

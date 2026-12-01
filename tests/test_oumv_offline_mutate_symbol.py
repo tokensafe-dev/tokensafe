@@ -10,7 +10,7 @@ import shutil
 import tempfile
 import unittest
 
-from src.oumv_gateway import OUMVGateway
+from tokensafe.oumv_gateway import OUMVGateway
 
 SOURCE = """package store
 

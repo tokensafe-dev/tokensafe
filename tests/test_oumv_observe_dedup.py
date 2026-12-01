@@ -13,10 +13,10 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-import src.mcp_server as mcp
-from src.graph_engine import CodeGraph, GraphEngine
-from src.oumv_gateway import OUMVGateway
-from src.scoped_search import ScopedSearch
+import tokensafe.mcp_server as mcp
+from tokensafe.graph_engine import CodeGraph, GraphEngine
+from tokensafe.oumv_gateway import OUMVGateway
+from tokensafe.scoped_search import ScopedSearch
 
 
 def _large_module():

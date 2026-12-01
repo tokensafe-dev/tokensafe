@@ -23,22 +23,22 @@ class TestFoldPolicy(unittest.TestCase):
         os.environ.pop("TOKENSAFE_FOLD_BAND", None)
         os.environ.pop("TOKENSAFE_CONTEXT_CEILING", None)
         os.environ.pop("TOKENSAFE_CONTEXT_WINDOW", None)
-        from src.metrics import MetricsTracker
+        from tokensafe.metrics import MetricsTracker
         self.tracker = MetricsTracker()
         self.addCleanup(self.tracker.close)
-        self.snapshot = patch("src.burn_monitor.collect_live_burn_snapshot", lambda **kwargs: None)
+        self.snapshot = patch("tokensafe.burn_monitor.collect_live_burn_snapshot", lambda **kwargs: None)
         self.snapshot.start()
         self.addCleanup(self.snapshot.stop)
 
     def test_effective_limit_is_band_of_window_capped_by_ceiling(self):
-        from src.governor import ContextBudget
+        from tokensafe.governor import ContextBudget
         self.assertEqual(ContextBudget.effective_limit("gemini-3.8-flash"), 200_000)
         self.assertEqual(ContextBudget.effective_limit("claude-opus-4.6"), 140_000)
         self.assertEqual(ContextBudget.effective_limit("gpt-5"), 89_600)
         self.assertEqual(ContextBudget.effective_limit(""), 140_000)
 
     def test_band_and_ceiling_are_overridable(self):
-        from src.governor import ContextBudget
+        from tokensafe.governor import ContextBudget
         with patch.dict(os.environ, {"TOKENSAFE_FOLD_BAND": "0.50"}):
             self.assertEqual(ContextBudget.effective_limit("claude-opus-4.6"), 100_000)
         with patch.dict(os.environ, {"TOKENSAFE_CONTEXT_CEILING": "100000"}):
@@ -48,7 +48,7 @@ class TestFoldPolicy(unittest.TestCase):
             self.assertEqual(ContextBudget.effective_limit("claude-opus-4.6"), 140_000)
 
     def test_the_warning_band_follows_the_fold_budget_not_the_window(self):
-        from src.governor import ContextBudget
+        from tokensafe.governor import ContextBudget
         # 130k of a 200k window is 65% of the window but 92.9% of the 140k budget.
         budget = ContextBudget.estimate(
             self.tracker, session_id="s", window_tokens=200_000, prompt_tokens=130_000
@@ -60,7 +60,7 @@ class TestFoldPolicy(unittest.TestCase):
         self.assertEqual(budget["window_tokens"], 200_000)
 
     def test_crossing_the_budget_is_critical_and_a_1m_window_folds_at_the_ceiling(self):
-        from src.governor import ContextBudget
+        from tokensafe.governor import ContextBudget
         budget = ContextBudget.estimate(
             self.tracker, session_id="s2", model="gemini-3.8-flash", prompt_tokens=150_000
         )
@@ -78,7 +78,7 @@ class TestFoldPolicy(unittest.TestCase):
         self.assertEqual(over["threshold"], "critical")
 
     def test_estimated_budgets_never_trigger_a_warning(self):
-        from src.governor import ContextBudget
+        from tokensafe.governor import ContextBudget
         self.tracker.record_event("s4", "TOOL_READ", 400_000, 400_000)
         budget = ContextBudget.estimate(self.tracker, session_id="s4", window_tokens=200_000)
         self.assertEqual(budget["measurement"], "estimated")
@@ -86,7 +86,7 @@ class TestFoldPolicy(unittest.TestCase):
         self.assertEqual(budget["threshold"], "notice")
 
     def test_unknown_budget_reports_no_budget_pct(self):
-        from src.governor import ContextBudget
+        from tokensafe.governor import ContextBudget
         budget = ContextBudget.estimate(self.tracker, session_id="empty", window_tokens=200_000)
         self.assertIsNone(budget["budget_pct"])
         self.assertIsNone(budget["used_pct"])

@@ -7,7 +7,7 @@ from unittest.mock import patch
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, PROJECT_ROOT)
 
-from src import paths
+from tokensafe import paths
 
 
 class TestResolveDataDir(unittest.TestCase):

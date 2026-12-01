@@ -1,7 +1,7 @@
 import unittest
 import tempfile
 import os
-from src.slicer import ToolSlicer
+from tokensafe.slicer import ToolSlicer
 
 class TestToolSlicer(unittest.TestCase):
     def setUp(self):

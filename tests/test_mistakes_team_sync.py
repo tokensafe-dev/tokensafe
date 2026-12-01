@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from src.mistakes import MistakesLedger
+from tokensafe.mistakes import MistakesLedger
 
 
 class TestMistakesTeamSync(unittest.TestCase):
@@ -65,7 +65,7 @@ class TestMistakesTeamSync(unittest.TestCase):
         self.assertFalse(is_blocked)
         self.assertEqual(reason, "")
 
-    @patch("src.team_cache.TeamCache.put")
+    @patch("tokensafe.team_cache.TeamCache.put")
     def test_team_cache_broadcast_with_secret_redaction(self, mock_team_put):
         project_root = self.tmp_dir.name
         secret_val = "sk-ant-" + "x" * 45
@@ -99,7 +99,7 @@ class TestMistakesTeamSync(unittest.TestCase):
         self.assertIn("Circular import", prompt)
         self.assertIn("Missing redis host", prompt)
 
-    @patch("src.team_cache.TeamCache.list_entries")
+    @patch("tokensafe.team_cache.TeamCache.list_entries")
     def test_team_mistakes_merge_and_ttl_cache(self, mock_list_entries):
         import json
         MistakesLedger._team_mistakes_cache = []

@@ -4,7 +4,7 @@ import shutil
 import tempfile
 import unittest
 
-from src.schema_slicer import SchemaSlicer
+from tokensafe.schema_slicer import SchemaSlicer
 
 
 class TestSchemaSlicer(unittest.TestCase):
@@ -137,7 +137,7 @@ input PostInput { title: String }
         self.assertIsNone(SchemaSlicer.detect(pyf))
 
     def test_mcp_smart_read_file_routes_schema_files(self):
-        from src.mcp_server import _dispatch_tool_call
+        from tokensafe.mcp_server import _dispatch_tool_call
         p = self._write("openapi.json", json.dumps(self._openapi_spec()))
         res = _dispatch_tool_call("smart_read_file", {"path": p, "symbol": "/users/{id}"})
         text = res["content"][0]["text"]

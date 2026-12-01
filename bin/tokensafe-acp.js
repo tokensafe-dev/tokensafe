@@ -3,7 +3,7 @@
 /**
  * ACP (Agent Client Protocol) entry point for editors that spawn a Node command.
  *
- * The protocol server itself is Python (src/acp/server.py): it owns the session
+ * The protocol server itself is Python (tokensafe/acp/server.py): it owns the session
  * kernel, the tool guard and the permission prompts. This shim exists only so an
  * editor config can name a Node executable — it reuses the main launcher's
  * runtime resolution (system CPython, ~/.tokensafe/venv, then the pinned managed

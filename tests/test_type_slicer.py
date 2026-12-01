@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from src.type_slicer import TypeSlicer
+from tokensafe.type_slicer import TypeSlicer
 
 
 class TestTypeSlicer(unittest.TestCase):
@@ -102,7 +102,7 @@ export interface Response {
         self.assertTrue(res3["found"])
         self.assertEqual(res3["source"], "L2_sqlite")
 
-    @patch("src.team_cache.TeamCache.get")
+    @patch("tokensafe.team_cache.TeamCache.get")
     def test_l3_team_cache_hit(self, mock_team_get):
         mock_team_get.return_value = "export interface CloudSession { id: string; user: string; }"
 
@@ -113,7 +113,7 @@ export interface Response {
         self.assertIn("interface CloudSession", res["type_code"])
         self.assertEqual(res.get("_dts_bytes"), 0)
 
-    @patch("src.team_cache.TeamCache.get")
+    @patch("tokensafe.team_cache.TeamCache.get")
     def test_l3_team_cache_with_dts_bytes_and_l2_backfill(self, mock_team_get):
         mock_team_get.return_value = json.dumps({
             "code": "export interface TeamUser { id: string; role: string; }",
@@ -190,7 +190,7 @@ export interface Response {
         self.assertTrue(res["found"])
 
         import sqlite3
-        from src.type_slicer import TypeSlicer as TS
+        from tokensafe.type_slicer import TypeSlicer as TS
         db = sqlite3.connect(os.path.join(self.tmp_dir.name, "type_cache.db"))
         keys = [r[0] for r in db.execute("SELECT type_key FROM type_cache").fetchall()]
         db.close()

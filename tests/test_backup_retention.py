@@ -6,7 +6,7 @@ import tempfile
 import time
 import unittest
 
-from src.oumv_gateway import OUMVGateway
+from tokensafe.oumv_gateway import OUMVGateway
 
 
 class BackupRetentionTest(unittest.TestCase):

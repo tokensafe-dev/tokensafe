@@ -6,7 +6,7 @@ import shutil
 import tempfile
 import unittest
 
-from src.scaffold import ProjectScaffolder
+from tokensafe.scaffold import ProjectScaffolder
 
 
 class TestScaffoldRecipes(unittest.TestCase):

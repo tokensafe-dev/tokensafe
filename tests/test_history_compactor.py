@@ -2,7 +2,7 @@ import unittest
 import tempfile
 import json
 import os
-from src.history_compactor import HistoryCompactor
+from tokensafe.history_compactor import HistoryCompactor
 
 class TestHistoryCompactor(unittest.TestCase):
     def setUp(self):
@@ -42,7 +42,7 @@ class TestHistoryCompactor(unittest.TestCase):
         self.assertLess(fold_t, orig_t)
 
     def test_orientation_digest_with_user_goal_and_edits(self):
-        from src.history_compactor import _clean_goal_text
+        from tokensafe.history_compactor import _clean_goal_text
         raw_prompt = "<USER_REQUEST>\n1. Fix authentication retry bug in src/auth.ts\n</USER_REQUEST>"
         cleaned = _clean_goal_text(raw_prompt)
         self.assertEqual(cleaned, "Fix authentication retry bug in src/auth.ts")

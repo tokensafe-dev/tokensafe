@@ -1,8 +1,8 @@
 import unittest
 import tempfile
 import os
-from src.agent_firewall import AgentFirewall
-from src.metrics import MetricsTracker
+from tokensafe.agent_firewall import AgentFirewall
+from tokensafe.metrics import MetricsTracker
 
 class TestAgentFirewall(unittest.TestCase):
     def setUp(self):

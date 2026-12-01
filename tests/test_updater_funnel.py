@@ -9,16 +9,16 @@ PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
-from src.installer import AgentInstaller
-from src.license_manager import LicenseManager
+from tokensafe.installer import AgentInstaller
+from tokensafe.license_manager import LicenseManager
 
 
 class TestUpdaterFunnel(unittest.TestCase):
     def test_update_prompts_guest_with_usage_and_accepts(self):
         quota_data = {"tier": "guest", "monthly_saved": 12345, "monthly_limit": 50000, "is_quota_exceeded": False}
         with mock.patch.dict(os.environ, {"TOKENSAFE_TEST_PROMPT": "1"}), \
-             mock.patch("src.license_manager.LicenseManager.get_active_license", return_value=("guest", {"email": ""})), \
-             mock.patch("src.license_manager.LicenseManager.check_quota", return_value=quota_data), \
+             mock.patch("tokensafe.license_manager.LicenseManager.get_active_license", return_value=("guest", {"email": ""})), \
+             mock.patch("tokensafe.license_manager.LicenseManager.check_quota", return_value=quota_data), \
              mock.patch("os.path.exists", return_value=True), \
              mock.patch("sys.stdout.isatty", return_value=True), \
              mock.patch("sys.stdin.isatty", return_value=True):
@@ -26,7 +26,7 @@ class TestUpdaterFunnel(unittest.TestCase):
             captured_out = io.StringIO()
             with mock.patch("sys.stdout", captured_out), \
                  mock.patch("sys.stdin.readline", return_value="y\n"), \
-                 mock.patch("src.cli.main") as m_cli_main:
+                 mock.patch("tokensafe.cli.main") as m_cli_main:
 
                 AgentInstaller.maybe_prompt_account_login(context="update")
 
@@ -39,8 +39,8 @@ class TestUpdaterFunnel(unittest.TestCase):
     def test_update_guest_declines_cleanly_without_nag(self):
         quota_data = {"tier": "guest", "monthly_saved": 30000, "monthly_limit": 50000, "is_quota_exceeded": False}
         with mock.patch.dict(os.environ, {"TOKENSAFE_TEST_PROMPT": "1"}), \
-             mock.patch("src.license_manager.LicenseManager.get_active_license", return_value=("guest", {"email": ""})), \
-             mock.patch("src.license_manager.LicenseManager.check_quota", return_value=quota_data), \
+             mock.patch("tokensafe.license_manager.LicenseManager.get_active_license", return_value=("guest", {"email": ""})), \
+             mock.patch("tokensafe.license_manager.LicenseManager.check_quota", return_value=quota_data), \
              mock.patch("os.path.exists", return_value=True), \
              mock.patch("sys.stdout.isatty", return_value=True), \
              mock.patch("sys.stdin.isatty", return_value=True):
@@ -48,7 +48,7 @@ class TestUpdaterFunnel(unittest.TestCase):
             captured_out = io.StringIO()
             with mock.patch("sys.stdout", captured_out), \
                  mock.patch("sys.stdin.readline", return_value="n\n"), \
-                 mock.patch("src.cli.main") as m_cli_main:
+                 mock.patch("tokensafe.cli.main") as m_cli_main:
 
                 AgentInstaller.maybe_prompt_account_login(context="update")
 
@@ -60,11 +60,11 @@ class TestUpdaterFunnel(unittest.TestCase):
 
     def test_update_skips_when_authenticated(self):
         with mock.patch.dict(os.environ, {"TOKENSAFE_TEST_PROMPT": "1"}), \
-             mock.patch("src.license_manager.LicenseManager.get_active_license", return_value=("free", {"tier": "free", "email": "dev@example.com"})):
+             mock.patch("tokensafe.license_manager.LicenseManager.get_active_license", return_value=("free", {"tier": "free", "email": "dev@example.com"})):
 
             captured_out = io.StringIO()
             with mock.patch("sys.stdout", captured_out), \
-                 mock.patch("src.cli.main") as m_cli_main:
+                 mock.patch("tokensafe.cli.main") as m_cli_main:
 
                 AgentInstaller.maybe_prompt_account_login(context="update")
 
@@ -74,13 +74,13 @@ class TestUpdaterFunnel(unittest.TestCase):
 
     def test_update_skips_non_interactive(self):
         with mock.patch.dict(os.environ, {"TOKENSAFE_TEST_PROMPT": "1"}), \
-             mock.patch("src.license_manager.LicenseManager.get_active_license", return_value=("guest", {"email": ""})), \
+             mock.patch("tokensafe.license_manager.LicenseManager.get_active_license", return_value=("guest", {"email": ""})), \
              mock.patch("sys.stdin.isatty", return_value=False), \
              mock.patch("os.path.exists", return_value=False):
 
             captured_out = io.StringIO()
             with mock.patch("sys.stdout", captured_out), \
-                 mock.patch("src.cli.main") as m_cli_main:
+                 mock.patch("tokensafe.cli.main") as m_cli_main:
 
                 AgentInstaller.maybe_prompt_account_login(context="update")
 
@@ -92,12 +92,12 @@ class TestUpdaterFunnel(unittest.TestCase):
 
     def test_cli_check_update_shows_guest_quota_hint(self):
         quota_data = {"tier": "guest", "monthly_saved": 7500, "monthly_limit": 50000, "is_quota_exceeded": False}
-        with mock.patch("src.version_checker.VersionChecker.check_version", return_value={"latest_version": "4.1.9", "update_available": False}), \
-             mock.patch("src.version_checker.VersionChecker.get_banner", return_value=None), \
-             mock.patch("src.license_manager.LicenseManager.get_active_license", return_value=("guest", {"email": ""})), \
-             mock.patch("src.license_manager.LicenseManager.check_quota", return_value=quota_data):
+        with mock.patch("tokensafe.version_checker.VersionChecker.check_version", return_value={"latest_version": "4.1.9", "update_available": False}), \
+             mock.patch("tokensafe.version_checker.VersionChecker.get_banner", return_value=None), \
+             mock.patch("tokensafe.license_manager.LicenseManager.get_active_license", return_value=("guest", {"email": ""})), \
+             mock.patch("tokensafe.license_manager.LicenseManager.check_quota", return_value=quota_data):
 
-            from src.cli import main as cli_main
+            from tokensafe.cli import main as cli_main
             captured_out = io.StringIO()
             with mock.patch("sys.stdout", captured_out):
                 cli_main(["check-update"])

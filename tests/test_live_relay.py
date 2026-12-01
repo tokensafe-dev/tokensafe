@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from src.live_relay import LiveRelay, _machine_hash
+from tokensafe.live_relay import LiveRelay, _machine_hash
 
 
 class TestLiveRelay(unittest.TestCase):
@@ -39,7 +39,7 @@ class TestLiveRelay(unittest.TestCase):
         self.assertLessEqual(len(h1), 64)
 
     def test_flush_skips_without_license(self):
-        from src.license_manager import LicenseManager
+        from tokensafe.license_manager import LicenseManager
         relay = LiveRelay()
         relay.record("stats_update", {"tokens_saved": 42})
         opened = []
@@ -49,7 +49,7 @@ class TestLiveRelay(unittest.TestCase):
         self.assertEqual(opened, [], "license-less install must never transmit")
 
     def test_flush_posts_batch_with_license(self):
-        from src.license_manager import LicenseManager
+        from tokensafe.license_manager import LicenseManager
         relay = LiveRelay()
         relay.record("stats_update", {"tokens_saved": 42, "usd_saved": 0.1, "model": "claude"})
         captured = {}

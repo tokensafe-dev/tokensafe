@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch, MagicMock
 
-from src.web_reader import WebReader, sanitize_url
+from tokensafe.web_reader import WebReader, sanitize_url
 
 
 class TestWebReaderCache(unittest.TestCase):
@@ -94,8 +94,8 @@ class TestWebReaderCache(unittest.TestCase):
         self.assertEqual(WebReader.last_tier, "live")
         self.assertEqual(mock_opener.open.call_count, 2)
 
-    @patch("src.team_cache.TeamCache.get")
-    @patch("src.team_cache.TeamCache.put")
+    @patch("tokensafe.team_cache.TeamCache.get")
+    @patch("tokensafe.team_cache.TeamCache.put")
     @patch("urllib.request.build_opener")
     def test_l3_team_cache_hit_and_put(self, mock_build_opener, mock_team_put, mock_team_get):
         url = "https://example.com/shared/team-doc"
@@ -109,8 +109,8 @@ class TestWebReaderCache(unittest.TestCase):
         mock_build_opener.assert_not_called()
 
     # Fake hosts do not resolve; is_safe_url now fails closed on DNS errors.
-    @patch("src.web_reader.socket.getaddrinfo", new=lambda *a, **k: [(2, 1, 6, "", ("93.184.216.34", 443))])
-    @patch("src.team_cache.TeamCache.put")
+    @patch("tokensafe.web_reader.socket.getaddrinfo", new=lambda *a, **k: [(2, 1, 6, "", ("93.184.216.34", 443))])
+    @patch("tokensafe.team_cache.TeamCache.put")
     @patch("urllib.request.build_opener")
     def test_authenticated_requests_bypass_l3(self, mock_build_opener, mock_team_put):
         mock_resp = MagicMock()
@@ -133,8 +133,8 @@ class TestWebReaderCache(unittest.TestCase):
         mock_team_put.assert_not_called()
 
     # Fake hosts do not resolve; is_safe_url now fails closed on DNS errors.
-    @patch("src.web_reader.socket.getaddrinfo", new=lambda *a, **k: [(2, 1, 6, "", ("93.184.216.34", 443))])
-    @patch("src.team_cache.TeamCache.put")
+    @patch("tokensafe.web_reader.socket.getaddrinfo", new=lambda *a, **k: [(2, 1, 6, "", ("93.184.216.34", 443))])
+    @patch("tokensafe.team_cache.TeamCache.put")
     @patch("urllib.request.build_opener")
     def test_userinfo_url_bypasses_l3(self, mock_build_opener, mock_team_put):
         mock_resp = MagicMock()

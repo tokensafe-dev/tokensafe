@@ -1,0 +1,211 @@
+"""
+TokenSafe MCP Response Proxy (v3.3.0).
+
+Transparent stdio JSON-RPC 2.0 proxy for third-party MCP servers.
+Spawns the target MCP server as a subprocess, relays messages bidirectionally,
+and intercepts oversized tool responses (e.g. GitHub, Linear, Slack, Context7).
+When a tool response exceeds MAX_UNFOLDED_CHARS (1500 chars / ~400 tokens), it
+folds the payload, saves the raw original into TokenSafe Reversible Stash, and
+attaches a hash anchor:
+    [TokenSafe folded: #a1b2c3d4 — call tokensafe:expand_ref('a1b2c3d4') to restore raw content]
+"""
+
+import sys
+import os
+import json
+import subprocess
+import threading
+from typing import Dict, Any, Optional, List, Tuple
+
+from tokensafe.stash import stash_block
+from tokensafe.stdio_io import ensure_utf8_stdio
+
+ensure_utf8_stdio()
+
+MAX_UNFOLDED_CHARS = 1500
+MAX_UNFOLDED_LINES = 35
+MAX_UNFOLDED_BYTES = 8800
+HEAD_LINES = 15
+TAIL_LINES = 10
+
+# Tool-surface profiles. Mirrors `_LEAN_TOOL_NAMES` / `TOOLS` in mcp_server.py;
+# kept local so the stdio proxy never imports the whole server module.
+# tests/test_mcp_proxy.py asserts both lists stay in sync.
+DEFAULT_PROFILE_TOOLS = frozenset({
+    "smart_read_file", "scoped_search", "apply_edits", "repo_map",
+    "session_context", "oumv", "run_helper",
+})
+LEAN_PROFILE_TOOLS = frozenset({
+    "smart_read_file", "scoped_search", "apply_edits", "repo_map", "oumv",
+})
+
+
+def _looks_like_tokensafe(cmd: List[str]) -> bool:
+    """Only our own server may have its tools/list filtered."""
+    joined = " ".join(str(part) for part in cmd).lower()
+    return "tokensafe" in joined or "mcp_server.py" in joined
+
+
+def _filter_tools_list(tools: List[Any], profile: str) -> List[Any]:
+    keep = LEAN_PROFILE_TOOLS if profile == "lean" else DEFAULT_PROFILE_TOOLS
+    return [t for t in tools if isinstance(t, dict) and t.get("name") in keep]
+
+
+def fold_tool_text(text: str, tool_name: str = "mcp_tool") -> Tuple[str, bool]:
+    """Folds oversized text and returns (folded_text, was_folded).
+    Strictly enforces MAX_UNFOLDED_BYTES (8800 bytes) to prevent disk spills."""
+    if not text:
+        return text, False
+    from tokensafe.format_parsers.ansi import strip_ansi
+    text = strip_ansi(text)
+    raw_bytes = len(text.encode("utf-8"))
+    lines = text.splitlines()
+
+    if raw_bytes <= MAX_UNFOLDED_BYTES and len(text) <= MAX_UNFOLDED_CHARS and len(lines) <= MAX_UNFOLDED_LINES:
+        return text, False
+
+    # A string catalog (i18n messages) is 100% payload: head/tail keeps the
+    # boilerplate and drops the middle, while a digest says what is inside.
+    try:
+        from tokensafe.format_parsers.i18n_strings import StringCatalogReducer, sniff
+        if sniff(text):
+            digest, was_reduced = StringCatalogReducer.reduce(text, "catalog.ts")
+            if was_reduced:
+                return digest, True
+    except Exception:
+        pass
+
+    hash8, marker = stash_block(text, source=f"mcp:{tool_name}")
+    head = lines[:HEAD_LINES]
+    tail = lines[-TAIL_LINES:]
+    omitted = max(0, len(lines) - (len(head) + len(tail)))
+
+    folded_lines = head + [
+        f"... [{omitted} lines folded by TokenSafe MCP Proxy] ...",
+    ] + tail + [marker]
+    folded_res = "\n".join(folded_lines)
+
+    if len(folded_res.encode("utf-8")) > MAX_UNFOLDED_BYTES:
+        allowed = MAX_UNFOLDED_BYTES - len(marker.encode("utf-8")) - 100
+        folded_res = text.encode("utf-8")[:allowed].decode("utf-8", errors="ignore") + f"\n... [folded]\n{marker}"
+
+    return folded_res, True
+
+
+def compact_mcp_response(resp: Dict[str, Any], toolsafe_server: bool = False) -> Dict[str, Any]:
+    """Compacts tools/call content blocks, and (for our own server only) trims
+    `tools/list` to the declared profile so a host never pays for tool schemas
+    the user turned off."""
+    if not isinstance(resp, dict):
+        return resp
+
+    result = resp.get("result")
+    if not isinstance(result, dict):
+        return resp
+
+    modified = False
+    new_result: Optional[Dict[str, Any]] = None
+
+    if toolsafe_server and isinstance(result.get("tools"), list):
+        profile = os.environ.get("TOKENSAFE_MCP_PROFILE", "").strip().lower()
+        if profile != "full":
+            kept = _filter_tools_list(result["tools"], profile)
+            if len(kept) != len(result["tools"]):
+                new_result = dict(result)
+                new_result["tools"] = kept
+                modified = True
+
+    content = result.get("content")
+    if isinstance(content, list):
+        new_content = []
+        content_changed = False
+        for block in content:
+            if isinstance(block, dict) and block.get("type") == "text":
+                raw_text = block.get("text", "")
+                folded_text, was_folded = fold_tool_text(raw_text)
+                if was_folded:
+                    new_block = dict(block)
+                    new_block["text"] = folded_text
+                    new_content.append(new_block)
+                    content_changed = True
+                else:
+                    new_content.append(block)
+            else:
+                new_content.append(block)
+        if content_changed:
+            new_result = dict(new_result or result)
+            new_result["content"] = new_content
+            modified = True
+
+    if not modified:
+        return resp
+
+    new_resp = dict(resp)
+    new_resp["result"] = new_result
+    return new_resp
+
+
+def run_proxy(target_cmd: List[str]):
+    """Runs the stdio proxy bridging sys.stdin/stdout with target_cmd."""
+    if not target_cmd:
+        sys.stderr.write("TokenSafe MCP Proxy Error: No target command specified.\n")
+        sys.exit(1)
+    toolsafe_server = _looks_like_tokensafe(target_cmd)
+
+    try:
+        proc = subprocess.Popen(
+            target_cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=sys.stderr,
+            bufsize=0,
+        )
+    except Exception as e:
+        sys.stderr.write(f"TokenSafe MCP Proxy Error: Failed to spawn {' '.join(target_cmd)}: {e}\n")
+        sys.exit(1)
+
+    def _forward_stdin():
+        try:
+            while True:
+                line = sys.stdin.readline()
+                if not line:
+                    break
+                if proc.stdin and not proc.stdin.closed:
+                    proc.stdin.write(line.encode("utf-8"))
+                    proc.stdin.flush()
+        except Exception:
+            pass
+        finally:
+            if proc.stdin and not proc.stdin.closed:
+                try:
+                    proc.stdin.close()
+                except Exception:
+                    pass
+
+    t_in = threading.Thread(target=_forward_stdin, daemon=True)
+    t_in.start()
+
+    try:
+        while True:
+            line_bytes = proc.stdout.readline()
+            if not line_bytes:
+                break
+            line_str = line_bytes.decode("utf-8", errors="replace").strip()
+            if not line_str:
+                continue
+
+            # Parse JSON-RPC line
+            try:
+                msg = json.loads(line_str)
+                compacted = compact_mcp_response(msg, toolsafe_server=toolsafe_server)
+                out_line = json.dumps(compacted, ensure_ascii=False) + "\n"
+            except Exception:
+                out_line = line_str + "\n"
+
+            sys.stdout.write(out_line)
+            sys.stdout.flush()
+    except Exception:
+        pass
+    finally:
+        proc.wait()
+        sys.exit(proc.returncode or 0)

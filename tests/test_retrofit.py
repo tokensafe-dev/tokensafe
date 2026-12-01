@@ -9,7 +9,7 @@ import tempfile
 import json
 import shutil
 
-from src.retrofit import (
+from tokensafe.retrofit import (
     detect_project_stack,
     generate_config,
     run_doctor,
@@ -75,7 +75,7 @@ class TestRetrofitEngine(unittest.TestCase):
 
     def test_root_frontend_scope_ignores_tooling_scripts(self):
         """Root-level .ts tooling must not be nudged as OUMV-observable frontend."""
-        from src.retrofit import is_path_in_supported_oumv_scope
+        from tokensafe.retrofit import is_path_in_supported_oumv_scope
         with open(os.path.join(self.test_dir, "package.json"), "w", encoding="utf-8") as f:
             json.dump({"dependencies": {"react": "^18.2.0"}, "devDependencies": {"vite": "^5.0.0"}}, f)
         os.makedirs(os.path.join(self.test_dir, "scripts"))
@@ -151,7 +151,7 @@ require (
 
     def test_zero_footprint_command_names_the_framework(self):
         """`tokensafe dev` must not silently serve a non-React app with the React controller."""
-        from src.retrofit import resolve_zero_footprint_vite_command
+        from tokensafe.retrofit import resolve_zero_footprint_vite_command
         with open(os.path.join(self.test_dir, "package.json"), "w", encoding="utf-8") as f:
             json.dump({
                 "dependencies": {"@angular/core": "^22.3.0"},

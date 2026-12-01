@@ -11,7 +11,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from src.oumv_gateway import OUMVGateway, OUMVRpcError
+from tokensafe.oumv_gateway import OUMVGateway, OUMVRpcError
 
 
 def _no_runtime(**kwargs):
@@ -125,7 +125,7 @@ class OfflineVerifyTest(unittest.TestCase):
                 OUMVGateway.verify(target=self.app, workspace_dir=self.ws)
 
     def test_the_mcp_error_hint_names_static_verify(self):
-        from src.mcp_server import _fallback_error
+        from tokensafe.mcp_server import _fallback_error
 
         text = _fallback_error(
             "oumv_verify", "boom", hint="static verify answers without a live runtime"

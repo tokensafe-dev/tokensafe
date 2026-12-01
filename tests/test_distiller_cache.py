@@ -2,7 +2,7 @@ import unittest
 import tempfile
 import os
 import shutil
-from src.distiller_cache import DistillationCache
+from tokensafe.distiller_cache import DistillationCache
 
 class TestDistillationCache(unittest.TestCase):
     def setUp(self):

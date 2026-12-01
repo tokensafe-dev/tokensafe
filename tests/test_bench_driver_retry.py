@@ -12,7 +12,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from src.bench import driver, runner
+from tokensafe.bench import driver, runner
 
 
 class _Resp:

@@ -1,7 +1,7 @@
 import unittest
 import os
 import tempfile
-from src.loop_detector import LoopDetector
+from tokensafe.loop_detector import LoopDetector
 
 class TestLoopDetector(unittest.TestCase):
     def setUp(self):

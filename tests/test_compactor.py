@@ -1,5 +1,5 @@
 import unittest
-from src.compactor import PromptCompactor
+from tokensafe.compactor import PromptCompactor
 
 class TestPromptCompactor(unittest.TestCase):
     def test_russian_compaction(self):
@@ -40,8 +40,8 @@ class TestPromptCompactor(unittest.TestCase):
     def test_threshold_custom_min_distill_tokens(self):
         from unittest.mock import patch
         prompt = "Пожалуйста, поправь функцию authenticate в auth.ts, чтобы она проверяла jwt токен"
-        with patch("src.license_manager.LicenseManager.get_active_license", return_value=("solo", {"tier": "solo"})), \
-             patch("src.distiller.UniversalDistiller.distill") as mock_distill:
+        with patch("tokensafe.license_manager.LicenseManager.get_active_license", return_value=("solo", {"tier": "solo"})), \
+             patch("tokensafe.distiller.UniversalDistiller.distill") as mock_distill:
             mock_distill.return_value = '(DEBUG auth.ts [jwt] "verify token")'
             res = PromptCompactor.compact(prompt, enable_distill=True, min_distill_tokens=10)
             self.assertEqual(res["tier"], "DISTILLER")
@@ -51,8 +51,8 @@ class TestPromptCompactor(unittest.TestCase):
     def test_free_tier_skips_neural_distillation(self):
         from unittest.mock import patch
         prompt = "Пожалуйста, поправь функцию authenticate в auth.ts, чтобы она проверяла jwt токен"
-        with patch("src.license_manager.LicenseManager.get_active_license", return_value=("free", {"tier": "free"})), \
-             patch("src.distiller.UniversalDistiller.distill") as mock_distill:
+        with patch("tokensafe.license_manager.LicenseManager.get_active_license", return_value=("free", {"tier": "free"})), \
+             patch("tokensafe.distiller.UniversalDistiller.distill") as mock_distill:
             res = PromptCompactor.compact(prompt, enable_distill=True, min_distill_tokens=10)
             self.assertEqual(res["tier"], "REGEX")
             mock_distill.assert_not_called()

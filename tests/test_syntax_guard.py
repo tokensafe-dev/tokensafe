@@ -1,5 +1,5 @@
 """
-Unit tests for the out-of-the-box syntax guard (src/syntax_guard.py).
+Unit tests for the out-of-the-box syntax guard (tokensafe/syntax_guard.py).
 Verifies pre-flight validation of direct workspace edits: broken code is
 rejected before persistence, unknown languages are honestly reported as
 "skipped" (never implied as validated).
@@ -8,7 +8,7 @@ rejected before persistence, unknown languages are honestly reported as
 import shutil
 import unittest
 
-from src.syntax_guard import check_syntax
+from tokensafe.syntax_guard import check_syntax
 
 
 class TestSyntaxGuard(unittest.TestCase):

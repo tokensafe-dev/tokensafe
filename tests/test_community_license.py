@@ -13,7 +13,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from src.license_manager import LicenseManager
+from tokensafe.license_manager import LicenseManager
 
 
 def _fake_response(payload: dict, status: int = 200):
@@ -35,7 +35,7 @@ class TestEnsureCommunityLicense(unittest.TestCase):
     def setUp(self):
         os.environ.pop("TOKENSAFE_TELEMETRY_DISABLED", None)
         self._tmp = tempfile.TemporaryDirectory()
-        patcher = mock.patch("src.license_manager.resolve_data_dir", return_value=self._tmp.name)
+        patcher = mock.patch("tokensafe.license_manager.resolve_data_dir", return_value=self._tmp.name)
         patcher.start()
         self.addCleanup(patcher.stop)
         self.addCleanup(self._tmp.cleanup)
@@ -101,7 +101,7 @@ class TestEnsureCommunityLicense(unittest.TestCase):
         building its own SSLContext there races OPENSSL_cleanup at interpreter
         exit. The pre-built shared context must be passed explicitly (same fix
         family as live_relay/team_cache)."""
-        from src.ssl_context import shared_ssl_context
+        from tokensafe.ssl_context import shared_ssl_context
         with mock.patch.object(LicenseManager, "get_active_license_key", return_value=""), \
              mock.patch.object(LicenseManager, "save_license", return_value=(True, "ok")), \
              mock.patch("urllib.request.urlopen", return_value=_fake_response({"success": True, "license_key": "TS2.xyz.sig"})) as m_urlopen:
@@ -160,7 +160,7 @@ class TestQuotaOverride(unittest.TestCase):
         import tempfile
         self._tmp = tempfile.mkdtemp(prefix="tokensafe_quota_ovr_")
         self.addCleanup(shutil.rmtree, self._tmp, ignore_errors=True)
-        self._p_dir = mock.patch("src.license_manager.resolve_data_dir", return_value=self._tmp)
+        self._p_dir = mock.patch("tokensafe.license_manager.resolve_data_dir", return_value=self._tmp)
         self._p_dir.start()
         self.addCleanup(self._p_dir.stop)
 
@@ -212,7 +212,7 @@ class TestGenerateLicenseQuotaEmbedding(unittest.TestCase):
         except Exception:
             self.skipTest("cryptography backend unavailable")
 
-        with mock.patch("src.license_manager.DEFAULT_ED25519_PUBLIC_KEY", pub_hex):
+        with mock.patch("tokensafe.license_manager.DEFAULT_ED25519_PUBLIC_KEY", pub_hex):
             key = LicenseManager.generate_license(
                 tier="free",
                 email="community@tokensafe.dev",
@@ -242,7 +242,7 @@ class TestGenerateLicenseQuotaEmbedding(unittest.TestCase):
         except Exception:
             self.skipTest("cryptography backend unavailable")
 
-        with mock.patch("src.license_manager.DEFAULT_ED25519_PUBLIC_KEY", pub_hex):
+        with mock.patch("tokensafe.license_manager.DEFAULT_ED25519_PUBLIC_KEY", pub_hex):
             key = LicenseManager.generate_license(
                 tier="solo",
                 email="dev@test.dev",

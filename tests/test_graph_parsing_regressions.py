@@ -14,8 +14,8 @@ import unittest
 from contextlib import contextmanager
 from unittest.mock import patch
 
-from src.graph_engine import CodeGraph
-from src.treesitter_backend import TreeSitterBackend
+from tokensafe.graph_engine import CodeGraph
+from tokensafe.treesitter_backend import TreeSitterBackend
 
 
 BACKENDS = ("default", "stdlib")
@@ -375,7 +375,7 @@ class DecoratorRangeTest(_RepoCase):
                 self.assertEqual(self._sym(g, "foo.ts::Foo::find").line_start, 10)
 
     def test_symbol_replacement_does_not_duplicate_decorators(self):
-        from src.oumv_gateway import OUMVGateway
+        from tokensafe.oumv_gateway import OUMVGateway
 
         self.write("api.py", PY_DECORATED)
         start, end = OUMVGateway._resolve_symbol_range(self.root, "api.py", "list_items")
@@ -404,7 +404,7 @@ class ParseFailureIsolationTest(_RepoCase):
                 self.assertIn("bad.py", g.file_stats)
 
     def test_value_error_from_ast_parse_is_contained(self):
-        import src.graph_engine as ge
+        import tokensafe.graph_engine as ge
 
         real_parse = ge.ast.parse
 
@@ -437,7 +437,7 @@ class ParseFailureIsolationTest(_RepoCase):
 class TestBriefExportedWithDecorators(unittest.TestCase):
     def test_decorated_export_is_still_exported(self):
         from types import SimpleNamespace
-        from src.oumv_brief import _declaration_line
+        from tokensafe.oumv_brief import _declaration_line
         lines = [
             "@Component({",
             "  selector: 'app-x',",

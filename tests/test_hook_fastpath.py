@@ -16,8 +16,8 @@ import time
 import unittest
 from unittest.mock import patch
 
-from src.license_manager import LicenseManager
-from src.mistakes import MistakesLedger
+from tokensafe.license_manager import LicenseManager
+from tokensafe.mistakes import MistakesLedger
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -54,7 +54,7 @@ class HookFastPathTest(unittest.TestCase):
         b64 = base64.urlsafe_b64encode(payload).decode().rstrip("=")
         key = f"TS2.{b64}.{base64.urlsafe_b64encode(b'sig').decode().rstrip('=')}"
 
-        with patch("src.license_manager._ed25519_verify_bytes", return_value=True):
+        with patch("tokensafe.license_manager._ed25519_verify_bytes", return_value=True):
             ok1, _p1, _reason1 = LicenseManager.validate_license(key)
         self.assertTrue(ok1)
 

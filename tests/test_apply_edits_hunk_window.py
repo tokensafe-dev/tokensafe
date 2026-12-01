@@ -10,7 +10,7 @@ import shutil
 import tempfile
 import unittest
 
-from src.mcp_server import handle_tool_call
+from tokensafe.mcp_server import handle_tool_call
 
 SOURCE = """export function first() {
   const lock = await redis.set(key, "1", "NX");

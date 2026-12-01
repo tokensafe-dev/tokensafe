@@ -15,7 +15,7 @@ from unittest.mock import patch, MagicMock
 
 class TestWave1McpProxyHooksInstaller(unittest.TestCase):
     def test_mcp_range_read_does_not_poison_full_cache_and_handles_single_bound(self):
-        from src import mcp_server as mcp_mod
+        from tokensafe import mcp_server as mcp_mod
 
         tmp = tempfile.mkdtemp(prefix="tokensafe_w1_mcp_")
         self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
@@ -51,7 +51,7 @@ class TestWave1McpProxyHooksInstaller(unittest.TestCase):
             self.assertNotIn("line_6 = 6", text3)
 
     def test_mcp_rejects_explicit_invalid_project_path_and_null_json_rpc_params(self):
-        from src import mcp_server as mcp_mod
+        from tokensafe import mcp_server as mcp_mod
 
         bad = mcp_mod.handle_tool_call("get_architecture_graph", {"project_path": "/nonexistent/tokensafe_missing_dir_xyz"})
         self.assertTrue(bad.get("isError"))
@@ -68,7 +68,7 @@ class TestWave1McpProxyHooksInstaller(unittest.TestCase):
 
     def test_proxy_threading_serves_health_while_sse_open(self):
         from http.server import ThreadingHTTPServer
-        from src.proxy import TokenSafeProxyHandler
+        from tokensafe.proxy import TokenSafeProxyHandler
 
         server = ThreadingHTTPServer(("127.0.0.1", 0), TokenSafeProxyHandler)
         server.daemon_threads = True
@@ -103,7 +103,7 @@ class TestWave1McpProxyHooksInstaller(unittest.TestCase):
         self.assertEqual(out["permission"], "allow")
 
     def test_installer_codex_toml_double_install_and_corrupt_json_backup(self):
-        from src.installer import AgentInstaller, AGENTS_REGISTRY
+        from tokensafe.installer import AgentInstaller, AGENTS_REGISTRY
 
         tmp = tempfile.mkdtemp(prefix="tokensafe_w1_inst_")
         self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
@@ -146,7 +146,7 @@ class TestWave1McpProxyHooksInstaller(unittest.TestCase):
 
 class TestWave2SecurityParsersAndSlicers(unittest.TestCase):
     def test_command_sanitizer_quotes_and_false_positives(self):
-        from src.command_sanitizer import CommandSanitizer
+        from tokensafe.command_sanitizer import CommandSanitizer
 
         # Single-quoted backslash must not escape closing quote, preserving trailing '| head -n 5'
         r1 = CommandSanitizer.sanitize("grep -rn 'C:\\' server.log | head -n 5")
@@ -166,7 +166,7 @@ class TestWave2SecurityParsersAndSlicers(unittest.TestCase):
         self.assertIsNotNone(opt)
 
     def test_guard_test_path_boundaries_and_raw_search_pipes(self):
-        from src.guard import TokenSafeGuard
+        from tokensafe.guard import TokenSafeGuard
 
         self.assertFalse(TokenSafeGuard.is_test_file("src/attestation/auth.py"))
         self.assertFalse(TokenSafeGuard.is_test_file("src/special/auth.py"))
@@ -178,7 +178,7 @@ class TestWave2SecurityParsersAndSlicers(unittest.TestCase):
         self.assertTrue(TokenSafeGuard.inspect_command("rm -rf ~/").blocked)
 
     def test_secret_redactor_idempotent_json_and_fallbacks(self):
-        from src.secret_redactor import SecretRedactor
+        from tokensafe.secret_redactor import SecretRedactor
 
         pem = "-----BEGIN ENCRYPTED PRIVATE KEY-----\nMIIEowIBAAKCAQEA1234567890abcdef\n-----END ENCRYPTED PRIVATE KEY-----"
         red1, c1, _ = SecretRedactor.redact_text(pem)
@@ -191,9 +191,9 @@ class TestWave2SecurityParsersAndSlicers(unittest.TestCase):
         self.assertFalse(SecretRedactor.check_secret_fallback('x = os.getenv("CACHE_KEY", "abc123")', "app/prod.py")[0])
 
     def test_agent_firewall_same_mtime_invalidation_and_honest_tokens(self):
-        from src.agent_firewall import AgentFirewall
-        from src.metrics import MetricsTracker
-        from src.tokenizer import count_tokens
+        from tokensafe.agent_firewall import AgentFirewall
+        from tokensafe.metrics import MetricsTracker
+        from tokensafe.tokenizer import count_tokens
 
         tmp = tempfile.mkdtemp(prefix="tokensafe_w2_fw_")
         self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
@@ -221,7 +221,7 @@ class TestWave2SecurityParsersAndSlicers(unittest.TestCase):
         self.assertFalse(hit2)
 
     def test_loop_detector_reset_and_corrupt_timestamp(self):
-        from src.loop_detector import LoopDetector
+        from tokensafe.loop_detector import LoopDetector
 
         tmp = tempfile.mkdtemp(prefix="tokensafe_w2_ld_")
         self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
@@ -234,8 +234,8 @@ class TestWave2SecurityParsersAndSlicers(unittest.TestCase):
             LoopDetector.reset_session("bad_sess")
 
     def test_dependency_prefetcher_level3_and_diff_slicer_zero_context(self):
-        from src.dependency_prefetcher import DependencyPrefetcher
-        from src.diff_slicer import DiffSlicer
+        from tokensafe.dependency_prefetcher import DependencyPrefetcher
+        from tokensafe.diff_slicer import DiffSlicer
 
         tmp = tempfile.mkdtemp(prefix="tokensafe_w2_dp_")
         self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
@@ -266,8 +266,8 @@ class TestWave2SecurityParsersAndSlicers(unittest.TestCase):
 
 class TestWave3IntelligenceMetricsAndCli(unittest.TestCase):
     def test_compactor_preserves_url_and_distiller_paren_balance(self):
-        from src.compactor import PromptCompactor
-        from src.distiller import UniversalDistiller
+        from tokensafe.compactor import PromptCompactor
+        from tokensafe.distiller import UniversalDistiller
 
         pc = PromptCompactor()
         prompt = "Please can you kindly refactor the authentication flow in src/auth.py and check https://example.com/api/v1?x=1&please=0"
@@ -278,7 +278,7 @@ class TestWave3IntelligenceMetricsAndCli(unittest.TestCase):
         self.assertEqual(san, '(REFACTOR "src/auth.py" [foo(x)] "keep foo(x)")')
 
     def test_distiller_cache_word_boundary_prevents_corrupted_identifiers(self):
-        from src.distiller_cache import DistillationCache
+        from tokensafe.distiller_cache import DistillationCache
 
         src_prompt = "Check `app` in target_file.py"
         _, slots = DistillationCache._extract_template(src_prompt)
@@ -290,9 +290,9 @@ class TestWave3IntelligenceMetricsAndCli(unittest.TestCase):
         self.assertIn("[web]", inst)
 
     def test_governor_preserves_tool_use_pairs_and_cache_normalizer_skips_thinking(self):
-        from src.governor import ContextGovernor
-        from src.cache_normalizer import PromptCacheNormalizer
-        from src.tokenizer import count_tokens
+        from tokensafe.governor import ContextGovernor
+        from tokensafe.cache_normalizer import PromptCacheNormalizer
+        from tokensafe.tokenizer import count_tokens
 
         # Cyrillic & accented Latin text token count > 0
         self.assertGreater(count_tokens("Привет мир! Café naïve"), 0)
@@ -332,8 +332,8 @@ class TestWave3IntelligenceMetricsAndCli(unittest.TestCase):
         self.assertIn("cache_control", text_block)
 
     def test_dashboard_html_escapes_xss(self):
-        from src.dashboard import Dashboard
-        from src.metrics import MetricsTracker
+        from tokensafe.dashboard import Dashboard
+        from tokensafe.metrics import MetricsTracker
 
         tmp = tempfile.mkdtemp(prefix="tokensafe_w3_dash_")
         self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
@@ -344,7 +344,7 @@ class TestWave3IntelligenceMetricsAndCli(unittest.TestCase):
         self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;.py", html_out)
 
     def test_team_cache_client_cooldown_and_secret_scrubbing(self):
-        from src.team_cache import TeamCache
+        from tokensafe.team_cache import TeamCache
 
         TeamCache._clear_cooldown("https://api.tokensafe.dev")
         with patch.object(TeamCache, "_is_team_tier", return_value=(True, "TS2.key")), \
@@ -382,7 +382,7 @@ class TestWave3IntelligenceMetricsAndCli(unittest.TestCase):
 
     def test_cli_help_is_side_effect_free_and_digest_runs_without_mailer(self):
         repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        cli_path = os.path.join(repo_root, "src", "cli.py")
+        cli_path = os.path.join(repo_root, "tokensafe", "cli.py")
         tmp = tempfile.mkdtemp(prefix="tokensafe_w3_cli_")
         self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
         non_existent = os.path.join(tmp, "never_created_data_dir")
@@ -399,7 +399,7 @@ class TestAnthropicTranslation(unittest.TestCase):
     """OpenAI <-> Anthropic in-flight translation (proxy routes /v1/messages upstream)."""
 
     def test_request_translation(self):
-        from src.proxy import _translate_openai_payload_to_anthropic
+        from tokensafe.proxy import _translate_openai_payload_to_anthropic
         payload = {
             "model": "claude-sonnet-4",
             "messages": [
@@ -435,7 +435,7 @@ class TestAnthropicTranslation(unittest.TestCase):
         self.assertEqual(_translate_openai_payload_to_anthropic({"messages": [{"role": "user", "content": "x"}]})["max_tokens"], 4096)
 
     def test_response_and_error_translation(self):
-        from src.proxy import _translate_anthropic_json_to_openai, _translate_anthropic_error_body
+        from tokensafe.proxy import _translate_anthropic_json_to_openai, _translate_anthropic_error_body
         resp = _translate_anthropic_json_to_openai({
             "id": "msg_1", "type": "message", "model": "claude-sonnet-4",
             "content": [{"type": "text", "text": "part1"}, {"type": "text", "text": "part2"}, {"type": "tool_use", "id": "tu1", "name": "get", "input": {"q": 1}}],
@@ -453,7 +453,7 @@ class TestAnthropicTranslation(unittest.TestCase):
         self.assertEqual(_translate_anthropic_json_to_openai({"object": "chat.completion"})["object"], "chat.completion")
 
     def test_sse_stream_translation(self):
-        from src.proxy import _AnthropicSSETranslator
+        from tokensafe.proxy import _AnthropicSSETranslator
         t = _AnthropicSSETranslator("claude-sonnet-4")
         raw = (
             b'event: message_start\ndata: {"type":"message_start","message":{"id":"m1","model":"claude-sonnet-4","usage":{"input_tokens":9}}}\n\n'
@@ -480,7 +480,7 @@ class TestAdapterGuardDelegation(unittest.TestCase):
     (git-secret staging, exfiltration, SQL/CORS/TLS), not just the quick regex subset."""
 
     def test_full_policy_suite_runs_on_adapter_paths(self):
-        from src.adapter_core import guard_command
+        from tokensafe.adapter_core import guard_command
         with patch.dict(os.environ, {"TOKENSAFE_TELEMETRY_DISABLED": "1"}):
             # GIT_SECRET_STAGING — previously only enforced on the Antigravity path
             self.assertEqual(guard_command("git add .env", "cursor", "t_gd")["decision"], "deny")

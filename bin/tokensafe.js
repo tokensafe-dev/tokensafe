@@ -441,7 +441,7 @@ async function findPython(options = {}) {
 const firstArg = args[0] || '';
 const wantsHelp = firstArg === 'help' || firstArg === '--help' || firstArg === '-h';
 
-// The command reference lives in src/cli.py:_print_help(). This launcher used
+// The command reference lives in tokensafe/cli.py:_print_help(). This launcher used
 // to carry its own copy and fell behind: `dev`, `inject`, `adapters` and
 // `bench-oumv` were missing, so `tokensafe help` advertised a subset of the
 // real dispatcher. Help is forwarded to the Python CLI now, so one list feeds

@@ -6,8 +6,8 @@ import tempfile
 import threading
 import unittest
 
-from src.agent.loop import AgentConfig, AgentLoop
-from src.agent.providers import (
+from tokensafe.agent.loop import AgentConfig, AgentLoop
+from tokensafe.agent.providers import (
     AnthropicProvider,
     OpenAICompatibleProvider,
     PRESETS,
@@ -15,8 +15,8 @@ from src.agent.providers import (
     ToolCall,
     to_anthropic_messages,
 )
-from src.agent.tools import dispatch_tool, tool_schemas
-from src.session_context import current_root, current_session_id
+from tokensafe.agent.tools import dispatch_tool, tool_schemas
+from tokensafe.session_context import current_root, current_session_id
 
 
 def _openai_lines(*chunks):

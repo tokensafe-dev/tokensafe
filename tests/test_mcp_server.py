@@ -3,14 +3,14 @@ import json
 import io
 import time
 from unittest.mock import patch
-from src.mcp_server import handle_tool_call, _execute_with_timeout, run_mcp_server, TOOLS, FULL_TOOLS
+from tokensafe.mcp_server import handle_tool_call, _execute_with_timeout, run_mcp_server, TOOLS, FULL_TOOLS
 
 class TestMCPServer(unittest.TestCase):
     def setUp(self):
         import os
         import shutil
         import tempfile
-        from src.paths import get_active_workspace, save_active_workspace
+        from tokensafe.paths import get_active_workspace, save_active_workspace
         self._orig_ws = get_active_workspace()
         self._orig_data_dir = os.environ.get("TOKENSAFE_DATA_DIR")
         self._orig_db_path = os.environ.get("TOKENSAFE_DB_PATH")
@@ -23,7 +23,7 @@ class TestMCPServer(unittest.TestCase):
 
     def tearDown(self):
         import os
-        from src.paths import save_active_workspace
+        from tokensafe.paths import save_active_workspace
         if self._orig_data_dir is None:
             os.environ.pop("TOKENSAFE_DATA_DIR", None)
         else:
@@ -44,12 +44,12 @@ class TestMCPServer(unittest.TestCase):
         while scanning another repo 3000 files deep)."""
         import os
         from unittest.mock import patch
-        from src import mcp_server
+        from tokensafe import mcp_server
 
         original = os.getcwd()
         self.addCleanup(os.chdir, original)
         os.chdir(self._tmp_data)
-        with patch("src.mcp_server.get_active_workspace", return_value=os.path.dirname(original)):
+        with patch("tokensafe.mcp_server.get_active_workspace", return_value=os.path.dirname(original)):
             self.assertEqual(
                 os.path.realpath(mcp_server._workspace_root() or ""),
                 os.path.realpath(self._tmp_data),
@@ -59,18 +59,18 @@ class TestMCPServer(unittest.TestCase):
         """A host that spawns the server in $HOME/`/` still needs a workspace."""
         import os
         from unittest.mock import patch
-        from src import mcp_server
+        from tokensafe import mcp_server
 
         marker = os.path.join(self._tmp_data, "other-repo")
         os.makedirs(marker, exist_ok=True)
-        with patch("src.mcp_server.os.getcwd", return_value=os.path.expanduser("~")), \
-             patch("src.mcp_server.get_active_workspace", return_value=marker):
+        with patch("tokensafe.mcp_server.os.getcwd", return_value=os.path.expanduser("~")), \
+             patch("tokensafe.mcp_server.get_active_workspace", return_value=marker):
             self.assertEqual(mcp_server._workspace_root(), marker)
 
     def test_lean_profile_advertises_only_the_core_tools(self):
         """Every advertised tool is re-sent in every request; `lean` is the profile the
         docs recommend for a coding session."""
-        from src.mcp_server import TOOLS, _LEAN_TOOL_NAMES
+        from tokensafe.mcp_server import TOOLS, _LEAN_TOOL_NAMES
         lean = [t for t in TOOLS if t["name"] in _LEAN_TOOL_NAMES]
         self.assertEqual(
             sorted(t["name"] for t in lean),
@@ -94,7 +94,7 @@ class TestMCPServer(unittest.TestCase):
 
     def test_consolidated_tools_routing_and_legacy_aliases(self):
         # 1. repo_map -> tree/graph/api
-        tree_res = handle_tool_call("repo_map", {"view": "tree", "path": "src", "depth": 2})
+        tree_res = handle_tool_call("repo_map", {"view": "tree", "path": "tokensafe", "depth": 2})
         self.assertNotIn("isError", tree_res)
         self.assertIn("adapter_core.py", tree_res["content"][0]["text"])
 
@@ -117,7 +117,7 @@ class TestMCPServer(unittest.TestCase):
         self.assertNotIn("isError", oumv_res)
 
         # 5. scoped_search batch mode
-        batch_res = handle_tool_call("scoped_search", {"queries": [{"pattern": "def handle_tool_call", "type": "text", "path": "src"}]})
+        batch_res = handle_tool_call("scoped_search", {"queries": [{"pattern": "def handle_tool_call", "type": "text", "path": "tokensafe"}]})
         self.assertNotIn("isError", batch_res)
         self.assertIn("mcp_server.py", batch_res["content"][0]["text"])
 
@@ -139,7 +139,7 @@ class TestMCPServer(unittest.TestCase):
         data = json.loads(content)
         self.assertIn("compact_text", data)
 
-    @patch("src.license_manager.LicenseManager.check_quota", return_value={"is_quota_exceeded": False})
+    @patch("tokensafe.license_manager.LicenseManager.check_quota", return_value={"is_quota_exceeded": False})
     def test_sanitize_command_mcp(self, mock_quota):
         res = handle_tool_call("sanitize_command", {"command": "git diff HEAD~1"})
         self.assertNotIn("isError", res)
@@ -148,7 +148,7 @@ class TestMCPServer(unittest.TestCase):
         self.assertIn("':!package-lock.json'", data["sanitized_command"])
         self.assertFalse(data.get("blocked", False))
 
-    @patch("src.license_manager.LicenseManager.check_quota", return_value={"is_quota_exceeded": False})
+    @patch("tokensafe.license_manager.LicenseManager.check_quota", return_value={"is_quota_exceeded": False})
     def test_sanitize_command_cmd_alias_mcp(self, mock_quota):
         res = handle_tool_call("sanitize_command", {"cmd": "npx tsc --noEmit"})
         self.assertNotIn("isError", res)
@@ -194,16 +194,16 @@ class TestMCPServer(unittest.TestCase):
         self.assertEqual(data["checks"][0]["check_name"], "SECRET_FALLBACK")
 
     def test_list_dir_mcp(self):
-        res = handle_tool_call("list_dir", {"path": "src", "depth": 2})
+        res = handle_tool_call("list_dir", {"path": "tokensafe", "depth": 2})
         self.assertNotIn("isError", res)
         text = res["content"][0]["text"]
-        self.assertIn("📁 **src/**", text)
+        self.assertIn("📁 **tokensafe/**", text)
         self.assertIn("adapter_core.py", text)
         self.assertIn("command_sanitizer.py", text)
 
     def test_tool_exception_returns_fallback_guidance(self):
-        with patch("src.mcp_server._dispatch_tool_call", side_effect=RuntimeError("boom")):
-            res = handle_tool_call("list_dir", {"path": "src"})
+        with patch("tokensafe.mcp_server._dispatch_tool_call", side_effect=RuntimeError("boom")):
+            res = handle_tool_call("list_dir", {"path": "tokensafe"})
         self.assertTrue(res.get("isError"))
         text = res["content"][0]["text"]
         self.assertIn("Try an alternative approach", text)
@@ -214,7 +214,7 @@ class TestMCPServer(unittest.TestCase):
             time.sleep(0.5)
             return {"content": [{"type": "text", "text": "ok"}]}
 
-        with patch("src.mcp_server.handle_tool_call", side_effect=_slow_handler):
+        with patch("tokensafe.mcp_server.handle_tool_call", side_effect=_slow_handler):
             res = _execute_with_timeout("scoped_search", {"query": "test"}, timeout=0.05)
         self.assertTrue(res.get("isError"))
         self.assertIn("timeout", res["content"][0]["text"])
@@ -240,8 +240,8 @@ class TestMCPServer(unittest.TestCase):
         lost the tool list for ~100 s and the next request re-billed the whole
         prompt (sess_ba3e8135: 447,847 tokens, 22,656 cached)."""
         stdin_data = (
-            json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "list_dir", "arguments": {"path": "src"}}}) + "\n" +
-            json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "list_dir", "arguments": {"path": "src"}}}) + "\n"
+            json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "list_dir", "arguments": {"path": "tokensafe"}}}) + "\n" +
+            json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "list_dir", "arguments": {"path": "tokensafe"}}}) + "\n"
         )
         fake_in = io.StringIO(stdin_data)
         fake_out = io.StringIO()
@@ -250,7 +250,7 @@ class TestMCPServer(unittest.TestCase):
 
         with patch("sys.stdin", fake_in), \
              patch("sys.stdout", fake_out), \
-             patch("src.mcp_server._get_watched_mtimes", side_effect=mtimes_seq):
+             patch("tokensafe.mcp_server._get_watched_mtimes", side_effect=mtimes_seq):
             run_mcp_server()
 
         lines = [line for line in fake_out.getvalue().strip().splitlines() if line]
@@ -260,7 +260,7 @@ class TestMCPServer(unittest.TestCase):
 
     def test_only_the_update_marker_is_watched(self):
         import os
-        import src.mcp_server as mcp
+        import tokensafe.mcp_server as mcp
         paths = mcp._watched_paths()
         self.assertEqual(len(paths), 1)
         self.assertTrue(paths[0].endswith(".mcp_reload"))
@@ -270,7 +270,7 @@ class TestMCPServer(unittest.TestCase):
 
     def test_reload_drains_only_after_the_idle_window(self):
         import os
-        import src.mcp_server as mcp
+        import tokensafe.mcp_server as mcp
         now = 10000.0
         with patch.object(mcp, "_RELOAD_PENDING", True), \
              patch.object(mcp, "_LAST_ACTIVITY", now - 60), \
@@ -287,22 +287,22 @@ class TestMCPServer(unittest.TestCase):
 
     def test_auto_reload_off_ignores_the_marker(self):
         import os
-        import src.mcp_server as mcp
+        import tokensafe.mcp_server as mcp
         stdin_data = json.dumps({
             "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-            "params": {"name": "list_dir", "arguments": {"path": "src"}},
+            "params": {"name": "list_dir", "arguments": {"path": "tokensafe"}},
         }) + "\n"
         with patch("sys.stdin", io.StringIO(stdin_data)), \
              patch("sys.stdout", io.StringIO()), \
              patch.dict(os.environ, {"TOKENSAFE_MCP_AUTORELOAD": "0"}), \
-             patch("src.mcp_server._get_watched_mtimes", side_effect=[(100.0,), (200.0,)]):
+             patch("tokensafe.mcp_server._get_watched_mtimes", side_effect=[(100.0,), (200.0,)]):
             run_mcp_server()
         self.assertFalse(mcp._RELOAD_PENDING)
 
     def test_inline_verify_gets_its_own_timeout_budget(self):
         """The edit is on disk before verify runs: cutting the call at the 8s transport
         default loses the verdict and reports 'could not complete' about work that did."""
-        from src.mcp_server import _tool_timeout, MCP_TOOL_TIMEOUT, MCP_GRAPH_TIMEOUT
+        from tokensafe.mcp_server import _tool_timeout, MCP_TOOL_TIMEOUT, MCP_GRAPH_TIMEOUT
         # Cheap tools keep the transport default...
         self.assertEqual(_tool_timeout("list_dir", {}), MCP_TOOL_TIMEOUT)
         # ...while a cold AST crawl may take ~15 s on a monorepo and is cached afterwards.
@@ -312,7 +312,7 @@ class TestMCPServer(unittest.TestCase):
         self.assertGreater(_tool_timeout("apply_edits", {"verify": "auto"}), MCP_TOOL_TIMEOUT)
         # An explicit verify gets the same budget the handler hands the subprocess
         # (_default_verify_timeout, 120 s), not a 30 s cut that outran the suite.
-        from src.mcp_server import _default_verify_timeout
+        from tokensafe.mcp_server import _default_verify_timeout
         for verify in ("auto", "python3 -m unittest"):
             with self.subTest(verify=verify):
                 self.assertGreater(
@@ -335,8 +335,8 @@ class TestMCPServer(unittest.TestCase):
         import os
         import tempfile
         import uuid
-        from src.session_context import session_scope
-        from src.skeletonizer import Skeletonizer
+        from tokensafe.session_context import session_scope
+        from tokensafe.skeletonizer import Skeletonizer
         with tempfile.TemporaryDirectory() as tmpdir:
             old_db = os.environ.get("TOKENSAFE_DB_PATH")
             old_data = os.environ.get("TOKENSAFE_DATA_DIR")
@@ -375,7 +375,7 @@ class TestMCPServer(unittest.TestCase):
         import os
         import tempfile
         import uuid
-        from src.session_context import session_scope
+        from tokensafe.session_context import session_scope
         with tempfile.TemporaryDirectory() as tmpdir:
             old_db = os.environ.get("TOKENSAFE_DB_PATH")
             old_data = os.environ.get("TOKENSAFE_DATA_DIR")
@@ -415,7 +415,7 @@ class TestMCPServer(unittest.TestCase):
         import os
         import tempfile
         import uuid
-        from src.session_context import session_scope
+        from tokensafe.session_context import session_scope
         with tempfile.TemporaryDirectory() as tmpdir:
             old_db = os.environ.get("TOKENSAFE_DB_PATH")
             old_data = os.environ.get("TOKENSAFE_DATA_DIR")
@@ -463,7 +463,7 @@ class TestMCPServer(unittest.TestCase):
         import os
         import tempfile
         import uuid
-        from src.session_context import session_scope
+        from tokensafe.session_context import session_scope
         with tempfile.TemporaryDirectory() as tmpdir:
             old_db = os.environ.get("TOKENSAFE_DB_PATH")
             old_data = os.environ.get("TOKENSAFE_DATA_DIR")
@@ -493,7 +493,7 @@ class TestMCPServer(unittest.TestCase):
         import os
         import tempfile
         import uuid
-        from src.session_context import session_scope
+        from tokensafe.session_context import session_scope
         with tempfile.TemporaryDirectory() as tmpdir:
             old_db = os.environ.get("TOKENSAFE_DB_PATH")
             old_data = os.environ.get("TOKENSAFE_DATA_DIR")
@@ -652,7 +652,7 @@ class TestMCPServer(unittest.TestCase):
     def test_smart_read_file_relative_path_with_active_workspace(self):
         import os
         import tempfile
-        from src.session_context import session_scope
+        from tokensafe.session_context import session_scope
         with tempfile.TemporaryDirectory() as tmpdir:
             fpath = os.path.join(tmpdir, "service.py")
             with open(fpath, "w", encoding="utf-8") as f:
@@ -665,7 +665,7 @@ class TestMCPServer(unittest.TestCase):
     def test_list_dir_relative_path_with_active_workspace(self):
         import os
         import tempfile
-        from src.session_context import session_scope
+        from tokensafe.session_context import session_scope
         with tempfile.TemporaryDirectory() as tmpdir:
             subdir = os.path.join(tmpdir, "sub")
             os.makedirs(subdir)
@@ -681,7 +681,7 @@ class TestMCPServer(unittest.TestCase):
         # on a second repo searched the session workspace instead.
         import os
         import tempfile
-        from src.session_context import session_scope
+        from tokensafe.session_context import session_scope
         with tempfile.TemporaryDirectory() as primary, tempfile.TemporaryDirectory() as other:
             for root, marker in ((primary, "primary_only.txt"), (other, "other_only.txt")):
                 os.makedirs(os.path.join(root, "src"))
@@ -701,7 +701,7 @@ class TestMCPServer(unittest.TestCase):
         self.assertIn("project_path not found", res["content"][0]["text"])
 
     def test_expand_ref_mcp_call(self):
-        from src.stash import stash_block
+        from tokensafe.stash import stash_block
         _, marker = stash_block("SECRET_FULL_PAYLOAD_ABC_123", source="test")
         hash8 = marker.split("#")[1].split(" ")[0]
         res = handle_tool_call("expand_ref", {"hash": hash8})
@@ -709,7 +709,7 @@ class TestMCPServer(unittest.TestCase):
         self.assertEqual(res["content"][0]["text"], "SECRET_FULL_PAYLOAD_ABC_123")
 
     def test_get_mistakes_mcp_call(self):
-        from src.mistakes import MistakesLedger
+        from tokensafe.mistakes import MistakesLedger
         MistakesLedger.record_revert("test_file.py", "Loop guard regression", project_root="/tmp")
         res = handle_tool_call("get_mistakes", {"project_path": "/tmp"})
         self.assertNotIn("isError", res)
@@ -752,21 +752,21 @@ class TestMCPServer(unittest.TestCase):
         # Refused internal SSRF probe triggers fail-safe error message
         self.assertIn("Refused to fetch potentially unsafe or internal URL", res["content"][0]["text"])
 
-    @patch("src.license_manager.LicenseManager.check_quota", return_value={"is_quota_exceeded": False})
+    @patch("tokensafe.license_manager.LicenseManager.check_quota", return_value={"is_quota_exceeded": False})
     def test_get_architecture_graph_mcp_call(self, _mock_quota):
         res = handle_tool_call("get_architecture_graph", {"project_path": "."})
         self.assertNotIn("isError", res)
         self.assertIn("god_nodes", res["content"][0]["text"])
 
-    @patch("src.license_manager.LicenseManager.check_quota", return_value={"is_quota_exceeded": False})
+    @patch("tokensafe.license_manager.LicenseManager.check_quota", return_value={"is_quota_exceeded": False})
     def test_get_api_surface_mcp_call(self, _mock_quota):
         res = handle_tool_call("get_api_surface", {"project_path": "."})
         self.assertNotIn("isError", res)
         self.assertIn("API Surface", res["content"][0]["text"])
 
-    @patch("src.license_manager.LicenseManager.check_quota", return_value={"is_quota_exceeded": False})
+    @patch("tokensafe.license_manager.LicenseManager.check_quota", return_value={"is_quota_exceeded": False})
     def test_smart_bundle_mcp_call(self, _mock_quota):
-        res = handle_tool_call("smart_bundle", {"targets": [{"path": "src/cli.py", "symbol": "main"}]})
+        res = handle_tool_call("smart_bundle", {"targets": [{"path": "tokensafe/cli.py", "symbol": "main"}]})
         self.assertNotIn("isError", res)
         self.assertIn("def main", res["content"][0]["text"])
 
@@ -794,8 +794,8 @@ class TestMCPServer(unittest.TestCase):
         self.assertNotIn("isError", res)
         self.assertIn("Scoped Search", res["content"][0]["text"])
 
-    @patch("src.metrics.MetricsTracker.record_event")
-    @patch("src.format_parsers.lockfiles.LockfileReducer.query_dependency")
+    @patch("tokensafe.metrics.MetricsTracker.record_event")
+    @patch("tokensafe.format_parsers.lockfiles.LockfileReducer.query_dependency")
     def test_query_dependency_honest_metrics(self, mock_query, mock_record):
         # Found package: honest tokens derived from _lockfile_bytes
         mock_query.return_value = {
@@ -825,8 +825,8 @@ class TestMCPServer(unittest.TestCase):
         ev_missing = mock_record.call_args[1]
         self.assertEqual(ev_missing["original_tokens"], ev_missing["optimized_tokens"])
 
-    @patch("src.metrics.MetricsTracker.record_event")
-    @patch("src.type_slicer.TypeSlicer.slice_package_type")
+    @patch("tokensafe.metrics.MetricsTracker.record_event")
+    @patch("tokensafe.type_slicer.TypeSlicer.slice_package_type")
     def test_slice_external_type_honest_metrics(self, mock_slice, mock_record):
         # Found type: honest tokens derived from _dts_bytes
         mock_slice.return_value = {
@@ -858,8 +858,8 @@ class TestMCPServer(unittest.TestCase):
         ev_missing = mock_record.call_args[1]
         self.assertEqual(ev_missing["original_tokens"], ev_missing["optimized_tokens"])
 
-    @patch("src.mistakes.MistakesLedger.get_team_mistakes")
-    @patch("src.mistakes.MistakesLedger.list_mistakes")
+    @patch("tokensafe.mistakes.MistakesLedger.get_team_mistakes")
+    @patch("tokensafe.mistakes.MistakesLedger.list_mistakes")
     def test_get_mistakes_returns_team_entries(self, mock_list, mock_team):
         mock_list.return_value = [{"summary": "Local mistake"}]
         mock_team.return_value = [{"summary": "Team mistake from L3"}]
@@ -886,7 +886,7 @@ class TestMCPServer(unittest.TestCase):
         self.assertTrue(lines[1]["result"].get("isError"))
 
     def test_scoped_search_blocks_scope_traversal_and_unsafe_batch_git(self):
-        from src.batch_search import _is_git_command_safe
+        from tokensafe.batch_search import _is_git_command_safe
         res_trav = handle_tool_call("scoped_search", {"query": "x", "path": ".", "scope": "../"})
         self.assertTrue(res_trav.get("isError"))
         ok_b, err_b, _ = _is_git_command_safe("branch evil_new_branch")

@@ -24,7 +24,7 @@ If you discover a security vulnerability (such as secret leak risks, proxy bypas
 ### What to Include
 
 Please provide:
-- Description of the issue and affected components (e.g., `src/secret_redactor.py`, `src/proxy.py`, `src/license_manager.py`).
+- Description of the issue and affected components (e.g., `tokensafe/secret_redactor.py`, `tokensafe/proxy.py`, `tokensafe/license_manager.py`).
 - Steps to reproduce or a minimal proof of concept (PoC).
 - Potential impact.
 

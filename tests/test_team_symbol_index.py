@@ -5,9 +5,9 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-import src.mcp_server as mcp
-from src.graph_engine import GraphEngine
-from src.mcp_server import _repo_fingerprint, _dispatch_tool_call
+import tokensafe.mcp_server as mcp
+from tokensafe.graph_engine import GraphEngine
+from tokensafe.mcp_server import _repo_fingerprint, _dispatch_tool_call
 
 
 class TestTeamSymbolIndex(unittest.TestCase):
@@ -58,7 +58,7 @@ class TestTeamSymbolIndex(unittest.TestCase):
         finally:
             shutil.rmtree(clone_parent, ignore_errors=True)
         # A content change (size change) must move the fingerprint
-        from src.graph_engine import CodeGraph
+        from tokensafe.graph_engine import CodeGraph
         g_pre = CodeGraph(self.repo)
         g_pre.scan()
         fp_pre = _repo_fingerprint(g_pre)

@@ -14,11 +14,11 @@ import unittest.mock
 import hashlib
 import subprocess
 
-from src import auto_inject
-from src import session_brief
-from src.backend_release import BACKEND_NPM_VERSION, BACKEND_RELEASE_TAG, BACKEND_WIRE_VERSION
+from tokensafe import auto_inject
+from tokensafe import session_brief
+from tokensafe.backend_release import BACKEND_NPM_VERSION, BACKEND_RELEASE_TAG, BACKEND_WIRE_VERSION
 
-SRC = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
+SRC = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tokensafe")
 
 
 class BackendReleasePinTest(unittest.TestCase):
@@ -65,7 +65,7 @@ class BackendReleasePinTest(unittest.TestCase):
 
     def test_the_brief_names_the_pin(self):
         readiness = {"backend": {"provider": "go", "framework": "gin", "ready": False}}
-        with unittest.mock.patch("src.retrofit.run_doctor", return_value={"adapter_readiness": readiness}):
+        with unittest.mock.patch("tokensafe.retrofit.run_doctor", return_value={"adapter_readiness": readiness}):
             hints = session_brief._activation("/tmp", {"kind": "backend"})
         self.assertTrue(any(BACKEND_RELEASE_TAG in hint for hint in hints), hints)
 

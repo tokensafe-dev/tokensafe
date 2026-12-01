@@ -7,9 +7,9 @@ import shutil
 import tempfile
 import unittest
 
-from src.schema_slicer import SchemaSlicer
-from src import schema_slicer as schema_slicer_mod
-from src.skeletonizer import Skeletonizer
+from tokensafe.schema_slicer import SchemaSlicer
+from tokensafe import schema_slicer as schema_slicer_mod
+from tokensafe.skeletonizer import Skeletonizer
 
 
 PG_DUMP = r"""--

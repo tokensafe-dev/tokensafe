@@ -15,9 +15,9 @@ from unittest.mock import patch
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, PROJECT_ROOT)
 
-from src import metrics as metrics_mod
-from src.metrics import MetricsTracker
-from src.file_state import record_seen, check_stale
+from tokensafe import metrics as metrics_mod
+from tokensafe.metrics import MetricsTracker
+from tokensafe.file_state import record_seen, check_stale
 
 
 class TestClaudeCodeStaleGuard(unittest.TestCase):
@@ -133,7 +133,7 @@ class TestAntigravityStaleGuard(unittest.TestCase):
         record_seen(p)
         with open(p, "w", encoding="utf-8") as f:
             f.write("print(2)")
-        with patch("src.license_manager.LicenseManager.check_quota",
+        with patch("tokensafe.license_manager.LicenseManager.check_quota",
                    return_value={"is_quota_exceeded": False}):
             res = pre_tool_use._handle(self._payload(p, "stale_agy_1"))
         self.assertEqual(res.get("decision"), "force_ask")
@@ -145,7 +145,7 @@ class TestAntigravityStaleGuard(unittest.TestCase):
         with open(p, "w", encoding="utf-8") as f:
             f.write("print(1)")
         record_seen(p)
-        with patch("src.license_manager.LicenseManager.check_quota",
+        with patch("tokensafe.license_manager.LicenseManager.check_quota",
                    return_value={"is_quota_exceeded": False}):
             res = pre_tool_use._handle(self._payload(p, "stale_agy_2"))
         self.assertEqual(res.get("decision"), "allow")
@@ -159,7 +159,7 @@ class TestAntigravityStaleGuard(unittest.TestCase):
         with open(p, "w", encoding="utf-8") as f:
             f.write("print(2)")
         os.environ["TOKENSAFE_STALE_GUARD"] = "0"
-        with patch("src.license_manager.LicenseManager.check_quota",
+        with patch("tokensafe.license_manager.LicenseManager.check_quota",
                    return_value={"is_quota_exceeded": False}):
             res = pre_tool_use._handle(self._payload(p, "stale_agy_3"))
         self.assertNotEqual(res.get("decision"), "force_ask")

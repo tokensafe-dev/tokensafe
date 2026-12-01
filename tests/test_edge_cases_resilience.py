@@ -19,15 +19,15 @@ import sqlite3
 import tempfile
 import unittest
 
-from src.graph_engine import CodeGraph, _normalize_route_path
-from src.fts_index import CodeFTSIndex
-from src.scoped_search import ScopedSearch
-from src.image_downscale import ImageDownscaler
-from src.superseded import SupersededPruner
-from src.mistakes import MistakesLedger
-from src.format_parsers.compiler_errors import CompilerErrorCompactor
-from src.stash import stash_block, expand_ref
-from src.skeletonizer import Skeletonizer
+from tokensafe.graph_engine import CodeGraph, _normalize_route_path
+from tokensafe.fts_index import CodeFTSIndex
+from tokensafe.scoped_search import ScopedSearch
+from tokensafe.image_downscale import ImageDownscaler
+from tokensafe.superseded import SupersededPruner
+from tokensafe.mistakes import MistakesLedger
+from tokensafe.format_parsers.compiler_errors import CompilerErrorCompactor
+from tokensafe.stash import stash_block, expand_ref
+from tokensafe.skeletonizer import Skeletonizer
 
 
 class TestExactCodeContext(unittest.TestCase):

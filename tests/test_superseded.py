@@ -7,8 +7,8 @@ import os
 import shutil
 import tempfile
 import json
-from src.superseded import SupersededPruner
-from src.stash import retrieve_block
+from tokensafe.superseded import SupersededPruner
+from tokensafe.stash import retrieve_block
 
 
 class TestSupersededPruner(unittest.TestCase):
@@ -143,8 +143,8 @@ class TestSupersededPruner(unittest.TestCase):
 
 
     def test_apply_edits_nested_list_and_compactor_database_kept(self):
-        from src.superseded import SupersededPruner
-        from src.compactor import PromptCompactor
+        from tokensafe.superseded import SupersededPruner
+        from tokensafe.compactor import PromptCompactor
         steps = [
             {"tool_calls": [{"name": "read_file", "args": {"Path": "/repo/a.py"}}, {"name": "read_file", "args": {"Path": "/repo/b.py"}}],
              "content": "def old(): pass\n" * 60},

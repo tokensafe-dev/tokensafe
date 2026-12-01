@@ -13,14 +13,14 @@ import time
 import unittest
 from unittest.mock import patch
 
-from src.context_index import (
+from tokensafe.context_index import (
     ContextIndex,
     index_db_path,
     legacy_fts_db_path,
     legacy_graph_db_path,
 )
-from src.graph_engine import CodeGraph, GraphEngine
-from src.scoped_search import ScopedSearch
+from tokensafe.graph_engine import CodeGraph, GraphEngine
+from tokensafe.scoped_search import ScopedSearch
 
 
 class ContextIndexTest(unittest.TestCase):

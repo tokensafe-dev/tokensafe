@@ -13,7 +13,7 @@ import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from unittest.mock import patch, MagicMock
 
-from src.oumv_gateway import OUMVGateway, OUMVRpcError
+from tokensafe.oumv_gateway import OUMVGateway, OUMVRpcError
 
 
 class TestOUMVGateway(unittest.TestCase):
@@ -85,7 +85,7 @@ class TestOUMVGateway(unittest.TestCase):
         with open(os.path.join(self.test_dir, "pyproject.toml"), "w", encoding="utf-8") as f:
             f.write("[project]\nname = 'svc'\ndependencies = ['fastapi']\n")
 
-        with patch("src.oumv_gateway.get_active_workspace", return_value=self.test_dir):
+        with patch("tokensafe.oumv_gateway.get_active_workspace", return_value=self.test_dir):
             self._prime_state()
             status = OUMVGateway.status(workspace_dir=self.test_dir)
 
@@ -150,7 +150,7 @@ class TestOUMVGateway(unittest.TestCase):
 
     @patch.object(OUMVGateway, "_rpc_call")
     def test_observe_fullstack_pulse(self, mock_rpc):
-        with patch("src.oumv_gateway.get_active_workspace", return_value=self.test_dir):
+        with patch("tokensafe.oumv_gateway.get_active_workspace", return_value=self.test_dir):
             self._prime_state(fe={"url": "http://localhost:5173/__oumv/rpc"}, be={"url": "http://localhost:8000/__oumv/rpc"})
             mock_rpc.side_effect = [
                 {"status": "HEALTHY", "route": "/"},
@@ -164,7 +164,7 @@ class TestOUMVGateway(unittest.TestCase):
 
     @patch.object(OUMVGateway, "_rpc_call")
     def test_verify_dispatch(self, mock_rpc):
-        with patch("src.oumv_gateway.get_active_workspace", return_value=self.test_dir):
+        with patch("tokensafe.oumv_gateway.get_active_workspace", return_value=self.test_dir):
             self._prime_state(be={"url": "http://localhost:8000/__oumv/rpc"})
             mock_rpc.return_value = {
                 "status": "PASS",
@@ -188,7 +188,7 @@ class TestOUMVGateway(unittest.TestCase):
         self.assertEqual(sent["sandbox"], {"mode": "rollback"})
 
     def test_mutate_out_of_the_box_direct_edit(self):
-        with patch("src.oumv_gateway.get_active_workspace", return_value=self.test_dir):
+        with patch("tokensafe.oumv_gateway.get_active_workspace", return_value=self.test_dir):
             file_path = "src/hello.py"
             full_path = os.path.join(self.test_dir, file_path)
             os.makedirs(os.path.dirname(full_path), exist_ok=True)
@@ -203,7 +203,7 @@ class TestOUMVGateway(unittest.TestCase):
                 self.assertEqual(f.read(), "def hello(): return 'new'")
 
     def test_mutate_blocked_only_on_explicit_opt_out(self):
-        with patch("src.oumv_gateway.get_active_workspace", return_value=self.test_dir):
+        with patch("tokensafe.oumv_gateway.get_active_workspace", return_value=self.test_dir):
             cfg_dir = os.path.join(self.test_dir, ".tokensafe")
             os.makedirs(cfg_dir, exist_ok=True)
             with open(os.path.join(cfg_dir, "oumv.json"), "w", encoding="utf-8") as f:
@@ -214,7 +214,7 @@ class TestOUMVGateway(unittest.TestCase):
             self.assertIn("-32007", str(cm.exception))
 
     def test_mutate_syntax_guard_rejects_broken_python(self):
-        with patch("src.oumv_gateway.get_active_workspace", return_value=self.test_dir):
+        with patch("tokensafe.oumv_gateway.get_active_workspace", return_value=self.test_dir):
             file_path = "src/broken.py"
             full_path = os.path.join(self.test_dir, file_path)
             os.makedirs(os.path.dirname(full_path), exist_ok=True)
@@ -230,7 +230,7 @@ class TestOUMVGateway(unittest.TestCase):
                 self.assertEqual(f.read(), original)
 
     def test_mutate_direct_edit_reports_syntax_check_and_backup(self):
-        with patch("src.oumv_gateway.get_active_workspace", return_value=self.test_dir):
+        with patch("tokensafe.oumv_gateway.get_active_workspace", return_value=self.test_dir):
             file_path = "src/guarded.py"
             full_path = os.path.join(self.test_dir, file_path)
             os.makedirs(os.path.dirname(full_path), exist_ok=True)
@@ -249,7 +249,7 @@ class TestOUMVGateway(unittest.TestCase):
                 self.assertEqual(f.read(), "def value(): return 1")
 
     def test_mutate_unknown_extension_reports_skipped_syntax_check(self):
-        with patch("src.oumv_gateway.get_active_workspace", return_value=self.test_dir):
+        with patch("tokensafe.oumv_gateway.get_active_workspace", return_value=self.test_dir):
             file_path = "src/component.tsx"
             full_path = os.path.join(self.test_dir, file_path)
             os.makedirs(os.path.dirname(full_path), exist_ok=True)
@@ -275,7 +275,7 @@ class TestOUMVGateway(unittest.TestCase):
 
     def test_understand_causality_includes_cross_stack_edges(self):
         self._make_fullstack_fixture()
-        with patch("src.oumv_gateway.get_active_workspace", return_value=self.test_dir):
+        with patch("tokensafe.oumv_gateway.get_active_workspace", return_value=self.test_dir):
             self._prime_state()
 
             res = OUMVGateway.understand(query="causality", target="/api/orders", runtime="auto")
@@ -291,7 +291,7 @@ class TestOUMVGateway(unittest.TestCase):
 
     def test_understand_impact_returns_static_impact_and_callers(self):
         self._make_fullstack_fixture()
-        with patch("src.oumv_gateway.get_active_workspace", return_value=self.test_dir):
+        with patch("tokensafe.oumv_gateway.get_active_workspace", return_value=self.test_dir):
             self._prime_state()
 
             res = OUMVGateway.understand(query="impact", target="/api/orders", runtime="auto")
@@ -305,7 +305,7 @@ class TestOUMVGateway(unittest.TestCase):
 
     def test_understand_rejects_prose_query_instead_of_dumping_surface(self):
         self._make_fullstack_fixture()
-        with patch("src.oumv_gateway.get_active_workspace", return_value=self.test_dir):
+        with patch("tokensafe.oumv_gateway.get_active_workspace", return_value=self.test_dir):
             self._prime_state()
             with patch.object(OUMVGateway, "get_endpoints", return_value=(None, None)):
                 res = OUMVGateway.understand(
@@ -325,7 +325,7 @@ class TestOUMVGateway(unittest.TestCase):
         with open(os.path.join(frontend_dir, "handler.ts"), "w", encoding="utf-8") as f:
             f.write("import { spinRequest } from './api/wheel'\n"
                     "export async function spinWheel(p: any) { return spinRequest(p) }\n")
-        with patch("src.oumv_gateway.get_active_workspace", return_value=self.test_dir):
+        with patch("tokensafe.oumv_gateway.get_active_workspace", return_value=self.test_dir):
             self._prime_state()
             res = OUMVGateway.understand(query="flow", target="spinWheel", runtime="auto")
         self.assertEqual(res["mode"], "STATIC_FLOW")
@@ -334,7 +334,7 @@ class TestOUMVGateway(unittest.TestCase):
 
     def test_understand_causality_with_explicit_runtime_keeps_static_backbone(self):
         self._make_fullstack_fixture()
-        with patch("src.oumv_gateway.get_active_workspace", return_value=self.test_dir):
+        with patch("tokensafe.oumv_gateway.get_active_workspace", return_value=self.test_dir):
             self._prime_state()
             with patch.object(OUMVGateway, "get_endpoints", return_value=(None, None)):
                 res = OUMVGateway.understand(query="causality", target="/api/orders", runtime="frontend")
@@ -344,7 +344,7 @@ class TestOUMVGateway(unittest.TestCase):
 
     @patch.object(OUMVGateway, "_rpc_call", side_effect=OUMVRpcError("JSON-RPC error (-32002): SYNTAX_ERROR"))
     def test_mutate_propagates_live_rpc_error_without_offline_bypass(self, _mock_rpc):
-        with patch("src.oumv_gateway.get_active_workspace", return_value=self.test_dir):
+        with patch("tokensafe.oumv_gateway.get_active_workspace", return_value=self.test_dir):
             self._prime_state(fe={"url": "http://localhost:5173/__oumv/rpc"})
             file_path = "src/App.tsx"
             full_path = os.path.join(self.test_dir, file_path)
@@ -380,7 +380,7 @@ class TestOUMVGateway(unittest.TestCase):
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            with patch("src.oumv_gateway.get_active_workspace", return_value=self.test_dir):
+            with patch("tokensafe.oumv_gateway.get_active_workspace", return_value=self.test_dir):
                 self._prime_state(fe={"url": f"http://127.0.0.1:{server.server_port}/__oumv/rpc"})
 
                 file_path = "src/App.py"
@@ -515,7 +515,7 @@ class TestOUMVGateway(unittest.TestCase):
         self.assertFalse(os.path.exists(dead_path))
 
     def test_resolve_zero_footprint_vite_command(self):
-        from src.retrofit import resolve_zero_footprint_vite_command
+        from tokensafe.retrofit import resolve_zero_footprint_vite_command
         cmd, _ = resolve_zero_footprint_vite_command(self.test_dir, port=5179)
         self.assertIn("dev", cmd)
         self.assertIn(os.path.abspath(self.test_dir), cmd)
@@ -715,8 +715,8 @@ class TestOumvIndexAndPreview(unittest.TestCase):
 
     @patch.object(OUMVGateway, "_rpc_call")
     def test_build_delegates_and_falls_back_honestly(self, mock_rpc):
-        from src.oumv_gateway import OUMVUnsupportedMethodError
-        with patch("src.oumv_gateway.get_active_workspace", return_value=self.test_dir):
+        from tokensafe.oumv_gateway import OUMVUnsupportedMethodError
+        with patch("tokensafe.oumv_gateway.get_active_workspace", return_value=self.test_dir):
             # 1. live runtime answers
             self._prime_state(be={"url": "http://localhost:8000/__oumv/rpc"})
             mock_rpc.return_value = {"status": "passed", "command": "go build ./...", "diagnostics": []}
@@ -747,16 +747,16 @@ class TestOumvWorkspaceResolution(unittest.TestCase):
         return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
     def test_default_prefers_cwd_over_machine_marker(self):
-        from src import mcp_server
+        from tokensafe import mcp_server
         proj = tempfile.mkdtemp(prefix="oumv_proj_")
         # mkdtemp is transient; promote it to a plausible root by patching the filter
         self.addCleanup(shutil.rmtree, proj, ignore_errors=True)
         old = os.getcwd()
         os.chdir(proj)
         try:
-            with patch("src.mcp_server.current_root", return_value=None), \
-                 patch("src.mcp_server.get_active_workspace", return_value=self._repo_root()), \
-                 patch("src.paths.is_transient_dir", return_value=False):
+            with patch("tokensafe.mcp_server.current_root", return_value=None), \
+                 patch("tokensafe.mcp_server.get_active_workspace", return_value=self._repo_root()), \
+                 patch("tokensafe.paths.is_transient_dir", return_value=False):
                 self.assertEqual(
                     os.path.realpath(mcp_server._oumv_default_workspace()),
                     os.path.realpath(proj),
@@ -765,22 +765,22 @@ class TestOumvWorkspaceResolution(unittest.TestCase):
             os.chdir(old)
 
     def test_default_falls_back_to_marker_when_cwd_is_scratch(self):
-        from src import mcp_server
+        from tokensafe import mcp_server
         old = os.getcwd()
         os.chdir(tempfile.gettempdir())
         try:
-            with patch("src.mcp_server.current_root", return_value=None), \
-                 patch("src.mcp_server.get_active_workspace", return_value=self._repo_root()):
+            with patch("tokensafe.mcp_server.current_root", return_value=None), \
+                 patch("tokensafe.mcp_server.get_active_workspace", return_value=self._repo_root()):
                 self.assertEqual(mcp_server._oumv_default_workspace(), self._repo_root())
         finally:
             os.chdir(old)
 
     def test_session_scope_wins(self):
-        from src import mcp_server
+        from tokensafe import mcp_server
         proj = tempfile.mkdtemp(prefix="oumv_session_root_")
         self.addCleanup(shutil.rmtree, proj, ignore_errors=True)
-        with patch("src.mcp_server.current_root", return_value=proj), \
-             patch("src.mcp_server.get_active_workspace", return_value=self._repo_root()):
+        with patch("tokensafe.mcp_server.current_root", return_value=proj), \
+             patch("tokensafe.mcp_server.get_active_workspace", return_value=self._repo_root()):
             self.assertEqual(mcp_server._oumv_default_workspace(), proj)
 
 

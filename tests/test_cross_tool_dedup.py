@@ -12,9 +12,9 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-import src.mcp_server as mcp
-from src.graph_engine import CodeGraph, GraphEngine
-from src.oumv_gateway import OUMVGateway
+import tokensafe.mcp_server as mcp
+from tokensafe.graph_engine import CodeGraph, GraphEngine
+from tokensafe.oumv_gateway import OUMVGateway
 
 
 def _large_module():
@@ -121,7 +121,7 @@ class CrossToolDedupTest(unittest.TestCase):
         graph = CodeGraph(self.ws, use_disk_cache=True)
         graph.scan()
 
-        from src.context_index import ContextIndex
+        from tokensafe.context_index import ContextIndex
 
         index = ContextIndex(self.ws)
         self.assertEqual(index.db_path, graph._cache_path())

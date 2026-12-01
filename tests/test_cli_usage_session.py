@@ -13,8 +13,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from src.cli import main
-from src.metrics import MetricsTracker
+from tokensafe.cli import main
+from tokensafe.metrics import MetricsTracker
 
 
 class TestUsageSessionCLI(unittest.TestCase):

@@ -8,8 +8,8 @@ import unittest
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, PROJECT_ROOT)
 
-from src import metrics as metrics_mod
-from src.metrics import MetricsTracker
+from tokensafe import metrics as metrics_mod
+from tokensafe.metrics import MetricsTracker
 
 
 def _fresh_env(tmp: str):
@@ -71,7 +71,7 @@ class TestProxyRecorder(unittest.TestCase):
         self.addCleanup(os.environ.pop, "TOKENSAFE_DATA_DIR", None)
         self.addCleanup(os.environ.pop, "TOKENSAFE_DB_PATH", None)
         self.addCleanup(os.environ.pop, "TOKENSAFE_TELEMETRY_DISABLED", None)
-        import src.proxy as proxy_mod
+        import tokensafe.proxy as proxy_mod
         proxy_mod._last_cache_obs_ts = 0.0
         self.addCleanup(setattr, proxy_mod, "_last_cache_obs_ts", 0.0)
         self._proxy_mod = proxy_mod
@@ -124,7 +124,7 @@ class TestDashboardPanel(unittest.TestCase):
                        measurement="measured")
 
     def test_terminal_panel_rendered_and_breakdown_filtered(self):
-        from src.dashboard import Dashboard
+        from tokensafe.dashboard import Dashboard
         text = Dashboard(MetricsTracker()).render_terminal()
         self.assertIn("Cache Stability (proxy KV-cache)", text)
         self.assertIn("Clean requests", text)
@@ -133,7 +133,7 @@ class TestDashboardPanel(unittest.TestCase):
         self.assertEqual(text.count("Cache Stability (proxy)"), 0)
 
     def test_markdown_panel_rendered_and_breakdown_filtered(self):
-        from src.dashboard import Dashboard
+        from tokensafe.dashboard import Dashboard
         md = Dashboard(MetricsTracker()).render_markdown()
         self.assertIn("### Cache Stability (proxy KV-cache)", md)
         self.assertNotIn("Cache Stability (proxy)", md.replace("Cache Stability (proxy KV-cache)", ""))

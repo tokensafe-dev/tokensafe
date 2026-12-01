@@ -14,4 +14,4 @@ if ! command -v "$PY" >/dev/null 2>&1; then
   echo "tokensafe: python3 not found; install TokenSafe with 'tokensafe install' or curl -fsSL https://tokensafe.dev/install.sh | bash" >&2
   exit 1
 fi
-PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}" exec "$PY" "$ROOT/src/mcp_server.py"
+PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}" exec "$PY" "$ROOT/tokensafe/mcp_server.py"

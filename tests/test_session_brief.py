@@ -15,7 +15,7 @@ from unittest.mock import patch
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, PROJECT_ROOT)
 
-from src import metrics as metrics_mod
+from tokensafe import metrics as metrics_mod
 
 
 def _fresh_env(tmp: str):
@@ -27,33 +27,33 @@ def _fresh_env(tmp: str):
 
 class TestIsProjectRoot(unittest.TestCase):
     def test_git_dir_qualifies(self):
-        from src.paths import is_project_root
+        from tokensafe.paths import is_project_root
         with tempfile.TemporaryDirectory() as tmp:
             os.makedirs(os.path.join(tmp, ".git"))
             self.assertTrue(is_project_root(tmp))
 
     def test_manifest_file_qualifies(self):
-        from src.paths import is_project_root
+        from tokensafe.paths import is_project_root
         with tempfile.TemporaryDirectory() as tmp:
             with open(os.path.join(tmp, "package.json"), "w") as f:
                 f.write("{}")
             self.assertTrue(is_project_root(tmp))
 
     def test_plain_dir_does_not_qualify(self):
-        from src.paths import is_project_root
+        from tokensafe.paths import is_project_root
         with tempfile.TemporaryDirectory() as tmp:
             self.assertFalse(is_project_root(tmp))
 
     def test_home_does_not_qualify(self):
-        from src.paths import is_project_root
+        from tokensafe.paths import is_project_root
         self.assertFalse(is_project_root(os.path.expanduser("~")))
 
     def test_missing_dir_does_not_qualify(self):
-        from src.paths import is_project_root
+        from tokensafe.paths import is_project_root
         self.assertFalse(is_project_root("/nonexistent/tokensafe-probe"))
 
     def test_data_dir_does_not_qualify(self):
-        from src.paths import is_project_root, resolve_data_dir
+        from tokensafe.paths import is_project_root, resolve_data_dir
         self.assertFalse(is_project_root(resolve_data_dir()))
 
 
@@ -67,11 +67,11 @@ class TestClaudeCodeSessionStartBrief(unittest.TestCase):
 
     def _run(self, cwd: str):
         from hooks import claude_code_hook
-        with patch("src.graph_engine.GraphEngine.get_instance") as mock_get_inst, \
-             patch("src.license_manager.LicenseManager.check_quota",
+        with patch("tokensafe.graph_engine.GraphEngine.get_instance") as mock_get_inst, \
+             patch("tokensafe.license_manager.LicenseManager.check_quota",
                    return_value={"is_quota_exceeded": False}), \
-             patch("src.mistakes.MistakesLedger.get_guard_prompt", return_value=None), \
-             patch("src.version_checker.VersionChecker.notify_os_update_background"):
+             patch("tokensafe.mistakes.MistakesLedger.get_guard_prompt", return_value=None), \
+             patch("tokensafe.version_checker.VersionChecker.notify_os_update_background"):
             mock_get_inst.return_value.format_topology_banner.return_value = (
                 "[TokenSafe Architecture Map | Core Hubs: src/a.py (10 deps)]"
             )
@@ -108,11 +108,11 @@ class TestAntigravityPlainChatGate(unittest.TestCase):
 
     def _run(self, payload: dict):
         from hooks import session_start
-        with patch("src.graph_engine.GraphEngine.get_instance") as mock_get_inst, \
-             patch("src.license_manager.LicenseManager.check_quota",
+        with patch("tokensafe.graph_engine.GraphEngine.get_instance") as mock_get_inst, \
+             patch("tokensafe.license_manager.LicenseManager.check_quota",
                    return_value={"is_quota_exceeded": False}), \
-             patch("src.license_manager.LicenseManager.ensure_community_license"), \
-             patch("src.version_checker.VersionChecker.notify_os_update_background"), \
+             patch("tokensafe.license_manager.LicenseManager.ensure_community_license"), \
+             patch("tokensafe.version_checker.VersionChecker.notify_os_update_background"), \
              patch("sys.stdin", io.StringIO(json.dumps(payload))), \
              patch("sys.stdout", new_callable=io.StringIO) as out:
             mock_get_inst.return_value.format_topology_banner.return_value = (

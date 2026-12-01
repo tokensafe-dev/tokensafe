@@ -13,13 +13,13 @@ PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
-from src.license_manager import LicenseManager
+from tokensafe.license_manager import LicenseManager
 
 
 class TestCliLogin(unittest.TestCase):
     def setUp(self):
         self.test_dir = tempfile.mkdtemp()
-        self.patcher = mock.patch("src.license_manager.resolve_data_dir", return_value=self.test_dir)
+        self.patcher = mock.patch("tokensafe.license_manager.resolve_data_dir", return_value=self.test_dir)
         self.patcher.start()
 
     def tearDown(self):
@@ -41,7 +41,7 @@ class TestCliLogin(unittest.TestCase):
 
     def test_save_and_retrieve_device_token(self):
         lic_file = os.path.join(self.test_dir, "license.json")
-        with mock.patch("src.license_manager.LicenseManager._candidate_license_files", return_value=[lic_file]):
+        with mock.patch("tokensafe.license_manager.LicenseManager._candidate_license_files", return_value=[lic_file]):
             # Generate a valid test license
             test_key = LicenseManager.generate_license(tier="free", email="dev@example.com", duration_days=30, quota_monthly=500_000)
             ok, msg = LicenseManager.save_license(test_key, device_token="ts_dev_1234567890abcdef")
@@ -52,7 +52,7 @@ class TestCliLogin(unittest.TestCase):
 
     def test_refresh_device_license_success(self):
         lic_file = os.path.join(self.test_dir, "license.json")
-        with mock.patch("src.license_manager.LicenseManager._candidate_license_files", return_value=[lic_file]):
+        with mock.patch("tokensafe.license_manager.LicenseManager._candidate_license_files", return_value=[lic_file]):
             fresh_key = LicenseManager.generate_license(tier="free", email="dev@example.com", duration_days=30, quota_monthly=500_000)
             LicenseManager.save_license(fresh_key, device_token="ts_dev_mock_token")
 
@@ -70,21 +70,21 @@ class TestCliLogin(unittest.TestCase):
                 self.assertEqual(LicenseManager.get_active_license_key(), renewed_key)
             # SIGSEGV regression: refresh can fire from background sync paths —
             # must reuse the shared SSL context, never build one lazily in-thread.
-            from src.ssl_context import shared_ssl_context
+            from tokensafe.ssl_context import shared_ssl_context
             self.assertIs(m_urlopen.call_args.kwargs.get("context"), shared_ssl_context())
 
     @mock.patch("sys.stdin.isatty", return_value=False)
     @mock.patch("sys.stdout.isatty", return_value=False)
     def test_installer_non_interactive_never_prompts_browser(self, mock_stdout, mock_stdin):
-        from src.installer import AgentInstaller
-        with mock.patch("src.license_manager.LicenseManager.get_active_license", return_value=("free", {"email": "community@tokensafe.dev"})):
+        from tokensafe.installer import AgentInstaller
+        with mock.patch("tokensafe.license_manager.LicenseManager.get_active_license", return_value=("free", {"email": "community@tokensafe.dev"})):
             # Should complete without error or blocking
             AgentInstaller.maybe_prompt_account_login(context="install")
             AgentInstaller.maybe_prompt_account_login(context="update")
 
     @mock.patch("webbrowser.open")
     def test_cli_login_command_flow(self, mock_webopen):
-        from src.cli import main as cli_main
+        from tokensafe.cli import main as cli_main
 
         code_resp = mock.MagicMock()
         code_resp.read.return_value = json.dumps({
@@ -117,8 +117,8 @@ class TestCliLogin(unittest.TestCase):
 
         lic_file = os.path.join(self.test_dir, "license.json")
         with mock.patch("urllib.request.urlopen", side_effect=urlopen_side_effect), \
-             mock.patch("src.license_manager.LicenseManager._candidate_license_files", return_value=[lic_file]), \
-             mock.patch("src.telemetry_sync.TelemetrySync.sync", return_value={"success": True, "synced_events": 5}):
+             mock.patch("tokensafe.license_manager.LicenseManager._candidate_license_files", return_value=[lic_file]), \
+             mock.patch("tokensafe.telemetry_sync.TelemetrySync.sync", return_value={"success": True, "synced_events": 5}):
             
             cli_main(["login"])
 
@@ -127,9 +127,9 @@ class TestCliLogin(unittest.TestCase):
             mock_webopen.assert_called_once()
 
     def test_cli_logout_command_flow(self):
-        from src.cli import main as cli_main
-        import src.cli as cli_module
-        import src.license_manager as lm
+        from tokensafe.cli import main as cli_main
+        import tokensafe.cli as cli_module
+        import tokensafe.license_manager as lm
 
         test_lic = os.path.join(self.test_dir, "data", "license.json")
         test_global = os.path.join(self.test_dir, "global", "license.json")

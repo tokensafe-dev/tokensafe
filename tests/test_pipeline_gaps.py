@@ -34,7 +34,7 @@ class TestCompoundStageRewrites(unittest.TestCase):
     """Per-stage sanitize: every rule runs, operators survive, no cross-stage leaks."""
 
     def setUp(self):
-        from src.command_sanitizer import CommandSanitizer
+        from tokensafe.command_sanitizer import CommandSanitizer
         self.cs = CommandSanitizer
 
     def test_compound_gets_every_rule(self):
@@ -102,7 +102,7 @@ class TestNewCommandRules(unittest.TestCase):
     """Command families agents run daily that previously went through untouched."""
 
     def setUp(self):
-        from src.command_sanitizer import CommandSanitizer
+        from tokensafe.command_sanitizer import CommandSanitizer
         self.cs = CommandSanitizer
 
     def test_ripgrep_capped(self):
@@ -177,7 +177,7 @@ class TestDiffSlicerPerStage(unittest.TestCase):
     """Regression: excludes landed on the tail of compound commands."""
 
     def test_excludes_stay_on_diff_stage(self):
-        from src.diff_slicer import DiffSlicer
+        from tokensafe.diff_slicer import DiffSlicer
         new_cmd, saved, _ = DiffSlicer.optimize_git_diff_command("git diff && npm test")
         self.assertIsNotNone(new_cmd)
         self.assertIn("git diff -U2", new_cmd)
@@ -187,13 +187,13 @@ class TestDiffSlicerPerStage(unittest.TestCase):
         self.assertGreater(saved, 0)
 
     def test_existing_pathspecs_not_duplicated(self):
-        from src.diff_slicer import DiffSlicer
+        from tokensafe.diff_slicer import DiffSlicer
         self.assertIsNone(
             DiffSlicer.optimize_git_diff_command('git diff -- ":!*.lock"')[0],
             "caller already manages excludes: no second set appended")
 
     def test_pipe_stage_diff_rewritten(self):
-        from src.diff_slicer import DiffSlicer
+        from tokensafe.diff_slicer import DiffSlicer
         new_cmd, _, _ = DiffSlicer.optimize_git_diff_command("git diff | wc -l")
         self.assertIsNotNone(new_cmd)
         self.assertIn("| wc -l", new_cmd)
@@ -209,7 +209,7 @@ class TestHookChainedRewrite(unittest.TestCase):
         os.environ["TOKENSAFE_TELEMETRY_DISABLED"] = "1"
         self.addCleanup(os.environ.pop, "TOKENSAFE_DB_PATH", None)
         self.addCleanup(os.environ.pop, "TOKENSAFE_TELEMETRY_DISABLED", None)
-        from src import metrics as metrics_mod
+        from tokensafe import metrics as metrics_mod
         metrics_mod._INITIALIZED_METRICS_DBS.clear()
 
     def _run_hook(self, cmd):
@@ -245,7 +245,7 @@ class TestHonestyFlipForGuessedOriginals(unittest.TestCase):
     """COMMAND_FILTER / LOOP_GUARD / GUARD_* are counterfactual -> estimated."""
 
     def test_resolve_measurement_type_map(self):
-        from src.metrics import resolve_measurement
+        from tokensafe.metrics import resolve_measurement
         # Every GUARD_* (blocked payloads never reach the model) and
         # OUTPUT_GUARD (counterfactual surgical-edit size) are estimated.
         # Fix 2026-11-21: OUTPUT_GUARD flipped measured->estimated and the
@@ -273,8 +273,8 @@ class TestHonestyFlipForGuessedOriginals(unittest.TestCase):
         os.environ["TOKENSAFE_TELEMETRY_DISABLED"] = "1"
         self.addCleanup(os.environ.pop, "TOKENSAFE_DB_PATH", None)
         self.addCleanup(os.environ.pop, "TOKENSAFE_TELEMETRY_DISABLED", None)
-        from src import metrics as metrics_mod
-        from src.metrics import MetricsTracker
+        from tokensafe import metrics as metrics_mod
+        from tokensafe.metrics import MetricsTracker
 
         # Create the real schema, then rewind labels to simulate a legacy DB
         # where guessed originals were (wrongly) recorded as 'measured'.
@@ -300,7 +300,7 @@ class TestGuardInfiniteAndGitTls(unittest.TestCase):
     """Never-terminating commands and git-level TLS bypass."""
 
     def test_infinite_commands_ask(self):
-        from src.adapter_core import guard_command
+        from tokensafe.adapter_core import guard_command
         for cmd in ("tail -f app.log", "tail -n 5 -f app.log",
                     "watch -n1 kubectl get pods",
                     "docker logs -f c1", "docker logs --follow c1",
@@ -312,14 +312,14 @@ class TestGuardInfiniteAndGitTls(unittest.TestCase):
             self.assertEqual(res["decision"], "ask", cmd)
 
     def test_terminating_lookalikes_pass(self):
-        from src.adapter_core import guard_command
+        from tokensafe.adapter_core import guard_command
         for cmd in ("tail -n 100 app.log", "docker logs --tail 50 c1",
                     "kubectl logs pod | grep error", "git attach --dry-run x",
                     "vitest run", "npx vitest run", "jest"):
             self.assertEqual(guard_command(cmd, "claude_code", "s")["decision"], "allow", cmd)
 
     def test_git_level_tls_bypass_ask(self):
-        from src.adapter_core import guard_command
+        from tokensafe.adapter_core import guard_command
         for cmd in ("git -c http.sslVerify=false clone https://x",
                     "git -c https.sslVerify=false fetch origin",
                     "GIT_SSL_NO_VERIFY=1 git pull", "GIT_SSL_NO_VERIFY=true git clone https://x"):
@@ -327,7 +327,7 @@ class TestGuardInfiniteAndGitTls(unittest.TestCase):
             self.assertEqual(res["decision"], "ask", cmd)
 
     def test_normal_git_ops_pass(self):
-        from src.adapter_core import guard_command
+        from tokensafe.adapter_core import guard_command
         for cmd in ("git clone https://x", "git pull", "git -c color.ui=always log"):
             self.assertEqual(guard_command(cmd, "claude_code", "s")["decision"], "allow", cmd)
 
@@ -339,7 +339,7 @@ class TestGuardRawSourceSearch(unittest.TestCase):
     AGENTS.md 'hard-blocked' promise made literal."""
 
     def test_recursive_source_search_denied(self):
-        from src.adapter_core import guard_command
+        from tokensafe.adapter_core import guard_command
         for cmd in ("grep -rn 'getUser' src/",
                     "grep -R --include='*.ts' foo frontend/src",
                     "egrep -r 'TODO' lib/",
@@ -357,7 +357,7 @@ class TestGuardRawSourceSearch(unittest.TestCase):
             self.assertGreater(res["saved_tokens"], 0, cmd)
 
     def test_safe_searches_still_allowed(self):
-        from src.adapter_core import guard_command
+        from tokensafe.adapter_core import guard_command
         for cmd in ("grep -n 'def x' README.md",
                     "grep -c 'error' notes.txt",
                     "cat server.log | grep error",
@@ -374,9 +374,9 @@ class TestGuardRawSourceSearch(unittest.TestCase):
         os.environ["TOKENSAFE_TELEMETRY_DISABLED"] = "1"
         self.addCleanup(os.environ.pop, "TOKENSAFE_DB_PATH", None)
         self.addCleanup(os.environ.pop, "TOKENSAFE_TELEMETRY_DISABLED", None)
-        from src import metrics as metrics_mod
-        from src.metrics import MetricsTracker, resolve_measurement
-        from src.adapter_core import guard_command
+        from tokensafe import metrics as metrics_mod
+        from tokensafe.metrics import MetricsTracker, resolve_measurement
+        from tokensafe.adapter_core import guard_command
         metrics_mod._INITIALIZED_METRICS_DBS.clear()
         self.addCleanup(metrics_mod._INITIALIZED_METRICS_DBS.clear)
         self.assertEqual(resolve_measurement("GUARD_RAW_CODE_SEARCH"), "estimated")
@@ -423,7 +423,7 @@ class TestCliTestsWrapper(unittest.TestCase):
         "FAILED (failures=1, errors=1)\n")
 
     def test_green_summary_is_one_line(self):
-        from src.cli import summarize_unittest_output
+        from tokensafe.cli import summarize_unittest_output
         out = summarize_unittest_output(self.GREEN)
         self.assertIn("Ran 20 tests", out)
         self.assertIn("all tests passed", out)
@@ -431,7 +431,7 @@ class TestCliTestsWrapper(unittest.TestCase):
 
     def test_failure_summary_names_and_causes(self):
         import re
-        from src.cli import summarize_unittest_output
+        from tokensafe.cli import summarize_unittest_output
         out = summarize_unittest_output(self.RED)
         plain = re.sub(r"\x1b\[[0-9;]*m", "", out)
         self.assertIn("Ran 15 tests", plain)
@@ -447,12 +447,12 @@ class TestCliTestsWrapper(unittest.TestCase):
         self.assertLess(len(out), 1500)
 
     def test_full_traceback_flag_keeps_frames(self):
-        from src.cli import summarize_unittest_output
+        from tokensafe.cli import summarize_unittest_output
         out = summarize_unittest_output(self.RED, full_traceback=True)
         self.assertIn("Traceback (most recent call last):", out)
 
     def test_garbage_output_falls_back_to_tail(self):
-        from src.cli import summarize_unittest_output
+        from tokensafe.cli import summarize_unittest_output
         out = summarize_unittest_output("ImportError: No module named 'broken_thing'\n")
         self.assertIn("ImportError", out)
 
@@ -460,18 +460,18 @@ class TestCliTestsWrapper(unittest.TestCase):
         tmp = tempfile.mkdtemp(prefix="tokensafe_cli_tests_")
         self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
         # cli.py resolves PROJECT_ROOT as the PARENT of its own directory, so
-        # the cli copy must live at <tmp>/root/src/cli.py: then PROJECT_ROOT
-        # is <tmp>/root, `from src...` resolves via the src symlink, and the
+        # the cli copy must live at <tmp>/root/tokensafe/cli.py: then PROJECT_ROOT
+        # is <tmp>/root, `from tokensafe...` resolves via the package symlinks, and the
         # staged tests/ dir is the discovery target.
         root = os.path.join(tmp, "root")
         os.makedirs(os.path.join(root, "tests"))
-        src_real = os.path.join(PROJECT_ROOT, "src")
-        os.makedirs(os.path.join(root, "src"))
+        src_real = os.path.join(PROJECT_ROOT, "tokensafe")
+        os.makedirs(os.path.join(root, "tokensafe"))
         for entry in os.listdir(src_real):
             if entry == "cli.py" or entry == "__pycache__":
                 continue
-            os.symlink(os.path.join(src_real, entry), os.path.join(root, "src", entry))
-        shutil.copy(os.path.join(src_real, "cli.py"), os.path.join(root, "src", "cli.py"))
+            os.symlink(os.path.join(src_real, entry), os.path.join(root, "tokensafe", entry))
+        shutil.copy(os.path.join(src_real, "cli.py"), os.path.join(root, "tokensafe", "cli.py"))
         for fname, body in files.items():
             with open(os.path.join(root, "tests", fname), "w", encoding="utf-8") as f:
                 f.write(body)
@@ -479,7 +479,7 @@ class TestCliTestsWrapper(unittest.TestCase):
         if env_extra:
             env.update(env_extra)
         res = subprocess.run(
-            [sys.executable, os.path.join(root, "src", "cli.py")] + list(cli_args),
+            [sys.executable, os.path.join(root, "tokensafe", "cli.py")] + list(cli_args),
             capture_output=True, text=True, timeout=120, env=env,
         )
         return res
@@ -545,7 +545,7 @@ class TestSlicerGoRustSymbols(unittest.TestCase):
         return path
 
     def test_go_func_symbol_window(self):
-        from src.slicer import ToolSlicer
+        from tokensafe.slicer import ToolSlicer
         tmp = tempfile.mkdtemp(prefix="tokensafe_go_")
         self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
         lines = ["package main", "import \"fmt\""]
@@ -559,7 +559,7 @@ class TestSlicerGoRustSymbols(unittest.TestCase):
         self.assertGreater(metrics["saved_tokens"], 0)
 
     def test_rust_fn_symbol_window(self):
-        from src.slicer import ToolSlicer
+        from tokensafe.slicer import ToolSlicer
         tmp = tempfile.mkdtemp(prefix="tokensafe_rs_")
         self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
         lines = ["use std::io;"]
@@ -573,7 +573,7 @@ class TestSlicerGoRustSymbols(unittest.TestCase):
         self.assertGreater(metrics["saved_tokens"], 0)
 
     def test_symbol_window_clamped_at_eof(self):
-        from src.slicer import ToolSlicer
+        from tokensafe.slicer import ToolSlicer
         tmp = tempfile.mkdtemp(prefix="tokensafe_eof_")
         self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
         lines = [f"filler = {i}" for i in range(200)] + ["def only_method():", "pass"]
@@ -586,7 +586,7 @@ class TestSlicerGoRustSymbols(unittest.TestCase):
         self.assertGreater(metrics["saved_tokens"], 0)
 
     def test_small_file_untouched(self):
-        from src.slicer import ToolSlicer
+        from tokensafe.slicer import ToolSlicer
         tmp = tempfile.mkdtemp(prefix="tokensafe_small_")
         self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
         path = self._write(tmp, "small.py", ["def a():", "pass"] * 20)
@@ -606,11 +606,11 @@ class TestGuardInspectCommandTiers(unittest.TestCase):
         self._tmp = tmp
         self.addCleanup(os.environ.pop, "TOKENSAFE_DB_PATH", None)
         self.addCleanup(os.environ.pop, "TOKENSAFE_TELEMETRY_DISABLED", None)
-        from src import metrics as metrics_mod
+        from tokensafe import metrics as metrics_mod
         metrics_mod._INITIALIZED_METRICS_DBS.clear()
 
     def _inspect(self, cmd):
-        from src import mcp_server
+        from tokensafe import mcp_server
         res = mcp_server.handle_tool_call("guard_inspect", {"command": cmd})
         return json.loads(res["content"][0]["text"])
 
@@ -664,7 +664,7 @@ class TestSymbolWindowCoversWholeDefinition(unittest.TestCase):
         return path
 
     def test_python_long_function_fully_covered(self):
-        from src.slicer import ToolSlicer
+        from tokensafe.slicer import ToolSlicer
         # def at line 101, body 102..251, tails after
         path = self._build([f"filler = {i}" for i in range(100)] +
                            ["def big_function():"] +
@@ -677,7 +677,7 @@ class TestSymbolWindowCoversWholeDefinition(unittest.TestCase):
         self.assertGreater(metrics["saved_tokens"], 0)
 
     def test_python_short_function_keeps_legacy_tail(self):
-        from src.slicer import ToolSlicer
+        from tokensafe.slicer import ToolSlicer
         path = self._build([f"filler = {i}" for i in range(100)] +
                            ["def small():", "    return 1"] +
                            [f"    y_{i} = {i}" for i in range(3)] +
@@ -686,7 +686,7 @@ class TestSymbolWindowCoversWholeDefinition(unittest.TestCase):
         self.assertEqual(ow["EndLine"], 181, "short definition: unchanged +80 tail")
 
     def test_python_method_ends_before_next_method(self):
-        from src.slicer import ToolSlicer
+        from tokensafe.slicer import ToolSlicer
         path = self._build([f"filler = {i}" for i in range(100)] +
                            ["class Repo:", "    def first_method(self):"] +
                            [f"        a_{i} = {i}" for i in range(100)] +
@@ -697,7 +697,7 @@ class TestSymbolWindowCoversWholeDefinition(unittest.TestCase):
         self.assertLess(ow["EndLine"], 203, "next method's def is not swallowed")
 
     def test_js_function_fully_covered_by_brace_balance(self):
-        from src.slicer import ToolSlicer
+        from tokensafe.slicer import ToolSlicer
         path = self._build([f"const filler{i} = {i};" for i in range(100)] +
                            ["const bigHandler = () => {"] +
                            [f"    step{i}();" for i in range(150)] +
@@ -707,7 +707,7 @@ class TestSymbolWindowCoversWholeDefinition(unittest.TestCase):
         self.assertEqual(ow["EndLine"], 252, "closing brace line included")
 
     def test_go_multiline_signature_covered(self):
-        from src.slicer import ToolSlicer
+        from tokensafe.slicer import ToolSlicer
         path = self._build([f"var filler{i} = {i}" for i in range(100)] +
                            ["func HandleLong(ctx context.Context,", "    w io.Writer,", ") error {"] +
                            [f"    step{i}()" for i in range(120)] +
@@ -718,7 +718,7 @@ class TestSymbolWindowCoversWholeDefinition(unittest.TestCase):
         self.assertEqual(ow["EndLine"], 224, "opening brace found on signature line 3; body fully covered")
 
     def test_rust_method_ends_at_own_closing_brace(self):
-        from src.slicer import ToolSlicer
+        from tokensafe.slicer import ToolSlicer
         path = self._build([f"const FILLER_{i}: u32 = {i};" for i in range(100)] +
                            ["impl Parser {", "    pub fn parse_config(&self, cfg: &str) -> Result<(), Error> {"] +
                            [f"        let step{i} = {i};" for i in range(130)] +
@@ -728,7 +728,7 @@ class TestSymbolWindowCoversWholeDefinition(unittest.TestCase):
         self.assertEqual(ow["EndLine"], 233, "method's own brace closes the window (impl brace excluded)")
 
     def test_pathological_definition_capped(self):
-        from src.slicer import ToolSlicer
+        from tokensafe.slicer import ToolSlicer
         path = self._build([f"filler = {i}" for i in range(100)] +
                            ["def huge():"] +
                            [f"    x_{i} = {i}" for i in range(600)] +
@@ -738,7 +738,7 @@ class TestSymbolWindowCoversWholeDefinition(unittest.TestCase):
         self.assertGreater(metrics["saved_tokens"], 0)
 
     def test_unbalanced_brace_from_string_is_safe(self):
-        from src.slicer import ToolSlicer
+        from tokensafe.slicer import ToolSlicer
         path = self._build([f"const filler{i} = {i};" for i in range(100)] +
                            ["const tpl = `{" + "x" * 50] +
                            [f"const tail{i} = {i};" for i in range(400)])
@@ -751,7 +751,7 @@ class TestLoopDetectorAlternation(unittest.TestCase):
     """Alternating A/B calls are not a stuck loop; TTL prune drops stale sessions."""
 
     def setUp(self):
-        from src.loop_detector import LoopDetector
+        from tokensafe.loop_detector import LoopDetector
         self.ld = LoopDetector
         self.sess = f"gap_{tempfile.mktemp()[len(tempfile.gettempdir())+1:]}"
         self.ld.reset_session(self.sess)
@@ -774,7 +774,7 @@ class TestLoopDetectorAlternation(unittest.TestCase):
         self.assertIn("identical", msg)
 
     def test_prune_drops_stale_sessions(self):
-        from src.loop_detector import LoopDetector
+        from tokensafe.loop_detector import LoopDetector
         state_path = self.ld.STATE_FILE
         import json as _json
         with self.ld._locked_state():

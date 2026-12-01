@@ -11,8 +11,8 @@ import shutil
 import tempfile
 import unittest
 
-from src.batch_editor import _normalize_hunk_text
-from src.mcp_server import TOOLS, handle_tool_call
+from tokensafe.batch_editor import _normalize_hunk_text
+from tokensafe.mcp_server import TOOLS, handle_tool_call
 
 SOURCE = 'def a():\n    return "x"\n\n\ndef b():\n    return 2\n'
 

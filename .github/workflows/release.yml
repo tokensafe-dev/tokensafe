@@ -50,7 +50,7 @@ jobs:
 
       - name: Strip bytecode before packaging
         # `npm pack` honours package.json "files", and negations there ("!**/*.pyc")
-        # do not exclude anything. The test run above byte-compiles hooks/ and src/,
+        # do not exclude anything. The test run above byte-compiles hooks/ and tokensafe/,
         # so without this the tarball ships stale .pyc files.
         run: |
           find . -type d -name __pycache__ -prune -exec rm -rf {} +

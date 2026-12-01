@@ -8,8 +8,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from src.treesitter_backend import TreeSitterBackend
-from src.graph_engine import CodeGraph
+from tokensafe.treesitter_backend import TreeSitterBackend
+from tokensafe.graph_engine import CodeGraph
 
 
 class TestTreeSitterLanguages(unittest.TestCase):
@@ -246,7 +246,7 @@ class NetworkClient {
         backend must probe and recover them instead of silently degrading."""
         repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         snippet = (
-            "import sys; sys.path.insert(0, {root!r}); sys.path.insert(0, {root!r} + '/src'); "
+            "import sys; sys.path.insert(0, {root!r}); sys.path.insert(0, {root!r} + '/tokensafe'); "
             "from treesitter_backend import TreeSitterBackend; "
             "print(sum(1 for v in TreeSitterBackend.check_all_languages().values() if v))"
         ).format(root=repo_root)

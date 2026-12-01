@@ -11,7 +11,7 @@ import tempfile
 import unittest
 import uuid
 
-from src import route_index as ri
+from tokensafe import route_index as ri
 
 
 GO_APP = """package demo
@@ -194,8 +194,8 @@ class TestSmartReadFileEndpoint(unittest.TestCase):
         return path
 
     def test_endpoint_without_path_resolves_across_files(self):
-        from src.mcp_server import handle_tool_call
-        from src.session_context import session_scope
+        from tokensafe.mcp_server import handle_tool_call
+        from tokensafe.session_context import session_scope
         self._write("app.go", GO_APP)
         self._write("handlers.go", GO_HANDLERS)
         self._write("store.go", "package demo\n\nfunc (s *Store) ListProducts(w http.ResponseWriter) {\n\tw.WriteHeader(200)\n}\n")
@@ -212,8 +212,8 @@ class TestSmartReadFileEndpoint(unittest.TestCase):
         self.assertIn("store.go", txt)
 
     def test_unknown_route_names_the_verbs_that_exist(self):
-        from src.mcp_server import handle_tool_call
-        from src.session_context import session_scope
+        from tokensafe.mcp_server import handle_tool_call
+        from tokensafe.session_context import session_scope
         self._write("app.js", EXPRESS_APP)
         with session_scope(root=self.tmp, session_id=f"test:ep:{uuid.uuid4().hex[:8]}"):
             res = handle_tool_call("smart_read_file", {"endpoint": "DELETE /api/products"})
@@ -222,8 +222,8 @@ class TestSmartReadFileEndpoint(unittest.TestCase):
         self.assertIn("POST /api/products", txt)
 
     def test_symbol_declared_elsewhere_is_inlined(self):
-        from src.mcp_server import handle_tool_call
-        from src.session_context import session_scope
+        from tokensafe.mcp_server import handle_tool_call
+        from tokensafe.session_context import session_scope
         app = self._write("app.go", GO_APP)
         self._write("store.go", "package demo\n\nfunc (s *Store) ListProducts(w http.ResponseWriter) {\n\tw.WriteHeader(200)\n}\n")
         with session_scope(root=self.tmp, session_id=f"test:ep:{uuid.uuid4().hex[:8]}"):

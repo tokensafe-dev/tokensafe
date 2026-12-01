@@ -4,7 +4,7 @@ import shutil
 import tempfile
 import unittest
 
-from src.workspace_roots import (
+from tokensafe.workspace_roots import (
     rebase_edits,
     reset_roots,
     resolve_input_path,
@@ -69,7 +69,7 @@ class TestWorkspaceRoots(unittest.TestCase):
         self.assertIn("span no single known root", err or "")
 
     def test_apply_edits_accepts_an_absolute_path_inside_a_root(self):
-        from src import mcp_server
+        from tokensafe import mcp_server
         target = os.path.join(self.r1, "src", "app.ts")
         res = mcp_server.handle_tool_call("apply_edits", {
             "edits": [{

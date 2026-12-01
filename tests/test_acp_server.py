@@ -8,8 +8,8 @@ import threading
 import time
 import unittest
 
-from src.acp.server import AcpServer
-from src.agent.providers import StreamEvent, ToolCall
+from tokensafe.acp.server import AcpServer
+from tokensafe.agent.providers import StreamEvent, ToolCall
 
 
 class ScriptedProvider:
@@ -331,7 +331,7 @@ class TestAcpServer(unittest.TestCase):
         import sys
         root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         out = subprocess.run(
-            [sys.executable, "-m", "src.cli", "acp", "--print-command"],
+            [sys.executable, "-m", "tokensafe.cli", "acp", "--print-command"],
             cwd=root, capture_output=True, text=True, timeout=60,
         )
         self.assertEqual(out.returncode, 0, out.stderr)

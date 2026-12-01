@@ -13,7 +13,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from src import auto_inject
+from tokensafe import auto_inject
 
 
 STUB_FILTER = "package dev.tokensafe.oumv;\n\npublic class OumvSandboxFilter {}\n"

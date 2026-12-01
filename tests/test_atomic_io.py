@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from src.atomic_io import write_atomic, write_text_atomic
+from tokensafe.atomic_io import write_atomic, write_text_atomic
 
 
 class AtomicWriteTest(unittest.TestCase):
@@ -27,7 +27,7 @@ class AtomicWriteTest(unittest.TestCase):
     def test_a_failed_replace_leaves_the_original_intact_and_no_temp_file(self):
         with open(self.path, "w", encoding="utf-8") as handle:
             handle.write("original\n")
-        with patch("src.atomic_io.os.replace", side_effect=OSError("disk full")):
+        with patch("tokensafe.atomic_io.os.replace", side_effect=OSError("disk full")):
             with self.assertRaises(OSError):
                 write_text_atomic(self.path, "new\n")
         with open(self.path, encoding="utf-8") as handle:
@@ -46,8 +46,8 @@ class AtomicWriteTest(unittest.TestCase):
         def fsync(fd):
             calls.append("fsync")
 
-        with patch("src.atomic_io.os.replace", side_effect=replace), \
-                patch("src.atomic_io.os.fsync", side_effect=fsync):
+        with patch("tokensafe.atomic_io.os.replace", side_effect=replace), \
+                patch("tokensafe.atomic_io.os.fsync", side_effect=fsync):
             write_text_atomic(self.path, "durable\n")
         self.assertIn("fsync", calls)
         self.assertLess(calls.index("fsync"), calls.index("replace"))

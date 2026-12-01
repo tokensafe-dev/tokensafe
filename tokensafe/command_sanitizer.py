@@ -1,0 +1,1206 @@
+"""
+Command Sanitizer: Intercepts and rewrites shell commands in PreToolUse
+to prevent context window poisoning from lockfile diffs, unconstrained logs,
+and verbose test output.
+
+Every rule operates per-stage: compound commands (a && b ; c | d) are split
+quote-aware, each stage is optimized independently, and the result is rejoined
+so rewrites never leak pathspecs into an unrelated stage (e.g. lockfile
+excludes landing on `npm test` after `git diff && npm test`).
+"""
+
+import json
+import os
+import re
+import shlex
+from typing import Tuple, Dict, Any, List, Optional
+
+class CommandSanitizer:
+    """Optimizes terminal command lines to eliminate token waste."""
+
+    # Test-runner guard: spots jest/vitest/package-manager test stages so they
+    # can be forced into run-once mode (a watch-mode command never exits, and
+    # an agent blocked on its completion waits forever)
+    _TOKENSAFE_TESTS_RE = re.compile(r"\btokensafe\s+tests?\b")
+    _TOKENSAFE_WRAP_RE = re.compile(r"\btokensafe\s+wrap\b")
+    _VITEST_RE = re.compile(r"^\s*(?:[A-Za-z_]\w*=\S*\s+)*(?:sudo\s+)?(?:npx\s+|yarn\s+|pnpm\s+|bunx\s+)?vitest(?:\s|$)")
+    _JEST_RE = re.compile(r"^\s*(?:[A-Za-z_]\w*=\S*\s+)*(?:sudo\s+)?(?:npx\s+|yarn\s+|pnpm\s+|bunx\s+)?jest(?:\s|$)")
+    _JEST_SCRIPT_RE = re.compile(r"\b(?:react-scripts|craco)\s+test\b")
+    # Jest-only flags positively fingerprint jest behind an opaque test script
+    _JEST_FINGERPRINT_RE = re.compile(r"--watchAll|--detectOpenHandles|--testPathPattern|--testMatch|--runInBand")
+    _BARE_WATCH_RE = re.compile(r"\s--watch(?=[\s]|$)")
+
+    # Lockfiles and binary patterns that should never be dumped in git diffs or searches
+    LOCKFILE_EXCLUDES = [
+        "':!package-lock.json'",
+        "':!pnpm-lock.yaml'",
+        "':!yarn.lock'",
+        "':!bun.lock'",
+        "':!bun.lockb'",
+        "':!Cargo.lock'",
+        "':!go.sum'",
+        "':!composer.lock'",
+        "':!*.lock'",
+        "':!*.min.js'",
+        "':!*.min.css'",
+        "':!*.bundle.js'",
+        "':!*.map'",
+    ]
+
+    # Files whose `cat` dumps thousands of near-useless tokens into context
+    _CAT_JUNK_RE = re.compile(
+        r"(^|/)(package-lock\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lock|bun\.lockb"
+        r"|Cargo\.lock|go\.sum|composer\.lock|poetry\.lock|Gemfile\.lock"
+        r"|.*\.min\.js|.*\.min\.css|.*\.bundle\.js|.*\.map)$"
+    )
+
+    # Output limiters at command position that make an extra `| head` redundant
+    _LIMITER_RE = re.compile(
+        r"^(?:[A-Za-z_]\w*=\S*\s+)*(?:sudo\s+|env\s+)?(?:head|tail|less|wc|jq)\b"
+    )
+    _GIT_REF_RE = re.compile(
+        r"^(?:HEAD(?:[~^]\d*)*|main|master|origin/[\w./-]+|[0-9a-f]{7,40}|[\w./-]+(?:\.\.\.?|@\{)[\w./@-]*|v?\d+\.\d+(?:\.\d+)*)$"
+    )
+    _FD_DUP_RE = re.compile(r"(?:^|\s)[0-9]*>&[0-9-]+(?=\s|$)")
+    _FILE_REDIRECT_RE = re.compile(r"(?:^|\s)(?:[0-9]*>{1,2}|&>{1,2})")
+    _PRECOMPILED_QUOTED_RE = re.compile(r"""'(?:[^']*)'|"(?:\\.|[^"\\])*"|`(?:[^`]*)`""")
+    _ENV_PREFIX_RE = re.compile(r"""^\s*(?:[A-Za-z_]\w*=(?:"(?:\\.|[^"\\])*"|'[^']*'|\S*)\s+|sudo\s+|env\s+)*""")
+    _SUBSHELL_WRAP_RE = re.compile(r"^\s*[\(\{].*[\)\}]\s*$")
+    _GIT_DIFF_LIMIT_RE = re.compile(r"(?:\s-[0-9]+|\s-n\s*\d+|\s--max-count[=\s]\d+)")
+    _GIT_SHOW_SHORT_RE = re.compile(r"--stat|--name-only|--name-status|\s-s\b|--oneline")
+    _CURL_FILE_RE = re.compile(r"-o\s|-O\b|--output|-F\b|--form|-T\b|--upload-file|-I\b|--head")
+    _LS_VERBOSE_RE = re.compile(r"\bls\s+-([lahA1pF]*l[lahA1pF]*)(?=\s|$)")
+    _PKG_MANAGER_TEST_RE = re.compile(r"\b(?:yarn|npm|pnpm|bun)\s+(?:run\s+)?test(?:[:_-][\w.-]+)?\b")
+    _NPM_TEST_RE = re.compile(r"\bnpm\s+(?:run\s+)?test[\w:./-]*")
+    _CD_RE = re.compile(r'^\s*(?:cd|pushd)\s+(?:--\s+)?(["\']?)(.+?)\1\s*$')
+
+    # (unit, limit) specs for end-of-command output caps
+    _CAP_LINES_30 = ("n", 30)
+    _CAP_LINES_200 = ("n", 200)
+    _CAP_BYTES_4K = ("c", 4096)
+
+    @staticmethod
+    def split_stages(cmd: str) -> List[Tuple[str, str]]:
+        """
+        Quote-, escape-, and subshell-aware split of a shell command into
+        (operator, stage) pairs. Operators: '', '|', '||', '&&', ';', '\\n'.
+        """
+        pairs: List[Tuple[str, str]] = []
+        buf: List[str] = []
+        quote = ""
+        paren_depth = 0
+        brace_depth = 0
+        pending_op = ""
+        i = 0
+        n = len(cmd)
+
+        def flush():
+            stage = "".join(buf).strip()
+            buf.clear()
+            pairs.append((pending_op, stage))
+
+        while i < n:
+            ch = cmd[i]
+            if quote:
+                # In POSIX shells, backslash only escapes inside "..." (not inside '...')
+                if ch == "\\" and quote == '"' and i + 1 < n:
+                    buf.append(ch)
+                    buf.append(cmd[i + 1])
+                    i += 2
+                    continue
+                if ch == quote:
+                    quote = ""
+                buf.append(ch)
+                i += 1
+                continue
+
+            if ch == "\\" and i + 1 < n:
+                buf.append(ch)
+                buf.append(cmd[i + 1])
+                i += 2
+                continue
+            if ch in ("'", '"', "`"):
+                quote = ch
+                buf.append(ch)
+                i += 1
+                continue
+            if ch == "(":
+                paren_depth += 1
+                buf.append(ch)
+                i += 1
+                continue
+            if ch == ")" and paren_depth > 0:
+                paren_depth -= 1
+                buf.append(ch)
+                i += 1
+                continue
+            if ch == "{" and (i == 0 or cmd[i - 1].isspace()):
+                brace_depth += 1
+                buf.append(ch)
+                i += 1
+                continue
+            if ch == "}" and brace_depth > 0:
+                brace_depth -= 1
+                buf.append(ch)
+                i += 1
+                continue
+
+            if paren_depth == 0 and brace_depth == 0:
+                if ch == "&" and i + 1 < n and cmd[i + 1] == "&":
+                    flush()
+                    pending_op = "&&"
+                    i += 2
+                    continue
+                if ch == "|" and i + 1 < n and cmd[i + 1] == "|":
+                    flush()
+                    pending_op = "||"
+                    i += 2
+                    continue
+                if ch == "|":
+                    flush()
+                    pending_op = "|"
+                    i += 1
+                    continue
+                if ch in (";", "\n"):
+                    flush()
+                    pending_op = ch
+                    i += 1
+                    continue
+
+            buf.append(ch)
+            i += 1
+
+        flush()
+        cleaned = [(op, s) for op, s in pairs if s]
+        if not cleaned:
+            cleaned = [("", "")]
+        return cleaned
+
+    @staticmethod
+    def join_stages(pairs: List[Tuple[str, str]]) -> str:
+        """Rejoins (operator, stage) pairs from split_stages into a command line."""
+        out = ""
+        for op, stage in pairs:
+            if not out:
+                out = stage
+            elif op == "\n":
+                out += f"\n{stage}"
+            elif op == "|":
+                out += f" | {stage}"
+            else:
+                out += f" {op} {stage}"
+        return out
+
+    @classmethod
+    def _has_redirect(cls, stage: str) -> bool:
+        """True if the stage redirects stdout to a file/stream (ignoring 2>&1 merges and quoted '>')."""
+        unquoted = cls._PRECOMPILED_QUOTED_RE.sub(" ", stage)
+        without_fd_dups = cls._FD_DUP_RE.sub(" ", unquoted)
+        return bool(cls._FILE_REDIRECT_RE.search(without_fd_dups))
+
+    @classmethod
+    def _strip_cmd_prefix(cls, stage: str) -> str:
+        return cls._ENV_PREFIX_RE.sub("", stage.lstrip())
+
+    @classmethod
+    def _split_tokens_safe(cls, stage: str) -> List[str]:
+        try:
+            return shlex.split(stage, posix=(os.name != "nt"))
+        except ValueError:
+            return stage.split()
+
+    @classmethod
+    def _primary_cmd_and_args(cls, stage: str) -> Tuple[str, List[str]]:
+        tokens = cls._split_tokens_safe(stage)
+        idx = 0
+        while idx < len(tokens):
+            tok = tokens[idx]
+            if tok in ("sudo", "env", "command", "time", "nohup"):
+                idx += 1
+                continue
+            if "=" in tok and not tok.startswith("-") and tok.split("=", 1)[0].replace("_", "").isalnum():
+                idx += 1
+                continue
+            break
+        if idx >= len(tokens):
+            return "", []
+        cmd_tok = os.path.basename(tokens[idx])
+        return cmd_tok, tokens[idx + 1 :]
+
+    @classmethod
+    def _has_git_hooks(cls, cwd: Optional[str] = None) -> bool:
+        """Checks if pre-commit hooks exist in cwd or git root."""
+        base = os.path.abspath(os.path.expanduser(cwd)) if cwd else os.getcwd()
+        cur = base
+        for _ in range(5):
+            if os.path.isfile(os.path.join(cur, ".husky", "pre-commit")):
+                return True
+            if os.path.isfile(os.path.join(cur, ".git", "hooks", "pre-commit")):
+                return True
+            if os.path.isfile(os.path.join(cur, ".pre-commit-config.yaml")):
+                return True
+            if os.path.isfile(os.path.join(cur, "lefthook.yml")):
+                return True
+            parent = os.path.dirname(cur)
+            if parent == cur:
+                break
+            cur = parent
+        return False
+
+    @classmethod
+    def _is_tokensafe_available(cls) -> bool:
+        """Returns True if tokensafe executable is in PATH or known install locations."""
+        import shutil
+        if shutil.which("tokensafe"):
+            return True
+        for candidate in (
+            os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bin", "tokensafe"),
+            os.path.expanduser("~/.tokensafe/bin/tokensafe"),
+            os.path.expanduser("~/.local/bin/tokensafe"),
+            "/usr/local/bin/tokensafe",
+        ):
+            if os.path.exists(candidate):
+                return True
+        return False
+
+    _FIND_COMPLEX_ARGS = frozenset({
+        "-o", "-or", "-exec", "-execdir", "-ok", "-okdir", "-delete", "(", "\\(", "!",
+        "-print", "-print0", "-printf", "-fprint", "-fprint0", "-fprintf", "-ls", "-fls",
+        "-prune", "-quit",
+    })
+    _FIND_PRUNE = (
+        "-not -path '*/.git' -not -path '*/.git/*' -not -path '*/node_modules/*' "
+        "-not -path '*/venv/*' -not -path '*/.venv/*'"
+    )
+    # git diff modes whose result is an exit status or a list of files: hiding
+    # lockfiles there changes the answer (diff --quiet passes on a lock change).
+    _GIT_DIFF_FILE_MODES = (
+        "--quiet", "--exit-code", "--name-only", "--name-status", "--stat", "--numstat",
+        "--shortstat", "--dirstat", "--summary", "--check", "--raw", "--no-patch",
+    )
+    # curl short options that consume the rest of a clustered flag as their value.
+    _CURL_ARG_SHORT = frozenset("AbcCdDeEFHKmoPQrTuUwxXyYz")
+
+    @classmethod
+    def _git_diff_reports_files(cls, arg: str) -> bool:
+        return arg == "-s" or any(arg == m or arg.startswith(m + "=") for m in cls._GIT_DIFF_FILE_MODES)
+
+    @staticmethod
+    def _python_module(cmd_args: List[str]) -> str:
+        """Module run by `python -m <module>` (empty when not -m)."""
+        for i, a in enumerate(cmd_args):
+            if a == "-m":
+                return cmd_args[i + 1] if i + 1 < len(cmd_args) else ""
+            if a.startswith("-m") and len(a) > 2:
+                return a[2:]
+            if not a.startswith("-"):
+                return ""
+        return ""
+
+    @classmethod
+    def _curl_fails_on_http_error(cls, cmd_args: List[str]) -> bool:
+        for a in cmd_args:
+            if a in ("--fail", "--fail-with-body", "--fail-early"):
+                return True
+            if a.startswith("-") and not a.startswith("--"):
+                for ch in a[1:]:
+                    if ch == "f":
+                        return True
+                    if ch in cls._CURL_ARG_SHORT:
+                        break
+        return False
+
+    @classmethod
+    def _optimize_stage(cls, stage: str, cwd: Optional[str] = None) -> Optional[Tuple[str, int, str, Optional[Tuple[str, int]]]]:
+        """
+        Applies one rewrite rule to a single stage (command-position aware).
+        Returns (new_stage, est_saved, reason, cap_spec) or None.
+        """
+        if cls._SUBSHELL_WRAP_RE.match(stage):
+            return None
+
+        cmd_tok, cmd_args = cls._primary_cmd_and_args(stage)
+        if not cmd_tok:
+            return None
+
+        # git subcommands (skip optional flags like -C <dir>, -c k=v, --git-dir=...)
+        if cmd_tok == "git":
+            sub_idx = 0
+            while sub_idx < len(cmd_args):
+                a = cmd_args[sub_idx]
+                if a in ("-C", "-c", "--git-dir", "--work-tree"):
+                    sub_idx += 2
+                elif a.startswith("-"):
+                    sub_idx += 1
+                else:
+                    break
+            subcmd = cmd_args[sub_idx] if sub_idx < len(cmd_args) else ""
+            sub_args = cmd_args[sub_idx + 1 :]
+
+            # git status: compact porcelain format + bounded output (a long-lived
+            # monorepo branch can list hundreds of untracked files)
+            if subcmd == "status":
+                if "--porcelain" not in sub_args and "-s" not in sub_args and "-uno" not in sub_args and "--untracked-files" not in stage:
+                    new_stage = re.sub(r"\b(git(?:\s+-C\s+\S+)?\s+status)\b", r"\1 --porcelain", stage, count=1)
+                    return new_stage, 1500, "Switched git status to compact porcelain output, capped to 200 lines", cls._CAP_LINES_200
+
+            # git diff: exclude lockfiles/bundles when diffing unscoped repository
+            if subcmd == "diff":
+                if not any(a.startswith(":!") for a in sub_args) and ":!" not in stage \
+                        and not any(cls._git_diff_reports_files(a) for a in sub_args):
+                    has_path = any(not a.startswith("-") and not cls._GIT_REF_RE.match(a) for a in sub_args)
+                    if not has_path:
+                        excludes_str = " ".join(cls.LOCKFILE_EXCLUDES)
+                        if " -- " in stage or stage.rstrip().endswith(" --"):
+                            new_stage = f"{stage.rstrip()} {excludes_str}"
+                        else:
+                            new_stage = f"{stage.rstrip()} -- {excludes_str}"
+                        return new_stage, 3500, "Excluded lockfiles/bundles from git diff", None
+
+            # git log: cap unbounded commit history
+            elif subcmd == "log":
+                has_limit = bool(cls._GIT_DIFF_LIMIT_RE.search(stage))
+                # -n 10 --reverse prints the 10 NEWEST commits oldest-first, not the
+                # first 10; date bounds and A..B ranges are already bounded.
+                bounded = any(
+                    a == "--reverse"
+                    or a.startswith(("--since", "--after", "--until", "--before"))
+                    or (".." in a and not a.startswith("-"))
+                    for a in sub_args
+                )
+                if not has_limit and not bounded:
+                    if "--oneline" not in sub_args:
+                        new_stage = re.sub(r"\b(git(?:\s+-C\s+\S+)?\s+log)\b", r"\1 -n 10 --oneline", stage, count=1)
+                    else:
+                        new_stage = re.sub(r"\b(git(?:\s+-C\s+\S+)?\s+log)\b", r"\1 -n 10", stage, count=1)
+                    return new_stage, 1200, "Capped unbounded git log to 10 entries", None
+
+            # git grep: exclude lockfiles & generated dirs via pathspecs
+            elif subcmd == "grep":
+                if ":!*.lock" not in stage and ":!bun.lock" not in stage:
+                    git_excludes = "':!*.lock' ':!bun.lock' ':!bun.lockb' ':!package-lock.json' ':!dist' ':!build' ':!node_modules'"
+                    if " -- " in stage or stage.rstrip().endswith(" --"):
+                        new_stage = f"{stage.rstrip()} {git_excludes}"
+                    else:
+                        new_stage = f"{stage.rstrip()} -- . {git_excludes}"
+                    return new_stage, 3500, "Excluded lockfiles from git grep and capped output", cls._CAP_LINES_30
+
+            # git show: full patch dumps are capped
+            elif subcmd == "show":
+                if not cls._GIT_SHOW_SHORT_RE.search(stage):
+                    return stage, 1500, "Capped git show patch output", cls._CAP_LINES_200
+
+            # git blame: one output line per file line
+            elif subcmd == "blame":
+                if "-L" not in sub_args and not any(a.startswith("-L") for a in sub_args):
+                    return stage, 1500, "Capped git blame output", cls._CAP_LINES_200
+
+            # git push: eliminate interactive progress animation spam (Counting objects, Writing objects)
+            elif subcmd == "push":
+                if "--no-progress" not in sub_args and "-q" not in sub_args and "--quiet" not in sub_args:
+                    new_stage = re.sub(r"\b(git(?:\s+-C\s+\S+)?\s+push)\b", r"\1 --no-progress", stage, count=1)
+                    return new_stage, 800, "Added --no-progress to git push to eliminate object counting animation spam", None
+
+            # git commit: wrap with tokensafe wrap when hooks exist and message is provided
+            elif subcmd == "commit":
+                has_msg = any(
+                    a in ("-m", "--message", "-F", "--file", "--no-edit")
+                    or a.startswith(("-m=", "--message=", "-F=", "--file="))
+                    for a in sub_args
+                )
+                if has_msg and cls._has_git_hooks(cwd) and cls._is_tokensafe_available() and not cls._TOKENSAFE_WRAP_RE.search(stage):
+                    wrapped = f"tokensafe wrap {shlex.quote(stage)}"
+                    return wrapped, 2500, "Wrapped git commit with tokensafe wrap to compact pre-commit hooks and test output", None
+
+        # pytest (or python -m pytest): compact quiet traceback
+        if cmd_tok == "pytest" or (cmd_tok.startswith("python") and cls._python_module(cmd_args) == "pytest"):
+            if "--tb=" not in stage and "-q" not in cmd_args and "--quiet" not in cmd_args:
+                return f"{stage} -q --tb=short", 800, "Applied short traceback to pytest", None
+
+        # python -m unittest (or python3 -m unittest): wrap with tokensafe wrap to fold test noise
+        if cmd_tok.startswith("python") and cls._python_module(cmd_args) == "unittest":
+            if cls._is_tokensafe_available() and not cls._TOKENSAFE_WRAP_RE.search(stage):
+                wrapped = f"tokensafe wrap {shlex.quote(stage)}"
+                return wrapped, 2000, "Wrapped python unittest with tokensafe wrap to compact test results into one-line summary", None
+
+        # cargo test: quiet test runner by default when not specified
+        if cmd_tok == "cargo" and cmd_args[:1] == ["test"]:
+            if "--quiet" not in stage and "-q" not in stage and "--" not in stage:
+                return f"{stage} -- --quiet", 600, "Applied quiet mode to cargo test", None
+
+        # test runners: agents block on watch mode
+        guard = cls._optimize_test_stage(stage, cwd)
+        if guard:
+            return guard
+
+        # build commands: fold verbose progress spam and multi-page asset tables
+        build_guard = cls._optimize_build_stage(stage, cwd)
+        if build_guard:
+            return build_guard
+
+        # vite / React+Vite dev servers: route through zero-footprint `tokensafe dev`
+        dev_guard = cls._optimize_vite_dev_stage(stage, cwd)
+        if dev_guard:
+            return dev_guard
+
+        # FastAPI dev servers: run through `tokensafe run-backend` so the global
+        # autoload hook mounts OUMV without editing the project.
+        py_dev_guard = cls._optimize_python_dev_stage(stage, cwd)
+        if py_dev_guard:
+            return py_dev_guard
+
+        # find: prune unbounded recursion on simple directory crawls (avoid breaking -o / -exec / -delete expressions)
+        if cmd_tok == "find" and "node_modules" not in stage and ".git" not in stage:
+            # An action before the appended tests would run on pruned paths too.
+            has_complex = any(a in cls._FIND_COMPLEX_ARGS for a in cmd_args)
+            if not has_complex and (
+                re.search(r"\bfind\s+(\.|\/|[\w./-]+)\s*$", stage)
+                or re.search(r"\bfind\s+\.\s+-name\b", stage)
+            ):
+                # '*/.*' also hid the dot-files being searched for (find . -name .env).
+                new_stage = f"{stage} {cls._FIND_PRUNE}"
+                return new_stage, 1500, "Pruned .git, node_modules, and venv from find", None
+
+        # grep / egrep recursive search: exclude junk dirs and cap output
+        if cmd_tok in ("grep", "egrep"):
+            is_recursive = any(
+                (a.startswith("-") and not a.startswith("--") and ("r" in a or "R" in a)) or a == "--recursive"
+                for a in cmd_args
+            )
+            if is_recursive and "--exclude-dir" not in stage and "node_modules" not in stage:
+                excludes = "--exclude='*.lock' --exclude='*.lockb' --exclude-dir={dist,build,node_modules,.git,coverage,__pycache__,.next,data}"
+                return f"{stage} {excludes}", 2500, "Sanitized grep directories and capped output to 30 matches", cls._CAP_LINES_30
+
+        # ripgrep: cap output
+        if cmd_tok == "rg" and "-- " not in cmd_args and not any(a in ("-m", "--max-count", "-g", "--glob") or a.startswith(("-m", "--max-count=", "-g", "--glob=")) for a in cmd_args):
+            new_stage = stage
+            if "--no-ignore" in cmd_args:
+                new_stage += " -g '!node_modules' -g '!.git' -g '!dist' -g '!build'"
+            return new_stage, 2500, "Capped rg output to 30 matches and excluded junk dirs", cls._CAP_LINES_30
+
+        # docker logs / docker container logs
+        if cmd_tok == "docker" and (cmd_args[:1] == ["logs"] or cmd_args[:2] == ["container", "logs"]):
+            if "--tail" not in stage and not any(a == "-n" or a.startswith(("-n", "--tail=")) for a in cmd_args):
+                return f"{stage} --tail 100", 2000, "Capped docker logs to last 100 lines", None
+
+        # docker build / docker compose build: fold the stage log without losing the
+        # exit code. A `| tail -50` pipeline reports tail's status, so a failed build
+        # read as success; `tokensafe wrap` keeps the command's own exit code and now
+        # folds STEP/#n stage lines into a summary.
+        if cmd_tok == "docker" and (cmd_args[:1] == ["build"] or cmd_args[:2] == ["compose", "build"]):
+            if not cls._has_redirect(stage) and "|" not in stage and cls._is_tokensafe_available():
+                return (
+                    f"tokensafe wrap {shlex.quote(stage)}",
+                    2500,
+                    "Wrapped docker build with tokensafe wrap to fold stage logs and keep the exit code",
+                    None,
+                )
+
+        # kubectl logs
+        if cmd_tok == "kubectl" and cmd_args[:1] == ["logs"]:
+            if "--tail" not in stage:
+                return f"{stage} --tail=100", 2000, "Capped kubectl logs to last 100 lines", None
+
+        # npm install/i/ci/add
+        if cmd_tok == "npm" and cmd_args and cmd_args[0] in ("install", "i", "ci", "add"):
+            if "--no-audit" not in cmd_args:
+                return f"{stage} --no-progress --no-fund --no-audit", 600, "Silenced npm install progress/audit output", None
+
+        # pip / pip3 install
+        if cmd_tok in ("pip", "pip3") and cmd_args[:1] == ["install"]:
+            if "-q" not in cmd_args and "--quiet" not in cmd_args:
+                return f"{stage} -q", 400, "Applied quiet mode to pip install", None
+
+        # cat on lockfiles/minified bundles: only rewrite when all paths are junk so normal files are never truncated
+        if cmd_tok == "cat" and not cls._has_redirect(stage):
+            if cmd_args and all(not p.startswith("-") for p in cmd_args):
+                if all(cls._CAT_JUNK_RE.search(p) for p in cmd_args):
+                    quoted_paths = " ".join(shlex.quote(p) for p in cmd_args)
+                    return f"head -n 120 {quoted_paths}", 3000, "Replaced cat of lockfile/bundle with bounded head", None
+
+        # curl printing to stdout
+        if cmd_tok == "curl":
+            if not cls._CURL_FILE_RE.search(stage) and not cls._curl_fails_on_http_error(cmd_args):
+                return stage, 3000, "Capped curl stdout to 4096 bytes", cls._CAP_BYTES_4K
+
+        # ls: replace verbose flags (-l, -a, -la, -lah) while preserving functional flags like -R, -t, -S
+        if cmd_tok == "ls" and cls._LS_VERBOSE_RE.search(stage):
+            # -a/-A select WHICH entries are listed; dropping them hid dotfiles.
+            def _compact_ls(m: "re.Match[str]") -> str:
+                flags = m.group(1)
+                keep = "".join(f for f in "aA" if f in flags)
+                return "ls -1 -p" + (f" -{keep}" if keep else "")
+            new_stage = cls._LS_VERBOSE_RE.sub(_compact_ls, stage, count=1)
+            return new_stage, 380, "Replaced verbose ls flags with compact, secret-safe format (-1 -p)", None
+
+        return None
+
+    @classmethod
+    def _optimize_test_stage(cls, stage: str, cwd: Optional[str] = None) -> Optional[Tuple[str, int, str, None]]:
+        """
+        Forces run-once mode on JS test-runner stages. Agents launch these in
+        the background and block until process exit; watch mode or an unclosed
+        jest handle ("Jest did not exit one second after the test run has
+        completed") means the process never terminates and the agent waits
+        forever. The guard:
+          - normalizes bare --watch / --watchAll to =false for jest-family,
+          - rewrites bare `vitest` to `vitest run` (--watch=false is unreliable),
+          - appends --forceExit for jest-family so open handles cannot stall exit,
+          - inserts ` -- ` after `npm test` so args reach the runner (npm
+            silently swallows them otherwise, leaving default watch mode on),
+          - prepends CI=true as a run-once fallback for opaque package scripts
+            (CRA and vitest both gate watch mode on the CI variable).
+        An opaque `yarn/npm test` script is classified via a jest-only flag
+        fingerprint (--watchAll, --detectOpenHandles...) when present; without
+        one, `cwd` unlocks a package.json peek at scripts.test ("react-scripts
+        test" -> script-jest, "vitest" -> script-vitest). No cwd or an
+        unrecognized script falls back to the conservative generic treatment.
+        """
+        if cls._TOKENSAFE_TESTS_RE.search(stage):
+            return None
+        cmd_tok, cmd_args = cls._primary_cmd_and_args(stage)
+        # Do not rewrite `vitest bench` or `vitest typecheck`
+        vitest_sub = cmd_args[1:2] if cmd_tok in ("npx", "yarn", "pnpm", "bunx") and cmd_args[:1] == ["vitest"] else cmd_args[:1]
+        if (cmd_tok == "vitest" or cls._VITEST_RE.match(stage)) and not any(a in ("bench", "typecheck") for a in vitest_sub):
+            runner = "vitest"
+        elif cls._JEST_RE.match(stage) or cls._JEST_SCRIPT_RE.search(stage):
+            runner = "jest"
+        elif (cmd_tok == "bun" and cmd_args[:1] == ["test"]) or (cmd_tok in ("bunx",) and cmd_args[1:2] == ["test"]):
+            runner = "bun"
+        elif cls._PKG_MANAGER_TEST_RE.match(cls._strip_cmd_prefix(stage)):
+            if cls._JEST_FINGERPRINT_RE.search(stage):
+                runner = "jest"
+            elif cls._strip_cmd_prefix(stage).startswith("bun "):
+                runner = "bun"
+            else:
+                script_runner = cls._peek_test_script_runner(cwd)
+                runner = {"jest": "script-jest", "vitest": "script-vitest"}.get(script_runner, "generic")
+        else:
+            return None
+
+        new_stage = stage
+        reasons: List[str] = []
+        saved = 0
+
+        if runner == "bun":
+            if cls._BARE_WATCH_RE.search(new_stage):
+                new_stage = cls._BARE_WATCH_RE.sub("", new_stage)
+                reasons.append("Dropped bare --watch from bun test command")
+                saved += 300
+            if not re.search(r"\bCI=", new_stage):
+                new_stage = f"CI=true {new_stage}"
+                saved += 300
+                reasons.append("Prepended CI=true for bun test run-once mode")
+            if cls._is_tokensafe_available() and not cls._TOKENSAFE_WRAP_RE.search(new_stage):
+                new_stage = f"tokensafe wrap {shlex.quote(new_stage)}"
+                saved += 2000
+                reasons.append("Wrapped bun test with tokensafe wrap to fold passing tests into compact summary")
+            return new_stage, saved, "; ".join(reasons), None
+
+        if runner in ("vitest", "script-vitest"):
+            if cls._BARE_WATCH_RE.search(new_stage):
+                new_stage = cls._BARE_WATCH_RE.sub("", new_stage)
+                reasons.append("Dropped bare --watch from vitest command")
+                saved += 300
+            if (
+                runner == "vitest"
+                and not re.search(r"\bvitest\s+(?:run|bench|typecheck)\b", new_stage)
+                and "--run" not in cmd_args
+            ):
+                # Replace vitest at command position, never inside an env-var value
+                new_stage = re.sub(r"^(\s*(?:[A-Za-z_]\w*=\S*\s+)*(?:sudo\s+)?(?:npx\s+|yarn\s+|pnpm\s+|bunx\s+)?)vitest\b", r"\1vitest run", new_stage, count=1)
+                reasons.append("Rewrote vitest to one-shot `vitest run`")
+                saved += 400
+        elif runner in ("jest", "script-jest"):
+            if cls._BARE_WATCH_RE.search(new_stage):
+                new_stage = cls._BARE_WATCH_RE.sub(" --watch=false", new_stage)
+                reasons.append("Normalized bare --watch to --watch=false")
+                saved += 400
+            if re.search(r"\s--watchAll(?=[\s]|$)", new_stage):
+                new_stage = re.sub(r"\s--watchAll(?=[\s]|$)", " --watchAll=false", new_stage)
+                reasons.append("Normalized bare --watchAll to --watchAll=false")
+                saved += 400
+            if runner == "script-jest" and "--watch=false" not in new_stage:
+                # A script like "jest --watch" can bake watch mode in; jest's
+                # yargs parser takes the last flag, so this one wins over it
+                new_stage += " --watch=false"
+                reasons.append("Appended --watch=false (package.json script may bake watch mode in)")
+                saved += 300
+            if "--forceExit" not in new_stage:
+                new_stage += " --forceExit"
+                reasons.append("Appended --forceExit so jest exits despite open handles")
+                saved += 800
+
+        # npm silently swallows args without ` -- `: insert ` -- ` unless caller is
+        # passing npm's own flags (--workspace, --prefix, --silent, -w, --if-present).
+        npm_match = cls._NPM_TEST_RE.search(new_stage)
+        if npm_match and " -- " not in new_stage:
+            tail = new_stage[npm_match.end():].lstrip()
+            if tail and not tail.startswith(("--workspace", "-w ", "-w=", "--prefix", "--silent", "--if-present")):
+                new_stage = new_stage[:npm_match.end()] + " -- " + tail
+                reasons.append("Inserted ` -- ` so npm forwards args to the test runner")
+                saved += 600
+
+        if not re.search(r"\bCI=", new_stage):
+            new_stage = f"CI=true {new_stage}"
+            saved += 300
+            if runner == "generic":
+                reasons.append("Prepended CI=true so an unknown test runner stays in run-once mode")
+            else:
+                reasons.append("Prepended CI=true for run-once mode")
+
+        if not reasons:
+            return None
+        return new_stage, saved, "; ".join(reasons), None
+
+    @classmethod
+    def _peek_test_script_runner(cls, cwd: Optional[str]) -> Optional[str]:
+        """
+        Classifies the runner behind an opaque package.json test script
+        (e.g. "test": "react-scripts test" -> "jest"). Returns "jest",
+        "vitest", or None when cwd is unknown, package.json is missing or
+        unreadable, or the script is an unrecognized runner — callers then
+        fall back to the conservative generic treatment.
+        """
+        if not cwd:
+            return None
+        try:
+            with open(os.path.join(cwd, "package.json"), "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+        except (OSError, ValueError):
+            return None
+        if not isinstance(data, dict):
+            return None
+        scripts = data.get("scripts")
+        script = scripts.get("test") if isinstance(scripts, dict) else None
+        if not isinstance(script, str):
+            return None
+        if re.search(r"\bvitest\b", script):
+            return "vitest"
+        if re.search(r"\bjest\b", script) or cls._JEST_SCRIPT_RE.search(script):
+            return "jest"
+        return None
+
+    @classmethod
+    def _optimize_build_stage(cls, stage: str, cwd: Optional[str] = None) -> Optional[Tuple[str, int, str, None]]:
+        """
+        Wraps long-output build commands (vite build, npm run build, next build, cargo build)
+        with `tokensafe wrap` so progress carriage-return spam and multi-page asset tables
+        are folded into a clean 3-4 line summary while preserving 100% of compiler errors
+        and the exact exit code.
+        """
+        if cls._TOKENSAFE_WRAP_RE.search(stage) or cls._TOKENSAFE_TESTS_RE.search(stage):
+            return None
+        if cls._has_redirect(stage) or "|" in stage:
+            return None
+
+        cmd_tok, cmd_args = cls._primary_cmd_and_args(stage)
+        if not cmd_tok:
+            return None
+
+        is_build = False
+        saved = 1800
+        reason = "Wrapped build command with tokensafe wrap to fold progress noise and asset tables"
+
+        # 1. Build commands
+        if cmd_tok == "npm":
+            is_build = any(a in ("build", "build:prod", "build:cloud") or a.startswith("build:") for a in cmd_args) or (
+                "run" in cmd_args and any("build" in a for a in cmd_args)
+            )
+        elif cmd_tok in ("yarn", "pnpm", "bun"):
+            is_build = any(a in ("build", "build:prod", "build:cloud") or "build" in a for a in cmd_args)
+        elif cmd_tok == "vite" and "build" in cmd_args:
+            is_build = True
+        elif cmd_tok in ("npx", "bunx"):
+            is_build = ("vite" in cmd_args and "build" in cmd_args) or ("next" in cmd_args and "build" in cmd_args)
+        elif cmd_tok == "next" and "build" in cmd_args:
+            is_build = True
+        elif cmd_tok == "cargo" and cmd_args[:1] == ["build"]:
+            is_build = True
+
+        # 2. TypeScript compiler & type-checking commands (tsc, npx tsc, npm run typecheck)
+        if not is_build:
+            if cmd_tok == "tsc":
+                is_build = True
+                saved = 2500
+                reason = "Wrapped TypeScript compiler command with tokensafe wrap to compact error cascades"
+            elif cmd_tok in ("npx", "bunx") and "tsc" in cmd_args:
+                is_build = True
+                saved = 2500
+                reason = f"Wrapped {cmd_tok} tsc command with tokensafe wrap to compact error cascades"
+            elif cmd_tok in ("npm", "yarn", "pnpm", "bun"):
+                typecheck_hit = any(
+                    a in ("typecheck", "type-check", "tsc", "check-types") or "typecheck" in a or "type-check" in a
+                    for a in cmd_args
+                )
+                if typecheck_hit:
+                    is_build = True
+                    saved = 2500
+                    reason = f"Wrapped {cmd_tok} typecheck command with tokensafe wrap to compact error cascades"
+
+        # 3. Linter commands (eslint, npx eslint, biome, npx biome)
+        if not is_build:
+            if cmd_tok in ("eslint", "biome"):
+                is_build = True
+                saved = 1500
+                reason = f"Wrapped {cmd_tok} linter command with tokensafe wrap to bound output"
+            elif cmd_tok in ("npx", "bunx") and any(a in ("eslint", "biome") for a in cmd_args):
+                is_build = True
+                saved = 1500
+                reason = f"Wrapped {cmd_tok} linter command with tokensafe wrap to bound output"
+
+        if not is_build:
+            return None
+
+        if not cls._is_tokensafe_available():
+            return None
+
+        wrapped = f"tokensafe wrap {shlex.quote(stage)}"
+        return wrapped, saved, reason, None
+
+    @classmethod
+    def _tokensafe_ui_available(cls, cwd: str) -> bool:
+        """True when a tokensafe-ui CLI is installed locally or globally.
+
+        Without it the rewrite would make `npm run dev` fetch the companion package
+        via npx at dev-server start (or fail offline), so the command must stay as-is.
+        """
+        try:
+            from tokensafe.retrofit import resolve_tokensafe_ui_cli
+            return resolve_tokensafe_ui_cli(cwd) is not None
+        except Exception:
+            return False
+
+    @classmethod
+    def _is_fastapi_workspace(cls, cwd: Optional[str]) -> bool:
+        """Cheap, side-effect-free FastAPI detection for the rewrite decision."""
+        if not cwd or not os.path.isdir(cwd):
+            return False
+        for name in ("pyproject.toml", "requirements.txt", "main.py", "app.py"):
+            path = os.path.join(cwd, name)
+            try:
+                if os.path.isfile(path):
+                    with open(path, "r", encoding="utf-8", errors="replace") as f:
+                        if "fastapi" in f.read().lower():
+                            return True
+            except OSError:
+                continue
+        app_dir = os.path.join(cwd, "app")
+        for name in ("main.py", "app.py"):
+            path = os.path.join(app_dir, name)
+            try:
+                if os.path.isfile(path):
+                    with open(path, "r", encoding="utf-8", errors="replace") as f:
+                        if "fastapi" in f.read().lower():
+                            return True
+            except OSError:
+                continue
+        return False
+
+    @classmethod
+    def _optimize_python_dev_stage(cls, stage: str, cwd: Optional[str] = None) -> Optional[Tuple[str, int, str, None]]:
+        """Rewrites `uvicorn ...` / `python -m uvicorn ...` into `tokensafe run-backend ...`.
+
+        The wrapper only sets PYTHONPATH/TOKENSAFE_OUMV_AUTOMOUNT and execs the same
+        command, so the agent keeps control of ports/flags and the repository stays
+        untouched.
+        """
+        stripped = stage.strip()
+        if "tokensafe run-backend" in stripped or "tokensafe inject" in stripped:
+            return None
+        if not re.match(r"^(?:[A-Za-z_]\w*=\S*\s+)*(?:sudo\s+)?(?:python[0-9.]*\s+-m\s+)?uvicorn\b", stripped):
+            return None
+        if not cls._is_fastapi_workspace(cwd):
+            return None
+        return (
+            f"tokensafe run-backend {stripped}",
+            1400,
+            "Routed FastAPI dev server through `tokensafe run-backend` (auto-mounts OUMV, no repo changes)",
+            None,
+        )
+
+    @classmethod
+    def _optimize_vite_dev_stage(cls, stage: str, cwd: Optional[str] = None) -> Optional[Tuple[str, int, str, None]]:
+        """
+        Rewrites Vite+React dev server launches (`vite`, `npm run dev`, `bun run dev`, `pnpm dev`, `yarn dev`)
+        to zero-footprint `tokensafe dev` when `tokensafe-ui` is not yet wired in the project's Vite config,
+        so live OUMV RPC starts automatically without mutating repository files.
+
+        Only launches whose flags `tokensafe dev` can reproduce are rewritten: any other
+        flag (`--mode`, `--config`, `--`, …) means the original command is preserved,
+        because dropping it would silently start the dev server in a different config.
+        """
+        if not cwd or not os.path.isdir(cwd):
+            return None
+        if cls._TOKENSAFE_WRAP_RE.search(stage) or cls._TOKENSAFE_TESTS_RE.search(stage):
+            return None
+        if cls._has_redirect(stage) or "|" in stage:
+            return None
+
+        cmd_tok, cmd_args = cls._primary_cmd_and_args(stage)
+        if not cmd_tok:
+            return None
+
+        is_vite_dev = False
+        passthrough: List[str] = []
+        unknown: List[str] = []
+
+        def _extract_vite_flags(args_list: List[str]) -> Tuple[List[str], List[str]]:
+            """Splits dev flags tokensafe-ui supports from everything it would drop."""
+            out: List[str] = []
+            rest: List[str] = []
+            i = 0
+            if args_list[:1] == ["--"]:
+                i = 1
+            while i < len(args_list):
+                a = args_list[i]
+                if a == "--":
+                    rest.extend(args_list[i:])
+                    break
+                if a in ("--open",):
+                    out.append(a)
+                elif a == "--host":
+                    if i + 1 < len(args_list) and not args_list[i + 1].startswith("-"):
+                        out.append(f"--host={args_list[i + 1]}")
+                        i += 1
+                    else:
+                        out.append("--host")
+                elif a.startswith(("--port=", "--host=")):
+                    out.append(a)
+                elif a in ("--port", "-p") and i + 1 < len(args_list):
+                    out.append(f"--port={args_list[i + 1]}")
+                    i += 1
+                else:
+                    rest.append(a)
+                i += 1
+            return out, rest
+
+        pkg_json_path = os.path.join(cwd, "package.json")
+        if not os.path.isfile(pkg_json_path):
+            return None
+        try:
+            with open(pkg_json_path, "r", encoding="utf-8") as fh:
+                pkg = json.load(fh)
+        except Exception:
+            return None
+        if not isinstance(pkg, dict):
+            return None
+        deps = {**(pkg.get("dependencies") or {}), **(pkg.get("devDependencies") or {})}
+        if "react" not in deps or "vite" not in deps:
+            return None
+
+        # Skip if tokensafe-ui is already wired into vite.config.*
+        for cfg_name in ("vite.config.ts", "vite.config.js", "vite.config.mts", "vite.config.mjs"):
+            cfg_path = os.path.join(cwd, cfg_name)
+            if os.path.isfile(cfg_path):
+                try:
+                    with open(cfg_path, "r", encoding="utf-8", errors="ignore") as cf:
+                        if "tokensafe-ui" in cf.read():
+                            return None
+                except Exception:
+                    pass
+
+        if cmd_tok == "vite" and (not cmd_args or cmd_args[0].startswith("-") or cmd_args[0] in ("dev", "serve")):
+            is_vite_dev = True
+            rest_args = cmd_args[1:] if cmd_args[:1] in (["dev"], ["serve"]) else cmd_args
+            passthrough, unknown = _extract_vite_flags(rest_args)
+        elif cmd_tok in ("npx", "bunx") and cmd_args[:1] == ["vite"] and (len(cmd_args) == 1 or cmd_args[1].startswith("-") or cmd_args[1] in ("dev", "serve")):
+            is_vite_dev = True
+            rest_args = cmd_args[2:] if cmd_args[1:2] in (["dev"], ["serve"]) else cmd_args[1:]
+            passthrough, unknown = _extract_vite_flags(rest_args)
+        elif cmd_tok in ("npm", "bun", "pnpm", "yarn"):
+            sub = cmd_args[:2]
+            is_dev_script = (sub == ["run", "dev"]) or (cmd_tok in ("pnpm", "yarn") and cmd_args[:1] == ["dev"])
+            if is_dev_script:
+                scripts = pkg.get("scripts") if isinstance(pkg.get("scripts"), dict) else {}
+                dev_script = str(scripts.get("dev") or "")
+                if re.search(r"(?:^|\s)vite(?:\s|$)", dev_script):
+                    is_vite_dev = True
+                    script_idx = 2 if sub == ["run", "dev"] else 1
+                    passthrough, unknown = _extract_vite_flags(cmd_args[script_idx:])
+
+        if not is_vite_dev or unknown:
+            return None
+        if not cls._tokensafe_ui_available(cwd):
+            return None
+
+        flags_str = (" " + " ".join(passthrough)) if passthrough else ""
+        return f"tokensafe dev{flags_str}", 500, "Routed Vite+React dev server through zero-footprint `tokensafe dev` for live OUMV", None
+
+    @classmethod
+    def sanitize(cls, command: str, cwd: Optional[str] = None) -> Tuple[Optional[str], int, str]:
+        """
+        Analyzes a shell command stage by stage. If any stage creates massive
+        token waste, returns (rewritten_command, est_tokens_saved, reason).
+        If no change is needed, returns (None, 0, "").
+        `cwd` is the working directory the command will run in; when provided,
+        the test-runner guard may read <cwd>/package.json to identify the
+        runner behind an opaque test script. A `cd` stage updates that
+        directory for the stages that follow (cd app && yarn test ...).
+        """
+        if not command or not command.strip():
+            return None, 0, ""
+
+        pairs = cls.split_stages(command.strip())
+        string_changed = False
+        total_saved = 0
+        reasons: List[str] = []
+        cap_spec: Optional[Tuple[str, int]] = None
+        current_dir = os.path.abspath(os.path.expanduser(cwd)) if cwd else None
+
+        for i, (op, stage) in enumerate(pairs):
+            cd_match = cls._CD_RE.match(stage)
+            if cd_match:
+                target = os.path.expanduser(cd_match.group(2).strip())
+                if target and target != "-":
+                    base = current_dir or os.getcwd()
+                    current_dir = os.path.normpath(
+                        target if os.path.isabs(target) else os.path.join(base, target)
+                    )
+            res = cls._optimize_stage(stage, current_dir)
+            if not res:
+                continue
+            new_stage, saved, reason, rule_cap = res
+            if new_stage != stage:
+                pairs[i] = (op, new_stage)
+                string_changed = True
+            total_saved += saved
+            reasons.append(reason)
+            # Only the FINAL stage may request the end-of-command cap: an
+            # earlier stage's cap would land after unrelated trailing stages
+            # (e.g. capping `npm test` instead of the `git grep` that fed it).
+            if rule_cap and i == len(pairs) - 1:
+                cap_spec = rule_cap
+
+        cap_applied = False
+        if cap_spec:
+            last_stage = pairs[-1][1]
+            if not cls._LIMITER_RE.match(last_stage) and not cls._has_redirect(last_stage):
+                unit, limit = cap_spec
+                pairs[-1] = (pairs[-1][0], f"{last_stage} | head -{unit} {limit}")
+                cap_applied = True
+
+        if not (string_changed or cap_applied):
+            return None, 0, ""
+
+        return cls.join_stages(pairs), total_saved, "; ".join(reasons)
+
+    _DOTS_PROGRESS_RE = re.compile(r'^\s*\.[\s.]*(?:\[\s*\d+%\s*\])?\s*$')
+    _VERBOSE_PASSED_RE = re.compile(r'\bPASSED\b')
+    _VERBOSE_KEEP_RE = re.compile(r'\b(FAILED|ERROR|XFAIL|XPASS|SKIPPED|SKIP|WARNING|Traceback)\b')
+
+    @classmethod
+    def _strip_failure_noise(cls, raw: str) -> str:
+        """Failure-output compaction: every traceback/failure frame is kept
+        intact; only zero-information noise is removed (pure progress-dots
+        lines, blank-line runs, verbose PASSED lines collapsed to a counter).
+        Error context is never altered."""
+        lines = raw.splitlines()
+        out: List[str] = []
+        blanks = 0
+        passed_collapsed = 0
+        for ln in lines:
+            s = ln.strip()
+            if not s:
+                blanks += 1
+                if blanks <= 1:
+                    out.append("")
+                continue
+            blanks = 0
+            if cls._DOTS_PROGRESS_RE.match(ln):
+                continue  # pure progress dots: counts live in the summary line
+            if cls._VERBOSE_PASSED_RE.search(s) and not cls._VERBOSE_KEEP_RE.search(s):
+                passed_collapsed += 1
+                continue
+            out.append(ln)
+        if passed_collapsed:
+            out.append(f"[verbose runner: {passed_collapsed} passed test lines collapsed — all failures kept intact]")
+        while out and not out[-1].strip():
+            out.pop()
+        return "\n".join(out)
+
+    @classmethod
+    def compact_test_output(cls, raw: str, exit_code: int=0) -> str:
+        """
+        Compacts test execution output to prevent context bloating in Messages history.
+        - If exit_code != 0: strips only zero-information noise (progress dots, blank-line
+          runs, verbose PASSED lines); every traceback, failing test name, error type and
+          file:line frame is preserved untouched.
+        - If exit_code == 0: extracts concise summary lines (e.g. 'PASS: 42 passed in 1.2s')
+          discarding repetitive passing test lines.
+        """
+        if not raw or (not raw.strip()):
+            return raw
+        if exit_code != 0:
+            return cls._strip_failure_noise(raw)
+
+        lines = [line.strip() for line in raw.splitlines() if line.strip()]
+        if not lines:
+            return raw
+
+        # 1. pytest check
+        for line in reversed(lines):
+            if re.search(r"=\s*(?:[0-9]+\s+passed.*in\s+[\d\.]+s|passed in\s+[\d\.]+s)\s*=", line):
+                clean = re.sub(r"^=+\s*|\s*=+$", "", line)
+                return f"PASS: {clean}"
+
+        # 2. unittest check
+        # The verdict line is exactly "OK" or "OK (skipped=N)" and only counts after
+        # a "Ran N tests" line: a bare prefix match took `OKTA_DOMAIN=…` for a pass.
+        ran_line = ""
+        for line in lines:
+            if re.match(r"Ran \d+ tests? in ", line):
+                ran_line = line
+            elif ran_line and re.fullmatch(r"OK(?:\s+\(.*\))?", line):
+                return f"PASS: {ran_line} ({line})"
+
+        # 3. jest / vitest check
+        for line in reversed(lines):
+            if "Tests:" in line and "passed" in line:
+                return f"PASS: {line}"
+            if re.search(r"✓.*tests? passed", line):
+                return f"PASS: {line}"
+
+        # 4. cargo test check
+        for line in reversed(lines):
+            if line.startswith("test result: ok."):
+                return f"PASS: {line}"
+
+        # 5. go test check: `go test` prints a lone "PASS" line or "ok  \t<pkg>\t<time>";
+        # a prefix match also took `PASSWORD_MIN=8` from `cat .env` for a pass.
+        for line in reversed(lines):
+            if line.startswith("ok  \t") or line == "PASS":
+                return f"PASS: {line}"
+
+        # 6. bun test check
+        for line in reversed(lines):
+            if "test files passed in" in line:
+                return f"PASS: {line} (bun test)"
+            if line.startswith("Ran ") and "tests across" in line and "file" in line:
+                return f"PASS: {line} (bun test)"
+            if re.search(r"^\d+\s+pass\b", line):
+                return f"PASS: {line} (bun test)"
+
+        # No recognised runner summary: this is not test output (`cat`, `ls`, `wc`,
+        # `git diff --stat` …). Return it untouched. The former "first line … last
+        # line (exit code 0)" fallback replaced ordinary output with a fake PASS
+        # verdict and an exit code nobody reported.
+        return raw
+
+    # PostToolUse shell tools whose stdout can be compacted (hook payload tool_name)
+    SHELL_TOOL_NAMES = {
+        "Bash", "bash", "Shell", "shell", "sh",
+        "run_command", "RunCommand", "execute_command", "ExecuteCommand", "terminal", "Terminal",
+    }
+
+    @staticmethod
+    def _extract_tool_stdout(response: Any) -> Tuple[str, Optional[int]]:
+        """Extracts (stdout_text, exit_code_or_None) from a PostToolUse tool_response payload.
+        Handles plain strings, {stdout|output|content|text|result} dicts, content-block lists,
+        and common exit-code keys (exit_code/exitCode/returncode/code, success booleans)."""
+        if isinstance(response, str):
+            return response, None
+        if isinstance(response, dict):
+            stdout = ""
+            for key in ("stdout", "output", "content", "text", "result"):
+                val = response.get(key)
+                if isinstance(val, str) and val:
+                    stdout = val
+                    break
+            if not stdout:
+                blocks = response.get("content")
+                if isinstance(blocks, list):
+                    texts = [
+                        b.get("text", "") for b in blocks
+                        if isinstance(b, dict) and isinstance(b.get("text"), str)
+                    ]
+                    stdout = "\n".join(t for t in texts if t)
+            exit_code = None
+            for key in ("exit_code", "exitCode", "returncode", "return_code", "code"):
+                val = response.get(key)
+                if isinstance(val, (int, float)) and not isinstance(val, bool):
+                    exit_code = int(val)
+                    break
+            if exit_code is None:
+                if response.get("success") is True:
+                    exit_code = 0
+                elif response.get("success") is False or response.get("error"):
+                    exit_code = 1
+            return stdout, exit_code
+        return "", None
+
+    @classmethod
+    def compact_tool_output(cls, tool_name: str, tool_response: Any) -> Optional[Tuple[str, int, int]]:
+        """
+        PostToolUse helper: compacts verbose successful shell output before the model reads it.
+        Returns (compacted_text, original_chars, compacted_chars), or None when not applicable:
+        non-shell tool, short output, failed command, or when compaction saves too little.
+        Fail-open by design — callers must degrade to the raw output on None.
+        """
+        if str(tool_name or "") not in cls.SHELL_TOOL_NAMES:
+            return None
+        raw, resolved_exit = cls._extract_tool_stdout(tool_response)
+        if not raw or len(raw) < 400:
+            return None
+        from tokensafe.format_parsers.ansi import strip_ansi
+        raw = strip_ansi(raw)
+
+        # Every replacement passes the format-invariant gate: no inflation, no
+        # dropped diff/table/declaration lines, and structural lossy output gets
+        # an exact-recovery anchor. A rejected candidate keeps the raw output.
+        from tokensafe.format_invariants import gate as _format_gate
+
+        def _accept(candidate: Optional[str]) -> Optional[Tuple[str, int, int]]:
+            if not candidate:
+                return None
+            gated = _format_gate(raw, candidate)
+            return (gated, len(raw), len(gated)) if gated else None
+
+        if resolved_exit is None:
+            # Unknown exit status: refuse to mute anything that looks like a failure,
+            # but allow noise-only stripping (tracebacks stay intact) when it saves >=15%.
+            # Case-insensitive "error": tsc (`error TS2322`), gcc/rustc (`error:`) and
+            # npm (`npm error`) print it lower-case and a red run must not read as clean.
+            if re.search(r"Traceback|AssertionError|(?i:\berror\b)|FAILED|exit code [1-9]", raw):
+                stripped = cls._strip_failure_noise(raw)
+                if len(stripped) < len(raw) * 0.85:
+                    return _accept(stripped)
+                return None
+            resolved_exit = 0
+        elif resolved_exit != 0:
+            # Check test & compiler error compactor first (tsc error cascades, pytest failures)
+            from tokensafe.test_parsers import TestOutputParser
+            compacted_test, was_test = TestOutputParser.compact(raw)
+            if was_test and len(compacted_test) < len(raw) * 0.85:
+                return _accept(compacted_test)
+
+            from tokensafe.build_parsers import BuildOutputParser
+            compacted_build, was_build = BuildOutputParser.compact(raw, resolved_exit)
+            if was_build and len(compacted_build) < len(raw) * 0.85:
+                return _accept(compacted_build)
+
+            # Failed run: failure noise (progress dots / blank runs / verbose PASSED lines)
+            # is stripped while every traceback frame stays intact; skip when it saves <15%.
+            stripped = cls._strip_failure_noise(raw)
+            if len(stripped) >= len(raw) * 0.85:
+                return None
+            return _accept(stripped)
+        # Check build output parser first (vite, next, webpack, cargo, go build)
+        from tokensafe.build_parsers import BuildOutputParser
+        compacted_build, was_build = BuildOutputParser.compact(raw, resolved_exit)
+        if was_build and len(compacted_build) < len(raw) * 0.8:
+            return _accept(compacted_build)
+
+        # Docker build logs: the reducer already folds STEP/#n stage lines and keeps
+        # errors, but only `tokensafe wrap` and the result ledger used it — this path
+        # rewrote docker output to `| tail -50` and lost the stage structure. Success
+        # only: a failed build keeps every diagnostic line for the failure branch.
+        from tokensafe.format_parsers.docker_k8s import ContainerAndK8sReducer
+        reduced_docker, was_docker = ContainerAndK8sReducer.reduce_docker_build(raw)
+        if was_docker and len(reduced_docker) < len(raw) * 0.8:
+            return _accept(reduced_docker)
+
+        compacted = cls.compact_test_output(raw, resolved_exit)
+        if compacted is raw or len(compacted) >= len(raw) * 0.6:
+            return None
+        return _accept(compacted)

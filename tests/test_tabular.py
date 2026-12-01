@@ -4,8 +4,8 @@ import shutil
 import tempfile
 import unittest
 
-from src.format_parsers.tabular import TabularReducer
-from src.stash import retrieve_block
+from tokensafe.format_parsers.tabular import TabularReducer
+from tokensafe.stash import retrieve_block
 
 
 class TestTabularReducer(unittest.TestCase):

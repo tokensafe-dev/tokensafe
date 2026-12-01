@@ -9,8 +9,8 @@ import shutil
 import tempfile
 from unittest.mock import patch
 
-from src.scaffold import ProjectScaffolder
-from src.cli import main as cli_main
+from tokensafe.scaffold import ProjectScaffolder
+from tokensafe.cli import main as cli_main
 
 
 class TestProjectScaffolder(unittest.TestCase):

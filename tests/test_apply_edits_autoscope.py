@@ -11,7 +11,7 @@ import shutil
 import tempfile
 import unittest
 
-from src.mcp_server import TOOLS, _autoscope_edits, _remember_read_window, handle_tool_call
+from tokensafe.mcp_server import TOOLS, _autoscope_edits, _remember_read_window, handle_tool_call
 
 SOURCE = """export function a() {
   return value();

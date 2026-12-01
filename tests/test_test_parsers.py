@@ -3,8 +3,8 @@ import shutil
 import tempfile
 import unittest
 
-from src.test_parsers import TestOutputParser
-from src.stash import retrieve_block
+from tokensafe.test_parsers import TestOutputParser
+from tokensafe.stash import retrieve_block
 
 
 class TestTestOutputParser(unittest.TestCase):

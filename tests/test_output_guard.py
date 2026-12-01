@@ -67,7 +67,7 @@ class TestOutputGuard(unittest.TestCase):
         from unittest.mock import patch
         import io
         from hooks.pre_tool_use import main as hook_main
-        from src.guard import TokenSafeGuard
+        from tokensafe.guard import TokenSafeGuard
 
         import uuid
         payload = {
@@ -106,7 +106,7 @@ class TestOutputGuard(unittest.TestCase):
         script = f"""
 import json, sys
 from unittest.mock import patch
-from src.license_manager import LicenseManager
+from tokensafe.license_manager import LicenseManager
 
 with patch.object(LicenseManager, 'check_quota', return_value={{'is_quota_exceeded': True, 'tier': 'free'}}):
     import subprocess
@@ -120,7 +120,7 @@ with patch.object(LicenseManager, 'check_quota', return_value={{'is_quota_exceed
 
         with patch("sys.stdin", io.StringIO(json.dumps(payload))), \
              patch("sys.stdout", new_callable=io.StringIO) as mock_out, \
-             patch("src.license_manager.LicenseManager.check_quota", return_value={"is_quota_exceeded": True, "tier": "free"}):
+             patch("tokensafe.license_manager.LicenseManager.check_quota", return_value={"is_quota_exceeded": True, "tier": "free"}):
             hook_main()
             res = json.loads(mock_out.getvalue())
             self.assertEqual(res.get("decision"), "allow")

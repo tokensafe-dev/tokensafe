@@ -1,5 +1,5 @@
 import unittest
-from src.diff_slicer import DiffSlicer
+from tokensafe.diff_slicer import DiffSlicer
 
 class TestDiffSlicer(unittest.TestCase):
     def test_strip_lockfile_diff(self):

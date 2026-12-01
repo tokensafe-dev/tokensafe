@@ -1,5 +1,5 @@
 """
-Unit tests for the unified cross-stack intelligence graph (src/cross_stack.py)
+Unit tests for the unified cross-stack intelligence graph (tokensafe/cross_stack.py)
 and the OUMVGateway.graph entry point (spec §11).
 """
 
@@ -9,8 +9,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from src.cross_stack import build_unified_graph, who_depends_on, impact_from_graph
-from src.oumv_gateway import OUMVGateway
+from tokensafe.cross_stack import build_unified_graph, who_depends_on, impact_from_graph
+from tokensafe.oumv_gateway import OUMVGateway
 
 
 def _write(path: str, content: str):
@@ -131,7 +131,7 @@ class TestGatewayGraphTool(unittest.TestCase):
         shutil.rmtree(self.test_dir, ignore_errors=True)
 
     def test_gateway_graph_overview_and_who_depends(self):
-        with patch("src.oumv_gateway.get_active_workspace", return_value=self.test_dir):
+        with patch("tokensafe.oumv_gateway.get_active_workspace", return_value=self.test_dir):
             OUMVGateway._state_for(self.test_dir)["last_scan"] = 9999999999.0
             overview = OUMVGateway.graph(query="overview", target="/api/items")
             self.assertEqual(overview["mode"], "UNIFIED_CROSS_STACK_GRAPH")

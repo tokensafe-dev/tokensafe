@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from unittest.mock import patch, MagicMock
 
-from src.governor import ContextGovernor, ContextBudget
+from tokensafe.governor import ContextGovernor, ContextBudget
 
 
 class TestEpochGovernor(unittest.TestCase):
@@ -80,7 +80,7 @@ class TestEpochGovernor(unittest.TestCase):
         self.assertEqual(governed2[-3:], msgs_long[-3:])
 
     def test_proxy_pipeline_preserves_cache_prefix_and_runs_govern_before_normalize(self):
-        from src.proxy import TokenSafeProxyHandler
+        from tokensafe.proxy import TokenSafeProxyHandler
 
         captured_payloads = []
 
@@ -152,7 +152,7 @@ class TestEpochGovernor(unittest.TestCase):
         self.assertEqual(p2["messages"][1]["content"][0]["cache_control"], {"type": "ephemeral"})
 
     def test_epoch_short_history_edge_case_and_openai_proxy_route(self):
-        from src.proxy import TokenSafeProxyHandler
+        from tokensafe.proxy import TokenSafeProxyHandler
 
         # Short session (<= 6 msgs) over tiny epoch limit: cannot mid-consolidate <4 msgs cleanly without crash
         short_msgs = [

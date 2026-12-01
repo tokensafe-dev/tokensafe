@@ -6,8 +6,8 @@ import unittest
 from datetime import datetime
 from unittest import mock
 
-from src.batch_editor import _find_closest_line_hint
-from src.graph_engine import CodeGraph
+from tokensafe.batch_editor import _find_closest_line_hint
+from tokensafe.graph_engine import CodeGraph
 
 
 class TestIfModifiedSince(unittest.TestCase):
@@ -22,7 +22,7 @@ class TestIfModifiedSince(unittest.TestCase):
         self.mtime = os.path.getmtime(self.path)
 
     def _call(self, args):
-        from src.mcp_server import handle_tool_call
+        from tokensafe.mcp_server import handle_tool_call
 
         result = handle_tool_call("smart_read_file", args)
         return result["content"][0]["text"]

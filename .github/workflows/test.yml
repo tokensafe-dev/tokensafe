@@ -85,15 +85,15 @@ jobs:
           TOKENSAFE_DATA_DIR: ${{ runner.temp }}/tokensafe-coverage
           TOKENSAFE_DB_PATH: ${{ runner.temp }}/tokensafe-coverage/metrics.db
         run: |
-          python -m coverage run --source=src -m unittest discover tests
+          python -m coverage run --source=tokensafe -m unittest discover tests
           python -m coverage report --fail-under=72
-          python -m coverage report --include='src/cli.py' --fail-under=26
-          python -m coverage report --include='src/proxy.py' --fail-under=70
-          python -m coverage report --include='src/installer.py' --fail-under=61
-          python -m coverage report --include='src/batch_editor.py' --fail-under=77
-          python -m coverage report --include='src/license_manager.py' --fail-under=80
-          python -m coverage report --include='src/team_cache.py' --fail-under=61
-          python -m coverage report --include='src/telemetry_sync.py' --fail-under=66
+          python -m coverage report --include='tokensafe/cli.py' --fail-under=26
+          python -m coverage report --include='tokensafe/proxy.py' --fail-under=70
+          python -m coverage report --include='tokensafe/installer.py' --fail-under=61
+          python -m coverage report --include='tokensafe/batch_editor.py' --fail-under=77
+          python -m coverage report --include='tokensafe/license_manager.py' --fail-under=80
+          python -m coverage report --include='tokensafe/team_cache.py' --fail-under=61
+          python -m coverage report --include='tokensafe/telemetry_sync.py' --fail-under=66
 
   # tree-sitter and Pillow are optional accelerators. This job removes them and
   # proves the stdlib fallback carries the AST/skeleton/graph path.
@@ -193,7 +193,7 @@ jobs:
           node -c bin/tokensafe.js
           node -c bin/tokensafe-acp.js
 
-      # `help` is forwarded to src/cli.py:_print_help(), so a command that ships
+      # `help` is forwarded to tokensafe/cli.py:_print_help(), so a command that ships
       # in the dispatcher can never be missing from the npm help screen again.
       - name: Verify help matches the dispatcher
         run: |

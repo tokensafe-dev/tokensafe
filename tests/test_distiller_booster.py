@@ -15,9 +15,9 @@ PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
-from src.distiller import UniversalDistiller
-from src import egress_counter
-from src.license_manager import LicenseManager
+from tokensafe.distiller import UniversalDistiller
+from tokensafe import egress_counter
+from tokensafe.license_manager import LicenseManager
 
 
 class BoosterFlagTestCase(unittest.TestCase):
@@ -166,7 +166,7 @@ class EgressHygieneTestCase(unittest.TestCase):
         self.assertIn("auth.py", sent_text)
 
     def test_call_cloud_distill_counts_egress_and_ua_version(self):
-        from src.version_checker import CURRENT_VERSION
+        from tokensafe.version_checker import CURRENT_VERSION
 
         captured, fake = self._capture_request()
         before = egress_counter.today_counts()["booster"]

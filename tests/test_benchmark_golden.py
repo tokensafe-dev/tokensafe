@@ -15,10 +15,10 @@ PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
-from src.tokenizer import count_tokens
-from src.skeletonizer import Skeletonizer
-from src.compactor import PromptCompactor
-from src.command_sanitizer import CommandSanitizer
+from tokensafe.tokenizer import count_tokens
+from tokensafe.skeletonizer import Skeletonizer
+from tokensafe.compactor import PromptCompactor
+from tokensafe.command_sanitizer import CommandSanitizer
 
 # --- Fixed deterministic corpora -------------------------------------------
 
@@ -203,7 +203,7 @@ class GoldenCorpusMeasured(unittest.TestCase):
             self.assertEqual(again_saved, 0)
 
     def test_output_guard_bounded_report_shape(self):
-        from src.benchmark import BenchmarkSuite
+        from tokensafe.benchmark import BenchmarkSuite
         data = BenchmarkSuite.run_all()
         # Evidence bookkeeping is internally consistent
         self.assertEqual(

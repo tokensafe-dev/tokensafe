@@ -17,7 +17,7 @@ import shutil
 import tempfile
 import unittest
 
-from src import angular_cli
+from tokensafe import angular_cli
 
 ANGULAR_JSON = {
     "$schema": "./node_modules/@angular/cli/lib/config/schema.json",

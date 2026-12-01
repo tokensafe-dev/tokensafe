@@ -12,7 +12,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from src.project_memory import (
+from tokensafe.project_memory import (
     MAX_COMMANDS,
     MAX_DECISIONS,
     ProjectMemory,
@@ -115,7 +115,7 @@ class ProjectMemoryTest(unittest.TestCase):
         self.memory.record_command("pytest -q", exit_code=0)
         self.memory.remember("decision", "Keep one index for graph and text")
 
-        from src.session_brief import build_workspace_brief
+        from tokensafe.session_brief import build_workspace_brief
 
         brief = build_workspace_brief(self.ws)
         self.assertIn("Project memory", brief)

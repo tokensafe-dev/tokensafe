@@ -5,7 +5,7 @@ import os
 import tempfile
 import unittest
 
-from src.adapter_core import canonical_tool_name, guard_edit_rewrite, guard_write
+from tokensafe.adapter_core import canonical_tool_name, guard_edit_rewrite, guard_write
 
 
 class TestGuardWrite(unittest.TestCase):
@@ -16,7 +16,7 @@ class TestGuardWrite(unittest.TestCase):
         os.environ["TOKENSAFE_TELEMETRY_DISABLED"] = "1"
         self.addCleanup(os.environ.pop, "TOKENSAFE_DB_PATH", None)
         self.addCleanup(os.environ.pop, "TOKENSAFE_TELEMETRY_DISABLED", None)
-        from src import metrics as metrics_mod
+        from tokensafe import metrics as metrics_mod
         metrics_mod._INITIALIZED_METRICS_DBS.clear()
         self.path = os.path.join(self._tmp, "app.py")
         with open(self.path, "w", encoding="utf-8") as f:

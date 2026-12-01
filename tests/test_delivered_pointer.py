@@ -14,7 +14,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-import src.mcp_server as mcp
+import tokensafe.mcp_server as mcp
 
 
 class TestDeliveredPointerPersistence(unittest.TestCase):

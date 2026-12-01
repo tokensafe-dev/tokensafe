@@ -58,7 +58,7 @@ def handle(event: str, payload: dict) -> dict:
 
 def main():
     try:
-        from src.stdio_io import read_stdin_text
+        from tokensafe.stdio_io import read_stdin_text
         raw = read_stdin_text()
         payload = json.loads(raw) if raw.strip() else {}
         if not isinstance(payload, dict):
@@ -85,7 +85,7 @@ def main():
         response = {}
     if event in ("UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop"):
         try:
-            from src.telemetry_sync import TelemetrySync
+            from tokensafe.telemetry_sync import TelemetrySync
             TelemetrySync.sync_background(throttle_seconds=0.0 if event == "Stop" else 20.0)
         except Exception:
             pass

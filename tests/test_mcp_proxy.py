@@ -4,9 +4,9 @@ import shutil
 import tempfile
 import unittest
 
-from src.mcp_proxy import fold_tool_text, compact_mcp_response
-from src.mcp_config_manager import MCPConfigManager
-from src.stash import retrieve_block
+from tokensafe.mcp_proxy import fold_tool_text, compact_mcp_response
+from tokensafe.mcp_config_manager import MCPConfigManager
+from tokensafe.stash import retrieve_block
 
 
 class TestMCPProxy(unittest.TestCase):
@@ -99,13 +99,13 @@ class TestMCPProxy(unittest.TestCase):
                 self.assertEqual(full, resp)
 
     def test_profile_tool_lists_match_mcp_server(self):
-        from src import mcp_proxy, mcp_server
+        from tokensafe import mcp_proxy, mcp_server
         declared = {t["name"] for t in mcp_server.TOOLS}
         self.assertEqual(mcp_proxy.DEFAULT_PROFILE_TOOLS, declared)
         self.assertEqual(mcp_proxy.LEAN_PROFILE_TOOLS, set(mcp_server._LEAN_TOOL_NAMES))
 
     def test_config_candidates_cover_all_supported_hosts(self):
-        from src import mcp_config_manager
+        from tokensafe import mcp_config_manager
         names = " ".join(name for name, _path in mcp_config_manager.CONFIG_CANDIDATES).lower()
         for host in ("antigravity", "zcode", "copilot", "kimi", "cline", "roo"):
             self.assertIn(host, names)

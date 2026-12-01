@@ -1,10 +1,10 @@
 include README.md
 include LICENSE
-exclude src/cloud_backend.py
-exclude src/mailer.py
-exclude src/weekly_digest.py
+exclude tokensafe/cloud_backend.py
+exclude tokensafe/mailer.py
+exclude tokensafe/weekly_digest.py
 exclude tests/test_cloud_backend.py
-recursive-exclude src/cloud *
+recursive-exclude tokensafe/cloud *
 recursive-exclude data *
 recursive-exclude frontend *
 recursive-exclude docs *
