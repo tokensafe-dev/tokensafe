@@ -32,6 +32,7 @@ data/.mcp_reload
 docs/plans/
 .tokensafe/
 .zcode/
+.claude-flow/
 # Inno Setup output (installer/tokensafe.iss)
 installer-output/
 output/

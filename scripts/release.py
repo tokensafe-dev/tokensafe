@@ -766,7 +766,10 @@ def run_release(target: str, otp: Optional[str] = None, no_bump: bool = False, s
     print("── Phase 3: commit bump, push, tag")
     if subprocess.run(["git", "status", "--porcelain"], cwd=PROJECT_ROOT,
                       capture_output=True, text=True).stdout.strip():
-        subprocess.run(["git", "add", "-A"], cwd=PROJECT_ROOT, check=True)
+        # Stage tracked modifications only. `git add -A` used to sweep untracked
+        # foreign state (e.g. a concurrent session's `.claude-flow/` file) into
+        # the release commit; the version bump never creates new files.
+        subprocess.run(["git", "add", "-u"], cwd=PROJECT_ROOT, check=True)
         subprocess.run(["git", "commit", "-m", f"chore(release): bump version to {next_v}"],
                        cwd=PROJECT_ROOT, check=True)
         print("  ✔ bump committed")
