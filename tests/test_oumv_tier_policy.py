@@ -62,6 +62,19 @@ class ProfileResolutionTest(unittest.TestCase):
         self.assertEqual(env.get("TOKENSAFE_OUMV_READ_ONLY"), "1")
         self.assertEqual(env.get("TOKENSAFE_OUMV_AUTOMOUNT"), "1")
 
+    def test_backend_env_names_a_development_tier_for_fail_closed_runtimes(self):
+        """Go's DetectEnvironment defaults to production when no tier is set, so the
+        dev launcher must name one; an explicit production value is never rewritten."""
+        with patch.object(LicenseManager, "get_active_license", return_value=_license("free")):
+            env = backend_env({})
+        self.assertEqual(env.get("APP_ENV"), "development")
+        with patch.object(LicenseManager, "get_active_license", return_value=_license("free")):
+            explicit = backend_env({"ENVIRONMENT": "production"})
+        self.assertNotIn("APP_ENV", explicit)
+        with patch.object(LicenseManager, "get_active_license", return_value=_license("free")):
+            production = backend_env({"APP_ENV": "production"})
+        self.assertEqual(production.get("APP_ENV"), "production")
+
 
 class WriteToolGateTest(unittest.TestCase):
     WRITE_CALLS = (

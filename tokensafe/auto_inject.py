@@ -368,6 +368,11 @@ def backend_env(env: Optional[Dict[str, str]] = None) -> Dict[str, str]:
     hook = pyhooks_dir()
     base["PYTHONPATH"] = f"{hook}{os.pathsep}{existing}" if existing else hook
     base["TOKENSAFE_OUMV_AUTOMOUNT"] = "1"
+    # P0-2 follow-up: Go's environment detection fails closed when no tier is set,
+    # and `run-backend` is a development launcher by definition. Name the tier for
+    # runtimes that require one; an explicit production value always wins.
+    if not any(base.get(name) for name in ("APP_ENV", "ENVIRONMENT", "GO_ENV")):
+        base["APP_ENV"] = "development"
     if oumv_policy.current()[0] == oumv_policy.PROFILE_READ_ONLY:
         base["TOKENSAFE_OUMV_READ_ONLY"] = "1"
     return base
