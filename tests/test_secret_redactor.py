@@ -139,5 +139,19 @@ MIIEowIBAAKCAQEA0Y2X9w8s7d6f5g4h3j2k1l0m9n8b7v6c5x4z3a2s1d0f
         is_bad, _ = SecretRedactor.check_secret_fallback(code_live_stripe, file_path="tests/test_crypto.py")
         self.assertTrue(is_bad)
 
+    def test_registry_hub_and_webhook_credentials_are_redacted(self):
+        samples = [
+            "npm_" + "a" * 36,
+            "hf_" + "b" * 40,
+            "SG." + "c" * 22 + "." + "d" * 43,
+            "https://hooks.slack.com/services/T12345678/B12345678/" + "e" * 24,
+            "https://discord.com/api/webhooks/1234567890/" + "f" * 40,
+        ]
+        for raw in samples:
+            text, count, _kinds = SecretRedactor.redact_text(f"token = '{raw}'")
+            self.assertGreaterEqual(count, 1, raw)
+            self.assertNotIn(raw, text)
+
+
 if __name__ == "__main__":
     unittest.main()

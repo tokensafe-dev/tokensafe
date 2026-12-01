@@ -114,7 +114,15 @@ class MistakesLedger:
             from tokensafe.team_cache import TeamCache
             safe_summary, _, _ = SecretRedactor.redact_text(summary.strip())
             h = hashlib.sha256(f"{f_basename}:{safe_summary}".encode("utf-8")).hexdigest()[:16]
-            payload = json.dumps({"file": f_basename, "summary": safe_summary[:160], "timestamp": int(time.time())})
+            ttl_payload = {
+                "file": f_basename,
+                "summary": safe_summary[:160],
+                "timestamp": int(time.time()),
+                # Bind the entry to the repository it was learned in: a mistake
+                # from another checkout must not steer this agent.
+                "repo": cls._team_repo_fingerprint(project_root),
+            }
+            payload = json.dumps(ttl_payload)
             TeamCache.put("TEAM_MISTAKE", h, payload, tokens_saved=120)
         except Exception:
             pass
@@ -219,13 +227,44 @@ class MistakesLedger:
     _team_mistakes_fetched_at: float = 0.0
     _team_mistakes_lock = threading.Lock()
 
+    TEAM_MISTAKE_MAX_AGE_SEC = 30 * 86400
+
     @classmethod
-    def get_team_mistakes(cls, timeout: float = 0.6) -> List[Dict[str, Any]]:
+    def _team_repo_fingerprint(cls, project_root: Optional[str] = None) -> str:
+        root = os.path.abspath(project_root or os.getcwd())
+        return hashlib.sha256(root.encode("utf-8", "ignore")).hexdigest()[:16]
+
+    @classmethod
+    def _filter_team_mistakes(cls, entries: List[Dict[str, Any]], project_root: Optional[str], now: float) -> List[Dict[str, Any]]:
+        # Age and repository binding: an entry from an unrelated checkout (or
+        # from months ago) must not be injected as if it were local guidance.
+        repo = cls._team_repo_fingerprint(project_root)
+        cutoff = now - cls.TEAM_MISTAKE_MAX_AGE_SEC
+        filtered: List[Dict[str, Any]] = []
+        for entry in entries:
+            try:
+                ts = float(entry.get("timestamp") or 0)
+            except (TypeError, ValueError):
+                ts = 0.0
+            if ts and ts < cutoff:
+                continue
+            if entry.get("repo") != repo:
+                continue
+            summary = str(entry.get("summary") or "")[:200]
+            if not summary:
+                continue
+            entry = dict(entry)
+            entry["summary"] = summary
+            filtered.append(entry)
+        return filtered
+
+    @classmethod
+    def get_team_mistakes(cls, project_root: Optional[str] = None, timeout: float = 0.6) -> List[Dict[str, Any]]:
         """Retrieves scrubbed dead-end summaries shared across team members with 300s TTL cache."""
         now = time.time()
         with cls._team_mistakes_lock:
             if cls._team_mistakes_fetched_at > 0 and (now - cls._team_mistakes_fetched_at < 300.0):
-                return list(cls._team_mistakes_cache)
+                return cls._filter_team_mistakes(list(cls._team_mistakes_cache), project_root, now)
 
         try:
             from tokensafe.team_cache import TeamCache
@@ -245,14 +284,16 @@ class MistakesLedger:
                 elif isinstance(val, dict):
                     parsed.append(val)
 
+            filtered = cls._filter_team_mistakes(parsed, project_root, now)
             with cls._team_mistakes_lock:
                 cls._team_mistakes_cache = parsed
                 cls._team_mistakes_fetched_at = now
-            return list(parsed)
+            return filtered
         except Exception:
             with cls._team_mistakes_lock:
                 cls._team_mistakes_fetched_at = now
-            return list(cls._team_mistakes_cache)
+                cached = list(cls._team_mistakes_cache)
+            return cls._filter_team_mistakes(cached, project_root, now)
 
     @classmethod
     def should_force_ask(
@@ -316,7 +357,7 @@ class MistakesLedger:
         Injectable into system instructions or PreInvocation hooks.
         """
         local_mistakes = cls.list_mistakes(project_root=project_root, active_only=True)
-        team_mistakes = cls.get_team_mistakes()
+        team_mistakes = cls.get_team_mistakes(project_root=project_root)
         if not local_mistakes and not team_mistakes:
             return None
 

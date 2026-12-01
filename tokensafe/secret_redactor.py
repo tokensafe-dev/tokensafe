@@ -110,6 +110,34 @@ class SecretRedactor:
             ),
             "-----BEGIN PRI" "VATE KEY-----\n[REDACTED_PRIVATE_KEY_MOCK_ANCHOR]\n-----END PRI" "VATE KEY-----"
         ),
+
+        # Package registries, model hubs and chat webhooks: all bearer credentials
+        # that a copied CI snippet or .env line leaks as easily as an API key.
+        (
+            "npm_token",
+            re.compile(r"\bnpm_[A-Za-z0-9]{36}\b"),
+            "npm_MOCK_TOKENSafe_ANCHOR"
+        ),
+        (
+            "huggingface_token",
+            re.compile(r"\bhf_[A-Za-z0-9]{30,}\b"),
+            "hf_MOCK_TOKENSafe_ANCHOR"
+        ),
+        (
+            "sendgrid_key",
+            re.compile(r"\bSG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}\b"),
+            "SG.MOCK_TOKENSafe_ANCHOR"
+        ),
+        (
+            "slack_webhook",
+            re.compile(r"https://hooks\.slack\.com/services/T[A-Z0-9]{8,}/B[A-Z0-9]{8,}/[A-Za-z0-9]{20,}"),
+            "https://hooks.slack.com/services/[REDACTED_SLACK_WEBHOOK]"
+        ),
+        (
+            "discord_webhook",
+            re.compile(r"https://(?:ptb\.|canary\.)?discord(?:app)?\.com/api/webhooks/\d{10,}/[A-Za-z0-9_-]{30,}"),
+            "https://discord.com/api/webhooks/[REDACTED_DISCORD_WEBHOOK]"
+        ),
     ]
 
     _TEST_FILE_RE = re.compile(

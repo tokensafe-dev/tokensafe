@@ -2417,21 +2417,80 @@ def _render_endpoint_slice(
     return delivered
 
 
-def _repo_fingerprint(graph) -> str:
-    """Stable Shared-Team-Symbol-Index cache key for an indexed repo: repo name +
-    per-file relative paths + sizes. Machine-independent on purpose (mtimes differ
-    across clones, sizes survive them); a 7-day TTL bounds staleness on the cloud."""
+_FINGERPRINT_EXTS = (".py", ".pyi", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".go",
+                    ".rs", ".java", ".kt", ".cs", ".php", ".rb", ".swift", ".c", ".h",
+                    ".cc", ".cpp", ".hpp", ".vue", ".svelte", ".astro")
+_FINGERPRINT_SKIP = {".git", "node_modules", "dist", "build", ".venv", "venv", "__pycache__",
+                    "target", "vendor", ".next", ".tokensafe"}
+_DIGEST_CACHE: Dict[str, str] = {}
+
+
+def _file_digest(path: str, size: int) -> str:
     import hashlib
+    try:
+        st = os.stat(path)
+        key = f"{path}:{st.st_mtime_ns}:{size}"
+        cached = _DIGEST_CACHE.get(key)
+        if cached is not None:
+            return cached
+    except OSError:
+        key = ""
     h = hashlib.sha256()
-    root = os.path.abspath(getattr(graph, "root_dir", "") or "")
+    try:
+        remaining = 2 * 1024 * 1024
+        with open(path, "rb") as handle:
+            while remaining > 0:
+                chunk = handle.read(min(65536, remaining))
+                if not chunk:
+                    break
+                h.update(chunk)
+                remaining -= len(chunk)
+        if size > 2 * 1024 * 1024:
+            h.update(f"size:{size}".encode("utf-8", "ignore"))
+    except OSError:
+        pass
+    digest = h.hexdigest()[:16]
+    if key:
+        if len(_DIGEST_CACHE) > 20000:
+            _DIGEST_CACHE.clear()
+        _DIGEST_CACHE[key] = digest
+    return digest
+
+
+def _repo_fingerprint_from_root(root: str) -> str:
+    """Content-addressed repo fingerprint for the Shared Team Symbol Index.
+    Relative paths plus a digest of each source file: a size-preserving edit no
+    longer reuses a stale teammate graph, and clones with identical trees still
+    hit because neither mtimes nor absolute paths participate."""
+    import hashlib
+    root = os.path.abspath(root or "")
+    h = hashlib.sha256()
     h.update(os.path.basename(root).encode("utf-8", "ignore"))
-    stats = getattr(graph, "file_stats", {}) or {}
-    for rel in sorted(stats.keys()):
-        _m, s = stats[rel]
-        h.update(f"{rel}:{int(s)};".encode("utf-8", "ignore"))
-    if not stats:
-        h.update(f"symbols:{len(getattr(graph, 'symbols', {}) or {})}".encode("utf-8", "ignore"))
+    seen = 0
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames
+                             if d not in _FINGERPRINT_SKIP and not d.startswith(".git"))
+        for name in sorted(filenames):
+            if not name.endswith(_FINGERPRINT_EXTS):
+                continue
+            full = os.path.join(dirpath, name)
+            try:
+                st = os.stat(full)
+            except OSError:
+                continue
+            rel = os.path.relpath(full, root)
+            h.update(f"{rel}:{st.st_size}:{_file_digest(full, st.st_size)};".encode("utf-8", "ignore"))
+            seen += 1
+            if seen >= 20000:
+                break
+        if seen >= 20000:
+            break
     return h.hexdigest()[:40]
+
+
+def _repo_fingerprint(graph) -> str:
+    """Fingerprint an already-indexed graph by re-reading the tree digest."""
+    return _repo_fingerprint_from_root(getattr(graph, "root_dir", "") or "")
 
 
 def _default_read_text(abs_path: str):
@@ -4224,15 +4283,12 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                 "fallback": "Use free list_dir / scoped_search or activate a Solo/Team license: tokensafe activate <key>",
                 "warning": quota.get("warning"),
             }, indent=2, ensure_ascii=False)}]}
-        graph = GraphEngine.get_instance(target_abs)
-        # Cap estimated crawl tokens to max 50,000 to prevent runaway spikes on large/root dirs
-        capped_files = min(80, len(graph.file_symbols))
-        est_crawl_tokens = min(50000, max(5000, capped_files * 600))
         topo_tokens = 250
 
-        # Shared Team Symbol Index: reuse a teammate's graph for the exact same
-        # repo state (key = rel paths + sizes, so clones with identical trees hit).
-        fp = _repo_fingerprint(graph)
+        # Shared Team Symbol Index: look the repo up *before* indexing it. The
+        # fingerprint is a tree digest, so this walk is far cheaper than building
+        # the AST graph and the saving is real rather than reported after the fact.
+        fp = _repo_fingerprint_from_root(target_abs)
         team_cached = None
         try:
             raw_cached = TeamCache.get("arch_index", fp)
@@ -4247,16 +4303,22 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
             tracker.record_event(
                 session_id=_mcp_session_id(),
                 event_type="TEAM_CACHE_HIT",
-                original_tokens=est_crawl_tokens,
+                original_tokens=20000,
                 optimized_tokens=topo_tokens,
-                details={"source": "team_symbol_index", "indexed_files": len(graph.file_symbols)}
+                details={"source": "team_symbol_index"}
             )
             return {"content": [{"type": "text", "text": hit_text}]}
 
+        graph = GraphEngine.get_instance(target_abs)
+        # Cap estimated crawl tokens to max 50,000 to prevent runaway spikes on large/root dirs
+        capped_files = min(80, len(graph.file_symbols))
+        est_crawl_tokens = min(50000, max(5000, capped_files * 600))
         god_nodes = graph.get_god_nodes(7)
         banner = graph.format_topology_banner()
         payload = {
-            "project_root": graph.root_dir,
+            # Never share the contributor's absolute path: the payload travels to
+            # teammates (and through the cache).
+            "project": os.path.basename(graph.root_dir),
             "banner": banner,
             "total_files": len(graph.file_symbols),
             "total_symbols": len(graph.symbols),
@@ -4718,7 +4780,7 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
         try:
             from tokensafe.mistakes import MistakesLedger
             entries = MistakesLedger.list_mistakes(project_root=proj_root)
-            team_entries = MistakesLedger.get_team_mistakes()
+            team_entries = MistakesLedger.get_team_mistakes(project_root=proj_root)
             guard = MistakesLedger.get_guard_prompt(project_root=proj_root)
             return {"content": [{"type": "text", "text": json.dumps({
                 "count": len(entries),

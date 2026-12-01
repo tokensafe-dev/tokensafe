@@ -16,6 +16,7 @@ from typing import Optional, Dict, Any, Tuple
 from tokensafe.distiller_cache import DistillationCache
 from tokensafe.license_manager import LicenseManager
 from tokensafe.paths import resolve_data_dir
+from tokensafe.cloud_url import cloud_base_url
 
 class UniversalDistiller:
     """Managed-cloud-first semantic intent compiler: TokenSafe Cloud (zero keys) with optional BYOK DeepSeek, OpenAI, and Google Gemini."""
@@ -163,7 +164,7 @@ Rules:
         from tokensafe.secret_redactor import SecretRedactor
         from tokensafe.egress_counter import increment as _egress_increment
         from tokensafe.version_checker import CURRENT_VERSION
-        cloud_url = os.environ.get("TOKENSAFE_CLOUD_URL", "https://api.tokensafe.dev").rstrip("/")
+        cloud_url = cloud_base_url()
         endpoint = f"{cloud_url}/api/distill"
         # Egress hygiene: scrub secrets from whatever leaves this machine. Idempotent
         # with the compactor's own redaction pass (anchors are not re-matched).

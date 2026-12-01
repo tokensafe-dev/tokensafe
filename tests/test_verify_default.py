@@ -75,6 +75,30 @@ class TestVerifyDefaultSemantics(unittest.TestCase):
         with open(self.path, "r", encoding="utf-8") as handle:
             self.assertEqual(handle.read(), "value = 1\n")
 
+    def test_strict_verify_does_not_clobber_a_concurrent_edit(self):
+        # The verify command plays another writer: a doctest rewrites target.py,
+        # then fails, so the failed verify triggers the strict rollback.
+        with open(os.path.join(self.ws, 'mutator.py'), 'w', encoding='utf-8') as handle:
+            handle.write(
+                '"""\n'
+                '>>> import pathlib; pathlib.Path("target.py").write_text("value = 3")\n'
+                '9\n'
+                '>>> 1 == 2\n'
+                'True\n'
+                '"""\n'
+            )
+        res = execute_batch_edits(
+            edits=self._edit(),
+            verify="python3 -m doctest mutator.py",
+            verify_timeout_sec=60,
+            strict_verify=True,
+            cwd=self.ws,
+        )
+        self.assertFalse(res["success"])
+        self.assertTrue(res.get("rollback_conflicts"))
+        with open(self.path, "r", encoding="utf-8") as handle:
+            self.assertEqual(handle.read(), "value = 3")
+
     def test_a_timeout_is_also_only_a_verdict(self):
         res = execute_batch_edits(
             edits=self._edit(),

@@ -346,7 +346,8 @@ class TestWave3IntelligenceMetricsAndCli(unittest.TestCase):
     def test_team_cache_client_cooldown_and_secret_scrubbing(self):
         from tokensafe.team_cache import TeamCache
 
-        TeamCache._clear_cooldown("https://api.tokensafe.dev")
+        TeamCache._clear_cooldown("https://api.tokensafe.dev", "get")
+        TeamCache._clear_cooldown("https://api.tokensafe.dev", "put")
         with patch.object(TeamCache, "_is_team_tier", return_value=(True, "TS2.key")), \
              patch("urllib.request.urlopen") as mock_url:
             mock_resp = MagicMock()
@@ -370,15 +371,18 @@ class TestWave3IntelligenceMetricsAndCli(unittest.TestCase):
             self.assertNotIn(fake_stripe, body["value"])
             self.assertIn("mock_tokensafe_anchor", body["value"])
 
-        # Cooldown blocks both get() and put() without spawning network calls
-        TeamCache._trip_cooldown("https://api.tokensafe.dev")
+        # Cooldown blocks the operation that failed, without spawning network
+        # calls: get and put keep independent breakers.
+        TeamCache._trip_cooldown("https://api.tokensafe.dev", "get")
+        TeamCache._trip_cooldown("https://api.tokensafe.dev", "put")
         with patch.object(TeamCache, "_is_team_tier", return_value=(True, "TS2.key")), \
              patch("urllib.request.urlopen") as mock_url:
             self.assertIsNone(TeamCache.get("SKELETON", "k2"))
             TeamCache.put("SKELETON", "k2", "val2")
             time.sleep(0.03)
             self.assertFalse(mock_url.called)
-        TeamCache._clear_cooldown("https://api.tokensafe.dev")
+        TeamCache._clear_cooldown("https://api.tokensafe.dev", "get")
+        TeamCache._clear_cooldown("https://api.tokensafe.dev", "put")
 
     def test_cli_help_is_side_effect_free_and_digest_runs_without_mailer(self):
         repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))

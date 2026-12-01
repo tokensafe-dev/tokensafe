@@ -16,12 +16,14 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Optional, Dict, Any, Tuple, List, Sequence
 from tokensafe.license_manager import LicenseManager
 from tokensafe.ssl_context import shared_ssl_context
+from tokensafe.cloud_url import cloud_base_url
 
 class TeamCache:
     """Distributed cross-developer cache client for TokenSafe Team tier."""
 
     DEFAULT_TIMEOUT = float(os.environ.get("TOKENSAFE_CACHE_TIMEOUT", "1.2"))  # Fast 1.2s timeout to prevent blocking agent turns
     FAILURE_COOLDOWN_SECONDS = 120.0
+    PUT_COOLDOWN_SECONDS = 30.0
     _cooldown_until: float = 0.0
     _cooldowns: Dict[str, float] = {}
     _cooldown_lock = threading.Lock()
@@ -36,31 +38,35 @@ class TeamCache:
     })
 
     @classmethod
-    def _is_in_cooldown(cls, cloud_url: Optional[str] = None) -> bool:
+    def _cooldown_key(cls, op: str, cloud_url: Optional[str] = None) -> str:
+        return f"{op}:{cloud_url or cls._get_cloud_url()}"
+
+    @classmethod
+    def _is_in_cooldown(cls, cloud_url: Optional[str] = None, op: str = "get") -> bool:
         now = time.monotonic()
-        url = cloud_url or cls._get_cloud_url()
         with cls._cooldown_lock:
             if cls._cooldown_until > now:
                 return True
-            return cls._cooldowns.get(url, 0.0) > now
+            return cls._cooldowns.get(cls._cooldown_key(op, cloud_url), 0.0) > now
 
     @classmethod
-    def _trip_cooldown(cls, cloud_url: Optional[str] = None) -> None:
-        url = cloud_url or cls._get_cloud_url()
-        until = time.monotonic() + cls.FAILURE_COOLDOWN_SECONDS
+    def _trip_cooldown(cls, cloud_url: Optional[str] = None, op: str = "get") -> None:
+        # One failed background put must not silence reads (and vice versa): the
+        # circuit breaker is per operation, not per host.
+        seconds = cls.FAILURE_COOLDOWN_SECONDS if op == "get" else cls.PUT_COOLDOWN_SECONDS
+        until = time.monotonic() + seconds
         with cls._cooldown_lock:
-            cls._cooldowns[url] = until
+            cls._cooldowns[cls._cooldown_key(op, cloud_url)] = until
 
     @classmethod
-    def _clear_cooldown(cls, cloud_url: Optional[str] = None) -> None:
-        url = cloud_url or cls._get_cloud_url()
+    def _clear_cooldown(cls, cloud_url: Optional[str] = None, op: str = "get") -> None:
         with cls._cooldown_lock:
             cls._cooldown_until = 0.0
-            cls._cooldowns.pop(url, None)
+            cls._cooldowns.pop(cls._cooldown_key(op, cloud_url), None)
 
     @classmethod
     def _get_cloud_url(cls) -> str:
-        return os.environ.get("TOKENSAFE_CLOUD_URL", "https://api.tokensafe.dev").rstrip("/")
+        return cloud_base_url()
 
     @classmethod
     def _is_team_tier(cls) -> Tuple[bool, str]:
@@ -126,7 +132,7 @@ class TeamCache:
         try:
             with urllib.request.urlopen(req, timeout=eff_timeout, context=shared_ssl_context()) as resp:
                 if resp.status == 200:
-                    data = json.loads(resp.read().decode("utf-8"))
+                    data = json.loads(resp.read(1_048_576).decode("utf-8"))
                     val = data.get("value") or data.get("cached_value")
                     cls._clear_cooldown(cloud_url)
                     if data.get("hit") and val:
@@ -204,7 +210,7 @@ class TeamCache:
         Runs in a detached daemon thread so developer workflows never wait on network I/O.
         """
         cloud_url = cls._get_cloud_url()
-        if cls._is_in_cooldown(cloud_url):
+        if cls._is_in_cooldown(cloud_url, "put"):
             return
         if not lic_key:
             is_team, resolved_key = cls._is_team_tier()
@@ -218,8 +224,9 @@ class TeamCache:
         if norm_type not in cls.ALLOWED_CACHE_TYPES:
             return
 
-        # Hard bounded payload (256 KB)
-        if len(value) > 262_144:
+        # Hard bounded payload (256 KiB of UTF-8, not 256k characters: the server
+        # counts bytes and a non-ASCII value used to pass here and 413 there).
+        if len(value.encode("utf-8", "ignore")) > 262_144:
             return
 
         # Fail closed: an entry the scrubber could not inspect must never leave
@@ -256,12 +263,12 @@ class TeamCache:
             )
             try:
                 with urllib.request.urlopen(req, timeout=1.5, context=shared_ssl_context()):
-                    cls._clear_cooldown(cloud_url)
+                    cls._clear_cooldown(cloud_url, "put")
             except urllib.error.HTTPError as he:
                 if he.code in (401, 403) or he.code >= 500:
-                    cls._trip_cooldown(cloud_url)
+                    cls._trip_cooldown(cloud_url, "put")
             except Exception:
-                cls._trip_cooldown(cloud_url)
+                cls._trip_cooldown(cloud_url, "put")
 
         t = threading.Thread(target=_worker, daemon=True)
         t.start()
@@ -302,7 +309,7 @@ class TeamCache:
         try:
             with urllib.request.urlopen(req, timeout=eff_timeout, context=shared_ssl_context()) as resp:
                 if resp.status == 200:
-                    data = json.loads(resp.read().decode("utf-8"))
+                    data = json.loads(resp.read(1_048_576).decode("utf-8"))
                     cls._clear_cooldown(cloud_url)
                     return data.get("entries") or []
         except urllib.error.HTTPError as he:

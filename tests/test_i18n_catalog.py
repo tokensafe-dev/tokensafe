@@ -271,6 +271,24 @@ class TestApply(CatalogRepoMixin, unittest.TestCase):
         parsed = catalog_mod.load_locale(self.messages, "ru")
         self.assertEqual(parsed.entries["landing.hero.title1"].value, "Новая строка")
 
+    def test_refuses_a_locale_that_escapes_the_messages_dir(self):
+        for locale in ("../outside", "..", "ru/../../x", ".hidden"):
+            with self.assertRaises(ValueError):
+                catalog_mod.load_locale(self.messages, locale)
+
+    def test_skips_a_catalog_symlinked_outside_the_locale_dir(self):
+        import tempfile
+        outside = tempfile.mkdtemp()
+        self.addCleanup(lambda: __import__('shutil').rmtree(outside, ignore_errors=True))
+        with open(os.path.join(outside, 'evil.ts'), 'w', encoding='utf-8') as handle:
+            handle.write("export default { evil: 'from outside' }\n")
+        link = os.path.join(self.messages, 'ru', 'zz-evil.ts')
+        os.symlink(os.path.join(outside, 'evil.ts'), link)
+        self.addCleanup(lambda: os.path.exists(link) and os.unlink(link))
+        catalog_mod.clear_cache()
+        parsed = catalog_mod.load_locale(self.messages, 'ru')
+        self.assertNotIn('evil', parsed.entries)
+
     def test_switches_quote_when_value_holds_an_apostrophe(self):
         result = catalog_mod.apply(self.messages, "ru", {"landing.hero.title2": "C'est fait."})
         self.assertEqual(result["refused"], {})

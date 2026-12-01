@@ -3406,6 +3406,20 @@ class GraphEngine:
         return graph
 
     @classmethod
+    def invalidate(cls, root_dir: str = ".") -> None:
+        """Mark the warm graph dirty after this process wrote source files.
+
+        The (mtime, size) incremental scan already notices the change, but only
+        after TOKENSAFE_GRAPH_TTL; an edit must be visible to the next
+        observe/scoped_search call, not up to a minute later.
+        """
+        root_abs = os.path.abspath(root_dir)
+        with cls._instances_lock:
+            graph = cls._instances.get(root_abs)
+        if graph is not None:
+            graph.last_scanned = 0.0
+
+    @classmethod
     def get_cached(cls, root_dir: str = ".") -> Optional[CodeGraph]:
         """Warm instance or the on-disk index — never starts a repository crawl.
 
