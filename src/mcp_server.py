@@ -918,6 +918,10 @@ TOOLS = [{'name': 'smart_read_file',
                                  'diff_since': {'type': 'string',
                                                 'description': 'ISO timestamp, ns mtime, or sha256 version from a '
                                                                'previous read; a changed file returns only the hunks'},
+                                 'include_image': {'type': 'boolean',
+                                                   'description': 'For image paths: attach a downscaled preview'},
+                                 'max_edge': {'type': 'integer',
+                                              'description': 'Image preview max edge (256-1024, default 1024)'},
                                  'targets': {'type': 'array',
                                              'maxItems': 8,
                                              'items': {'type': 'object',
@@ -1099,8 +1103,8 @@ TOOLS = [{'name': 'smart_read_file',
                                                                   'also accepted as path'}}}},
  {'name': 'run_helper',
   'annotations': {'readOnlyHint': False},
-  'description': "Utilities: 'sanitize','guard','diff','deps','web','expand','image','compress','dict','bundle-probe' "
-                 "(live entry + hashed chunks + expect/reject table).",
+  'description': "Utilities: 'sanitize','guard','diff','deps','web','expand','image','compress','dict','bundle-probe',"
+                 "'compute' (restricted Python over repo files; inputs stay out of context).",
   'inputSchema': {'type': 'object',
                   'properties': {'action': {'type': 'string',
                                             'enum': ['sanitize',
@@ -1112,9 +1116,17 @@ TOOLS = [{'name': 'smart_read_file',
                                                      'image',
                                                      'compress',
                                                      'dict',
-                                                     'bundle-probe']},
+                                                     'bundle-probe',
+                                                     'compute']},
                                  'command': {'type': 'string'},
                                  'code': {'type': 'string'},
+                                 'program': {'type': 'string',
+                                             'description': 'compute: restricted Python source; set RESULT'},
+                                 'paths': {'type': 'array',
+                                           'items': {'type': 'string'},
+                                           'description': 'compute: repo-relative globs/files (max 200)'},
+                                 'max_result_bytes': {'type': 'integer',
+                                                      'description': 'compute: JSON result cap (default 64 KiB)'},
                                  'file_path': {'type': 'string'},
                                  'diff': {'type': 'string'},
                                  'package_name': {'type': 'string'},
@@ -1134,7 +1146,7 @@ TOOLS = [{'name': 'smart_read_file',
                                             'items': {'type': 'string'},
                                             'description': 'bundle-probe: explicit chunk URLs (default: auto-discover from the entry)'},
                                  'timeout_ms': {'type': 'integer',
-                                                'description': 'bundle-probe: total budget (default 6000, max 15000)'}}}}]
+                                                'description': 'bundle-probe/compute: total budget (default 6000/5000, max 15000)'}}}}]
 
 
 def _tighten_apply_edits_schema() -> None:
@@ -2330,6 +2342,127 @@ def _ingress_action(args: dict) -> dict:
     return {"content": [{"type": "text", "text": json.dumps(payload, indent=2, ensure_ascii=False)}]}
 
 
+def _run_compute_action(args: dict) -> dict:
+    """`run_helper(compute)` — restricted compute over repo files."""
+    from src.repo_compute import run as _run_compute
+
+    root = str(
+        args.get("root")
+        or args.get("cwd")
+        or args.get("project_path")
+        or _workspace_root()
+        or os.getcwd()
+    )
+    program = str(args.get("program") or args.get("code") or "")
+    paths = args.get("paths") or args.get("path") or []
+    result = _run_compute(
+        program,
+        paths,
+        root=root,
+        timeout_ms=args.get("timeout_ms") or 5000,
+        max_result_bytes=args.get("max_result_bytes") or 65536,
+    )
+    try:
+        tracker = _get_safe_tracker()
+        input_bytes = int(result.get("input_bytes") or 0)
+        result_bytes = int(result.get("result_bytes") or 0)
+        tracker.record_event(
+            session_id=_mcp_session_id(),
+            event_type="REPO_COMPUTE",
+            original_tokens=max(0, input_bytes // 4),
+            optimized_tokens=max(0, result_bytes // 4),
+            details={
+                "files": int(result.get("files_read") or 0),
+                "error": result.get("error") or "",
+                "elapsed_ms": int(result.get("elapsed_ms") or 0),
+            },
+        )
+    except Exception:
+        pass
+    return {"content": [{"type": "text", "text": json.dumps(result, indent=2, ensure_ascii=False)}]}
+
+
+_IMAGE_MIME = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".bmp": "image/bmp",
+    ".gif": "image/gif",
+}
+_MAX_IMAGE_BASE64_BYTES = 512 * 1024
+
+
+def _render_image_peek(path: str, args: dict, tracker=None) -> dict:
+    """Return a text metadata block plus a downscaled MCP image block."""
+    import base64
+
+    from src.image_downscale import ImageDownscaler
+
+    try:
+        max_edge = int(args.get("max_edge") or 1024)
+    except (TypeError, ValueError):
+        max_edge = 1024
+    max_edge = max(256, min(max_edge, 1024))
+    meta = ImageDownscaler.optimize(path, max_edge=max_edge)
+    if not meta.get("success"):
+        return _fallback_error("smart_read_file", str(meta.get("error") or "image optimization failed"))
+    optimized = str(meta.get("optimized_path") or path)
+    dims = meta.get("dimensions") or meta.get("new_dimensions") or (0, 0)
+    width, height = (int(dims[0]), int(dims[1])) if isinstance(dims, (list, tuple)) and len(dims) >= 2 else (0, 0)
+    tokens = int(meta.get("estimated_tokens") or meta.get("new_tokens") or 0)
+    blob = b""
+    for edge in (max_edge, 768, 512):
+        candidate_meta = meta if edge == max_edge else ImageDownscaler.optimize(path, max_edge=edge)
+        candidate = str(candidate_meta.get("optimized_path") or path)
+        try:
+            with open(candidate, "rb") as fh:
+                blob = fh.read()
+        except OSError:
+            blob = b""
+        if blob and len(base64.b64encode(blob)) <= _MAX_IMAGE_BASE64_BYTES:
+            optimized = candidate
+            if edge != max_edge:
+                dims = candidate_meta.get("dimensions") or candidate_meta.get("new_dimensions") or dims
+                tokens = int(candidate_meta.get("estimated_tokens") or candidate_meta.get("new_tokens") or tokens)
+            break
+    if not blob:
+        return _fallback_error("smart_read_file", "image could not be read")
+    ext = os.path.splitext(optimized)[1].lower() or os.path.splitext(path)[1].lower()
+    mime = _IMAGE_MIME.get(ext, "application/octet-stream")
+    text = (
+        f"// [TS image] {os.path.basename(path)} "
+        f"({width}x{height}, {mime}, {len(blob):,} bytes, ~{tokens} vision tokens)"
+    )
+    encoded = base64.b64encode(blob).decode("ascii")
+    if len(encoded) <= _MAX_IMAGE_BASE64_BYTES:
+        payload = {
+            "content": [
+                {"type": "text", "text": text},
+                {"type": "image", "data": encoded, "mimeType": mime},
+            ]
+        }
+    else:
+        payload = {
+            "content": [{
+                "type": "text",
+                "text": f"{text}\nPreview omitted: encoded image exceeds 512 KiB.",
+            }]
+        }
+    try:
+        if tracker is not None:
+            tracker.record_event(
+                session_id=_mcp_session_id(),
+                event_type="IMAGE_PEEK",
+                original_tokens=tokens,
+                optimized_tokens=tokens,
+                details={"file": os.path.basename(path), "bytes": len(blob), "mime": mime},
+            )
+    except Exception:
+        pass
+    return payload
+
+
 def handle_tool_call(name: str, args: dict) -> dict:
     if args is None or not isinstance(args, dict):
         args = {}
@@ -2672,6 +2805,8 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
         name = mapped
     elif name == "run_helper":
         action = str(args.get("action") or "").strip().lower()
+        if action == "compute":
+            return _run_compute_action(args)
         if action not in _HELPER_ACTIONS:
             return _fallback_error("run_helper", f"unknown action '{action}'")
         name = _HELPER_ACTIONS[action]
@@ -2872,6 +3007,16 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                             optimized_tokens=0,
                             details={"file": rel, **diff_stats},
                         )
+
+        from src.image_downscale import IMAGE_EXTENSIONS as _IMAGE_EXTENSIONS
+
+        if os.path.splitext(path)[1].lower() in _IMAGE_EXTENSIONS:
+            if not args.get("include_image"):
+                return _fallback_error(
+                    "smart_read_file",
+                    f"'{os.path.basename(path)}' is an image; pass include_image=true to attach a downscaled preview",
+                )
+            return _render_image_peek(path, args, tracker)
 
         if _is_binary_file(path):
             return _fallback_error("smart_read_file", f"'{os.path.basename(path)}' appears to be a binary file")
@@ -4803,6 +4948,10 @@ def _redact_result_secrets(result):
                 total += n
             return red
         if isinstance(node, dict):
+            # Image payloads are base64: a regex pass can corrupt them by
+            # accident, and they never carry textual secrets.
+            if node.get("type") == "image":
+                return node
             return {k: _walk(v) for k, v in node.items()}
         if isinstance(node, list):
             return [_walk(v) for v in node]
