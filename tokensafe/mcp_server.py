@@ -125,6 +125,46 @@ def _save_delivered_snapshot() -> None:
         pass
 
 
+def _read_cache_key(path: str) -> str:
+    """The one key every read cache uses for a file: the absolute path read.
+
+    The delivered map, the firewall cache and the diff baseline must agree on
+    it, and it must name the file that was actually read. Keying by a path
+    rebuilt from the session root (or by the caller's relative path) made a
+    read of `app.py` in worktree B count as delivered for `app.py` in worktree
+    A, which then answered with a pointer to content it never showed. Symlinks
+    stay as spelled, matching resolve_input_path's logical-path contract.
+    """
+    raw = str(path or "")
+    return os.path.abspath(raw) if raw else ""
+
+
+def _resolve_read_cache_path(path: str, root: Any = None) -> str:
+    """Resolves a smart_read_file `path` exactly as the read itself did.
+
+    The read resolves against the call's `root` (else the session root), so
+    the post-read cache bookkeeping must too; returns "" when it cannot tell
+    which file was read, so nothing is recorded under a guessed key.
+    """
+    raw = str(path or "").strip()
+    if not raw:
+        return ""
+    if os.path.isabs(raw):
+        return _read_cache_key(raw)
+    try:
+        resolved, _meta_info, err = resolve_input_path(
+            raw,
+            base=root or _workspace_root(),
+            mode="read",
+            must_exist=True,
+        )
+    except Exception:
+        return ""
+    if err or not resolved:
+        return ""
+    return _read_cache_key(resolved)
+
+
 def _remember_delivered(abs_path: str, symbol: str, dep_mode: str, content_hash: str) -> None:
     """Records that this session received these exact bytes (and persists it)."""
     if not content_hash:
@@ -913,8 +953,8 @@ TOOLS = [{'name': 'smart_read_file',
                                  'include_deps': {'type': 'boolean'},
                                  'force_full': {'type': 'boolean'},
                                  'if_modified_since': {'type': 'string',
-                                                       'description': 'ISO timestamp or nanosecond mtime from a previous '
-                                                                      'response; an unchanged file returns a one-line stub'},
+                                                       'description': 'ISO timestamp, nanosecond mtime or version from a '
+                                                                      'previous response; an unchanged file returns a one-line stub'},
                                  'diff_since': {'type': 'string',
                                                 'description': 'ISO timestamp, ns mtime, or sha256 version from a '
                                                                'previous read; a changed file returns only the hunks'},
@@ -2291,7 +2331,7 @@ def _observe_seed_read_cache(res, level, target, path_arg, workspace_dir) -> Non
     rel = str(file_info.get("path") or "").strip()
     if rel:
         candidates.append(rel if os.path.isabs(rel) else os.path.join(ws, rel))
-    abs_path = next((os.path.abspath(c) for c in candidates if c and os.path.isfile(c)), None)
+    abs_path = next((_read_cache_key(c) for c in candidates if c and os.path.isfile(c)), None)
     if not abs_path:
         return
     content, _orig_t, _skel_t, source = _default_read_text(abs_path)
@@ -2569,17 +2609,17 @@ def handle_tool_call(name: str, args: dict) -> dict:
                 or "// Quota exceeded" in text_out
                 or ("monthly limit (" in text_out and "optimizations paused" in text_out)
             )
-            if text_out and path and not is_ranged and not is_quota_truncated:
+            # Same resolution as the read (the call's `root` first): rebuilding the
+            # path from the session root recorded worktree B's content under
+            # worktree A's file and later served it there as a pointer hit.
+            abs_path = _resolve_read_cache_path(path, args.get("root")) if path else ""
+            if text_out and abs_path and not is_ranged and not is_quota_truncated:
                 active_ws = _workspace_root()
-                if not os.path.isabs(path) and active_ws and os.path.exists(os.path.join(active_ws, path)):
-                    abs_path = os.path.abspath(os.path.join(active_ws, path))
-                else:
-                    abs_path = os.path.abspath(path)
                 cur_hash = AgentFirewall._file_content_hash(abs_path)
                 # `// [TS: unchanged]` and `// [TS diff ...]` are delta views, not
                 # the file body: recording them as delivered content poisons both
                 # the pointer cache and the diff baseline.
-                is_ts_payload = text_out.startswith("// [TS:")
+                is_ts_payload = text_out.startswith(("// [TS:", "// [TS diff"))
                 if not is_ts_payload:
                     _remember_delivered(abs_path, symbol, eff_dep_mode, cur_hash)
                     # Never overwrite cached skeleton with a firewall header or pointer hit
@@ -2683,32 +2723,74 @@ _HELPER_ACTIONS = {
 }
 
 
-def _parse_if_modified_since(value: Any) -> Optional[int]:
-    """Read an ISO timestamp or a nanosecond mtime; None when unparseable."""
+def _parse_if_modified_since(value: Any) -> Optional[tuple]:
+    """Parse a read version stamp into ``(mtime_ns, unit_ns, size_or_None)``.
+
+    Accepted forms (None when unparseable):
+    - ``<mtime_ns>:<size>``: the exact version token the read stubs hand out;
+    - a bare integer: nanoseconds (~1.7e18), milliseconds (~1.7e12) or
+      seconds (~1.7e9) — ``unit_ns`` is that precision;
+    - an ISO timestamp: second precision without a fraction, otherwise the
+      precision of its fraction digits (at most microseconds).
+
+    ``unit_ns`` is what makes the comparison honest: a stamp only knows the
+    mtime to its own precision, so equality is checked at that precision.
+    """
     if value is None:
         return None
     raw = str(value).strip()
     if not raw:
         return None
     try:
+        token = re.fullmatch(r"(?:version[=:\s]\s*)?(\d+):(\d+)", raw, re.IGNORECASE)
+        if token:
+            return (int(token.group(1)), 1, int(token.group(2)))
         if raw.isdigit():
             number = int(raw)
             # Heuristic: seconds are ~1.7e9, milliseconds ~1.7e12, ns ~1.7e18.
             if number > 10**15:
-                return number
+                return (number, 1, None)
             if number > 10**11:
-                return number * 1_000_000
-            return number * 1_000_000_000
+                return (number * 1_000_000, 1_000_000, None)
+            return (number * 1_000_000_000, 1_000_000_000, None)
         from datetime import datetime
 
-        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-        return int(parsed.timestamp() * 1_000_000_000)
+        iso = raw.replace("Z", "+00:00")
+        parsed = datetime.fromisoformat(iso)
+        fraction = re.search(r"[T ]\d{2}:\d{2}:\d{2}[.,](\d+)", iso)
+        digits = min(len(fraction.group(1)), 6) if fraction else 0
+        unit = 10 ** (9 - digits)
+        # Integer arithmetic: float timestamp() * 1e9 is off by hundreds of ns.
+        whole = int(parsed.replace(microsecond=0).timestamp())
+        ns = whole * 1_000_000_000 + parsed.microsecond * 1_000
+        return (ns, unit, None)
     except Exception:
         return None
 
 
+def _stamp_matches(st: os.stat_result, stamp: Optional[tuple]) -> bool:
+    """True only when the file's mtime EQUALS the stamp, at the stamp's precision.
+
+    "Not newer" is not "unchanged": `git checkout`, a backup restore or `cp -p`
+    moves the mtime backwards while the bytes differ. A stamp carrying a size
+    must match the size too.
+    """
+    if not stamp:
+        return False
+    since_ns, unit, size = stamp
+    unit = max(1, int(unit or 1))
+    if st.st_mtime_ns // unit != int(since_ns) // unit:
+        return False
+    return size is None or int(size) == st.st_size
+
+
+def _version_token(st: os.stat_result) -> str:
+    """The exact version a later `if_modified_since`/`diff_since` can pass back."""
+    return f"{st.st_mtime_ns}:{st.st_size}"
+
+
 def _parse_diff_since(value: Any) -> Optional[tuple]:
-    """Parse `diff_since` into ('time', ns) or ('hash', hex)."""
+    """Parse `diff_since` into ('time', stamp) or ('hash', hex)."""
     if value is None:
         return None
     raw = str(value).strip()
@@ -2719,7 +2801,7 @@ def _parse_diff_since(value: Any) -> Optional[tuple]:
         return ("hash", lower[7:])
     if lower.startswith("ver="):
         return ("hash", lower[4:])
-    if raw.isdigit():
+    if raw.isdigit() or re.fullmatch(r"\d+:\d+", raw):
         parsed = _parse_if_modified_since(raw)
         return ("time", parsed) if parsed is not None else None
     if re.fullmatch(r"[0-9a-fA-F]{8,64}", raw):
@@ -2976,22 +3058,10 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
         # of re-emitting a slice. Explicit symbol/range requests bypass this.
         ims_raw = args.get("if_modified_since")
         if ims_raw and not symbol and start_line is None and end_line is None and not force_full:
-            since_ns = _parse_if_modified_since(ims_raw)
-            raw_ims = str(ims_raw).strip()
-            # ISO timestamps without a fraction are second-precision: compare
-            # whole seconds so a 10:00:00 stamp matches mtime 10:00:00.812.
-            second_precision = (
-                ("T" in raw_ims and "." not in raw_ims)
-                or (raw_ims.isdigit() and len(raw_ims) <= 10)
-            )
-            if since_ns is not None:
-                unchanged = (
-                    st.st_mtime_ns // 1_000_000_000 <= since_ns // 1_000_000_000
-                    if second_precision
-                    else st.st_mtime_ns <= since_ns
-                )
-            else:
-                unchanged = False
+            # Equality at the stamp's own precision (an ISO stamp without a
+            # fraction matches 10:00:00.812 as 10:00:00), never "not newer": a
+            # restored file has an OLDER mtime and different bytes.
+            unchanged = _stamp_matches(st, _parse_if_modified_since(ims_raw))
             if unchanged:
                 try:
                     rel = os.path.relpath(path, active_ws) if active_ws else path
@@ -3004,7 +3074,8 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                     "content": [{
                         "type": "text",
                         "text": (
-                            f"// [TS: unchanged] {rel} (mtime {mtime_iso}, size {st.st_size:,})\n"
+                            f"// [TS: unchanged] {rel} (mtime {mtime_iso}, size {st.st_size:,}, "
+                            f"version {_version_token(st)})\n"
                             "Reuse the content returned earlier; if your context was compacted, re-call "
                             "smart_read_file without if_modified_since or with force_full=true."
                         ),
@@ -3025,16 +3096,8 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                     rel = os.path.basename(path)
                 kind, diff_value = parsed_diff
                 raw_diff = str(diff_raw).strip()
-                second_precision = (
-                    ("T" in raw_diff and "." not in raw_diff)
-                    or (raw_diff.isdigit() and len(raw_diff) <= 10)
-                )
                 if kind == "time":
-                    unchanged = (
-                        st.st_mtime_ns // 1_000_000_000 <= diff_value // 1_000_000_000
-                        if second_precision
-                        else st.st_mtime_ns <= diff_value
-                    )
+                    unchanged = _stamp_matches(st, diff_value)
                     current_hash = ""
                 else:
                     current_hash = AgentFirewall._file_content_hash(path)
@@ -3047,7 +3110,8 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                         "content": [{
                             "type": "text",
                             "text": (
-                                f"// [TS: unchanged] {rel} (mtime {mtime_iso}, size {st.st_size:,})\n"
+                                f"// [TS: unchanged] {rel} (mtime {mtime_iso}, size {st.st_size:,}, "
+                                f"version {_version_token(st)})\n"
                                 "No diff: the file matches the version you already have."
                             ),
                         }]
@@ -3288,7 +3352,7 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
             banner = _quota_banner_if_due(quota, tracker, _mcp_session_id())
             return {"content": [{"type": "text", "text": banner + (raw_chunk or "")}]}
 
-        abs_path = os.path.abspath(path)
+        abs_path = _read_cache_key(path)
         sym_clean = (symbol or "").strip()
         cache_sym = f"{sym_clean}@{eff_dep_mode}" if (sym_clean and eff_dep_mode != "signature") else sym_clean
 
@@ -4764,8 +4828,18 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
 
             if "verify" in res:
                 v = res["verify"]
-                status_sym = "✔ PASS" if v.get("passed") else "✖ FAIL"
-                lines.append(f"\nInline Verify ({v.get('command')}): {status_sym} (exit {v.get('exit_code')}, {v.get('duration_seconds', 0)}s)")
+                if v.get("passed") is None:
+                    # Not run, or ran and collected nothing: neither is a failure.
+                    detail = f"exit {v.get('exit_code')}, " if v.get("exit_code") is not None else ""
+                    lines.append(
+                        f"\nInline Verify ({v.get('command')}): ⚠ UNVERIFIED "
+                        f"({detail}{v.get('note') or 'no verdict'})"
+                    )
+                else:
+                    status_sym = "✔ PASS" if v.get("passed") else "✖ FAIL"
+                    lines.append(f"\nInline Verify ({v.get('command')}): {status_sym} (exit {v.get('exit_code')}, {v.get('duration_seconds', 0)}s)")
+                    if v.get("note"):
+                        lines.append(f"  ↳ {v['note']}")
                 if v.get("output"):
                     lines.append("```text\n" + v["output"] + "\n```")
                 elif v.get("error"):
@@ -4971,7 +5045,12 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                     q_copy["max_results"] = min(_safe_int(q_copy.get("max_results"), 3, lo=1, hi=100), 3)
                 safe_queries.append(q_copy)
 
-            res = execute_batch_search(queries=safe_queries, cwd=cwd)
+            # Keep the workers' shared deadline (plus its 1 s grace) inside the
+            # transport timeout, so they stop on their own instead of running on
+            # in a thread this call has already abandoned.
+            from tokensafe.batch_search import BATCH_DEADLINE_SECONDS
+            deadline_s = max(1.0, min(BATCH_DEADLINE_SECONDS, _tool_timeout("scoped_search", args) - 2.0))
+            res = execute_batch_search(queries=safe_queries, cwd=cwd, deadline_s=deadline_s)
             summary_md = res.get("summary_md", "")
             if rebased_from:
                 summary_md = (

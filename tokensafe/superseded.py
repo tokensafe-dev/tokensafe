@@ -23,14 +23,32 @@ _EDIT_TOOLS = {
 _PATH_KEYS = ("Path", "path", "FilePath", "file_path", "TargetFile", "notebook_path")
 
 
+def _call_base(args: Dict[str, Any]) -> str:
+    """The root a relative path in this call resolves against (`root`/`cwd`)."""
+    for key in ("root", "cwd"):
+        val = args.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
+def _abs_in(base: str, val: str) -> str:
+    # A relative path means a different file in each root: `app.py` read in
+    # worktree B is not superseded by an edit of `app.py` in worktree A.
+    if base and not os.path.isabs(val):
+        return os.path.abspath(os.path.join(base, val))
+    return os.path.abspath(val)
+
+
 def _extract_paths_from_args(args: Any) -> List[str]:
     if not isinstance(args, dict):
         return []
     found: List[str] = []
+    base = _call_base(args)
     for k in _PATH_KEYS:
         val = args.get(k)
         if isinstance(val, str) and val.strip():
-            found.append(os.path.abspath(val.strip()))
+            found.append(_abs_in(base, val.strip()))
     for list_key in ("edits", "targets"):
         items = args.get(list_key)
         if isinstance(items, list):
@@ -39,7 +57,7 @@ def _extract_paths_from_args(args: Any) -> List[str]:
                     for k in _PATH_KEYS:
                         val = item.get(k)
                         if isinstance(val, str) and val.strip():
-                            found.append(os.path.abspath(val.strip()))
+                            found.append(_abs_in(_call_base(item) or base, val.strip()))
                             break
     return list(dict.fromkeys(found))
 

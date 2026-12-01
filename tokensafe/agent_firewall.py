@@ -78,6 +78,17 @@ class AgentFirewall:
         return f"{key}#{AgentFirewall._SLICE_REVISION}" if key else ""
 
     @staticmethod
+    def _key_path(file_path: str) -> str:
+        """Cache key for a file: its absolute path, never a relative one.
+
+        Two worktrees hold the same relative path with different bytes, so the
+        caller must pass the path of the file it actually read (resolved
+        against the call's root). Symlinks are kept as spelled: the read path
+        keys on the caller's logical path (see workspace_roots.resolve_input_path).
+        """
+        return os.path.abspath(str(file_path or ""))
+
+    @staticmethod
     def _file_content_hash(file_path: str) -> str:
         """sha256 of the file's RAW bytes — streamed in 64KB chunks."""
         try:
@@ -137,11 +148,12 @@ class AgentFirewall:
         cls._ensure_table(tracker)
 
         try:
-            current_mtime = os.path.getmtime(file_path)
+            st = os.stat(file_path)
         except OSError:
             return False, None, 0
+        current_mtime = st.st_mtime
 
-        abs_path = os.path.abspath(file_path)
+        abs_path = cls._key_path(file_path)
         symbol_key = cls._cache_symbol(symbol)
         current_hash = ""
 
@@ -206,7 +218,8 @@ class AgentFirewall:
                 mtime_iso = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(current_mtime))
                 payload = (
                     f"// [TokenSafe Subagent Firewall: Pointer Hit for '{os.path.basename(abs_path)}{sym_label}' "
-                    f"(unchanged, sha256:{short_hash}, mtime={mtime_iso}) — reuse the content returned earlier in this session; "
+                    f"(unchanged, sha256:{short_hash}, mtime={mtime_iso}, version={st.st_mtime_ns}:{st.st_size}) "
+                    f"— reuse the content returned earlier in this session; "
                     f"if you are a fresh subagent or your context was compacted, re-call smart_read_file with force_full=true]\n"
                 )
                 opt_tokens = count_tokens(payload)
@@ -263,7 +276,7 @@ class AgentFirewall:
                 row = conn.execute(
                     "SELECT 1 FROM subagent_file_cache "
                     "WHERE session_id = ? AND file_path = ? LIMIT 1",
-                    (session_id, os.path.abspath(file_path)),
+                    (session_id, cls._key_path(file_path)),
                 ).fetchone()
             return row is not None
         except Exception:
@@ -293,7 +306,7 @@ class AgentFirewall:
         except OSError:
             mtime = time.time()
 
-        abs_path = os.path.abspath(file_path)
+        abs_path = cls._key_path(file_path)
         symbol_key = cls._cache_symbol(symbol)
         tokens = count_tokens(content)
         now = int(time.time())

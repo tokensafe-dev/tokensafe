@@ -463,11 +463,155 @@ def _apply_hunk_to_text(
     return new_content, None
 
 
+_PY_TEST_DIRS = ("tests", "test")
+
+
+def _is_python_test_file(rel: str) -> bool:
+    """pytest's default discovery names: test_*.py and *_test.py."""
+    name = os.path.basename(rel)
+    return name.endswith(".py") and (name.startswith("test_") or name.endswith("_test.py"))
+
+
+def _python_tests_for_source(base_dir: str, rel: str) -> List[str]:
+    """Existing test files that cover one edited Python source, repo-relative.
+
+    Conventions checked, in order: `tests/test_<name>.py` (and `test/`), the
+    same under a mirror of the source's directories (`tests/pkg/test_x.py`,
+    with or without the top package), then siblings `<dir>/test_<name>.py`,
+    `<dir>/<name>_test.py` and `<dir>/tests/test_<name>.py`. A package's
+    `__init__.py` maps by the package name.
+    """
+    rel = rel.replace("\\", "/")
+    directory, name = os.path.split(rel)
+    stem = name[:-3] if name.endswith(".py") else name
+    parts = [p for p in directory.split("/") if p]
+    if stem == "__init__":
+        stem = parts[-1] if parts else ""
+    if not stem:
+        return []
+    names = (f"test_{stem}.py", f"{stem}_test.py")
+    candidates: List[str] = []
+    for test_dir in _PY_TEST_DIRS:
+        for n in names:
+            candidates.append(f"{test_dir}/{n}")
+        for i in range(len(parts)):
+            sub = "/".join(parts[i:])
+            for n in names:
+                candidates.append(f"{test_dir}/{sub}/{n}")
+    prefix = f"{directory}/" if directory else ""
+    for n in names:
+        candidates.append(f"{prefix}{n}")
+    for test_dir in _PY_TEST_DIRS:
+        candidates.append(f"{prefix}{test_dir}/test_{stem}.py")
+    found: List[str] = []
+    for cand in candidates:
+        if cand not in found and cand != rel and os.path.isfile(os.path.join(base_dir, cand)):
+            found.append(cand)
+    return found
+
+
+def _select_python_test_targets(base_dir: str, files: List[str]) -> Tuple[Optional[List[str]], str]:
+    """Which pytest file arguments verify the edited Python files.
+
+    Returns ``(targets, note)``:
+    - ``([], "")``  — run the whole suite: no Python edits (the old contract) or
+      an edited `conftest.py`, which changes every test under it;
+    - ``([...], note)`` — the edited test files plus the tests mapped from the
+      edited sources; ``note`` names sources no test file maps to;
+    - ``(None, note)`` — Python sources were edited and no test maps to any of
+      them. Passing the sources themselves made pytest collect nothing (exit
+      5, reported as a failure), and an unscoped run is what the `files`
+      narrowing exists to avoid, so verify is skipped with this note.
+    """
+    py_files: List[str] = []
+    for f in files or []:
+        if not str(f).endswith(".py"):
+            continue
+        rel = os.path.relpath(os.path.abspath(os.path.join(base_dir, f)), base_dir).replace("\\", "/")
+        if not rel.startswith("..") and rel not in py_files:
+            py_files.append(rel)
+    if not py_files:
+        return [], ""
+    if any(os.path.basename(rel) == "conftest.py" for rel in py_files):
+        return [], ""
+    targets: List[str] = []
+    unmapped: List[str] = []
+    for rel in py_files:
+        if _is_python_test_file(rel):
+            mapped = [rel]
+        else:
+            mapped = _python_tests_for_source(base_dir, rel)
+        if not mapped:
+            unmapped.append(rel)
+        for t in mapped:
+            if t not in targets:
+                targets.append(t)
+    if not targets:
+        return None, (
+            "no test file maps to the edited source(s) "
+            f"({', '.join(unmapped[:5])}{', ...' if len(unmapped) > 5 else ''}); looked for "
+            "tests/test_<name>.py, <dir>/test_<name>.py and <name>_test.py. "
+            "Pass verify='<command>' to choose the tests."
+        )
+    note = ""
+    if unmapped:
+        note = f"ran mapped tests only; no test file maps to: {', '.join(unmapped[:5])}"
+    return targets, note
+
+
+def resolve_auto_verify(base_dir: str, files: Optional[List[str]] = None) -> Tuple[Optional[List[str]], str]:
+    """`verify="auto"` resolution: ``(argv, note)``; argv None means skip, note says why."""
+    argv = detect_verify_command(base_dir, files=files)
+    if argv is None:
+        skip_note = _python_verify_skip_note(base_dir, files)
+        if skip_note:
+            return None, skip_note
+        return None, (
+            "no declared test command found (go.mod / package.json scripts.test / "
+            "pytest config / a tests/ directory)"
+        )
+    note = ""
+    if _is_pytest_argv(argv):
+        _targets, note = _select_python_test_targets(base_dir, list(files or []))
+    return argv, note
+
+
+def _python_verify_skip_note(base_dir: str, files: Optional[List[str]]) -> str:
+    if not _python_project_declared(base_dir):
+        return ""
+    targets, note = _select_python_test_targets(base_dir, list(files or []))
+    return note if targets is None else ""
+
+
+def _python_project_declared(base_dir: str) -> bool:
+    for marker in ("pytest.ini", "tox.ini", "pyproject.toml", "setup.cfg", "conftest.py"):
+        if os.path.exists(os.path.join(base_dir, marker)):
+            return True
+    return os.path.isdir(os.path.join(base_dir, "tests"))
+
+
+def _is_pytest_argv(argv: Optional[List[str]]) -> bool:
+    if not argv:
+        return False
+    head = os.path.basename(str(argv[0]))
+    if head in ("pytest", "py.test"):
+        return True
+    return "-m" in argv[:3] and argv[argv.index("-m") + 1:argv.index("-m") + 2] == ["pytest"]
+
+
+def _is_unittest_argv(argv: Optional[List[str]]) -> bool:
+    if not argv or "-m" not in argv[:3]:
+        return False
+    idx = argv.index("-m")
+    return argv[idx + 1:idx + 2] == ["unittest"]
+
+
 def detect_verify_command(base_dir: str, files: Optional[List[str]] = None) -> Optional[List[str]]:
     """The project's own test command, for `apply_edits(verify="auto")`.
 
-    Only commands the project already declares are used — never a guess about which
-    files are tests — and only runner/flag shapes that `validate_verify_command`
+    Only commands the project already declares are used (for pytest, narrowed to the
+    edited test files and the existing tests mapped from edited sources, see
+    `_select_python_test_targets`) — and only runner/flag shapes that `validate_verify_command`
     accepts, so a resolved command can never come back blocked. Returning None is a normal
     outcome: the caller then says "applied unverified" instead of inventing a verdict.
 
@@ -511,19 +655,14 @@ def detect_verify_command(base_dir: str, files: Optional[List[str]] = None) -> O
                 return ["npm", "test", "--silent"]
         except (OSError, ValueError):
             pass
-    py_files = []
-    for f in files or []:
-        if not str(f).endswith(".py"):
-            continue
-        rel = os.path.relpath(os.path.abspath(os.path.join(base_dir, f)), base_dir).replace("\\", "/")
-        if not rel.startswith(".."):
-            py_files.append(rel)
-    for marker in ("pytest.ini", "tox.ini", "pyproject.toml", "setup.cfg", "conftest.py"):
-        if has(marker):
-            return ["python3", "-m", "pytest", "-q"] + py_files
-    if os.path.isdir(os.path.join(base_dir, "tests")):
-        return ["python3", "-m", "pytest", "-q"] + py_files
-    return None
+    if not _python_project_declared(base_dir):
+        return None
+    # Tests, not the edited sources: `pytest -q pkg/module.py` collects nothing
+    # and exits 5, which used to be reported as a failed verification.
+    targets, _note = _select_python_test_targets(base_dir, list(files or []))
+    if targets is None:
+        return None
+    return ["python3", "-m", "pytest", "-q"] + targets
 
 
 def _normalize_hunk_text(value: Any) -> Any:
@@ -604,20 +743,21 @@ def execute_batch_edits(
 
     verified_argv: Optional[List[str]] = None
     auto_verify_note = ""
+    auto_run_note = ""
     if verify:
         # verify="auto" -> run the project's own declared test command. This is the
         # tool's strongest convergence lever (edit + verdict in one call) and it was
         # never used because agents had to type the command from the task text.
         if str(verify).strip().lower() == "auto":
             requested = [str(e.get("path") or "") for e in edits if isinstance(e, dict) and e.get("path")]
-            verified_argv = detect_verify_command(real_base, files=requested)
+            verified_argv, resolve_note = resolve_auto_verify(real_base, files=requested)
             if verified_argv:
-                verify = " ".join(verified_argv)
+                # shlex.join round-trips through validate_verify_command's shlex.split
+                # (a test path with a space stays one argument).
+                verify = shlex.join(verified_argv)
+                auto_run_note = resolve_note
             else:
-                auto_verify_note = (
-                    "no declared test command found (go.mod / package.json scripts.test / "
-                    "pytest config / a tests/ directory)"
-                )
+                auto_verify_note = resolve_note
                 verify = ""
         if verify:
             verified_argv, verify_err, verify_check = validate_verify_command(str(verify), base_dir=real_base)
@@ -1061,7 +1201,18 @@ def execute_batch_edits(
                 "duration_seconds": round(elapsed, 2),
                 "output": compact_out.strip() or "(no output)"
             }
-            if proc.returncode != 0:
+            if auto_run_note:
+                result["verify"]["note"] = auto_run_note
+            # Exit 5 is pytest's (and Python 3.12+ unittest's) "no tests ran":
+            # nothing was verified, which is not the same as a red suite, so the
+            # edit is reported unverified and never rolled back for it.
+            if proc.returncode == 5 and (_is_pytest_argv(verified_argv) or _is_unittest_argv(verified_argv)):
+                result["verify"]["passed"] = None
+                result["verify"]["no_tests_collected"] = True
+                result["verify"]["note"] = "; ".join(
+                    part for part in ("no tests collected (exit 5): the edit is unverified, not failed", auto_run_note) if part
+                )
+            elif proc.returncode != 0:
                 result["success"] = False
                 _rollback_after_verify_failure()
         except subprocess.TimeoutExpired:

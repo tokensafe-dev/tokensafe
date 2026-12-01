@@ -355,12 +355,41 @@ class ScopedSearch:
 
         # Identifier queries are lookups: ask the AST index before the text
         # corpus, so a graph written moments ago cannot be shadowed by an FTS
-        # generation that is a scan behind.
+        # generation that is a scan behind. The declaration leads the answer,
+        # but usages and string mentions still follow it (see _merge_symbol_text).
+        symbol_result = None
         if not regex_mode and not case_sensitive:
             symbol_result = cls._symbol_lookup(query, root_dir, scope, max_results, per_file)
-            if symbol_result is not None:
-                return symbol_result
+        if symbol_result is None:
+            return cls._text_search(
+                query, root_dir, scope, pattern, regex_mode, auto_regex,
+                case_sensitive, max_results, per_file,
+            )
+        if len(symbol_result["matches"]) >= max_results:
+            return symbol_result
+        # The declaration already answers the lookup, so the text pass gets a
+        # shorter disk budget and the whole call stays inside the MCP timeout.
+        text_result = cls._text_search(
+            query, root_dir, scope, pattern, regex_mode, auto_regex,
+            case_sensitive, max_results, per_file, timeout_seconds=2.5,
+        )
+        return cls._merge_symbol_text(symbol_result, text_result, root_dir, scope, max_results, per_file)
 
+    @classmethod
+    def _text_search(
+        cls,
+        query: str,
+        root_dir: str,
+        scope: str,
+        pattern: Any,
+        regex_mode: bool,
+        auto_regex: bool,
+        case_sensitive: bool,
+        max_results: int,
+        per_file: int,
+        timeout_seconds: float = 4.0,
+    ) -> Dict[str, Any]:
+        """Plain-text answer: the FTS trigram index first, then the bounded disk walk."""
         # Fast-path: SQLite FTS5 trigram BM25 search for plain case-insensitive queries
         if not regex_mode and not case_sensitive and len(query) >= 3 and not any(c in query for c in "*?[]{}()^$+\\|"):
             try:
@@ -407,6 +436,7 @@ class ScopedSearch:
                             "total_files": coverage_files,
                             "total_matches": len(fts_matches),
                             "overflow_matches": sum(overflow.values()),
+                            "overflow_by_file": dict(overflow),
                             "per_file_cap": per_file_cap,
                             "timed_out": False,
                             "partial": False,
@@ -442,7 +472,6 @@ class ScopedSearch:
         per_file_counts: Dict[str, int] = {}
         overflow: Dict[str, int] = {}
         start_time = time.monotonic()
-        timeout_seconds = 4.0
         max_scanned_files = 2500
         timed_out = False
         stopped_reason = "complete"
@@ -577,6 +606,7 @@ class ScopedSearch:
             "path_is_file": False,
             "total_matches": len(matches),
             "overflow_matches": sum(overflow.values()),
+            "overflow_by_file": dict(overflow),
             "per_file_cap": per_file_cap,
             "files_matched": len(hit_files),
             "scanned_files": total_scanned_files,
@@ -594,6 +624,114 @@ class ScopedSearch:
             "matches": matches,
             "markdown": markdown,
         }
+
+    @classmethod
+    def _merge_symbol_text(
+        cls,
+        symbol_result: Dict[str, Any],
+        text_result: Dict[str, Any],
+        root_dir: str,
+        scope: str,
+        max_results: int,
+        per_file: int,
+    ) -> Dict[str, Any]:
+        """Declarations first, then the remaining plain-text matches.
+
+        A found declaration used to hide every usage and string mention. Now the
+        text hits follow it: hits on a declaration line are dropped (they would
+        repeat it), and the rest share max_results and the per-file cap with
+        the declarations. Keeps `source` = graph_symbol_index for callers.
+        """
+        def _key(rel: str, line: Any) -> Tuple[str, int]:
+            path = rel if os.path.isabs(rel) else os.path.join(root_dir, rel)
+            try:
+                line_no = int(line or 0)
+            except (TypeError, ValueError):
+                line_no = 0
+            return os.path.normcase(os.path.normpath(path)), line_no
+
+        per_file_cap = cls._resolve_per_file(per_file, max_results)
+        decls = [dict(m, declaration=True) for m in symbol_result.get("matches") or []]
+        decl_lines = {_key(m["file"], m.get("line")) for m in decls}
+        counts: Dict[str, int] = {}
+        for m in decls:
+            fkey = _key(m["file"], 0)[0]
+            counts[fkey] = counts.get(fkey, 0) + 1
+
+        merged: List[Dict[str, Any]] = list(decls)
+        overflow: Dict[str, int] = dict(text_result.get("overflow_by_file") or {})
+        dropped = 0
+        for m in text_result.get("matches") or []:
+            key = _key(m.get("file", ""), m.get("line"))
+            if key in decl_lines:
+                continue
+            if len(merged) >= max_results:
+                dropped += 1
+                continue
+            seen = counts.get(key[0], 0)
+            if seen >= per_file_cap:
+                overflow[m.get("file", "")] = overflow.get(m.get("file", ""), 0) + 1
+                continue
+            counts[key[0]] = seen + 1
+            merged.append(m)
+
+        text_source = str(text_result.get("source") or "disk_scan")
+        text_cov = text_result.get("coverage") or {}
+        hit_files = {m["file"] for m in merged}
+        n_text = len(merged) - len(decls)
+        coverage = dict(symbol_result.get("coverage") or {})
+        coverage["index_only"] = text_source != "disk_scan"
+        coverage["text"] = {
+            "source": text_source,
+            "complete": bool(text_cov.get("complete")),
+            "stopped_reason": text_cov.get("stopped_reason"),
+            "scanned_files": text_result.get("scanned_files"),
+            "total_files": text_result.get("total_files"),
+        }
+
+        scanned = int(text_result.get("scanned_files") or 0)
+        total_files = text_result.get("total_files")
+        markdown = cls._render_markdown(
+            symbol_result.get("query", ""), merged, scanned,
+            bool(text_result.get("timed_out")), max_results,
+            hit_files=hit_files, scope=scope, root_dir=root_dir,
+            overflow=overflow, per_file_cap=per_file_cap,
+            total_files=total_files,
+            stopped_reason=str(text_cov.get("stopped_reason") or "complete"),
+            coverage_complete=bool(text_cov.get("complete")),
+            coverage_source="graph_symbol_index" if text_source != "disk_scan" else "graph_symbol_index+disk_scan",
+        )
+        indexed = int(coverage.get("indexed_files") or 0)
+        age = symbol_result.get("index_age_s")
+        age_note = f", index age {int(age)}s" if age is not None else ""
+        if symbol_result.get("stale"):
+            age_note += " — stale, refresh with any graph tool"
+        markdown += (
+            f"\n_{len(decls)} declaration(s) first, from the AST symbol index"
+            f"{f' ({indexed} indexed files{age_note})' if indexed else ''}; "
+            f"then {n_text} text match(es) from {text_source}._"
+        )
+
+        result = dict(symbol_result)
+        result.update({
+            "matches": merged,
+            "total_matches": len(merged),
+            "declaration_matches": len(decls),
+            "text_matches": n_text,
+            "text_source": text_source,
+            "files_matched": len(hit_files),
+            "scanned_files": scanned or symbol_result.get("scanned_files"),
+            "total_files": total_files if total_files is not None else symbol_result.get("total_files"),
+            "overflow_matches": sum(overflow.values()),
+            "overflow_by_file": overflow,
+            "per_file_cap": per_file_cap,
+            "timed_out": bool(text_result.get("timed_out")),
+            "partial": bool(text_result.get("partial")),
+            "truncated": len(merged) >= max_results or bool(dropped) or bool(text_result.get("truncated")),
+            "coverage": coverage,
+            "markdown": markdown,
+        })
+        return result
 
     @classmethod
     def _search_single_file(

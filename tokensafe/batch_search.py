@@ -18,13 +18,18 @@ uncompilable regex, and an unknown `file_type` are reported as per-query
 errors instead of silent zero-hit results.
 """
 
+import base64
+import json
 import os
 import re
+import stat
 import fnmatch
 import shutil
 import subprocess
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Dict, Any, List, Optional, Tuple
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, wait
+from typing import Dict, Any, Iterator, List, Optional, Tuple
 
 from tokensafe.scoped_search import ScopedSearch, IGNORED_DIRS, IGNORED_EXTENSIONS, CODE_EXTENSIONS
 from tokensafe.globmatch import GlobPatternError, compile_patterns, matches_any
@@ -33,6 +38,57 @@ from tokensafe.format_parsers.ansi import strip_ansi
 MAX_BATCH_QUERIES = 20
 MAX_OUTPUT_CHARS = 8000
 DEFAULT_QUERY_RESULTS = 25
+
+
+def _env_float(name: str, default: float) -> float:
+    try:
+        value = float(os.environ.get(name, "") or default)
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
+# Wall-clock budget for one whole batch. It sits below the MCP transport's 8 s
+# timeout so the workers return partial results themselves instead of being
+# abandoned (and left running) by the transport's watchdog thread.
+BATCH_DEADLINE_SECONDS = _env_float("TOKENSAFE_BATCH_SEARCH_BUDGET", 6.0)
+# Extra time the batch waits for workers that already passed the deadline to
+# notice it and hand back what they found.
+_DEADLINE_GRACE_SECONDS = 1.0
+# Pure-Python fallback caps (ripgrep has its own native limits).
+FALLBACK_MAX_FILE_BYTES = 1024 * 1024
+FALLBACK_MAX_TOTAL_BYTES = 32 * 1024 * 1024
+FALLBACK_MAX_FILES = 5000
+_BINARY_PROBE_BYTES = 8192
+
+
+class SearchBudget:
+    """Shared wall-clock deadline that every search worker checks cooperatively.
+
+    Python threads cannot be killed, so a timeout only helps when the workers
+    themselves stop: they poll `expired()` between files (and between lines of
+    a long file) and return what they have so far.
+    """
+
+    def __init__(self, seconds: float):
+        self.deadline = time.monotonic() + max(0.0, float(seconds))
+        self._cancelled = threading.Event()
+
+    def cancel(self) -> None:
+        self._cancelled.set()
+
+    def expired(self) -> bool:
+        if self._cancelled.is_set():
+            return True
+        if time.monotonic() >= self.deadline:
+            self._cancelled.set()
+            return True
+        return False
+
+    def remaining(self) -> float:
+        if self._cancelled.is_set():
+            return 0.0
+        return max(0.0, self.deadline - time.monotonic())
 
 ALLOWED_GIT_COMMANDS = {
     "status", "diff", "log", "show", "branch", "rev-parse",
@@ -118,11 +174,22 @@ def _is_git_command_safe(args_str: str) -> Tuple[bool, str, List[str]]:
     return True, "", tokens
 
 
-def _run_git_query(pattern: str, cwd: str, timeout_sec: int = 5, max_results: int = 50) -> Dict[str, Any]:
+def _run_git_query(
+    pattern: str,
+    cwd: str,
+    timeout_sec: float = 5,
+    max_results: int = 50,
+    budget: Optional[SearchBudget] = None,
+) -> Dict[str, Any]:
     """Runs a read-only git query."""
     is_safe, err_msg, tokens = _is_git_command_safe(pattern)
     if not is_safe:
         return {"error": err_msg, "matches": [], "count": 0}
+    if budget is not None:
+        if budget.expired():
+            return {"error": "batch search deadline reached before this git query ran",
+                    "matches": [], "count": 0, "partial": True, "stopped_reason": "time_budget"}
+        timeout_sec = max(0.5, min(float(timeout_sec), budget.remaining()))
 
     git_bin = shutil.which("git")
     if not git_bin:
@@ -167,9 +234,77 @@ def _run_git_query(pattern: str, cwd: str, timeout_sec: int = 5, max_results: in
             "raw": "\n".join(limited),
         }
     except subprocess.TimeoutExpired:
-        return {"error": f"git query timed out after {timeout_sec}s", "matches": [], "count": 0}
+        return {"error": f"git query timed out after {timeout_sec:.1f}s", "matches": [], "count": 0}
     except Exception as e:
         return {"error": f"git execution error: {e}", "matches": [], "count": 0}
+
+
+def _rg_json_text(field: Any) -> Optional[str]:
+    """Decodes a ripgrep JSON `{"text": ...}` / `{"bytes": base64}` value."""
+    if not isinstance(field, dict):
+        return None
+    if isinstance(field.get("text"), str):
+        return field["text"]
+    raw = field.get("bytes")
+    if isinstance(raw, str):
+        try:
+            return base64.b64decode(raw).decode("utf-8", errors="replace")
+        except Exception:
+            return None
+    return None
+
+
+def _parse_rg_json(
+    stdout: Any,
+    cwd: str,
+    scope: str = "all",
+    max_results: int = 25,
+) -> List[Dict[str, Any]]:
+    """Parses `rg --json` output into match dicts.
+
+    The JSON stream carries the path, the line number and the line text as
+    separate fields, so a colon in the matched text (`10:30:45`) or in the path
+    (`C:\\repo`, `a:b.txt`) can no longer shift the path/line/text split the
+    way the old `^(.*):(\\d+):(.*)$` text parse did. A truncated stream (rg was
+    killed at the deadline) simply ends: its incomplete last line is skipped.
+    """
+    if isinstance(stdout, bytes):
+        stdout = stdout.decode("utf-8", errors="replace")
+    scope_all = str(scope or "all").lower() in ("", "all")
+    matches: List[Dict[str, Any]] = []
+    for raw_line in (stdout or "").splitlines():
+        if len(matches) >= max_results:
+            break
+        raw_line = raw_line.strip()
+        if not raw_line:
+            continue
+        try:
+            event = json.loads(raw_line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict) or event.get("type") != "match":
+            continue
+        data = event.get("data") or {}
+        raw_file = _rg_json_text(data.get("path"))
+        if not raw_file:
+            continue
+        try:
+            l_num = int(data.get("line_number") or 0)
+        except (TypeError, ValueError):
+            l_num = 0
+        text = _rg_json_text(data.get("lines")) or ""
+        abs_file = raw_file if os.path.isabs(raw_file) else os.path.join(cwd, raw_file)
+        f_path = os.path.relpath(abs_file, cwd)
+        # ripgrep has no notion of TokenSafe scopes: apply the same matcher
+        # the Python fallback uses so results do not change with rg presence.
+        if not scope_all:
+            try:
+                if not ScopedSearch.is_match_file(f_path, f_path, str(scope).lower()):
+                    continue
+            except Exception:
+                pass
+        matches.append({"file": f_path, "line": l_num, "content": text.strip()[:180]})
+    return matches
 
 
 def _run_rg_query(
@@ -181,16 +316,32 @@ def _run_rg_query(
     file_type: Optional[str] = None,
     glob_filter: Optional[str] = None,
     max_results: int = 25,
-    scope: str = "all"
+    scope: str = "all",
+    budget: Optional[SearchBudget] = None,
+    stats: Optional[Dict[str, Any]] = None,
 ) -> Optional[List[Dict[str, Any]]]:
-    """Attempts fast search via ripgrep if available."""
+    """Attempts fast search via ripgrep if available.
+
+    Returns None when ripgrep is missing or failed, so the caller falls back to
+    the pure-Python search. A ripgrep run cut by the deadline returns the
+    matches it streamed before it was killed and reports `time_budget` in
+    `stats` instead of restarting the whole search in Python.
+    """
     rg_bin = shutil.which("rg")
     if not rg_bin:
         return None
 
-    # --with-filename is mandatory: for a single-file target ripgrep omits the
-    # path prefix, so every output line would be unparseable below (silent 0 hits).
-    cmd = [rg_bin, "--no-heading", "--with-filename", "--line-number", "--color=never", "--max-count", str(max_results)]
+    stats = stats if stats is not None else {}
+    timeout = 5.0
+    if budget is not None:
+        if budget.expired():
+            stats["stopped_reason"] = "time_budget"
+            return []
+        timeout = max(0.1, min(timeout, budget.remaining()))
+
+    # --json reports every path even for a single-file target and keeps the
+    # path, line number and text in separate fields (see _parse_rg_json).
+    cmd = [rg_bin, "--json", "--color=never", "--max-count", str(max_results)]
     if not is_regex:
         cmd.append("--fixed-strings")
     if not case_sensitive:
@@ -218,54 +369,89 @@ def _run_rg_query(
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
-            timeout=5
+            timeout=timeout,
         )
+    except subprocess.TimeoutExpired as exc:
+        stats["stopped_reason"] = "time_budget"
+        return _parse_rg_json(exc.stdout or exc.output or "", cwd, scope, max_results)
+    except Exception:
+        return None
+
+    try:
         err_text = (proc.stderr or "").strip()
         # rg exits 1 for "no matches" (not an error) and 2 for real failures.
         if proc.returncode not in (0, 1) and err_text:
             raise RuntimeError(f"ripgrep failed: {err_text.splitlines()[0]}")
-        scope_all = str(scope or "all").lower() in ("", "all")
-        matches = []
-        _rg_line_re = re.compile(r"^(.*):(\d+):(.*)$")
-        for line in proc.stdout.splitlines():
-            if not line.strip():
-                continue
-            m_line = _rg_line_re.match(line)
-            if m_line:
-                raw_file, raw_lnum, raw_txt = m_line.groups()
-                f_path = os.path.relpath(raw_file, cwd)
-                # ripgrep has no notion of TokenSafe scopes: apply the same matcher
-                # the Python fallback uses so results do not change with rg presence.
-                if not scope_all:
-                    try:
-                        from tokensafe.scoped_search import ScopedSearch
-                        if not ScopedSearch.is_match_file(f_path, f_path, str(scope).lower()):
-                            continue
-                    except Exception:
-                        pass
-                try:
-                    l_num = int(raw_lnum)
-                except ValueError:
-                    l_num = 0
-                snippet = raw_txt.strip()[:180]
-                matches.append({"file": f_path, "line": l_num, "content": snippet})
-            if len(matches) >= max_results:
-                break
+        matches = _parse_rg_json(proc.stdout, cwd, scope, max_results)
+        if len(matches) >= max_results:
+            stats["stopped_reason"] = "max_results"
         return matches
     except Exception:
         return None
 
 
-def _iter_search_files(search_root: str, cwd: str):
-    """Yields (full_path, rel_path) for an explicit file target or a directory tree."""
+def _iter_search_files(
+    search_root: str,
+    cwd: str,
+    budget: Optional[SearchBudget] = None,
+) -> Iterator[Tuple[str, str]]:
+    """Yields (full_path, rel_path) for an explicit file target or a directory tree.
+
+    Stops early once `budget` expires; callers check `budget.expired()` to tell
+    a finished walk from a cut one.
+    """
     if os.path.isfile(search_root):
         yield search_root, os.path.relpath(search_root, cwd)
         return
     for root, dirs, files in os.walk(search_root):
+        if budget is not None and budget.expired():
+            return
         dirs[:] = [d for d in dirs if d not in IGNORED_DIRS and not d.startswith(".")]
         for f in files:
+            if budget is not None and budget.expired():
+                return
             full_path = os.path.join(root, f)
             yield full_path, os.path.relpath(full_path, cwd)
+
+
+def _read_regular_file(full_path: str, limit: int) -> Optional[Tuple[bytes, bool]]:
+    """Reads at most `limit` bytes of a regular file; None for anything else.
+
+    FIFOs, sockets and devices are rejected by `stat` before any `open`: opening
+    a FIFO for reading blocks until a writer appears, and a device such as
+    /dev/zero never ends. The descriptor is opened non-blocking and re-checked
+    with `fstat`, so a path swapped for a FIFO after the `stat` still cannot hang.
+    Returns (data, cut) where `cut` says the file was longer than `limit`.
+    """
+    try:
+        if not stat.S_ISREG(os.stat(full_path).st_mode):
+            return None
+    except OSError:
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(full_path, flags)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        chunks: List[bytes] = []
+        remaining = limit + 1
+        while remaining > 0:
+            chunk = os.read(fd, min(65536, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    data = b"".join(chunks)
+    if len(data) > limit:
+        return data[:limit], True
+    return data, False
 
 
 # Approximation of ripgrep's --type map for the pure-Python fallback, so the
@@ -308,9 +494,25 @@ def _run_python_text_search(
     scope: str = "all",
     glob_filter: Optional[str] = None,
     file_type: Optional[str] = None,
-    max_results: int = 25
+    max_results: int = 25,
+    budget: Optional[SearchBudget] = None,
+    stats: Optional[Dict[str, Any]] = None,
+    max_file_bytes: int = FALLBACK_MAX_FILE_BYTES,
+    max_total_bytes: int = FALLBACK_MAX_TOTAL_BYTES,
+    max_files: int = FALLBACK_MAX_FILES,
 ) -> List[Dict[str, Any]]:
-    """Pure Python search fallback. Raises ValueError for an unusable regex or file_type."""
+    """Pure Python search fallback. Raises ValueError for an unusable regex or file_type.
+
+    Bounded like ripgrep would be: only regular files are read (never FIFOs,
+    sockets or devices), each file is read up to `max_file_bytes`, the walk
+    stops after `max_files` files or `max_total_bytes`, and the shared `budget`
+    deadline is checked between files and every few thousand lines. `stats`,
+    when given, receives scanned_files, bytes_scanned, files_cut (files longer
+    than the per-file cap) and stopped_reason (complete, max_results,
+    time_budget, file_budget or byte_budget).
+    """
+    stats = stats if stats is not None else {}
+    stats.update({"scanned_files": 0, "bytes_scanned": 0, "files_cut": 0, "stopped_reason": "complete"})
     search_root = os.path.normpath(os.path.join(cwd, path_filter)) if path_filter else cwd
     if not os.path.exists(search_root):
         return []
@@ -332,11 +534,12 @@ def _run_python_text_search(
             # Never degrade to a literal search: that silently returns bogus hits.
             raise ValueError(f"invalid regular expression: {e}")
 
-    matches = []
+    matches: List[Dict[str, Any]] = []
     target_lower = pattern if case_sensitive else pattern.lower()
     explicit_file = os.path.isfile(search_root)
+    scope_all = str(scope or "all").lower() in ("", "all")
 
-    for full_path, rel_p in _iter_search_files(search_root, cwd):
+    for full_path, rel_p in _iter_search_files(search_root, cwd, budget):
         # An explicitly named file is searched as-is: extension, scope, and glob
         # filters only make sense when walking a directory tree.
         if not explicit_file:
@@ -345,9 +548,8 @@ def _run_python_text_search(
                 continue
             # One matcher for every scope ("code", "config", extensions, globs):
             # reusing ScopedSearch keeps the fallback identical to the rg path.
-            if str(scope or "all").lower() not in ("", "all"):
+            if not scope_all:
                 try:
-                    from tokensafe.scoped_search import ScopedSearch
                     if not ScopedSearch.is_match_file(full_path, rel_p, str(scope).lower()):
                         continue
                 except Exception:
@@ -358,36 +560,67 @@ def _run_python_text_search(
             if glob_filter and not (fnmatch.fnmatch(os.path.basename(full_path), glob_filter) or fnmatch.fnmatch(rel_p, glob_filter)):
                 continue
 
-        try:
-            with open(full_path, "r", encoding="utf-8", errors="replace") as fp:
-                for line_idx, line in enumerate(fp):
-                    hit = False
-                    if regex:
-                        hit = bool(regex.search(line))
-                    elif case_sensitive:
-                        hit = pattern in line
-                    else:
-                        hit = target_lower in line.lower()
+        if stats["scanned_files"] >= max_files:
+            stats["stopped_reason"] = "file_budget"
+            break
+        if stats["bytes_scanned"] >= max_total_bytes:
+            stats["stopped_reason"] = "byte_budget"
+            break
 
-                    if hit:
-                        matches.append({
-                            "file": rel_p,
-                            "line": line_idx + 1,
-                            "content": line.strip()[:180]
-                        })
-                        if len(matches) >= max_results:
-                            return matches
-        except Exception:
+        read = _read_regular_file(full_path, min(max_file_bytes, max_total_bytes - stats["bytes_scanned"]))
+        if read is None:
+            continue
+        data, cut = read
+        stats["scanned_files"] += 1
+        stats["bytes_scanned"] += len(data)
+        if cut:
+            stats["files_cut"] += 1
+        # Skip binary files when walking a tree, as ripgrep does.
+        if not explicit_file and b"\x00" in data[:_BINARY_PROBE_BYTES]:
             continue
 
+        text = data.decode("utf-8", errors="replace")
+        # Split on "\n" only, so line numbers agree with ripgrep's.
+        lines = text.split("\n")
+        if lines and lines[-1] == "":
+            lines.pop()
+        for line_idx, line in enumerate(lines):
+            if line_idx and line_idx % 2048 == 0 and budget is not None and budget.expired():
+                stats["stopped_reason"] = "time_budget"
+                return matches
+            if regex:
+                hit = bool(regex.search(line))
+            elif case_sensitive:
+                hit = pattern in line
+            else:
+                hit = target_lower in line.lower()
+
+            if hit:
+                matches.append({
+                    "file": rel_p,
+                    "line": line_idx + 1,
+                    "content": line.strip()[:180]
+                })
+                if len(matches) >= max_results:
+                    stats["stopped_reason"] = "max_results"
+                    return matches
+
+    if stats["stopped_reason"] == "complete" and budget is not None and budget.expired():
+        stats["stopped_reason"] = "time_budget"
     return matches
 
 
-def _run_glob_search(pattern: str, cwd: str, path_filter: Optional[str] = None, max_results: int = 50) -> Tuple[List[str], int, int]:
+def _run_glob_search(
+    pattern: str,
+    cwd: str,
+    path_filter: Optional[str] = None,
+    max_results: int = 50,
+    budget: Optional[SearchBudget] = None,
+) -> Tuple[List[str], int, Optional[int]]:
     """Finds matching files by a brace-aware glob.
 
-    Returns (hits, scanned, total); the walk always completes so the caller can
-    report honest coverage even when the result list is capped.
+    Returns (hits, scanned, total); the walk completes unless the batch deadline
+    cuts it, in which case total is None so the caller reports partial coverage.
     """
     patterns = compile_patterns(pattern)
     search_root = os.path.normpath(os.path.join(cwd, path_filter)) if path_filter else cwd
@@ -400,16 +633,24 @@ def _run_glob_search(pattern: str, cwd: str, path_filter: Optional[str] = None, 
 
     results: List[str] = []
     scanned = 0
-    for full_path, rel_p in _iter_search_files(search_root, cwd):
+    for full_path, rel_p in _iter_search_files(search_root, cwd, budget):
         scanned += 1
         rel_p = rel_p.replace("\\", "/")
         if matches_any(patterns, rel_p, os.path.basename(full_path)):
             if len(results) < max_results:
                 results.append(rel_p)
+    if budget is not None and budget.expired():
+        return results, scanned, None
     return results, scanned, scanned
 
 
-def _run_fuzzy_search(pattern: str, cwd: str, path_filter: Optional[str] = None, max_results: int = 30) -> List[str]:
+def _run_fuzzy_search(
+    pattern: str,
+    cwd: str,
+    path_filter: Optional[str] = None,
+    max_results: int = 30,
+    budget: Optional[SearchBudget] = None,
+) -> List[str]:
     """Case-insensitive fuzzy match across relative file paths."""
     search_root = os.path.normpath(os.path.join(cwd, path_filter)) if path_filter else cwd
     if not os.path.exists(search_root):
@@ -417,7 +658,7 @@ def _run_fuzzy_search(pattern: str, cwd: str, path_filter: Optional[str] = None,
 
     pat_lower = pattern.lower().replace(" ", "")
     results = []
-    for _, rel_p in _iter_search_files(search_root, cwd):
+    for _, rel_p in _iter_search_files(search_root, cwd, budget):
         name_lower = rel_p.lower()
         # Subsequence match
         it = iter(name_lower)
@@ -428,8 +669,18 @@ def _run_fuzzy_search(pattern: str, cwd: str, path_filter: Optional[str] = None,
     return results
 
 
-def _execute_single_query(query_dict: Dict[str, Any], cwd: str) -> Dict[str, Any]:
-    """Executes a single search query dict."""
+def _execute_single_query(
+    query_dict: Dict[str, Any],
+    cwd: str,
+    budget: Optional[SearchBudget] = None,
+) -> Dict[str, Any]:
+    """Executes a single search query dict.
+
+    `budget` is the batch's shared deadline; without one a private budget of
+    BATCH_DEADLINE_SECONDS applies, so a direct call is bounded too.
+    """
+    if budget is None:
+        budget = SearchBudget(BATCH_DEADLINE_SECONDS)
     pattern = str(query_dict.get("pattern") or query_dict.get("query") or "").strip()
     q_type = str(query_dict.get("type") or "text").lower().strip()
     path_filter = query_dict.get("path")
@@ -458,13 +709,13 @@ def _execute_single_query(query_dict: Dict[str, Any], cwd: str) -> Dict[str, Any
 
     if q_type == "git":
         git_cwd = os.path.normpath(os.path.join(cwd, str(path_filter))) if path_filter else cwd
-        res = _run_git_query(pattern, git_cwd, max_results=max_res)
+        res = _run_git_query(pattern, git_cwd, max_results=max_res, budget=budget)
         return {"type": "git", "pattern": pattern, **res}
 
     if q_type == "glob":
         try:
             matched_paths, scanned, total = _run_glob_search(
-                pattern, cwd, path_filter=path_filter, max_results=max_res
+                pattern, cwd, path_filter=path_filter, max_results=max_res, budget=budget
             )
         except GlobPatternError as e:
             return {
@@ -473,11 +724,14 @@ def _execute_single_query(query_dict: Dict[str, Any], cwd: str) -> Dict[str, Any
                 "matches": [], "count": 0,
                 "scanned_files": 0, "total_files": None, "partial": False,
             }
+        partial = total is None
         base = {
             "type": "glob", "pattern": pattern,
             "scanned_files": scanned, "total_files": total,
-            "partial": False, "truncated": len(matched_paths) >= max_res,
+            "partial": partial, "truncated": len(matched_paths) >= max_res,
         }
+        if partial:
+            base["stopped_reason"] = "time_budget"
         if not matched_paths:
             base["note"] = "glob matched no files (braces are expanded; ** is accepted)"
         if output_mode == "count":
@@ -485,12 +739,19 @@ def _execute_single_query(query_dict: Dict[str, Any], cwd: str) -> Dict[str, Any
         return {**base, "matches": matched_paths, "count": len(matched_paths)}
 
     if q_type == "fuzzy":
-        matched_paths = _run_fuzzy_search(pattern, cwd, path_filter=path_filter, max_results=max_res)
+        matched_paths = _run_fuzzy_search(
+            pattern, cwd, path_filter=path_filter, max_results=max_res, budget=budget
+        )
+        fuzzy_extra: Dict[str, Any] = {}
+        if len(matched_paths) < max_res and budget.expired():
+            fuzzy_extra = {"partial": True, "stopped_reason": "time_budget"}
         if output_mode == "count":
-            return {"type": "fuzzy", "pattern": pattern, "count": len(matched_paths)}
-        return {"type": "fuzzy", "pattern": pattern, "matches": matched_paths, "count": len(matched_paths)}
+            return {"type": "fuzzy", "pattern": pattern, "count": len(matched_paths), **fuzzy_extra}
+        return {"type": "fuzzy", "pattern": pattern, "matches": matched_paths,
+                "count": len(matched_paths), **fuzzy_extra}
 
     is_regex = (q_type == "regex")
+    stats: Dict[str, Any] = {}
     # Try ripgrep first
     rg_matches = _run_rg_query(
         pattern=pattern,
@@ -501,39 +762,86 @@ def _execute_single_query(query_dict: Dict[str, Any], cwd: str) -> Dict[str, Any
         file_type=file_type,
         glob_filter=glob_filter,
         max_results=max_res,
-        scope=scope
+        scope=scope,
+        budget=budget,
+        stats=stats,
     )
 
     try:
-        matches = rg_matches if rg_matches is not None else _run_python_text_search(
-            pattern=pattern,
-            cwd=cwd,
-            path_filter=path_filter,
-            is_regex=is_regex,
-            case_sensitive=case_sensitive,
-            scope=scope,
-            glob_filter=glob_filter,
-            file_type=file_type,
-            max_results=max_res
-        )
+        if rg_matches is not None:
+            matches = rg_matches
+            source = "ripgrep"
+        else:
+            stats = {}
+            matches = _run_python_text_search(
+                pattern=pattern,
+                cwd=cwd,
+                path_filter=path_filter,
+                is_regex=is_regex,
+                case_sensitive=case_sensitive,
+                scope=scope,
+                glob_filter=glob_filter,
+                file_type=file_type,
+                max_results=max_res,
+                budget=budget,
+                stats=stats,
+            )
+            source = "python"
     except ValueError as e:
         return {"type": q_type, "pattern": pattern, "error": str(e), "matches": [], "count": 0}
 
+    # Caps are reported the way glob reports them: `truncated` for the result
+    # cap, `partial` (+ stopped_reason) when a budget cut the search short.
+    stopped_reason = str(stats.get("stopped_reason") or "complete")
+    meta: Dict[str, Any] = {
+        "source": source,
+        "truncated": len(matches) >= max_res,
+        "partial": stopped_reason in ("time_budget", "file_budget", "byte_budget"),
+    }
+    if stopped_reason != "complete":
+        meta["stopped_reason"] = stopped_reason
+    if source == "python":
+        meta["scanned_files"] = stats.get("scanned_files", 0)
+        if stats.get("files_cut"):
+            meta["files_cut"] = stats["files_cut"]
+
     if output_mode == "files_with_matches":
         unique_files = list(dict.fromkeys(m["file"] for m in matches if isinstance(m, dict) and "file" in m))
-        return {"type": q_type, "pattern": pattern, "matches": unique_files, "count": len(unique_files)}
+        return {"type": q_type, "pattern": pattern, "matches": unique_files, "count": len(unique_files), **meta}
     elif output_mode == "count":
-        return {"type": q_type, "pattern": pattern, "count": len(matches)}
+        return {"type": q_type, "pattern": pattern, "count": len(matches), **meta}
 
-    return {"type": q_type, "pattern": pattern, "matches": matches, "count": len(matches)}
+    return {"type": q_type, "pattern": pattern, "matches": matches, "count": len(matches), **meta}
+
+
+_STOP_LABELS = {
+    "time_budget": "deadline reached",
+    "file_budget": f"file cap ({FALLBACK_MAX_FILES} files) reached",
+    "byte_budget": f"byte cap ({FALLBACK_MAX_TOTAL_BYTES // (1024 * 1024)} MiB) reached",
+}
+
+
+def _coverage_note(res: Dict[str, Any]) -> Optional[str]:
+    """One compact line saying why a query's results may be incomplete."""
+    if not res.get("partial"):
+        return None
+    reason = _STOP_LABELS.get(str(res.get("stopped_reason") or ""), "search stopped early")
+    scanned = res.get("scanned_files")
+    scanned_txt = f" after {scanned} files" if isinstance(scanned, int) else ""
+    return f"_partial: {reason}{scanned_txt}; narrow `path` for a complete search._"
 
 
 def execute_batch_search(
     queries: List[Dict[str, Any]],
-    cwd: Optional[str] = None
+    cwd: Optional[str] = None,
+    deadline_s: Optional[float] = None,
 ) -> Dict[str, Any]:
     """
     Executes up to 20 mixed search queries concurrently and returns a consolidated report.
+
+    Every worker shares one wall-clock deadline (`deadline_s`, default
+    BATCH_DEADLINE_SECONDS) and checks it cooperatively, so the batch returns
+    partial results instead of outliving the caller's own timeout.
     """
     if not isinstance(queries, list) or not queries:
         return {
@@ -553,19 +861,42 @@ def execute_batch_search(
 
     base_dir = os.path.abspath(cwd or os.getcwd())
     results: List[Dict[str, Any]] = [{} for _ in queries]
+    budget = SearchBudget(BATCH_DEADLINE_SECONDS if deadline_s is None else deadline_s)
 
-    # Concurrent execution across queries
-    with ThreadPoolExecutor(max_workers=min(len(queries), 8)) as executor:
+    # Concurrent execution across queries. The executor is not used as a
+    # context manager: its __exit__ joins every worker, which would block past
+    # the deadline on a worker stuck in one slow system call.
+    executor = ThreadPoolExecutor(max_workers=min(len(queries), 8))
+    try:
         future_to_idx = {
-            executor.submit(_execute_single_query, q, base_dir): i
+            executor.submit(_execute_single_query, q, base_dir, budget): i
             for i, q in enumerate(queries)
         }
-        for future in as_completed(future_to_idx):
+        done, not_done = wait(
+            list(future_to_idx), timeout=budget.remaining() + _DEADLINE_GRACE_SECONDS
+        )
+        for future in done:
             idx = future_to_idx[future]
             try:
                 results[idx] = future.result()
             except Exception as e:
                 results[idx] = {"error": str(e), "matches": [], "count": 0}
+        for future in not_done:
+            idx = future_to_idx[future]
+            future.cancel()
+            q = queries[idx] if isinstance(queries[idx], dict) else {}
+            results[idx] = {
+                "type": str(q.get("type") or "text").lower(),
+                "pattern": str(q.get("pattern") or q.get("query") or ""),
+                "error": "batch search deadline reached before this query finished",
+                "matches": [], "count": 0,
+                "partial": True, "stopped_reason": "time_budget",
+            }
+    finally:
+        # Tell any straggler to stop at its next checkpoint, then return
+        # without waiting for it.
+        budget.cancel()
+        executor.shutdown(wait=False, cancel_futures=True)
 
     # Format into markdown summary
     md_lines: List[str] = [f"## TokenSafe Batch Search Report ({len(queries)} queries)"]
@@ -599,6 +930,9 @@ def execute_batch_search(
                     md_lines.append(f"- `{f_name}:{l_num}`: {content}")
                 elif isinstance(m, str):
                     md_lines.append(f"- `{m}`")
+        note = _coverage_note(res)
+        if note:
+            md_lines.append(note)
 
     summary_md = "\n".join(md_lines)
     errored = [r for r in results if isinstance(r, dict) and r.get("error")]
