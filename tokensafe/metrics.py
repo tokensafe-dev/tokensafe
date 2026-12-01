@@ -48,6 +48,13 @@ ESTIMATED_EVENT_TYPES = frozenset({
     "GUARD_RAW_CODE_SEARCH",
     # Re-read mass of a stale file is a bytes/4 guess of a read that never ran.
     "STALE_EDIT_ASK",
+    # Consolidation/analysis baselines: the "original" is a heuristic multiple
+    # (x8 round-trips, bytes/4 for a raw dump), not metered I/O. Quota and savings
+    # must never count them as measured.
+    "BATCH_EDIT",
+    "DEPLOY_PROBE",
+    "SCHEMA_SLICE",
+    "GAME_ASSET_SLICE",
 })
 
 # PRAGMA user_version this module migrates to. v7 split the lifetime rollup

@@ -7,7 +7,7 @@ and intercepts oversized tool responses (e.g. GitHub, Linear, Slack, Context7).
 When a tool response exceeds MAX_UNFOLDED_CHARS (1500 chars / ~400 tokens), it
 folds the payload, saves the raw original into TokenSafe Reversible Stash, and
 attaches a hash anchor:
-    [TokenSafe folded: #a1b2c3d4 — call tokensafe:expand_ref('a1b2c3d4') to restore raw content]
+    [TokenSafe folded: #a1b2c3d4 — call run_helper(action="expand", hash="a1b2c3d4") to restore raw content]
 """
 
 import sys

@@ -294,6 +294,18 @@ def _target_occurrence_lines(content: str, target: str, limit: int = 5) -> List[
     return out
 
 
+def _count_lines(text: str) -> int:
+    """Physical lines counted the way a reader numbers them: one per ``\\n``.
+
+    ``str.splitlines()`` also breaks on ``\\x0c``, ``\\x85`` and U+2028, so a hunk
+    numbered from a read result would silently shift on any file that contains one
+    of those characters. Every line count and slice here uses this definition.
+    """
+    if not text:
+        return 0
+    return text.count("\n") + (0 if text.endswith("\n") else 1)
+
+
 def _find_closest_line_hint(target: str, content: str, max_lines_preview: int = 7) -> str:
     """Suggest the closest block when an exact target misses.
 
@@ -302,10 +314,10 @@ def _find_closest_line_hint(target: str, content: str, max_lines_preview: int = 
     and scores whole blocks with difflib. This is advisory only: the caller must
     retry with the named range; nothing is applied automatically.
     """
-    target_lines = [line.rstrip() for line in target.splitlines()]
+    target_lines = [line.rstrip() for line in target.split("\n")]
     if not target_lines:
         return "Target string is empty."
-    file_lines = content.splitlines()
+    file_lines = content.split("\n")
     if not file_lines:
         return "Target string not found anywhere in file."
 
@@ -388,18 +400,26 @@ def _apply_hunk_to_text(
     start_line: Optional[int] = None,
     end_line: Optional[int] = None,
     replace_all: bool = False
-) -> Tuple[Optional[str], Optional[str]]:
+) -> Tuple[Optional[str], Optional[str], Optional[Dict[str, int]]]:
     """Applies a single hunk to text in-memory, preserving the region's line endings.
-    Returns (new_text, error_message)."""
+
+    Returns ``(new_text, error_message, relocation)``. ``relocation`` is set when a
+    unique target had to be found outside the declared range: it carries the
+    actual line so the caller can report the move instead of applying it silently.
+
+    Lines are counted exactly as a reader numbers them (one per ``\\n``), so the
+    ``start_line``/``end_line`` an agent took from a read result address the same
+    bytes here even when the file contains ``\\x0c``/``\\x85``/U+2028.
+    """
     if not target:
-        return None, "Target string cannot be empty."
+        return None, "Target string cannot be empty.", None
 
     if start_line is not None and start_line < 1:
-        return None, f"start_line must be a positive integer (got {start_line})."
+        return None, f"start_line must be a positive integer (got {start_line}).", None
     if end_line is not None and end_line < 1:
-        return None, f"end_line must be a positive integer (got {end_line})."
+        return None, f"end_line must be a positive integer (got {end_line}).", None
 
-    lines = content.splitlines(keepends=True)
+    lines = content.split("\n")
 
     def _prepare_match(region: str) -> Tuple[str, str]:
         """Resolves the target spelling present in `region` and the newline to emit."""
@@ -414,25 +434,39 @@ def _apply_hunk_to_text(
     # Line-bounded search if start_line or end_line is specified
     if start_line is not None or end_line is not None:
         s_idx = start_line - 1 if start_line is not None else 0
-        e_idx = end_line if end_line is not None else len(lines)
-        if s_idx >= len(lines):
-            return None, f"start_line {start_line} is outside file length ({len(lines)} lines)."
-        if e_idx > len(lines):
-            return None, f"end_line {end_line} is outside file length ({len(lines)} lines)."
+        line_total = _count_lines(content)
+        e_idx = end_line if end_line is not None else line_total
+        if s_idx >= line_total:
+            return None, f"start_line {start_line} is outside file length ({line_total} lines).", None
+        if e_idx > line_total:
+            return None, f"end_line {end_line} is outside file length ({line_total} lines).", None
         if s_idx >= e_idx:
-            return None, f"Inverted line range: start_line {start_line} must be <= end_line {end_line}."
-        sub_text = "".join(lines[s_idx:e_idx])
+            return None, f"Inverted line range: start_line {start_line} must be <= end_line {end_line}.", None
+        # Character offsets derived from the "one line per \n" model: the slice
+        # keeps the region's own bytes (CRLF included) and no line-ending is rebuilt.
+        start_char = sum(len(part) + 1 for part in lines[:s_idx])
+        end_char = start_char + sum(len(part) + 1 for part in lines[s_idx:e_idx])
+        if e_idx >= len(lines):
+            end_char -= 1  # the final physical line has no trailing newline
+        sub_text = content[start_char:end_char]
         match_target, nl = _prepare_match(sub_text)
         if match_target not in sub_text:
             # start_line/end_line disambiguate *where* a snippet lives; they are not a
             # hard constraint on its span. A window one line short of a multi-line
             # target used to fail the whole batch even when the snippet was unique in
-            # the file (the caller had simply mis-measured end_line).
+            # the file (the caller had simply mis-measured end_line). The move is
+            # reported in `relocation` so it is never silent.
             full_target, full_nl = _prepare_match(content)
             full_count = content.count(full_target) if full_target else 0
             if full_count == 1:
                 prepared_replacement = _normalize_eol(replacement, full_nl)
-                return content.replace(full_target, prepared_replacement, 1), None
+                occ = _target_occurrence_lines(content, full_target)
+                relocation = {
+                    "declared_start": int(start_line) if start_line is not None else 1,
+                    "declared_end": int(end_line) if end_line is not None else line_total,
+                    "actual_line": int(occ[0]) if occ else (s_idx + 1),
+                }
+                return content.replace(full_target, prepared_replacement, 1), None, relocation
             if full_count > 1:
                 occ = _target_occurrence_lines(content, full_target)
                 retry = ""
@@ -446,9 +480,9 @@ def _apply_hunk_to_text(
                 return None, (
                     f"Target not found in lines {s_idx+1}..{e_idx}, but it occurs {full_count} times "
                     f"elsewhere in the file (near lines {', '.join(occ)}).{retry}"
-                )
+                ), None
             hint = _find_closest_line_hint(target, content)
-            return None, f"Target not found in lines {s_idx+1}..{e_idx} nor anywhere in the file: {hint}"
+            return None, f"Target not found in lines {s_idx+1}..{e_idx} nor anywhere in the file: {hint}", None
         count = sub_text.count(match_target)
         if count > 1 and not replace_all:
             # Report where: the caller just narrowed to a window and needs the exact
@@ -461,16 +495,15 @@ def _apply_hunk_to_text(
                 first = int(occ[0])
                 span = max(1, target.count("\n") + 1)
                 retry = f" Retry with start_line={first}, end_line={first + span - 1}."
-            return None, f"Target occurs {count} times within lines {s_idx+1}..{e_idx}{locs}.{retry} Or set replace_all=True."
+            return None, f"Target occurs {count} times within lines {s_idx+1}..{e_idx}{locs}.{retry} Or set replace_all=True.", None
         prepared_replacement = _normalize_eol(replacement, nl)
         new_sub = sub_text.replace(match_target, prepared_replacement) if replace_all else sub_text.replace(match_target, prepared_replacement, 1)
-        new_lines = lines[:s_idx] + [new_sub] + lines[e_idx:]
-        return "".join(new_lines), None
+        return content[:start_char] + new_sub + content[end_char:], None, None
 
     match_target, nl = _prepare_match(content)
     if match_target not in content:
         hint = _find_closest_line_hint(target, content)
-        return None, f"Target not found: {hint}"
+        return None, f"Target not found: {hint}", None
 
     count = content.count(match_target)
     if count > 1 and not replace_all:
@@ -485,11 +518,11 @@ def _apply_hunk_to_text(
             first = int(occ_lines[0])
             span = max(1, target.count("\n") + 1)
             retry = f" Retry with start_line={first}, end_line={first + span - 1}."
-        return None, f"Target occurs {count} times (near {locs}).{retry} Or set replace_all=True."
+        return None, f"Target occurs {count} times (near {locs}).{retry} Or set replace_all=True.", None
 
     prepared_replacement = _normalize_eol(replacement, nl)
     new_content = content.replace(match_target, prepared_replacement) if replace_all else content.replace(match_target, prepared_replacement, 1)
-    return new_content, None
+    return new_content, None, None
 
 
 _PY_TEST_DIRS = ("tests", "test")
@@ -1124,7 +1157,9 @@ def _execute_batch_edits_impl(
             prev_clamped_count = prior_prepared.get("clamped_hunks", 0)
             is_create = prior_prepared["is_create"]
             original_chars = prior_prepared.get("original_chars", len(current_text))
-            original_lines = prior_prepared.get("original_lines", len(current_text.splitlines()))
+            original_lines = prior_prepared.get("original_lines", _count_lines(current_text))
+            line_shifts: List[Dict[str, Any]] = list(prior_prepared.get("line_shifts") or [])
+            relocated_hunks: List[Dict[str, Any]] = list(prior_prepared.get("relocated") or [])
         else:
             if not os.path.exists(abs_path):
                 failed_files.append({"path": rel_path, "error": f"File '{rel_path}' does not exist on disk."})
@@ -1148,7 +1183,9 @@ def _execute_batch_edits_impl(
             prev_clamped_count = 0
             is_create = False
             original_chars = len(current_text)
-            original_lines = len(current_text.splitlines())
+            original_lines = _count_lines(current_text)
+            line_shifts = []
+            relocated_hunks = []
         # What was on disk when this call read the file: the write re-checks it.
         original_text = prior_prepared.get("original_text") if prior_prepared is not None else current_text
 
@@ -1192,14 +1229,24 @@ def _execute_batch_edits_impl(
 
             # Clamp end_line beyond EOF: clients routinely read N lines and pass
             # start+limit, and a hard error costs a whole extra turn. The result
-            # reports clamped_hunks so a shrunken region is never silent.
-            if e_val is not None and e_val > 0:
-                line_count = len(current_text.splitlines(keepends=True))
-                if e_val > line_count:
-                    e_val = line_count
-                    hunk_clamped = True
+            # reports clamped_hunks so a shrunken region is never silent. The bound
+            # is the ORIGINAL file: start_line/end_line address the text the agent
+            # read, not the text after earlier hunks in this batch shifted it.
+            original_line_count = _count_lines(original_text)
+            if e_val is not None and e_val > 0 and e_val > original_line_count:
+                e_val = original_line_count
+                hunk_clamped = True
 
-            new_text, err = _apply_hunk_to_text(
+            # Earlier hunks above this range changed the line count; rebase the
+            # original coordinates so the target is searched where the agent saw it.
+            shift = 0
+            if s_val is not None:
+                shift = sum(int(item["delta"]) for item in line_shifts if int(item["end"]) < s_val)
+                s_val += shift
+                if e_val is not None:
+                    e_val += shift
+
+            new_text, err, relocation = _apply_hunk_to_text(
                 current_text,
                 target=str(target),
                 replacement=str(replacement),
@@ -1212,6 +1259,19 @@ def _execute_batch_edits_impl(
                 failed_files.append({"path": rel_path, "error": f"Hunk #{hunk_idx+1} failed: {err}"})
                 file_failed = True
                 break
+
+            # A unique target found outside the declared range was applied anyway;
+            # record the real line so the move is reported, never silent.
+            if relocation:
+                relocated_hunks.append({"hunk": hunk_idx + 1, **relocation})
+            if s_val is not None:
+                effective_start = int(relocation["actual_line"]) if relocation else s_val - shift
+                span = max(1, _count_lines(str(target)))
+                line_shifts.append({
+                    "start": effective_start,
+                    "end": effective_start + span - 1,
+                    "delta": _count_lines(new_text) - _count_lines(current_text),
+                })
 
             if new_text == current_text:
                 noop_hunk_count += 1
@@ -1243,6 +1303,8 @@ def _execute_batch_edits_impl(
                 "original_chars": original_chars,
                 "original_lines": original_lines,
                 "original_text": original_text,
+                "line_shifts": line_shifts,
+                "relocated": relocated_hunks,
             }
 
     if total_payload_chars > MAX_BATCH_CHARS:
@@ -1298,14 +1360,17 @@ def _execute_batch_edits_impl(
                 if p_info["hunk_count"] == 0 and not p_info["is_create"]:
                     # Pure no-op batch entry: report it, but never rewrite identical
                     # bytes (that would bump mtime/inode and invalidate readers).
-                    applied_files_info.append({
+                    noop_info = {
                         "path": p_info["rel_path"],
                         "hunks": 0,
                         "noop_hunks": p_info.get("noop_hunks", 0),
                         "clamped_hunks": p_info.get("clamped_hunks", 0),
                         "is_create": False,
                         "unchanged": True,
-                    })
+                    }
+                    if p_info.get("relocated"):
+                        noop_info["relocated"] = p_info["relocated"]
+                    applied_files_info.append(noop_info)
                     continue
                 existed = os.path.exists(abs_p)
                 orig_bytes: Optional[bytes] = None
@@ -1333,13 +1398,16 @@ def _execute_batch_edits_impl(
                 backups.append((abs_p, orig_bytes))
                 os.makedirs(os.path.dirname(abs_p), exist_ok=True)
                 _write_atomic(abs_p, p_info["new_content"], orig_mode)
-                applied_files_info.append({
+                written_info = {
                     "path": p_info["rel_path"],
                     "hunks": p_info["hunk_count"],
                     "noop_hunks": p_info.get("noop_hunks", 0),
                     "clamped_hunks": p_info.get("clamped_hunks", 0),
                     "is_create": not existed,
-                })
+                }
+                if p_info.get("relocated"):
+                    written_info["relocated"] = p_info["relocated"]
+                applied_files_info.append(written_info)
             except Exception as e:
                 failed_files.append({"path": p_info["rel_path"], "error": f"Disk write failed: {e}"})
                 if not best_effort:
@@ -1351,14 +1419,17 @@ def _execute_batch_edits_impl(
             applied_files_info = []
     else:
         for abs_p, p_info in prepared_files.items():
-            applied_files_info.append({
+            dry_info = {
                 "path": p_info["rel_path"],
                 "hunks": p_info["hunk_count"],
                 "noop_hunks": p_info.get("noop_hunks", 0),
                 "clamped_hunks": p_info.get("clamped_hunks", 0),
                 "is_create": p_info["is_create"],
                 "dry_run": True
-            })
+            }
+            if p_info.get("relocated"):
+                dry_info["relocated"] = p_info["relocated"]
+            applied_files_info.append(dry_info)
 
     # Writes are done: the verify command must not hold other writers off.
     if release_locks is not None:

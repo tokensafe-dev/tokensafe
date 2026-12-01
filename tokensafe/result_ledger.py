@@ -357,7 +357,8 @@ def _fold_anchor(tool_name: str, preview: str, orig_tokens: int, new_tokens: int
     return (
         f"{FOLD_MARKER} {tool_name} ({preview}) result consumed earlier — folded "
         f"~{orig_tokens}→{new_tokens} tokens (sha256:{sha[:8]}).{archive_note} "
-        f"To re-inspect: call tokensafe:expand_ref('{sha[:8]}'), re-run {tool_name}, or use smart_read_file(force_full=true).]"
+        f"To re-inspect: call run_helper(action=\"expand\", hash=\"{sha[:8]}\"), re-run {tool_name}, "
+        f"or use smart_read_file(force_full=true).]"
     )
 
 
