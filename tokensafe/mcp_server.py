@@ -14,6 +14,8 @@ import hashlib
 import threading
 import traceback
 import fnmatch
+import atexit
+from collections import OrderedDict
 from typing import List, Tuple, Optional, Any, Dict
 
 # Ensure project root in sys.path
@@ -57,7 +59,7 @@ SERVER_INFO = {
 _MCP_CLIENT_NAME = ""
 _TOOLS_LISTED = False
 _EPOCH_GEN = 0
-_IN_PROCESS_DELIVERED = {}
+_IN_PROCESS_DELIVERED: "OrderedDict[Tuple[str, str, str], Tuple[str, int]]" = OrderedDict()
 _KNOWN_POINTER_CLIENTS = (
     "antigravity", "claude", "cursor", "windsurf", "cline", "roo",
     "codex", "zcode", "kimi", "copilot", "gemini", "zed", "vscode",
@@ -69,6 +71,16 @@ _KNOWN_POINTER_CLIENTS = (
 # so the (hash, epoch) pair is snapshotted per session on disk.
 _DELIVERED_SESSION = ""
 _DELIVERED_MAX_ENTRIES = 400
+# Every read records a delivery; rewriting the snapshot each time cost one
+# JSON dump + fsync per read. Writes are coalesced: at most one per
+# _DELIVERED_FLUSH_DELAY seconds, flushed by a timer and at exit. A lost
+# unflushed entry only costs a full read instead of a pointer. Epoch bumps
+# (which must never be lost) are written at once.
+_DELIVERED_FLUSH_DELAY = 1.0
+_DELIVERED_LOCK = threading.RLock()
+_delivered_dirty = False
+_delivered_last_write = 0.0
+_delivered_timer: Optional[threading.Timer] = None
 
 
 def _delivered_snapshot_path(session_id: str) -> str:
@@ -87,6 +99,8 @@ def _ensure_delivered_loaded() -> None:
     session_id = str(_mcp_session_id() or "")
     if _DELIVERED_SESSION == session_id:
         return
+    if _delivered_dirty:
+        _save_delivered_snapshot()
     _DELIVERED_SESSION = session_id
     _IN_PROCESS_DELIVERED.clear()
     try:
@@ -108,21 +122,51 @@ def _ensure_delivered_loaded() -> None:
 
 
 def _save_delivered_snapshot() -> None:
-    session_id = _DELIVERED_SESSION
-    if not session_id:
-        return
-    try:
-        entries = {}
-        for (path, symbol, dep_mode), delivered in list(_IN_PROCESS_DELIVERED.items())[-_DELIVERED_MAX_ENTRIES:]:
-            if isinstance(delivered, tuple) and delivered and delivered[-1] == _EPOCH_GEN:
-                entries[_delivered_key(path, symbol, dep_mode)] = delivered[0]
-        from tokensafe.atomic_io import write_text_atomic
-        write_text_atomic(
-            _delivered_snapshot_path(session_id),
-            json.dumps({"epoch": _EPOCH_GEN, "entries": entries}, ensure_ascii=False),
-        )
-    except Exception:
-        pass
+    """Writes the snapshot now."""
+    global _delivered_dirty, _delivered_last_write
+    with _DELIVERED_LOCK:
+        _delivered_dirty = False
+        _delivered_last_write = time.monotonic()
+        session_id = _DELIVERED_SESSION
+        if not session_id:
+            return
+        try:
+            entries = {}
+            for (path, symbol, dep_mode), delivered in list(_IN_PROCESS_DELIVERED.items())[-_DELIVERED_MAX_ENTRIES:]:
+                if isinstance(delivered, tuple) and delivered and delivered[-1] == _EPOCH_GEN:
+                    entries[_delivered_key(path, symbol, dep_mode)] = delivered[0]
+            payload = json.dumps({"epoch": _EPOCH_GEN, "entries": entries}, ensure_ascii=False)
+            from tokensafe.atomic_io import write_text_atomic
+            write_text_atomic(_delivered_snapshot_path(session_id), payload)
+        except Exception:
+            pass
+
+
+def _flush_delivered_snapshot() -> None:
+    """Writes pending deliveries, if any (timer, exit, tests)."""
+    global _delivered_timer
+    with _DELIVERED_LOCK:
+        _delivered_timer = None
+        if _delivered_dirty:
+            _save_delivered_snapshot()
+
+
+def _schedule_delivered_save() -> None:
+    global _delivered_dirty, _delivered_timer
+    with _DELIVERED_LOCK:
+        _delivered_dirty = True
+        elapsed = time.monotonic() - _delivered_last_write
+        if elapsed >= _DELIVERED_FLUSH_DELAY:
+            _save_delivered_snapshot()
+            return
+        if _delivered_timer is None:
+            timer = threading.Timer(_DELIVERED_FLUSH_DELAY - elapsed, _flush_delivered_snapshot)
+            timer.daemon = True
+            _delivered_timer = timer
+            timer.start()
+
+
+atexit.register(_flush_delivered_snapshot)
 
 
 def _read_cache_key(path: str) -> str:
@@ -169,17 +213,24 @@ def _remember_delivered(abs_path: str, symbol: str, dep_mode: str, content_hash:
     """Records that this session received these exact bytes (and persists it)."""
     if not content_hash:
         return
-    _ensure_delivered_loaded()
-    _IN_PROCESS_DELIVERED[(abs_path, symbol, dep_mode)] = (content_hash, _EPOCH_GEN)
-    _save_delivered_snapshot()
+    with _DELIVERED_LOCK:
+        _ensure_delivered_loaded()
+        key = (abs_path, symbol, dep_mode)
+        _IN_PROCESS_DELIVERED.pop(key, None)
+        _IN_PROCESS_DELIVERED[key] = (content_hash, _EPOCH_GEN)
+        # Only the newest entries are ever persisted; keep memory bounded too.
+        while len(_IN_PROCESS_DELIVERED) > _DELIVERED_MAX_ENTRIES:
+            _IN_PROCESS_DELIVERED.popitem(last=False)
+        _schedule_delivered_save()
 
 
 def _bump_delivered_epoch() -> None:
     """A fold rewrote the history: earlier deliveries are no longer in context."""
     global _EPOCH_GEN
-    _EPOCH_GEN += 1
-    _IN_PROCESS_DELIVERED.clear()
-    _save_delivered_snapshot()
+    with _DELIVERED_LOCK:
+        _EPOCH_GEN += 1
+        _IN_PROCESS_DELIVERED.clear()
+        _save_delivered_snapshot()
 
 
 def _set_mcp_client(name: str):

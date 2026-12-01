@@ -86,12 +86,18 @@ class MetricsTracker:
         self.retention_days = int(os.environ.get("TOKENSAFE_RETENTION_DAYS", "30"))
         self.max_events = int(os.environ.get("TOKENSAFE_MAX_EVENTS", "5000"))
         self._event_counter = 0
-        # One connection per (tracker, thread). Lifecycle hooks are short-lived
-        # processes issuing ~10 short statements per invocation; a connect/pragma/
-        # close cycle around each one was pure overhead. Threads never share a
-        # handle (sqlite3 connections are not safe to interleave), and the handle
-        # is dropped when the database file identity changes (reset, delete and
-        # recreate, restored backup).
+        # Connection policy:
+        #   * main thread: one cached connection per tracker. Lifecycle hooks are
+        #     short-lived single-threaded processes issuing ~10 short statements
+        #     per invocation; a connect/pragma/close cycle around each one was
+        #     pure overhead. The handle is dropped when the database file
+        #     identity changes (reset, delete and recreate, restored backup).
+        #   * any other thread: a connection is opened for the outermost
+        #     `_get_connection()` and closed when it exits (nested calls reuse
+        #     it). Worker threads (proxy request threads, telemetry) are
+        #     short-lived, and a per-thread cache leaked one handle per thread.
+        # Threads never share a handle (sqlite3 connections are not safe to
+        # interleave).
         self._conn_lock = threading.Lock()
         self._conns: Dict[int, Any] = {}
         self._depth_state = threading.local()
@@ -105,6 +111,21 @@ class MetricsTracker:
         except OSError:
             return None
 
+    def _open_connection(self) -> sqlite3.Connection:
+        """Opens a fresh connection with the per-connection pragmas applied."""
+        conn = sqlite3.connect(self.db_path, timeout=5.0, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("PRAGMA busy_timeout=3000;")
+        except sqlite3.Error:
+            pass
+        return conn
+
+    @staticmethod
+    def _caches_connection() -> bool:
+        """Only the main thread keeps a cached connection across calls."""
+        return threading.current_thread() is threading.main_thread()
+
     def _acquire_connection(self) -> sqlite3.Connection:
         """Returns this thread's cached connection (identity-checked)."""
         thread_id = threading.get_ident()
@@ -113,12 +134,7 @@ class MetricsTracker:
             entry = self._conns.get(thread_id)
             if entry is not None and entry[1] == identity:
                 return entry[0]
-        conn = sqlite3.connect(self.db_path, timeout=5.0, check_same_thread=False)
-        conn.row_factory = sqlite3.Row
-        try:
-            conn.execute("PRAGMA busy_timeout=3000;")
-        except sqlite3.Error:
-            pass
+        conn = self._open_connection()
         with self._conn_lock:
             previous = self._conns.get(thread_id)
             self._conns[thread_id] = (conn, identity)
@@ -141,6 +157,7 @@ class MetricsTracker:
                 pass
         try:
             self._depth_state.depth = 0
+            self._depth_state.conn = None
         except Exception:
             pass
 
@@ -152,13 +169,22 @@ class MetricsTracker:
 
     @contextmanager
     def _get_connection(self) -> Generator[sqlite3.Connection, None, None]:
-        conn = self._acquire_connection()
-        depth = int(getattr(self._depth_state, "depth", 0) or 0)
-        self._depth_state.depth = depth + 1
+        state = self._depth_state
+        depth = int(getattr(state, "depth", 0) or 0)
+        conn = getattr(state, "conn", None) if depth > 0 else None
+        transient = False
+        if conn is None:
+            if self._caches_connection():
+                conn = self._acquire_connection()
+            else:
+                conn = self._open_connection()
+                transient = True
+            state.conn = conn
+        state.depth = depth + 1
         try:
             yield conn
         except BaseException:
-            self._depth_state.depth = depth
+            state.depth = depth
             if depth == 0:
                 try:
                     conn.rollback()
@@ -166,12 +192,20 @@ class MetricsTracker:
                     pass
             raise
         else:
-            self._depth_state.depth = depth
+            state.depth = depth
             if depth == 0:
                 try:
                     conn.commit()
                 except sqlite3.Error:
                     pass
+        finally:
+            if depth == 0:
+                state.conn = None
+                if transient:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
 
     @classmethod
     def _maybe_autoprune(cls, db_path: str):

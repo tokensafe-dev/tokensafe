@@ -145,8 +145,15 @@ class OUMVGateway:
         """
         st = cls._state_for(workspace_dir)
         now = time.time()
-        if (now - st["last_scan"] > cls._SCAN_INTERVAL_SEC) or (not st["fe"] and not st["be"]):
+        if now - st["last_scan"] > cls._SCAN_INTERVAL_SEC:
             cls.scan(workspace_dir=workspace_dir)
+        elif not st["fe"] and not st["be"]:
+            # Negative result cached: without a runtime, every call used to
+            # re-probe all 14 well-known URLs. Until the interval passes only
+            # the cheap descriptor files are re-read, so a dev server that
+            # writes its runtime.json is still picked up at once.
+            ws = workspace_dir or get_active_workspace() or os.getcwd()
+            cls._check_workspace_runtime_files(ws, st)
         cls._drop_stale_descriptor_endpoints(workspace_dir)
         return st["fe"], st["be"]
 

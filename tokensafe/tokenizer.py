@@ -4,10 +4,19 @@ Optimized for Gemini, Claude, and OpenAI tokenization patterns.
 Supports English, Cyrillic, CJK, and code-heavy payloads.
 """
 
+import hashlib
 import re
+import threading
+from collections import OrderedDict
 from typing import Optional
 
 _TIKTOKEN_ENCODING = None
+
+# Content-digest memo for count(): bounded LRU of (backend, blake2b) -> tokens.
+_MEMO_MIN_CHARS = 256
+_MEMO_MAX = 8192
+_MEMO: "OrderedDict[tuple, int]" = OrderedDict()
+_MEMO_LOCK = threading.Lock()
 _TIKTOKEN_PROBED = False
 
 
@@ -49,8 +58,35 @@ class TokenCounter:
         if not text:
             return 0
 
-        # If tiktoken is installed, use exact OpenAI BPE cl100k (allowing literal special tokens)
         enc = _get_tiktoken_encoding()
+        # Callers re-count the same history on every request (each turn
+        # re-sends every earlier message). Hashing is far cheaper than
+        # tokenizing, so long texts are memoized by content digest.
+        key = None
+        if len(text) >= _MEMO_MIN_CHARS:
+            try:
+                digest = hashlib.blake2b(text.encode("utf-8", "surrogatepass"), digest_size=16).digest()
+                key = (enc is not None, digest)
+            except Exception:
+                key = None
+            if key is not None:
+                with _MEMO_LOCK:
+                    hit = _MEMO.get(key)
+                    if hit is not None:
+                        _MEMO.move_to_end(key)
+                        return hit
+
+        n = cls._count_uncached(text, enc)
+        if key is not None:
+            with _MEMO_LOCK:
+                _MEMO[key] = n
+                if len(_MEMO) > _MEMO_MAX:
+                    _MEMO.popitem(last=False)
+        return n
+
+    @classmethod
+    def _count_uncached(cls, text: str, enc) -> int:
+        # If tiktoken is installed, use exact OpenAI BPE cl100k (allowing literal special tokens)
         if enc is not None:
             try:
                 return len(enc.encode(text, disallowed_special=()))

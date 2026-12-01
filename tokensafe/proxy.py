@@ -1187,7 +1187,7 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
             return
 
         if self.path in ("/", "/dashboard", "/dashboard.html"):
-            tracker = MetricsTracker()
+            tracker = _shared_metrics_tracker()
             html_bytes = Dashboard(tracker).render_html().encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -1196,7 +1196,7 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
             self.wfile.write(html_bytes)
 
         elif self.path in ("/metrics", "/api/metrics"):
-            tracker = MetricsTracker()
+            tracker = _shared_metrics_tracker()
             summary = tracker.get_summary()
             summary_bytes = json.dumps(summary, indent=2).encode("utf-8")
             self.send_response(200)
@@ -1206,7 +1206,7 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
             self.wfile.write(summary_bytes)
 
         elif self.path in ("/api/events", "/events"):
-            tracker = MetricsTracker()
+            tracker = _shared_metrics_tracker()
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Cache-Control", "no-cache")
@@ -1364,7 +1364,7 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
             self._send_json_error(400, f"Invalid JSON payload: {e}")
             return
 
-        proxy_tracker = MetricsTracker()
+        proxy_tracker = _shared_metrics_tracker()
         from tokensafe.license_manager import LicenseManager
         quota = LicenseManager.check_quota(proxy_tracker)
         is_quota_exceeded = bool(quota.get("is_quota_exceeded", False))
@@ -1395,15 +1395,7 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                 incoming_key = ""
         custom_url = _apply_route_override(incoming_key, os.environ.get("TOKENSAFE_UPSTREAM_URL", ""))
 
-        data_dir = resolve_data_dir()
-        conf_keys = {}
-        config_path = os.path.join(data_dir, "config.json")
-        if os.path.exists(config_path):
-            try:
-                with open(config_path) as f:
-                    conf_keys = json.load(f)
-            except Exception:
-                pass
+        conf_keys = _load_proxy_config()
 
         upstream_url, resolved_key = self._resolve_upstream(conf_keys, custom_url)
         provider = self._detect_provider(upstream_url)
@@ -1931,17 +1923,96 @@ def _key_fingerprint(api_key: str) -> str:
     return hashlib.sha256((api_key or "").strip().encode("utf-8")).hexdigest()[:16]
 
 
-def _load_proxy_routes() -> Dict[str, Any]:
-    """Per-agent upstream route table written by the installer
-    (fingerprint -> {upstream_url, label}). Read per request so routes
-    added by `tokensafe proxy on` are picked up without a daemon restart."""
+_JSON_FILE_CACHE: Dict[str, Tuple[Tuple[int, int, int, int], Any]] = {}
+_JSON_FILE_CACHE_LOCK = threading.Lock()
+_JSON_PARSE_FAILED = object()
+
+
+def _load_json_file_cached(path: str) -> Any:
+    """Parsed JSON content of `path`, or None when the file is missing or invalid.
+
+    The parse is cached per path and keyed by the file's (device, inode,
+    mtime_ns, size) stamp, so an unchanged file is stat'ed but not re-read;
+    any write or atomic replace changes the stamp and forces a re-parse.
+    Returns a deep copy: callers may mutate the result freely."""
+    import copy
+
     try:
-        path = os.path.join(resolve_data_dir(), "proxy_routes.json")
-        if os.path.exists(path):
+        st = os.stat(path)
+    except OSError:
+        with _JSON_FILE_CACHE_LOCK:
+            _JSON_FILE_CACHE.pop(path, None)
+        return None
+    stamp = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+    with _JSON_FILE_CACHE_LOCK:
+        entry = _JSON_FILE_CACHE.get(path)
+    if entry is not None and entry[0] == stamp:
+        data = entry[1]
+    else:
+        try:
             with open(path, "r", encoding="utf-8") as f:
                 data = json.load(f)
-            if isinstance(data, dict):
-                return {str(k): v for k, v in data.items() if isinstance(v, dict)}
+        except Exception:
+            data = _JSON_PARSE_FAILED
+        with _JSON_FILE_CACHE_LOCK:
+            _JSON_FILE_CACHE[path] = (stamp, data)
+    if data is _JSON_PARSE_FAILED:
+        return None
+    return copy.deepcopy(data)
+
+
+def _load_proxy_config() -> Dict[str, Any]:
+    """The data dir's config.json (provider keys), cached by file stamp."""
+    data = _load_json_file_cached(os.path.join(resolve_data_dir(), "config.json"))
+    return data if isinstance(data, dict) else {}
+
+
+_SHARED_TRACKER_LOCK = threading.Lock()
+_SHARED_TRACKER: Optional[Tuple[Tuple[Any, ...], Any]] = None
+
+
+def _shared_metrics_tracker() -> Any:
+    """One MetricsTracker reused across proxy requests, created lazily.
+
+    Keyed by everything MetricsTracker() reads at construction (the database
+    path from TOKENSAFE_DB_PATH or the data dir, and the retention env), so a
+    changed data dir or env yields a fresh tracker exactly as before. The
+    tracker has no per-request state; request threads are worker threads, so
+    each call opens and closes its own connection (see MetricsTracker)."""
+    global _SHARED_TRACKER
+    db_path = os.environ.get("TOKENSAFE_DB_PATH", os.path.join(resolve_data_dir(), "metrics.db"))
+    key = (
+        MetricsTracker,
+        os.path.abspath(db_path),
+        os.environ.get("TOKENSAFE_RETENTION_DAYS", "30"),
+        os.environ.get("TOKENSAFE_MAX_EVENTS", "5000"),
+    )
+    with _SHARED_TRACKER_LOCK:
+        entry = _SHARED_TRACKER
+        if entry is not None and entry[0] == key:
+            tracker = entry[1]
+        else:
+            tracker = MetricsTracker()
+            _SHARED_TRACKER = (key, tracker)
+            return tracker
+    # A fresh tracker re-creates the schema when the database file was deleted
+    # or emptied; keep that for the reused one (a stat-only no-op otherwise).
+    try:
+        tracker._init_db()
+    except Exception:
+        pass
+    return tracker
+
+
+def _load_proxy_routes() -> Dict[str, Any]:
+    """Per-agent upstream route table written by the installer
+    (fingerprint -> {upstream_url, label}). Checked per request so routes
+    added by `tokensafe proxy on` are picked up without a daemon restart; the
+    parse is cached until the file's stamp changes."""
+    try:
+        data = _load_json_file_cached(os.path.join(resolve_data_dir(), "proxy_routes.json"))
+        if isinstance(data, dict):
+            return {str(k): v for k, v in data.items() if isinstance(v, dict)}
     except Exception:
         pass
     return {}

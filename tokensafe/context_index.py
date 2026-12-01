@@ -29,7 +29,11 @@ from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 from tokensafe.paths import resolve_data_dir
 
 #: Bumped only when the physical layout below changes incompatibly.
-INDEX_SCHEMA_VERSION = 1
+#: v2: ``code_line_spans`` maps each file to the rowid range of its
+#: ``code_lines`` rows, plus ``rel_path`` indexes on the per-file tables.
+#: ``_schema_ok`` requires the span table, so a v1 index runs
+#: ``_create_schema`` once and gets its spans derived from the existing rows.
+INDEX_SCHEMA_VERSION = 2
 
 _GRAPH_TABLES = (
     "graph_meta",
@@ -143,6 +147,139 @@ def legacy_fts_db_path(root: str) -> str:
     return os.path.join(base, f"fts_{_root_key(root)}.db")
 
 
+# --------------------------------------------------------------------------
+# Line corpus rowid spans.
+#
+# FTS5 columns are not B-tree indexed, so ``DELETE FROM code_lines WHERE
+# rel_path = ?`` scans the whole corpus: re-indexing N files cost O(N x corpus).
+# Every writer instead gives a file's lines one contiguous, explicitly assigned
+# rowid range and records it in ``code_line_spans``; a per-file delete is then a
+# rowid range delete (an FTS5 index lookup). The rowids are the ones FTS5 would
+# have picked itself (max + 1 upwards), so ranking ties order as before.
+# An empty file gets an empty span (hi < lo) so it is never mistaken for rows
+# written by an older writer, which still take the full-scan delete.
+# --------------------------------------------------------------------------
+
+_SPANS_DDL = (
+    "CREATE TABLE IF NOT EXISTS code_line_spans "
+    "(rel_path TEXT PRIMARY KEY, lo INTEGER NOT NULL, hi INTEGER NOT NULL)"
+)
+
+
+def _begin_write(cur: sqlite3.Cursor) -> None:
+    """Holds the write lock before span lookups and rowid allocation.
+
+    Python only opens a transaction at the first DML statement, so a SELECT run
+    first could read a span or the top rowid that another writer changes before
+    our DELETE/INSERT. ``BEGIN IMMEDIATE`` closes that window; ``with con``
+    commits it as usual.
+    """
+    if not cur.connection.in_transaction:
+        cur.execute("BEGIN IMMEDIATE")
+
+
+def _ensure_line_spans(con: sqlite3.Connection) -> None:
+    """Creates ``code_line_spans``; on an existing corpus derives it once."""
+    existed = con.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='code_line_spans'"
+    ).fetchone()
+    con.execute(_SPANS_DDL)
+    if not existed:
+        _rebuild_line_spans(con)
+
+
+def _rebuild_line_spans(con: sqlite3.Connection) -> None:
+    """Recomputes every span from the rows (migration / legacy import).
+
+    A file whose rows are not one contiguous rowid block is dropped from the
+    corpus together with its ``file_meta`` row, so the next sync re-indexes it
+    under the span scheme instead of leaving rows a range delete would miss.
+    """
+    has_lines = con.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='code_lines'"
+    ).fetchone()
+    if not has_lines:
+        return
+    con.execute("DELETE FROM code_line_spans")
+    groups = con.execute(
+        "SELECT rel_path, MIN(rowid), MAX(rowid), COUNT(*) FROM code_lines GROUP BY rel_path"
+    ).fetchall()
+    spans: List[Tuple[str, int, int]] = []
+    broken: List[str] = []
+    for rel_path, lo, hi, count in groups:
+        # count == width means every rowid in [lo, hi] belongs to this file.
+        if int(count) == int(hi) - int(lo) + 1:
+            spans.append((rel_path, int(lo), int(hi)))
+        else:
+            broken.append(rel_path)
+    for rel_path in broken:
+        con.execute("DELETE FROM code_lines WHERE rel_path = ?", (rel_path,))
+        con.execute("DELETE FROM file_meta WHERE rel_path = ?", (rel_path,))
+    con.executemany(
+        "INSERT OR REPLACE INTO code_line_spans (rel_path, lo, hi) VALUES (?, ?, ?)", spans
+    )
+    # Indexed files with no non-blank lines own no rows: record empty spans.
+    con.execute(
+        "INSERT OR IGNORE INTO code_line_spans (rel_path, lo, hi) "
+        "SELECT rel_path, 0, -1 FROM file_meta"
+    )
+
+
+def delete_line_rows(cur: sqlite3.Cursor, rel_path: str) -> None:
+    """Removes a file's ``code_lines`` rows (call before its ``file_meta`` row)."""
+    _begin_write(cur)
+    span = cur.execute(
+        "SELECT lo, hi FROM code_line_spans WHERE rel_path = ?", (rel_path,)
+    ).fetchone()
+    if span is None:
+        # No span: either never indexed (nothing to delete) or indexed by an
+        # older writer that kept no span -- only then pay for the full scan.
+        known = cur.execute(
+            "SELECT 1 FROM file_meta WHERE rel_path = ?", (rel_path,)
+        ).fetchone()
+        if known:
+            cur.execute("DELETE FROM code_lines WHERE rel_path = ?", (rel_path,))
+        return
+    cur.execute("DELETE FROM code_line_spans WHERE rel_path = ?", (rel_path,))
+    lo, hi = int(span[0]), int(span[1])
+    if hi < lo:
+        return
+    # The rel_path filter keeps a stale span from touching another file's rows.
+    cur.execute(
+        "DELETE FROM code_lines WHERE rowid BETWEEN ? AND ? AND rel_path = ?",
+        (lo, hi, rel_path),
+    )
+    if cur.rowcount != hi - lo + 1:
+        # Rows were rewritten outside the span map (an older writer): fall back.
+        cur.execute("DELETE FROM code_lines WHERE rel_path = ?", (rel_path,))
+
+
+def insert_line_rows(
+    cur: sqlite3.Cursor, rel_path: str, rows: List[Tuple[str, int, str]]
+) -> None:
+    """Inserts ``(rel_path, line_no, content)`` rows as one contiguous span.
+
+    Call after ``delete_line_rows`` for the same file.
+    """
+    _begin_write(cur)
+    if not rows:
+        cur.execute(
+            "INSERT OR REPLACE INTO code_line_spans (rel_path, lo, hi) VALUES (?, 0, -1)",
+            (rel_path,),
+        )
+        return
+    top = cur.execute("SELECT rowid FROM code_lines ORDER BY rowid DESC LIMIT 1").fetchone()
+    lo = (int(top[0]) if top else 0) + 1
+    cur.executemany(
+        "INSERT INTO code_lines (rowid, rel_path, line_no, content) VALUES (?, ?, ?, ?)",
+        [(lo + i, row[0], row[1], row[2]) for i, row in enumerate(rows)],
+    )
+    cur.execute(
+        "INSERT OR REPLACE INTO code_line_spans (rel_path, lo, hi) VALUES (?, ?, ?)",
+        (rel_path, lo, lo + len(rows) - 1),
+    )
+
+
 def _unlink_db(path: str) -> None:
     for suffix in ("", "-wal", "-shm"):
         try:
@@ -190,9 +327,9 @@ class ContextIndex:
             ).fetchone()
             tables = con.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' "
-                "AND name IN ('symbols', 'file_meta', 'code_lines')"
+                "AND name IN ('symbols', 'file_meta', 'code_lines', 'code_line_spans')"
             ).fetchall()
-            return bool(row) and len(tables) == 3
+            return bool(row) and len(tables) == 4
         except sqlite3.Error:
             return False
         finally:
@@ -238,9 +375,15 @@ class ContextIndex:
                 try:
                     con.execute("CREATE INDEX IF NOT EXISTS idx_symbols_name ON symbols(name)")
                     con.execute("CREATE INDEX IF NOT EXISTS idx_endpoints_route ON api_endpoints(route)")
+                    # Per-file deletes on tables whose key does not lead with rel_path.
+                    con.execute("CREATE INDEX IF NOT EXISTS idx_symbols_rel_path ON symbols(rel_path)")
+                    con.execute("CREATE INDEX IF NOT EXISTS idx_endpoints_rel_path ON api_endpoints(rel_path)")
+                    con.execute("CREATE INDEX IF NOT EXISTS idx_api_calls_rel_path ON api_calls(rel_path)")
+                    con.execute("CREATE INDEX IF NOT EXISTS idx_file_mounts_rel_path ON file_mounts(rel_path)")
                 except sqlite3.Error:
                     pass
                 self._create_fts(con)
+                _ensure_line_spans(con)
         finally:
             con.close()
 
@@ -332,7 +475,16 @@ class ContextIndex:
         return True
 
     def _import_fts(self, legacy_path: str) -> bool:
-        return self._copy_legacy(legacy_path, _LEGACY_TEXT_TABLES)
+        if not self._copy_legacy(legacy_path, _LEGACY_TEXT_TABLES):
+            return False
+        # Copied rows carry no spans yet.
+        con = self._connect()
+        try:
+            with con:
+                _rebuild_line_spans(con)
+        finally:
+            con.close()
+        return True
 
     # -------------------------------------------------------- graph persistence
     @staticmethod
@@ -400,15 +552,22 @@ class ContextIndex:
         graph: Any,
         changed: Optional[Iterable[str]] = None,
         deleted: Optional[Iterable[str]] = None,
+        edge_sources: Optional[Iterable[str]] = None,
     ) -> None:
         """Persists graph rows. ``changed=None`` means a full rewrite.
 
-        Per-file tables are written incrementally for ``changed``/``deleted``;
-        the two global tables (``edges``, ``api_links``) are replaced wholesale
-        because ``_resolve_local_imports`` rebuilds them for the whole graph.
+        Per-file tables are written incrementally for ``changed``/``deleted``.
+        ``edges`` is keyed by source node: with ``edge_sources`` (every source
+        whose outgoing set changed since the last save, whatever file it lives
+        in -- import resolution and API linking touch unchanged files too) only
+        those sources' rows are replaced; without it, or on a full rewrite, the
+        table is rewritten. ``api_links`` is always replaced wholesale.
         """
         changed_set: Optional[Set[str]] = None if changed is None else set(changed)
         deleted_set: Set[str] = set(deleted or ())
+        edge_set: Optional[Set[str]] = (
+            None if (changed_set is None or edge_sources is None) else set(edge_sources)
+        )
         con = self._connect()
         try:
             with con:
@@ -423,11 +582,25 @@ class ContextIndex:
                         self._delete_file_rows(cur, rel_path)
                     for rel_path in changed_set - deleted_set:
                         self._insert_file_rows(cur, graph, rel_path)
-                cur.execute("DELETE FROM edges")
-                cur.executemany(
-                    "INSERT OR IGNORE INTO edges (source, target) VALUES (?, ?)",
-                    [(src, tgt) for src, tgts in graph.edges.items() for tgt in tgts],
-                )
+                if edge_set is None:
+                    cur.execute("DELETE FROM edges")
+                    cur.executemany(
+                        "INSERT OR IGNORE INTO edges (source, target) VALUES (?, ?)",
+                        [(src, tgt) for src, tgts in graph.edges.items() for tgt in tgts],
+                    )
+                elif edge_set:
+                    # (source, target) primary key: a per-source delete is an index range.
+                    cur.executemany(
+                        "DELETE FROM edges WHERE source = ?", [(src,) for src in edge_set]
+                    )
+                    cur.executemany(
+                        "INSERT OR IGNORE INTO edges (source, target) VALUES (?, ?)",
+                        [
+                            (src, tgt)
+                            for src in edge_set
+                            for tgt in graph.edges.get(src, ())
+                        ],
+                    )
                 cur.execute("DELETE FROM api_links")
                 cur.executemany(
                     "INSERT INTO api_links (link_json) VALUES (?)",
@@ -524,12 +697,8 @@ class ContextIndex:
                         for idx, line in enumerate(lines)
                         if line.strip() and len(line) <= _TEXT_LINE_SKIP_OVER
                     ]
-                    if batch:
-                        cur.executemany(
-                            "INSERT INTO code_lines (rel_path, line_no, content) VALUES (?, ?, ?)",
-                            batch,
-                        )
-                        indexed += len(batch)
+                    insert_line_rows(cur, rel_path, batch)
+                    indexed += len(batch)
                     cur.execute(
                         "INSERT OR REPLACE INTO file_meta (rel_path, mtime, size) VALUES (?, ?, ?)",
                         (rel_path, st.st_mtime, st.st_size),
@@ -540,7 +709,7 @@ class ContextIndex:
 
     @staticmethod
     def _delete_text_rows(cur: sqlite3.Cursor, rel_path: str) -> None:
-        cur.execute("DELETE FROM code_lines WHERE rel_path = ?", (rel_path,))
+        delete_line_rows(cur, rel_path)
         cur.execute("DELETE FROM file_meta WHERE rel_path = ?", (rel_path,))
 
     def index_text_files(
@@ -606,12 +775,8 @@ class ContextIndex:
                         for idx, line in enumerate(lines)
                         if line.strip() and len(line) <= _TEXT_LINE_SKIP_OVER
                     ]
-                    if batch:
-                        cur.executemany(
-                            "INSERT INTO code_lines (rel_path, line_no, content) VALUES (?, ?, ?)",
-                            batch,
-                        )
-                        indexed_lines += len(batch)
+                    insert_line_rows(cur, rel_path, batch)
+                    indexed_lines += len(batch)
                     cur.execute(
                         "INSERT OR REPLACE INTO file_meta (rel_path, mtime, size) VALUES (?, ?, ?)",
                         (rel_path, f_mtime, f_size),
@@ -741,6 +906,7 @@ class ContextIndex:
         try:
             with con:
                 con.execute("DELETE FROM code_lines")
+                con.execute("DELETE FROM code_line_spans")
                 con.execute("DELETE FROM file_meta")
         finally:
             con.close()

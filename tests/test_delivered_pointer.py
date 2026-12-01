@@ -30,6 +30,8 @@ class TestDeliveredPointerPersistence(unittest.TestCase):
         self._reset_state()
 
     def _reset_state(self):
+        # A process exit flushes pending deliveries (atexit).
+        mcp._flush_delivered_snapshot()
         mcp._IN_PROCESS_DELIVERED.clear()
         mcp._DELIVERED_SESSION = ""
         mcp._EPOCH_GEN = 0
@@ -37,8 +39,21 @@ class TestDeliveredPointerPersistence(unittest.TestCase):
     def tearDown(self):
         self._reset_state()
 
+    def test_writes_are_coalesced(self):
+        with patch("tokensafe.atomic_io.write_text_atomic") as write:
+            mcp._save_delivered_snapshot()  # a write just happened
+            write.reset_mock()
+            for index in range(50):
+                mcp._remember_delivered(f"/ws/g{index}.py", "", "signature", f"h{index}")
+            self.assertEqual(write.call_count, 0)
+            mcp._flush_delivered_snapshot()
+            self.assertEqual(write.call_count, 1)
+            mcp._flush_delivered_snapshot()  # nothing pending
+            self.assertEqual(write.call_count, 1)
+
     def test_a_restart_restores_the_pointer_for_the_same_session(self):
         mcp._remember_delivered("/ws/app.py", "", "signature", "hash-1")
+        mcp._flush_delivered_snapshot()
         self.assertTrue(os.path.exists(mcp._delivered_snapshot_path("mcp:zcode")))
 
         # New process: in-memory state is gone, the session id is the same.
@@ -78,6 +93,8 @@ class TestDeliveredPointerPersistence(unittest.TestCase):
         limit = mcp._DELIVERED_MAX_ENTRIES
         for index in range(limit + 20):
             mcp._remember_delivered(f"/ws/f{index}.py", "", "signature", f"hash-{index}")
+        self.assertLessEqual(len(mcp._IN_PROCESS_DELIVERED), limit)
+        mcp._flush_delivered_snapshot()
         with open(mcp._delivered_snapshot_path("mcp:zcode"), "r", encoding="utf-8") as handle:
             data = json.load(handle)
         self.assertLessEqual(len(data["entries"]), limit)

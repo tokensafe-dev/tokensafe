@@ -15,6 +15,7 @@ Powers:
 """
 
 import ast
+import bisect
 import copy
 import glob
 import hashlib
@@ -647,6 +648,70 @@ def _is_generated_file(rel_path: str) -> bool:
         or "openapi" in base
     )
 
+def _newline_offsets(text: str) -> List[int]:
+    """Offsets of every `\\n` in `text`, ascending (for bisect line lookups)."""
+    offsets: List[int] = []
+    find = text.find
+    i = find("\n")
+    while i != -1:
+        offsets.append(i)
+        i = find("\n", i + 1)
+    return offsets
+
+
+def _line_at(offsets: List[int], pos: int) -> int:
+    """1-based line of `pos`; equals `text[:pos].count("\\n") + 1`."""
+    return bisect.bisect_left(offsets, pos) + 1
+
+
+def _changed_edge_sources(
+    old: Dict[str, Set[str]], new: Dict[str, Set[str]]
+) -> Set[str]:
+    """Sources whose outgoing edge set differs between two graph versions.
+
+    A missing source and an empty set are equivalent (neither has rows).
+    """
+    empty: frozenset = frozenset()
+    changed = {src for src, tgts in new.items() if tgts != old.get(src, empty)}
+    changed.update(src for src in old.keys() - new.keys() if old[src])
+    return changed
+
+
+class _SymbolNameIndex:
+    """Short-name and `::`-suffix lookups over one `CodeGraph.symbols` dict.
+
+    Immutable once built: a graph version replaces it instead of editing it,
+    so a fork (which shallow-copies attributes) can never corrupt the index a
+    reader of the published version is using.
+    """
+    __slots__ = ("source", "size", "order", "by_name", "by_suffix")
+
+    def __init__(self, symbols: Dict[str, "CodeSymbol"]):
+        self.source = symbols
+        self.size = len(symbols)
+        self.order: Dict[str, int] = {}
+        self.by_name: Dict[str, List[str]] = {}
+        self.by_suffix: Dict[str, List[str]] = {}
+        for idx, (k, sym) in enumerate(symbols.items()):
+            self.order[k] = idx
+            self.by_name.setdefault(sym.name, []).append(k)
+            # Every (possibly overlapping) "::" occurrence: k.endswith("::" + t)
+            # holds exactly when t is one of these suffixes.
+            p = k.find("::")
+            while p != -1:
+                self.by_suffix.setdefault(k[p + 2:], []).append(k)
+                p = k.find("::", p + 1)
+
+    def candidates(self, *names: str) -> List[str]:
+        """Keys whose short name or `::` suffix is one of `names`, in dict order."""
+        seen: Set[str] = set()
+        for name in names:
+            seen.update(self.by_name.get(name, ()))
+            seen.update(self.by_suffix.get(name, ()))
+        order = self.order
+        return sorted(seen, key=order.__getitem__)
+
+
 class CodeSymbol:
     """Represents a structural code entity (file, class, or function)."""
     __slots__ = ("name", "kind", "file_path", "line_start", "line_end", "signature", "body")
@@ -725,6 +790,12 @@ class CodeGraph:
         # Files the last walk visited (None until the first scan): lets import
         # resolution tell glob-registered assets from indexed sources.
         self._walked_files: Optional[Set[str]] = None
+        # Lazy name/suffix index over `symbols`; rebuilt when stale.
+        self._sym_index: Optional[_SymbolNameIndex] = None
+        # Edge sources whose outgoing set changed since the persisted index was
+        # last in sync with memory; None = unknown, so the next save rewrites
+        # the whole `edges` table. Only a successful SQLite load makes it known.
+        self._dirty_edge_sources: Optional[Set[str]] = None
 
         if self.use_disk_cache and os.environ.get("TOKENSAFE_GRAPH_DISK_CACHE", "1") != "0":
             self._load_disk_cache()
@@ -750,6 +821,8 @@ class CodeGraph:
 
     def _clear_graph_state(self) -> None:
         self.symbols.clear()
+        self._sym_index = None
+        self._dirty_edge_sources = None
         self.file_symbols.clear()
         self.edges.clear()
         self.rev_edges.clear()
@@ -785,6 +858,7 @@ class CodeGraph:
                         return False
 
                     self.symbols = {}
+                    self._sym_index = None
                     for row in cur.execute("SELECT sym_key, rel_path, name, kind, line_start, line_end, signature FROM symbols").fetchall():
                         self.symbols[row[0]] = CodeSymbol(
                             name=row[2],
@@ -856,6 +930,8 @@ class CodeGraph:
                         pass
 
                     self.last_scanned = float(meta.get("last_scanned", 0.0))
+                    # Memory now mirrors the persisted edges row for row.
+                    self._dirty_edge_sources = set()
                     return True
                 finally:
                     con.close()
@@ -874,6 +950,7 @@ class CodeGraph:
                     and data.get("backend") == self.backend
                 ):
                     self.symbols = {k: CodeSymbol.from_dict(v) for k, v in data.get("symbols", {}).items()}
+                    self._sym_index = None
                     self.file_symbols = {k: list(v) for k, v in data.get("file_symbols", {}).items()}
                     self.edges = {k: set(v) for k, v in data.get("edges", {}).items()}
                     self.rev_edges = {k: set(v) for k, v in data.get("rev_edges", {}).items()}
@@ -914,9 +991,21 @@ class CodeGraph:
         self._dirty_files.clear()
         self._deleted_files.clear()
         changed: Optional[Set[str]] = dirty if (dirty or deleted) else None
+        edge_sources = self._dirty_edge_sources
+        self._dirty_edge_sources = set()
         try:
             index = self._context_index()
-            index.save_graph(self, changed=changed, deleted=deleted)
+            try:
+                index.save_graph(
+                    self,
+                    changed=changed,
+                    deleted=deleted,
+                    edge_sources=None if edge_sources is None else set(edge_sources),
+                )
+            except Exception:
+                # Unknown persisted state: the next save rewrites every edge.
+                self._dirty_edge_sources = None
+                raise
             if changed is None:
                 index.sync_text(list(self.file_stats.keys()))
             else:
@@ -959,6 +1048,7 @@ class CodeGraph:
         """
         work = copy.copy(self)
         work.symbols = dict(self.symbols)
+        work._sym_index = None
         work.file_symbols = {k: list(v) for k, v in self.file_symbols.items()}
         work.edges = {k: set(v) for k, v in self.edges.items()}
         work.rev_edges = {k: set(v) for k, v in self.rev_edges.items()}
@@ -972,6 +1062,9 @@ class CodeGraph:
         work.api_links = list(self.api_links)
         work._dirty_files = set(self._dirty_files)
         work._deleted_files = set(self._deleted_files)
+        work._dirty_edge_sources = (
+            None if self._dirty_edge_sources is None else set(self._dirty_edge_sources)
+        )
         return work
 
     def _adopt(self, work: "CodeGraph") -> None:
@@ -988,7 +1081,10 @@ class CodeGraph:
             last_scanned=work.last_scanned,
             _dirty_files=work._dirty_files,
             _deleted_files=work._deleted_files,
+            _dirty_edge_sources=work._dirty_edge_sources,
             _walked_files=work._walked_files,
+            # Built against work.symbols (or None): stays valid once adopted.
+            _sym_index=work._sym_index,
         )
         self.__dict__.update(state)
 
@@ -1116,6 +1212,8 @@ class CodeGraph:
             work._link_api_routes()
 
         work.last_scanned = time.time()
+        if work._dirty_edge_sources is not None:
+            work._dirty_edge_sources |= _changed_edge_sources(self.edges, work.edges)
         self._adopt(work)
         if reindexed > 0 or self._deleted_files:
             self._save_disk_cache()
@@ -1129,6 +1227,8 @@ class CodeGraph:
         self.file_endpoints.pop(rel_path, None)
         self.file_api_calls.pop(rel_path, None)
         self.file_mounts.pop(rel_path, None)
+        if sym_keys:
+            self._sym_index = None
         for k in sym_keys:
             self.symbols.pop(k, None)
             targets = self.edges.pop(k, set())
@@ -1284,6 +1384,7 @@ class CodeGraph:
                     self.file_endpoints[rel_path].append((norm_route, None, None))
 
         # 2. Backend route definitions
+        nl_offsets: Optional[List[int]] = None  # built on the first match
         same_file_mounts: Dict[str, List[str]] = {}
         if not file_prefix:
             for (prefix, ident, module) in self.file_mounts[rel_path]:
@@ -1302,7 +1403,9 @@ class CodeGraph:
                 # declared on `router`, so app.get("/health") in the same file keeps
                 # its own path. A mounted route is not addressable unprefixed, so
                 # only the composed form is recorded.
-                line_no = content[:match.start()].count("\n") + 1
+                if nl_offsets is None:
+                    nl_offsets = _newline_offsets(content)
+                line_no = _line_at(nl_offsets, match.start())
                 method = _match_http_method(match.group(0))
                 receiver_match = _RECEIVER_RE.match(match.group(0))
                 mount_prefixes = same_file_mounts.get(receiver_match.group(1), []) if receiver_match else []
@@ -1326,7 +1429,9 @@ class CodeGraph:
                 norm_route = _normalize_route_path(route_raw)
                 if not norm_route:
                     continue
-                line_no = content[:match.start()].count("\n") + 1
+                if nl_offsets is None:
+                    nl_offsets = _newline_offsets(content)
+                line_no = _line_at(nl_offsets, match.start())
                 sym_key = self._find_enclosing_symbol(rel_path, line_no)
                 method = _match_http_method(match.group(0)) or default_method
                 self.file_api_calls[rel_path].append((norm_route, sym_key, method))
@@ -1461,6 +1566,7 @@ class CodeGraph:
 
     def _register_symbol(self, rel_path: str, file_node: str, symbol: CodeSymbol, sym_key: str):
         self.symbols[sym_key] = symbol
+        self._sym_index = None
         if sym_key not in self.file_symbols[rel_path]:
             self.file_symbols[rel_path].append(sym_key)
         self.add_edge(file_node, sym_key)
@@ -2029,13 +2135,30 @@ class CodeGraph:
     # -------------------------------------------------------------
     # 2. Neighborhood & Graph-Guided Skeletonization
     # -------------------------------------------------------------
+    def _symbol_name_index(self) -> Tuple[Dict[str, CodeSymbol], _SymbolNameIndex]:
+        """The symbols dict plus a name index that matches it.
+
+        Readers never lock: take one snapshot of `symbols` and reuse the cached
+        index only when it was built from that very dict at its current size
+        (mutation sites also drop it explicitly).
+        """
+        symbols = self.symbols
+        index = self._sym_index
+        if index is None or index.source is not symbols or index.size != len(symbols):
+            index = _SymbolNameIndex(symbols)
+            self._sym_index = index
+        return symbols, index
+
     def _match_target_keys(self, target_symbol: str, target_file: Optional[str] = None) -> List[str]:
         if target_symbol in self.symbols:
             return [target_symbol]
 
         norm_target = target_symbol.replace(".", "::")
+        symbols, index = self._symbol_name_index()
         candidates = []
-        for k, sym in self.symbols.items():
+        # Same predicate as a full scan, applied to the index hits in dict order.
+        for k in index.candidates(target_symbol, norm_target):
+            sym = symbols[k]
             if sym.name == target_symbol or k.endswith(f"::{target_symbol}") or k.endswith(f"::{norm_target}"):
                 candidates.append(k)
 
@@ -2053,7 +2176,9 @@ class CodeGraph:
         imported = []
         others = []
 
-        for k, sym in self.symbols.items():
+        symbols, index = self._symbol_name_index()
+        for k in index.candidates(callee_name):
+            sym = symbols[k]
             if sym.name == callee_name or k.endswith(f"::{callee_name}"):
                 if sym.file_path == caller_file:
                     same_file.append(k)

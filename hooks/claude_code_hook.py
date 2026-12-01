@@ -227,9 +227,11 @@ def handle(event: str, payload: dict, agent: str = AGENT) -> dict:
             try:
                 from tokensafe.agent import context as kernel
                 from tokensafe.metrics import MetricsTracker
-                turn = 0
-                with open(transcript_path, "r", encoding="utf-8", errors="replace") as tf:
-                    turn = sum(1 for ln in tf if ln.strip())
+                from tokensafe.history_compactor import HistoryCompactor
+                # Reads only what was appended since the previous prompt
+                # (state persisted across hook processes); the fold below
+                # reuses the same in-process state.
+                turn = HistoryCompactor.transcript_turns(transcript_path, persist=True)
                 if turn >= 3:
                     folded, orig_hist, folded_tok, stats = kernel.fold_history(
                         transcript_path, turn

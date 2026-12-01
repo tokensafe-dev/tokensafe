@@ -20,6 +20,7 @@ character.
 
 from __future__ import annotations
 
+import bisect
 import os
 import re
 from dataclasses import dataclass
@@ -114,6 +115,15 @@ class _Parser:
         self.text = text
         self.pos = 0
         self.entries: List[CatalogEntry] = []
+        self._nl_offsets: Optional[List[int]] = None
+
+    def _line(self, index: int) -> int:
+        """Equals `_line_of(self.text, index)`, via one shared newline table."""
+        offsets = self._nl_offsets
+        if offsets is None:
+            offsets = [m.start() for m in re.finditer("\n", self.text)]
+            self._nl_offsets = offsets
+        return bisect.bisect_left(offsets, index) + 1
 
     # -- trivia ---------------------------------------------------------
     def _skip_trivia(self) -> None:
@@ -138,7 +148,7 @@ class _Parser:
     def _expect(self, ch: str) -> None:
         if self._peek() != ch:
             raise CatalogParseError(
-                f"expected {ch!r} at offset {self.pos} (line {_line_of(self.text, self.pos)})"
+                f"expected {ch!r} at offset {self.pos} (line {self._line(self.pos)})"
             )
         self.pos += 1
 
@@ -147,7 +157,7 @@ class _Parser:
         quote = self._peek()
         if quote not in ("'", '"'):
             raise CatalogParseError(
-                f"expected string at offset {self.pos} (line {_line_of(self.text, self.pos)})"
+                f"expected string at offset {self.pos} (line {self._line(self.pos)})"
             )
         start = self.pos
         i = self.pos + 1
@@ -169,7 +179,7 @@ class _Parser:
         m = re.match(r"[A-Za-z_$][\w$]*", self.text[self.pos:])
         if not m:
             raise CatalogParseError(
-                f"expected identifier at offset {self.pos} (line {_line_of(self.text, self.pos)})"
+                f"expected identifier at offset {self.pos} (line {self._line(self.pos)})"
             )
         self.pos += m.end()
         return m.group(0)
@@ -214,7 +224,7 @@ class _Parser:
                     return
                 raise CatalogParseError(
                     f"expected ':' after key {key!r} at offset {self.pos} "
-                    f"(line {_line_of(self.text, self.pos)})"
+                    f"(line {self._line(self.pos)})"
                 )
             self.pos += 1
             path = f"{prefix}.{key}" if prefix else key
@@ -227,7 +237,7 @@ class _Parser:
                 self.pos += 1
                 return
             raise CatalogParseError(
-                f"expected ',' or '}}' at offset {self.pos} (line {_line_of(self.text, self.pos)})"
+                f"expected ',' or '}}' at offset {self.pos} (line {self._line(self.pos)})"
             )
 
     def _parse_key(self) -> str:
@@ -241,7 +251,7 @@ class _Parser:
         c = self._peek()
         if c in ("'", '"'):
             value, start, end, quote = self._parse_string()
-            self.entries.append(CatalogEntry(path, value, start, end, quote, _line_of(self.text, start)))
+            self.entries.append(CatalogEntry(path, value, start, end, quote, self._line(start)))
             return
         if c == "{":
             self.pos += 1
@@ -257,7 +267,7 @@ class _Parser:
             self.pos += 1
         if self.pos == start:
             raise CatalogParseError(
-                f"unexpected {c!r} at offset {self.pos} (line {_line_of(self.text, self.pos)})"
+                f"unexpected {c!r} at offset {self.pos} (line {self._line(self.pos)})"
             )
 
     def _parse_array_body(self, prefix: str) -> None:
@@ -279,7 +289,7 @@ class _Parser:
                 self.pos += 1
                 return
             raise CatalogParseError(
-                f"expected ',' or ']' at offset {self.pos} (line {_line_of(self.text, self.pos)})"
+                f"expected ',' or ']' at offset {self.pos} (line {self._line(self.pos)})"
             )
 
 

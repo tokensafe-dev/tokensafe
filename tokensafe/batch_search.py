@@ -390,6 +390,209 @@ def _run_rg_query(
         return None
 
 
+def _rg_submatch_texts(data: Dict[str, Any]) -> List[str]:
+    out: List[str] = []
+    for sub in data.get("submatches") or []:
+        if isinstance(sub, dict):
+            text = _rg_json_text(sub.get("match"))
+            if text:
+                out.append(text)
+    return out
+
+
+def _run_rg_text_group(
+    patterns: List[str],
+    cwd: str,
+    path_filter: Optional[str] = None,
+    case_sensitive: bool = False,
+    file_type: Optional[str] = None,
+    glob_filter: Optional[str] = None,
+    max_results: Optional[List[int]] = None,
+    scope: str = "all",
+    budget: Optional[SearchBudget] = None,
+) -> Optional[List[Tuple[List[Dict[str, Any]], Dict[str, Any]]]]:
+    """Runs several literal-text queries that share every option in ONE rg pass.
+
+    A batch of 20 text queries used to start 20 rg processes, each walking the
+    same tree. Here rg gets every pattern (`-e`) and streams JSON matches;
+    each matching line is attributed to every query whose literal occurs in it
+    (case-folded like `--ignore-case`, or exactly), and rg is stopped as soon
+    as every query has its `max_results`. There is no `--max-count`: one
+    shared per-file cap would let a frequent pattern starve the others.
+
+    Returns one (matches, stats) pair per pattern, or None when rg is missing
+    or failed (callers then run each query on its own).
+    """
+    rg_bin = shutil.which("rg")
+    if not rg_bin or not patterns:
+        return None
+    caps = list(max_results or [DEFAULT_QUERY_RESULTS] * len(patterns))
+    results: List[List[Dict[str, Any]]] = [[] for _ in patterns]
+    stats: List[Dict[str, Any]] = [{} for _ in patterns]
+
+    timeout = 5.0
+    if budget is not None:
+        if budget.expired():
+            return [([], {"stopped_reason": "time_budget"}) for _ in patterns]
+        timeout = max(0.1, min(timeout, budget.remaining()))
+
+    cmd = [rg_bin, "--json", "--color=never", "--fixed-strings"]
+    cmd.append("--case-sensitive" if case_sensitive else "--ignore-case")
+    if file_type:
+        cmd.extend(["--type", file_type])
+    if glob_filter:
+        cmd.extend(["--glob", glob_filter])
+    for d in ("node_modules", ".git", "dist", "build", ".venv", "__pycache__"):
+        cmd.extend(["--glob", f"!{d}/**"])
+    for pat in patterns:
+        cmd.extend(["-e", pat])
+    target_path = os.path.normpath(os.path.join(cwd, path_filter)) if path_filter else cwd
+    cmd.extend(["--", target_path])
+
+    needles = patterns if case_sensitive else [p.lower() for p in patterns]
+    scope_all = str(scope or "all").lower() in ("", "all")
+    killed = {"deadline": False, "done": False}
+
+    import tempfile
+    try:
+        err_file = tempfile.TemporaryFile()
+        proc = subprocess.Popen(
+            cmd, cwd=cwd, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=err_file,
+        )
+    except Exception:
+        return None
+
+    def _on_deadline() -> None:
+        killed["deadline"] = True
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+    timer = threading.Timer(timeout, _on_deadline)
+    timer.daemon = True
+    timer.start()
+    try:
+        assert proc.stdout is not None
+        for raw in proc.stdout:
+            if all(len(r) >= c for r, c in zip(results, caps)):
+                killed["done"] = True
+                break
+            try:
+                event = json.loads(raw)
+            except ValueError:
+                continue
+            if not isinstance(event, dict) or event.get("type") != "match":
+                continue
+            data = event.get("data") or {}
+            raw_file = _rg_json_text(data.get("path"))
+            if not raw_file:
+                continue
+            try:
+                l_num = int(data.get("line_number") or 0)
+            except (TypeError, ValueError):
+                l_num = 0
+            text = _rg_json_text(data.get("lines")) or ""
+            abs_file = raw_file if os.path.isabs(raw_file) else os.path.join(cwd, raw_file)
+            f_path = os.path.relpath(abs_file, cwd)
+            if not scope_all:
+                try:
+                    if not ScopedSearch.is_match_file(f_path, f_path, str(scope).lower()):
+                        continue
+                except Exception:
+                    pass
+            hay = text if case_sensitive else text.lower()
+            subs = _rg_submatch_texts(data)
+            if not case_sensitive:
+                subs = [x.lower() for x in subs]
+            entry = {"file": f_path, "line": l_num, "content": text.strip()[:180]}
+            for i, needle in enumerate(needles):
+                if len(results[i]) >= caps[i]:
+                    continue
+                if needle in hay or needle in subs:
+                    results[i].append(dict(entry))
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        timer.cancel()
+        try:
+            err_file.close()
+        except Exception:
+            pass
+        return None
+    finally:
+        if killed["done"]:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        timer.cancel()
+        try:
+            proc.wait(timeout=1.0)
+        except Exception:
+            pass
+        try:
+            proc.stdout.close()  # type: ignore[union-attr]
+        except Exception:
+            pass
+
+    err_text = ""
+    try:
+        if not killed["deadline"] and not killed["done"]:
+            err_file.seek(0)
+            err_text = err_file.read().decode("utf-8", errors="replace").strip()
+    except Exception:
+        err_text = ""
+    finally:
+        try:
+            err_file.close()
+        except Exception:
+            pass
+    if err_text and proc.returncode not in (0, 1):
+        return None
+
+    for i, cap in enumerate(caps):
+        if len(results[i]) >= cap:
+            stats[i]["stopped_reason"] = "max_results"
+        elif killed["deadline"]:
+            stats[i]["stopped_reason"] = "time_budget"
+    return list(zip(results, stats))
+
+
+def _rg_group_key(query_dict: Any, cwd: str) -> Optional[Tuple[Any, ...]]:
+    """Grouping key for queries one rg pass can answer, or None.
+
+    Only literal `text` queries qualify (a match's attribution to a regex
+    would need Rust-regex semantics in Python); they must share path, case,
+    file type, glob and scope, and have a pattern rg accepts as one line.
+    """
+    if not isinstance(query_dict, dict):
+        return None
+    q_type = str(query_dict.get("type") or "text").lower().strip()
+    if q_type != "text":
+        return None
+    pattern = str(query_dict.get("pattern") or query_dict.get("query") or "").strip()
+    if not pattern or "\n" in pattern or "\r" in pattern:
+        return None
+    path_filter = query_dict.get("path")
+    if path_filter and not os.path.exists(os.path.normpath(os.path.join(cwd, str(path_filter)))):
+        return None
+    try:
+        int(query_dict.get("max_results") or DEFAULT_QUERY_RESULTS)
+    except (TypeError, ValueError):
+        return None
+    return (
+        str(path_filter or ""),
+        bool(query_dict.get("case_sensitive")),
+        str(query_dict.get("file_type") or ""),
+        str(query_dict.get("glob") or ""),
+        str(query_dict.get("scope") or "all").lower(),
+    )
+
+
 def _iter_search_files(
     search_root: str,
     cwd: str,
@@ -673,6 +876,7 @@ def _execute_single_query(
     query_dict: Dict[str, Any],
     cwd: str,
     budget: Optional[SearchBudget] = None,
+    rg_result: Optional[Tuple[List[Dict[str, Any]], Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Executes a single search query dict.
 
@@ -752,20 +956,24 @@ def _execute_single_query(
 
     is_regex = (q_type == "regex")
     stats: Dict[str, Any] = {}
-    # Try ripgrep first
-    rg_matches = _run_rg_query(
-        pattern=pattern,
-        cwd=cwd,
-        path_filter=path_filter,
-        is_regex=is_regex,
-        case_sensitive=case_sensitive,
-        file_type=file_type,
-        glob_filter=glob_filter,
-        max_results=max_res,
-        scope=scope,
-        budget=budget,
-        stats=stats,
-    )
+    if rg_result is not None:
+        # Answered by a shared rg pass over the batch (_run_rg_text_group).
+        rg_matches, stats = rg_result[0], dict(rg_result[1])
+    else:
+        # Try ripgrep first
+        rg_matches = _run_rg_query(
+            pattern=pattern,
+            cwd=cwd,
+            path_filter=path_filter,
+            is_regex=is_regex,
+            case_sensitive=case_sensitive,
+            file_type=file_type,
+            glob_filter=glob_filter,
+            max_results=max_res,
+            scope=scope,
+            budget=budget,
+            stats=stats,
+        )
 
     try:
         if rg_matches is not None:
@@ -866,32 +1074,71 @@ def execute_batch_search(
     # Concurrent execution across queries. The executor is not used as a
     # context manager: its __exit__ joins every worker, which would block past
     # the deadline on a worker stuck in one slow system call.
-    executor = ThreadPoolExecutor(max_workers=min(len(queries), 8))
+    # Literal text queries that share every option run as one rg pass.
+    groups: Dict[Tuple[Any, ...], List[int]] = {}
+    for i, q in enumerate(queries):
+        key = _rg_group_key(q, base_dir)
+        if key is not None:
+            groups.setdefault(key, []).append(i)
+    jobs: List[List[int]] = []
+    grouped = set()
+    if shutil.which("rg"):
+        for members in groups.values():
+            if len(members) > 1:
+                jobs.append(members)
+                grouped.update(members)
+    jobs.extend([i] for i in range(len(queries)) if i not in grouped)
+
+    def _run_job(members: List[int]) -> List[Tuple[int, Dict[str, Any]]]:
+        if len(members) == 1:
+            i = members[0]
+            return [(i, _execute_single_query(queries[i], base_dir, budget))]
+        qs = [queries[i] for i in members]
+        path_filter = qs[0].get("path")
+        group = _run_rg_text_group(
+            [str(q.get("pattern") or q.get("query") or "").strip() for q in qs],
+            base_dir,
+            path_filter=path_filter,
+            case_sensitive=bool(qs[0].get("case_sensitive")),
+            file_type=qs[0].get("file_type"),
+            glob_filter=qs[0].get("glob"),
+            max_results=[int(q.get("max_results") or DEFAULT_QUERY_RESULTS) for q in qs],
+            scope=str(qs[0].get("scope") or "all").lower(),
+            budget=budget,
+        )
+        out = []
+        for pos, i in enumerate(members):
+            pre = group[pos] if group is not None else None
+            out.append((i, _execute_single_query(queries[i], base_dir, budget, rg_result=pre)))
+        return out
+
+    executor = ThreadPoolExecutor(max_workers=min(len(jobs), 8))
     try:
-        future_to_idx = {
-            executor.submit(_execute_single_query, q, base_dir, budget): i
-            for i, q in enumerate(queries)
+        future_to_members = {
+            executor.submit(_run_job, members): members for members in jobs
         }
         done, not_done = wait(
-            list(future_to_idx), timeout=budget.remaining() + _DEADLINE_GRACE_SECONDS
+            list(future_to_members), timeout=budget.remaining() + _DEADLINE_GRACE_SECONDS
         )
         for future in done:
-            idx = future_to_idx[future]
+            members = future_to_members[future]
             try:
-                results[idx] = future.result()
+                for idx, res in future.result():
+                    results[idx] = res
             except Exception as e:
-                results[idx] = {"error": str(e), "matches": [], "count": 0}
+                for idx in members:
+                    results[idx] = {"error": str(e), "matches": [], "count": 0}
         for future in not_done:
-            idx = future_to_idx[future]
             future.cancel()
-            q = queries[idx] if isinstance(queries[idx], dict) else {}
-            results[idx] = {
-                "type": str(q.get("type") or "text").lower(),
-                "pattern": str(q.get("pattern") or q.get("query") or ""),
-                "error": "batch search deadline reached before this query finished",
-                "matches": [], "count": 0,
-                "partial": True, "stopped_reason": "time_budget",
-            }
+            for idx in future_to_members[future]:
+                q = queries[idx] if isinstance(queries[idx], dict) else {}
+                results[idx] = {
+                    "type": str(q.get("type") or "text").lower(),
+                    "pattern": str(q.get("pattern") or q.get("query") or ""),
+                    "error": "batch search deadline reached before this query finished",
+                    "matches": [], "count": 0,
+                    "partial": True, "stopped_reason": "time_budget",
+                }
     finally:
         # Tell any straggler to stop at its next checkpoint, then return
         # without waiting for it.

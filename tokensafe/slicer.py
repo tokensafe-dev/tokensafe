@@ -69,7 +69,8 @@ class ToolSlicer:
             elif ch == "}":
                 depth -= 1
                 if depth == 0:
-                    return def_line_no + text[:offset + i + 1].count("\n")
+                    # Runs once per call; count in place instead of slicing a copy.
+                    return def_line_no + text.count("\n", 0, offset + i + 1)
         # Unbalanced within the cap: report the cap boundary as the end
         return window_end
 

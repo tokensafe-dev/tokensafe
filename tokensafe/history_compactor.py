@@ -3,9 +3,13 @@ History Compactor: Summarizes older multi-turn tool interactions in Antigravity 
 into a dense Consolidated State Ledger (CSL), eliminating the quadratic context explosion.
 """
 
+import copy
 import os
 import json
 import re
+import threading
+import time
+from collections import OrderedDict
 from typing import Dict, Any, Optional, List, Tuple
 from tokensafe.tokenizer import count_tokens
 
@@ -300,73 +304,169 @@ def _clean_goal_text(text: str) -> str:
         first_line = first_line[:117] + "..."
     return first_line
 
+def _step_role(step: dict) -> str:
+    role = str(step.get("role") or "")
+    if not role and isinstance(step.get("message"), dict):
+        role = str(step["message"].get("role") or "")
+    return role
+
+
+def _is_user_step(step: dict) -> bool:
+    return (
+        str(step.get("source") or "") == "USER_EXPLICIT"
+        or str(step.get("type") or "") == "USER_INPUT"
+        or _step_role(step) == "user"
+    )
+
+
+def _tool_summary(tool: Optional[Tuple[str, dict]]) -> Optional[Dict[str, str]]:
+    """The parts of a tool call the digest uses, small enough to persist."""
+    if not tool:
+        return None
+    name, args = tool
+    return {
+        "name": str(name),
+        "path": _arg_value(args, _PATH_KEYS),
+        "cmd": _arg_value(args, _COMMAND_KEYS),
+    }
+
+
+_FOLD_STATE_VERSION = 1
+_FOLD_CACHE_MAX = 16
+_FOLD_HEAD_BYTES = 256
+_FOLD_TAIL_BYTES = 64
+_FOLD_STATE_MAX_AGE = 14 * 86400
+
+
+def _new_fold_state() -> Dict[str, Any]:
+    return {
+        "v": _FOLD_STATE_VERSION,
+        "ino": None,
+        "offset": 0,
+        "head": "",
+        "tail": "",
+        "lines": 0,
+        "steps": 0,
+        "orig_tokens": 0,
+        "read_files": [],
+        "edited_files": [],
+        "executed_commands": [],
+        "key_turns": [],
+        "goal": "",
+        "fallback_goal": "",
+        "last_tool": None,
+    }
+
+
+def _apply_transcript_line(state: Dict[str, Any], line: str) -> None:
+    """Folds one transcript line into the running state. Mirrors what the
+    whole-file pass computed, so the result does not depend on how the file
+    was split into reads."""
+    line = line.strip()
+    if not line:
+        return
+    state["lines"] += 1
+    try:
+        step = json.loads(line)
+    except Exception:
+        return
+    state["steps"] += 1
+    if not isinstance(step, dict):
+        return
+    # A model-io record whose newest message is the user's prompt is the turn
+    # boundary the digest looks for.
+    if step.get("type") == "model_io" and _model_io_parts(step)[2]:
+        step["role"] = "user"
+
+    text = _extract_step_text(step)
+    if text:
+        state["orig_tokens"] += count_tokens(text)
+        if len(state["key_turns"]) < 5:
+            first_ln = text.splitlines()[0].strip()
+            if len(first_ln) > 8:
+                state["key_turns"].append(first_ln[:100])
+
+    if not _is_injected_prompt(text):
+        cleaned = _clean_goal_text(text)
+        if cleaned:
+            if _is_user_step(step):
+                state["goal"] = cleaned
+            if not state["fallback_goal"] and len(cleaned) > 15:
+                state["fallback_goal"] = cleaned
+
+    calls = _extract_step_tool_calls(step)
+    if calls:
+        state["last_tool"] = _tool_summary(calls[-1])
+    for name, args in calls:
+        if name in _READ_TOOLS:
+            p = _arg_value(args, _PATH_KEYS)
+            if p:
+                base = os.path.basename(p)
+                if base not in state["read_files"]:
+                    state["read_files"].append(base)
+        elif name in _EDIT_TOOLS:
+            p = _arg_value(args, _PATH_KEYS)
+            if p:
+                base = os.path.basename(p)
+                if base not in state["edited_files"]:
+                    state["edited_files"].append(base)
+        elif name in _COMMAND_TOOLS:
+            cmd = _arg_value(args, _COMMAND_KEYS)
+            if cmd:
+                clean_cmd = cmd.split()[0] if cmd.split() else cmd
+                if clean_cmd not in state["executed_commands"]:
+                    state["executed_commands"].append(clean_cmd)
+
+
+def _apply_transcript_bytes(state: Dict[str, Any], data: bytes) -> None:
+    text = data.decode("utf-8", errors="replace")
+    # Text-mode reads used universal newlines; keep the same line split.
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    for line in text.split("\n"):
+        _apply_transcript_line(state, line)
+
+
+def _fold_state_dir() -> str:
+    from tokensafe.paths import resolve_data_dir
+    return os.path.join(resolve_data_dir(), "fold_state")
+
+
+def _fold_state_file(key: str) -> str:
+    import hashlib
+    digest = hashlib.sha1(key.encode("utf-8", "surrogatepass")).hexdigest()[:24]
+    return os.path.join(_fold_state_dir(), digest + ".json")
+
+
 class HistoryCompactor:
     """Folds past conversation tool steps into a compact state ledger with an orientation digest."""
 
-    @classmethod
-    def build_orientation_digest(
-        cls,
-        steps: List[dict],
-        read_files: set,
-        edited_files: set,
-        executed_commands: List[str]
+    # Per-transcript running fold state: (byte offset of the last complete
+    # line, aggregates of every line before it). A prompt hook that re-read
+    # the whole transcript on every turn did O(n^2) work over a session.
+    _fold_cache: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
+    _fold_lock = threading.Lock()
+
+    @staticmethod
+    def _compose_digest(
+        active_goal: str,
+        last_tool: Optional[Dict[str, str]],
+        read_files,
+        edited_files,
+        executed_commands: List[str],
     ) -> Tuple[str, Dict[str, str]]:
-        """
-        Builds a concise 3-line Post-Compaction Orientation Digest:
-        1. Active Goal: extracted from latest user prompt
-        2. Last State: the most recent action/operation performed
-        3. Next Focus: clear immediate resumption directive
-        """
-        # 1. Active Goal
-        active_goal = ""
-        for step in reversed(steps):
-            source = str(step.get("source") or "")
-            stype = str(step.get("type") or "")
-            role = str(step.get("role") or "")
-            if not role and isinstance(step.get("message"), dict):
-                role = str(step["message"].get("role") or "")
-
-            if source == "USER_EXPLICIT" or stype == "USER_INPUT" or role == "user":
-                raw_txt = _extract_step_text(step)
-                if _is_injected_prompt(raw_txt):
-                    continue
-                cleaned = _clean_goal_text(raw_txt)
-                if cleaned:
-                    active_goal = cleaned
-                    break
-
-        if not active_goal:
-            # Fallback to key turns if any
-            for step in steps:
-                raw_txt = _extract_step_text(step)
-                if _is_injected_prompt(raw_txt):
-                    continue
-                cleaned = _clean_goal_text(raw_txt)
-                if cleaned and len(cleaned) > 15:
-                    active_goal = cleaned
-                    break
-
         if not active_goal:
             active_goal = "Resume multi-step task execution"
 
         # 2. Last State
         last_state = ""
-        last_tool = None
-        # Find the last tool call executed across all steps
-        for step in reversed(steps):
-            tcs = _extract_step_tool_calls(step)
-            if tcs:
-                last_tool = tcs[-1]
-                break
-
         if last_tool:
-            tname, targs = last_tool
-            p = _arg_value(targs, _PATH_KEYS)
+            tname = last_tool.get("name") or ""
+            p = last_tool.get("path") or ""
             base_p = os.path.basename(p) if p else ""
             if tname in _EDIT_TOOLS:
                 last_state = f"Modified {base_p or 'target files'}; changes applied"
             elif tname in _COMMAND_TOOLS:
-                cmd = _arg_value(targs, _COMMAND_KEYS)
+                cmd = last_tool.get("cmd") or ""
                 short_cmd = cmd.split()[0] if cmd.split() else cmd
                 last_state = f"Executed {short_cmd}; output processed"
             elif tname in _READ_TOOLS:
@@ -409,33 +509,193 @@ class HistoryCompactor:
         return "\n".join(digest_lines), digest_dict
 
     @classmethod
-    def measure_transcript(cls, transcript_path: str) -> int:
+    def build_orientation_digest(
+        cls,
+        steps: List[dict],
+        read_files: set,
+        edited_files: set,
+        executed_commands: List[str]
+    ) -> Tuple[str, Dict[str, str]]:
+        """
+        Builds a concise 3-line Post-Compaction Orientation Digest:
+        1. Active Goal: extracted from latest user prompt
+        2. Last State: the most recent action/operation performed
+        3. Next Focus: clear immediate resumption directive
+        """
+        # 1. Active Goal
+        active_goal = ""
+        for step in reversed(steps):
+            if _is_user_step(step):
+                raw_txt = _extract_step_text(step)
+                if _is_injected_prompt(raw_txt):
+                    continue
+                cleaned = _clean_goal_text(raw_txt)
+                if cleaned:
+                    active_goal = cleaned
+                    break
+
+        if not active_goal:
+            # Fallback to key turns if any
+            for step in steps:
+                raw_txt = _extract_step_text(step)
+                if _is_injected_prompt(raw_txt):
+                    continue
+                cleaned = _clean_goal_text(raw_txt)
+                if cleaned and len(cleaned) > 15:
+                    active_goal = cleaned
+                    break
+
+        last_tool = None
+        # Find the last tool call executed across all steps
+        for step in reversed(steps):
+            tcs = _extract_step_tool_calls(step)
+            if tcs:
+                last_tool = _tool_summary(tcs[-1])
+                break
+
+        return cls._compose_digest(active_goal, last_tool, read_files, edited_files, executed_commands)
+
+    # ------------------------------------------------------------------
+    # Incremental transcript state
+
+    @staticmethod
+    def _read_span(fh, start: int, length: int) -> bytes:
+        if length <= 0:
+            return b""
+        fh.seek(max(0, start))
+        return fh.read(length)
+
+    @classmethod
+    def _state_matches(cls, state: Dict[str, Any], fh, st) -> bool:
+        import hashlib
+        if not isinstance(state, dict) or state.get("v") != _FOLD_STATE_VERSION:
+            return False
+        if state.get("ino") != [st.st_dev, st.st_ino]:
+            return False
+        offset = state.get("offset")
+        if not isinstance(offset, int) or offset < 0 or offset > st.st_size:
+            return False
+        head = cls._read_span(fh, 0, min(_FOLD_HEAD_BYTES, offset))
+        tail_start = max(0, offset - _FOLD_TAIL_BYTES)
+        tail = cls._read_span(fh, tail_start, offset - tail_start)
+        return (
+            hashlib.sha1(head).hexdigest() == state.get("head")
+            and hashlib.sha1(tail).hexdigest() == state.get("tail")
+        )
+
+    @classmethod
+    def _stamp(cls, state: Dict[str, Any], fh, st) -> None:
+        import hashlib
+        offset = state["offset"]
+        state["ino"] = [st.st_dev, st.st_ino]
+        state["head"] = hashlib.sha1(cls._read_span(fh, 0, min(_FOLD_HEAD_BYTES, offset))).hexdigest()
+        tail_start = max(0, offset - _FOLD_TAIL_BYTES)
+        state["tail"] = hashlib.sha1(cls._read_span(fh, tail_start, offset - tail_start)).hexdigest()
+
+    @staticmethod
+    def _load_state(key: str) -> Optional[Dict[str, Any]]:
+        try:
+            with open(_fold_state_file(key), "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return data if isinstance(data, dict) else None
+        except Exception:
+            return None
+
+    @staticmethod
+    def _save_state(key: str, state: Dict[str, Any]) -> None:
+        try:
+            path = _fold_state_file(key)
+            folder = os.path.dirname(path)
+            os.makedirs(folder, exist_ok=True)
+            if not os.path.exists(path):
+                # A new session: drop state files nobody has touched for weeks.
+                cutoff = time.time() - _FOLD_STATE_MAX_AGE
+                for name in os.listdir(folder):
+                    old = os.path.join(folder, name)
+                    try:
+                        if name.endswith(".json") and os.path.getmtime(old) < cutoff:
+                            os.remove(old)
+                    except OSError:
+                        pass
+            tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(state, f, ensure_ascii=False)
+            os.replace(tmp, path)
+        except Exception:
+            pass
+
+    @classmethod
+    def _transcript_state(cls, transcript_path: str, persist: bool = False) -> Optional[Dict[str, Any]]:
+        """Running fold state for the whole transcript, reading only the bytes
+        appended since the last call. A rewritten, truncated or replaced file
+        is detected (inode, size, hashes of the head and of the bytes before
+        the saved offset) and re-read from the start. With persist=True the
+        state also survives across processes (one hook process per prompt).
+        Returns None when the file cannot be read."""
+        if not transcript_path:
+            return None
+        key = os.path.abspath(transcript_path)
+        try:
+            with open(transcript_path, "rb") as fh:
+                st = os.fstat(fh.fileno())
+                with cls._fold_lock:
+                    state = cls._fold_cache.get(key)
+                    if state is not None:
+                        cls._fold_cache.move_to_end(key)
+                if state is not None and not cls._state_matches(state, fh, st):
+                    state = None
+                if state is None and persist:
+                    state = cls._load_state(key)
+                    if state is not None and not cls._state_matches(state, fh, st):
+                        state = None
+                fresh = state is None
+                state = copy.deepcopy(state) if state is not None else _new_fold_state()
+                offset = state["offset"]
+                fh.seek(offset)
+                data = fh.read(max(0, st.st_size - offset))
+                cut = data.rfind(b"\n") + 1
+                complete, partial = data[:cut], data[cut:]
+                changed = bool(complete) or fresh
+                if changed:
+                    _apply_transcript_bytes(state, complete)
+                    state["offset"] = offset + len(complete)
+                    cls._stamp(state, fh, st)
+                with cls._fold_lock:
+                    cls._fold_cache[key] = state
+                    cls._fold_cache.move_to_end(key)
+                    while len(cls._fold_cache) > _FOLD_CACHE_MAX:
+                        cls._fold_cache.popitem(last=False)
+                if changed and persist:
+                    cls._save_state(key, state)
+        except Exception:
+            return None
+        if partial.strip():
+            # A last line without its newline still counts (as the whole-file
+            # read did); it is not cached, since the writer may still be
+            # appending to it.
+            state = copy.deepcopy(state)
+            _apply_transcript_bytes(state, partial)
+        return state
+
+    @classmethod
+    def transcript_turns(cls, transcript_path: str, persist: bool = False) -> int:
+        """Number of non-empty transcript lines, counted incrementally."""
+        state = cls._transcript_state(transcript_path, persist=persist)
+        return int(state["lines"]) if state else 0
+
+    @classmethod
+    def measure_transcript(cls, transcript_path: str, persist: bool = False) -> int:
         """Lightweight transcript mass probe: returns the token count of all
         step content without building a ledger. Used by the Context Budget HUD
         to count REAL history mass on early turns where the full fold is not
         yet active (< 3 turns) and by hooks that only need the estimate."""
         if not transcript_path or not os.path.exists(transcript_path):
             return 0
-        total = 0
-        try:
-            with open(transcript_path, "r", encoding="utf-8", errors="replace") as f:
-                for line in f:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        step = json.loads(line)
-                    except Exception:
-                        continue
-                    text = _extract_step_text(step)
-                    if text:
-                        total += count_tokens(text)
-        except Exception:
-            return 0
-        return total
+        state = cls._transcript_state(transcript_path, persist=persist)
+        return int(state["orig_tokens"]) if state else 0
 
     @classmethod
-    def fold_transcript(cls, transcript_path: str, invocation_num: int) -> Tuple[Optional[str], int, int, Dict[str, Any]]:
+    def fold_transcript(cls, transcript_path: str, invocation_num: int, persist: bool = False) -> Tuple[Optional[str], int, int, Dict[str, Any]]:
         """
         Parses transcriptPath and generates a Consolidated State Ledger if turns >= 3.
         Returns: (consolidated_ledger, orig_history_tokens, folded_tokens, stats_dict)
@@ -443,72 +703,27 @@ class HistoryCompactor:
         if invocation_num < 3 or not transcript_path or not os.path.exists(transcript_path):
             return None, 0, 0, {}
 
-        try:
-            steps = []
-            with open(transcript_path, "r", encoding="utf-8", errors="replace") as f:
-                for line in f:
-                    line = line.strip()
-                    if line:
-                        try:
-                            parsed = json.loads(line)
-                        except Exception:
-                            continue
-                        # A model-io record whose newest message is the user's
-                        # prompt is the turn boundary the digest looks for.
-                        if (
-                            isinstance(parsed, dict)
-                            and parsed.get("type") == "model_io"
-                            and _model_io_parts(parsed)[2]
-                        ):
-                            parsed["role"] = "user"
-                        steps.append(parsed)
-        except Exception:
+        state = cls._transcript_state(transcript_path, persist=persist)
+        if state is None or state["steps"] < 4:
             return None, 0, 0, {}
 
-        if len(steps) < 4:
-            return None, 0, 0, {}
-
-        read_files = set()
-        edited_files = set()
-        executed_commands = []
-        key_turns: List[str] = []
-        orig_tokens = 0
-
-        for step in steps:
-            if not isinstance(step, dict):
-                continue
-            text = _extract_step_text(step)
-            if text:
-                orig_tokens += count_tokens(text)
-                if len(key_turns) < 5:
-                    first_ln = text.splitlines()[0].strip()
-                    if len(first_ln) > 8:
-                        key_turns.append(first_ln[:100])
-
-            # Inspect tool calls (Antigravity tool_calls / Claude Code tool_use)
-            for name, args in _extract_step_tool_calls(step):
-                if name in _READ_TOOLS:
-                    p = _arg_value(args, _PATH_KEYS)
-                    if p:
-                        read_files.add(os.path.basename(p))
-                elif name in _EDIT_TOOLS:
-                    p = _arg_value(args, _PATH_KEYS)
-                    if p:
-                        edited_files.add(os.path.basename(p))
-                elif name in _COMMAND_TOOLS:
-                    cmd = _arg_value(args, _COMMAND_KEYS)
-                    if cmd:
-                        clean_cmd = cmd.split()[0] if cmd.split() else cmd
-                        if clean_cmd not in executed_commands:
-                            executed_commands.append(clean_cmd)
+        read_files = set(state["read_files"])
+        edited_files = set(state["edited_files"])
+        executed_commands = list(state["executed_commands"])
+        key_turns = list(state["key_turns"])
+        orig_tokens = int(state["orig_tokens"])
 
         # Only fold if history has accumulated significant mass (> 1,000 tokens)
         if orig_tokens < 1000:
             return None, 0, 0, {}
 
         # Build Consolidated State Ledger & Post-Compaction Orientation Digest
-        digest_text, digest_dict = cls.build_orientation_digest(
-            steps, read_files, edited_files, executed_commands
+        digest_text, digest_dict = cls._compose_digest(
+            state["goal"] or state["fallback_goal"],
+            state["last_tool"],
+            read_files,
+            edited_files,
+            executed_commands,
         )
 
         ledger_lines = ["[TOCP State Ledger]:"]

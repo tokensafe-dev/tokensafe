@@ -14,7 +14,12 @@ import sqlite3
 import time
 from typing import List, Dict, Any, Optional, Tuple
 
-from tokensafe.context_index import index_db_path
+from tokensafe.context_index import (
+    _ensure_line_spans,
+    delete_line_rows,
+    index_db_path,
+    insert_line_rows,
+)
 from tokensafe.paths import resolve_data_dir
 
 # Ignored directories and extensions reused for clean index
@@ -106,6 +111,8 @@ class CodeFTSIndex:
                                     tokenize = "unicode61"
                                 );
                             """)
+                    # Per-file rowid spans: deletes skip the full FTS5 scan.
+                    _ensure_line_spans(con)
             finally:
                 con.close()
         except Exception:
@@ -169,7 +176,8 @@ class CodeFTSIndex:
                         continue
 
                     # Remove previous lines for this file
-                    con.execute("DELETE FROM code_lines WHERE rel_path = ?;", (rel_path,))
+                    cur = con.cursor()
+                    delete_line_rows(cur, rel_path)
 
                     # Insert lines with content (bounded to avoid huge minified/base64 lines)
                     line_batch = [
@@ -177,12 +185,8 @@ class CodeFTSIndex:
                         for idx, line in enumerate(lines)
                         if line.strip() and len(line) <= 10000
                     ]
-                    if line_batch:
-                        con.executemany(
-                            "INSERT INTO code_lines (rel_path, line_no, content) VALUES (?, ?, ?);",
-                            line_batch
-                        )
-                        indexed_lines += len(line_batch)
+                    insert_line_rows(cur, rel_path, line_batch)
+                    indexed_lines += len(line_batch)
 
                     con.execute(
                         "INSERT OR REPLACE INTO file_meta (rel_path, mtime, size) VALUES (?, ?, ?);",
@@ -193,8 +197,9 @@ class CodeFTSIndex:
                 # Prune deleted files
                 deleted_paths = set(known_meta.keys()) - found_paths
                 if deleted_paths:
+                    cur = con.cursor()
                     for del_path in deleted_paths:
-                        con.execute("DELETE FROM code_lines WHERE rel_path = ?;", (del_path,))
+                        delete_line_rows(cur, del_path)
                         con.execute("DELETE FROM file_meta WHERE rel_path = ?;", (del_path,))
 
                 con.commit()
@@ -327,5 +332,9 @@ class CodeFTSIndex:
             with self._get_connection() as con:
                 con.execute("DELETE FROM code_lines")
                 con.execute("DELETE FROM file_meta")
+                try:
+                    con.execute("DELETE FROM code_line_spans")
+                except sqlite3.OperationalError:
+                    pass  # spans table never created: nothing to clear
         except Exception:
             pass

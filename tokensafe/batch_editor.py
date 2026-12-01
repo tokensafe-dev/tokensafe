@@ -256,11 +256,17 @@ def _target_occurrence_lines(content: str, target: str, limit: int = 5) -> List[
     """Start lines of the first `limit` occurrences of `target` in `content`."""
     out: List[str] = []
     scan = 0
+    # Occurrences ascend, so count newlines only since the previous hit:
+    # one pass over the prefix instead of a recount from 0 per occurrence.
+    line = 1
+    counted_to = 0
     while len(out) < limit:
         pos = content.find(target, scan)
         if pos < 0:
             break
-        out.append(str(content.count("\n", 0, pos) + 1))
+        line += content.count("\n", counted_to, pos)
+        counted_to = pos
+        out.append(str(line))
         scan = pos + 1
     return out
 

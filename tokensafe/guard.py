@@ -823,7 +823,8 @@ class TokenSafeGuard:
     def _find_unignored_sensitive_file(cls, target_dir: str) -> Optional[str]:
         """
         Returns the repo-relative path of the first unignored sensitive file, or None.
-        Prefers `git status --porcelain -uall` (skipping deleted 'D' entries).
+        Prefers git itself: `ls-files -o` for untracked files, then `status` on
+        tracked sensitive paths only (skipping deleted 'D' entries).
         """
         def _is_sensitive_name(name: str) -> bool:
             low = name.lower()
@@ -832,22 +833,44 @@ class TokenSafeGuard:
             return name in cls.SENSITIVE_GIT_FILES or (name.startswith(".env") and not any(low.endswith(suf) for suf in cls._TEMPLATE_EXAMPLES))
 
         # 1. Fast & exact: ask git itself (only lists non-ignored files).
-        try:
+        # `git status -uall` refreshed the whole index and diffed every
+        # tracked file on each `git add -A`. The same answer needs much less:
+        # untracked, non-ignored files come from `ls-files -o` (no content
+        # diff), and tracked files are filtered by name from the index first,
+        # so `git status` only runs on the few sensitive paths, if any.
+        def _git(args: List[str]) -> Optional[str]:
             res = subprocess.run(
-                ["git", "-C", target_dir, "status", "--porcelain", "-uall"],
+                ["git", "-C", target_dir, *args],
                 capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5
             )
-            if res.returncode == 0:
-                for line in res.stdout.splitlines():
-                    if len(line) >= 2 and line[:2] in (" D", "D ", "DD"):
-                        continue
-                    path_part = line[3:].strip() if len(line) > 3 else ""
-                    if path_part.startswith('"') and path_part.endswith('"'):
-                        path_part = path_part[1:-1]
-                    for candidate in (seg.strip() for seg in path_part.split("->")):
-                        if candidate and _is_sensitive_name(os.path.basename(candidate)):
-                            return candidate
-                return None
+            return res.stdout if res.returncode == 0 else None
+
+        try:
+            untracked = _git(["ls-files", "-z", "--others", "--exclude-standard", "--", ":/"])
+            if untracked is not None:
+                for candidate in untracked.split("\0"):
+                    if candidate and _is_sensitive_name(os.path.basename(candidate)):
+                        return candidate
+                tracked = _git(["ls-files", "-z", "--cached", "--", ":/"])
+                if tracked is not None:
+                    suspects = sorted({
+                        c for c in tracked.split("\0")
+                        if c and _is_sensitive_name(os.path.basename(c))
+                    })
+                    if not suspects:
+                        return None
+                    status = _git(["status", "--porcelain", "--", *suspects])
+                    if status is not None:
+                        for line in status.splitlines():
+                            if len(line) >= 2 and line[:2] in (" D", "D ", "DD"):
+                                continue
+                            path_part = line[3:].strip() if len(line) > 3 else ""
+                            if path_part.startswith('"') and path_part.endswith('"'):
+                                path_part = path_part[1:-1]
+                            for candidate in (seg.strip() for seg in path_part.split("->")):
+                                if candidate and _is_sensitive_name(os.path.basename(candidate)):
+                                    return candidate
+                        return None
         except Exception:
             pass
 

@@ -13,9 +13,16 @@ import os
 import time
 import sqlite3
 import hashlib
+import threading
+from collections import OrderedDict
 from typing import Tuple, Optional, Dict, Any
 from tokensafe.metrics import MetricsTracker
 from tokensafe.tokenizer import count_tokens
+
+_HASH_MEMO_MAX = 512
+_HASH_MEMO: "OrderedDict[tuple, str]" = OrderedDict()
+_HASH_MEMO_LOCK = threading.Lock()
+
 
 class AgentFirewall:
     """Manages cross-agent shared file cache within and across sessions."""
@@ -90,16 +97,37 @@ class AgentFirewall:
 
     @staticmethod
     def _file_content_hash(file_path: str) -> str:
-        """sha256 of the file's RAW bytes — streamed in 64KB chunks."""
+        """sha256 of the file's RAW bytes — streamed in 64KB chunks.
+
+        One smart_read_file call asks for this hash several times (delivered
+        check, firewall cache, post-read bookkeeping). The digest is memoized
+        per file version: (inode, size, mtime_ns, ctime_ns). Any write moves
+        ctime, which utime() cannot set back, so a changed file is re-hashed.
+        """
         try:
-            h = hashlib.sha256()
             with open(file_path, "rb") as f:
+                st = os.fstat(f.fileno())
+                key = (os.path.abspath(file_path), st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+                with _HASH_MEMO_LOCK:
+                    hit = _HASH_MEMO.get(key)
+                    if hit is not None:
+                        _HASH_MEMO.move_to_end(key)
+                        return hit
+                h = hashlib.sha256()
                 while True:
                     chunk = f.read(65536)
                     if not chunk:
                         break
                     h.update(chunk)
-            return h.hexdigest()
+                digest = h.hexdigest()
+                # A write that raced the read leaves a different stat: don't memoize it.
+                after = os.fstat(f.fileno())
+                if (after.st_size, after.st_mtime_ns, after.st_ctime_ns) == (st.st_size, st.st_mtime_ns, st.st_ctime_ns):
+                    with _HASH_MEMO_LOCK:
+                        _HASH_MEMO[key] = digest
+                        while len(_HASH_MEMO) > _HASH_MEMO_MAX:
+                            _HASH_MEMO.popitem(last=False)
+                return digest
         except OSError:
             return ""
 
