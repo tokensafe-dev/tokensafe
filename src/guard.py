@@ -42,7 +42,8 @@ _EXFIL_FILE = rf"(?:[\w./~-]*/)?{_EXFIL_SENSITIVE_PATH}"
 _EXFIL_NET = r"(?:sudo\s+)?(?:curl|wget|nc|ncat|netcat)"
 
 _EXFIL_PATTERNS = (
-    rf"\b{_EXFIL_NET}\b[^;|&\n]*(?:--data(?:-binary|-raw)?|--post-file|-d|-T|--upload-file)(?:[=\s]+)@?['\"]?{_EXFIL_FILE}",
+    # `--json @f` and `--data-urlencode @f` / `name@f` upload a file just like -d @f.
+    rf"\b{_EXFIL_NET}\b[^;|&\n]*(?:--data(?:-binary|-raw|-urlencode)?|--json|--post-file|-d|-T|--upload-file)(?:[=\s]+)['\"]?(?:[\w.-]*@)?['\"]?{_EXFIL_FILE}",
     rf"\b{_EXFIL_NET}\b[^;|&\n]*(?:-F|--form)\s+[^=\s]*=@['\"]?{_EXFIL_FILE}",
     rf"\b{_EXFIL_NET}\b[^;|&\n]*<\s*['\"]?{_EXFIL_FILE}",
     rf"\bcat\s+['\"]?{_EXFIL_FILE}['\"]?\s*\|\s*{_EXFIL_NET}\b",
@@ -288,10 +289,18 @@ class TokenSafeGuard:
     @classmethod
     def _stage_cmd_tokens(cls, stage: str) -> Tuple[str, List[str]]:
         tokens = cls._tokenize_stage(stage)
+        # Subshell/group wrappers: `(rm -rf /)` tokenizes to `(rm` … `/)`, which
+        # hid the command name and its target from every check.
+        tokens = [t.lstrip("({") if i == 0 or t.startswith(("(", "{")) else t for i, t in enumerate(tokens)]
+        if tokens:
+            last = tokens[-1]
+            if last.endswith((")", "}")) and "(" not in last and "{" not in last and "$" not in last:
+                tokens[-1] = last.rstrip(")}")
+        tokens = [t for t in tokens if t not in ("", "(", ")", "{", "}", "!")]
         i = 0
         while i < len(tokens):
             tok = tokens[i]
-            if tok in ("sudo", "env", "command", "time", "nohup"):
+            if tok in ("sudo", "env", "command", "time", "nohup", "exec", "builtin"):
                 i += 1
                 continue
             if "=" in tok and not tok.startswith("-") and tok.split("=", 1)[0].replace("_", "").isalnum():
@@ -301,6 +310,10 @@ class TokenSafeGuard:
         if i >= len(tokens):
             return "", []
         return os.path.basename(tokens[i]), tokens[i + 1 :]
+
+    @classmethod
+    def _mentions_code_ext(cls, text: str) -> bool:
+        return any(re.search(re.escape(ext) + r"(?![\w])", text) for ext in cls.CODE_EXTENSIONS)
 
     @classmethod
     def _is_sensitive_filename(cls, path_arg: str) -> bool:
@@ -430,8 +443,14 @@ class TokenSafeGuard:
                 )
             if has_rf:
                 for tgt in targets:
+                    tgt = tgt.rstrip(";").strip("'\"")
                     norm_tgt = tgt.rstrip("/") if tgt != "/" else "/"
-                    if tgt in _DANGEROUS_RM_TARGETS or norm_tgt in ("/", "~", "$HOME", "${HOME}", ".", "..", "*"):
+                    # Root, home (in any spelling) or cwd/parent, optionally with a
+                    # trailing `/*` or `/.*` glob: `rm -rf $HOME/*` slipped through.
+                    home_or_root = re.fullmatch(
+                        r"(?:/|~|\$HOME|\$\{HOME\}|\.{1,2})(?:/(?:\.?\*)?)?|/?\*|\.?\*", tgt
+                    )
+                    if tgt in _DANGEROUS_RM_TARGETS or home_or_root or norm_tgt in ("/", "~", "$HOME", "${HOME}", ".", "..", "*"):
                         return GuardResult(
                             blocked=True,
                             check_name="DESTRUCTIVE_RM",
@@ -560,11 +579,21 @@ class TokenSafeGuard:
         # keys, credential bundles) pulls live secrets into the model context —
         # and off the machine — even without any exfil pipe. Example files are exempt.
         def _is_secret_file_read(path: str) -> bool:
-            base = os.path.basename(path.strip("'\"")).lower()
+            clean = path.strip("'\"").replace("\\", "/")
+            base = os.path.basename(clean).lower()
             if not base:
                 return False
             if "example" in base or "sample" in base or "template" in base:
                 return False
+            # Per-user credential stores (cloud CLIs, package registries, netrc).
+            parent = os.path.basename(os.path.dirname(clean)).lower()
+            if base in (".npmrc", ".pypirc", ".netrc", ".pgpass", ".git-credentials"):
+                return True
+            if (parent, base) in (
+                (".aws", "credentials"), (".docker", "config.json"), (".kube", "config"),
+                ("gcloud", "application_default_credentials.json"),
+            ):
+                return True
             if base == ".env" or base.startswith(".env."):
                 return True
             if base.endswith((".pem", ".key", ".p12", ".pfx", ".keystore")):
@@ -714,8 +743,7 @@ class TokenSafeGuard:
             path_args = positionals
 
         for p in path_args:
-            low_p = p.lower()
-            if any(low_p.endswith(ext) or ext in low_p for ext in cls.CODE_EXTENSIONS):
+            if cls._mentions_code_ext(p.lower()):
                 return True
             segs = [s for s in re.split(r"[/\\]", p.strip("\"'")) if s]
             if any(s in cls.CODE_DIRS for s in segs):
@@ -756,7 +784,9 @@ class TokenSafeGuard:
 
                 if cmd_tok in ("grep", "egrep", "rg", "ripgrep") or is_git_grep:
                     effective_args = cmd_args[cmd_args.index("grep") + 1:] if is_git_grep else cmd_args
-                    has_code_ext = any(ext in sub_cmd for ext in cls.CODE_EXTENSIONS)
+                    # Whole extension only: a substring test took `.js` in
+                    # `package.json`, `.c` in `.cfg` and `.h` in `.html` for code.
+                    has_code_ext = cls._mentions_code_ext(sub_cmd)
                     has_code_dir = cls._has_code_target_in_args("grep" if is_git_grep else cmd_tok, effective_args)
                     is_recursive_grep = (cmd_tok in ("grep", "egrep") or is_git_grep) and any(
                         (a.startswith("-") and not a.startswith("--") and ("r" in a or "R" in a)) or a == "--recursive"
@@ -775,7 +805,9 @@ class TokenSafeGuard:
                         )
 
                 elif cmd_tok == "find":
-                    has_code_ext = any(ext in sub_cmd for ext in cls.CODE_EXTENSIONS)
+                    # Whole extension only: a substring test took `.js` in
+                    # `package.json`, `.c` in `.cfg` and `.h` in `.html` for code.
+                    has_code_ext = cls._mentions_code_ext(sub_cmd)
                     has_code_dir = cls._has_code_target_in_args(cmd_tok, cmd_args) or bool(cls._CODE_DIR_RE.search(sub_cmd))
                     is_root_file_crawl = any(a in (".", "./") for a in cmd_args[:2]) and ("-type" in cmd_args and "f" in cmd_args)
                     if has_code_ext or has_code_dir or is_root_file_crawl:

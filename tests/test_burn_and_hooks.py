@@ -62,7 +62,8 @@ class TestPreToolUseAllAgents(unittest.TestCase):
         })
         self.assertEqual(denied_read["hookSpecificOutput"]["permissionDecision"], "deny")
 
-        # Large source file Read without bounds -> allow + additionalContext advisory
+        # Large source file Read without bounds -> additionalContext advisory only;
+        # no permissionDecision, so the host's own Read permission flow still runs
         big_py = os.path.join(self._tmp, "big_mod.py")
         with open(big_py, "w", encoding="utf-8") as f:
             for i in range(320):
@@ -72,7 +73,7 @@ class TestPreToolUseAllAgents(unittest.TestCase):
             "tool_input": {"file_path": big_py},
             "session_id": "zc_1",
         })
-        self.assertEqual(adv["hookSpecificOutput"]["permissionDecision"], "allow")
+        self.assertNotIn("permissionDecision", adv["hookSpecificOutput"])
         self.assertIn("smart_read_file", adv["hookSpecificOutput"]["additionalContext"])
 
         # Edit with secret -> deny

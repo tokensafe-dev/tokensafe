@@ -187,8 +187,8 @@ class OUMVGateway:
         ]
 
         with ThreadPoolExecutor(max_workers=6) as executor:
-            future_fe = executor.submit(cls._probe_candidates, fe_candidates, "frontend") if not st["fe"] else None
-            future_be = executor.submit(cls._probe_candidates, be_candidates, "backend") if not st["be"] else None
+            future_fe = executor.submit(cls._probe_candidates, fe_candidates, "frontend", ws) if not st["fe"] else None
+            future_be = executor.submit(cls._probe_candidates, be_candidates, "backend", ws) if not st["be"] else None
 
             if future_fe:
                 found_fe = future_fe.result()
@@ -389,11 +389,13 @@ class OUMVGateway:
         return removed
 
     @classmethod
-    def _probe_candidates(cls, urls: List[str], kind: str) -> Optional[Dict[str, Any]]:
+    def _probe_candidates(cls, urls: List[str], kind: str, workspace_dir: Optional[str] = None) -> Optional[Dict[str, Any]]:
         for url in urls:
             try:
                 res = cls._rpc_call(url, "oumv/handshake", {"protocolVersion": "1.0.0"}, timeout=0.35)
                 if res and isinstance(res, dict) and "runtimeInfo" in res:
+                    if workspace_dir is not None and not cls._probed_runtime_belongs_to(res, url, workspace_dir):
+                        continue
                     return {
                         "kind": kind,
                         "name": res.get("runtimeInfo", {}).get("name", f"{kind}-runtime"),
@@ -424,6 +426,41 @@ class OUMVGateway:
             except Exception:
                 continue
         return None
+
+    @classmethod
+    def _probed_runtime_belongs_to(cls, handshake: Dict[str, Any], url: str, workspace_dir: str) -> bool:
+        """Whether a runtime found by a well-known-port probe may serve `workspace_dir`.
+
+        Port probes (5173, 3000, …) find whatever dev server listens there, which
+        may belong to another checkout: workspace B then observed and mutated
+        workspace A's runtime. A runtime that reports its root must match; one that
+        reports none is refused when another workspace in this process already
+        adopted that URL (one dev server serves one root).
+        """
+        want = cls._ws_key(workspace_dir)
+        info = handshake.get("runtimeInfo") if isinstance(handshake.get("runtimeInfo"), dict) else {}
+        reported = None
+        for src in (info, handshake):
+            for key in ("workspaceRoot", "root", "cwd"):
+                val = src.get(key) if isinstance(src, dict) else None
+                if isinstance(val, str) and val.strip():
+                    reported = val.strip()
+                    break
+            if reported:
+                break
+        if reported:
+            try:
+                return os.path.realpath(os.path.abspath(reported)) == want
+            except Exception:
+                return False
+        for ws_key, st in cls._workspace_states.items():
+            if ws_key == want:
+                continue
+            for slot in ("fe", "be"):
+                entry = st.get(slot)
+                if entry and entry.get("url") == url:
+                    return False
+        return True
 
     @classmethod
     def _runtime_is_reachable(cls, url: Optional[str], token: Optional[str] = None) -> bool:

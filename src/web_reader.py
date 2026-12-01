@@ -15,6 +15,7 @@ import ipaddress
 import urllib.request
 import urllib.parse
 import urllib.error
+import http.client
 import sqlite3
 import time
 import hashlib
@@ -146,6 +147,72 @@ class _HTMLToMarkdownParser(HTMLParser):
         return cleaned
 
 
+def _guarded_create_connection(address, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, source_address=None, *args, **kwargs):
+    """socket.create_connection that refuses non-public addresses at connect time.
+
+    is_safe_url resolves the name once and urllib resolves it again to connect;
+    a DNS-rebinding host answers public the first time and 127.0.0.1 / 169.254.x
+    the second. Resolving here and connecting to the checked IP closes that gap.
+    TLS still verifies the certificate against the hostname (server_hostname is
+    the connection's host, not the IP).
+    """
+    host, port = address[0], address[1]
+    infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    checked = []
+    for family, socktype, proto, _canon, sockaddr in infos:
+        ip = ipaddress.ip_address(str(sockaddr[0]).split("%", 1)[0])
+        if not WebReader._is_public_ip(ip):
+            raise OSError(f"TokenSafe: connection to non-public address {ip} ({host}) blocked")
+        checked.append(sockaddr)
+    last_err: Optional[BaseException] = None
+    for sockaddr in checked:
+        try:
+            return socket.create_connection((sockaddr[0], port), timeout, source_address)
+        except OSError as exc:
+            last_err = exc
+    raise last_err or OSError(f"TokenSafe: no address for {host}")
+
+
+def _is_direct_request(req) -> bool:
+    """True unless urllib routed the request through a configured proxy."""
+    if getattr(req, "_tunnel_host", None):
+        return False
+    try:
+        return (req.host or "").lower() == (urllib.parse.urlsplit(req.full_url).netloc or "").lower()
+    except Exception:
+        return True
+
+
+class _GuardedHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._create_connection = _guarded_create_connection
+
+
+class _GuardedHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._create_connection = _guarded_create_connection
+
+
+class _SafeHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req):
+        if not _is_direct_request(req):
+            return super().http_open(req)
+        return self.do_open(_GuardedHTTPConnection, req)
+
+
+class _SafeHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        if not _is_direct_request(req):
+            return super().https_open(req)
+        return self.do_open(_GuardedHTTPSConnection, req, context=self._context)
+
+
+def _safe_opener():
+    return urllib.request.build_opener(_SafeRedirectHandler, _SafeHTTPHandler, _SafeHTTPSHandler)
+
+
 class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Blocks redirect hops that leave the safe-URL zone (public → localhost/DMZ)."""
 
@@ -212,8 +279,16 @@ class WebReader:
             parsed = urllib.parse.urlparse(url.strip())
             if parsed.username or parsed.password or "@" in parsed.netloc:
                 return True
+            # A credential in the query string (?token=…, presigned S3 URLs) makes
+            # the page private. sanitize_url strips it from the cache key, so
+            # caching it published the private page under the public URL to the
+            # local and team caches, for anyone asking with another or no token.
+            for key, _value in urllib.parse.parse_qsl(parsed.query, keep_blank_values=True):
+                low = key.lower()
+                if low in cls._SENSITIVE_QUERY_PARAMS or low.startswith("x-amz-"):
+                    return True
         except Exception:
-            pass
+            return True
         return False
 
     @classmethod
@@ -417,7 +492,10 @@ class WebReader:
                     if not cls._is_public_ip(ip):
                         return False
             except socket.gaierror:
-                pass  # Allow offline mocked unit tests where DNS isn't reachable
+                # Fail closed: an unresolvable host is not proven public. The
+                # connection itself is re-checked at connect time anyway
+                # (_guarded_create_connection), which also defeats DNS rebinding.
+                return False
             return True
         except Exception:
             return False
@@ -475,7 +553,7 @@ class WebReader:
         req = urllib.request.Request(url, headers=headers)
 
         try:
-            _opener = urllib.request.build_opener(_SafeRedirectHandler)
+            _opener = _safe_opener()
             with _opener.open(req, timeout=timeout) as resp:
                 status = resp.status
                 if status >= 400:
@@ -524,7 +602,7 @@ class WebReader:
         }
         req = urllib.request.Request(url, headers=headers)
         try:
-            opener = urllib.request.build_opener(_SafeRedirectHandler)
+            opener = _safe_opener()
             with opener.open(req, timeout=timeout) as resp:
                 status = int(getattr(resp, "status", 0) or 0)
                 raw = resp.read(max_bytes + 1)

@@ -49,7 +49,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY --from=builder /dist/tokensafe-proxy /app/tokensafe-proxy
 RUN chmod +x /app/tokensafe-proxy
 
-ENV HOST=0.0.0.0
+ENV TOKENSAFE_HOST=0.0.0.0
 ENV PORT=8765
 ENV TOKENSAFE_DATA_DIR=/app/data
 ENV PYTHONUNBUFFERED=1

@@ -50,7 +50,14 @@ class TestBundleProbe(unittest.TestCase):
         self.url = f"http://127.0.0.1:{self.port}/"
 
     def _safe_get(self):
-        return patch.object(WebReader, "is_safe_url", classmethod(lambda cls, url: True))
+        # The probe targets this test's own loopback server: lift both the URL
+        # check and the connect-time address guard that would refuse 127.0.0.1.
+        import contextlib
+        import socket
+        stack = contextlib.ExitStack()
+        stack.enter_context(patch.object(WebReader, "is_safe_url", classmethod(lambda cls, url: True)))
+        stack.enter_context(patch("src.web_reader._guarded_create_connection", socket.create_connection))
+        return stack
 
     def test_probe_discovers_hashed_chunks_and_checks_strings(self):
         with self._safe_get():

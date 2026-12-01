@@ -108,6 +108,8 @@ class TestWebReaderCache(unittest.TestCase):
         self.assertIn("Content from L3", content)
         mock_build_opener.assert_not_called()
 
+    # Fake hosts do not resolve; is_safe_url now fails closed on DNS errors.
+    @patch("src.web_reader.socket.getaddrinfo", new=lambda *a, **k: [(2, 1, 6, "", ("93.184.216.34", 443))])
     @patch("src.team_cache.TeamCache.put")
     @patch("urllib.request.build_opener")
     def test_authenticated_requests_bypass_l3(self, mock_build_opener, mock_team_put):
@@ -130,6 +132,8 @@ class TestWebReaderCache(unittest.TestCase):
         # Should NOT push private docs with Auth headers to L3 TeamCache
         mock_team_put.assert_not_called()
 
+    # Fake hosts do not resolve; is_safe_url now fails closed on DNS errors.
+    @patch("src.web_reader.socket.getaddrinfo", new=lambda *a, **k: [(2, 1, 6, "", ("93.184.216.34", 443))])
     @patch("src.team_cache.TeamCache.put")
     @patch("urllib.request.build_opener")
     def test_userinfo_url_bypasses_l3(self, mock_build_opener, mock_team_put):

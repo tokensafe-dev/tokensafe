@@ -890,10 +890,13 @@ def evaluate_cc_pre_tool_use(payload: Dict[str, Any], agent: str) -> Dict[str, A
             ) if msg
         ]
         if advisories:
+            # Advisory only: no permissionDecision, so the user's normal Read
+            # permission flow still runs. Returning "allow" here auto-approved
+            # any large read (even outside the project) just because a hint fired,
+            # the same bug the edit branch above already removed.
             return {
                 "hookSpecificOutput": {
                     "hookEventName": "PreToolUse",
-                    "permissionDecision": "allow",
                     "additionalContext": "\n".join(advisories),
                 }
             }

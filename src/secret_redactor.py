@@ -57,6 +57,16 @@ class SecretRedactor:
 
         # AI Provider Keys
         (
+            "openai_service_key",
+            re.compile(r"\bsk-(?:svcacct|admin)-[A-Za-z0-9_-]{40,}\b"),
+            "sk-svcacct-MOCK"
+        ),
+        (
+            "google_api_key",
+            re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"),
+            "AIza_MOCK"
+        ),
+        (
             "openai_key",
             re.compile(r"\bsk-proj-[A-Za-z0-9_-]{40,}\b"),
             "sk-proj-MOCK_OPENAI_KEY_ANCHOR"
@@ -77,6 +87,11 @@ class SecretRedactor:
             "github_token",
             re.compile(r"\b((?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{22,})\b"),
             "ghp_MOCK_GITHUB_TOKEN_ANCHOR"
+        ),
+        (
+            "gitlab_token",
+            re.compile(r"\bglpat-[0-9A-Za-z_-]{20,}\b"),
+            "glpat-MOCK"
         ),
         (
             "slack_token",
@@ -135,6 +150,13 @@ class SecretRedactor:
         (re.compile(r"\bsk-ant-[A-Za-z0-9_-]{40,}\b"), "Detected live Anthropic API key hardcoded in code"),
         (re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36}\b|\bgithub_pat_[A-Za-z0-9_]{22,}\b"), "Detected GitHub personal access token hardcoded in code"),
         (re.compile(r"\bxox[baprs]-[0-9a-zA-Z-]{24,}\b"), "Detected Slack API token hardcoded in code"),
+        (re.compile(r"\bsk-(?:svcacct|admin)-[A-Za-z0-9_-]{40,}\b"), "Detected OpenAI service-account/admin key hardcoded in code"),
+        (re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"), "Detected Google API key hardcoded in code"),
+        (re.compile(r"\bglpat-[0-9A-Za-z_-]{20,}\b"), "Detected GitLab personal access token hardcoded in code"),
+        (
+            re.compile(r"""(?i)['"]?(?:aws_secret_access_key|aws_secret_key)['"]?\s*[:=]\s*['"]?[A-Za-z0-9/+=]{40}(?![A-Za-z0-9/+=])"""),
+            "Detected AWS secret access key hardcoded in code",
+        ),
     )
 
     @classmethod

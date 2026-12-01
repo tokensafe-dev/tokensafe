@@ -52,6 +52,25 @@ HARDENED_GIT_BASE_ARGS = [
 _TEXTCONV_SUBCOMMANDS = frozenset({"diff", "log", "show", "blame"})
 
 
+# Real git long options that happen to be prefixes of a blocked one. git's
+# parse-options takes an exact match over an abbreviation, so these stay legal.
+_EXACT_SAFE_GIT_LONG_OPTIONS = frozenset({"--text"})
+
+
+def _abbreviates_blocked_git_option(tok: str, blocked: Tuple[str, ...]) -> bool:
+    """True when `tok` is an abbreviation git would expand to a blocked long option.
+
+    git accepts any unambiguous prefix of a long option, so `--cont /etc/hosts`
+    means `--contents /etc/hosts` and the exact-match block list missed it.
+    """
+    if not tok.startswith("--") or len(tok) <= 2:
+        return False
+    name = tok.split("=", 1)[0].lower()
+    if name in _EXACT_SAFE_GIT_LONG_OPTIONS:
+        return False
+    return any(p.startswith("--") and p != name and p.startswith(name) for p in blocked)
+
+
 def _is_git_command_safe(args_str: str) -> Tuple[bool, str, List[str]]:
     """Checks if git command is strictly read-only and returns tokens."""
     tokens = [t for t in re.split(r"\s+", args_str.strip()) if t]
@@ -87,6 +106,8 @@ def _is_git_command_safe(args_str: str) -> Tuple[bool, str, List[str]]:
             return False, f"Destructive flag '{tok}' is disallowed in batch_search.", []
         if any(tok == p or tok.startswith(p + "=") for p in _BLOCKED_GIT_PREFIXES):
             return False, f"Git flag '{tok}' is disallowed in batch_search.", []
+        if _abbreviates_blocked_git_option(tok, _BLOCKED_GIT_PREFIXES):
+            return False, f"Git flag '{tok}' abbreviates a disallowed option in batch_search.", []
         if subcmd in ("branch", "tag") and not tok.startswith("-"):
             prev = tokens[idx - 1]
             if prev not in ("--contains", "--no-contains", "--merged", "--no-merged", "--sort", "--format", "--points-at", "-l", "--list"):

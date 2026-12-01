@@ -15,6 +15,7 @@ import queue
 import threading
 import urllib.request
 import urllib.error
+import urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from typing import Dict, Any, List, Optional, Tuple
 
@@ -34,7 +35,69 @@ from src.tool_pruner import _tool_name, apply_subset, detect_prune_miss
 from src.paths import resolve_data_dir
 
 DEFAULT_PORT = 8765
-DEFAULT_HOST = os.environ.get("HOST", os.environ.get("TOKENSAFE_HOST", "127.0.0.1"))
+def _in_container() -> bool:
+    if os.path.exists("/.dockerenv") or os.path.exists("/run/.containerenv"):
+        return True
+    try:
+        with open("/proc/1/cgroup", "r", encoding="utf-8") as fh:
+            data = fh.read()
+        return any(k in data for k in ("docker", "containerd", "kubepods", "podman"))
+    except OSError:
+        return False
+
+
+def _resolve_bind_host() -> str:
+    """Interface the proxy listens on: loopback unless explicitly widened.
+
+    TOKENSAFE_HOST is the explicit switch. The generic HOST variable is set by
+    many dev setups (HOST=0.0.0.0 for a front-end dev server); honoring it on a
+    workstation turned the proxy into a LAN relay that injects the server-side
+    API keys. It is still honored inside a container, where the published-port
+    mapping is the boundary (the shipped Dockerfile uses it).
+    """
+    explicit = os.environ.get("TOKENSAFE_HOST", "").strip()
+    if explicit:
+        return explicit
+    legacy = os.environ.get("HOST", "").strip()
+    if legacy and _in_container():
+        return legacy
+    return "127.0.0.1"
+
+
+DEFAULT_HOST = _resolve_bind_host()
+
+_LOOPBACK_ORIGIN_HOSTS = frozenset({"127.0.0.1", "localhost", "0.0.0.0", "::1", "[::1]"})
+
+
+def _origin_allowed(origin: str, custom_origins: str = "") -> bool:
+    """Exact scheme+host match for the browser Origin header (port free on loopback).
+
+    A `startswith("http://localhost")` test also accepted
+    `http://localhost.evil.com`, a host the attacker controls.
+    """
+    try:
+        parsed = urllib.parse.urlsplit(origin.strip())
+    except ValueError:
+        return False
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").lower()
+    if not scheme or not host:
+        return False
+    if scheme == "http" and host in _LOOPBACK_ORIGIN_HOSTS:
+        return True
+    if scheme == "https" and host == "tokensafe.dev":
+        return True
+    origin_norm = f"{scheme}://{parsed.netloc.lower()}"
+    for allowed in (o.strip() for o in (custom_origins or "").split(",")):
+        if not allowed:
+            continue
+        try:
+            a = urllib.parse.urlsplit(allowed)
+        except ValueError:
+            continue
+        if a.scheme and a.netloc and origin_norm == f"{a.scheme.lower()}://{a.netloc.lower()}":
+            return True
+    return False
 DEFAULT_UPSTREAM = "https://api.deepseek.com/v1"
 
 class EventBroadcaster:
@@ -1090,17 +1153,12 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
     def _validate_origin(self) -> bool:
         """Protects against DNS rebinding and cross-origin attacks from arbitrary browser origins."""
         origin = self.headers.get("Origin", "")
-        if origin:
-            allowed_prefixes = ["http://127.0.0.1", "http://localhost", "http://0.0.0.0", "https://tokensafe.dev"]
-            custom_origins = os.environ.get("TOKENSAFE_ALLOWED_ORIGINS", "")
-            if custom_origins:
-                allowed_prefixes.extend([o.strip() for o in custom_origins.split(",") if o.strip()])
-            if not any(origin.startswith(a) for a in allowed_prefixes):
-                self.send_response(403)
-                self.send_header("Content-Type", "application/json")
-                self.end_headers()
-                self.wfile.write(b'{"error": "Forbidden: Untrusted cross-origin request rejected"}')
-                return False
+        if origin and not _origin_allowed(origin, os.environ.get("TOKENSAFE_ALLOWED_ORIGINS", "")):
+            self.send_response(403)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"error": "Forbidden: Untrusted cross-origin request rejected"}')
+            return False
         return True
 
     def do_GET(self):
