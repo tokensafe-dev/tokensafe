@@ -60,7 +60,7 @@ from tokensafe.session_context import current_root, current_session_id
 
 SERVER_INFO = {
     "name": "tokensafe-mcp",
-    "version": "5.0.7"
+    "version": "5.0.8"
 }
 
 # MCP client attribution: the initialize handshake carries clientInfo, which
