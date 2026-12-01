@@ -24,6 +24,18 @@ class CloudUrlTest(unittest.TestCase):
             self.assertEqual(cloud_base_url(), "https://staging.tokensafe.dev")
 
 
+class RepoScopeTest(unittest.TestCase):
+    def test_repo_scoped_types_differ_per_checkout_but_prompts_do_not(self):
+        with mock.patch("os.getcwd", return_value="/tmp/repo-a"):
+            a = TeamCache.scoped_key("SKELETON", "src/a.py::f")
+        with mock.patch("os.getcwd", return_value="/tmp/repo-b"):
+            b = TeamCache.scoped_key("SKELETON", "src/a.py::f")
+        self.assertNotEqual(a, b)
+        self.assertTrue(a.startswith("repo:"))
+        with mock.patch("os.getcwd", return_value="/tmp/repo-b"):
+            self.assertEqual(TeamCache.scoped_key("PROMPT", "hello"), "hello")
+
+
 class CooldownTest(unittest.TestCase):
     def setUp(self):
         TeamCache._cooldowns.clear()
@@ -42,9 +54,11 @@ class CooldownTest(unittest.TestCase):
 
 class LiveRelayOptOutTest(unittest.TestCase):
     def test_telemetry_disabled_stops_the_relay_before_it_queues(self):
-        relay = LiveRelay()
-        with mock.patch.dict(os.environ, {"TOKENSAFE_TELEMETRY_DISABLED": "1"}, clear=False):
-            relay.record("optimization", {"saved_tokens": 10})
+        import tempfile
+        with mock.patch.dict(os.environ, {"TOKENSAFE_DATA_DIR": tempfile.mkdtemp()}, clear=False):
+            relay = LiveRelay()
+            with mock.patch.dict(os.environ, {"TOKENSAFE_TELEMETRY_DISABLED": "1"}, clear=False):
+                relay.record("optimization", {"saved_tokens": 10})
         self.assertEqual(len(relay._ring), 0)
 
 

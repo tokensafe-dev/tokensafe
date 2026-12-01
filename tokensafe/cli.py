@@ -1741,6 +1741,12 @@ def main(argv: Optional[List[str]] = None):
             print()
 
         print(EnvironmentAuditor.format_cli_report())
+        if "--prod" in args:
+            if "--fix" in args:
+                fixed_perms = EnvironmentAuditor.fix_prod_permissions()
+                for path in fixed_perms:
+                    print(f"  \033[32m✔\033[0m chmod 600 {path}")
+            print(EnvironmentAuditor.format_prod_report())
 
         # Honest per-host feature matrix: what is enforced vs merely available.
         try:
