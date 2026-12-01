@@ -205,11 +205,15 @@ class TestAcceleratorFeatures(unittest.TestCase):
         with open(os.path.join(self.tmp_dir, "package.json"), "w", encoding="utf-8") as f:
             f.write('{"scripts": {"test": "vitest run"}}')
 
+        # A manager that is not installed cannot run the project's script, so the
+        # resolver honestly returns None (the edit is then reported unverified
+        # instead of inventing a verdict). CI installs pnpm after some test jobs,
+        # so the expectation follows PATH.
         cases = [
             (None, ["npm", "test", "--silent"]),
-            ("pnpm-lock.yaml", ["pnpm", "test"]),
-            ("yarn.lock", ["yarn", "test"]),
-            ("bun.lockb", ["bun", "run", "test"]),
+            ("pnpm-lock.yaml", ["pnpm", "test"] if shutil.which("pnpm") else None),
+            ("yarn.lock", ["yarn", "test"] if shutil.which("yarn") else None),
+            ("bun.lockb", ["bun", "run", "test"] if shutil.which("bun") else None),
         ]
         for lockfile, expected in cases:
             for name in ("package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lockb", "bun.lock"):
@@ -221,6 +225,8 @@ class TestAcceleratorFeatures(unittest.TestCase):
                     f.write("{}\n")
             got = detect_verify_command(self.tmp_dir)
             self.assertEqual(got, expected, f"lockfile={lockfile}")
+            if got is None:
+                continue
             argv, err, _ = validate_verify_command(" ".join(got), self.tmp_dir)
             self.assertIsNotNone(argv, f"auto command {got} must survive the allowlist: {err}")
 
