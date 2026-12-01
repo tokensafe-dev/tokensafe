@@ -14,6 +14,7 @@ Features:
 import os
 import sys
 import json
+import uuid
 import time
 import secrets
 import sqlite3
@@ -179,6 +180,17 @@ class TelemetrySync:
                 state[key] = durable
         if durable_rollup:
             state["lifetime_rollup_synced"] = True
+        # Durable event cursor: a lost sync_state.json must not replay every event.
+        raw_cursor = _sync_meta_read(db_path, "last_synced_event_id")
+        try:
+            durable_cursor = int(raw_cursor) if raw_cursor is not None else 0
+        except (TypeError, ValueError):
+            durable_cursor = 0
+        try:
+            json_cursor = int(state.get("last_synced_event_id", 0) or 0)
+        except (TypeError, ValueError):
+            json_cursor = 0
+        state["last_synced_event_id"] = max(json_cursor, durable_cursor)
         return state
 
     @classmethod
@@ -289,7 +301,25 @@ class TelemetrySync:
                 }
 
             state = cls.get_state()
-            last_id = 0 if force else state.get("last_synced_event_id", 0)
+            prev_last_id = int(state.get("last_synced_event_id", 0) or 0)
+            # Every event carries an idempotency key (ev:<install>:<id>) that the
+            # server deduplicates on, so a re-send is harmless. Events synced
+            # before keys existed were stored unkeyed: `force` therefore rewinds
+            # only to the first keyed event, never to 0 (that duplicated the
+            # whole history server-side).
+            install_id = _sync_meta_read(db_path, "install_id") or ""
+            if not install_id:
+                install_id = uuid.uuid4().hex
+                _sync_meta_write(db_path, {"install_id": install_id})
+            keyed_from_raw = _sync_meta_read(db_path, "keyed_from_event_id")
+            try:
+                keyed_from = int(keyed_from_raw) if keyed_from_raw is not None else None
+            except (TypeError, ValueError):
+                keyed_from = None
+            if keyed_from is None:
+                keyed_from = prev_last_id
+                _sync_meta_write(db_path, {"keyed_from_event_id": keyed_from})
+            last_id = min(prev_last_id, keyed_from) if force else prev_last_id
 
             try:
                 from tokensafe.metrics import MetricsTracker
@@ -487,7 +517,8 @@ class TelemetrySync:
                         "model": model_name,
                         "agent": agent_name,
                         "timestamp": ts_int,
-                        "measurement": resolve_measurement(str(r["event_type"] or "PROMPT"), r["measurement"])
+                        "measurement": resolve_measurement(str(r["event_type"] or "PROMPT"), r["measurement"]),
+                        "client_event_id": f"ev:{install_id}:{ev_id}",
                     }))
 
                 for i in range(0, len(formatted_items), batch_size):
@@ -524,8 +555,12 @@ class TelemetrySync:
                                     pass
                                 acked_count = processed_n if chunk else 0
                                 total_sent += acked_count
-                                cumulative_synced += acked_count
                                 committed_items = batch_items[:processed_n] if chunk else batch_items
+                                # A forced re-send of already-synced events is not new.
+                                cumulative_synced += sum(
+                                    1 for ev_id, ev_payload in committed_items
+                                    if ev_payload is not None and (ev_id is None or ev_id > prev_last_id)
+                                )
                                 for ev_id, ev_payload in committed_items:
                                     if ev_id is not None and ev_id > current_last_id:
                                         current_last_id = ev_id
@@ -552,6 +587,23 @@ class TelemetrySync:
                                     "last_synced_rollup_orig": last_synced_rollup_orig,
                                     "last_synced_rollup_usd": last_synced_rollup_usd,
                                 })
+                                if current_last_id > prev_last_id:
+                                    _sync_meta_write(db_path, {"last_synced_event_id": current_last_id})
+                                if chunk and processed_n < len(chunk):
+                                    # The server accepted only a prefix. Sending the
+                                    # next batch would move the cursor past the
+                                    # rejected events and lose them: stop here and
+                                    # resume from the last acknowledged event.
+                                    return {
+                                        "success": True,
+                                        "partial": True,
+                                        "synced_events": total_sent,
+                                        "total_synced": cumulative_synced,
+                                        "message": (
+                                            f"Server accepted {processed_n} of {len(chunk)} events; "
+                                            "the rest will be sent on the next sync."
+                                        ),
+                                    }
                             else:
                                 return _record_failure(f"Server returned HTTP {resp.status}")
                     except urllib.error.HTTPError as he:

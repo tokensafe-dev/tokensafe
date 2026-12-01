@@ -246,19 +246,21 @@ def handle(event: str, payload: dict, agent: str = AGENT) -> dict:
                         delta_orig = max(0, orig_hist - prev_orig)
                         if prev_event is None or delta_orig >= 1500:
                             inc_orig = orig_hist if prev_event is None else delta_orig
-                            inc_saved = max(0, inc_orig - folded_tok)
+                            # The digest is ADDED to the context; the history it
+                            # summarizes stays there. Record the injected mass
+                            # with zero savings (see METRICS.md, HISTORY_FOLD).
                             tracker.record_event(
                                 session_id=session_id,
                                 event_type="HISTORY_FOLD",
-                                original_tokens=inc_orig,
+                                original_tokens=folded_tok,
                                 optimized_tokens=folded_tok,
-                                details={"turns": turn, "total_accum_orig": orig_hist, "agent": agent},
+                                details={"turns": turn, "total_accum_orig": orig_hist, "agent": agent,
+                                         "history_tokens": inc_orig, "injected": True},
                             )
                             parts.append(
                                 f"{folded}\n"
-                                f"(TokenSafe History Compactor: stabilized {orig_hist:,} tokens "
-                                f"of previous turns — saved {stats['saved_tokens']:,}. "
-                                f"Estimated per METRICS.md.)"
+                                f"(TokenSafe History Compactor: digest of {orig_hist:,} tokens of previous "
+                                f"turns, +{folded_tok:,} tokens; the history itself is unchanged.)"
                             )
             except Exception:
                 pass

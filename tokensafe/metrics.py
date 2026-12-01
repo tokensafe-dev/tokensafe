@@ -21,7 +21,8 @@ USD_PER_TOKEN = 3.00 / 1_000_000.0  # Claude Sonnet baseline ($3.00 / 1M tokens)
 # than literally metered I/O (see METRICS.md). Everything else counts as measured.
 #   GRAPH_TOPOLOGY: "original" is what a hypothetical full-file crawl would have cost.
 #   HISTORY_FOLD:   a folded digest is INJECTED as a system message; the full history
-#                   physically stays in the context window.
+#                   physically stays in the context window, so it records the
+#                   injected mass with zero savings.
 #   PROMPT:         the TOCP form is injected alongside the original prompt until
 #                   replace-mode is verified end-to-end.
 #   ROLLUP_LIFETIME: pruned-and-rolled-up historical mass of mixed provenance;

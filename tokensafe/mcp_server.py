@@ -3777,13 +3777,16 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
         delta_orig = max(0, orig_t - prev_orig)
         if not prev_same_path or delta_orig >= 1500:
             inc_orig = orig_t if not prev_same_path else delta_orig
+            # The caller injects the ledger; nothing removes the history it
+            # summarizes, so this records the added mass with zero savings.
             tracker.record_event(
                 session_id=_mcp_session_id(),
                 event_type="HISTORY_FOLD",
-                original_tokens=inc_orig,
+                original_tokens=folded_t,
                 optimized_tokens=folded_t,
                 details={"mode": "manual_compact_conversation", "turns": invocation_num,
-                         "transcript_path": transcript_path, "total_accum_orig": orig_t, **stats}
+                         "transcript_path": transcript_path, "total_accum_orig": orig_t,
+                         "history_tokens": inc_orig, "injected": True, **stats}
             )
         digest_dict = stats.get("orientation_digest") or {}
         return {"content": [{"type": "text", "text": json.dumps({

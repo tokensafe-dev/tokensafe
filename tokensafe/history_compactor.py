@@ -279,10 +279,66 @@ _INJECTED_PROMPT_MARKERS = (
 )
 
 
+# Harness messages that arrive with the user role but were not typed by the
+# user. Matched at the start only: a user may paste such text mid-prompt.
+_INJECTED_PROMPT_PREFIXES = (
+    "<local-command",
+    "<command-name>",
+    "<command-message>",
+    "<task-notification",
+    "<agent-message",
+    "<side-sessions-event",
+    "<ci-monitor-event",
+    "[request interrupted",
+    "caveat: the messages below were generated",
+    "this session is being continued from a previous conversation",
+)
+
+
 def _is_injected_prompt(text: str) -> bool:
     """True for harness-injected reminders that arrive as user-role messages."""
     lowered = text.lower()
-    return any(marker in lowered for marker in _INJECTED_PROMPT_MARKERS)
+    if any(marker in lowered for marker in _INJECTED_PROMPT_MARKERS):
+        return True
+    return lowered.lstrip().startswith(_INJECTED_PROMPT_PREFIXES)
+
+
+def _typed_text(blocks: Any) -> str:
+    """Text the author typed: text blocks only, never tool results."""
+    if isinstance(blocks, str):
+        return blocks
+    if not isinstance(blocks, list):
+        return ""
+    parts: List[str] = []
+    for block in blocks:
+        if isinstance(block, str):
+            parts.append(block)
+        elif isinstance(block, dict) and block.get("type") in (None, "text", "input_text"):
+            t = block.get("text")
+            if isinstance(t, str) and t:
+                parts.append(t)
+    return " ".join(parts).strip()
+
+
+def _goal_text(step: dict) -> str:
+    """The prompt a user step carries, or "" when the step is not a prompt.
+
+    Claude Code (and the Anthropic message format generally) sends every tool
+    result back as a user-role message, so "the last user message" was most
+    often a tool's output; meta and tool-result records are skipped, and
+    only typed text blocks count.
+    """
+    if not isinstance(step, dict):
+        return ""
+    if step.get("isMeta") or step.get("toolUseResult") is not None:
+        return ""
+    message = step.get("message")
+    if isinstance(message, dict) and "content" in message:
+        return _typed_text(message.get("content"))
+    content = step.get("content")
+    if isinstance(content, list):
+        return _typed_text(content)
+    return _extract_step_text(step)
 
 
 def _clean_goal_text(text: str) -> str:
@@ -290,7 +346,7 @@ def _clean_goal_text(text: str) -> str:
     if not text:
         return ""
     # Strip XML-style wrapper tags commonly injected into agent transcripts
-    cleaned = re.sub(r"</?(?:USER_REQUEST|CONTEXT_SUMMARY|ADDITIONAL_METADATA|SYSTEM_MESSAGE)[^>]*>", " ", text)
+    cleaned = re.sub(r"</?(?:USER_REQUEST|CONTEXT_SUMMARY|ADDITIONAL_METADATA|SYSTEM_MESSAGE|pasted_content)[^>]*>", " ", text)
     # Remove markdown headers or bolding
     cleaned = re.sub(r"^[#\s*\->]+", "", cleaned.strip())
     # Take first meaningful non-empty line
@@ -331,7 +387,7 @@ def _tool_summary(tool: Optional[Tuple[str, dict]]) -> Optional[Dict[str, str]]:
     }
 
 
-_FOLD_STATE_VERSION = 1
+_FOLD_STATE_VERSION = 2
 _FOLD_CACHE_MAX = 16
 _FOLD_HEAD_BYTES = 256
 _FOLD_TAIL_BYTES = 64
@@ -386,13 +442,16 @@ def _apply_transcript_line(state: Dict[str, Any], line: str) -> None:
             if len(first_ln) > 8:
                 state["key_turns"].append(first_ln[:100])
 
-    if not _is_injected_prompt(text):
-        cleaned = _clean_goal_text(text)
-        if cleaned:
-            if _is_user_step(step):
+    if _is_user_step(step):
+        prompt = _goal_text(step)
+        if prompt and not _is_injected_prompt(prompt):
+            cleaned = _clean_goal_text(prompt)
+            if cleaned:
                 state["goal"] = cleaned
-            if not state["fallback_goal"] and len(cleaned) > 15:
-                state["fallback_goal"] = cleaned
+    if not state["fallback_goal"] and not _is_injected_prompt(text):
+        cleaned = _clean_goal_text(text)
+        if cleaned and len(cleaned) > 15:
+            state["fallback_goal"] = cleaned
 
     calls = _extract_step_tool_calls(step)
     if calls:
@@ -526,8 +585,8 @@ class HistoryCompactor:
         active_goal = ""
         for step in reversed(steps):
             if _is_user_step(step):
-                raw_txt = _extract_step_text(step)
-                if _is_injected_prompt(raw_txt):
+                raw_txt = _goal_text(step)
+                if not raw_txt or _is_injected_prompt(raw_txt):
                     continue
                 cleaned = _clean_goal_text(raw_txt)
                 if cleaned:

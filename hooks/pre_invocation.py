@@ -186,14 +186,18 @@ def _handle(payload: dict) -> dict:
             if prev_event is None or delta_orig >= 1500:
                 fresh_fold = True
                 inc_orig = orig_hist_tokens if prev_event is None else delta_orig
+                # The digest is ADDED to the context; the history it summarizes
+                # stays there. Record the injected mass with zero savings.
                 tracker.record_event(
                     session_id=conversation_id,
                     event_type="HISTORY_FOLD",
-                    original_tokens=inc_orig,
+                    original_tokens=folded_tokens,
                     optimized_tokens=folded_tokens,
                     details={
                         "turns": invocation_num,
                         "total_accum_orig": orig_hist_tokens,
+                        "history_tokens": inc_orig,
+                        "injected": True,
                         "read_files": stats.get("read_files_count", 0),
                         "edited_files": stats.get("edited_files_count", 0),
                         "model": _model_name(payload) or resolve_event_model(transcript_path, conversation_id)
@@ -201,8 +205,8 @@ def _handle(payload: dict) -> dict:
                 )
 
                 hist_badge = (
-                    f"⚡ **History Compactor:** Stabilized {orig_hist_tokens:,} tokens of previous turns — "
-                    f"saved **{stats['saved_tokens']:,} tokens** (orientation digest active)."
+                    f"⚡ **History Compactor:** orientation digest of {orig_hist_tokens:,} tokens of "
+                    f"previous turns (+{folded_tokens:,} tokens; history unchanged)."
                 )
 
                 inject_steps.append({

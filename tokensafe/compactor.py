@@ -18,86 +18,139 @@ from tokensafe.paths import resolve_data_dir
 class PromptCompactor:
     """Transforms verbose natural language requests into compact Intent IR across major world languages."""
 
-    STOP_PHRASES = [
-        # English courtesy, prepositions, fillers & directives
-        r"\b(please|kindly|could you please|could you|would you mind|would you|thank you|thanks in advance|thanks)\b",
-        r"\b(hello|hi there|hi|hey|good morning|good evening|good afternoon)\b",
-        r"\b(listen|look|basically|anyway|actually|to be honest|just)\b",
-        r"\b(can you help me with|can you help me|can you|help me to|help me|i want you to|i would like you to|i need to|i want to|we need to|lets|let's)\b",
-        r"\b(make sure to|make sure that|tell me how to|show me how to|what is the reason|how can i)\b",
-        r"\b(in file|inside file|the function|the method|the class|file|function|method|class|project|code)\b",
-        r"\b(add to it|make it|so that it)\b",
-        r"\b(and|with|on|at|for|from|to|the|a|an|in|of|is|are|it|its|this|that|these|those)\b",
+    # Stop phrases per language. Only English (prompts mix it with code)
+    # and the prompt's detected language are stripped: the full union removed
+    # English words that are stop words elsewhere (German 'die', 'was', 'will';
+    # Spanish/Italian 'con', 'a'; Portuguese 'do', 'e').
+    STOP_PHRASES_BY_LANG: Dict[str, List[str]] = {
+        "en": [
+            # English courtesy, prepositions, fillers & directives
+            r"\b(please|kindly|could you please|could you|would you mind|would you|thank you|thanks in advance|thanks)\b",
+            r"\b(hello|hi there|hi|hey|good morning|good evening|good afternoon)\b",
+            r"\b(listen|look|basically|anyway|actually|to be honest|just)\b",
+            r"\b(can you help me with|can you help me|can you|help me to|help me|i want you to|i would like you to|i need to|i want to|we need to|lets|let's)\b",
+            r"\b(make sure to|make sure that|tell me how to|show me how to|what is the reason|how can i)\b",
+            r"\b(in file|inside file|the function|the method|the class|file|function|method|class|project|code)\b",
+            r"\b(add to it|make it|so that it)\b",
+            r"\b(and|with|on|at|for|from|to|the|a|an|in|of|is|are|it|its|this|that|these|those)\b",
+        ],
+        "es": [
+            # Spanish (Español)
+            r"\b(por\s+favor|muchas\s+gracias|gracias|te\s+agradecer[ií]a|agradezco)\b",
+            r"\b(hola|buenos\s+d[ií]as|buenas\s+tardes|buenas\s+noches|saludos)\b",
+            r"\b(mira|oye|b[aá]sicamente|en\s+realidad|de\s+hecho|a\s+ver)\b",
+            r"\b(puedes\s+ayudarme|puedes|podr[ií]as|ay[uú]dame|necesito\s+que|quiero\s+que|vamos\s+a)\b",
+            r"\b(aseg[uú]rate\s+de|dime\s+c[oó]mo|mu[eé]strame|cu[aá]l\s+es\s+el\s+problema|c[oó]mo\s+puedo)\b",
+            r"\b(en\s+el\s+archivo|del\s+archivo|el\s+archivo|archivo|la\s+funci[oó]n|funci[oó]n|el\s+m[eé]todo|m[eé]todo|la\s+clase|clase|el\s+c[oó]digo|c[oó]digo|proyecto)\b",
+            r"\b(para\s+que|de\s+modo\s+que|y|con|en|de|a|el|la|los|las|un|una|unos|unas|este|esta|esto|es|son|por)\b",
+        ],
+        "de": [
+            # German (Deutsch)
+            r"\b(bitte|vielen\s+dank|danke\s+im\s+voraus|danke\s+schön|danke)\b",
+            r"\b(hallo|guten\s+tag|guten\s+morgen|guten\s+abend|grüß\s+gott)\b",
+            r"\b(schau\s+mal|eigentlich|im\s+grunde|übrigens|quasi)\b",
+            r"\b(kannst\s+du\s+mir\s+helfen|kannst\s+du|könntest\s+du|hilf\s+mir|ich\s+brauche|ich\s+möchte|wir\s+müssen|lass\s+uns)\b",
+            r"\b(stelle\s+sicher|sag\s+mir|zeige\s+mir|was\s+ist\s+der\s+grund|wie\s+kann\s+ich)\b",
+            r"\b(in\s+der\s+datei|aus\s+der\s+datei|die\s+datei|datei|die\s+funktion|funktion|die\s+methode|methode|die\s+klasse|klasse|der\s+code|code|projekt)\b",
+            r"\b(damit|sodass|und|mit|auf|für|von|zu|der|die|das|den|dem|ein|eine|dies|diese|ist|sind)\b",
+        ],
+        "fr": [
+            # French (Français)
+            r"\b(s'il\s+vous\s+pla[iî]t|s'il\s+te\s+pla[iî]t|svp|stp|merci\s+d'avance|merci\s+beaucoup|merci)\b",
+            r"\b(bonjour|bonsoir|salut|coucou|bienvenue)\b",
+            r"\b([eé]coute|regarde|en\s+fait|fondamentalement|au\s+fait|bref)\b",
+            r"\b(peux-tu\s+m'aider|peux-tu|pourrais-tu|aide-moi|j'ai\s+besoin\s+de|je\s+veux\s+que|il\s+faut\s+que)\b",
+            r"\b(assure-toi\s+de|dis-moi\s+comment|montre-moi|quelle\s+est\s+la\s+raison|comment\s+faire)\b",
+            r"\b(dans\s+le\s+fichier|du\s+fichier|le\s+fichier|fichier|la\s+fonction|fonction|la\s+m[eé]thode|m[eé]thode|la\s+classe|classe|le\s+code|code|projet)\b",
+            r"\b(pour\s+que|afin\s+que|et|avec|sur|dans|pour|de|le|la|les|un|une|des|ce|cette|ces|est|sont)\b",
+        ],
+        "pt": [
+            # Portuguese (Português)
+            r"\b(por\s+favor|muito\s+obrigado|obrigado|obrigada|valeu|grato)\b",
+            r"\b(ol[aá]|bom\s+dia|boa\s+tarde|boa\s+noite|fala|e\s+a[ií])\b",
+            r"\b(olha|veja|basicamente|na\s+verdade|ent[aã]o)\b",
+            r"\b(voc[eê]\s+pode|poderia|ajude-me|me\s+ajuda|preciso\s+que|quero\s+que|vamos)\b",
+            r"\b(certifique-se\s+de|me\s+diga\s+como|me\s+mostre|qual\s+[eé]\s+o\s+motivo|como\s+posso)\b",
+            r"\b(no\s+arquivo|do\s+arquivo|o\s+arquivo|arquivo|a\s+funç[aã]o|funç[aã]o|o\s+m[eé]todo|m[eé]todo|a\s+classe|classe|o\s+c[oó]digo|c[oó]digo|projeto)\b",
+            r"\b(para\s+que|de\s+modo\s+que|e|com|em|de|a|o|a|os|as|um|uma|este|esta|isso|isto|[eé]|s[aã]o)\b",
+        ],
+        "it": [
+            # Italian (Italiano)
+            r"\b(per\s+favore|per\s+cortesia|grazie\s+mille|grazie)\b",
+            r"\b(ciao|buongiorno|buonasera|salve)\b",
+            r"\b(puoi|potresti|aiutami|ho\s+bisogno\s+di|voglio\s+che)\b",
+            r"\b(nel\s+file|dal\s+file|il\s+file|file|la\s+funzione|funzione|il\s+metodo|metodo|la\s+classe|classe|il\s+codice|codice|progetto)\b",
+            r"\b(in\s+modo\s+che|affinch[eé]|e|con|su|in|di|a|il|lo|la|i|gli|le|un|uno|una|questo|questa|[eè]|sono)\b",
+        ],
+        "ru": [
+            # Russian (Русский)
+            r"\b(пожалуйста|будь добр|будь любезен|если не трудно|заранее спасибо|спасибо|благодарю)\b",
+            r"\b(привет|здравствуй|здравствуйте|добрый день|добрый вечер|доброе утро|хай|салют)\b",
+            r"\b(слушай|смотри|короче|кстати|в общем|в общем-то|дело в том что)\b",
+            r"\b(можешь ли ты|можешь|не мог бы ты|помоги мне|помоги пожалуйста|мне нужно|я хочу чтобы ты|я хочу|нужно чтобы|надо чтобы|надо|нужно|давай)\b",
+            r"\b(подскажи как|подскажи пожалуйста|подскажи|расскажи как|сделай так чтобы|сделай пожалуйста|попробуй|попробуем)\b",
+            r"\b(как думаешь|как считаешь|по твоему мнению|в чем проблема|почему|почему падает|не работает)\b",
+            r"\b(в файле|из файла|внутри файла|файле|файл|функцию|функция|функции|метод|методе|метода|класс|классе|класса|код|кода|строку|строка|проект|проекта|проекте|описани\w*|пояснени\w*|информаци\w*)\b",
+            r"\b(добавь туда|сделай её|сделай его|сделай их|чтобы было|чтобы он|чтобы она|чтобы оно|для этого|для того чтобы)\b",
+            # Note: «не» (negation) is deliberately NOT stripped — removing it inverted
+            # the meaning of prompts like "не удаляй файл" ("do not delete the file").
+            r"\b(и|в|на|с|при|по|к|из|у|о|об|от|под|над|для|бы|ли|же|то|это|этот|эта|эти|он|она|оно|они|ему|ей|им|их|его|ее)\b",
+        ],
+        "zh": [
+            # Chinese (中文)
+            r"(请|麻烦|谢谢|多谢|你好|您好|早上好|晚上好)",
+            r"(你看|其实|基本上|你能|可以帮我|帮我|我需要|我想|我们要|让我们)",
+            r"(请问|为什么|怎么做|如何|看一下)",
+            r"(在文件|文件里|文件|中的|函数|方法|类|代码|项目)",
+            r"(为了|以便|并且|和|与|在|从|把|将|使|让|的|了|是|这|那)",
+        ],
+        "ja": [
+            # Japanese (日本語)
+            r"(お願いします|お願い|ありがとう|よろしく|こんにちは|おはよう|こんばんは)",
+            r"(できますか|手伝って|必要があります|したい|しましょう|教えて|どうやって|なぜ)",
+            r"(ファイル内|ファイル|関数|メソッド|クラス|コード|プロジェクト)",
+            r"(のために|ように|そして|で|に|を|は|が|の|と|から|へ|これ|それ)",
+        ],
+    }
+    STOP_PHRASES = [p for _lang in STOP_PHRASES_BY_LANG.values() for p in _lang]
 
-        # Spanish (Español)
-        r"\b(por\s+favor|muchas\s+gracias|gracias|te\s+agradecer[ií]a|agradezco)\b",
-        r"\b(hola|buenos\s+d[ií]as|buenas\s+tardes|buenas\s+noches|saludos)\b",
-        r"\b(mira|oye|b[aá]sicamente|en\s+realidad|de\s+hecho|a\s+ver)\b",
-        r"\b(puedes\s+ayudarme|puedes|podr[ií]as|ay[uú]dame|necesito\s+que|quiero\s+que|vamos\s+a)\b",
-        r"\b(aseg[uú]rate\s+de|dime\s+c[oó]mo|mu[eé]strame|cu[aá]l\s+es\s+el\s+problema|c[oó]mo\s+puedo)\b",
-        r"\b(en\s+el\s+archivo|del\s+archivo|el\s+archivo|archivo|la\s+funci[oó]n|funci[oó]n|el\s+m[eé]todo|m[eé]todo|la\s+clase|clase|el\s+c[oó]digo|c[oó]digo|proyecto)\b",
-        r"\b(para\s+que|de\s+modo\s+que|y|con|en|de|a|el|la|los|las|un|una|unos|unas|este|esta|esto|es|son|por)\b",
+    # Distinctive function words per Latin-script language, used only to pick
+    # which stop-phrase set applies (see _stop_phrases_for).
+    _LANG_MARKERS = {
+        "en": re.compile(r"\b(the|and|is|are|to|of|for|with|this|that|it|please|should|does)\b", re.I),
+        "es": re.compile(r"\b(el|los|las|que|por|para|con|una|del|est[aá]|qu[eé]|c[oó]mo|puedes|archivo)\b", re.I),
+        "de": re.compile(r"\b(der|die|das|und|ist|nicht|mit|ich|bitte|eine|datei|kannst|warum)\b", re.I),
+        "fr": re.compile(r"\b(le|les|des|est|pour|avec|une|je|dans|pas|fichier|peux|pourquoi)\b", re.I),
+        "pt": re.compile(r"\b(os|n[aã]o|com|uma|para|voc[eê]|est[aá]|do|da|arquivo|pode)\b", re.I),
+        "it": re.compile(r"\b(il|lo|gli|che|non|per|una|sono|della|puoi|perch[eé]|codice)\b", re.I),
+    }
+    _CYRILLIC_RE = re.compile(r"[\u0400-\u04FF]")
+    _KANA_RE = re.compile(r"[\u3040-\u30FF]")
+    _HAN_RE = re.compile(r"[\u4E00-\u9FFF]")
 
-        # German (Deutsch)
-        r"\b(bitte|vielen\s+dank|danke\s+im\s+voraus|danke\s+schön|danke)\b",
-        r"\b(hallo|guten\s+tag|guten\s+morgen|guten\s+abend|grüß\s+gott)\b",
-        r"\b(schau\s+mal|eigentlich|im\s+grunde|übrigens|quasi)\b",
-        r"\b(kannst\s+du\s+mir\s+helfen|kannst\s+du|könntest\s+du|hilf\s+mir|ich\s+brauche|ich\s+möchte|wir\s+müssen|lass\s+uns)\b",
-        r"\b(stelle\s+sicher|sag\s+mir|zeige\s+mir|was\s+ist\s+der\s+grund|wie\s+kann\s+ich)\b",
-        r"\b(in\s+der\s+datei|aus\s+der\s+datei|die\s+datei|datei|die\s+funktion|funktion|die\s+methode|methode|die\s+klasse|klasse|der\s+code|code|projekt)\b",
-        r"\b(damit|sodass|und|mit|auf|für|von|zu|der|die|das|den|dem|ein|eine|dies|diese|ist|sind)\b",
+    @classmethod
+    def detect_language(cls, text: str) -> str:
+        """Best-guess prompt language: en, es, de, fr, pt, it, ru, zh or ja."""
+        text = text or ""
+        if cls._KANA_RE.search(text):
+            return "ja"
+        if cls._HAN_RE.search(text):
+            return "zh"
+        if len(cls._CYRILLIC_RE.findall(text)) >= 3:
+            return "ru"
+        scores = {lang: len({m.lower() for m in rx.findall(text)}) for lang, rx in cls._LANG_MARKERS.items()}
+        best = max((l for l in scores if l != "en"), key=lambda l: scores[l])
+        if scores[best] >= 2 and scores[best] > scores["en"]:
+            return best
+        return "en"
 
-        # French (Français)
-        r"\b(s'il\s+vous\s+pla[iî]t|s'il\s+te\s+pla[iî]t|svp|stp|merci\s+d'avance|merci\s+beaucoup|merci)\b",
-        r"\b(bonjour|bonsoir|salut|coucou|bienvenue)\b",
-        r"\b([eé]coute|regarde|en\s+fait|fondamentalement|au\s+fait|bref)\b",
-        r"\b(peux-tu\s+m'aider|peux-tu|pourrais-tu|aide-moi|j'ai\s+besoin\s+de|je\s+veux\s+que|il\s+faut\s+que)\b",
-        r"\b(assure-toi\s+de|dis-moi\s+comment|montre-moi|quelle\s+est\s+la\s+raison|comment\s+faire)\b",
-        r"\b(dans\s+le\s+fichier|du\s+fichier|le\s+fichier|fichier|la\s+fonction|fonction|la\s+m[eé]thode|m[eé]thode|la\s+classe|classe|le\s+code|code|projet)\b",
-        r"\b(pour\s+que|afin\s+que|et|avec|sur|dans|pour|de|le|la|les|un|une|des|ce|cette|ces|est|sont)\b",
-
-        # Portuguese (Português)
-        r"\b(por\s+favor|muito\s+obrigado|obrigado|obrigada|valeu|grato)\b",
-        r"\b(ol[aá]|bom\s+dia|boa\s+tarde|boa\s+noite|fala|e\s+a[ií])\b",
-        r"\b(olha|veja|basicamente|na\s+verdade|ent[aã]o)\b",
-        r"\b(voc[eê]\s+pode|poderia|ajude-me|me\s+ajuda|preciso\s+que|quero\s+que|vamos)\b",
-        r"\b(certifique-se\s+de|me\s+diga\s+como|me\s+mostre|qual\s+[eé]\s+o\s+motivo|como\s+posso)\b",
-        r"\b(no\s+arquivo|do\s+arquivo|o\s+arquivo|arquivo|a\s+funç[aã]o|funç[aã]o|o\s+m[eé]todo|m[eé]todo|a\s+classe|classe|o\s+c[oó]digo|c[oó]digo|projeto)\b",
-        r"\b(para\s+que|de\s+modo\s+que|e|com|em|de|a|o|a|os|as|um|uma|este|esta|isso|isto|[eé]|s[aã]o)\b",
-
-        # Italian (Italiano)
-        r"\b(per\s+favore|per\s+cortesia|grazie\s+mille|grazie)\b",
-        r"\b(ciao|buongiorno|buonasera|salve)\b",
-        r"\b(puoi|potresti|aiutami|ho\s+bisogno\s+di|voglio\s+che)\b",
-        r"\b(nel\s+file|dal\s+file|il\s+file|file|la\s+funzione|funzione|il\s+metodo|metodo|la\s+classe|classe|il\s+codice|codice|progetto)\b",
-        r"\b(in\s+modo\s+che|affinch[eé]|e|con|su|in|di|a|il|lo|la|i|gli|le|un|uno|una|questo|questa|[eè]|sono)\b",
-
-        # Russian (Русский)
-        r"\b(пожалуйста|будь добр|будь любезен|если не трудно|заранее спасибо|спасибо|благодарю)\b",
-        r"\b(привет|здравствуй|здравствуйте|добрый день|добрый вечер|доброе утро|хай|салют)\b",
-        r"\b(слушай|смотри|короче|кстати|в общем|в общем-то|дело в том что)\b",
-        r"\b(можешь ли ты|можешь|не мог бы ты|помоги мне|помоги пожалуйста|мне нужно|я хочу чтобы ты|я хочу|нужно чтобы|надо чтобы|надо|нужно|давай)\b",
-        r"\b(подскажи как|подскажи пожалуйста|подскажи|расскажи как|сделай так чтобы|сделай пожалуйста|попробуй|попробуем)\b",
-        r"\b(как думаешь|как считаешь|по твоему мнению|в чем проблема|почему|почему падает|не работает)\b",
-        r"\b(в файле|из файла|внутри файла|файле|файл|функцию|функция|функции|метод|методе|метода|класс|классе|класса|код|кода|строку|строка|проект|проекта|проекте|описани\w*|пояснени\w*|информаци\w*)\b",
-        r"\b(добавь туда|сделай её|сделай его|сделай их|чтобы было|чтобы он|чтобы она|чтобы оно|для этого|для того чтобы)\b",
-        # Note: «не» (negation) is deliberately NOT stripped — removing it inverted
-        # the meaning of prompts like "не удаляй файл" ("do not delete the file").
-        r"\b(и|в|на|с|при|по|к|из|у|о|об|от|под|над|для|бы|ли|же|то|это|этот|эта|эти|он|она|оно|они|ему|ей|им|их|его|ее)\b",
-
-        # Chinese (中文)
-        r"(请|麻烦|谢谢|多谢|你好|您好|早上好|晚上好)",
-        r"(你看|其实|基本上|你能|可以帮我|帮我|我需要|我想|我们要|让我们)",
-        r"(请问|为什么|怎么做|如何|看一下)",
-        r"(在文件|文件里|文件|中的|函数|方法|类|代码|项目)",
-        r"(为了|以便|并且|和|与|在|从|把|将|使|让|的|了|是|这|那)",
-
-        # Japanese (日本語)
-        r"(お願いします|お願い|ありがとう|よろしく|こんにちは|おはよう|こんばんは)",
-        r"(できますか|手伝って|必要があります|したい|しましょう|教えて|どうやって|なぜ)",
-        r"(ファイル内|ファイル|関数|メソッド|クラス|コード|プロジェクト)",
-        r"(のために|ように|そして|で|に|を|は|が|の|と|から|へ|これ|それ)",
-    ]
+    @classmethod
+    def _stop_phrases_for(cls, text: str) -> List[str]:
+        lang = cls.detect_language(text)
+        phrases = list(cls.STOP_PHRASES_BY_LANG["en"])
+        if lang != "en":
+            phrases.extend(cls.STOP_PHRASES_BY_LANG.get(lang, []))
+        return phrases
 
     ACTION_PATTERNS = [
         ("TEST", re.compile(
@@ -113,17 +166,17 @@ class PromptCompactor:
         )),
         ("DEPLOY", re.compile(
             r"\b(deploy|release|publish|ship|"
-            r"despleg\w*|public\w*|lanz\w*|"
+            r"despleg\w*|publi(?:car|ca|can|que|quen|cad[oa]s?|caci[oó]n|cou|camos|cando)|lanz\w*|"
             r"bereitstell\w*|veröffentlich\w*|releas\w*|"
             r"déploy\w*|"
-            r"implant\w*|"
+            r"implant(?:ar|a|e|em|ação|ado|ada|ou)|"
             r"rilasci\w*|"
             r"выкат\w*|задепло\w*|опублику\w*|релиз\w*)\b|"
             r"(部署|发布|上线|デプロイ|リリース|公開)",
             re.I
         )),
         ("BENCHMARK", re.compile(
-            r"\b(benchmark|bench|profil\w*|"
+            r"\b(benchmark|bench|profil(?:ing|er|ieren|iere|iert|ar|ando|ado)|"
             r"evaluar|medir\s+rendimiento|"
             r"profiling|leistungsmessung|"
             r"analyser\s+la\s+performance|"
@@ -143,10 +196,10 @@ class PromptCompactor:
         )),
         ("CLEAN", re.compile(
             r"\b(clean(?:up)?|remove|delete|prune|vacuum|"
-            r"limpi\w*|elimin\w*|borr\w*|quit\w*|"
+            r"limpi\w*|elimin\w*|borr(?:ar|a|e|en|ad[oa]s?|ando)|quit(?:ar|a|en|ad[oa]s?|ando)|"
             r"bereinig\w*|lösch\w*|entfern\w*|aufräum\w*|"
             r"nettoy\w*|supprim\w*|effac\w*|"
-            r"remov\w*|exclu\w*|apag\w*|"
+            r"remov\w*|exclu(?:ir|a|i|am|ído|ída|indo)|apag\w*|"
             r"pulir\w*|"
             r"удал\w*|почист\w*|очист\w*|сотри)\b|"
             r"(清理|清除|删除|クリーンアップ|削除|クリーン)",
@@ -194,8 +247,8 @@ class PromptCompactor:
             re.I
         )),
         ("DEBUG", re.compile(
-            r"\b(fix|debug|resolve|error|bug|issue|broken|failing|crash|build\s*fail\w*|"
-            r"arregl\w*|correg\w*|repar\w*|depur\w*|fall\w*|"
+            r"\b(fix|fixes|debug|resolve|errors?|bugs?|issues?|broken|fail(?:s|ed|ing|ure)?|crash(?:es|ed|ing)?|build\s*fail\w*|"
+            r"arregl\w*|correg\w*|repar(?:ar|a|e|en|ad[oa]s?|ando)|depur\w*|fall(?:a|an|ar|e|en|o|ó|ando|ad[oa]s?|ido)|"
             r"beheb\w*|reparier\w*|fehlschlag\w*|fehler\w*|korrigier\w*|"
             r"corrig\w*|répar\w*|débogu\w*|bogue\w*|"
             r"consert\w*|falha\w*|"
@@ -206,8 +259,8 @@ class PromptCompactor:
         )),
         ("CREATE", re.compile(
             r"\b(create|add|implement|build|write|new|generate|"
-            r"cre\w*|añad\w*|agreg\w*|implement\w*|escrib\w*|gener\w*|"
-            r"erstell\w*|hinzufüg\w*|bau\w*|"
+            r"cre(?:ar|a|e|en|ad[oa]s?|amos|ando)|añad\w*|agreg\w*|implement\w*|escrib\w*|gener(?:ar|a|e|en|ad[oa]s?|ando)|"
+            r"erstell\w*|hinzufüg\w*|bau(?:e|en|t)|"
             r"cré\w*|ajout\w*|écr\w*|"
             r"adicion\w*|escrev\w*|"
             r"creare|aggiung\w*|"
@@ -558,7 +611,7 @@ class PromptCompactor:
                     protected_spans[tok] = extra_f
                     delta = delta.replace(extra_f, tok)
 
-            for pattern in cls.STOP_PHRASES:
+            for pattern in cls._stop_phrases_for(raw_text):
                 delta = re.sub(pattern, " ", delta, flags=re.I)
 
             # Strip only the matched primary action word so secondary intents ("Fix error") survive

@@ -34,7 +34,7 @@ Both labels appear in every surface that aggregates savings:
 | `GUARD_*`, `SECRET_GUARD` | estimated | Blocked commands/reads never run, so their "would-have-entered-context" mass is a heuristic (constant floor or `len/4`), not metered I/O |
 | `LOOP_GUARD` | estimated | Identical repeat call is paused; its duplicate output mass is a fixed 5,000-token estimate |
 | `GRAPH_TOPOLOGY` | estimated | A hypothetical full-file crawl the graph made unnecessary |
-| `HISTORY_FOLD` | estimated | The folded digest is **injected** as a system message; the raw history physically remains in the context window. "Saved" = history mass the model no longer needs to actively attend to. |
+| `HISTORY_FOLD` | estimated | The folded digest is **injected** as a system message; the raw history physically remains in the context window, so the event records the injected digest mass with **zero** savings (`history_tokens` in details is the history it summarizes). |
 | `PROMPT` | estimated | TOCP-compressed form of the prompt (injected alongside the original until replace-mode is verified end-to-end) |
 | `ROLLUP_LIFETIME` | estimated | Pruned historical events of mixed provenance, conservatively labelled |
 
