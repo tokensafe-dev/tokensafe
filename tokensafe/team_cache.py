@@ -166,12 +166,14 @@ class TeamCache:
         if len(value) > 262_144:
             return
 
-        safe_value = value
+        # Fail closed: an entry the scrubber could not inspect must never leave
+        # the machine. A redactor bug (or a missing import) used to leave the
+        # raw value in `safe_value` and upload it unscrubbed.
         try:
             from tokensafe.secret_redactor import SecretRedactor
             safe_value, _, _ = SecretRedactor.redact_text(value)
         except Exception:
-            pass
+            return
 
         if len(safe_value) > 262_144:
             return
