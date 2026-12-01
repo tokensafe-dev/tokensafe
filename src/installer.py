@@ -184,8 +184,18 @@ def _has_vscode_extension(prefixes: Tuple[str, ...]) -> bool:
 class AgentInstaller:
     """Manages multi-agent detection and configuration injection."""
 
+    # The tokensafe section ends at the next TOML table header: dotted bare or
+    # quoted keys, where a quoted key may hold any character. The old character
+    # class had no '/', so `[projects."/Users/me/repo"]` (Codex trust tables) was
+    # not seen as a header and every table after the section was deleted. A line
+    # whose FIRST key is a quoted path (`["/path/mcp_server.py"]`) is still an
+    # item of a multi-line array, not a header.
+    _TOML_KEY = r'(?:[A-Za-z0-9_-]+|"[^"\n]*"|\'[^\'\n]*\')'
     _CODEX_SECTION_RE = re.compile(
-        r'(?ms)^\[mcp_servers\.tokensafe\]\s*\n(?:(?!^\[{1,2}\s*(?!["\']?(?:/|[A-Za-z]:\\))[A-Za-z0-9_."\' -]+\]{1,2}\s*(?:#.*)?$).)*'
+        r'(?ms)^\[mcp_servers\.tokensafe\]\s*\n'
+        r'(?:(?!^\[{1,2}[ \t]*(?!["\']?(?:/|[A-Za-z]:\\))'
+        + _TOML_KEY + r'(?:[ \t]*\.[ \t]*' + _TOML_KEY + r')*'
+        r'[ \t]*\]{1,2}[ \t]*(?:#[^\n]*)?$).)*'
     )
     _CODEX_ORPHAN_LINE_RE = re.compile(r'(?m)^\s*\["[^"\n]*(?:mcp_server\.py|tokensafe[^"\n]*)"\]\s*\n?')
 
@@ -388,6 +398,17 @@ class AgentInstaller:
         tmp = f"{config_file}.tmp.{os.getpid()}"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2)
+        os.replace(tmp, config_file)
+
+    @staticmethod
+    def _atomic_write_text(config_file: str, content: str) -> None:
+        """Write via a temp file + rename so a crash never leaves a truncated config."""
+        parent = os.path.dirname(config_file)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        tmp = f"{config_file}.tmp.{os.getpid()}"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(content)
         os.replace(tmp, config_file)
 
     @classmethod
@@ -1559,8 +1580,7 @@ WantedBy=default.target
             else:
                 content = (content.rstrip() + "\n\n" + server_section) if content.strip() else server_section
 
-            with open(config_file, "w", encoding="utf-8") as f:
-                f.write(content)
+            cls._atomic_write_text(config_file, content)
 
             if "skills_path" in info:
                 cls._symlink_skill(info["skills_path"])
@@ -1809,8 +1829,7 @@ WantedBy=default.target
                         shutil.copy2(config_file, f"{config_file}.backup")
                         content = cls._clean_codex_orphans(content)
                         content = cls._CODEX_SECTION_RE.sub("", content)
-                        with open(config_file, "w", encoding="utf-8") as f:
-                            f.write(content.strip() + "\n" if content.strip() else "")
+                        cls._atomic_write_text(config_file, content.strip() + "\n" if content.strip() else "")
                 except Exception:
                     pass
 

@@ -982,12 +982,14 @@ class CommandSanitizer:
                 return f"PASS: {clean}"
 
         # 2. unittest check
+        # The verdict line is exactly "OK" or "OK (skipped=N)" and only counts after
+        # a "Ran N tests" line: a bare prefix match took `OKTA_DOMAIN=…` for a pass.
         ran_line = ""
         for line in lines:
-            if line.startswith("Ran ") and " test" in line:
+            if re.match(r"Ran \d+ tests? in ", line):
                 ran_line = line
-            elif line.startswith("OK"):
-                return f"PASS: {ran_line or 'all tests passed'} ({line})"
+            elif ran_line and re.fullmatch(r"OK(?:\s+\(.*\))?", line):
+                return f"PASS: {ran_line} ({line})"
 
         # 3. jest / vitest check
         for line in reversed(lines):
@@ -1001,9 +1003,10 @@ class CommandSanitizer:
             if line.startswith("test result: ok."):
                 return f"PASS: {line}"
 
-        # 5. go test check
+        # 5. go test check: `go test` prints a lone "PASS" line or "ok  \t<pkg>\t<time>";
+        # a prefix match also took `PASSWORD_MIN=8` from `cat .env` for a pass.
         for line in reversed(lines):
-            if line.startswith("ok  \t") or line.startswith("PASS"):
+            if line.startswith("ok  \t") or line == "PASS":
                 return f"PASS: {line}"
 
         # 6. bun test check
@@ -1015,10 +1018,10 @@ class CommandSanitizer:
             if re.search(r"^\d+\s+pass\b", line):
                 return f"PASS: {line} (bun test)"
 
-        # Fallback for verbose outputs: if > 12 lines, cap to first line + last line
-        if len(lines) > 12:
-            return f"PASS: {lines[0]} ... {lines[-1]} (exit code 0)"
-
+        # No recognised runner summary: this is not test output (`cat`, `ls`, `wc`,
+        # `git diff --stat` …). Return it untouched. The former "first line … last
+        # line (exit code 0)" fallback replaced ordinary output with a fake PASS
+        # verdict and an exit code nobody reported.
         return raw
 
     # PostToolUse shell tools whose stdout can be compacted (hook payload tool_name)
@@ -1093,7 +1096,9 @@ class CommandSanitizer:
         if resolved_exit is None:
             # Unknown exit status: refuse to mute anything that looks like a failure,
             # but allow noise-only stripping (tracebacks stay intact) when it saves >=15%.
-            if re.search(r"Traceback|AssertionError|\bERROR\b|FAILED|exit code [1-9]", raw):
+            # Case-insensitive "error": tsc (`error TS2322`), gcc/rustc (`error:`) and
+            # npm (`npm error`) print it lower-case and a red run must not read as clean.
+            if re.search(r"Traceback|AssertionError|(?i:\berror\b)|FAILED|exit code [1-9]", raw):
                 stripped = cls._strip_failure_noise(raw)
                 if len(stripped) < len(raw) * 0.85:
                     return _accept(stripped)
