@@ -9,7 +9,7 @@ import threading
 import unittest
 from unittest.mock import patch
 
-from src.web_reader import WebReader
+from tokensafe.web_reader import WebReader
 
 ENTRY = '<html><body><script type="module" src="/assets/index-def67890.js"></script></body></html>'
 CHUNK = "export const VipPresaleSheet=()=>{/* shipped */};\n"
@@ -62,7 +62,7 @@ class TestMcpWiring(unittest.TestCase):
         self.addCleanup(os.environ.pop, "TOKENSAFE_DB_PATH", None)
 
     def test_oumv_brief_through_the_consolidated_tool(self):
-        from src import mcp_server
+        from tokensafe import mcp_server
         res = mcp_server.handle_tool_call("oumv", {
             "action": "brief",
             "target": "src/components/Sheet.tsx",
@@ -75,7 +75,7 @@ class TestMcpWiring(unittest.TestCase):
         self.assertIn("Sheet", payload["skeleton"])
 
     def test_scoped_search_path_to_file_through_the_tool(self):
-        from src import mcp_server
+        from tokensafe import mcp_server
         target = os.path.join(self.root, "src", "tabs", "AdsTab.tsx")
         res = mcp_server.handle_tool_call(
             "scoped_search", {"query": "AdsTab", "path": target, "cwd": self.root}
@@ -85,7 +85,7 @@ class TestMcpWiring(unittest.TestCase):
         self.assertNotIn("OtherTab.tsx", text)
 
     def test_bundle_probe_through_run_helper(self):
-        from src import mcp_server
+        from tokensafe import mcp_server
         with patch.object(WebReader, "is_safe_url", classmethod(lambda cls, url: True)):
             res = mcp_server.handle_tool_call("run_helper", {
                 "action": "bundle-probe",

@@ -1,7 +1,7 @@
 import unittest
 import tempfile
 import os
-from src.benchmark import BenchmarkSuite
+from tokensafe.benchmark import BenchmarkSuite
 
 class TestBenchmarkSuite(unittest.TestCase):
     def test_benchmark_runs_and_verifies_zero_loss(self):
@@ -35,7 +35,7 @@ class TestBenchmarkSuite(unittest.TestCase):
             os.remove(temp_md.name)
 
     def test_v2_scenarios_kv_cache_and_edge_cases(self):
-        from src.distiller_cache import DistillationCache
+        from tokensafe.distiller_cache import DistillationCache
 
         prev_db = DistillationCache._db_path
         prev_hits = DistillationCache._hits

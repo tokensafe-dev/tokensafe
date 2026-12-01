@@ -4,7 +4,7 @@
       "command": "sh",
       "args": [
         "-c",
-        "exec \"${TOKENSAFE_PYTHON:-python3}\" \"$PLUGIN_ROOT/src/mcp_server.py\""
+        "exec \"${TOKENSAFE_PYTHON:-python3}\" \"$PLUGIN_ROOT/tokensafe/mcp_server.py\""
       ],
       "tools": {
         "smart_read_file": {

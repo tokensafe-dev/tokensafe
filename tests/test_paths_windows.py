@@ -11,7 +11,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-import src.win_paths as wp
+import tokensafe.win_paths as wp
 
 
 class _NtPath:

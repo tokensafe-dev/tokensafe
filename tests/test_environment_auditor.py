@@ -3,7 +3,7 @@ import tempfile
 import json
 import os
 from unittest.mock import patch
-from src.environment_auditor import EnvironmentAuditor, RULE_FILE_LIMIT_BYTES
+from tokensafe.environment_auditor import EnvironmentAuditor, RULE_FILE_LIMIT_BYTES
 
 class TestEnvironmentAuditor(unittest.TestCase):
     def setUp(self):
@@ -161,7 +161,7 @@ class TestAuditorWorkspaceAndRules(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             with open(os.path.join(tmp, "AGENTS.md"), "w", encoding="utf-8") as f:
                 f.write("word " * 500)
-            with patch("src.environment_auditor.RULES_BUDGET_TOKENS", 10):
+            with patch("tokensafe.environment_auditor.RULES_BUDGET_TOKENS", 10):
                 rep = EnvironmentAuditor.audit_rules(workspace_root=tmp)
             self.assertTrue(rep["budget_exceeded"])
 

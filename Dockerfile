@@ -17,18 +17,18 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY requirements.txt /build/requirements.txt
 RUN pip install --no-cache-dir -r /build/requirements.txt nuitka
 
-COPY src/ /build/src/
+COPY tokensafe/ /build/tokensafe/
 COPY proto/ /build/proto/
 
 # Compile Python proxy entrypoint into a high-performance C native binary
 RUN python3 -m nuitka \
     --standalone \
     --onefile \
-    --include-package=src \
+    --include-package=tokensafe \
     --remove-output \
     --output-dir=/dist \
     --output-filename=tokensafe-proxy \
-    src/proxy.py
+    tokensafe/proxy.py
 
 # ==============================================================================
 # Minimal Production Runner

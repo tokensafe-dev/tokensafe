@@ -3,7 +3,7 @@ import shutil
 import tempfile
 import unittest
 
-from src.stash import (
+from tokensafe.stash import (
     stash_block,
     retrieve_block,
     compute_hash,

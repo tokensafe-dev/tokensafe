@@ -9,9 +9,9 @@ import unittest
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, PROJECT_ROOT)
 
-from src import metrics as metrics_mod
-from src.metrics import MetricsTracker
-from src.thinking_fold import THINKING_FOLD_MARKER, fold_aged_thinking
+from tokensafe import metrics as metrics_mod
+from tokensafe.metrics import MetricsTracker
+from tokensafe.thinking_fold import THINKING_FOLD_MARKER, fold_aged_thinking
 
 
 def _fresh_env(tmp: str):

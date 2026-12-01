@@ -183,43 +183,43 @@ def bump_version(target: str) -> str:
         optional=True,
     )
 
-    # 4. src/version_checker.py
+    # 4. tokensafe/version_checker.py
     replace_in_file(
-        "src/version_checker.py",
+        "tokensafe/version_checker.py",
         r'(CURRENT_VERSION\s*=\s*)"[^"]+"',
         rf'\g<1>"{new_version}"'
     )
 
-    # 5. src/cloud/ package (optional post-split home of the backend version constants)
+    # 5. tokensafe/cloud/ package (optional post-split home of the backend version constants)
     replace_in_file(
-        "src/cloud/config.py",
+        "tokensafe/cloud/config.py",
         r'(HARDCODED_VERSION\s*=\s*)"[^"]+"',
         rf'\g<1>"{new_version}"',
         optional=True,
     )
     replace_in_file(
-        "src/cloud/services.py",
+        "tokensafe/cloud/services.py",
         r'TokenSafe-Backend/[0-9]+\.[0-9]+\.[0-9]+',
         f'TokenSafe-Backend/{new_version}',
         optional=True,
     )
     replace_in_file(
-        "src/cloud/stripe.py",
+        "tokensafe/cloud/stripe.py",
         r'TokenSafe-Backend/[0-9]+\.[0-9]+\.[0-9]+',
         f'TokenSafe-Backend/{new_version}',
         optional=True,
     )
 
-    # 6. src/mcp_server.py
+    # 6. tokensafe/mcp_server.py
     replace_in_file(
-        "src/mcp_server.py",
+        "tokensafe/mcp_server.py",
         r'("name"\s*:\s*"tokensafe-mcp",\s*"version"\s*:\s*)"[^"]+"',
         rf'\g<1>"{new_version}"'
     )
 
-    # 7. src/telemetry_sync.py
+    # 7. tokensafe/telemetry_sync.py
     replace_in_file(
-        "src/telemetry_sync.py",
+        "tokensafe/telemetry_sync.py",
         r'TokenSafe-Sync/[0-9]+\.[0-9]+\.[0-9]+',
         f'TokenSafe-Sync/{new_version}'
     )
@@ -286,7 +286,7 @@ def verify_version_consistency(expected: Optional[str] = None) -> Tuple[bool, Li
     """Checks that every file the bumper touches actually carries `expected`
     (defaults to package.json version). Returns (ok, problems).
 
-    Server-side files (src/cloud/*, cloud tests) are OPTIONAL: they live in
+    Server-side files (tokensafe/cloud/*, cloud tests) are OPTIONAL: they live in
     the private tokensafe-cloud repository, and this orchestrator runs from
     the public client checkout. Missing optional files are skipped
     silently; a missing required file is drift."""
@@ -297,9 +297,9 @@ def verify_version_consistency(expected: Optional[str] = None) -> Tuple[bool, Li
         "kimi.plugin.json",
         ".claude-plugin/plugin.json",
         ".claude-plugin/marketplace.json",
-        "src/cloud/config.py",
-        "src/cloud/services.py",
-        "src/cloud/stripe.py",
+        "tokensafe/cloud/config.py",
+        "tokensafe/cloud/services.py",
+        "tokensafe/cloud/stripe.py",
         "tests/test_cloud_backend.py",
     }
 
@@ -320,12 +320,12 @@ def verify_version_consistency(expected: Optional[str] = None) -> Tuple[bool, Li
     check("kimi.plugin.json", f'"version": "{version}"', "kimi plugin version")
     check(".claude-plugin/plugin.json", f'"version": "{version}"', "claude plugin version")
     check(".claude-plugin/marketplace.json", f'"version": "{version}"', "claude marketplace version")
-    check("src/version_checker.py", f'CURRENT_VERSION = "{version}"', "client version")
-    check("src/cloud/config.py", f'HARDCODED_VERSION = "{version}"', "backend version")
-    check("src/cloud/services.py", "HARDCODED_VERSION", "services UA constant")
-    check("src/cloud/stripe.py", "HARDCODED_VERSION", "stripe UA constant")
-    check("src/mcp_server.py", f'"version": "{version}"', "mcp server version")
-    check("src/telemetry_sync.py", f"TokenSafe-Sync/{version}", "sync UA")
+    check("tokensafe/version_checker.py", f'CURRENT_VERSION = "{version}"', "client version")
+    check("tokensafe/cloud/config.py", f'HARDCODED_VERSION = "{version}"', "backend version")
+    check("tokensafe/cloud/services.py", "HARDCODED_VERSION", "services UA constant")
+    check("tokensafe/cloud/stripe.py", "HARDCODED_VERSION", "stripe UA constant")
+    check("tokensafe/mcp_server.py", f'"version": "{version}"', "mcp server version")
+    check("tokensafe/telemetry_sync.py", f"TokenSafe-Sync/{version}", "sync UA")
     check("tests/test_cloud_backend.py", "LATEST_VERSION", "tests client_version constant")
 
     try:
@@ -773,10 +773,10 @@ def run_release(target: str, otp: Optional[str] = None, no_bump: bool = False, s
             "package.json", "pyproject.toml", "plugin.json",
             ".codex-plugin/plugin.json", "kimi.plugin.json",
             ".claude-plugin/plugin.json", ".claude-plugin/marketplace.json",
-            "src/version_checker.py", "src/mcp_server.py",
-            "src/telemetry_sync.py", "server.json",
-            "src/cloud/config.py", "src/cloud/services.py",
-            "src/cloud/stripe.py", "tests/test_cloud_backend.py",
+            "tokensafe/version_checker.py", "tokensafe/mcp_server.py",
+            "tokensafe/telemetry_sync.py", "server.json",
+            "tokensafe/cloud/config.py", "tokensafe/cloud/services.py",
+            "tokensafe/cloud/stripe.py", "tests/test_cloud_backend.py",
         ]
         staged_paths = [
             path for path in version_files

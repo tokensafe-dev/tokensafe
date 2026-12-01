@@ -5,8 +5,8 @@ Tests for TokenSafe gitignore registration and project clean working tree.
 import os
 import tempfile
 import unittest
-from src.paths import ensure_tokensafe_gitignore
-from src.fts_index import _resolve_fts_db_path
+from tokensafe.paths import ensure_tokensafe_gitignore
+from tokensafe.fts_index import _resolve_fts_db_path
 
 
 class TestGitignoreGuard(unittest.TestCase):

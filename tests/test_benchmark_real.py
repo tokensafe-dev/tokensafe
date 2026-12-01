@@ -11,7 +11,7 @@ import os
 import tempfile
 import unittest
 
-from src.benchmark_real import (
+from tokensafe.benchmark_real import (
     RealRepoBenchmark,
     load_registry,
     symbol_read_gates,
@@ -19,7 +19,7 @@ from src.benchmark_real import (
     REGISTRY_PATH,
 )
 
-from src.benchmark_real import RealRepoBenchmark as _RRB
+from tokensafe.benchmark_real import RealRepoBenchmark as _RRB
 
 RAW_SEARCH_SAMPLE = "\n".join(f"tests/test_mod_{i}.py:{i * 3}:    def test_case_{i}(): ..." for i in range(40))
 RAW_DIFF_SAMPLE = (
@@ -198,7 +198,7 @@ class TestFailureNoiseStrip(unittest.TestCase):
     )
 
     def test_failure_noise_stripped_but_failures_intact(self):
-        from src.command_sanitizer import CommandSanitizer
+        from tokensafe.command_sanitizer import CommandSanitizer
         compacted = CommandSanitizer.compact_test_output(self.RAW_VERBOSE_FAIL, 1)
         gates = test_output_gates(compacted)
         self.assertTrue(all(gates.values()), "injected test name / error / frame must survive")
@@ -208,7 +208,7 @@ class TestFailureNoiseStrip(unittest.TestCase):
         self.assertLess(len(compacted), len(self.RAW_VERBOSE_FAIL))
 
     def test_dots_only_lines_dropped_mixed_lines_kept(self):
-        from src.command_sanitizer import CommandSanitizer
+        from tokensafe.command_sanitizer import CommandSanitizer
         compacted = CommandSanitizer.compact_test_output("..... [ 53%]\n....F... [ 99%]\n", 1)
         self.assertIn("....F...", compacted, "lines marking a failure position must stay")
         self.assertNotIn("..... [ 53%]", compacted)

@@ -13,9 +13,9 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-import src.delegation as delegation
-from src.agent_firewall import AgentFirewall
-from src.metrics import MetricsTracker
+import tokensafe.delegation as delegation
+from tokensafe.agent_firewall import AgentFirewall
+from tokensafe.metrics import MetricsTracker
 
 
 def _child_transcript(path, read_paths):
@@ -103,7 +103,7 @@ class TestDelegationDigest(unittest.TestCase):
         self.assertIn("do not re-read", text)
 
     def test_seeding_never_marks_the_bytes_as_delivered(self):
-        import src.mcp_server as mcp
+        import tokensafe.mcp_server as mcp
         before = dict(mcp._IN_PROCESS_DELIVERED)
         delegation.seed_cache("sess-1", [self.read_file])
         self.assertEqual(mcp._IN_PROCESS_DELIVERED, before)

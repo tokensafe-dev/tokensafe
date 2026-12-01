@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from src.schema_slicer import SchemaSlicer
+from tokensafe.schema_slicer import SchemaSlicer
 
 
 class TestSchemaContracts(unittest.TestCase):
@@ -163,7 +163,7 @@ model Post {
         sliced3, info3 = SchemaSlicer.slice_file(graphql_path, target="User")
         self.assertEqual(info3["source"], "L2_sqlite")
 
-    @patch("src.team_cache.TeamCache.get")
+    @patch("tokensafe.team_cache.TeamCache.get")
     def test_l3_team_cache_hit(self, mock_team_get):
         mock_team_get.return_value = json.dumps({
             "sliced": "model Account { id String @id }",

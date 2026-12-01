@@ -9,8 +9,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from src import auto_inject
-from src.backend_release import BACKEND_NPM_VERSION
+from tokensafe import auto_inject
+from tokensafe.backend_release import BACKEND_NPM_VERSION
 
 _GO_MODULE_VERSION = auto_inject._GO_MODULE_VERSION
 _SIDECAR_RELEASE_TAG = auto_inject._SIDECAR_RELEASE_TAG
@@ -141,7 +141,7 @@ class TestAutoInject(unittest.TestCase):
             return _Proc()
 
         with patch.dict(os.environ, {"TOKENSAFE_INJECT_NO_INSTALL": "0"}):
-            with patch("src.auto_inject.subprocess.run", side_effect=fake_run):
+            with patch("tokensafe.auto_inject.subprocess.run", side_effect=fake_run):
                 result = auto_inject.apply_node_patch(self.tmp)
 
         self.assertEqual(result["status"], "patched")
@@ -167,7 +167,7 @@ class TestAutoInject(unittest.TestCase):
             stderr = "npm ERR! offline"
 
         with patch.dict(os.environ, {"TOKENSAFE_INJECT_NO_INSTALL": "0"}):
-            with patch("src.auto_inject.subprocess.run", return_value=_Proc()):
+            with patch("tokensafe.auto_inject.subprocess.run", return_value=_Proc()):
                 result = auto_inject.apply_node_patch(self.tmp)
 
         self.assertEqual(result["status"], "skipped")
@@ -182,7 +182,7 @@ class TestAutoInject(unittest.TestCase):
             f.write("const express = require('express');\nconst app = express();\napp.listen(3000);\n")
 
         with patch.dict(os.environ, {"TOKENSAFE_INJECT_NO_INSTALL": "0"}):
-            with patch("src.auto_inject.subprocess.run", side_effect=AssertionError("must not install")):
+            with patch("tokensafe.auto_inject.subprocess.run", side_effect=AssertionError("must not install")):
                 result = auto_inject.apply_node_patch(self.tmp)
         self.assertEqual(result["install"]["status"], "already_installed")
         self.assertEqual(result["status"], "patched")
@@ -209,7 +209,7 @@ class TestAutoInject(unittest.TestCase):
             return _Proc()
 
         with patch.dict(os.environ, {"TOKENSAFE_INJECT_NO_INSTALL": "0"}):
-            with patch("src.auto_inject.subprocess.run", side_effect=fake_run):
+            with patch("tokensafe.auto_inject.subprocess.run", side_effect=fake_run):
                 result = auto_inject.apply_elysia_patch(self.tmp)
         self.assertEqual(result["status"], "patched")
         self.assertTrue(os.path.basename(seen["argv"][0]).startswith("pnpm"))

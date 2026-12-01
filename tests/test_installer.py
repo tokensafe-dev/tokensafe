@@ -5,7 +5,7 @@ import json
 import signal
 import tempfile
 import shutil
-from src.installer import AgentInstaller, AGENTS_REGISTRY
+from tokensafe.installer import AgentInstaller, AGENTS_REGISTRY
 
 class TestAgentInstaller(unittest.TestCase):
     def test_detection_runs_without_exceptions(self):
@@ -130,9 +130,9 @@ class TestAgentInstaller(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmpdir, \
              patch.dict(os.environ, {"TOKENSAFE_DATA_DIR": os.path.join(tmpdir, "data")}), \
-             patch("src.installer.subprocess.run", return_value=mock_proc), \
-             patch("src.installer.os.kill", side_effect=fake_kill), \
-             patch("src.installer.time.sleep"):
+             patch("tokensafe.installer.subprocess.run", return_value=mock_proc), \
+             patch("tokensafe.installer.os.kill", side_effect=fake_kill), \
+             patch("tokensafe.installer.time.sleep"):
             count = AgentInstaller.restart_mcp_daemons()
             self.assertTrue(os.path.exists(os.path.join(tmpdir, "data", ".mcp_reload")))
 
@@ -160,9 +160,9 @@ class TestAgentInstaller(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmpdir, \
              patch.dict(os.environ, {"TOKENSAFE_DATA_DIR": os.path.join(tmpdir, "data")}), \
-             patch("src.installer.subprocess.run", return_value=mock_proc), \
-             patch("src.installer.os.kill", side_effect=fake_kill), \
-             patch("src.installer.time.sleep"):
+             patch("tokensafe.installer.subprocess.run", return_value=mock_proc), \
+             patch("tokensafe.installer.os.kill", side_effect=fake_kill), \
+             patch("tokensafe.installer.time.sleep"):
             count = AgentInstaller.restart_mcp_daemons(kill_running=True)
             self.assertTrue(os.path.exists(os.path.join(tmpdir, "data", ".mcp_reload")))
 
@@ -197,7 +197,7 @@ class TestAntigravityPluginInstall(unittest.TestCase):
             try:
                 # PROJECT_ROOT patched: the tmpdir has no mcp_config.json, so the
                 # user-level MCP migration (a real-config side effect) must not run.
-                with patch("src.installer.PROJECT_ROOT", tmpdir):
+                with patch("tokensafe.installer.PROJECT_ROOT", tmpdir):
                     ok, msg = AgentInstaller.install_mcp_config("antigravity")
                 self.assertTrue(ok)
                 self.assertTrue(os.path.islink(target))
@@ -228,7 +228,7 @@ class TestAntigravityPluginInstall(unittest.TestCase):
                 "detect_path": tmpdir,
             }
             try:
-                with patch("src.installer.PROJECT_ROOT", tmpdir):
+                with patch("tokensafe.installer.PROJECT_ROOT", tmpdir):
                     ok, msg = AgentInstaller.install_mcp_config("antigravity")
                 self.assertTrue(ok)
                 self.assertTrue(os.path.isdir(legacy))
@@ -253,7 +253,7 @@ class TestAntigravityPluginInstall(unittest.TestCase):
                 "detect_path": tmpdir,
             }
             try:
-                with patch("src.installer.PROJECT_ROOT", tmpdir):
+                with patch("tokensafe.installer.PROJECT_ROOT", tmpdir):
                     ok, msg = AgentInstaller.install_mcp_config("antigravity")
                 self.assertTrue(ok)
                 self.assertTrue(os.path.islink(target))
@@ -302,8 +302,8 @@ class TestUserLevelMcpMigration(unittest.TestCase):
             "detect_path": tmpdir,
         }
         try:
-            with patch("src.installer.PROJECT_ROOT", fake_repo), \
-                 patch("src.installer.HOME", os.path.join(tmpdir, "home")):
+            with patch("tokensafe.installer.PROJECT_ROOT", fake_repo), \
+                 patch("tokensafe.installer.HOME", os.path.join(tmpdir, "home")):
                 ok, msg = AgentInstaller.install_mcp_config("antigravity")
         finally:
             AGENTS_REGISTRY["antigravity"] = orig_entry
@@ -392,12 +392,12 @@ class TestAgentsPluginsConfig(unittest.TestCase):
                 return MagicMock(returncode=0, stdout="", stderr="")
 
             with patch.dict(os.environ, {"TOKENSAFE_DATA_DIR": data_dir}), \
-                 patch("src.installer.PROJECT_ROOT", tmpdir), \
+                 patch("tokensafe.installer.PROJECT_ROOT", tmpdir), \
                  patch.object(AgentInstaller, "_find_npm", return_value=None), \
-                 patch("src.installer.shutil.which", side_effect=lambda name: "/usr/local/bin/tokensafe" if name == "tokensafe" else None), \
+                 patch("tokensafe.installer.shutil.which", side_effect=lambda name: "/usr/local/bin/tokensafe" if name == "tokensafe" else None), \
                  patch.object(AgentInstaller, "detect_available_agents", return_value={}), \
                  patch.object(AgentInstaller, "restart_mcp_daemons", return_value=0), \
-                 patch("src.installer.subprocess.run", side_effect=fake_run):
+                 patch("tokensafe.installer.subprocess.run", side_effect=fake_run):
                 AgentInstaller.self_update()
 
             self.assertFalse(os.path.exists(cache_file))
@@ -468,7 +468,7 @@ class TestAgentsPluginsConfig(unittest.TestCase):
                  patch.object(AgentInstaller, "detect_available_agents", return_value={"antigravity": {"name": "Google Antigravity", "installed": True}}), \
                  patch.object(AgentInstaller, "restart_mcp_daemons", return_value=0), \
                  patch.object(AgentInstaller, "_ensure_proxy_default"), \
-                 patch("src.installer.subprocess.run", side_effect=fake_run):
+                 patch("tokensafe.installer.subprocess.run", side_effect=fake_run):
                 AgentInstaller.self_update()
 
             self.assertIn([fake_bin, "install", "--refresh"], calls)

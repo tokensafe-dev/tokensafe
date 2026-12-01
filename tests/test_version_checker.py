@@ -6,11 +6,11 @@ import time
 import subprocess
 import tempfile
 import shutil
-from src.version_checker import VersionChecker
+from tokensafe.version_checker import VersionChecker
 
 class TestVersionChecker(unittest.TestCase):
     def setUp(self):
-        from src.version_checker import CACHE_FILE
+        from tokensafe.version_checker import CACHE_FILE
         self.cache_backup = None
         if os.path.exists(CACHE_FILE):
             try:
@@ -20,7 +20,7 @@ class TestVersionChecker(unittest.TestCase):
                 pass
 
     def tearDown(self):
-        from src.version_checker import CACHE_FILE
+        from tokensafe.version_checker import CACHE_FILE
         if self.cache_backup is not None:
             try:
                 with open(CACHE_FILE, "w") as f:
@@ -137,8 +137,8 @@ class TestVersionChecker(unittest.TestCase):
             self.assertIn("--force", args[0])
 
     def test_check_bg_script_mode_imports_and_caches(self):
-        """Regression: `python3 src/version_checker.py --check-bg` used to die
-        on `from src.paths import ...` (sys.path[0] = src/, no PROJECT_ROOT on
+        """Regression: `python3 tokensafe/version_checker.py --check-bg` used to die
+        on `from tokensafe.paths import ...` (sys.path[0] = tokensafe/, no PROJECT_ROOT on
         the path) and the bare except swallowed it — version_cache.json was
         never written. The subprocess must now exit cleanly and create the
         cache (fallback payload via an unroutable version URL)."""
@@ -149,7 +149,7 @@ class TestVersionChecker(unittest.TestCase):
             env["TOKENSAFE_DATA_DIR"] = tmp_data
             env["TOKENSAFE_VERSION_URL"] = "http://127.0.0.1:9/api/version/check"
             proc = subprocess.run(
-                [sys.executable, os.path.join(project_root, "src", "version_checker.py"), "--check-bg"],
+                [sys.executable, os.path.join(project_root, "tokensafe", "version_checker.py"), "--check-bg"],
                 cwd=project_root, env=env, capture_output=True, text=True, timeout=60
             )
             self.assertEqual(proc.returncode, 0, proc.stderr[-400:])

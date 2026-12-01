@@ -25,7 +25,7 @@ class _FakeTracker:
 class TestContextCoupling(unittest.TestCase):
 
     def test_directives_mention_hud_and_compact(self):
-        from src.adapter_core import TOKENSAFE_DIRECTIVES
+        from tokensafe.adapter_core import TOKENSAFE_DIRECTIVES
         self.assertIn("session_context", TOKENSAFE_DIRECTIVES)
         self.assertIn("compact", TOKENSAFE_DIRECTIVES)
 
@@ -36,8 +36,8 @@ class TestContextCoupling(unittest.TestCase):
         self.assertIn("compact", rules)
 
     def test_measure_transcript_counts_content(self):
-        from src.history_compactor import HistoryCompactor
-        from src.tokenizer import count_tokens
+        from tokensafe.history_compactor import HistoryCompactor
+        from tokensafe.tokenizer import count_tokens
         path = os.path.join(tempfile.mkdtemp(prefix="ts_coupling_"), "t.jsonl")
         steps = [{"content": "lorem ipsum dolor sit amet " * 40} for _ in range(3)]
         with open(path, "w", encoding="utf-8") as f:
@@ -53,7 +53,7 @@ class TestContextCoupling(unittest.TestCase):
         """Regression: Claude Code transcripts use type/message.content blocks
         (tool_use / tool_result), NOT the Antigravity content/tool_calls shape.
         The fold must read REAL mass and file names from the CC format."""
-        from src.history_compactor import HistoryCompactor
+        from tokensafe.history_compactor import HistoryCompactor
         path = os.path.join(tempfile.mkdtemp(prefix="ts_cc_fmt_"), "transcript.jsonl")
         big = "alpha beta gamma delta epsilon " * 150  # > 1000 tokens across steps
         lines = [
@@ -90,7 +90,7 @@ class TestContextCoupling(unittest.TestCase):
         self.assertGreater(stats["saved_tokens"], 0)
 
     def test_fold_transcript_antigravity_format_still_works(self):
-        from src.history_compactor import HistoryCompactor
+        from tokensafe.history_compactor import HistoryCompactor
         path = os.path.join(tempfile.mkdtemp(prefix="ts_ag_fmt_"), "transcript.jsonl")
         big = "alpha beta gamma delta epsilon " * 150
         with open(path, "w", encoding="utf-8") as f:
@@ -106,7 +106,7 @@ class TestContextCoupling(unittest.TestCase):
         self.assertIn("pytest", ledger)
 
     def test_estimate_includes_history_mass(self):
-        from src.governor import ContextBudget
+        from tokensafe.governor import ContextBudget
         budget = ContextBudget.estimate(
             _FakeTracker(), session_id="coupling_test",
             model="claude-x", history_tokens=120_000
@@ -119,7 +119,7 @@ class TestContextCoupling(unittest.TestCase):
         self.assertIn("Estimated floor", budget["caveat"])
 
     def test_estimate_without_history_is_unknown(self):
-        from src.governor import ContextBudget
+        from tokensafe.governor import ContextBudget
         budget = ContextBudget.estimate(_FakeTracker(), session_id="coupling_test", model="claude-x")
         self.assertEqual(budget["measurement"], "unknown")
         self.assertIsNone(budget["used_pct"])
@@ -127,7 +127,7 @@ class TestContextCoupling(unittest.TestCase):
 
     def _load_hook(self):
         """hooks/ ships without __init__.py — load the adapter module by path
-        (it self-registers PROJECT_ROOT on sys.path for `src.*` imports)."""
+        (it self-registers PROJECT_ROOT on sys.path for `tokensafe.*` imports)."""
         import importlib.util
         import sys
         hook_path = os.path.join(PROJECT_ROOT, "hooks", "claude_code_hook.py")
@@ -160,7 +160,7 @@ class TestContextCoupling(unittest.TestCase):
             "prompt": "hi",
             "transcript_path": path,
         }
-        with patch("src.metrics.MetricsTracker", _StubTracker):
+        with patch("tokensafe.metrics.MetricsTracker", _StubTracker):
             result = claude_code_hook.handle("UserPromptSubmit", payload)
 
         ctx = result["hookSpecificOutput"]["additionalContext"]
@@ -172,7 +172,7 @@ class TestContextCoupling(unittest.TestCase):
         from unittest.mock import patch
         claude_code_hook = self._load_hook()
 
-        with patch("src.version_checker.VersionChecker.notify_os_update_background") as mock_bg:
+        with patch("tokensafe.version_checker.VersionChecker.notify_os_update_background") as mock_bg:
             result = claude_code_hook.handle("SessionStart", {"session_id": "s1"})
             self.assertTrue(mock_bg.called)
             self.assertIn("additionalContext", result["hookSpecificOutput"])

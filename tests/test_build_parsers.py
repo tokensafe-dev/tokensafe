@@ -1,6 +1,6 @@
 import unittest
-from src.build_parsers import BuildOutputParser
-from src.command_sanitizer import CommandSanitizer
+from tokensafe.build_parsers import BuildOutputParser
+from tokensafe.command_sanitizer import CommandSanitizer
 
 
 class TestBuildParsers(unittest.TestCase):

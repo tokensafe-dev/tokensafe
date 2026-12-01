@@ -9,12 +9,12 @@ import time
 import unittest
 from unittest.mock import patch, MagicMock
 
-from src.adapter_core import TOKENSAFE_DIRECTIVES, evaluate_cc_pre_tool_use, get_oumv_read_edit_advisory
-from src.command_sanitizer import CommandSanitizer
-from src.guard import TokenSafeGuard
-from src.installer import AgentInstaller, POINTER_RULE, UNIFIED_TOKENSAFE_RULE
-from src.oumv_gateway import OUMVGateway
-from src.retrofit import (
+from tokensafe.adapter_core import TOKENSAFE_DIRECTIVES, evaluate_cc_pre_tool_use, get_oumv_read_edit_advisory
+from tokensafe.command_sanitizer import CommandSanitizer
+from tokensafe.guard import TokenSafeGuard
+from tokensafe.installer import AgentInstaller, POINTER_RULE, UNIFIED_TOKENSAFE_RULE
+from tokensafe.oumv_gateway import OUMVGateway
+from tokensafe.retrofit import (
     detect_project_stack,
     format_oumv_workspace_brief,
     is_path_in_supported_oumv_scope,
@@ -26,7 +26,7 @@ class TestOumvEnforcementAndMonorepo(unittest.TestCase):
         self.test_dir = tempfile.mkdtemp(prefix="oumv_enforce_")
         self.tmp_home = tempfile.mkdtemp(prefix="oumv_home_")
         self.tmp_data = tempfile.mkdtemp(prefix="oumv_data_")
-        from src.retrofit import _UI_CLI_CACHE
+        from tokensafe.retrofit import _UI_CLI_CACHE
         _UI_CLI_CACHE.clear()
 
     def tearDown(self):
@@ -259,7 +259,7 @@ class TestOumvEnforcementAndMonorepo(unittest.TestCase):
             "session_id": "s1",
         }
         with patch.dict(os.environ, {"TOKENSAFE_HOME": self.tmp_home, "TOKENSAFE_DATA_DIR": self.tmp_data}):
-            with patch("src.adapter_core.get_oumv_read_edit_advisory", return_value="[TokenSafe OUMV]: nudge"):
+            with patch("tokensafe.adapter_core.get_oumv_read_edit_advisory", return_value="[TokenSafe OUMV]: nudge"):
                 res = evaluate_cc_pre_tool_use(dict(payload), agent="claude_code")
         self.assertNotIn("permissionDecision", res.get("hookSpecificOutput", {}))
         self.assertIn("TokenSafe OUMV", res["hookSpecificOutput"]["additionalContext"])
@@ -270,7 +270,7 @@ class TestOumvEnforcementAndMonorepo(unittest.TestCase):
             "TOKENSAFE_DATA_DIR": self.tmp_data,
             "TOKENSAFE_OUMV_EDIT_NUDGE": "0",
         }):
-            with patch("src.adapter_core.get_oumv_read_edit_advisory", return_value="[TokenSafe OUMV]: nudge"):
+            with patch("tokensafe.adapter_core.get_oumv_read_edit_advisory", return_value="[TokenSafe OUMV]: nudge"):
                 off = evaluate_cc_pre_tool_use(dict(payload), agent="claude_code")
         self.assertEqual(off, {})
 
@@ -278,7 +278,7 @@ class TestOumvEnforcementAndMonorepo(unittest.TestCase):
         zcode_payload = dict(payload)
         zcode_payload["session_id"] = "s_zcode"  # separate session: avoid the loop detector
         with patch.dict(os.environ, {"TOKENSAFE_HOME": self.tmp_home, "TOKENSAFE_DATA_DIR": self.tmp_data}):
-            with patch("src.adapter_core.get_oumv_read_edit_advisory", return_value="[TokenSafe OUMV]: nudge"):
+            with patch("tokensafe.adapter_core.get_oumv_read_edit_advisory", return_value="[TokenSafe OUMV]: nudge"):
                 zcode = evaluate_cc_pre_tool_use(zcode_payload, agent="zcode")
         self.assertEqual(zcode, {})
 
@@ -325,20 +325,20 @@ class TestFastApiDevRewrite(unittest.TestCase):
         shutil.rmtree(self.ws, ignore_errors=True)
 
     def test_rewrites_uvicorn_in_fastapi_workspace(self):
-        from src.command_sanitizer import CommandSanitizer
+        from tokensafe.command_sanitizer import CommandSanitizer
 
         rewritten, _saved, reason = CommandSanitizer.sanitize("uvicorn app:app --reload", cwd=self.ws)
         self.assertEqual(rewritten, "tokensafe run-backend uvicorn app:app --reload")
         self.assertIn("auto-mounts OUMV", reason)
 
     def test_rewrites_python_dash_m_uvicorn(self):
-        from src.command_sanitizer import CommandSanitizer
+        from tokensafe.command_sanitizer import CommandSanitizer
 
         rewritten, _saved, _reason = CommandSanitizer.sanitize("python3 -m uvicorn app.main:app", cwd=self.ws)
         self.assertEqual(rewritten, "tokensafe run-backend python3 -m uvicorn app.main:app")
 
     def test_leaves_uvicorn_alone_outside_fastapi(self):
-        from src.command_sanitizer import CommandSanitizer
+        from tokensafe.command_sanitizer import CommandSanitizer
 
         other = tempfile.mkdtemp(prefix="tokensafe_plain_ws_")
         try:

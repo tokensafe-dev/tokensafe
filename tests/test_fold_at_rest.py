@@ -10,8 +10,8 @@ import unittest
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, PROJECT_ROOT)
 
-from src import metrics as metrics_mod
-from src.metrics import MetricsTracker
+from tokensafe import metrics as metrics_mod
+from tokensafe.metrics import MetricsTracker
 
 
 def _fresh_env(tmp: str):
@@ -110,7 +110,7 @@ class TestFoldAtRest(unittest.TestCase):
 
     def test_small_transcript_skipped(self):
         from hooks import claude_code_hook
-        from src.superseded import SupersededPruner
+        from tokensafe.superseded import SupersededPruner
         tp = os.path.join(self._tmp, "small.jsonl")
         _build_cc_transcript(tp, "tiny read result")
         os.environ["TOKENSAFE_FOLD_AT_REST"] = "1"

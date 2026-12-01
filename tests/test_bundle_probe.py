@@ -5,8 +5,8 @@ import threading
 import unittest
 from unittest.mock import patch
 
-from src.bundle_probe import probe_bundle
-from src.web_reader import WebReader
+from tokensafe.bundle_probe import probe_bundle
+from tokensafe.web_reader import WebReader
 
 ENTRY = (
     '<html><head><link rel="stylesheet" href="/assets/index-abc12345.css"></head>'
@@ -56,7 +56,7 @@ class TestBundleProbe(unittest.TestCase):
         import socket
         stack = contextlib.ExitStack()
         stack.enter_context(patch.object(WebReader, "is_safe_url", classmethod(lambda cls, url: True)))
-        stack.enter_context(patch("src.web_reader._guarded_create_connection", socket.create_connection))
+        stack.enter_context(patch("tokensafe.web_reader._guarded_create_connection", socket.create_connection))
         return stack
 
     def test_probe_discovers_hashed_chunks_and_checks_strings(self):

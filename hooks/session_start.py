@@ -25,10 +25,10 @@ PROJECT_ROOT = os.path.dirname(HOOK_DIR)
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
-from src.metrics import MetricsTracker
-from src.license_manager import LicenseManager
-from src.environment_auditor import EnvironmentAuditor
-from src.adapter_core import TOKENSAFE_DIRECTIVES as PROTOCOL_DIRECTIVES
+from tokensafe.metrics import MetricsTracker
+from tokensafe.license_manager import LicenseManager
+from tokensafe.environment_auditor import EnvironmentAuditor
+from tokensafe.adapter_core import TOKENSAFE_DIRECTIVES as PROTOCOL_DIRECTIVES
 
 
 def _user_markdown(markdown: str) -> dict:
@@ -53,7 +53,7 @@ def _guest_pitch_step(quota: dict):
         limit = quota.get("monthly_limit")
         if limit is None or int(limit) >= 500000:
             return None
-        from src.paths import resolve_data_dir
+        from tokensafe.paths import resolve_data_dir
         marker_path = os.path.join(resolve_data_dir(), ".guest_pitch_shown")
         if os.path.exists(marker_path):
             return None
@@ -71,7 +71,7 @@ def _guest_pitch_step(quota: dict):
 
 def main():
     try:
-        from src.stdio_io import read_stdin_text
+        from tokensafe.stdio_io import read_stdin_text
         raw_input = read_stdin_text()
         if not raw_input.strip():
             print(json.dumps({}))
@@ -89,7 +89,7 @@ def main():
     workspace_paths = [str(w) for w in raw_ws if str(w).strip()] if isinstance(raw_ws, list) else []
     workspace_root = workspace_paths[0] if workspace_paths else os.getcwd()
     try:
-        from src.paths import save_active_workspace, ensure_tokensafe_gitignore
+        from tokensafe.paths import save_active_workspace, ensure_tokensafe_gitignore
         if workspace_paths:
             save_active_workspace(workspace_root)
             ensure_tokensafe_gitignore(workspace_root)
@@ -105,7 +105,7 @@ def main():
     # gate: folder-opened is the ONLY condition — no project-marker sniffing).
     try:
         if workspace_paths:
-            from src.graph_engine import GraphEngine
+            from tokensafe.graph_engine import GraphEngine
             # A warm index answers without a rescan; only a repo that has never
             # been indexed pays the one-time crawl (the banner is the product).
             graph = GraphEngine.get_cached(workspace_root)
@@ -121,7 +121,7 @@ def main():
                 )
             # Separate try: an OUMV brief failure must not drop the God-Nodes banner.
             try:
-                from src.retrofit import format_oumv_workspace_brief
+                from tokensafe.retrofit import format_oumv_workspace_brief
                 oumv_brief = format_oumv_workspace_brief(workspace_root, include_live=True)
                 if oumv_brief:
                     extra.append(oumv_brief)
@@ -131,7 +131,7 @@ def main():
             # Every open folder is routed: the first path is the session root, the
             # rest are additional working directories the agent may edit.
             try:
-                from src.session_brief import build_workspace_brief, workspace_roots_from_env
+                from tokensafe.session_brief import build_workspace_brief, workspace_roots_from_env
                 routing = build_workspace_brief(
                     workspace_root,
                     include_live=True,
@@ -149,7 +149,7 @@ def main():
     system_sections = [directives]
 
     try:
-        from src.mistakes import MistakesLedger
+        from tokensafe.mistakes import MistakesLedger
         mistake_guard = MistakesLedger.get_guard_prompt(project_root=workspace_root)
         if mistake_guard:
             system_sections.append(mistake_guard)
@@ -158,7 +158,7 @@ def main():
 
     try:
         if workspace_paths:
-            from src.snapshot import build_workspace_snapshot
+            from tokensafe.snapshot import build_workspace_snapshot
             snapshot = build_workspace_snapshot(workspace_root, max_bytes=1400)
             if snapshot:
                 system_sections.append(snapshot)
@@ -166,7 +166,7 @@ def main():
         pass
 
     try:
-        from src.adapter_core import format_cumulative_banner
+        from tokensafe.adapter_core import format_cumulative_banner
         cum_banner = format_cumulative_banner()
         if cum_banner:
             system_sections.append(cum_banner)
@@ -189,7 +189,7 @@ def main():
         pass
 
     try:
-        from src.version_checker import VersionChecker
+        from tokensafe.version_checker import VersionChecker
         VersionChecker.notify_os_update_background()
     except Exception:
         pass
@@ -205,7 +205,7 @@ def main():
         pass
 
     try:
-        from src.burn_monitor import get_burn_warnings
+        from tokensafe.burn_monitor import get_burn_warnings
         burn_warn = get_burn_warnings(
             agent="antigravity",
             session_id=str(payload.get("conversationId") or ""),
@@ -219,8 +219,8 @@ def main():
     # Compaction survival (the host has no PreCompact/PostCompact event, so the
     # marker comes from the usage-ledger fallback on the previous Stop).
     try:
-        from src.transcript_recall import remember_session
-        from src.compaction_recovery import consume_digest
+        from tokensafe.transcript_recall import remember_session
+        from tokensafe.compaction_recovery import consume_digest
         _sid = str(payload.get("conversationId") or "")
         _tp = str(payload.get("transcriptPath") or "")
         remember_session(_sid, _tp, agent="antigravity", cwd=workspace_root)

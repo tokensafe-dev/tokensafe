@@ -13,9 +13,9 @@ import shutil
 import tempfile
 import unittest
 
-from src.diff_slicer import DiffSlicer
-from src.skeletonizer import Skeletonizer
-from src.slicer import ToolSlicer
+from tokensafe.diff_slicer import DiffSlicer
+from tokensafe.skeletonizer import Skeletonizer
+from tokensafe.slicer import ToolSlicer
 
 
 def _python_module(rng: random.Random) -> str:

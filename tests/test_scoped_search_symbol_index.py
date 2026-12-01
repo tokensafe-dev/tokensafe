@@ -10,8 +10,8 @@ import shutil
 import tempfile
 import unittest
 
-from src.graph_engine import GraphEngine
-from src.scoped_search import ScopedSearch
+from tokensafe.graph_engine import GraphEngine
+from tokensafe.scoped_search import ScopedSearch
 
 
 LATE_SOURCE = """export function getOverdriveWindow(now: Date = new Date()) {

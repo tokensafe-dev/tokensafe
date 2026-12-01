@@ -22,10 +22,10 @@ PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
-from src.tokenizer import count_tokens
-from src.command_sanitizer import CommandSanitizer
-from src.loop_detector import LoopDetector
-from src.skeletonizer import Skeletonizer
+from tokensafe.tokenizer import count_tokens
+from tokensafe.command_sanitizer import CommandSanitizer
+from tokensafe.loop_detector import LoopDetector
+from tokensafe.skeletonizer import Skeletonizer
 
 
 class TestPreInvocationHookCrash(unittest.TestCase):
@@ -127,7 +127,7 @@ class TestLicenseValidationCache(unittest.TestCase):
     def setUp(self):
         from cryptography.hazmat.primitives.asymmetric import ed25519
         from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
-        from src import license_manager as lm
+        from tokensafe import license_manager as lm
         self.lm = lm
         priv_bytes = bytes.fromhex("11" * 32)
         pub_bytes = ed25519.Ed25519PrivateKey.from_private_bytes(priv_bytes).public_key().public_bytes(
@@ -261,7 +261,7 @@ class TestMetricsAutoprune(unittest.TestCase):
     """M7: retention runs on wall-clock cadence via marker file, not per-instance counters."""
 
     def test_record_event_creates_prune_marker(self):
-        from src.metrics import MetricsTracker
+        from tokensafe.metrics import MetricsTracker
         tmp = tempfile.mkdtemp(prefix="tokensafe_metrics_")
         try:
             db = os.path.join(tmp, "metrics.db")
@@ -279,7 +279,7 @@ class TestDistillerCooldown(unittest.TestCase):
     """H6: provider failure trips a cooldown breaker; success clears it."""
 
     def test_cooldown_lifecycle(self):
-        from src.distiller import UniversalDistiller
+        from tokensafe.distiller import UniversalDistiller
         tmp = tempfile.mkdtemp(prefix="tokensafe_distill_")
         old = os.environ.get("TOKENSAFE_DATA_DIR")
         os.environ["TOKENSAFE_DATA_DIR"] = tmp
@@ -302,7 +302,7 @@ class TestGuardGitStatusDetection(unittest.TestCase):
     """M9: sensitive file detection delegates to `git status` (exact ignore semantics)."""
 
     def test_gitignore_semantics_respected(self):
-        from src.guard import TokenSafeGuard
+        from tokensafe.guard import TokenSafeGuard
         if shutil.which("git") is None:
             self.skipTest("git not available")
         tmp = tempfile.mkdtemp(prefix="tokensafe_guard_")
@@ -321,14 +321,14 @@ class TestGuardGitStatusDetection(unittest.TestCase):
 
 
 @unittest.skipIf(
-    not os.path.exists(os.path.join(PROJECT_ROOT, "src", "cloud_backend.py")),
+    not os.path.exists(os.path.join(PROJECT_ROOT, "tokensafe", "cloud_backend.py")),
     "cloud backend not distributed"
 )
 class TestCloudAuthRegressions(unittest.TestCase):
     """C2/C3: fail-closed Clerk verification and no identity from caller-supplied emails."""
 
     def _import_cb(self):
-        import src.cloud_backend as cb
+        import tokensafe.cloud_backend as cb
         return cb
 
     def test_forged_clerk_token_rejected_when_crypto_unavailable(self):
@@ -419,7 +419,7 @@ class TestCloudAuthRegressions(unittest.TestCase):
     def test_forged_ts1_license_rejected_server_side(self):
         """H1: locally-forged TS1 keys fail both offline validation and the server issuance check."""
         cb = self._import_cb()
-        from src.license_manager import LicenseManager
+        from tokensafe.license_manager import LicenseManager
         forged = LicenseManager.generate_license(
             tier="enterprise", email="owner@bigco.com", version=1, signing_key="test-legacy-hmac-salt"
         )
@@ -476,7 +476,7 @@ class TestMcpFirewallWiring(unittest.TestCase):
             with open(target, "w", encoding="utf-8") as f:
                 f.write("def alpha():\n    return 1\n\ndef beta():\n    return 2\n")
 
-            from src import mcp_server
+            from tokensafe import mcp_server
 
             r1 = mcp_server.handle_tool_call("smart_read_file", {"path": target})
             self.assertFalse(r1.get("isError"))
@@ -501,14 +501,14 @@ class TestMacOsUpdaterDialog(unittest.TestCase):
 
     def test_dialog_uses_login_shell_wrapper(self):
         from unittest.mock import patch
-        from src.version_checker import VersionChecker
+        from tokensafe.version_checker import VersionChecker
 
         captured = {}
         class FakePopen:
             def __init__(self, args, **kwargs):
                 captured["args"] = args
 
-        with patch("src.version_checker.subprocess.Popen", FakePopen):
+        with patch("tokensafe.version_checker.subprocess.Popen", FakePopen):
             ok = VersionChecker.show_os_dialog(
                 current_version="1.4.13", latest_version="1.4.14", update_command="tokensafe update"
             )
@@ -525,7 +525,7 @@ class TestMacOsUpdaterDialog(unittest.TestCase):
         self.assertIn("'nohup tokensafe update", script)
 
     def test_posix_single_quote_escapes(self):
-        from src.version_checker import VersionChecker
+        from tokensafe.version_checker import VersionChecker
         self.assertEqual(VersionChecker._posix_single_quote("plain"), "'plain'")
         self.assertEqual(VersionChecker._posix_single_quote("it's"), "'it'\\''s'")
 
@@ -534,7 +534,7 @@ class TestMetricsHonestySplit(unittest.TestCase):
     """measured | estimated labelling end-to-end: local DB, summary split, cloud telemetry."""
 
     def setUp(self):
-        from src import metrics as metrics_mod
+        from tokensafe import metrics as metrics_mod
         self._tmp = tempfile.mkdtemp(prefix="tokensafe_honesty_")
         self.addCleanup(shutil.rmtree, self._tmp, ignore_errors=True)
         self.db_path = os.path.join(self._tmp, "metrics.db")
@@ -543,7 +543,7 @@ class TestMetricsHonestySplit(unittest.TestCase):
         os.environ["TOKENSAFE_DB_PATH"] = self.db_path
         os.environ["TOKENSAFE_TELEMETRY_DISABLED"] = "1"
         metrics_mod._INITIALIZED_METRICS_DBS.clear()
-        from src.metrics import MetricsTracker
+        from tokensafe.metrics import MetricsTracker
         self.tracker = MetricsTracker()
 
     def tearDown(self):
@@ -602,9 +602,9 @@ class TestMetricsHonestySplit(unittest.TestCase):
         conn.commit()
         conn.close()
         # Force the init path to run again so the retro-labelling UPDATE fires once and bumps user_version = 3.
-        from src import metrics as metrics_mod
+        from tokensafe import metrics as metrics_mod
         metrics_mod._INITIALIZED_METRICS_DBS.clear()
-        from src.metrics import MetricsTracker
+        from tokensafe.metrics import MetricsTracker
         MetricsTracker(self.db_path)
         s = self.tracker.get_summary()
         self.assertEqual(s["total_saved_tokens_estimated"], 90)
@@ -612,14 +612,14 @@ class TestMetricsHonestySplit(unittest.TestCase):
 
 
 @unittest.skipIf(
-    not os.path.exists(os.path.join(PROJECT_ROOT, "src", "cloud_backend.py")),
+    not os.path.exists(os.path.join(PROJECT_ROOT, "tokensafe", "cloud_backend.py")),
     "cloud backend not distributed"
 )
 class TestCloudTelemetryMeasurementSplit(unittest.TestCase):
     """Cloud record_telemetry labels + dashboard/admin split (shared local cloud.db pattern)."""
 
     def setUp(self):
-        from src.cloud_backend import (
+        from tokensafe.cloud_backend import (
             CloudBackendService, init_cloud_db, get_db_connection, create_jwt
         )
         self.svc = CloudBackendService
@@ -630,7 +630,7 @@ class TestCloudTelemetryMeasurementSplit(unittest.TestCase):
             conn.commit()
 
     def tearDown(self):
-        from src.cloud_backend import get_db_connection
+        from tokensafe.cloud_backend import get_db_connection
         with get_db_connection() as conn:
             conn.execute("DELETE FROM telemetry WHERE customer_email LIKE '%@example.com'")
             conn.commit()
@@ -668,14 +668,14 @@ class TestCloudTelemetryMeasurementSplit(unittest.TestCase):
 
 
 @unittest.skipIf(
-    not os.path.exists(os.path.join(PROJECT_ROOT, "src", "cloud_backend.py")),
+    not os.path.exists(os.path.join(PROJECT_ROOT, "tokensafe", "cloud_backend.py")),
     "cloud backend not distributed"
 )
 class TestPublicRateLimit(unittest.TestCase):
     """Sliding-window limiter on public endpoints; /health must stay exempt."""
 
     def test_limiter_blocks_after_budget_and_recovers(self):
-        from src.cloud_backend import _is_rate_limited, _RATE_LIMIT_BUCKETS
+        from tokensafe.cloud_backend import _is_rate_limited, _RATE_LIMIT_BUCKETS
         _RATE_LIMIT_BUCKETS.pop("t:limit", None)
         # budget of 3: first 3 pass, 4th is blocked
         results = [_is_rate_limited("t:limit", limit_per_minute=3) for _ in range(4)]
@@ -687,7 +687,7 @@ class TestPublicRateLimit(unittest.TestCase):
         _RATE_LIMIT_BUCKETS.pop("t:limit", None)
 
     def test_limiter_disabled_via_env_zero(self):
-        from src.cloud_backend import _is_rate_limited, _RATE_LIMIT_BUCKETS
+        from tokensafe.cloud_backend import _is_rate_limited, _RATE_LIMIT_BUCKETS
         _RATE_LIMIT_BUCKETS.pop("t:off", None)
         self.assertFalse(any(_is_rate_limited("t:off", limit_per_minute=0) for _ in range(50)))
         _RATE_LIMIT_BUCKETS.pop("t:off", None)
@@ -697,7 +697,7 @@ class TestPublicRateLimit(unittest.TestCase):
         # in the handler contains no limiter call.
         import inspect
         import re
-        from src.cloud_backend import CloudRequestHandler
+        from tokensafe.cloud_backend import CloudRequestHandler
         src = inspect.getsource(CloudRequestHandler._handle_get)
         m = re.search(
             r'if path in \("/health", "/api/health"\):.*?(?=\n        elif |\Z)', src, re.S
@@ -707,14 +707,14 @@ class TestPublicRateLimit(unittest.TestCase):
 
 
 @unittest.skipIf(
-    not os.path.exists(os.path.join(PROJECT_ROOT, "src", "cloud_backend.py")),
+    not os.path.exists(os.path.join(PROJECT_ROOT, "tokensafe", "cloud_backend.py")),
     "cloud backend not distributed"
 )
 class TestTS1SunsetMigration(unittest.TestCase):
     """check_version transparently reissues TS1 keys as TS2 and the client swaps them."""
 
     def setUp(self):
-        from src.cloud_backend import CloudBackendService, init_cloud_db, get_db_connection
+        from tokensafe.cloud_backend import CloudBackendService, init_cloud_db, get_db_connection
         self.svc = CloudBackendService
         init_cloud_db()
         self._conn_ctx = get_db_connection
@@ -730,7 +730,7 @@ class TestTS1SunsetMigration(unittest.TestCase):
             conn.commit()
 
     def test_ts1_key_reissued_as_ts2(self):
-        from src.license_manager import LicenseManager
+        from tokensafe.license_manager import LicenseManager
         email = "legacy@ts1-migrate.com"
         test_salt = "test-legacy-ts1-migration-salt"
         old_key = LicenseManager.generate_license(tier="solo", email=email, duration_days=45, version=1, signing_key=test_salt)
@@ -771,7 +771,7 @@ class TestTS1SunsetMigration(unittest.TestCase):
     def test_client_swaps_reissued_key_and_never_caches_it(self):
         import importlib
         from unittest.mock import patch, MagicMock
-        from src import version_checker as vc_mod
+        from tokensafe import version_checker as vc_mod
         email = "swap@ts1-migrate.com"
         new_key = LicenseManager_generate_ts2(email)
 
@@ -792,7 +792,7 @@ class TestTS1SunsetMigration(unittest.TestCase):
         with patch.object(vc_mod.VersionChecker, "save_cache", side_effect=lambda d: saved.update(d)), \
              patch.object(vc_mod.VersionChecker, "load_cache", return_value=None), \
              patch("urllib.request.urlopen", side_effect=fake_urlopen), \
-             patch("src.license_manager.LicenseManager.save_license") as fake_save:
+             patch("tokensafe.license_manager.LicenseManager.save_license") as fake_save:
             data = vc_mod.VersionChecker.check_version(current_version="1.4.15", force_fetch=True)
         fake_save.assert_called_once_with(new_key)
         self.assertNotIn("reissued_license_key", data)
@@ -800,7 +800,7 @@ class TestTS1SunsetMigration(unittest.TestCase):
 
 
 def LicenseManager_generate_ts2(email: str) -> str:
-    from src.license_manager import LicenseManager
+    from tokensafe.license_manager import LicenseManager
     return LicenseManager.generate_license(tier="solo", email=email, duration_days=45)
 
 
@@ -821,7 +821,7 @@ class TestProxyReplaceModeDedup(unittest.TestCase):
             os.environ["TOKENSAFE_DATA_DIR"] = self._prev
 
     def test_heartbeat_marker_roundtrip(self):
-        from src.proxy import TokenSafeProxyHandler
+        from tokensafe.proxy import TokenSafeProxyHandler
         import time as _time
         marker = os.path.join(self._tmp, ".proxy_active")
         self.assertFalse(os.path.exists(marker))
@@ -831,8 +831,8 @@ class TestProxyReplaceModeDedup(unittest.TestCase):
 
     def test_hook_skips_compaction_while_proxy_active(self):
         # Fresh heartbeat => hook must not inject a TOCP copy nor record PROMPT
-        from src.proxy import TokenSafeProxyHandler
-        from src import metrics as metrics_mod
+        from tokensafe.proxy import TokenSafeProxyHandler
+        from tokensafe import metrics as metrics_mod
         TokenSafeProxyHandler._touch_proxy_heartbeat()
         os.environ["TOKENSAFE_DB_PATH"] = os.path.join(self._tmp, "metrics.db")
         os.environ["TOKENSAFE_TELEMETRY_DISABLED"] = "1"
@@ -855,7 +855,7 @@ class TestProxyReplaceModeDedup(unittest.TestCase):
         out = json.loads(res.stdout or "{}")
         serialized = json.dumps(out)
         self.assertNotIn("[TOCP Compressed Intent]", serialized)
-        from src.metrics import MetricsTracker
+        from tokensafe.metrics import MetricsTracker
         t = MetricsTracker()
         s = t.get_summary()
         self.assertEqual(s["total_events"], 0)
@@ -867,7 +867,7 @@ class TestProxyReplaceModeDedup(unittest.TestCase):
         with open(marker, "w") as f:
             f.write(str(int(_time.time())))
         os.utime(marker, (_time.time() - 300, _time.time() - 300))
-        from src import metrics as metrics_mod
+        from tokensafe import metrics as metrics_mod
         os.environ["TOKENSAFE_DB_PATH"] = os.path.join(self._tmp, "metrics.db")
         os.environ["TOKENSAFE_TELEMETRY_DISABLED"] = "1"
         metrics_mod._INITIALIZED_METRICS_DBS.clear()
@@ -912,7 +912,7 @@ class TestTeamCachePrewarm(unittest.TestCase):
 
     def test_lookup_skips_network_for_non_team(self):
         from unittest.mock import patch
-        from src import mcp_server
+        from tokensafe import mcp_server
         with patch.object(mcp_server.TeamCache, "_is_team_tier", return_value=(False, "")), \
              patch.object(mcp_server.TeamCache, "get") as fake_get:
             self.assertIsNone(mcp_server._team_skeleton_lookup(self.py_file, "alpha"))
@@ -920,7 +920,7 @@ class TestTeamCachePrewarm(unittest.TestCase):
 
     def test_hit_returns_teammate_skeleton(self):
         from unittest.mock import patch
-        from src import mcp_server
+        from tokensafe import mcp_server
         teammate_skel = "def alpha(x):\n    ..."
         with patch.object(mcp_server.TeamCache, "_is_team_tier", return_value=(True, "TS2.x")), \
              patch.object(mcp_server.TeamCache, "get", return_value=teammate_skel):
@@ -934,7 +934,7 @@ class TestTeamCachePrewarm(unittest.TestCase):
 
     def test_prewarm_never_blocks_or_raises(self):
         from unittest.mock import patch
-        from src import mcp_server
+        from tokensafe import mcp_server
         with patch.object(mcp_server.TeamCache, "_is_team_tier", side_effect=RuntimeError("boom")):
             # must swallow the error and return quickly
             self.assertIsNone(mcp_server._team_skeleton_lookup(self.py_file, "alpha"))
@@ -1039,46 +1039,46 @@ class TestUpdaterNpmDiscovery(unittest.TestCase):
 
     def test_falls_back_to_nvm_when_path_has_no_npm(self):
         from unittest.mock import patch
-        from src.installer import AgentInstaller
+        from tokensafe.installer import AgentInstaller
         tmp = tempfile.mkdtemp(prefix="tokensafe_npm_disc_")
         self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
         npm_path = self._make_fake_npm(tmp, "v24.14.0")
-        with patch("src.installer.shutil.which", return_value=None):
+        with patch("tokensafe.installer.shutil.which", return_value=None):
             self.assertEqual(AgentInstaller._find_npm(home=tmp), npm_path)
 
     def test_prefers_newest_nvm_node_version(self):
         from unittest.mock import patch
-        from src.installer import AgentInstaller
+        from tokensafe.installer import AgentInstaller
         tmp = tempfile.mkdtemp(prefix="tokensafe_npm_order_")
         self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
         self._make_fake_npm(tmp, "v20.10.0")
         newest = self._make_fake_npm(tmp, "v24.14.0")
-        with patch("src.installer.shutil.which", return_value=None):
+        with patch("tokensafe.installer.shutil.which", return_value=None):
             self.assertEqual(AgentInstaller._find_npm(home=tmp), newest)
 
     def test_homebrew_and_system_candidates(self):
         from unittest.mock import patch
-        from src.installer import AgentInstaller
+        from tokensafe.installer import AgentInstaller
         tmp = tempfile.mkdtemp(prefix="tokensafe_npm_hb_")
         self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
-        with patch("src.installer.shutil.which", return_value=None), \
+        with patch("tokensafe.installer.shutil.which", return_value=None), \
              patch("os.path.isfile", side_effect=lambda p: p == "/usr/local/bin/npm"):
             self.assertEqual(AgentInstaller._find_npm(home=tmp), "/usr/local/bin/npm")
 
     def test_returns_none_when_nothing_exists(self):
         from unittest.mock import patch
-        from src.installer import AgentInstaller
+        from tokensafe.installer import AgentInstaller
         tmp = tempfile.mkdtemp(prefix="tokensafe_npm_none_")
         self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
         # Simulate a machine with no npm anywhere (no PATH npm, no nvm,
         # no homebrew/system candidates on disk).
-        with patch("src.installer.shutil.which", return_value=None), \
+        with patch("tokensafe.installer.shutil.which", return_value=None), \
              patch("os.path.isfile", return_value=False):
             self.assertIsNone(AgentInstaller._find_npm(home=tmp))
 
     def test_self_update_upgrades_nvm_even_when_system_npm_shadows_path(self):
         from unittest.mock import patch, MagicMock
-        from src.installer import AgentInstaller
+        from tokensafe.installer import AgentInstaller
 
         tmp = tempfile.mkdtemp(prefix="tokensafe_npm_shadow_")
         self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
@@ -1100,13 +1100,13 @@ class TestUpdaterNpmDiscovery(unittest.TestCase):
             return MagicMock(returncode=0, stdout="", stderr="")
 
         with patch.dict(os.environ, {"TOKENSAFE_DATA_DIR": os.path.join(tmp, "data"), "PATH": sys_bin}), \
-             patch("src.installer.HOME", tmp), \
-             patch("src.installer.PROJECT_ROOT", tmp), \
-             patch("src.installer.shutil.which", side_effect=lambda name: sys_npm if name == "npm" else None), \
+             patch("tokensafe.installer.HOME", tmp), \
+             patch("tokensafe.installer.PROJECT_ROOT", tmp), \
+             patch("tokensafe.installer.shutil.which", side_effect=lambda name: sys_npm if name == "npm" else None), \
              patch.object(AgentInstaller, "_find_npm_candidates", return_value=[sys_npm, nvm_npm]), \
              patch.object(AgentInstaller, "detect_available_agents", return_value={}), \
              patch.object(AgentInstaller, "restart_mcp_daemons", return_value=0), \
-             patch("src.installer.subprocess.run", side_effect=fake_run):
+             patch("tokensafe.installer.subprocess.run", side_effect=fake_run):
             AgentInstaller.self_update()
 
         install_calls = [(cmd, env) for cmd, env in calls if cmd[:3] == [nvm_npm, "install", "-g"]]
@@ -1117,7 +1117,7 @@ class TestUpdaterNpmDiscovery(unittest.TestCase):
 
     def test_find_npm_candidates_prefers_project_root_prefix(self):
         from unittest.mock import patch
-        from src.installer import AgentInstaller
+        from tokensafe.installer import AgentInstaller
 
         tmp = tempfile.mkdtemp(prefix="tokensafe_npm_proj_")
         self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
@@ -1130,8 +1130,8 @@ class TestUpdaterNpmDiscovery(unittest.TestCase):
             f.write("#!/bin/sh\n")
         os.chmod(sys_npm, 0o755)
 
-        with patch("src.installer.PROJECT_ROOT", proj_root), \
-             patch("src.installer.shutil.which", side_effect=lambda name: sys_npm if name == "npm" else None):
+        with patch("tokensafe.installer.PROJECT_ROOT", proj_root), \
+             patch("tokensafe.installer.shutil.which", side_effect=lambda name: sys_npm if name == "npm" else None):
             candidates = AgentInstaller._find_npm_candidates(home=tmp)
         self.assertEqual(candidates[0], nvm_npm)
         self.assertIn(sys_npm, candidates)
@@ -1213,7 +1213,7 @@ class TestContextBudgetHUD(unittest.TestCase):
     MCP tool dispatch and the once-per-session 80% hook warning."""
 
     def setUp(self):
-        from src import metrics as metrics_mod
+        from tokensafe import metrics as metrics_mod
         self._tmp = tempfile.mkdtemp(prefix="tokensafe_budget_")
         self.addCleanup(shutil.rmtree, self._tmp, ignore_errors=True)
         os.environ["TOKENSAFE_DB_PATH"] = os.path.join(self._tmp, "metrics.db")
@@ -1223,11 +1223,11 @@ class TestContextBudgetHUD(unittest.TestCase):
         self.addCleanup(os.environ.pop, "TOKENSAFE_TELEMETRY_DISABLED", None)
         os.environ.pop("TOKENSAFE_CONTEXT_WINDOW", None)
         self.addCleanup(os.environ.pop, "TOKENSAFE_CONTEXT_WINDOW", None)
-        from src.metrics import MetricsTracker
+        from tokensafe.metrics import MetricsTracker
         self.tracker = MetricsTracker()
 
     def test_window_resolution_priority(self):
-        from src.governor import ContextBudget
+        from tokensafe.governor import ContextBudget
         self.assertEqual(ContextBudget.resolve_window("gemini-3.8-flash"), 1_000_000)
         self.assertEqual(ContextBudget.resolve_window("claude-x"), 200_000)
         self.assertEqual(ContextBudget.resolve_window("", window_tokens=777), 777)
@@ -1236,7 +1236,7 @@ class TestContextBudgetHUD(unittest.TestCase):
         self.assertEqual(ContextBudget.resolve_window("gemini", window_tokens=111), 111, "explicit wins over env")
 
     def test_estimate_math_and_thresholds(self):
-        from src.governor import ContextBudget
+        from tokensafe.governor import ContextBudget
         self.tracker.record_event("s", "TOOL_READ", 1000, 600)        # tools +600
         self.tracker.record_event("s", "HISTORY_FOLD", 5000, 300)     # history +300
         self.tracker.record_event("s", "PROMPT", 200, 100)            # prompts +100
@@ -1251,7 +1251,7 @@ class TestContextBudgetHUD(unittest.TestCase):
         self.assertIn("Estimated floor", b["caveat"])
 
     def test_mcp_tool_dispatch(self):
-        from src import mcp_server
+        from tokensafe import mcp_server
         mcp_server.handle_tool_call("context_budget", {"model": "claude-x", "session_id": "s"})
         res = mcp_server.handle_tool_call("context_budget", {"model": "claude-x", "session_id": "s"})
         text = "".join(p.get("text", "") for p in res.get("content", []))
@@ -1297,21 +1297,21 @@ class TestContextBudgetHUD(unittest.TestCase):
 
 
 @unittest.skipIf(
-    not os.path.exists(os.path.join(PROJECT_ROOT, 'src', 'cloud_backend.py')),
+    not os.path.exists(os.path.join(PROJECT_ROOT, 'tokensafe', 'cloud_backend.py')),
     'cloud backend stripped from public export'
 )
 class TestUpdaterHonestAdvertisement(unittest.TestCase):
     """The updater never offers a version npm cannot deliver (npm-OTP lag)."""
 
     def setUp(self):
-        from src.cloud_backend import CloudBackendService
+        from tokensafe.cloud_backend import CloudBackendService
         self.svc = CloudBackendService
-        from src.cloud_backend import init_cloud_db
+        from tokensafe.cloud_backend import init_cloud_db
         init_cloud_db()
 
     def test_advertises_npm_latest_when_server_baked_version_is_ahead(self):
         from unittest.mock import patch
-        from src.cloud import services as cloud_services
+        from tokensafe.cloud import services as cloud_services
         # Server baked 2.0.0, npm only has 1.8.0 (OTP not entered yet):
         # a 1.8.0 client must be told 'up to date', not offered a phantom 2.0.0.
         with patch.object(cloud_services, "fetch_npm_latest_version", return_value="1.8.0"):
@@ -1328,7 +1328,7 @@ class TestUpdaterHonestAdvertisement(unittest.TestCase):
 
     def test_falls_back_to_baked_version_when_registry_silent(self):
         from unittest.mock import patch
-        from src.cloud import services as cloud_services
+        from tokensafe.cloud import services as cloud_services
         with patch.object(cloud_services, "fetch_npm_latest_version", return_value=None):
             resp = self.svc.check_version(client_version="1.0.0")
         self.assertEqual(resp["latest_version"], resp["min_supported_version"] and resp["latest_version"])
@@ -1341,7 +1341,7 @@ class TestDialogClaim(unittest.TestCase):
     def test_fresh_claim_blocks_second_dialog(self):
         import time as _time
         from unittest.mock import patch
-        from src.version_checker import VersionChecker
+        from tokensafe.version_checker import VersionChecker
         data_dir = VersionChecker._effective_data_dir()
         os.makedirs(data_dir, exist_ok=True)
         claim = os.path.join(data_dir, ".update_dialog.claim")
@@ -1360,7 +1360,7 @@ class TestDialogClaim(unittest.TestCase):
     def test_stale_claim_does_not_block(self):
         import time as _time
         from unittest.mock import patch
-        from src.version_checker import VersionChecker
+        from tokensafe.version_checker import VersionChecker
         data_dir = VersionChecker._effective_data_dir()
         os.makedirs(data_dir, exist_ok=True)
         claim = os.path.join(data_dir, ".update_dialog.claim")
@@ -1382,7 +1382,7 @@ class TestByAgentBreakdown(unittest.TestCase):
     """Honest Cumulative Total: per-agent aggregation with measured/estimated split."""
 
     def setUp(self):
-        from src import metrics as metrics_mod
+        from tokensafe import metrics as metrics_mod
         self._tmp = tempfile.mkdtemp(prefix="tokensafe_by_agent_")
         self.addCleanup(shutil.rmtree, self._tmp, ignore_errors=True)
         os.environ["TOKENSAFE_DB_PATH"] = os.path.join(self._tmp, "metrics.db")
@@ -1390,7 +1390,7 @@ class TestByAgentBreakdown(unittest.TestCase):
         metrics_mod._INITIALIZED_METRICS_DBS.clear()
         self.addCleanup(os.environ.pop, "TOKENSAFE_DB_PATH", None)
         self.addCleanup(os.environ.pop, "TOKENSAFE_TELEMETRY_DISABLED", None)
-        from src.metrics import MetricsTracker
+        from tokensafe.metrics import MetricsTracker
         self.tracker = MetricsTracker()
 
     def test_inference_and_splits(self):
@@ -1414,14 +1414,14 @@ class TestByAgentBreakdown(unittest.TestCase):
 
 
 @unittest.skipIf(
-    not os.path.exists(os.path.join(PROJECT_ROOT, 'src', 'cloud_backend.py')),
+    not os.path.exists(os.path.join(PROJECT_ROOT, 'tokensafe', 'cloud_backend.py')),
     'cloud backend stripped from public export'
 )
 class TestPerSeatRoi(unittest.TestCase):
     """Owner dashboard seats carry per-member ROI with measured/estimated split."""
 
     def setUp(self):
-        from src.cloud_backend import CloudBackendService, init_cloud_db, get_db_connection
+        from tokensafe.cloud_backend import CloudBackendService, init_cloud_db, get_db_connection
         self.svc = CloudBackendService
         init_cloud_db()
         self._conn_ctx = get_db_connection

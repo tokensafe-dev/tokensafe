@@ -5,8 +5,8 @@ import os
 import tempfile
 import unittest
 
-from src import format_invariants as invariants
-from src.stash import retrieve_block
+from tokensafe import format_invariants as invariants
+from tokensafe.stash import retrieve_block
 
 
 class TestFormatInvariants(unittest.TestCase):

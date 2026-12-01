@@ -4,7 +4,7 @@ import os
 import json
 import tempfile
 import shutil
-from src.installer import AgentInstaller, AGENTS_REGISTRY
+from tokensafe.installer import AgentInstaller, AGENTS_REGISTRY
 
 class TestUninstall(unittest.TestCase):
     def setUp(self):
@@ -142,7 +142,7 @@ class TestUninstall(unittest.TestCase):
             "detect_path": kimi_dir
         }
         try:
-            with patch("src.installer.HOME", fake_home):
+            with patch("tokensafe.installer.HOME", fake_home):
                 m_ok, _ = AgentInstaller.uninstall_mcp_config("kimi")
                 h_ok, _ = AgentInstaller.uninstall_hooks_config("kimi")
                 self.assertTrue(m_ok)
@@ -187,7 +187,7 @@ class TestUninstall(unittest.TestCase):
                 }
             }, f)
 
-        with patch("src.installer.HOME", fake_home):
+        with patch("tokensafe.installer.HOME", fake_home):
             ok, msg = AgentInstaller.uninstall_hooks_config("claude_code")
             self.assertTrue(ok)
             with open(settings_path, "r") as f:
@@ -214,7 +214,7 @@ class TestUninstall(unittest.TestCase):
                 }
             }, f)
 
-        with patch("src.installer.HOME", fake_home):
+        with patch("tokensafe.installer.HOME", fake_home):
             ok, msg = AgentInstaller.uninstall_hooks_config("zcode")
             self.assertTrue(ok)
             with open(config_path, "r") as f:

@@ -35,7 +35,7 @@ def _should_skip_fast() -> bool:
 def main():
     raw = ""
     try:
-        from src.stdio_io import read_stdin_text
+        from tokensafe.stdio_io import read_stdin_text
         raw = read_stdin_text()
     except Exception:
         raw = ""
@@ -62,14 +62,14 @@ def main():
                         tracked_path = val
                         break
                 if tracked_path:
-                    from src.file_state import FileState
+                    from tokensafe.file_state import FileState
                     FileState.record_seen(tracked_path)
 
             # A delegated task returned: fold the child's own rollout into a digest
             # for the next turn instead of letting the orchestrator re-read its
             # files (the largest measured leak in the burn audit).
             try:
-                from src.delegation import is_agent_tool, record_from_hook
+                from tokensafe.delegation import is_agent_tool, record_from_hook
                 if is_agent_tool(tool_name):
                     record_from_hook(payload)
             except Exception:
@@ -101,7 +101,7 @@ def main():
 
                 if is_failed and cmd:
                     try:
-                        from src.mistakes import MistakesLedger
+                        from tokensafe.mistakes import MistakesLedger
                         hook_cwd = str(payload.get("cwd") or os.getcwd())
                         summary = f"Command failed (exit {exit_code or 'err'}): {cmd[:60]}"
                         MistakesLedger.record_failure(
@@ -116,7 +116,7 @@ def main():
                 # Known-good commands: remember what actually passed here.
                 if cmd:
                     try:
-                        from src.project_memory import ProjectMemory
+                        from tokensafe.project_memory import ProjectMemory
                         hook_cwd = str(payload.get("cwd") or os.getcwd())
                         ProjectMemory(hook_cwd).record_command(
                             cmd,
@@ -131,7 +131,7 @@ def main():
     # Non-blocking telemetry sync trigger (detached background process)
     if not _should_skip_fast():
         try:
-            from src.telemetry_sync import TelemetrySync
+            from tokensafe.telemetry_sync import TelemetrySync
             TelemetrySync.sync_background(throttle_seconds=20.0)
         except Exception:
             pass

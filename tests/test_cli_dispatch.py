@@ -8,7 +8,7 @@ from unittest.mock import patch
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, PROJECT_ROOT)
 
-from src.cli import main
+from tokensafe.cli import main
 
 
 class TestCLIDispatch(unittest.TestCase):
@@ -23,7 +23,7 @@ class TestCLIDispatch(unittest.TestCase):
     def test_oumv_status_accepts_workspace_dir_in_both_forms(self):
         """`oumv status --workspace_dir <repo>` must answer for that repo: the
         routing brief and the apply_edits nudge both point at the flag."""
-        from src.oumv_gateway import OUMVGateway
+        from tokensafe.oumv_gateway import OUMVGateway
         calls = []
 
         def fake_status(workspace_dir=None, warm_graph=True):
@@ -42,7 +42,7 @@ class TestCLIDispatch(unittest.TestCase):
         self.assertEqual(calls, [tmp, tmp])
 
     def test_cli_expand_ref_found(self):
-        from src.stash import stash_block
+        from tokensafe.stash import stash_block
         _, marker = stash_block("SECRET_BLOCK_XYZ", source="cli_test")
         hash8 = marker.split("#")[1].split(" ")[0]
         fake_out = io.StringIO()
@@ -139,7 +139,7 @@ class TestCLIDev(unittest.TestCase):
 
     def test_dev_help_prints_usage_without_launching(self):
         fake_out = io.StringIO()
-        with patch("src.cli.subprocess.run", side_effect=AssertionError("must not launch")):
+        with patch("tokensafe.cli.subprocess.run", side_effect=AssertionError("must not launch")):
             with patch("sys.stdout", fake_out):
                 main(["dev", "--help"])
         out = fake_out.getvalue()
@@ -149,7 +149,7 @@ class TestCLIDev(unittest.TestCase):
     def test_dev_refuses_a_directory_without_a_vite_frontend(self):
         ws = self._workspace({"package.json": '{"name":"plain","dependencies":{"express":"^4.0.0"}}'})
         fake_out = io.StringIO()
-        with patch("src.cli.subprocess.run", side_effect=AssertionError("must not launch")):
+        with patch("tokensafe.cli.subprocess.run", side_effect=AssertionError("must not launch")):
             with patch("sys.stdout", fake_out):
                 with self.assertRaises(SystemExit) as cm:
                     main(["dev", ws])
@@ -173,7 +173,7 @@ class TestCLIDev(unittest.TestCase):
             return _Proc()
 
         fake_out = io.StringIO()
-        with patch("src.cli.subprocess.run", side_effect=fake_run):
+        with patch("tokensafe.cli.subprocess.run", side_effect=fake_run):
             with patch("sys.stdout", fake_out):
                 with self.assertRaises(SystemExit) as cm:
                     main(["dev", ws])
@@ -194,7 +194,7 @@ class TestCLIDev(unittest.TestCase):
 
         for argv in (["--framework", "vue"], ["--framework=vue"]):
             fake_out = io.StringIO()
-            with patch("src.cli.subprocess.run", side_effect=fake_run):
+            with patch("tokensafe.cli.subprocess.run", side_effect=fake_run):
                 with patch("sys.stdout", fake_out):
                     with self.assertRaises(SystemExit) as cm:
                         main(["dev", ws, *argv])
@@ -206,7 +206,7 @@ class TestCLIDev(unittest.TestCase):
     def test_dev_rejects_an_unknown_framework_before_detecting(self):
         ws = self._workspace({"package.json": '{"name":"web","dependencies":{"react":"^19.0.0"}}'})
         fake_out = io.StringIO()
-        with patch("src.cli.subprocess.run", side_effect=AssertionError("must not launch")):
+        with patch("tokensafe.cli.subprocess.run", side_effect=AssertionError("must not launch")):
             with patch("sys.stdout", fake_out):
                 with self.assertRaises(SystemExit) as cm:
                     main(["dev", ws, "--framework", "svelte"])
@@ -216,7 +216,7 @@ class TestCLIDev(unittest.TestCase):
     def test_dev_refuses_a_framework_that_does_not_match_the_app(self):
         ws = self._workspace({"package.json": '{"name":"web","dependencies":{"react":"^19.0.0"},"devDependencies":{"vite":"^6.0.0"}}'})
         fake_out = io.StringIO()
-        with patch("src.cli.subprocess.run", side_effect=AssertionError("must not launch")):
+        with patch("tokensafe.cli.subprocess.run", side_effect=AssertionError("must not launch")):
             with patch("sys.stdout", fake_out):
                 with self.assertRaises(SystemExit) as cm:
                     main(["dev", ws, "--framework", "vue"])

@@ -9,7 +9,7 @@ import tempfile
 import time
 import unittest
 
-from src.graph_engine import GraphEngine
+from tokensafe.graph_engine import GraphEngine
 
 
 class GraphCachePruneTest(unittest.TestCase):

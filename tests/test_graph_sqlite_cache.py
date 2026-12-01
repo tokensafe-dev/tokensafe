@@ -12,7 +12,7 @@ import tempfile
 import time
 import unittest
 
-from src.graph_engine import CodeGraph, _CACHE_SCHEMA_VERSION
+from tokensafe.graph_engine import CodeGraph, _CACHE_SCHEMA_VERSION
 
 
 class TestGraphSqliteCache(unittest.TestCase):

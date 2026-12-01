@@ -13,10 +13,10 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from src import auto_inject
-from src.backend_release import BACKEND_DOTNET_VERSION
-from src.cli import main
-from src.retrofit import detect_project_stack, generate_config, run_doctor
+from tokensafe import auto_inject
+from tokensafe.backend_release import BACKEND_DOTNET_VERSION
+from tokensafe.cli import main
+from tokensafe.retrofit import detect_project_stack, generate_config, run_doctor
 
 
 GO_GIN_MAIN = """package main

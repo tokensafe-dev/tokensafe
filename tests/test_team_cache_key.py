@@ -3,7 +3,7 @@ import shutil
 import tempfile
 import unittest
 
-from src import mcp_server
+from tokensafe import mcp_server
 
 
 class TestTeamCacheKey(unittest.TestCase):

@@ -1,0 +1,565 @@
+"""Transcript recall: search prior agent sessions for answers and decisions.
+
+The index is built on demand from the host transcript files the engine already
+discovers (``transcript_analyzer.discover_transcript_paths``). Nothing is copied
+into a new database: a query streams the newest in-scope files, normalizes them
+with the same extractors the history compactor uses, ranks turns with a small
+stdlib BM25F, and renders a bounded pointer list.
+
+Privacy: transcripts never leave the machine; snippets pass through the same
+secret redactor the project memory uses.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import time
+from dataclasses import dataclass, field
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
+
+from tokensafe.paths import resolve_data_dir
+
+MAX_FILES = 24
+MAX_FILE_BYTES = 8 * 1024 * 1024
+MAX_TURNS = 6000
+DEFAULT_LIMIT = 10
+DEFAULT_BUDGET = 6000
+SNIPPET_CHARS = 260
+MAX_SESSIONS_STATE = 200
+
+_STOPWORDS = {
+    "the", "and", "for", "that", "with", "was", "were", "has", "have", "had",
+    "this", "from", "but", "not", "you", "your", "are", "what", "when", "where",
+    "how", "why", "did", "does", "can", "could", "should", "would", "there",
+    "their", "then", "than", "into", "over", "under", "about", "after", "before",
+    "use", "using", "used", "file", "files", "code", "line", "lines",
+}
+
+_ERROR_RE = re.compile(r"\b(traceback|assertionerror|exception|error|failed|failure|panic|fatal)\b", re.IGNORECASE)
+_DECISION_RE = re.compile(r"\b(decided|decision|chose|chosen|opted|instead of|approach|trade.?off|root cause)\b", re.IGNORECASE)
+_TODO_RE = re.compile(r"\b(todo|next step|pending|remaining|follow.?up|left to do|unresolved)\b", re.IGNORECASE)
+_NOISE_RE = re.compile(r"(system-reminder|task-notification|local-command-caveat|protocolVersion)", re.IGNORECASE)
+_TOKEN_RE = re.compile(r"[a-z0-9][a-z0-9._/+#-]*")
+
+
+@dataclass
+class Turn:
+    key: str
+    session: str
+    index: int
+    role: str
+    text: str
+    tool_text: str = ""
+    ts: str = ""
+    agent: str = ""
+    path: str = ""
+    record_index: int = 0
+    is_error: bool = False
+    is_decision: bool = False
+    is_todo: bool = False
+    uuid: str = ""
+
+    def searchable(self) -> str:
+        return f"{self.text}\n{self.tool_text}"
+
+
+# ---------------------------------------------------------------------------
+# session -> transcript persistence
+# ---------------------------------------------------------------------------
+
+
+def _state_path() -> str:
+    return os.path.join(resolve_data_dir(), "session_paths.json")
+
+
+def _load_state() -> Dict[str, Dict[str, Any]]:
+    path = _state_path()
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def remember_session(session_id: str, transcript_path: str, agent: str = "", cwd: str = "") -> None:
+    """Remember which transcript belongs to a hook session (best-effort)."""
+    sid = str(session_id or "").strip()
+    path = str(transcript_path or "").strip()
+    if not sid or not path:
+        return
+    try:
+        from tokensafe.atomic_io import write_text_atomic
+
+        state = _load_state()
+        state[sid] = {
+            "path": path,
+            "agent": agent,
+            "cwd": cwd or os.getcwd(),
+            "updated_at": int(time.time()),
+        }
+        if len(state) > MAX_SESSIONS_STATE:
+            newest = sorted(state.items(), key=lambda kv: int(kv[1].get("updated_at") or 0), reverse=True)
+            state = dict(newest[:MAX_SESSIONS_STATE])
+        write_text_atomic(_state_path(), json.dumps(state, indent=2, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
+def lookup_session(session_id: str) -> Optional[Dict[str, Any]]:
+    if not session_id:
+        return None
+    info = _load_state().get(str(session_id))
+    if not isinstance(info, dict):
+        return None
+    path = str(info.get("path") or "")
+    if not path or not os.path.exists(path):
+        return None
+    return info
+
+
+# ---------------------------------------------------------------------------
+# record / turn extraction
+# ---------------------------------------------------------------------------
+
+
+def _read_lines(path: str, max_bytes: int = MAX_FILE_BYTES) -> List[str]:
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        return []
+    try:
+        with open(path, "rb") as fh:
+            if size > max_bytes:
+                fh.seek(size - max_bytes)
+                fh.readline()  # drop the partial first line
+            body = fh.read().decode("utf-8", errors="replace")
+    except OSError:
+        return []
+    return body.splitlines()
+
+
+def read_records(path: str, max_bytes: int = MAX_FILE_BYTES) -> List[Dict[str, Any]]:
+    """JSONL records carrying their stable line index (for compaction boundaries)."""
+    records: List[Dict[str, Any]] = []
+    for idx, raw in enumerate(_read_lines(path, max_bytes)):
+        if not raw.strip():
+            continue
+        try:
+            parsed = json.loads(raw)
+        except Exception:
+            continue
+        if isinstance(parsed, dict):
+            parsed.setdefault("_record_index", idx)
+            records.append(parsed)
+    return records
+
+
+def _block_text_local(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        return ""
+    parts: List[str] = []
+    for block in content:
+        if not isinstance(block, dict):
+            continue
+        btype = str(block.get("type") or "")
+        if btype in ("text", "thinking", "reasoning"):
+            text = block.get("text") or block.get("thinking")
+            if isinstance(text, str) and text:
+                parts.append(text)
+        elif btype == "tool_result":
+            nested = _block_text_local(block.get("content"))
+            if nested:
+                parts.append(nested)
+    return " ".join(parts)
+
+
+def _tool_summary(calls: Iterable[Tuple[str, Dict[str, Any]]]) -> str:
+    out: List[str] = []
+    for name, args in calls:
+        if not isinstance(args, dict):
+            args = {}
+        detail = ""
+        for key in ("file_path", "path", "command", "pattern", "query", "target", "url"):
+            value = args.get(key)
+            if isinstance(value, str) and value.strip():
+                detail = value.strip().replace("\n", " ")[:120]
+                break
+        out.append(f"{name}({detail})" if detail else str(name))
+    return " ".join(out)[:400]
+
+
+def _timestamp(rec: Dict[str, Any]) -> str:
+    for key in ("timestamp", "created_at", "createdAt", "startedAt", "time"):
+        value = rec.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    msg = rec.get("message") if isinstance(rec.get("message"), dict) else {}
+    for key in ("timestamp", "created_at"):
+        value = msg.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return ""
+
+
+def _role(rec: Dict[str, Any]) -> str:
+    msg = rec.get("message") if isinstance(rec.get("message"), dict) else rec
+    role = str(msg.get("role") or rec.get("role") or rec.get("source") or "").strip().lower()
+    if role in ("user", "human"):
+        return "user"
+    if role in ("assistant", "ai", "model"):
+        return "assistant"
+    payload = rec.get("payload") if isinstance(rec.get("payload"), dict) else {}
+    prole = str(payload.get("role") or payload.get("type") or "").strip().lower()
+    if prole in ("user", "human", "user_input"):
+        return "user"
+    return "assistant"
+
+
+def _record_text(rec: Dict[str, Any]) -> Tuple[str, List[Tuple[str, Dict[str, Any]]], str]:
+    """(text, tool_calls, user_prompt) for every supported transcript schema."""
+    from tokensafe.history_compactor import _extract_step_text, _extract_step_tool_calls
+
+    if rec.get("type") == "model_io":
+        try:
+            from tokensafe.history_compactor import _model_io_parts
+
+            text, calls, prompt = _model_io_parts(rec)
+            return text, calls, prompt
+        except Exception:
+            pass
+    text = _extract_step_text(rec)
+    try:
+        calls = _extract_step_tool_calls(rec)
+    except Exception:
+        calls = []
+    return text, calls, ""
+
+
+def iter_turns(path: str, agent: str = "", max_turns: int = MAX_TURNS) -> Iterator[Turn]:
+    """Yield normalized turns from one transcript file."""
+    yield from turns_from_records(read_records(path), path, agent, max_turns)
+
+
+def turns_from_records(
+    records: Sequence[Dict[str, Any]],
+    path: str,
+    agent: str = "",
+    max_turns: int = MAX_TURNS,
+) -> Iterator[Turn]:
+    """Yield normalized turns from already-parsed JSONL records."""
+    from tokensafe.history_compactor import _is_injected_prompt
+
+    session = os.path.splitext(os.path.basename(path))[0] or "session"
+    produced = 0
+    for rec in records:
+        text, calls, prompt = _record_text(rec)
+        if rec.get("type") == "model_io" and prompt:
+            role = "user"
+        else:
+            role = _role(rec)
+        text = (text or "").strip()
+        tool_text = _tool_summary(calls)
+        if not text and not tool_text:
+            continue
+        if text and _is_injected_prompt(text):
+            continue
+        if _NOISE_RE.search(text[:400]):
+            continue
+        blob = f"{text}\n{tool_text}"
+        msg = rec.get("message") if isinstance(rec.get("message"), dict) else {}
+        uuid = str(rec.get("uuid") or msg.get("id") or "").strip()
+        turn = Turn(
+            key=f"{session}:{produced}",
+            session=session,
+            index=produced,
+            role=role,
+            text=text,
+            tool_text=tool_text,
+            ts=_timestamp(rec),
+            agent=agent,
+            path=path,
+            record_index=int(rec.get("_record_index") or 0),
+            is_error=bool(_ERROR_RE.search(blob)),
+            is_decision=bool(_DECISION_RE.search(blob)),
+            is_todo=bool(_TODO_RE.search(blob)),
+            uuid=uuid,
+        )
+        produced += 1
+        yield turn
+        if produced >= max_turns:
+            return
+
+
+# ---------------------------------------------------------------------------
+# ranking
+# ---------------------------------------------------------------------------
+
+
+def tokenize(text: str) -> List[str]:
+    return [t for t in _TOKEN_RE.findall((text or "").lower()) if len(t) > 1 and t not in _STOPWORDS]
+
+
+def _bm25_terms(query_tokens: Sequence[str], docs: Sequence[Sequence[str]]) -> Dict[str, float]:
+    if not query_tokens:
+        return {}
+    n = max(1, len(docs))
+    avgdl = sum(len(d) for d in docs) / n or 1.0
+    df: Dict[str, int] = {}
+    for doc in docs:
+        for term in set(doc):
+            df[term] = df.get(term, 0) + 1
+    idf = {term: (n - df[term] + 0.5) / (df[term] + 0.5) for term in df}
+    return idf
+
+
+def rank_turns(query: str, turns: Sequence[Turn], limit: int = DEFAULT_LIMIT) -> List[Tuple[float, Turn]]:
+    """BM25F over text+tool fields with category boosts and recency tie-breaks."""
+    query_tokens = tokenize(query)
+    docs = [tokenize(t.text) + tokenize(t.tool_text) for t in turns]
+    idf = _bm25_terms(query_tokens, docs)
+    k1, b = 1.2, 0.75
+    avgdl = (sum(len(d) for d in docs) / len(docs)) if docs else 1.0
+    scored: List[Tuple[float, Turn]] = []
+    for turn, doc in zip(turns, docs):
+        counts: Dict[str, int] = {}
+        for term in doc:
+            counts[term] = counts.get(term, 0) + 1
+        score = 0.0
+        for term in query_tokens:
+            tf = counts.get(term, 0)
+            if not tf:
+                continue
+            denom = tf + k1 * (1 - b + b * (len(doc) / (avgdl or 1.0)))
+            score += idf.get(term, 0.0) * (tf * (k1 + 1)) / (denom or 1.0)
+        if not query_tokens:
+            score = 1.0
+        if turn.is_error:
+            score *= 1.5
+        if turn.is_decision:
+            score *= 1.3
+        if turn.is_todo:
+            score *= 1.2
+        if score <= 0:
+            continue
+        scored.append((score, turn))
+    if not query_tokens:
+        # No query: newest actionable turns first.
+        scored.sort(key=lambda pair: (pair[1].is_error, pair[1].is_decision, pair[1].record_index), reverse=True)
+    else:
+        scored.sort(key=lambda pair: (pair[0], pair[1].record_index), reverse=True)
+    return scored[: max(1, limit)]
+
+
+# ---------------------------------------------------------------------------
+# discovery / scope
+# ---------------------------------------------------------------------------
+
+
+def _project_slug(cwd: str) -> str:
+    return str(cwd or "").rstrip("/").replace("/", "-").replace("\\", "-")
+
+
+def _transcript_cwd(path: str) -> str:
+    for rec in read_records(path, max_bytes=256 * 1024)[:120]:
+        value = rec.get("cwd") or rec.get("workspace") or rec.get("project_path")
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+        payload = rec.get("payload") if isinstance(rec.get("payload"), dict) else {}
+        value = payload.get("cwd")
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return ""
+
+
+def _matches_project(path: str, cwd: str) -> bool:
+    cwd = os.path.realpath(str(cwd or ""))
+    if not cwd or cwd == os.path.sep:
+        return True
+    recorded = _transcript_cwd(path)
+    if recorded:
+        return os.path.realpath(recorded) == cwd
+    slug = _project_slug(cwd)
+    return bool(slug) and slug in os.path.realpath(path).replace(os.path.sep, "-")
+
+
+def discover(scope: str, cwd: str, session_id: str, transcript_path: str) -> List[Tuple[str, str]]:
+    """Resolve the (agent, path) list a scope refers to."""
+    scope = (scope or "project").lower()
+    if transcript_path and os.path.exists(transcript_path):
+        from tokensafe.transcript_analyzer import _detect_agent_from_path
+
+        return [(_detect_agent_from_path(transcript_path), transcript_path)]
+    if scope == "this":
+        info = lookup_session(session_id)
+        if info:
+            return [(str(info.get("agent") or ""), str(info.get("path") or ""))]
+        return []
+    from tokensafe.transcript_analyzer import discover_transcript_paths
+
+    entries = discover_transcript_paths(limit=MAX_FILES)
+    if scope == "all":
+        return [(agent, path) for agent, path, _mtime in entries[:MAX_FILES]]
+    matched = [(agent, path) for agent, path, _mtime in entries if _matches_project(path, cwd)]
+    if not matched and scope == "project":
+        # A project with no recorded cwd still gets the newest transcripts.
+        matched = [(agent, path) for agent, path, _mtime in entries[: min(6, len(entries))]]
+    return matched[:MAX_FILES]
+
+
+# ---------------------------------------------------------------------------
+# search / render
+# ---------------------------------------------------------------------------
+
+
+def _redact(text: str) -> str:
+    try:
+        from tokensafe.project_memory import _redact as redact
+
+        return redact(text)
+    except Exception:
+        return text
+
+
+def _snippet(text: str, limit: int = SNIPPET_CHARS) -> str:
+    clean = " ".join((text or "").split())
+    clean = _redact(clean)
+    return clean[: limit - 1] + "…" if len(clean) > limit else clean
+
+
+def _since_ok(ts: str, since: str, until: str) -> bool:
+    if not since and not until:
+        return True
+    if not ts:
+        return False
+    try:
+        from datetime import datetime
+
+        value = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    except Exception:
+        return True
+    try:
+        low = datetime.fromisoformat(since.replace("Z", "+00:00")) if since else None
+        high = datetime.fromisoformat(until.replace("Z", "+00:00")) if until else None
+    except Exception:
+        return True
+    try:
+        if low and value < low:
+            return False
+        if high and value > high:
+            return False
+    except TypeError:
+        return True
+    return True
+
+
+def search(
+    query: str = "",
+    scope: str = "project",
+    cwd: str = "",
+    session_id: str = "",
+    transcript_path: str = "",
+    since: str = "",
+    until: str = "",
+    limit: int = DEFAULT_LIMIT,
+    budget_chars: int = DEFAULT_BUDGET,
+) -> Dict[str, Any]:
+    """Rank turns from the selected transcripts and render a bounded result."""
+    limit = max(1, min(int(limit or DEFAULT_LIMIT), 50))
+    paths = discover(scope, cwd, session_id, transcript_path)
+    turns: List[Turn] = []
+    seen: set = set()
+    for agent, path in paths:
+        for turn in iter_turns(path, agent):
+            if not _since_ok(turn.ts, since, until):
+                continue
+            digest = hashlib.sha1(turn.searchable().encode("utf-8", "replace")).hexdigest()
+            if digest in seen:
+                continue
+            seen.add(digest)
+            turns.append(turn)
+    if not turns:
+        return {
+            "query": query,
+            "scope": scope,
+            "files": len(paths),
+            "results": [],
+            "text": "[TS recall] no transcripts matched the requested scope.",
+        }
+    ranked = rank_turns(query, turns, limit=limit)
+    results: List[Dict[str, Any]] = []
+    total = 0
+    for score, turn in ranked:
+        item = {
+            "id": turn.key,
+            "session": turn.session,
+            "index": turn.index,
+            "role": turn.role,
+            "ts": turn.ts,
+            "score": round(score, 2),
+            "snippet": _snippet(turn.text or turn.tool_text),
+            "tools": turn.tool_text[:200],
+            "agent": turn.agent,
+            "path": turn.path,
+        }
+        size = len(item["snippet"]) + len(item["tools"]) + 80
+        if total + size > budget_chars and results:
+            break
+        total += size
+        results.append(item)
+    lines = [
+        f"[TS recall] {len(results)} result(s) · scope={scope} · files={len(paths)} · query={query!r}",
+    ]
+    for idx, item in enumerate(results, 1):
+        stamp = f" {item['ts']}" if item["ts"] else ""
+        tools = f" · tools: {item['tools']}" if item["tools"] else ""
+        lines.append(
+            f"{idx}. [{item['session']}#{item['index']} {item['role']}{stamp}] (score {item['score']})\n"
+            f"   {item['snippet']}{tools}\n"
+            f"   id: {item['id']}"
+        )
+    return {
+        "query": query,
+        "scope": scope,
+        "files": len(paths),
+        "results": results,
+        "text": "\n".join(lines)[: max(1000, budget_chars + 800)],
+    }
+
+
+def drill_down(
+    turn_id: str,
+    scope: str = "all",
+    cwd: str = "",
+    session_id: str = "",
+    transcript_path: str = "",
+) -> Dict[str, Any]:
+    """Return one full turn for a ``session:index`` id from ``search``."""
+    raw = str(turn_id or "").strip()
+    if ":" not in raw:
+        return {"ok": False, "reason": "id must be <session>:<index>"}
+    session, _, index_text = raw.rpartition(":")
+    try:
+        wanted = int(index_text)
+    except ValueError:
+        return {"ok": False, "reason": "index must be an integer"}
+    for agent, path in discover(scope, cwd, session_id, transcript_path):
+        if os.path.splitext(os.path.basename(path))[0] != session:
+            continue
+        for turn in iter_turns(path, agent):
+            if turn.index == wanted:
+                return {
+                    "ok": True,
+                    "id": turn.key,
+                    "role": turn.role,
+                    "ts": turn.ts,
+                    "text": _redact(turn.text),
+                    "tools": turn.tool_text,
+                    "path": path,
+                }
+    return {"ok": False, "reason": f"turn {raw} not found in discovered transcripts"}

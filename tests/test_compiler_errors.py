@@ -3,8 +3,8 @@ Unit tests for TokenSafe Compiler Error (tsc) & Stacktrace Compactor.
 """
 
 import unittest
-from src.format_parsers.compiler_errors import CompilerErrorCompactor
-from src.test_parsers import TestOutputParser
+from tokensafe.format_parsers.compiler_errors import CompilerErrorCompactor
+from tokensafe.test_parsers import TestOutputParser
 
 
 class TestCompilerErrors(unittest.TestCase):

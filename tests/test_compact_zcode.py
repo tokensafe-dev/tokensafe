@@ -10,7 +10,7 @@ import os
 import tempfile
 import unittest
 
-from src.history_compactor import HistoryCompactor
+from tokensafe.history_compactor import HistoryCompactor
 
 
 def _write_zcode_transcript(path: str) -> None:

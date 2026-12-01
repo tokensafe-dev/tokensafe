@@ -19,7 +19,7 @@ import unittest
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from src.stash import retrieve_block
+from tokensafe.stash import retrieve_block
 
 SENTINEL = "SENTINEL-RAW-CATALOG-BYTES-42"
 
@@ -98,7 +98,7 @@ class TestCatalogFoldOverHttp(unittest.TestCase):
 
         os.environ["TOKENSAFE_UPSTREAM_URL"] = f"http://127.0.0.1:{cls.upstream_port}/v1"
 
-        from src.proxy import TokenSafeProxyHandler
+        from tokensafe.proxy import TokenSafeProxyHandler
         cls.proxy_port = _free_port()
         cls.proxy = ThreadingHTTPServer(("127.0.0.1", cls.proxy_port), TokenSafeProxyHandler)
         threading.Thread(target=cls.proxy.serve_forever, daemon=True).start()
@@ -183,7 +183,7 @@ class TestCatalogFoldOverHttp(unittest.TestCase):
         self.assertEqual((sent.get("stream_options") or {}).get("include_usage"), True)
 
     def test_uncached_large_prompt_arms_the_cold_cache_fold(self):
-        from src import proxy as proxy_module
+        from tokensafe import proxy as proxy_module
         with proxy_module._CACHE_STATE_LOCK:
             proxy_module._COLD_CACHE_PENDING.clear()
         _Upstream.streaming = False
@@ -196,7 +196,7 @@ class TestCatalogFoldOverHttp(unittest.TestCase):
         self.assertTrue(armed, "a 60k prompt with 0 cached tokens must arm force_fold")
 
     def test_warm_prompt_does_not_arm_it(self):
-        from src import proxy as proxy_module
+        from tokensafe import proxy as proxy_module
         with proxy_module._CACHE_STATE_LOCK:
             proxy_module._COLD_CACHE_PENDING.clear()
         _Upstream.usage = {"prompt_tokens": 60_000, "completion_tokens": 3,

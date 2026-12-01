@@ -35,7 +35,7 @@ class TestInstallerZcodeHooks(unittest.TestCase):
         self.config_file = os.path.join(self.cli_dir, "config.json")
         with open(self.config_file, "w", encoding="utf-8") as f:
             json.dump({"mcp": {"existing": True}, "plugins": {}}, f)
-        patcher = patch("src.installer.HOME", self.tmp)
+        patcher = patch("tokensafe.installer.HOME", self.tmp)
         patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -47,7 +47,7 @@ class TestInstallerZcodeHooks(unittest.TestCase):
             return json.load(f)
 
     def test_registers_all_events_with_enabled_true(self):
-        from src.installer import AgentInstaller
+        from tokensafe.installer import AgentInstaller
         ok, msg = AgentInstaller.install_hooks_config("zcode")
         self.assertTrue(ok, msg)
         data = self._load()
@@ -64,7 +64,7 @@ class TestInstallerZcodeHooks(unittest.TestCase):
         self.assertTrue(data["mcp"]["existing"])
 
     def test_idempotent_second_call(self):
-        from src.installer import AgentInstaller
+        from tokensafe.installer import AgentInstaller
         self.assertTrue(AgentInstaller.install_hooks_config("zcode")[0])
         ok, msg = AgentInstaller.install_hooks_config("zcode")
         self.assertTrue(ok)
@@ -74,7 +74,7 @@ class TestInstallerZcodeHooks(unittest.TestCase):
             self.assertEqual(len((data["hooks"]["events"] or {}).get(event) or []), 1)
 
     def test_stale_script_path_is_repaired(self):
-        from src.installer import AgentInstaller
+        from tokensafe.installer import AgentInstaller
         AgentInstaller.install_hooks_config("zcode")
         data = self._load()
         entry = data["hooks"]["events"]["PreToolUse"][0]
@@ -130,7 +130,7 @@ class TestZcodeHookScriptContract(unittest.TestCase):
 
 class TestMcpEgressRedaction(unittest.TestCase):
     def setUp(self):
-        from src import mcp_server
+        from tokensafe import mcp_server
         self.mcp = mcp_server
 
     def test_strips_secrets_from_nested_result(self):

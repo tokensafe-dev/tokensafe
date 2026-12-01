@@ -5,7 +5,7 @@ and OSC hyperlink sequences without corrupting code or logs.
 """
 
 import unittest
-from src.format_parsers.ansi import strip_ansi, has_ansi
+from tokensafe.format_parsers.ansi import strip_ansi, has_ansi
 
 
 class TestAnsiStripper(unittest.TestCase):
@@ -66,7 +66,7 @@ class TestAnsiStripper(unittest.TestCase):
         # Pattern detects any http/https URL immediately followed by \033, \x1b, or {RESET}
         glued_pattern = re.compile(r'https?://[^\s\'"`,]+\\033|https?://[^\s\'"`,]+\{RESET\}')
 
-        for fname in ["src/cli.py", "src/dashboard.py"]:
+        for fname in ["tokensafe/cli.py", "tokensafe/dashboard.py"]:
             fpath = os.path.join(project_root, fname)
             with open(fpath, "r", encoding="utf-8") as f:
                 content = f.read()

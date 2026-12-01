@@ -24,7 +24,7 @@ class TestScopedSearchContract(unittest.TestCase):
                 f.write(body)
 
     def test_path_to_a_file_searches_only_that_file(self):
-        from src.scoped_search import ScopedSearch
+        from tokensafe.scoped_search import ScopedSearch
         target = os.path.join(self.root, "tabs", "AdsTab.tsx")
         res = ScopedSearch.search("AdsTab", project_path=self.root, target_file=target)
         self.assertTrue(res["path_is_file"])
@@ -35,7 +35,7 @@ class TestScopedSearchContract(unittest.TestCase):
         self.assertTrue(all("AmbassadorsTab" not in m["text"] for m in res["matches"]))
 
     def test_result_cap_reports_truncation_and_real_totals(self):
-        from src.scoped_search import ScopedSearch
+        from tokensafe.scoped_search import ScopedSearch
         res = ScopedSearch.search("Tab", project_path=self.root, max_results=1)
         self.assertTrue(res["truncated"])
         self.assertEqual(res["coverage"]["stopped_reason"], "max_results")
@@ -44,7 +44,7 @@ class TestScopedSearchContract(unittest.TestCase):
         self.assertIn("results capped", res["markdown"])
 
     def test_every_disk_answer_carries_coverage(self):
-        from src.scoped_search import ScopedSearch
+        from tokensafe.scoped_search import ScopedSearch
         res = ScopedSearch.search("ContestsTab", project_path=self.root)
         self.assertIn("scanned_files", res)
         self.assertIn("total_files", res)
@@ -53,21 +53,21 @@ class TestScopedSearchContract(unittest.TestCase):
         self.assertIn("_coverage:", res["markdown"])
 
     def test_glob_brace_patterns_are_expanded(self):
-        from src.batch_search import _run_glob_search
+        from tokensafe.batch_search import _run_glob_search
         hits, scanned, total = _run_glob_search("**/*{Vip,Ads}*.tsx", self.root)
         self.assertEqual(set(hits), {"tabs/AdsTab.tsx", "tabs/VipTab.tsx"})
         self.assertEqual(scanned, total)
         self.assertEqual(total, 5)
 
     def test_glob_zero_match_is_explained_not_silent(self):
-        from src.batch_search import _execute_single_query
+        from tokensafe.batch_search import _execute_single_query
         res = _execute_single_query({"type": "glob", "pattern": "**/*{Zzz}*.tsx"}, self.root)
         self.assertEqual(res["count"], 0)
         self.assertIn("note", res)
         self.assertEqual(res["total_files"], 5)
 
     def test_invalid_glob_is_an_error(self):
-        from src.batch_search import _execute_single_query
+        from tokensafe.batch_search import _execute_single_query
         res = _execute_single_query({"type": "glob", "pattern": "**/*{Vip,Ads.tsx"}, self.root)
         self.assertEqual(res["count"], 0)
         self.assertIn("invalid glob pattern", res["error"])

@@ -10,13 +10,13 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from src.batch_search import _is_git_command_safe
-from src.guard import TokenSafeGuard
-from src.secret_redactor import SecretRedactor
-from src import proxy
-from src import web_reader
-from src.web_reader import WebReader
-from src.oumv_gateway import OUMVGateway
+from tokensafe.batch_search import _is_git_command_safe
+from tokensafe.guard import TokenSafeGuard
+from tokensafe.secret_redactor import SecretRedactor
+from tokensafe import proxy
+from tokensafe import web_reader
+from tokensafe.web_reader import WebReader
+from tokensafe.oumv_gateway import OUMVGateway
 
 
 class TestGitAbbreviations(unittest.TestCase):
@@ -111,13 +111,13 @@ class TestWebReader(unittest.TestCase):
 
     def test_unresolvable_host_is_refused(self):
         import socket
-        with patch("src.web_reader.socket.getaddrinfo", side_effect=socket.gaierror("no dns")):
+        with patch("tokensafe.web_reader.socket.getaddrinfo", side_effect=socket.gaierror("no dns")):
             self.assertFalse(WebReader.is_safe_url("https://docs.example.com/x"))
 
     def test_rebinding_to_loopback_is_blocked_at_connect(self):
         import socket
         fake = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443))]
-        with patch("src.web_reader.socket.getaddrinfo", return_value=fake):
+        with patch("tokensafe.web_reader.socket.getaddrinfo", return_value=fake):
             with self.assertRaises(OSError):
                 web_reader._guarded_create_connection(("docs.example.com", 443), 1)
 

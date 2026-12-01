@@ -6,8 +6,8 @@ import shutil
 import tempfile
 import unittest
 
-from src import toml_mcp_config as toml_mcp
-from src.mcp_config_manager import MCPConfigManager
+from tokensafe import toml_mcp_config as toml_mcp
+from tokensafe.mcp_config_manager import MCPConfigManager
 
 try:  # cross-check parser, available on 3.11+
     import tomllib

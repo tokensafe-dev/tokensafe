@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from src.burn_monitor import evaluate_burn_warnings
+from tokensafe.burn_monitor import evaluate_burn_warnings
 
 
 def _warnings(**overrides):
@@ -107,19 +107,19 @@ class TestCacheWarnings(unittest.TestCase):
 
 class TestStreamUsageRequest(unittest.TestCase):
     def test_openai_stream_gets_include_usage(self):
-        from src.proxy import _ensure_stream_usage
+        from tokensafe.proxy import _ensure_stream_usage
         payload = {"stream": True, "messages": []}
         self.assertTrue(_ensure_stream_usage(payload, "deepseek"))
         self.assertEqual(payload["stream_options"], {"include_usage": True})
 
     def test_idempotent(self):
-        from src.proxy import _ensure_stream_usage
+        from tokensafe.proxy import _ensure_stream_usage
         payload = {"stream": True, "stream_options": {"include_usage": True}}
         self.assertFalse(_ensure_stream_usage(payload, "openai"))
         self.assertEqual(payload["stream_options"], {"include_usage": True})
 
     def test_non_stream_and_anthropic_untouched(self):
-        from src.proxy import _ensure_stream_usage
+        from tokensafe.proxy import _ensure_stream_usage
         non_stream = {"messages": []}
         self.assertFalse(_ensure_stream_usage(non_stream, "openai"))
         self.assertNotIn("stream_options", non_stream)
@@ -128,7 +128,7 @@ class TestStreamUsageRequest(unittest.TestCase):
         self.assertNotIn("stream_options", anthropic)
 
     def test_env_opt_out(self):
-        from src.proxy import _ensure_stream_usage
+        from tokensafe.proxy import _ensure_stream_usage
         payload = {"stream": True}
         os.environ["TOKENSAFE_STREAM_USAGE"] = "0"
         try:
@@ -160,7 +160,7 @@ class TestZcodeGapExtraction(unittest.TestCase):
         return path
 
     def test_gap_is_measured_from_started_at(self):
-        from src import burn_monitor
+        from tokensafe import burn_monitor
         rows = [
             {"startedAt": "2026-11-29T12:18:31Z",
              "response": {"usage": {"input_tokens": 120_000, "cache_read_input_tokens": 100_000}}},

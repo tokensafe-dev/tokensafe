@@ -6,10 +6,10 @@ import unittest
 from datetime import datetime
 from unittest import mock
 
-from src import read_baseline
-from src.agent_firewall import AgentFirewall
-from src.graph_engine import CodeGraph, GraphEngine
-from src.mcp_server import handle_tool_call
+from tokensafe import read_baseline
+from tokensafe.agent_firewall import AgentFirewall
+from tokensafe.graph_engine import CodeGraph, GraphEngine
+from tokensafe.mcp_server import handle_tool_call
 
 
 class TestDiffRead(unittest.TestCase):

@@ -1,7 +1,7 @@
 import unittest
 import tempfile
 import os
-from src.skeletonizer import Skeletonizer
+from tokensafe.skeletonizer import Skeletonizer
 
 class TestSkeletonizer(unittest.TestCase):
     def test_python_skeletonization(self):
@@ -301,10 +301,10 @@ def inert_fn():
         self.assertIn("def inert_fn():\n    ...", skel)
 
     def test_include_deps_flag_in_graph_engine(self):
-        from src.graph_engine import GraphEngine
-        graph, _ = GraphEngine.for_file("src/guard.py")
-        skel_deps = graph.graph_guided_skeletonize("src/guard.py", "inspect_command", include_deps=True)
-        skel_no_deps = graph.graph_guided_skeletonize("src/guard.py", "inspect_command", include_deps=False)
+        from tokensafe.graph_engine import GraphEngine
+        graph, _ = GraphEngine.for_file("tokensafe/guard.py")
+        skel_deps = graph.graph_guided_skeletonize("tokensafe/guard.py", "inspect_command", include_deps=True)
+        skel_no_deps = graph.graph_guided_skeletonize("tokensafe/guard.py", "inspect_command", include_deps=False)
         self.assertLess(len(skel_no_deps.splitlines()), len(skel_deps.splitlines()))
         self.assertIn("def _check_raw_code_search", skel_no_deps)
         self.assertIn("def _check_raw_code_search", skel_deps)
@@ -357,7 +357,7 @@ public class Repo
         ts_cls = "class Api {\n  get() { const u = 'https://example.com'; return u; }\n}\n"
         skel_ts = Skeletonizer.skeletonize_code(ts_cls, ".ts", keep_symbols={"Api"})
         self.assertIn("https://example.com", skel_ts)
-        from src.skeletonizer import BraceLexer
+        from tokensafe.skeletonizer import BraceLexer
         cleaned = BraceLexer().clean_line('const u = "https://a.com"; { // cmt {')
         self.assertEqual(cleaned.count("{"), 1)
 

@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from src.format_parsers.lockfiles import LockfileReducer
+from tokensafe.format_parsers.lockfiles import LockfileReducer
 
 
 class TestLockfileQuery(unittest.TestCase):
@@ -228,7 +228,7 @@ description = "Data validation using Python type hints"
         self.assertIsNotNone(found)
         self.assertEqual(os.path.realpath(found), os.path.realpath(bun_lock))
 
-    @patch("src.team_cache.TeamCache.put")
+    @patch("tokensafe.team_cache.TeamCache.put")
     def test_l3_payload_strips_paths_and_private_bytes(self, mock_team_put):
         lock_path = os.path.join(self.tmp_dir.name, "Cargo.lock")
         with open(lock_path, "w", encoding="utf-8") as f:
@@ -247,7 +247,7 @@ description = "Data validation using Python type hints"
         self.assertNotIn("_lockfile_bytes", payload)
         self.assertEqual(payload.get("package"), "tokio")
 
-    @patch("src.team_cache.TeamCache.get")
+    @patch("tokensafe.team_cache.TeamCache.get")
     def test_l3_team_cache_integration(self, mock_team_get):
         mock_team_get.return_value = json.dumps({
             "found": True,

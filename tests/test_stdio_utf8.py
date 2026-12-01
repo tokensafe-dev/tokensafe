@@ -13,7 +13,7 @@ import sys
 import tempfile
 import unittest
 
-from src.stdio_io import ensure_utf8_stdio
+from tokensafe.stdio_io import ensure_utf8_stdio
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -37,7 +37,7 @@ class Utf8StdioTest(unittest.TestCase):
             [
                 sys.executable,
                 "-c",
-                "from src.stdio_io import ensure_utf8_stdio; ensure_utf8_stdio(); print('→')",
+                "from tokensafe.stdio_io import ensure_utf8_stdio; ensure_utf8_stdio(); print('→')",
             ],
             capture_output=True,
             env=env,
@@ -92,7 +92,7 @@ class Utf8StdioTest(unittest.TestCase):
         env["TOKENSAFE_DB_PATH"] = os.path.join(workdir, "metrics.db")
         env["TOKENSAFE_MCP_AUTORELOAD"] = "0"
         run = subprocess.run(
-            [sys.executable, os.path.join(ROOT, "src", "mcp_server.py")],
+            [sys.executable, os.path.join(ROOT, "tokensafe", "mcp_server.py")],
             input=requests.encode("utf-8"),
             capture_output=True,
             env=env,

@@ -12,13 +12,13 @@ import os
 import unittest
 from pathlib import Path
 
-from src.bench.go_target import (
+from tokensafe.bench.go_target import (
     GoWorkspace,
     SYSTEM_OUMV,
     choose_scoped_hunk,
     fill_missing_hunk_windows,
 )
-from src.bench.react_target import SYSTEM_TOKENSAFE as REACT_SYSTEM_TOKENSAFE, task_prompt as react_task_prompt
+from tokensafe.bench.react_target import SYSTEM_TOKENSAFE as REACT_SYSTEM_TOKENSAFE, task_prompt as react_task_prompt
 
 APP = "benchmark/sandboxes/vanilla_gin/app.go"
 

@@ -13,7 +13,7 @@ import unittest
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, PROJECT_ROOT)
 
-from src.file_state import (
+from tokensafe.file_state import (
     STATE_FILENAME,
     _MAX_ENTRIES,
     _load_state,

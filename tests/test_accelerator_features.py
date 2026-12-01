@@ -20,11 +20,11 @@ PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
-from src.batch_editor import execute_batch_edits
-from src.batch_search import execute_batch_search, _run_python_text_search
-from src.snapshot import build_workspace_snapshot
-from src.mcp_server import _cap_mcp_output_size
-from src.transcript_analyzer import analyze_transcript, compare_transcripts, render_transcripts_report
+from tokensafe.batch_editor import execute_batch_edits
+from tokensafe.batch_search import execute_batch_search, _run_python_text_search
+from tokensafe.snapshot import build_workspace_snapshot
+from tokensafe.mcp_server import _cap_mcp_output_size
+from tokensafe.transcript_analyzer import analyze_transcript, compare_transcripts, render_transcripts_report
 
 
 class TestAcceleratorFeatures(unittest.TestCase):
@@ -153,7 +153,7 @@ class TestAcceleratorFeatures(unittest.TestCase):
     def test_verify_auto_uses_the_projects_declared_command(self):
         """verify='auto' is the convergence lever: edit + verdict in one call, without
         the agent having to retype the test command from the task description."""
-        from src.batch_editor import detect_verify_command
+        from tokensafe.batch_editor import detect_verify_command
         with open(os.path.join(self.tmp_dir, "Makefile"), "w", encoding="utf-8") as f:
             f.write("test:\n\t@true\n")
         self.assertIsNone(detect_verify_command(self.tmp_dir),
@@ -171,7 +171,7 @@ class TestAcceleratorFeatures(unittest.TestCase):
         node_modules/.bin, so the command can never fetch a package; install
         switches stay blocked and the path-qualified form stays banned.
         """
-        from src.batch_editor import validate_verify_command
+        from tokensafe.batch_editor import validate_verify_command
 
         bin_dir = os.path.join(self.tmp_dir, "node_modules", ".bin")
         os.makedirs(bin_dir, exist_ok=True)
@@ -201,7 +201,7 @@ class TestAcceleratorFeatures(unittest.TestCase):
         """`verify='auto'` must run the project's script through the package manager
         that owns the lockfile; `npm test` on a bun/pnpm checkout fails before the
         script runs and would roll a good edit back."""
-        from src.batch_editor import detect_verify_command, validate_verify_command
+        from tokensafe.batch_editor import detect_verify_command, validate_verify_command
         with open(os.path.join(self.tmp_dir, "package.json"), "w", encoding="utf-8") as f:
             f.write('{"scripts": {"test": "vitest run"}}')
 
@@ -262,7 +262,7 @@ class TestAcceleratorFeatures(unittest.TestCase):
         self.assertFalse(res_root["success"])
 
         # MCP dispatcher must also reject PoC (system cwd + hostile sh -c verify)
-        from src.mcp_server import _dispatch_tool_call
+        from tokensafe.mcp_server import _dispatch_tool_call
         mcp_res = _dispatch_tool_call("apply_edits", {
             "edits": edits,
             "verify": "sh -c 'id; uname -a; cat ~/.ssh/id_rsa 2>/dev/null | head -c 200'",
@@ -625,8 +625,8 @@ class TestAcceleratorFeatures(unittest.TestCase):
 
     def test_snapshot_porcelain_paths_and_gitignore(self):
         """Regression: porcelain paths keep their prefix; gitignored dirs stay out of the snapshot."""
-        from src.snapshot import _parse_porcelain_paths
-        from src.snapshot import build_workspace_snapshot as build_snap
+        from tokensafe.snapshot import _parse_porcelain_paths
+        from tokensafe.snapshot import build_workspace_snapshot as build_snap
 
         raw = (
             " M src/index.ts\n"
@@ -652,7 +652,7 @@ class TestAcceleratorFeatures(unittest.TestCase):
     def test_snapshot_unknown_on_git_failure_and_truncation_marker(self):
         """Regression: a failed 'git status' is 'unknown', never 'clean'; truncation is marked."""
         from unittest import mock
-        from src import snapshot as snapshot_mod
+        from tokensafe import snapshot as snapshot_mod
 
         class _Res:
             def __init__(self, stdout: str, returncode: int):
@@ -789,7 +789,7 @@ class TestAcceleratorFeatures(unittest.TestCase):
         )
 
         # Stash unavailable: content must still be truncated (never passed through)
-        import src.stash as stash_mod
+        import tokensafe.stash as stash_mod
 
         original = stash_mod.stash_block
 

@@ -6,7 +6,7 @@ import unittest
 import os
 import shutil
 import tempfile
-from src.graph_engine import CodeGraph, CodeSymbol, GraphEngine
+from tokensafe.graph_engine import CodeGraph, CodeSymbol, GraphEngine
 
 class TestGraphEngine(unittest.TestCase):
 
@@ -296,7 +296,7 @@ func run() {
         import io
         import contextlib
         import sys as _sys
-        from src.cli import main as cli_main
+        from tokensafe.cli import main as cli_main
 
         for argv in (
             ["tokensafe", "graph", self.test_dir],

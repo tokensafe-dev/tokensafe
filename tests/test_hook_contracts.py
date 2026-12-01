@@ -17,8 +17,8 @@ from unittest.mock import patch
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, PROJECT_ROOT)
 
-from src import metrics as metrics_mod
-from src.metrics import MetricsTracker
+from tokensafe import metrics as metrics_mod
+from tokensafe.metrics import MetricsTracker
 
 
 def _fresh_env(tmp: str):
@@ -65,7 +65,7 @@ class TestPreInvocationModelName(unittest.TestCase):
             }
             with patch("sys.stdin", io.StringIO(json.dumps(payload))), \
                  patch("sys.stdout", new_callable=io.StringIO), \
-                 patch("src.compactor.PromptCompactor.compact", return_value=fake_compaction):
+                 patch("tokensafe.compactor.PromptCompactor.compact", return_value=fake_compaction):
                 pre_invocation.main()
 
             tracker = MetricsTracker(db_path=os.path.join(tmp, "metrics.db"))
@@ -92,7 +92,7 @@ class TestPreInvocationModelName(unittest.TestCase):
             }
             with patch("sys.stdin", io.StringIO(json.dumps(payload))), \
                  patch("sys.stdout", new_callable=io.StringIO), \
-                 patch("src.compactor.PromptCompactor.compact", return_value=fake_compaction):
+                 patch("tokensafe.compactor.PromptCompactor.compact", return_value=fake_compaction):
                 pre_invocation.main()
 
             tracker = MetricsTracker(db_path=os.path.join(tmp, "metrics.db"))
@@ -110,9 +110,9 @@ class TestPreInvocationLeanTurn(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             _fresh_env(tmp)
             payload = {"lastUserInput": "x", "conversationId": "lean_sess", "invocationNum": 1}
-            with patch("src.license_manager.LicenseManager.check_quota",
+            with patch("tokensafe.license_manager.LicenseManager.check_quota",
                        return_value={"is_quota_exceeded": False, "warning": "QUOTA_BANNER", "tier": "free"}), \
-                 patch("src.environment_auditor.EnvironmentAuditor.get_bloat_warning",
+                 patch("tokensafe.environment_auditor.EnvironmentAuditor.get_bloat_warning",
                        return_value="BLOAT_BANNER"), \
                  patch("sys.stdin", io.StringIO(json.dumps(payload))), \
                  patch("sys.stdout", new_callable=io.StringIO) as out:
@@ -129,9 +129,9 @@ class TestSessionStartHook(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             _fresh_env(tmp)
             payload = {"conversationId": "ss_sess", "workspacePaths": [tmp]}
-            with patch("src.license_manager.LicenseManager.check_quota",
+            with patch("tokensafe.license_manager.LicenseManager.check_quota",
                        return_value={"is_quota_exceeded": False, "warning": "QUOTA_BANNER"}), \
-                 patch("src.version_checker.VersionChecker.notify_os_update_background"), \
+                 patch("tokensafe.version_checker.VersionChecker.notify_os_update_background"), \
                  patch("sys.stdin", io.StringIO(json.dumps(payload))), \
                  patch("sys.stdout", new_callable=io.StringIO) as out:
                 session_start.main()
@@ -150,10 +150,10 @@ class TestSessionStartHook(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             _fresh_env(tmp)
             payload = {"conversationId": "ss_ws", "workspacePaths": [tmp]}
-            with patch("src.license_manager.LicenseManager.check_quota",
+            with patch("tokensafe.license_manager.LicenseManager.check_quota",
                        return_value={"is_quota_exceeded": False}), \
-                 patch("src.version_checker.VersionChecker.notify_os_update_background"), \
-                 patch("src.environment_auditor.EnvironmentAuditor.get_bloat_warning",
+                 patch("tokensafe.version_checker.VersionChecker.notify_os_update_background"), \
+                 patch("tokensafe.environment_auditor.EnvironmentAuditor.get_bloat_warning",
                        return_value="BLOAT_BANNER") as bloat_mock, \
                  patch("sys.stdin", io.StringIO(json.dumps(payload))), \
                  patch("sys.stdout", new_callable=io.StringIO):
@@ -165,9 +165,9 @@ class TestSessionStartHook(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             _fresh_env(tmp)
             payload = {"conversationId": "ss_topo", "workspacePaths": [tmp]}
-            with patch("src.graph_engine.GraphEngine.get_instance") as mock_get_inst, \
-                 patch("src.license_manager.LicenseManager.check_quota", return_value={"is_quota_exceeded": False}), \
-                 patch("src.version_checker.VersionChecker.notify_os_update_background"), \
+            with patch("tokensafe.graph_engine.GraphEngine.get_instance") as mock_get_inst, \
+                 patch("tokensafe.license_manager.LicenseManager.check_quota", return_value={"is_quota_exceeded": False}), \
+                 patch("tokensafe.version_checker.VersionChecker.notify_os_update_background"), \
                  patch("sys.stdin", io.StringIO(json.dumps(payload))), \
                  patch("sys.stdout", new_callable=io.StringIO) as out:
                 mock_graph = mock_get_inst.return_value
@@ -185,9 +185,9 @@ class TestSessionStartHook(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             _fresh_env(tmp)
             payload = {"conversationId": "ss_mistake", "workspacePaths": [tmp]}
-            with patch("src.mistakes.MistakesLedger.get_guard_prompt", return_value="[TokenSafe Anti-Stuck Guard: Prior Dead-Ends]"), \
-                 patch("src.license_manager.LicenseManager.check_quota", return_value={"is_quota_exceeded": False}), \
-                 patch("src.version_checker.VersionChecker.notify_os_update_background"), \
+            with patch("tokensafe.mistakes.MistakesLedger.get_guard_prompt", return_value="[TokenSafe Anti-Stuck Guard: Prior Dead-Ends]"), \
+                 patch("tokensafe.license_manager.LicenseManager.check_quota", return_value={"is_quota_exceeded": False}), \
+                 patch("tokensafe.version_checker.VersionChecker.notify_os_update_background"), \
                  patch("sys.stdin", io.StringIO(json.dumps(payload))), \
                  patch("sys.stdout", new_callable=io.StringIO) as out:
                 session_start.main()
@@ -205,9 +205,9 @@ class TestSessionStartHook(unittest.TestCase):
             payload = {"conversationId": "ss_pitch", "workspacePaths": [tmp]}
             guest_quota = {"tier": "free", "is_quota_exceeded": False,
                            "monthly_limit": 50000, "monthly_saved": 0, "warning": None}
-            with patch("src.license_manager.LicenseManager.check_quota", return_value=guest_quota), \
-                 patch("src.version_checker.VersionChecker.notify_os_update_background"), \
-                 patch("src.paths.resolve_data_dir", return_value=tmp), \
+            with patch("tokensafe.license_manager.LicenseManager.check_quota", return_value=guest_quota), \
+                 patch("tokensafe.version_checker.VersionChecker.notify_os_update_background"), \
+                 patch("tokensafe.paths.resolve_data_dir", return_value=tmp), \
                  patch("sys.stdin", io.StringIO(json.dumps(payload))), \
                  patch("sys.stdout", new_callable=io.StringIO) as out:
                 session_start.main()
@@ -222,9 +222,9 @@ class TestSessionStartHook(unittest.TestCase):
 
             # Second session: the marker exists, so the pitch must stay silent.
             repeat_quota = dict(guest_quota, monthly_saved=100)
-            with patch("src.license_manager.LicenseManager.check_quota", return_value=repeat_quota), \
-                 patch("src.version_checker.VersionChecker.notify_os_update_background"), \
-                 patch("src.paths.resolve_data_dir", return_value=tmp), \
+            with patch("tokensafe.license_manager.LicenseManager.check_quota", return_value=repeat_quota), \
+                 patch("tokensafe.version_checker.VersionChecker.notify_os_update_background"), \
+                 patch("tokensafe.paths.resolve_data_dir", return_value=tmp), \
                  patch("sys.stdin", io.StringIO(json.dumps(payload))), \
                  patch("sys.stdout", new_callable=io.StringIO) as out:
                 session_start.main()
@@ -240,11 +240,11 @@ class TestSessionStartHook(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             _fresh_env(tmp)
             payload = {"conversationId": "ss_nopitch", "workspacePaths": [tmp]}
-            with patch("src.license_manager.LicenseManager.check_quota",
+            with patch("tokensafe.license_manager.LicenseManager.check_quota",
                        return_value={"tier": "free", "is_quota_exceeded": False,
                                      "monthly_limit": 500000, "monthly_saved": 0, "warning": None}), \
-                 patch("src.version_checker.VersionChecker.notify_os_update_background"), \
-                 patch("src.paths.resolve_data_dir", return_value=tmp), \
+                 patch("tokensafe.version_checker.VersionChecker.notify_os_update_background"), \
+                 patch("tokensafe.paths.resolve_data_dir", return_value=tmp), \
                  patch("sys.stdin", io.StringIO(json.dumps(payload))), \
                  patch("sys.stdout", new_callable=io.StringIO) as out:
                 session_start.main()
@@ -288,7 +288,7 @@ class TestStopHook(unittest.TestCase):
             payload = {"conversationId": "stop_idle", "terminationReason": "NO_TOOL_CALL", "fullyIdle": True}
             with patch("sys.stdin", io.StringIO(json.dumps(payload))), \
                  patch("sys.stdout", new_callable=io.StringIO) as out, \
-                 patch("src.telemetry_sync.TelemetrySync.sync_background") as sync_mock:
+                 patch("tokensafe.telemetry_sync.TelemetrySync.sync_background") as sync_mock:
                 stop_hook.main()
             self.assertEqual(json.loads(out.getvalue()), {})
             sync_mock.assert_called_once()
@@ -372,9 +372,9 @@ class TestProtocolReminderFormat(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             _fresh_env(tmp)
             payload = {"lastUserInput": "x", "conversationId": "rem_fmt_sess", "invocationNum": 1}
-            with patch("src.license_manager.LicenseManager.check_quota",
+            with patch("tokensafe.license_manager.LicenseManager.check_quota",
                        return_value={"is_quota_exceeded": False}), \
-                 patch("src.metrics.MetricsTracker.get_last_events",
+                 patch("tokensafe.metrics.MetricsTracker.get_last_events",
                        return_value={"GUARD_RAW_CODE_SEARCH": {"event_type": "GUARD_RAW_CODE_SEARCH"}}), \
                  patch("sys.stdin", io.StringIO(json.dumps(payload))), \
                  patch("sys.stdout", new_callable=io.StringIO) as out:
@@ -411,7 +411,7 @@ class TestProtocolReminderFormat(unittest.TestCase):
                 }
                 with patch("sys.stdin", io.StringIO(json.dumps(payload))), \
                      patch("sys.stdout", new_callable=io.StringIO), \
-                     patch("src.adapter_core.resolve_event_model", return_value=""), \
+                     patch("tokensafe.adapter_core.resolve_event_model", return_value=""), \
                      patch("hooks.pre_invocation.resolve_event_model", return_value=""):
                     pre_invocation.main()
                 tracker = MetricsTracker(db_path=os.path.join(tmp, "metrics.db"))

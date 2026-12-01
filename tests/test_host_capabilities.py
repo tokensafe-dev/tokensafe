@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from src import host_capabilities as caps
+from tokensafe import host_capabilities as caps
 
 
 class TestHostCapabilities(unittest.TestCase):
@@ -36,7 +36,7 @@ class TestHostCapabilities(unittest.TestCase):
 
 class TestInstallerRegistersCompactionHooks(unittest.TestCase):
     def test_claude_settings_gain_pre_and_post_compact(self):
-        from src.installer import AgentInstaller
+        from tokensafe.installer import AgentInstaller
 
         with tempfile.TemporaryDirectory() as tmp:
             claude_dir = os.path.join(tmp, ".claude")
@@ -45,7 +45,7 @@ class TestInstallerRegistersCompactionHooks(unittest.TestCase):
             with open(settings, "w", encoding="utf-8") as fh:
                 json.dump({"hooks": {}, "theme": "dark"}, fh)
 
-            with mock.patch("src.installer.HOME", tmp):
+            with mock.patch("tokensafe.installer.HOME", tmp):
                 ok, message = AgentInstaller.install_hooks_config("claude_code")
             self.assertTrue(ok, message)
 
@@ -57,12 +57,12 @@ class TestInstallerRegistersCompactionHooks(unittest.TestCase):
             self.assertIn("statusline", data["statusLine"]["command"])
 
             # Idempotent second run adds nothing.
-            with mock.patch("src.installer.HOME", tmp):
+            with mock.patch("tokensafe.installer.HOME", tmp):
                 ok_again, message_again = AgentInstaller.install_hooks_config("claude_code")
             self.assertTrue(ok_again)
             self.assertIn("already registered", message_again)
 
-            with mock.patch("src.installer.HOME", tmp):
+            with mock.patch("tokensafe.installer.HOME", tmp):
                 removed, _ = AgentInstaller.uninstall_hooks_config("claude_code")
             self.assertTrue(removed)
             with open(settings, "r", encoding="utf-8") as fh:
@@ -72,7 +72,7 @@ class TestInstallerRegistersCompactionHooks(unittest.TestCase):
             self.assertNotIn("statusLine", data)
 
     def test_a_user_statusline_is_not_overwritten(self):
-        from src.installer import AgentInstaller
+        from tokensafe.installer import AgentInstaller
 
         with tempfile.TemporaryDirectory() as tmp:
             claude_dir = os.path.join(tmp, ".claude")
@@ -82,7 +82,7 @@ class TestInstallerRegistersCompactionHooks(unittest.TestCase):
             with open(settings, "w", encoding="utf-8") as fh:
                 json.dump({"hooks": {}, "statusLine": custom}, fh)
 
-            with mock.patch("src.installer.HOME", tmp):
+            with mock.patch("tokensafe.installer.HOME", tmp):
                 ok, _ = AgentInstaller.install_hooks_config("claude_code")
             self.assertTrue(ok)
             with open(settings, "r", encoding="utf-8") as fh:
@@ -92,7 +92,7 @@ class TestInstallerRegistersCompactionHooks(unittest.TestCase):
 
 class TestStatusline(unittest.TestCase):
     def test_empty_database_renders_a_safe_line(self):
-        from src.statusline import render_statusline
+        from tokensafe.statusline import render_statusline
 
         with tempfile.TemporaryDirectory() as tmp:
             with mock.patch.dict(os.environ, {"TOKENSAFE_DATA_DIR": os.path.join(tmp, "data")}):

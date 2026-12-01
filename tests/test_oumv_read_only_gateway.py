@@ -12,7 +12,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from src.oumv_gateway import OUMVGateway, OUMVRpcError
+from tokensafe.oumv_gateway import OUMVGateway, OUMVRpcError
 
 URL = "http://127.0.0.1:7331/__oumv/rpc"
 ABSENT_EDIT = OUMVRpcError("METHOD_NOT_FOUND: oumv/applyEdit", code=-32601)

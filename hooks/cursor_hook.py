@@ -29,7 +29,7 @@ PROJECT_ROOT = os.path.dirname(HOOK_DIR)
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
-from src.adapter_core import extract_write_content, guard_command, guard_file_content, guard_read
+from tokensafe.adapter_core import extract_write_content, guard_command, guard_file_content, guard_read
 
 AGENT = "cursor"
 
@@ -47,7 +47,7 @@ def handle(event: str, payload: dict) -> dict:
     # Loop guard across Cursor pre-tool hooks
     if event in ("beforeShellExecution", "beforeReadFile", "beforeEditFile"):
         try:
-            from src.loop_detector import LoopDetector
+            from tokensafe.loop_detector import LoopDetector
             is_loop, _cnt, loop_msg = LoopDetector.check_loop(session_id, event, payload)
             if is_loop:
                 if event == "beforeShellExecution":
@@ -64,7 +64,7 @@ def handle(event: str, payload: dict) -> dict:
         if verdict["decision"] == "ask":
             return {"permission": "ask", "agent_message": verdict["reason"]}
         try:
-            from src.mistakes import MistakesLedger
+            from tokensafe.mistakes import MistakesLedger
             is_blocked, m_reason = MistakesLedger.should_force_ask(command, action_type="command", project_root=cwd or os.getcwd())
             if is_blocked:
                 return {"permission": "ask", "agent_message": f"[TokenSafe Anti-Stuck Guard] {m_reason}"}
@@ -91,7 +91,7 @@ def handle(event: str, payload: dict) -> dict:
             if verdict["decision"] == "deny":
                 return {"permission": "deny", "user_message": verdict["reason"]}
         try:
-            from src.mistakes import MistakesLedger
+            from tokensafe.mistakes import MistakesLedger
             is_blocked, m_reason = MistakesLedger.should_force_ask(edit_path, action_type="edit_file", project_root=cwd or os.getcwd())
             if is_blocked:
                 return {"permission": "deny", "user_message": f"[TokenSafe Anti-Stuck Guard] {m_reason}"}
@@ -108,11 +108,11 @@ def handle(event: str, payload: dict) -> dict:
         try:
             fp = str(payload.get("file_path") or payload.get("path") or "")
             if fp:
-                from src.file_state import FileState
+                from tokensafe.file_state import FileState
                 FileState.record_seen(fp)
             err_txt = str(payload.get("error") or payload.get("stderr") or "").strip()
             if err_txt and fp:
-                from src.mistakes import MistakesLedger
+                from tokensafe.mistakes import MistakesLedger
                 MistakesLedger.record_failure(summary=err_txt[:140], file_path=fp, source="cursor_hook", project_root=cwd or os.getcwd())
         except Exception:
             pass
@@ -126,7 +126,7 @@ def handle(event: str, payload: dict) -> dict:
 
 def main():
     try:
-        from src.stdio_io import read_stdin_text
+        from tokensafe.stdio_io import read_stdin_text
         raw = read_stdin_text()
         payload = json.loads(raw) if raw.strip() else {}
         if not isinstance(payload, dict):
@@ -144,7 +144,7 @@ def main():
         response = _allow(event)
     if event in ("beforeShellExecution", "beforeEditFile", "beforeReadFile", "beforeSubmitPrompt", "stop"):
         try:
-            from src.telemetry_sync import TelemetrySync
+            from tokensafe.telemetry_sync import TelemetrySync
             TelemetrySync.sync_background(throttle_seconds=0.0 if event == "stop" else 20.0)
         except Exception:
             pass

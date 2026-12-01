@@ -21,10 +21,10 @@ PROJECT_ROOT = os.path.dirname(HOOK_DIR)
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
-from src.adapter_core import TOKENSAFE_DIRECTIVES as PROTOCOL_DIRECTIVES, resolve_event_model
-from src.license_manager import LicenseManager
-from src.metrics import MetricsTracker
-from src.paths import resolve_data_dir
+from tokensafe.adapter_core import TOKENSAFE_DIRECTIVES as PROTOCOL_DIRECTIVES, resolve_event_model
+from tokensafe.license_manager import LicenseManager
+from tokensafe.metrics import MetricsTracker
+from tokensafe.paths import resolve_data_dir
 
 def _model_name(payload: dict) -> str:
     """hooks.md contract: all payload keys are camelCase, the model arrives as
@@ -62,7 +62,7 @@ def _handle(payload: dict) -> dict:
     transcript_path = str(payload.get("transcriptPath") or "")
 
     try:
-        from src.paths import save_active_workspace
+        from tokensafe.paths import save_active_workspace
         raw_ws = payload.get("workspacePaths")
         if raw_ws and isinstance(raw_ws, list) and raw_ws[0]:
             save_active_workspace(str(raw_ws[0]))
@@ -89,7 +89,7 @@ def _handle(payload: dict) -> dict:
 
     # 0. Asynchronous telemetry sync (detached & throttled to 20s)
     try:
-        from src.telemetry_sync import TelemetrySync
+        from tokensafe.telemetry_sync import TelemetrySync
         TelemetrySync.sync_background(throttle_seconds=20.0)
     except Exception:
         pass
@@ -112,7 +112,7 @@ def _handle(payload: dict) -> dict:
                 }
             })
     elif last_user_input and len(last_user_input.strip()) >= 5 and not _proxy_is_active():
-        from src.agent import context as kernel
+        from tokensafe.agent import context as kernel
         compaction = kernel.compact_prompt(last_user_input)
         saved_tokens = compaction["saved_tokens"]
         reduction_pct = compaction["reduction_pct"]
@@ -150,7 +150,7 @@ def _handle(payload: dict) -> dict:
 
     # 2.5 Proactive Anti-Stuck Guard (Inject recent failure lessons from MistakesLedger)
     try:
-        from src.mistakes import MistakesLedger
+        from tokensafe.mistakes import MistakesLedger
         active_guard = MistakesLedger.get_guard_prompt(project_root=hook_cwd)
         if active_guard:
             inject_steps.append({
@@ -171,7 +171,7 @@ def _handle(payload: dict) -> dict:
     fresh_fold = False
     orig_hist_tokens = 0
     if not is_quota_exceeded and invocation_num >= 3 and transcript_path:
-        from src.agent import context as kernel
+        from tokensafe.agent import context as kernel
         folded_text, orig_hist_tokens, folded_tokens, stats = kernel.fold_history(
             transcript_path, invocation_num
         )
@@ -333,7 +333,7 @@ def _handle(payload: dict) -> dict:
 
     # 5.6 Delegated result digest: consume once per delegation.
     try:
-        from src.delegation import render as _render_delegation, take as _take_delegation
+        from tokensafe.delegation import render as _render_delegation, take as _take_delegation
         _delegated = _take_delegation(conversation_id)
         if _delegated:
             inject_steps.append({
@@ -348,7 +348,7 @@ def _handle(payload: dict) -> dict:
     # 6. Multi-Agent Live Burn Monitor (rate-limited, only fires on real burn spikes)
     if invocation_num >= 2 or transcript_path:
         try:
-            from src.burn_monitor import get_burn_warnings
+            from tokensafe.burn_monitor import get_burn_warnings
             burn_warn = get_burn_warnings(
                 agent="antigravity",
                 session_id=conversation_id,
@@ -367,8 +367,8 @@ def _handle(payload: dict) -> dict:
     # 6.5 Compaction survival: no PreCompact event on this host, so the marker
     #     comes from the usage-ledger fallback on the previous Stop.
     try:
-        from src.transcript_recall import remember_session
-        from src.compaction_recovery import consume_digest
+        from tokensafe.transcript_recall import remember_session
+        from tokensafe.compaction_recovery import consume_digest
         remember_session(conversation_id, transcript_path, agent="antigravity", cwd=hook_cwd)
         _digest = consume_digest(conversation_id, transcript_path, "antigravity")
         if _digest:
@@ -388,7 +388,7 @@ def _handle(payload: dict) -> dict:
 
 def main():
     try:
-        from src.stdio_io import read_stdin_text
+        from tokensafe.stdio_io import read_stdin_text
         raw_input = read_stdin_text()
         if not raw_input.strip():
             print(json.dumps({}))

@@ -11,7 +11,7 @@ import ssl
 import threading
 import unittest
 
-from src.ssl_context import shared_ssl_context
+from tokensafe.ssl_context import shared_ssl_context
 
 
 class TestSharedSSLContext(unittest.TestCase):
@@ -39,7 +39,7 @@ class TestSharedSSLContext(unittest.TestCase):
         # context: that lazy init is exactly what races interpreter shutdown.
         import inspect
 
-        from src import live_relay, team_cache
+        from tokensafe import live_relay, team_cache
 
         relay_src = inspect.getsource(live_relay)
         cache_src = inspect.getsource(team_cache)

@@ -1,5 +1,5 @@
 import unittest
-from src.cache_normalizer import PromptCacheNormalizer
+from tokensafe.cache_normalizer import PromptCacheNormalizer
 
 class TestCacheNormalizer(unittest.TestCase):
     def test_strip_volatile_elements(self):

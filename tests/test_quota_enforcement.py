@@ -6,9 +6,9 @@ import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
 
-from src import license_manager as lm
-from src.license_manager import LicenseManager
-from src.metrics import MetricsTracker
+from tokensafe import license_manager as lm
+from tokensafe.license_manager import LicenseManager
+from tokensafe.metrics import MetricsTracker
 
 
 class TestQuotaCountingAndAntiBypass(unittest.TestCase):
@@ -66,7 +66,7 @@ class TestQuotaCountingAndAntiBypass(unittest.TestCase):
         # Even if user deletes metrics.db, sidecar .qledger.json preserves trailing 30d watermark
         self.tracker.close()  # Windows: no open handle may outlive the unlink
         os.remove(self.db_path)
-        from src.metrics import _INITIALIZED_METRICS_DBS
+        from tokensafe.metrics import _INITIALIZED_METRICS_DBS
         _INITIALIZED_METRICS_DBS.discard(os.path.abspath(self.db_path))
         fresh_tracker = MetricsTracker(db_path=self.db_path)
         self.assertGreaterEqual(fresh_tracker.get_monthly_saved_tokens(), 510_000)
@@ -233,7 +233,7 @@ class TestQuotaDegradationAndBanners(unittest.TestCase):
         self.assertEqual(results, [True, False, False, False, True, False, False, False, False, True])
 
     def test_mcp_server_degrades_pro_tools_while_keeping_guard_free(self):
-        from src import mcp_server
+        from tokensafe import mcp_server
 
         target = os.path.join(self._tmp.name, "sample.py")
         with open(target, "w", encoding="utf-8") as f:
@@ -268,7 +268,7 @@ class TestQuotaDegradationAndBanners(unittest.TestCase):
             self.assertIn("sample.py", ls_res["content"][0]["text"])
 
     def test_proxy_pauses_governor_and_normalizer_over_quota_but_keeps_secret_redactor(self):
-        from src.proxy import TokenSafeProxyHandler
+        from tokensafe.proxy import TokenSafeProxyHandler
 
         captured_payloads = []
         sent_headers = []

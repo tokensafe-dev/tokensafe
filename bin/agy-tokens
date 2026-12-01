@@ -20,7 +20,7 @@ if os.path.exists(_venv_py) and os.path.realpath(sys.executable) != os.path.real
     except ImportError:
         os.execv(_venv_py, [_venv_py, __file__, *sys.argv[1:]])
 
-from src.cli import main
+from tokensafe.cli import main
 
 if __name__ == "__main__":
     main()

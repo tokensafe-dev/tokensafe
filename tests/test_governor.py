@@ -1,5 +1,5 @@
 import unittest
-from src.governor import ContextGovernor
+from tokensafe.governor import ContextGovernor
 
 class TestContextGovernor(unittest.TestCase):
     def test_governor_passes_under_budget(self):

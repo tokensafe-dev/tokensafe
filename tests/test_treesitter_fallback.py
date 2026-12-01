@@ -12,9 +12,9 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from src.graph_engine import CodeGraph
-from src.skeletonizer import Skeletonizer
-from src.treesitter_backend import TreeSitterBackend
+from tokensafe.graph_engine import CodeGraph
+from tokensafe.skeletonizer import Skeletonizer
+from tokensafe.treesitter_backend import TreeSitterBackend
 
 
 def _module() -> str:

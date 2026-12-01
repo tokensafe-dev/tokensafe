@@ -34,7 +34,7 @@ class TestProjectCursorMcpInjection(unittest.TestCase):
             json.dump({"mcpServers": {"tokensafe": {"command": command, "args": ["x"]}}}, f)
 
     def _run(self):
-        from src.installer import AgentInstaller
+        from tokensafe.installer import AgentInstaller
         return AgentInstaller.install_project(self._proj)
 
     def test_existing_entry_left_verbatim(self):

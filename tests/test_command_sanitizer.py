@@ -3,7 +3,7 @@ import os
 import tempfile
 import unittest
 from unittest.mock import patch
-from src.command_sanitizer import CommandSanitizer
+from tokensafe.command_sanitizer import CommandSanitizer
 
 class TestCommandSanitizer(unittest.TestCase):
     def test_git_diff_lockfile_exclusion(self):

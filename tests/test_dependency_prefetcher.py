@@ -1,7 +1,7 @@
 import unittest
 import tempfile
 import os
-from src.dependency_prefetcher import DependencyPrefetcher
+from tokensafe.dependency_prefetcher import DependencyPrefetcher
 
 class TestDependencyPrefetcher(unittest.TestCase):
     def setUp(self):

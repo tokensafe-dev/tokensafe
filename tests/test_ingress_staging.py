@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from src import ingress_staging
+from tokensafe import ingress_staging
 
 
 PROMPT = """# Task
@@ -38,7 +38,7 @@ class TestIngressStaging(unittest.TestCase):
         os.environ["TOKENSAFE_DB_PATH"] = os.path.join(self.data_dir, "metrics.db")
         self.addCleanup(os.environ.pop, "TOKENSAFE_DATA_DIR", None)
         self.addCleanup(os.environ.pop, "TOKENSAFE_DB_PATH", None)
-        threshold_patch = mock.patch("src.ingress_staging.threshold", return_value=50)
+        threshold_patch = mock.patch("tokensafe.ingress_staging.threshold", return_value=50)
         threshold_patch.start()
         self.addCleanup(threshold_patch.stop)
 
@@ -53,7 +53,7 @@ class TestIngressStaging(unittest.TestCase):
         self.assertIn("orders.py:42", code[0].text)
 
     def test_stage_below_threshold_is_none(self):
-        with mock.patch("src.ingress_staging.threshold", return_value=100000):
+        with mock.patch("tokensafe.ingress_staging.threshold", return_value=100000):
             self.assertIsNone(ingress_staging.stage("fix the bug", "claude_code", "s1"))
 
     def test_stage_returns_a_recoverable_handle(self):
@@ -93,7 +93,7 @@ class TestIngressStaging(unittest.TestCase):
         self.assertGreaterEqual(result["fetched"], 1)
 
     def test_compact_for_injection_marks_ingress(self):
-        from src.adapter_core import compact_for_injection
+        from tokensafe.adapter_core import compact_for_injection
 
         context, meta = compact_for_injection(PROMPT, "claude_code", "s1")
         self.assertTrue(meta.get("ingress_staged"))
@@ -101,9 +101,9 @@ class TestIngressStaging(unittest.TestCase):
         self.assertEqual(meta.get("tier"), "INGRESS")
 
     def test_short_prompt_keeps_the_old_path(self):
-        from src.adapter_core import compact_for_injection
+        from tokensafe.adapter_core import compact_for_injection
 
-        with mock.patch("src.ingress_staging.threshold", return_value=100000):
+        with mock.patch("tokensafe.ingress_staging.threshold", return_value=100000):
             context, meta = compact_for_injection("fix the login bug please", "claude_code", "s1")
         self.assertFalse(meta.get("ingress_staged"))
         self.assertNotIn("[Ingress staged", context)

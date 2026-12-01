@@ -14,7 +14,7 @@ import threading
 import unittest
 from unittest.mock import patch
 
-from src.oumv_gateway import OUMVGateway
+from tokensafe.oumv_gateway import OUMVGateway
 
 
 class _HandshakeHandler(http.server.BaseHTTPRequestHandler):

@@ -4,8 +4,8 @@ Unit tests for TokenSafe Scoped Search Engine and MCP integration.
 import unittest
 import os
 import json
-from src.scoped_search import ScopedSearch
-from src.mcp_server import handle_tool_call
+from tokensafe.scoped_search import ScopedSearch
+from tokensafe.mcp_server import handle_tool_call
 
 
 class TestScopedSearch(unittest.TestCase):
@@ -13,7 +13,7 @@ class TestScopedSearch(unittest.TestCase):
     def setUp(self):
         import shutil
         import tempfile
-        from src.paths import save_active_workspace, get_active_workspace
+        from tokensafe.paths import save_active_workspace, get_active_workspace
         self._orig_ws = get_active_workspace()
         self._orig_data_dir = os.environ.get("TOKENSAFE_DATA_DIR")
         self._orig_db_path = os.environ.get("TOKENSAFE_DB_PATH")
@@ -25,7 +25,7 @@ class TestScopedSearch(unittest.TestCase):
         save_active_workspace(project_root)
 
     def tearDown(self):
-        from src.paths import save_active_workspace
+        from tokensafe.paths import save_active_workspace
         if self._orig_data_dir is None:
             os.environ.pop("TOKENSAFE_DATA_DIR", None)
         else:
@@ -41,7 +41,7 @@ class TestScopedSearch(unittest.TestCase):
         res = ScopedSearch.search("USD_PER_TOKEN", scope="code")
         self.assertTrue(res["success"])
         self.assertGreater(res["total_matches"], 0)
-        self.assertTrue(any("src/metrics.py" in m["file"] for m in res["matches"]))
+        self.assertTrue(any("tokensafe/metrics.py" in m["file"] for m in res["matches"]))
         self.assertIn("TokenSafe Scoped Search", res["markdown"])
 
     def test_scoped_search_empty_query(self):
@@ -75,10 +75,10 @@ class TestScopedSearch(unittest.TestCase):
         self.assertIn("content", res)
         text = res["content"][0]["text"]
         self.assertIn("TokenSafe Scoped Search", text)
-        self.assertIn("src/metrics.py", text)
+        self.assertIn("tokensafe/metrics.py", text)
 
     def test_scoped_search_path_alias(self):
-        src_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src"))
+        src_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "tokensafe"))
         res = handle_tool_call("scoped_search", {"query": "ScopedSearch", "path": src_dir, "scope": "code"})
         self.assertNotIn("isError", res)
         text = res["content"][0]["text"]
@@ -94,18 +94,18 @@ class TestScopedSearch(unittest.TestCase):
     def test_scoped_search_extension_scope(self):
         res = ScopedSearch.search("class ScopedSearch", scope="py")
         self.assertTrue(res["success"])
-        self.assertTrue(any("src/scoped_search.py" in m["file"] for m in res["matches"]))
+        self.assertTrue(any("tokensafe/scoped_search.py" in m["file"] for m in res["matches"]))
 
     def test_mcp_scoped_search_subfolder_in_scope(self):
-        # Testing agent passing subfolder in 'scope' (e.g. scope="src")
-        res = handle_tool_call("scoped_search", {"query": "ScopedSearch", "scope": "src"})
+        # Testing agent passing subfolder in 'scope' (e.g. scope="tokensafe")
+        res = handle_tool_call("scoped_search", {"query": "ScopedSearch", "scope": "tokensafe"})
         self.assertNotIn("isError", res)
         text = res["content"][0]["text"]
         self.assertIn("ScopedSearch", text)
 
     def test_mcp_scoped_search_relative_path(self):
         # Testing agent passing relative path in 'path'
-        res = handle_tool_call("scoped_search", {"query": "ScopedSearch", "path": "src"})
+        res = handle_tool_call("scoped_search", {"query": "ScopedSearch", "path": "tokensafe"})
         self.assertNotIn("isError", res)
         text = res["content"][0]["text"]
         self.assertIn("ScopedSearch", text)
@@ -209,7 +209,7 @@ class TestScopedSearch(unittest.TestCase):
     def test_scoped_search_fts_fast_path_renders_markdown(self):
         import shutil
         import tempfile
-        from src.fts_index import CodeFTSIndex
+        from tokensafe.fts_index import CodeFTSIndex
         root = tempfile.mkdtemp(prefix="tokensafe_fts_md_")
         self.addCleanup(shutil.rmtree, root, ignore_errors=True)
         with open(os.path.join(root, "mod.py"), "w", encoding="utf-8") as f:

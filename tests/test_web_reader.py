@@ -1,6 +1,6 @@
 import unittest
 import urllib.error
-from src.web_reader import WebReader, _SafeRedirectHandler
+from tokensafe.web_reader import WebReader, _SafeRedirectHandler
 
 
 class TestWebReader(unittest.TestCase):

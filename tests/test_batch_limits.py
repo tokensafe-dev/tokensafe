@@ -6,8 +6,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from src import batch_editor
-from src.batch_editor import execute_batch_edits
+from tokensafe import batch_editor
+from tokensafe.batch_editor import execute_batch_edits
 
 
 class TestBatchLimits(unittest.TestCase):

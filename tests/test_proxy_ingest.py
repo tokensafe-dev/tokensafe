@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
 
-from src.proxy import (
+from tokensafe.proxy import (
     _OpenAISSEToAnthropicTranslator,
     _translate_anthropic_payload_to_openai,
     _translate_openai_json_to_anthropic,
@@ -132,11 +132,11 @@ class TestIngestEndpoint(unittest.TestCase):
         os.environ.pop("TOKENSAFE_TOOL_LEDGER", None)
         os.environ.pop("TOKENSAFE_UPSTREAM_MODEL", None)
         self.addCleanup(os.environ.pop, "TOKENSAFE_UPSTREAM_MODEL", None)
-        from src import metrics as metrics_mod
+        from tokensafe import metrics as metrics_mod
         metrics_mod._INITIALIZED_METRICS_DBS.clear()
 
     def test_messages_endpoint_end_to_end(self):
-        from src.proxy import TokenSafeProxyHandler
+        from tokensafe.proxy import TokenSafeProxyHandler
         captured = []
         anthropic_body = json.dumps({
             "model": "claude-opus-4-6",

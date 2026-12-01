@@ -1,6 +1,6 @@
 import unittest
-from src.secret_redactor import SecretRedactor
-from src.compactor import PromptCompactor
+from tokensafe.secret_redactor import SecretRedactor
+from tokensafe.compactor import PromptCompactor
 
 class TestSecretRedactor(unittest.TestCase):
 

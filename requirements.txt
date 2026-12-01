@@ -3,7 +3,7 @@
 # Required: `cryptography>=42.0` (Ed25519 client signing/verification, fail-closed
 # RS256 verification of Clerk session tokens, MCP Registry DNS key loading).
 # Everything below it is optional at runtime: tree-sitter grammars power the AST
-# backend (src/treesitter_backend.py is skipped and stdlib heuristics take over
+# backend (tokensafe/treesitter_backend.py is skipped and stdlib heuristics take over
 # when they are missing) and Pillow powers image downscaling (macOS falls back
 # to `sips`). They stay in the default install so `pip install tokensafe` ships
 # the full tool. The npm launcher installs the same set; when no CPython 3.10+

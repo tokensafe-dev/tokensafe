@@ -54,7 +54,7 @@ class TestDynamicImports(unittest.TestCase):
         _write_fixture(self.root)
 
     def _graph(self, backend="auto"):
-        from src.graph_engine import CodeGraph
+        from tokensafe.graph_engine import CodeGraph
         with patch.dict(os.environ, {"TOKENSAFE_TREESITTER": backend}):
             graph = CodeGraph(self.root, use_disk_cache=False)
             graph.scan()
@@ -74,7 +74,7 @@ class TestDynamicImports(unittest.TestCase):
         self._assert_lazy_edge(self._graph("0"), "stdlib")
 
     def test_lazy_import_creates_edge_treesitter(self):
-        from src.treesitter_backend import TreeSitterBackend
+        from tokensafe.treesitter_backend import TreeSitterBackend
         if not TreeSitterBackend.is_available():
             self.skipTest("tree_sitter not installed")
         self._assert_lazy_edge(self._graph("auto"), "treesitter")
@@ -128,7 +128,7 @@ class TestOumvBrief(unittest.TestCase):
         _write_fixture(self.root)
 
     def test_brief_composes_skeleton_props_state_and_call_sites(self):
-        from src.oumv_brief import build_brief
+        from tokensafe.oumv_brief import build_brief
         res = build_brief(self.root, "src/components/VipPresaleSheet.tsx")
         self.assertTrue(res["targetResolved"])
         self.assertEqual(res["publicProps"]["name"], "VipPresaleSheetProps")
@@ -143,7 +143,7 @@ class TestOumvBrief(unittest.TestCase):
         self.assertGreaterEqual(res["callSites"]["total"], 3)
 
     def test_brief_resolves_a_bare_component_name_to_its_own_file(self):
-        from src.oumv_brief import build_brief
+        from tokensafe.oumv_brief import build_brief
         res = build_brief(self.root, "VipPresaleSheet")
         self.assertTrue(res["targetResolved"])
         self.assertEqual(res["target"], "src/components/VipPresaleSheet.tsx")
@@ -151,7 +151,7 @@ class TestOumvBrief(unittest.TestCase):
         self.assertEqual(res["symbol"], "VipPresaleSheet")
 
     def test_brief_reports_unresolved_target(self):
-        from src.oumv_brief import build_brief
+        from tokensafe.oumv_brief import build_brief
         res = build_brief(self.root, "MissingWidget")
         self.assertFalse(res["targetResolved"])
         self.assertIn("warnings", res)

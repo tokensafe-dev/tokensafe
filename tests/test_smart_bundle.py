@@ -3,7 +3,7 @@ import shutil
 import tempfile
 import unittest
 
-from src.mcp_server import _dispatch_tool_call
+from tokensafe.mcp_server import _dispatch_tool_call
 
 
 class TestSmartBundle(unittest.TestCase):
@@ -102,7 +102,7 @@ class TestSmartBundle(unittest.TestCase):
         self.assertTrue(res.get("isError"))
 
     def test_bundle_tools_listed(self):
-        from src.mcp_server import TOOLS, FULL_TOOLS
+        from tokensafe.mcp_server import TOOLS, FULL_TOOLS
         names = {t["name"] for t in TOOLS}
         self.assertIn("smart_read_file", names)
         sr_schema = next(t for t in TOOLS if t["name"] == "smart_read_file")

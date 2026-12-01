@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from src.tool_pruner import apply_subset, detect_prune_miss
+from tokensafe.tool_pruner import apply_subset, detect_prune_miss
 
 
 def _tool(name: str, desc: str = "A test tool") -> dict:
@@ -20,7 +20,7 @@ class TestToolPruner(unittest.TestCase):
         os.environ.pop("TOKENSAFE_TOOL_PRUNING", None)
         os.environ.pop("TOKENSAFE_TOOL_PRUNE_KEEP", None)
         os.environ.pop("TOKENSAFE_TOOL_PRUNE_ALLOWLIST", None)
-        self._state_patch = patch("src.tool_pruner._state_path",
+        self._state_patch = patch("tokensafe.tool_pruner._state_path",
                                   return_value=os.path.join(self._tmp, "state.json"))
         self._state_patch.start()
         self.addCleanup(self._state_patch.stop)

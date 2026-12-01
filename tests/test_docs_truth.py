@@ -10,9 +10,9 @@ import re
 import unittest
 from pathlib import Path
 
-from src.backend_release import BACKEND_NPM_VERSION
-from src.oumv_gateway import OUMVGateway
-from src.retrofit import get_adapters_catalog
+from tokensafe.backend_release import BACKEND_NPM_VERSION
+from tokensafe.oumv_gateway import OUMVGateway
+from tokensafe.retrofit import get_adapters_catalog
 
 REPO = Path(__file__).resolve().parents[1]
 README = (REPO / "README.md").read_text(encoding="utf-8")
@@ -21,7 +21,7 @@ DOC = (REPO / "docs" / "OUMV.md").read_text(encoding="utf-8")
 
 class DocsTruthTest(unittest.TestCase):
     def test_prose_carries_no_wire_version_literal(self):
-        # The wire version lives in src/backend_release.py. A literal in prose drifts
+        # The wire version lives in tokensafe/backend_release.py. A literal in prose drifts
         # silently (README said 1.7.0 while the engine shipped 1.8.0).
         for name, text in (("README.md", README), ("docs/OUMV.md", DOC)):
             self.assertIsNone(re.search(r"wire 1\.\d", text), f"{name} names a stale wire version")

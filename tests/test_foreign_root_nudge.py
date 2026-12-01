@@ -14,8 +14,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-import src.mcp_server as mcp
-from src.mcp_server import handle_tool_call
+import tokensafe.mcp_server as mcp
+from tokensafe.mcp_server import handle_tool_call
 
 APP_SOURCE = "export const App = () => 1\n"
 
@@ -117,7 +117,7 @@ class ForeignRootNudgeTest(unittest.TestCase):
             "failed_files": [],
             "warnings": [{"path": "app.py", "message": "replacement re-emits ~90% of a 60-line file"}],
         }
-        with patch("src.batch_editor.execute_batch_edits", return_value=stubbed):
+        with patch("tokensafe.batch_editor.execute_batch_edits", return_value=stubbed):
             result = handle_tool_call("apply_edits", {
                 "cwd": self.session_root,
                 "edits": [{"path": "app.py", "hunks": [{"target": "def a():", "replacement": "def b():"}]}],

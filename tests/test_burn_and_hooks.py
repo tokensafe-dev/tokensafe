@@ -14,8 +14,8 @@ import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
 
-from src import metrics as metrics_mod
-from src.burn_monitor import (
+from tokensafe import metrics as metrics_mod
+from tokensafe.burn_monitor import (
     collect_live_burn_snapshot,
     estimate_zai_credits,
     evaluate_burn_warnings,
@@ -23,9 +23,9 @@ from src.burn_monitor import (
     get_burn_warnings,
     is_zai_peak_hour,
 )
-from src.result_ledger import FOLD_MARKER, fold_tool_results
-from src.thinking_fold import THINKING_FOLD_MARKER, fold_aged_thinking
-from src.transcript_analyzer import analyze_transcript, discover_transcript_paths
+from tokensafe.result_ledger import FOLD_MARKER, fold_tool_results
+from tokensafe.thinking_fold import THINKING_FOLD_MARKER, fold_aged_thinking
+from tokensafe.transcript_analyzer import analyze_transcript, discover_transcript_paths
 
 
 def _fresh_env(tmp: str):
@@ -162,8 +162,8 @@ class TestPreToolUseAllAgents(unittest.TestCase):
         self.assertEqual(out["permission"], "ask")
 
     def test_installer_wires_all_pretooluse_updates(self):
-        from src import installer as inst_mod
-        from src.installer import AgentInstaller
+        from tokensafe import installer as inst_mod
+        from tokensafe.installer import AgentInstaller
 
         fake_home = os.path.join(self._tmp, "home")
         os.makedirs(os.path.join(fake_home, ".zcode", "cli"), exist_ok=True)
@@ -224,7 +224,7 @@ class TestCacheAwareRoiAndEffortClamp(unittest.TestCase):
 
     def test_roi_defers_warm_cache_fold_when_break_exceeds_savings(self):
         msgs = self._warm_long_messages()
-        with patch("src.paths.resolve_data_dir", return_value=self._tmp):
+        with patch("tokensafe.paths.resolve_data_dir", return_value=self._tmp):
             out_l, stats_l = fold_tool_results(msgs, model="GLM-5.3", cache_warm=True, record_metrics=False)
             out_t, stats_t = fold_aged_thinking(msgs, model="GLM-5.3", cache_warm=True, record=False)
 
@@ -237,7 +237,7 @@ class TestCacheAwareRoiAndEffortClamp(unittest.TestCase):
         self.assertNotIn(THINKING_FOLD_MARKER, out_t[2]["_tokensafe_thinking"][0]["text"])
 
         # After cache miss / epoch rollover (cache_warm=False), both fold cleanly
-        with patch("src.paths.resolve_data_dir", return_value=self._tmp):
+        with patch("tokensafe.paths.resolve_data_dir", return_value=self._tmp):
             out_l2, stats_l2 = fold_tool_results(msgs, model="GLM-5.3", cache_warm=False, record_metrics=False)
             out_t2, stats_t2 = fold_aged_thinking(out_l2, model="GLM-5.3", cache_warm=False, record=False)
 
@@ -247,7 +247,7 @@ class TestCacheAwareRoiAndEffortClamp(unittest.TestCase):
         self.assertIn(THINKING_FOLD_MARKER, out_t2[2]["_tokensafe_thinking"][0]["text"])
 
     def test_effort_clamp_in_proxy(self):
-        from src.proxy import TokenSafeProxyHandler
+        from tokensafe.proxy import TokenSafeProxyHandler
 
         captured = []
 
@@ -445,7 +445,7 @@ class TestMultiAgentBurnMonitor(unittest.TestCase):
 
     def test_session_start_injects_cumulative_banner_when_events_exist(self):
         from hooks import claude_code_hook, kimi_hook, session_start, zcode_hook
-        from src.metrics import MetricsTracker
+        from tokensafe.metrics import MetricsTracker
 
         tracker = MetricsTracker(db_path=os.environ["TOKENSAFE_DB_PATH"])
         tracker.record_event("s_cum", "SCOPED_SEARCH", 20000, 2000)
@@ -459,8 +459,8 @@ class TestMultiAgentBurnMonitor(unittest.TestCase):
             self.assertNotIn("$", ctx)
 
         # Antigravity SessionStart
-        with patch("src.license_manager.LicenseManager.check_quota", return_value={"is_quota_exceeded": False}), \
-             patch("src.version_checker.VersionChecker.notify_os_update_background"), \
+        with patch("tokensafe.license_manager.LicenseManager.check_quota", return_value={"is_quota_exceeded": False}), \
+             patch("tokensafe.version_checker.VersionChecker.notify_os_update_background"), \
              patch("sys.stdin", io.StringIO(json.dumps({"conversationId": "s_cum", "workspacePaths": [self._tmp]}))), \
              patch("sys.stdout", new_callable=io.StringIO) as out_ag:
             session_start.main()

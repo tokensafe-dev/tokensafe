@@ -6,11 +6,11 @@ How TokenSafe works under the hood: the processing pipeline, the polyglot AST en
 
 Every request from a coding agent passes through the same local pipeline in milliseconds:
 
-1. **Guard** (`src/guard.py`): the tool call (shell command or file write) is inspected before execution. Unsafe operations are blocked with an explicit reason.
-2. **Compactor** (`src/compactor.py`): verbose prompts are distilled into compact intent expressions (labeled *estimated* in [METRICS.md](../METRICS.md)).
-3. **Slicer** (`src/slicer.py`, `src/graph_engine.py`): file reads return only the target symbol plus 1-hop dependencies instead of whole files.
-4. **Sanitizer** (`src/command_sanitizer.py`): terminal output is stripped of lockfiles and stack noise down to the failing assertion.
-5. **Metrics** (`src/metrics.py`): every savings event is recorded locally to SQLite as `measured` or `estimated`.
+1. **Guard** (`tokensafe/guard.py`): the tool call (shell command or file write) is inspected before execution. Unsafe operations are blocked with an explicit reason.
+2. **Compactor** (`tokensafe/compactor.py`): verbose prompts are distilled into compact intent expressions (labeled *estimated* in [METRICS.md](../METRICS.md)).
+3. **Slicer** (`tokensafe/slicer.py`, `tokensafe/graph_engine.py`): file reads return only the target symbol plus 1-hop dependencies instead of whole files.
+4. **Sanitizer** (`tokensafe/command_sanitizer.py`): terminal output is stripped of lockfiles and stack noise down to the failing assertion.
+5. **Metrics** (`tokensafe/metrics.py`): every savings event is recorded locally to SQLite as `measured` or `estimated`.
 
 ## 2. Polyglot AST Engine (10+ Languages)
 
@@ -28,7 +28,7 @@ The deterministic local AST state machine folds non-target function bodies in **
 | **Ruby** | `.rb` | Classes, modules, `def`/`def self.` methods | Graph indexing (classes, modules, methods, `require` edges); keyword-`end` stdlib parser with optional `tree-sitter-ruby` CST |
 | **CSS, SCSS, LESS, Tailwind** | `.css`, `.scss`, `.less`; `.sass` (braced syntax) | **Design tokens (`:root`, `@theme`, CSS variables, `$var`) preserved in full**, container queries (`@media`, `@supports`, `@container`, `@layer`) kept open | Component selectors, `@keyframes`, and mixins folded unless matching `target_symbol`; indented (brace-less) `.sass` passes through untouched |
 
-The **Graph Engine** (`src/graph_engine.py`) indexes all code extensions above (`.py`, `.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.go`, `.rs`, `.java`, `.cs`, `.c`, `.cpp`, `.cc`, `.cxx`, `.h`, `.hpp`, `.php`, `.kt`, `.kts`, `.swift`, `.rb`) for architecture-wide queries (God Nodes, API surface maps, 1-hop/2-hop neighborhood slicing). When `tree-sitter` language packages are installed (`pip install tokensafe[treesitter]`), both `GraphEngine` and `Skeletonizer` automatically use the optional CST backend (`src/treesitter_backend.py`) and fall back to the zero-dependency stdlib AST/`BraceLexer` engine otherwise (or when `TOKENSAFE_TREESITTER=0`).
+The **Graph Engine** (`tokensafe/graph_engine.py`) indexes all code extensions above (`.py`, `.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.go`, `.rs`, `.java`, `.cs`, `.c`, `.cpp`, `.cc`, `.cxx`, `.h`, `.hpp`, `.php`, `.kt`, `.kts`, `.swift`, `.rb`) for architecture-wide queries (God Nodes, API surface maps, 1-hop/2-hop neighborhood slicing). When `tree-sitter` language packages are installed (`pip install tokensafe[treesitter]`), both `GraphEngine` and `Skeletonizer` automatically use the optional CST backend (`tokensafe/treesitter_backend.py`) and fall back to the zero-dependency stdlib AST/`BraceLexer` engine otherwise (or when `TOKENSAFE_TREESITTER=0`).
 
 ### Engine Guarantees
 

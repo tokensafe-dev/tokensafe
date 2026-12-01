@@ -10,9 +10,9 @@ import os
 import unittest
 from unittest.mock import patch
 
-from src import mcp_server, oumv_policy
-from src.auto_inject import backend_env
-from src.license_manager import LicenseManager
+from tokensafe import mcp_server, oumv_policy
+from tokensafe.auto_inject import backend_env
+from tokensafe.license_manager import LicenseManager
 
 
 def _license(tier, **payload):
@@ -97,7 +97,7 @@ class WriteToolGateTest(unittest.TestCase):
 
     def test_paid_tier_passes_the_policy_gate(self):
         with patch.object(LicenseManager, "get_active_license", return_value=_license("solo")), \
-                patch("src.oumv_gateway.OUMVGateway.mutate", return_value={"ok": True}) as mutate:
+                patch("tokensafe.oumv_gateway.OUMVGateway.mutate", return_value={"ok": True}) as mutate:
             result = mcp_server._dispatch_tool_call(
                 "oumv_mutate", {"path": "src/app.py", "replacement": "x"}
             )
@@ -106,7 +106,7 @@ class WriteToolGateTest(unittest.TestCase):
 
     def test_observation_is_never_gated(self):
         with patch.object(LicenseManager, "get_active_license", return_value=_license("free")), \
-                patch("src.oumv_gateway.OUMVGateway.observe", return_value={"ok": True}):
+                patch("tokensafe.oumv_gateway.OUMVGateway.observe", return_value={"ok": True}):
             result = mcp_server._dispatch_tool_call("oumv", {"action": "observe", "level": "L1"})
         self.assertFalse(result.get("isError"), result)
 

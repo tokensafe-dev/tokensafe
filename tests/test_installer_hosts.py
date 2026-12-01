@@ -12,8 +12,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-import src.installer as installer
-import src.win_paths as wp
+import tokensafe.installer as installer
+import tokensafe.win_paths as wp
 
 
 class InstallerHostMatrixTest(unittest.TestCase):

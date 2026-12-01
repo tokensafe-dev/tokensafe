@@ -11,7 +11,7 @@ import shutil
 import tempfile
 import unittest
 
-from src.environment_auditor import EnvironmentAuditor
+from tokensafe.environment_auditor import EnvironmentAuditor
 
 
 class TestGhostTokensAudit(unittest.TestCase):

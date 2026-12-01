@@ -21,7 +21,7 @@ PROJECT_ROOT = os.path.dirname(HOOK_DIR)
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
-from src.adapter_core import (
+from tokensafe.adapter_core import (
     TOKENSAFE_DIRECTIVES,
     compact_for_injection,
     evaluate_cc_pre_tool_use,
@@ -42,20 +42,20 @@ def handle(event: str, payload: dict) -> dict:
     if event == "SessionStart":
         extra = TOKENSAFE_DIRECTIVES
         try:
-            from src.version_checker import VersionChecker
+            from tokensafe.version_checker import VersionChecker
             VersionChecker.notify_os_update_background()
         except Exception:
             pass
         try:
-            from src.metrics import MetricsTracker
-            from src.license_manager import LicenseManager
+            from tokensafe.metrics import MetricsTracker
+            from tokensafe.license_manager import LicenseManager
             quota = LicenseManager.check_quota(MetricsTracker())
             if quota.get("warning"):
                 extra = f"{extra}\n\n{quota['warning']}"
         except Exception:
             pass
         try:
-            from src.mistakes import MistakesLedger
+            from tokensafe.mistakes import MistakesLedger
             guard = MistakesLedger.get_guard_prompt(project_root=str(payload.get("cwd") or os.getcwd()))
             if guard:
                 extra = f"{extra}\n\n{guard}"
@@ -63,8 +63,8 @@ def handle(event: str, payload: dict) -> dict:
             pass
         # Routing brief: every open folder is classified, not only cwd.
         try:
-            from src.paths import is_project_root as _is_project_root
-            from src.session_brief import (
+            from tokensafe.paths import is_project_root as _is_project_root
+            from tokensafe.session_brief import (
                 build_workspace_brief,
                 workspace_roots_from_env,
                 workspace_roots_from_payload,
@@ -81,7 +81,7 @@ def handle(event: str, payload: dict) -> dict:
         except Exception:
             pass
         try:
-            from src.burn_monitor import get_burn_warnings
+            from tokensafe.burn_monitor import get_burn_warnings
             burn_warn = get_burn_warnings(
                 agent=AGENT,
                 session_id=session_id,
@@ -92,15 +92,15 @@ def handle(event: str, payload: dict) -> dict:
         except Exception:
             pass
         try:
-            from src.adapter_core import format_cumulative_banner
+            from tokensafe.adapter_core import format_cumulative_banner
             cum_banner = format_cumulative_banner()
             if cum_banner:
                 extra = f"{extra}\n\n{cum_banner}"
         except Exception:
             pass
         try:
-            from src.transcript_recall import remember_session
-            from src.compaction_recovery import consume_digest
+            from tokensafe.transcript_recall import remember_session
+            from tokensafe.compaction_recovery import consume_digest
             _tp = str(payload.get("transcript_path") or "")
             remember_session(session_id, _tp, agent=AGENT, cwd=str(payload.get("cwd") or ""))
             digest = consume_digest(session_id, _tp, AGENT)
@@ -121,8 +121,8 @@ def handle(event: str, payload: dict) -> dict:
         quota = {"is_quota_exceeded": False, "warning": None}
         tracker = None
         try:
-            from src.metrics import MetricsTracker
-            from src.license_manager import LicenseManager
+            from tokensafe.metrics import MetricsTracker
+            from tokensafe.license_manager import LicenseManager
             tracker = MetricsTracker()
             quota = LicenseManager.check_quota(tracker)
         except Exception:
@@ -130,7 +130,7 @@ def handle(event: str, payload: dict) -> dict:
 
         if quota.get("is_quota_exceeded"):
             try:
-                from src.license_manager import LicenseManager
+                from tokensafe.license_manager import LicenseManager
                 if LicenseManager.should_emit_quota_banner(tracker, session_id, every_n_turns=5) and quota.get("warning"):
                     parts.append(quota["warning"])
             except Exception:
@@ -155,7 +155,7 @@ def handle(event: str, payload: dict) -> dict:
         # per-turn copy here targeted an undefined `extra` and died in its own
         # except. It stays dead: re-sending ~1 KB every prompt is pure tax.
         try:
-            from src.burn_monitor import get_burn_warnings
+            from tokensafe.burn_monitor import get_burn_warnings
             burn_warn = get_burn_warnings(
                 agent=AGENT,
                 session_id=session_id,
@@ -167,8 +167,8 @@ def handle(event: str, payload: dict) -> dict:
             pass
 
         try:
-            from src.transcript_recall import remember_session
-            from src.compaction_recovery import consume_digest
+            from tokensafe.transcript_recall import remember_session
+            from tokensafe.compaction_recovery import consume_digest
             _tp = str(payload.get("transcript_path") or "")
             remember_session(session_id, _tp, agent=AGENT, cwd=str(payload.get("cwd") or ""))
             digest = consume_digest(session_id, _tp, AGENT)
@@ -193,7 +193,7 @@ def handle(event: str, payload: dict) -> dict:
         tool = str(payload.get("tool_name") or "")
         compacted, orig, new = None, 0, 0
         try:
-            from src.command_sanitizer import CommandSanitizer
+            from tokensafe.command_sanitizer import CommandSanitizer
             res = CommandSanitizer.compact_tool_output(tool, payload.get("tool_response"))
             if res:
                 compacted, orig, new = res
@@ -201,8 +201,8 @@ def handle(event: str, payload: dict) -> dict:
             compacted = None
         if compacted:
             try:
-                from src.metrics import MetricsTracker
-                from src.tokenizer import count_tokens
+                from tokensafe.metrics import MetricsTracker
+                from tokensafe.tokenizer import count_tokens
                 MetricsTracker().record_event(
                     session_id=session_id,
                     event_type="TOOL_OUTPUT_COMPACT",
@@ -226,7 +226,7 @@ def handle(event: str, payload: dict) -> dict:
                 if isinstance(ti, dict):
                     track_fp = str(ti.get("file_path") or ti.get("Path") or ti.get("path") or ti.get("FilePath") or "")
                     if track_fp:
-                        from src.file_state import FileState
+                        from tokensafe.file_state import FileState
                         FileState.record_seen(track_fp)
         except Exception:
             pass
@@ -241,7 +241,7 @@ def handle(event: str, payload: dict) -> dict:
 
 def main():
     try:
-        from src.stdio_io import read_stdin_text
+        from tokensafe.stdio_io import read_stdin_text
         raw = read_stdin_text()
         payload = json.loads(raw) if raw.strip() else {}
         if not isinstance(payload, dict):
@@ -259,7 +259,7 @@ def main():
         response = {}
     if event in ("UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop"):
         try:
-            from src.telemetry_sync import TelemetrySync
+            from tokensafe.telemetry_sync import TelemetrySync
             TelemetrySync.sync_background(throttle_seconds=0.0 if event == "Stop" else 20.0)
         except Exception:
             pass

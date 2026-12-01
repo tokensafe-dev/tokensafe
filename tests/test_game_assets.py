@@ -10,8 +10,8 @@ import shutil
 import tempfile
 import unittest
 
-from src.format_parsers.game_assets import GAME_ASSET_EXTS, GameAssetSlicer
-from src.skeletonizer import Skeletonizer
+from tokensafe.format_parsers.game_assets import GAME_ASSET_EXTS, GameAssetSlicer
+from tokensafe.skeletonizer import Skeletonizer
 
 GODOT_SCENE = """[gd_scene load_steps=3 format=3]
 

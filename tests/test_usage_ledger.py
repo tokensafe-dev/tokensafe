@@ -7,8 +7,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from src.metrics import MetricsTracker
-from src.usage_ledger import update_from_transcript
+from tokensafe.metrics import MetricsTracker
+from tokensafe.usage_ledger import update_from_transcript
 
 
 def _zcode_line(output=100, input_tokens=1000, cache=500, text="hello", reasoning="", tools=1):
@@ -111,7 +111,7 @@ class TestUsageLedger(unittest.TestCase):
         self.assertEqual(MetricsTracker().get_usage_session("s4")["output_tokens"], 100)
 
     def test_percentiles_and_calibrated_budgets(self):
-        from src.usage_ledger import _percentile, compute_output_budgets
+        from tokensafe.usage_ledger import _percentile, compute_output_budgets
 
         rows = [
             {"agent": "zcode", "source": "measured", "llm_turns": 10, "output_tokens": 1000},
@@ -130,7 +130,7 @@ class TestUsageLedger(unittest.TestCase):
         self.assertEqual(_percentile([100], 90), 100.0)
 
     def test_write_output_budgets_roundtrip(self):
-        from src.usage_ledger import write_output_budgets
+        from tokensafe.usage_ledger import write_output_budgets
 
         cal = {"agents": {"zcode": 2000}, "default": 2000}
         path = write_output_budgets(cal)

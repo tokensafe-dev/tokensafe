@@ -4,7 +4,7 @@ import os
 import sqlite3
 from unittest.mock import patch
 
-from src.metrics import MetricsTracker
+from tokensafe.metrics import MetricsTracker
 
 class TestMetricsTracker(unittest.TestCase):
     def setUp(self):

@@ -11,8 +11,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from src import proxy
-from src.governor import ContextGovernor
+from tokensafe import proxy
+from tokensafe.governor import ContextGovernor
 
 PNG = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}}
 PDF = {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0="}}
@@ -116,7 +116,7 @@ class TestGovernorEpochs(unittest.TestCase):
 
     def _govern(self, msgs):
         with patch.object(ContextGovernor, "resolve_epoch_limit", return_value=4000), \
-                patch("src.governor.MetricsTracker"):
+                patch("tokensafe.governor.MetricsTracker"):
             return ContextGovernor.govern_messages(msgs, session_id="t", append_only=True)
 
     def test_empty_user_message_does_not_crash(self):
@@ -137,7 +137,7 @@ class TestGovernorEpochs(unittest.TestCase):
 
 class TestReadWindowsFollowEdits(unittest.TestCase):
     def setUp(self):
-        from src import mcp_server
+        from tokensafe import mcp_server
         self.m = mcp_server
         self.ws = tempfile.mkdtemp()
         self.path = os.path.join(self.ws, "a.py")

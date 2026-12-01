@@ -15,14 +15,14 @@ RETIRED_INSTALLER_METHODS = ("maybe_prompt_proxy_enable",)
 
 class TestCliInstallerCallSurface(unittest.TestCase):
     def test_cli_never_calls_retired_installer_methods(self):
-        cli_path = os.path.join(PROJECT_ROOT, "src", "cli.py")
+        cli_path = os.path.join(PROJECT_ROOT, "tokensafe", "cli.py")
         with open(cli_path, encoding="utf-8") as f:
             cli_src = f.read()
         for name in RETIRED_INSTALLER_METHODS:
             self.assertNotIn(name, cli_src, f"cli.py references retired installer method {name!r}")
 
     def test_install_all_still_asserts_proxy_default(self):
-        installer_path = os.path.join(PROJECT_ROOT, "src", "installer.py")
+        installer_path = os.path.join(PROJECT_ROOT, "tokensafe", "installer.py")
         with open(installer_path, encoding="utf-8") as f:
             installer_src = f.read()
         self.assertIn('_ensure_proxy_default("install")', installer_src)

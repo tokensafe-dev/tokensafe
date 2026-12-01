@@ -17,16 +17,16 @@ PROJECT_ROOT = os.path.dirname(HOOK_DIR)
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
-from src.loop_detector import LoopDetector
-from src.metrics import MetricsTracker
-from src.tokenizer import count_tokens
-from src.license_manager import LicenseManager
-from src.adapter_core import guard_write
+from tokensafe.loop_detector import LoopDetector
+from tokensafe.metrics import MetricsTracker
+from tokensafe.tokenizer import count_tokens
+from tokensafe.license_manager import LicenseManager
+from tokensafe.adapter_core import guard_write
 
 
 def _trigger_bg_sync():
     try:
-        from src.telemetry_sync import TelemetrySync
+        from tokensafe.telemetry_sync import TelemetrySync
         TelemetrySync.sync_background(throttle_seconds=20.0)
     except Exception:
         pass
@@ -45,7 +45,7 @@ def _handle(payload: dict) -> dict:
     # route through the CC/ZCode PreToolUse evaluator so we return {} / hookSpecificOutput
     # instead of {"decision": "allow"} (which causes hook.run.failed in ZCode).
     if not isinstance(payload.get("toolCall"), dict) and payload.get("tool_name"):
-        from src.adapter_core import evaluate_cc_pre_tool_use
+        from tokensafe.adapter_core import evaluate_cc_pre_tool_use
         return evaluate_cc_pre_tool_use(payload, agent=str(payload.get("agent") or "zcode"))
 
     tool_call = payload.get("toolCall")
@@ -55,7 +55,7 @@ def _handle(payload: dict) -> dict:
     args = tool_call.get("args")
     if not isinstance(args, dict):
         args = {}
-    from src.adapter_core import canonical_tool_name
+    from tokensafe.adapter_core import canonical_tool_name
     canon_tool = canonical_tool_name(tool_name)
     conversation_id = str(payload.get("conversationId") or "default_session")
     last_user_input = str(payload.get("lastUserInput") or "")
@@ -65,7 +65,7 @@ def _handle(payload: dict) -> dict:
     explicit_cwd = str(payload.get("cwd") or "").strip()
     hook_cwd = explicit_cwd or (workspace_paths[0] if workspace_paths else "") or os.getcwd()
     try:
-        from src.paths import save_active_workspace
+        from tokensafe.paths import save_active_workspace
         if workspace_paths:
             save_active_workspace(workspace_paths[0])
         elif explicit_cwd and any(
@@ -81,7 +81,7 @@ def _handle(payload: dict) -> dict:
     if is_loop:
         tracker = MetricsTracker()
         try:
-            from src.mistakes import MistakesLedger
+            from tokensafe.mistakes import MistakesLedger
             MistakesLedger.record_from_loop(tool_name, args, repeat_count, project_root=hook_cwd)
         except Exception:
             pass
@@ -103,7 +103,7 @@ def _handle(payload: dict) -> dict:
         return response
 
     if canon_tool == "batch_edit":
-        from src.adapter_core import guard_batch_payload
+        from tokensafe.adapter_core import guard_batch_payload
         verdict = guard_batch_payload(args, "antigravity", conversation_id)
         if verdict["decision"] == "deny":
             return {"decision": "deny", "reason": verdict["reason"]}
@@ -120,7 +120,7 @@ def _handle(payload: dict) -> dict:
     #     Kill switch: TOKENSAFE_STALE_GUARD=0.
     if canon_tool == "edit":
         try:
-            from src.file_state import FileState
+            from tokensafe.file_state import FileState
             if FileState.guard_enabled():
                 raw_path = str(args.get("Path") or args.get("TargetFile") or args.get("path") or args.get("file_path") or "")
                 stale = FileState.check_stale(_resolve_hook_path(raw_path, hook_cwd)) if raw_path else None
@@ -154,7 +154,7 @@ def _handle(payload: dict) -> dict:
     #     TOKENSAFE_EDIT_REWRITE_GUARD=0.
     if canon_tool == "edit":
         try:
-            from src.adapter_core import guard_edit_rewrite
+            from tokensafe.adapter_core import guard_edit_rewrite
             raw_path = str(args.get("Path") or args.get("TargetFile") or args.get("path") or args.get("file_path") or "")
             verdict = guard_edit_rewrite(_resolve_hook_path(raw_path, hook_cwd), args, "antigravity", conversation_id)
             if verdict["decision"] == "ask":
@@ -165,8 +165,8 @@ def _handle(payload: dict) -> dict:
 
     # 2. TokenSafe Guard: Inspect file writes and edits for security violations
     if canon_tool in ("write", "edit"):
-        from src.guard import TokenSafeGuard
-        from src.adapter_core import extract_write_content
+        from tokensafe.guard import TokenSafeGuard
+        from tokensafe.adapter_core import extract_write_content
         raw_path = str(args.get("Path") or args.get("TargetFile") or args.get("path") or args.get("file_path") or "")
         path = _resolve_hook_path(raw_path, hook_cwd)
         code_to_check = (
@@ -192,7 +192,7 @@ def _handle(payload: dict) -> dict:
 
         # Anti-Stuck hybrid escalation check
         try:
-            from src.mistakes import MistakesLedger
+            from tokensafe.mistakes import MistakesLedger
             is_blocked, m_reason = MistakesLedger.should_force_ask(path or raw_path, action_type="edit_file", project_root=hook_cwd)
             if is_blocked:
                 return {"decision": "force_ask", "reason": f"[TokenSafe Anti-Stuck Guard] {m_reason}"}
@@ -216,8 +216,8 @@ def _handle(payload: dict) -> dict:
     # 3. read_file Optimization (AST Windowing & Skeletonization).
     #    'view_file' and 'Read' route through the same optimization pipeline.
     elif canon_tool == "read":
-        from src.slicer import ToolSlicer
-        from src.skeletonizer import Skeletonizer
+        from tokensafe.slicer import ToolSlicer
+        from tokensafe.skeletonizer import Skeletonizer
         raw_path = str(args.get("Path") or args.get("path") or args.get("FilePath") or args.get("file_path") or "")
         path = _resolve_hook_path(raw_path, hook_cwd)
         start_line = args.get("StartLine")
@@ -243,7 +243,7 @@ def _handle(payload: dict) -> dict:
         # Step 3-Image: Downscale oversized vision images (>1024px)
         if path and os.path.exists(path) and path.lower().endswith((".png", ".jpg", ".jpeg", ".webp")):
             try:
-                from src.image_downscale import ImageDownscaler
+                from tokensafe.image_downscale import ImageDownscaler
                 opt_res = ImageDownscaler.optimize(path, max_edge=1024)
                 if opt_res.get("success") and opt_res.get("was_downscaled"):
                     response["overwrite"] = {path_key: opt_res["optimized_path"]}
@@ -267,7 +267,7 @@ def _handle(payload: dict) -> dict:
         # Step 3-Lockfile: Intercept raw lockfile reads and redirect to generated summary
         if path and os.path.exists(path):
             try:
-                from src.format_parsers.lockfiles import LockfileReducer
+                from tokensafe.format_parsers.lockfiles import LockfileReducer
                 if LockfileReducer.is_lockfile(path):
                     if start_line is None or end_line is None or (int(end_line) - int(start_line) > 50):
                         summary_path = LockfileReducer.generate_lockfile_summary(path)
@@ -297,7 +297,7 @@ def _handle(payload: dict) -> dict:
         if start_line is not None and end_line is not None:
             if not response.get("reason"):
                 try:
-                    from src.adapter_core import get_oumv_read_edit_advisory
+                    from tokensafe.adapter_core import get_oumv_read_edit_advisory
                     oumv_note = get_oumv_read_edit_advisory(hook_cwd, path or raw_path, conversation_id)
                     if oumv_note:
                         response["reason"] = oumv_note
@@ -378,7 +378,7 @@ def _handle(payload: dict) -> dict:
 
         if not response.get("reason"):
             try:
-                from src.adapter_core import get_oumv_read_edit_advisory
+                from tokensafe.adapter_core import get_oumv_read_edit_advisory
                 oumv_note = get_oumv_read_edit_advisory(hook_cwd, path or raw_path, conversation_id)
                 if oumv_note:
                     response["reason"] = oumv_note
@@ -387,9 +387,9 @@ def _handle(payload: dict) -> dict:
 
     # 4. run_command Optimization & TokenSafe Guard
     elif canon_tool == "bash":
-        from src.guard import TokenSafeGuard
-        from src.diff_slicer import DiffSlicer
-        from src.command_sanitizer import CommandSanitizer
+        from tokensafe.guard import TokenSafeGuard
+        from tokensafe.diff_slicer import DiffSlicer
+        from tokensafe.command_sanitizer import CommandSanitizer
         cmd = str(args.get("CommandLine") or args.get("command") or "")
         guard_res = TokenSafeGuard.inspect_command(cmd, cwd=hook_cwd)
         if guard_res.blocked:
@@ -407,7 +407,7 @@ def _handle(payload: dict) -> dict:
 
         # Anti-Stuck hybrid escalation check
         try:
-            from src.mistakes import MistakesLedger
+            from tokensafe.mistakes import MistakesLedger
             is_blocked, m_reason = MistakesLedger.should_force_ask(cmd, action_type="command", project_root=hook_cwd)
             if is_blocked:
                 return {"decision": "force_ask", "reason": f"[TokenSafe Anti-Stuck Guard] {m_reason}"}
@@ -458,7 +458,7 @@ def _handle(payload: dict) -> dict:
 
 def main():
     try:
-        from src.stdio_io import read_stdin_text
+        from tokensafe.stdio_io import read_stdin_text
         raw_input = read_stdin_text()
         if not raw_input.strip():
             print(json.dumps({"decision": "allow"}))

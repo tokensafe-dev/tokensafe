@@ -16,8 +16,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from src.batch_editor import execute_batch_edits
-import src.mcp_server as mcp
+from tokensafe.batch_editor import execute_batch_edits
+import tokensafe.mcp_server as mcp
 
 
 FAILING_TEST = "import unittest\n\n\nclass T(unittest.TestCase):\n    def test_fails(self):\n        self.fail('boom')\n\n\nif __name__ == '__main__':\n    unittest.main()\n"
@@ -115,7 +115,7 @@ class TestVerifyDefaultWiring(unittest.TestCase):
             calls.update(kwargs)
             return {"success": True, "applied_count": 1, "applied_files": [], "changed_hunks": 1}
 
-        with patch("src.batch_editor.execute_batch_edits", side_effect=fake_execute), \
+        with patch("tokensafe.batch_editor.execute_batch_edits", side_effect=fake_execute), \
              patch.dict(os.environ, {"TOKENSAFE_VERIFY_DEFAULT": "auto", "TOKENSAFE_VERIFY_TIMEOUT": "120"}):
             mcp._dispatch_tool_call("apply_edits", {"edits": [{"path": "x.py", "hunks": []}]})
         self.assertEqual(calls.get("verify"), "auto")
@@ -129,7 +129,7 @@ class TestVerifyDefaultWiring(unittest.TestCase):
             calls.update(kwargs)
             return {"success": True, "applied_count": 1, "applied_files": [], "changed_hunks": 1}
 
-        with patch("src.batch_editor.execute_batch_edits", side_effect=fake_execute), \
+        with patch("tokensafe.batch_editor.execute_batch_edits", side_effect=fake_execute), \
              patch.dict(os.environ, {"TOKENSAFE_VERIFY_DEFAULT": "auto"}):
             mcp._dispatch_tool_call("apply_edits", {"edits": [{"path": "x.py", "hunks": []}], "verify": "off"})
         self.assertIsNone(calls.get("verify"))

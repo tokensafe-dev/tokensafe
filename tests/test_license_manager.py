@@ -4,8 +4,8 @@ os.environ["TOKENSAFE_PUBLIC_KEY"] = "8a2c9d550180ab5b00a06174cb6aecfd712740c59d
 
 import unittest
 import time
-from src import license_manager as _lm
-from src.license_manager import LicenseManager
+from tokensafe import license_manager as _lm
+from tokensafe.license_manager import LicenseManager
 
 _lm.DEFAULT_ED25519_PUBLIC_KEY = os.environ["TOKENSAFE_PUBLIC_KEY"]
 
@@ -94,7 +94,7 @@ class TestLicenseManager(unittest.TestCase):
         import json
         import tempfile
         from unittest.mock import patch
-        import src.license_manager as lm
+        import tokensafe.license_manager as lm
 
         stale_key = LicenseManager.generate_license("solo", "user@example.com", duration_days=30, jti="old1")
         fresh_key = LicenseManager.generate_license("team", "user@example.com", duration_days=60, jti="new2")
@@ -122,7 +122,7 @@ class TestLicenseManager(unittest.TestCase):
         import json
         import tempfile
         from unittest.mock import patch
-        import src.license_manager as lm
+        import tokensafe.license_manager as lm
 
         valid_key = LicenseManager.generate_license("team", "user@example.com", duration_days=30, jti="valid1")
         expired_key = LicenseManager.generate_license("solo", "user@example.com", duration_days=-1, jti="exp2")
@@ -149,7 +149,7 @@ class TestLicenseManager(unittest.TestCase):
         import json
         import tempfile
         from unittest.mock import patch
-        import src.license_manager as lm
+        import tokensafe.license_manager as lm
 
         global_key = LicenseManager.generate_license("team", "user@example.com", duration_days=30)
         with tempfile.TemporaryDirectory() as tmpdir:

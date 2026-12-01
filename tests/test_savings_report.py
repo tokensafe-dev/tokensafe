@@ -8,8 +8,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from src.metrics import MetricsTracker
-from src.savings import build_savings_report
+from tokensafe.metrics import MetricsTracker
+from tokensafe.savings import build_savings_report
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 

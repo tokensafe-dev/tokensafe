@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from src.result_ledger import FOLD_MARKER, fold_tool_results
+from tokensafe.result_ledger import FOLD_MARKER, fold_tool_results
 
 
 class TestResultLedger(unittest.TestCase):
@@ -21,10 +21,10 @@ class TestResultLedger(unittest.TestCase):
         os.environ.pop("TOKENSAFE_TOOL_LEDGER", None)
         os.environ.pop("TOKENSAFE_HISTORY_DISTILL", None)
         self.addCleanup(os.environ.pop, "TOKENSAFE_HISTORY_DISTILL", None)
-        from src import metrics as metrics_mod
+        from tokensafe import metrics as metrics_mod
         metrics_mod._INITIALIZED_METRICS_DBS.clear()
         # Keep archives + ledger state inside the tmp sandbox, never ~/.tokensafe
-        self._data_patch = patch("src.paths.resolve_data_dir", return_value=self._tmp)
+        self._data_patch = patch("tokensafe.paths.resolve_data_dir", return_value=self._tmp)
         self._data_patch.start()
         self.addCleanup(self._data_patch.stop)
 
@@ -102,7 +102,7 @@ class TestResultLedger(unittest.TestCase):
 
     def test_archive_written_and_anchor_points_to_it(self):
         msgs = self._messages()
-        with patch("src.paths.resolve_data_dir", return_value=self._tmp):
+        with patch("tokensafe.paths.resolve_data_dir", return_value=self._tmp):
             out, stats = fold_tool_results(msgs, record_metrics=False)
         self.assertEqual(stats["folded"], 2)
         archive_dir = os.path.join(self._tmp, "tool_ledger")
@@ -117,7 +117,7 @@ class TestResultLedger(unittest.TestCase):
     def test_metrics_recorded_when_enabled(self):
         msgs = self._messages()
         fold_tool_results(msgs, session_id="ledger_test", record_metrics=True)
-        from src.metrics import MetricsTracker
+        from tokensafe.metrics import MetricsTracker
         summary = MetricsTracker().get_summary()
         self.assertEqual(summary["breakdown"].get("TOOL_LEDGER", {}).get("count", 0), 1)
         self.assertGreater(summary["breakdown"]["TOOL_LEDGER"]["saved"], 0)

@@ -12,7 +12,7 @@ try:
 except ImportError:
     Image = None
     HAS_PIL = False
-from src.image_downscale import ImageDownscaler, estimate_vision_tokens
+from tokensafe.image_downscale import ImageDownscaler, estimate_vision_tokens
 
 
 class TestImageDownscaler(unittest.TestCase):

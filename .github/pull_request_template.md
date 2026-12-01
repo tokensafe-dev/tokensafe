@@ -9,10 +9,10 @@ Brief summary of the changes introduced in this pull request.
 - [ ] 🧪 Tests enhancement
 
 ## Targeted Components
-- [ ] AST Skeletonizer / Slicer (`src/slicer.py`, `src/skeletonizer.py`)
-- [ ] MCP Server (`src/mcp_server.py`)
-- [ ] Context Governor / Deduplication (`src/governor.py`, `src/agent_firewall.py`)
-- [ ] CLI / Installer (`src/cli.py`, `src/installer.py`)
+- [ ] AST Skeletonizer / Slicer (`tokensafe/slicer.py`, `tokensafe/skeletonizer.py`)
+- [ ] MCP Server (`tokensafe/mcp_server.py`)
+- [ ] Context Governor / Deduplication (`tokensafe/governor.py`, `tokensafe/agent_firewall.py`)
+- [ ] CLI / Installer (`tokensafe/cli.py`, `tokensafe/installer.py`)
 - [ ] Other:
 
 ## Verification & Testing

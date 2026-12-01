@@ -12,9 +12,9 @@ import shutil
 import tempfile
 import unittest
 
-from src.mcp_server import handle_tool_call
-from src.paths import get_active_workspace, is_transient_dir, save_active_workspace
-from src.session_context import (
+from tokensafe.mcp_server import handle_tool_call
+from tokensafe.paths import get_active_workspace, is_transient_dir, save_active_workspace
+from tokensafe.session_context import (
     current_root,
     current_session_id,
     resolve_path,
@@ -34,7 +34,7 @@ class TestSessionContext(unittest.TestCase):
 
     def test_nested_scopes_restore_parent(self):
         with session_scope(root=REPO_ROOT, session_id="outer"):
-            with session_scope(root=os.path.join(REPO_ROOT, "src"), session_id="inner"):
+            with session_scope(root=os.path.join(REPO_ROOT, "tokensafe"), session_id="inner"):
                 self.assertEqual(current_session_id(), "inner")
             self.assertEqual(current_session_id(), "outer")
 
@@ -57,8 +57,8 @@ class TestSessionContext(unittest.TestCase):
     def test_resolve_path_prefers_scope_root(self):
         with session_scope(root=REPO_ROOT, session_id="scope"):
             self.assertEqual(
-                resolve_path("src/mcp_server.py"),
-                os.path.join(os.path.realpath(REPO_ROOT), "src", "mcp_server.py"),
+                resolve_path("tokensafe/mcp_server.py"),
+                os.path.join(os.path.realpath(REPO_ROOT), "tokensafe", "mcp_server.py"),
             )
             self.assertEqual(resolve_path("/etc/hosts"), "/etc/hosts")
 
@@ -81,7 +81,7 @@ class TestActiveWorkspaceHygiene(unittest.TestCase):
             self.assertTrue(is_transient_dir(tmpdir))
         self.assertTrue(is_transient_dir(tempfile.gettempdir()))
         self.assertFalse(is_transient_dir(REPO_ROOT))
-        self.assertFalse(is_transient_dir(os.path.join(REPO_ROOT, "src")))
+        self.assertFalse(is_transient_dir(os.path.join(REPO_ROOT, "tokensafe")))
 
     def test_temp_dir_never_becomes_the_marker(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -119,7 +119,7 @@ class TestSearchRootResolution(unittest.TestCase):
             {
                 "query": "*.py",
                 "mode": "glob",
-                "path": os.path.join(REPO_ROOT, "src", "bench"),
+                "path": os.path.join(REPO_ROOT, "tokensafe", "bench"),
                 "max_results": 10,
             },
         )
@@ -130,7 +130,7 @@ class TestSearchRootResolution(unittest.TestCase):
     def test_absolute_path_is_the_root_in_text_mode(self):
         res = handle_tool_call(
             "scoped_search",
-            {"query": "run_agent", "path": os.path.join(REPO_ROOT, "src", "bench"), "max_results": 3},
+            {"query": "run_agent", "path": os.path.join(REPO_ROOT, "tokensafe", "bench"), "max_results": 3},
         )
         self.assertNotIn("isError", res)
         self.assertIn("driver.py", res["content"][0]["text"])
@@ -142,7 +142,7 @@ class TestSearchRootResolution(unittest.TestCase):
                 f.write(stale)
             res = handle_tool_call(
                 "scoped_search",
-                {"query": "*.py", "mode": "glob", "path": os.path.join(REPO_ROOT, "src"), "max_results": 3},
+                {"query": "*.py", "mode": "glob", "path": os.path.join(REPO_ROOT, "tokensafe"), "max_results": 3},
             )
         self.assertNotIn("isError", res)
 

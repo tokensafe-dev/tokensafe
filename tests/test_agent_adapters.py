@@ -18,7 +18,7 @@ PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
-from src.adapter_core import compact_for_injection, guard_command, guard_read
+from tokensafe.adapter_core import compact_for_injection, guard_command, guard_read
 
 VERBOSE_PROMPT = (
     "Now I want you to carefully review and refactor the entire authentication module "
@@ -30,7 +30,7 @@ VERBOSE_PROMPT = (
 class AdapterBase(unittest.TestCase):
     def setUp(self):
         import importlib
-        from src import metrics as metrics_mod
+        from tokensafe import metrics as metrics_mod
         self._tmp = tempfile.mkdtemp(prefix="tokensafe_adapters_")
         self.addCleanup(__import__("shutil").rmtree, self._tmp, ignore_errors=True)
         os.environ["TOKENSAFE_DB_PATH"] = os.path.join(self._tmp, "metrics.db")
@@ -40,7 +40,7 @@ class AdapterBase(unittest.TestCase):
         self.addCleanup(os.environ.pop, "TOKENSAFE_TELEMETRY_DISABLED", None)
 
     def _summary(self):
-        from src.metrics import MetricsTracker
+        from tokensafe.metrics import MetricsTracker
         return MetricsTracker().get_summary()
 
 
@@ -222,7 +222,7 @@ class TestMcpClientAttribution(AdapterBase):
     def _run_server(self, messages):
         import subprocess
         proc = subprocess.Popen(
-            [sys.executable, os.path.join(PROJECT_ROOT, "src", "mcp_server.py")],
+            [sys.executable, os.path.join(PROJECT_ROOT, "tokensafe", "mcp_server.py")],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env={**os.environ}
         )
         out, _ = proc.communicate("\n".join(json.dumps(m) for m in messages) + "\n", timeout=30)
@@ -356,7 +356,7 @@ class TestAdapterCoreGuards(unittest.TestCase):
         os.environ["TOKENSAFE_TELEMETRY_DISABLED"] = "1"
         self.addCleanup(os.environ.pop, "TOKENSAFE_DB_PATH", None)
         self.addCleanup(os.environ.pop, "TOKENSAFE_TELEMETRY_DISABLED", None)
-        from src import metrics as metrics_mod
+        from tokensafe import metrics as metrics_mod
         metrics_mod._INITIALIZED_METRICS_DBS.clear()
         v = guard_command("curl -k https://x.example.com", "claude_code", "s1")
         self.assertEqual(v["decision"], "ask")
@@ -369,7 +369,7 @@ class TestAdapterCoreGuards(unittest.TestCase):
 
     @staticmethod
     def _summary_local(db_dir):
-        from src.metrics import MetricsTracker
+        from tokensafe.metrics import MetricsTracker
         return MetricsTracker(os.path.join(db_dir, "metrics.db")).get_summary()
 
     def test_junk_read_patterns(self):
@@ -391,12 +391,12 @@ class TestAdapterCoreGuards(unittest.TestCase):
         os.environ["TOKENSAFE_TELEMETRY_DISABLED"] = "1"
         self.addCleanup(os.environ.pop, "TOKENSAFE_DB_PATH", None)
         self.addCleanup(os.environ.pop, "TOKENSAFE_TELEMETRY_DISABLED", None)
-        from src import metrics as metrics_mod
+        from tokensafe import metrics as metrics_mod
         metrics_mod._INITIALIZED_METRICS_DBS.clear()
         ctx, meta = compact_for_injection(VERBOSE_PROMPT, "claude_code", "s2")
         self.assertTrue(meta["compacted"])
         self.assertIn("[TOCP Compressed Intent]", ctx)
-        from src.metrics import MetricsTracker
+        from tokensafe.metrics import MetricsTracker
         s = MetricsTracker().get_summary()
         self.assertEqual(s["breakdown"]["PROMPT"]["count"], 1)
         self.assertEqual(s["breakdown"]["PROMPT"]["estimated_saved"], s["breakdown"]["PROMPT"]["saved"])

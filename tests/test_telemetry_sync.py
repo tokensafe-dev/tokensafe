@@ -7,9 +7,9 @@ import unittest
 import urllib.error
 from unittest.mock import patch, MagicMock
 
-import src.telemetry_sync as ts_mod
-from src.telemetry_sync import TelemetrySync
-from src.metrics import MetricsTracker
+import tokensafe.telemetry_sync as ts_mod
+from tokensafe.telemetry_sync import TelemetrySync
+from tokensafe.metrics import MetricsTracker
 
 
 class TestTelemetrySync(unittest.TestCase):

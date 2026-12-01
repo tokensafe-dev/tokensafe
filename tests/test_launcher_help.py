@@ -1,7 +1,7 @@
 """The npm launcher must not carry a command list of its own.
 
 `bin/tokensafe.js` used to print a hardcoded help screen that fell behind the
-dispatcher in `src/cli.py`: `dev`, `inject`, `adapters` and `bench-oumv` were
+dispatcher in `tokensafe/cli.py`: `dev`, `inject`, `adapters` and `bench-oumv` were
 missing, so `npx tokensafe help` advertised a subset of the real CLI while the
 commands themselves worked. Help is forwarded to Python now, and these tests
 pin both halves of that contract: one list, one owner.
@@ -37,7 +37,7 @@ class LauncherHelpTest(unittest.TestCase):
         self.assertIn("printHelpFallback", source)
 
     def test_python_help_lists_the_runtime_commands(self):
-        from src.cli import _print_help
+        from tokensafe.cli import _print_help
 
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):

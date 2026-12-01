@@ -8,15 +8,15 @@ import shutil
 import tempfile
 import unittest
 
-from src.format_parsers.i18n_strings import (
+from tokensafe.format_parsers.i18n_strings import (
     StringCatalogReducer,
     parse,
     placeholders,
     sniff,
     try_parse,
 )
-from src import i18n_catalog as catalog_mod
-from src.stash import retrieve_block
+from tokensafe import i18n_catalog as catalog_mod
+from tokensafe.stash import retrieve_block
 
 
 # 40+ lines and 15+ leaves, so the reducer's size floor is satisfied.
@@ -321,7 +321,7 @@ class TestCoverageAndSurfaces(CatalogRepoMixin, unittest.TestCase):
         )
 
     def test_cli_help_returns_zero(self):
-        from src.cli import main
+        from tokensafe.cli import main
         buffer = io.StringIO()
         with contextlib.redirect_stdout(buffer):
             main(["dict", "--help"])
@@ -330,7 +330,7 @@ class TestCoverageAndSurfaces(CatalogRepoMixin, unittest.TestCase):
         self.assertIn("--dry-run", out)
 
     def test_mcp_dict_action_lints(self):
-        from src.mcp_server import handle_tool_call
+        from tokensafe.mcp_server import handle_tool_call
         self.write("en", "landing.ts", BASE_TS)
         # Identical prose (>=12 chars) must surface as a suspect.
         self.write("ru", "landing.ts", BASE_TS.replace("It reads the whole file", "It reads the whole file"))
@@ -343,7 +343,7 @@ class TestCoverageAndSurfaces(CatalogRepoMixin, unittest.TestCase):
         self.assertIn("landing.rows[0].title", {s["path"] for s in payload["suspects"]})
 
     def test_mcp_dict_action_errors_without_catalog(self):
-        from src.mcp_server import handle_tool_call
+        from tokensafe.mcp_server import handle_tool_call
         result = handle_tool_call(
             "run_helper",
             {"action": "dict", "command": "coverage", "cwd": os.path.join(self._tmp, "empty")},
@@ -352,7 +352,7 @@ class TestCoverageAndSurfaces(CatalogRepoMixin, unittest.TestCase):
         self.assertIn("no message catalog", result["content"][0]["text"])
 
     def test_mcp_read_returns_digest_and_restores(self):
-        from src.mcp_server import handle_tool_call
+        from tokensafe.mcp_server import handle_tool_call
         self.write("en", "landing.ts", BASE_TS)
         path = self.write("ru", "landing.ts", BASE_TS)
         result = handle_tool_call("smart_read_file", {"path": path})
@@ -394,7 +394,7 @@ class TestProxyCatalogFold(CatalogRepoMixin, unittest.TestCase):
         ]
 
     def test_catalog_folded_even_in_recent_tail(self):
-        from src.result_ledger import fold_catalog_results
+        from tokensafe.result_ledger import fold_catalog_results
         catalog_text = self._catalog()
         messages = self._messages(catalog_text)
         folded, stats = fold_catalog_results(messages, record_metrics=False)
@@ -404,7 +404,7 @@ class TestProxyCatalogFold(CatalogRepoMixin, unittest.TestCase):
         self.assertEqual(retrieve_block(folded[-1]["content"]), catalog_text)
 
     def test_fold_is_idempotent(self):
-        from src.result_ledger import fold_catalog_results
+        from tokensafe.result_ledger import fold_catalog_results
         messages = self._messages(self._catalog())
         once, _ = fold_catalog_results(messages, record_metrics=False)
         twice, stats = fold_catalog_results(once, record_metrics=False)
@@ -412,14 +412,14 @@ class TestProxyCatalogFold(CatalogRepoMixin, unittest.TestCase):
         self.assertEqual(twice[-1]["content"], once[-1]["content"])
 
     def test_non_catalog_tool_result_is_left_alone(self):
-        from src.result_ledger import fold_catalog_results
+        from tokensafe.result_ledger import fold_catalog_results
         messages = self._messages("plain command output\n" * 200)
         out, stats = fold_catalog_results(messages, record_metrics=False)
         self.assertEqual(stats["folded"], 0)
         self.assertEqual(out[-1]["content"], messages[-1]["content"])
 
     def test_master_switch_disables_the_fold(self):
-        from src.result_ledger import fold_catalog_results
+        from tokensafe.result_ledger import fold_catalog_results
         messages = self._messages(self._catalog())
         os.environ["TOKENSAFE_TOOL_LEDGER"] = "0"
         try:

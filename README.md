@@ -365,7 +365,7 @@ TokenSafe combines two multiplicative savings layers rather than relying on AST 
 
 ### Real-Repository Benchmark (measured on live clones)
 
-No modeling: fifteen popular repositories across 10 languages (Python, TypeScript, JavaScript, Go, Rust, Java, Ruby, PHP, C#, Swift, C) cloned at HEAD, scenarios **pre-registered before measurement** ([`src/bench_scenarios.json`](src/bench_scenarios.json)), every token counted on real bytes, and deterministic zero-loss gates that disqualify any scenario they fail. Curated rows (all rows in [docs/BENCHMARK_REAL.md](docs/BENCHMARK_REAL.md)):
+No modeling: fifteen popular repositories across 10 languages (Python, TypeScript, JavaScript, Go, Rust, Java, Ruby, PHP, C#, Swift, C) cloned at HEAD, scenarios **pre-registered before measurement** ([`tokensafe/bench_scenarios.json`](tokensafe/bench_scenarios.json)), every token counted on real bytes, and deterministic zero-loss gates that disqualify any scenario they fail. Curated rows (all rows in [docs/BENCHMARK_REAL.md](docs/BENCHMARK_REAL.md)):
 
 | Repo (language) | Scenario | Baseline tok | TokenSafe tok | Reduction | Gates |
 |---|---|---:|---:|---:|:---|

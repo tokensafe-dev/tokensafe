@@ -11,7 +11,7 @@ import shutil
 import tempfile
 import unittest
 
-from src.mcp_server import TOOLS, handle_tool_call
+from tokensafe.mcp_server import TOOLS, handle_tool_call
 
 SOURCE = """def a():
     return 1

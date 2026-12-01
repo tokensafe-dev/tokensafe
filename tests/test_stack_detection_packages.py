@@ -11,7 +11,7 @@ import shutil
 import tempfile
 import unittest
 
-from src.retrofit import detect_project_stack
+from tokensafe.retrofit import detect_project_stack
 
 
 class StackPackagesTest(unittest.TestCase):

@@ -12,17 +12,17 @@ import time
 import unittest
 from unittest import mock
 
-from src.license_manager import LicenseManager
-from src.mcp_server import _dispatch_tool_call
-from src.guard import TokenSafeGuard
-from src.installer import AgentInstaller
+from tokensafe.license_manager import LicenseManager
+from tokensafe.mcp_server import _dispatch_tool_call
+from tokensafe.guard import TokenSafeGuard
+from tokensafe.installer import AgentInstaller
 
 
 class TestTieredQuotas(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.data_dir = self._tmp.name
-        self._patch_data_dir = mock.patch("src.license_manager.resolve_data_dir", return_value=self.data_dir)
+        self._patch_data_dir = mock.patch("tokensafe.license_manager.resolve_data_dir", return_value=self.data_dir)
         self._patch_data_dir.start()
         self.addCleanup(self._patch_data_dir.stop)
         self.addCleanup(self._tmp.cleanup)
@@ -169,8 +169,8 @@ class TestTieredQuotas(unittest.TestCase):
             "total_matches": 3
         }
 
-        with mock.patch("src.license_manager.LicenseManager.check_quota", return_value=quota_exceeded), \
-             mock.patch("src.scoped_search.ScopedSearch.search", return_value=mock_search_res) as m_search:
+        with mock.patch("tokensafe.license_manager.LicenseManager.check_quota", return_value=quota_exceeded), \
+             mock.patch("tokensafe.scoped_search.ScopedSearch.search", return_value=mock_search_res) as m_search:
             res = _dispatch_tool_call("scoped_search", {"query": "test", "path": "."})
 
         self.assertNotIn("isError", res)
@@ -190,7 +190,7 @@ class TestTieredQuotas(unittest.TestCase):
             "monthly_saved": 55000
         }
 
-        with mock.patch("src.license_manager.LicenseManager.check_quota", return_value=quota_exceeded):
+        with mock.patch("tokensafe.license_manager.LicenseManager.check_quota", return_value=quota_exceeded):
             # Attempt to commit private key
             guard_write = TokenSafeGuard.inspect_file_write(
                 "/path/to/keys.py",
@@ -205,26 +205,26 @@ class TestTieredQuotas(unittest.TestCase):
     def test_installer_activation_funnel_prompts(self):
         """Tests the installer maybe_prompt_account_login UX: Y launches login, n triggers nudge."""
         with mock.patch.dict(os.environ, {"TOKENSAFE_TEST_PROMPT": "1"}), \
-             mock.patch("src.license_manager.LicenseManager.get_active_license", return_value=("guest", {"email": ""})), \
+             mock.patch("tokensafe.license_manager.LicenseManager.get_active_license", return_value=("guest", {"email": ""})), \
              mock.patch("os.path.exists", return_value=True), \
              mock.patch("sys.stdout.isatty", return_value=True), \
              mock.patch("sys.stdin.isatty", return_value=True):
 
             # Case 1: user presses Enter / Y -> calls cli_main(["login"])
             with mock.patch("sys.stdin.readline", return_value="y\n"), \
-                 mock.patch("src.cli.main") as m_cli_main:
+                 mock.patch("tokensafe.cli.main") as m_cli_main:
                 AgentInstaller.maybe_prompt_account_login(context="install")
                 m_cli_main.assert_called_once_with(["login"])
 
             # Case 2: user enters 'n' then accepts nudge 'y' -> calls cli_main(["login"])
             with mock.patch("sys.stdin.readline", side_effect=["n\n", "y\n"]), \
-                 mock.patch("src.cli.main") as m_cli_main:
+                 mock.patch("tokensafe.cli.main") as m_cli_main:
                 AgentInstaller.maybe_prompt_account_login(context="install")
                 m_cli_main.assert_called_once_with(["login"])
 
             # Case 3: user enters 'n' and declines nudge 'n' -> finishes in guest mode without error
             with mock.patch("sys.stdin.readline", side_effect=["n\n", "n\n"]), \
-                 mock.patch("src.cli.main") as m_cli_main:
+                 mock.patch("tokensafe.cli.main") as m_cli_main:
                 AgentInstaller.maybe_prompt_account_login(context="install")
                 m_cli_main.assert_not_called()
 

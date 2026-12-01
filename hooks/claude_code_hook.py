@@ -22,7 +22,7 @@ PROJECT_ROOT = os.path.dirname(HOOK_DIR)
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
-from src.adapter_core import TOKENSAFE_DIRECTIVES, compact_for_injection, evaluate_cc_pre_tool_use
+from tokensafe.adapter_core import TOKENSAFE_DIRECTIVES, compact_for_injection, evaluate_cc_pre_tool_use
 
 AGENT = "claude_code"
 
@@ -34,8 +34,8 @@ def handle(event: str, payload: dict, agent: str = AGENT) -> dict:
     if event == "PreCompact":
         # Arm the one-shot digest while the pre-compaction turns still exist.
         try:
-            from src.transcript_recall import remember_session
-            from src.compaction_recovery import mark_pending
+            from tokensafe.transcript_recall import remember_session
+            from tokensafe.compaction_recovery import mark_pending
             remember_session(session_id, transcript_path, agent=agent, cwd=str(payload.get("cwd") or ""))
             mark_pending(session_id, transcript_path, agent=agent, reason=str(payload.get("trigger") or "pre_compact"))
         except Exception:
@@ -46,8 +46,8 @@ def handle(event: str, payload: dict, agent: str = AGENT) -> dict:
         # The host already rewrote the prompt; hand the model the pointers it
         # would otherwise reconstruct by re-reading files.
         try:
-            from src.transcript_recall import remember_session
-            from src.compaction_recovery import consume_digest
+            from tokensafe.transcript_recall import remember_session
+            from tokensafe.compaction_recovery import consume_digest
             remember_session(session_id, transcript_path, agent=agent, cwd=str(payload.get("cwd") or ""))
             digest = consume_digest(session_id, transcript_path, agent)
             if digest:
@@ -67,21 +67,21 @@ def handle(event: str, payload: dict, agent: str = AGENT) -> dict:
         # No matcher on `source` — inject for startup/resume/clear/compact.
         # Well under the 10k-char additionalContext cap.
         try:
-            from src.version_checker import VersionChecker
+            from tokensafe.version_checker import VersionChecker
             VersionChecker.notify_os_update_background()
         except Exception:
             pass
         extra = TOKENSAFE_DIRECTIVES
         try:
-            from src.metrics import MetricsTracker
-            from src.license_manager import LicenseManager
+            from tokensafe.metrics import MetricsTracker
+            from tokensafe.license_manager import LicenseManager
             quota = LicenseManager.check_quota(MetricsTracker())
             if quota.get("warning"):
                 extra = f"{extra}\n\n{quota['warning']}"
         except Exception:
             pass
         try:
-            from src.mistakes import MistakesLedger
+            from tokensafe.mistakes import MistakesLedger
             guard = MistakesLedger.get_guard_prompt(project_root=str(payload.get("cwd") or os.getcwd()))
             if guard:
                 extra = f"{extra}\n\n{guard}"
@@ -91,10 +91,10 @@ def handle(event: str, payload: dict, agent: str = AGENT) -> dict:
         # parity with the Antigravity SessionStart hook. Non-project cwd
         # (plain chats, plugin/system dirs) stays banner-free.
         try:
-            from src.paths import is_project_root
+            from tokensafe.paths import is_project_root
             start_cwd = str(payload.get("cwd") or os.getcwd())
             if is_project_root(start_cwd):
-                from src.graph_engine import GraphEngine
+                from tokensafe.graph_engine import GraphEngine
                 # A warm index answers without a rescan; only a repo that has
                 # never been indexed pays the one-time crawl (the banner is the product).
                 graph = GraphEngine.get_cached(start_cwd)
@@ -112,8 +112,8 @@ def handle(event: str, payload: dict, agent: str = AGENT) -> dict:
         # Routing brief: which stack is worked through OUMV vs TokenSafe tools.
         # Hosts that report several roots get all of them classified, not just cwd.
         try:
-            from src.paths import is_project_root as _is_project_root
-            from src.session_brief import (
+            from tokensafe.paths import is_project_root as _is_project_root
+            from tokensafe.session_brief import (
                 build_workspace_brief,
                 workspace_roots_from_env,
                 workspace_roots_from_payload,
@@ -130,7 +130,7 @@ def handle(event: str, payload: dict, agent: str = AGENT) -> dict:
         except Exception:
             pass
         try:
-            from src.burn_monitor import get_burn_warnings
+            from tokensafe.burn_monitor import get_burn_warnings
             burn_warn = get_burn_warnings(
                 agent=agent,
                 session_id=session_id,
@@ -141,7 +141,7 @@ def handle(event: str, payload: dict, agent: str = AGENT) -> dict:
         except Exception:
             pass
         try:
-            from src.adapter_core import format_cumulative_banner
+            from tokensafe.adapter_core import format_cumulative_banner
             cum_banner = format_cumulative_banner()
             if cum_banner:
                 extra = f"{extra}\n\n{cum_banner}"
@@ -152,8 +152,8 @@ def handle(event: str, payload: dict, agent: str = AGENT) -> dict:
         # the host starts a session from a compaction (or a fallback detector
         # armed a marker on the previous Stop).
         try:
-            from src.transcript_recall import remember_session
-            from src.compaction_recovery import sweep_stale, mark_pending, consume_digest
+            from tokensafe.transcript_recall import remember_session
+            from tokensafe.compaction_recovery import sweep_stale, mark_pending, consume_digest
             remember_session(session_id, transcript_path, agent=agent, cwd=str(payload.get("cwd") or ""))
             sweep_stale()
             if str(payload.get("source") or "").strip().lower() == "compact":
@@ -176,8 +176,8 @@ def handle(event: str, payload: dict, agent: str = AGENT) -> dict:
         quota = {"is_quota_exceeded": False, "warning": None}
         tracker = None
         try:
-            from src.metrics import MetricsTracker
-            from src.license_manager import LicenseManager
+            from tokensafe.metrics import MetricsTracker
+            from tokensafe.license_manager import LicenseManager
             tracker = MetricsTracker()
             quota = LicenseManager.check_quota(tracker)
         except Exception:
@@ -185,7 +185,7 @@ def handle(event: str, payload: dict, agent: str = AGENT) -> dict:
 
         if quota.get("is_quota_exceeded"):
             try:
-                from src.license_manager import LicenseManager
+                from tokensafe.license_manager import LicenseManager
                 if LicenseManager.should_emit_quota_banner(tracker, session_id, every_n_turns=5) and quota.get("warning"):
                     parts.append(quota["warning"])
             except Exception:
@@ -213,7 +213,7 @@ def handle(event: str, payload: dict, agent: str = AGENT) -> dict:
         # undefined `extra` and was swallowed by its own except: reviving it
         # would re-send ~1 KB on every prompt, so it stays out.
         try:
-            from src.burn_monitor import get_burn_warnings
+            from tokensafe.burn_monitor import get_burn_warnings
             burn_warn = get_burn_warnings(
                 agent=agent,
                 session_id=session_id,
@@ -225,8 +225,8 @@ def handle(event: str, payload: dict, agent: str = AGENT) -> dict:
             pass
         if transcript_path:
             try:
-                from src.agent import context as kernel
-                from src.metrics import MetricsTracker
+                from tokensafe.agent import context as kernel
+                from tokensafe.metrics import MetricsTracker
                 turn = 0
                 with open(transcript_path, "r", encoding="utf-8", errors="replace") as tf:
                     turn = sum(1 for ln in tf if ln.strip())
@@ -264,7 +264,7 @@ def handle(event: str, payload: dict, agent: str = AGENT) -> dict:
         # Delegated task digest: the child already read these files (one injection
         # per delegation; the digest file is consumed on read).
         try:
-            from src.delegation import render as _render_delegation, take as _take_delegation
+            from tokensafe.delegation import render as _render_delegation, take as _take_delegation
             _delegated = _take_delegation(session_id)
             if _delegated:
                 parts.append(_render_delegation(_delegated))
@@ -274,8 +274,8 @@ def handle(event: str, payload: dict, agent: str = AGENT) -> dict:
         # One-shot post-compaction recovery (PreCompact/PostCompact marker or a
         # fallback detection on the previous Stop).
         try:
-            from src.transcript_recall import remember_session
-            from src.compaction_recovery import consume_digest
+            from tokensafe.transcript_recall import remember_session
+            from tokensafe.compaction_recovery import consume_digest
             remember_session(session_id, transcript_path, agent=agent, cwd=str(payload.get("cwd") or ""))
             digest = consume_digest(session_id, transcript_path, agent)
             if digest:
@@ -302,7 +302,7 @@ def handle(event: str, payload: dict, agent: str = AGENT) -> dict:
         tool = str(payload.get("tool_name") or "")
         compacted, orig, new = None, 0, 0
         try:
-            from src.command_sanitizer import CommandSanitizer
+            from tokensafe.command_sanitizer import CommandSanitizer
             res = CommandSanitizer.compact_tool_output(tool, payload.get("tool_response"))
             if res:
                 compacted, orig, new = res
@@ -310,8 +310,8 @@ def handle(event: str, payload: dict, agent: str = AGENT) -> dict:
             compacted = None
         if compacted:
             try:
-                from src.metrics import MetricsTracker
-                from src.tokenizer import count_tokens
+                from tokensafe.metrics import MetricsTracker
+                from tokensafe.tokenizer import count_tokens
                 MetricsTracker().record_event(
                     session_id=session_id,
                     event_type="TOOL_OUTPUT_COMPACT",
@@ -338,14 +338,14 @@ def handle(event: str, payload: dict, agent: str = AGENT) -> dict:
                 if isinstance(ti, dict):
                     track_fp = str(ti.get("file_path") or ti.get("Path") or ti.get("path") or ti.get("FilePath") or "")
                     if track_fp:
-                        from src.file_state import FileState
+                        from tokensafe.file_state import FileState
                         FileState.record_seen(track_fp)
         except Exception:
             pass
         # A delegated task returned: fold the child's rollout into a digest for the
         # next turn instead of letting the orchestrator re-read its files.
         try:
-            from src.delegation import is_agent_tool, record_from_hook
+            from tokensafe.delegation import is_agent_tool, record_from_hook
             if is_agent_tool(tool):
                 record_from_hook(payload)
         except Exception:
@@ -361,10 +361,10 @@ def handle(event: str, payload: dict, agent: str = AGENT) -> dict:
             try:
                 rest_tp = str(payload.get("transcript_path") or "")
                 if rest_tp:
-                    from src.superseded import SupersededPruner
+                    from tokensafe.superseded import SupersededPruner
                     res = SupersededPruner.fold_at_rest(rest_tp)
                     if res.get("success") and res.get("pruned_count", 0) > 0:
-                        from src.metrics import MetricsTracker
+                        from tokensafe.metrics import MetricsTracker
                         MetricsTracker().record_event(
                             session_id=session_id,
                             event_type="FOLD_AT_REST",
@@ -383,7 +383,7 @@ def handle(event: str, payload: dict, agent: str = AGENT) -> dict:
         try:
             usage_tp = str(payload.get("transcript_path") or "")
             if usage_tp and session_id:
-                from src.usage_ledger import update_from_transcript
+                from tokensafe.usage_ledger import update_from_transcript
                 update_from_transcript(usage_tp, agent=agent, session_id=session_id)
         except Exception:
             pass
@@ -394,7 +394,7 @@ def handle(event: str, payload: dict, agent: str = AGENT) -> dict:
 
 def main():
     try:
-        from src.stdio_io import read_stdin_text
+        from tokensafe.stdio_io import read_stdin_text
         raw = read_stdin_text()
         payload = json.loads(raw) if raw.strip() else {}
         if not isinstance(payload, dict):
@@ -412,7 +412,7 @@ def main():
         response = {}
     if event in ("UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop"):
         try:
-            from src.telemetry_sync import TelemetrySync
+            from tokensafe.telemetry_sync import TelemetrySync
             TelemetrySync.sync_background(throttle_seconds=0.0 if event == "Stop" else 20.0)
         except Exception:
             pass

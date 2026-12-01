@@ -7,9 +7,9 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from src.bench import go_target, react_target
-from src.bench.driver import PRICES, Usage, resolve_api_key
-from src.bench.runner import render_markdown, summarize
+from tokensafe.bench import go_target, react_target
+from tokensafe.bench.driver import PRICES, Usage, resolve_api_key
+from tokensafe.bench.runner import render_markdown, summarize
 
 
 class TestUsageAccounting(unittest.TestCase):
@@ -120,7 +120,7 @@ class TestReportRendering(unittest.TestCase):
         self.assertIn("Reasoning / call", markdown)
 
     def test_reasoning_effort_and_max_tokens_land_in_request_body(self):
-        from src.bench.driver import DeepSeekClient
+        from tokensafe.bench.driver import DeepSeekClient
 
         with patch.dict(os.environ, {
             "DEEPSEEK_API_KEY": "test-key",
@@ -133,7 +133,7 @@ class TestReportRendering(unittest.TestCase):
         self.assertEqual(body["max_tokens"], 2048)
 
     def test_no_effort_knob_leaves_body_clean(self):
-        from src.bench.driver import DeepSeekClient
+        from tokensafe.bench.driver import DeepSeekClient
 
         with patch.dict(os.environ, {"DEEPSEEK_API_KEY": "test-key"}, clear=False):
             os.environ.pop("TOKENSAFE_BENCH_REASONING_EFFORT", None)
@@ -247,7 +247,7 @@ class TestGoTargetBreaks(unittest.TestCase):
     def test_build_arm_supplies_prompt_schemas_and_dispatcher_for_every_arm(self):
         """A schema the model sees must always be a tool the dispatcher can run — the
         first version shadowed the `registry` helper and only the tokensafe arm worked."""
-        from src.bench import go_target as g
+        from tokensafe.bench import go_target as g
         ws = g.GoWorkspace("product-create-status")
         try:
             for arm in ("baseline", "tokensafe", "oumv"):
@@ -263,7 +263,7 @@ class TestGoTargetBreaks(unittest.TestCase):
     def test_each_run_gets_its_own_mcp_session(self):
         """A constant clientInfo.name made run 2 inherit run 1's dedup/pointer state."""
         from pathlib import Path
-        from src.bench.tokensafe_mcp import _client_name
+        from tokensafe.bench.tokensafe_mcp import _client_name
         self.assertNotEqual(_client_name(Path("/tmp/run-a")), _client_name(Path("/tmp/run-b")))
         self.assertEqual(_client_name(Path("/tmp/run-a")), _client_name(Path("/tmp/run-a")))
         self.assertLessEqual(len(_client_name(Path("/tmp/run-a"))), 30)
@@ -302,7 +302,7 @@ class TestStepEvidence(unittest.TestCase):
             return {"role": "assistant", "content": "done"}, {"prompt_tokens": 1, "completion_tokens": 1}
 
     def test_arguments_and_error_codes_are_recorded_and_bounded(self):
-        from src.bench.driver import run_agent
+        from tokensafe.bench.driver import run_agent
 
         def boom(**kwargs):
             raise RuntimeError("nope")

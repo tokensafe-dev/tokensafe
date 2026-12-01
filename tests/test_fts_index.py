@@ -6,8 +6,8 @@ import unittest
 import os
 import shutil
 import tempfile
-from src.fts_index import CodeFTSIndex
-from src.scoped_search import ScopedSearch
+from tokensafe.fts_index import CodeFTSIndex
+from tokensafe.scoped_search import ScopedSearch
 
 
 class TestFTSIndex(unittest.TestCase):

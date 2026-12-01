@@ -4,10 +4,10 @@ import shutil
 import tempfile
 import unittest
 
-from src.format_parsers.lockfiles import LockfileReducer
-from src.format_parsers.docker_k8s import ContainerAndK8sReducer
-from src.format_parsers.json_log import JSONLogReducer
-from src.stash import retrieve_block
+from tokensafe.format_parsers.lockfiles import LockfileReducer
+from tokensafe.format_parsers.docker_k8s import ContainerAndK8sReducer
+from tokensafe.format_parsers.json_log import JSONLogReducer
+from tokensafe.stash import retrieve_block
 
 
 class TestFormatParsers(unittest.TestCase):

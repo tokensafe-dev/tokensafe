@@ -7,8 +7,8 @@ import time
 import unittest
 from unittest import mock
 
-from src import compaction_recovery as recovery
-from src import transcript_recall as recall
+from tokensafe import compaction_recovery as recovery
+from tokensafe import transcript_recall as recall
 
 
 def _write_jsonl(path, records):

@@ -1,6 +1,6 @@
 import unittest
 
-from src.json_repair import parse_tool_arguments, repair_json
+from tokensafe.json_repair import parse_tool_arguments, repair_json
 
 
 class TestJsonRepair(unittest.TestCase):
@@ -57,7 +57,7 @@ class TestJsonRepair(unittest.TestCase):
         self.assertIsNone(parse_tool_arguments("   "))
 
     def test_proxy_tool_call_translation_repairs_arguments(self):
-        from src.proxy import _translate_openai_payload_to_anthropic
+        from tokensafe.proxy import _translate_openai_payload_to_anthropic
 
         payload = {
             "model": "claude-test",
@@ -78,7 +78,7 @@ class TestJsonRepair(unittest.TestCase):
         self.assertEqual(tool_use[0]["input"], {"path": "/tmp"})
 
     def test_proxy_unrepairable_arguments_keep_empty_input(self):
-        from src.proxy import _translate_openai_payload_to_anthropic
+        from tokensafe.proxy import _translate_openai_payload_to_anthropic
 
         payload = {
             "model": "claude-test",

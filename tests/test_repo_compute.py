@@ -6,8 +6,8 @@ import tempfile
 import unittest
 from unittest import mock
 
-from src import repo_compute
-from src.mcp_server import _redact_result_secrets, handle_tool_call
+from tokensafe import repo_compute
+from tokensafe.mcp_server import _redact_result_secrets, handle_tool_call
 
 
 class TestRepoCompute(unittest.TestCase):
@@ -112,7 +112,7 @@ class TestImagePeek(unittest.TestCase):
         }
 
     def test_image_block_is_returned_with_metadata(self):
-        with mock.patch("src.image_downscale.ImageDownscaler.optimize", side_effect=self._optimize):
+        with mock.patch("tokensafe.image_downscale.ImageDownscaler.optimize", side_effect=self._optimize):
             result = handle_tool_call("smart_read_file", {"path": self.image, "include_image": True})
         self.assertNotIn("isError", result)
         types = [block.get("type") for block in result["content"]]
@@ -139,7 +139,7 @@ class TestImagePeek(unittest.TestCase):
         with open(big, "wb") as fh:
             fh.write(b"\x89PNG" + b"0" * (400 * 1024))
         with mock.patch(
-            "src.image_downscale.ImageDownscaler.optimize",
+            "tokensafe.image_downscale.ImageDownscaler.optimize",
             return_value={
                 "success": True,
                 "optimized_path": big,

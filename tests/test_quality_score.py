@@ -3,7 +3,7 @@
 import unittest
 from unittest.mock import MagicMock, patch
 
-from src.quality_score import ContextQualityScore
+from tokensafe.quality_score import ContextQualityScore
 
 
 class TestContextQualityScore(unittest.TestCase):
@@ -105,9 +105,9 @@ class TestContextQualityScore(unittest.TestCase):
         res = ContextQualityScore.calculate(budget=budget, audit=audit, conflicts=conflicts)
         self.assertIn("Conflicting / orphan tool hooks detected (-3 pts)", res["deductions"])
 
-    @patch("src.governor.ContextBudget.estimate")
-    @patch("src.environment_auditor.EnvironmentAuditor.audit")
-    @patch("src.competitors.CompetitorAuditor.audit")
+    @patch("tokensafe.governor.ContextBudget.estimate")
+    @patch("tokensafe.environment_auditor.EnvironmentAuditor.audit")
+    @patch("tokensafe.competitors.CompetitorAuditor.audit")
     def test_evaluate_integration(self, mock_comp_audit, mock_env_audit, mock_budget_est):
         mock_budget_est.return_value = {"used_pct": 15.0, "used_estimated": 30000, "window_tokens": 200000}
         mock_env_audit.return_value = {"total_static_tokens_per_turn": 2500, "bloated_servers": []}

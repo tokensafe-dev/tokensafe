@@ -34,7 +34,7 @@ BUDGET_NUDGE_REASON = (
 
 def main():
     try:
-        from src.stdio_io import read_stdin_text
+        from tokensafe.stdio_io import read_stdin_text
         raw_input = read_stdin_text()
         if not raw_input.strip():
             print(json.dumps({}))
@@ -53,12 +53,12 @@ def main():
     response = {}
 
     try:
-        from src.metrics import MetricsTracker
+        from tokensafe.metrics import MetricsTracker
         tracker = MetricsTracker()
 
         # 1. Turn-end / idle epilogue: cloud sync + idle retention prune.
         try:
-            from src.telemetry_sync import TelemetrySync
+            from tokensafe.telemetry_sync import TelemetrySync
             TelemetrySync.sync_background(throttle_seconds=0.0 if fully_idle else 15.0)
         except Exception:
             pass

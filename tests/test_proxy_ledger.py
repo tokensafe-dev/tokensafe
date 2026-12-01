@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
 
-from src.result_ledger import FOLD_MARKER
+from tokensafe.result_ledger import FOLD_MARKER
 
 
 class TestProxyLedgerIntegration(unittest.TestCase):
@@ -24,19 +24,19 @@ class TestProxyLedgerIntegration(unittest.TestCase):
                      "TOKENSAFE_TOOL_PRUNE_KEEP", "TOKENSAFE_TOOL_PRUNE_ALLOWLIST"):
             os.environ.pop(flag, None)
         self.addCleanup(os.environ.pop, "TOKENSAFE_TOOL_PRUNING", None)
-        self._state_patch = patch("src.tool_pruner._state_path",
+        self._state_patch = patch("tokensafe.tool_pruner._state_path",
                                   return_value=os.path.join(self._tmp, "state.json"))
         self._state_patch.start()
         self.addCleanup(self._state_patch.stop)
-        from src import metrics as metrics_mod
+        from tokensafe import metrics as metrics_mod
         metrics_mod._INITIALIZED_METRICS_DBS.clear()
         # Keep archives inside the tmp sandbox, never ~/.tokensafe
-        self._data_patch = patch("src.paths.resolve_data_dir", return_value=self._tmp)
+        self._data_patch = patch("tokensafe.paths.resolve_data_dir", return_value=self._tmp)
         self._data_patch.start()
         self.addCleanup(self._data_patch.stop)
 
     def _invoke(self, payload_obj):
-        from src.proxy import TokenSafeProxyHandler
+        from tokensafe.proxy import TokenSafeProxyHandler
         captured = []
         body = json.dumps(payload_obj).encode("utf-8")
 
@@ -161,7 +161,7 @@ class TestProxyLedgerIntegration(unittest.TestCase):
             captured.append(json.loads(req.data.decode("utf-8")))
             return _FakeRespWithMiss()
 
-        from src.proxy import TokenSafeProxyHandler
+        from tokensafe.proxy import TokenSafeProxyHandler
         handler = TokenSafeProxyHandler.__new__(TokenSafeProxyHandler)
         handler.headers = {"Content-Length": str(len(body)), "Authorization": "Bearer test-key"}
         handler.rfile = io.BytesIO(body)
@@ -175,7 +175,7 @@ class TestProxyLedgerIntegration(unittest.TestCase):
             "TOKENSAFE_TOOL_PRUNE_KEEP": "4",
         }), patch("urllib.request.urlopen", side_effect=fake_urlopen):
             handler.handle_chat_completions()
-        from src.metrics import MetricsTracker
+        from tokensafe.metrics import MetricsTracker
         summary = MetricsTracker().get_summary()
         self.assertEqual(summary["breakdown"].get("TOOL_PRUNE_MISS", {}).get("count", 0), 1)
 

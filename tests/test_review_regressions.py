@@ -10,9 +10,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from src.command_sanitizer import CommandSanitizer
-from src.installer import AgentInstaller
-from src.oumv_gateway import OUMVGateway
+from tokensafe.command_sanitizer import CommandSanitizer
+from tokensafe.installer import AgentInstaller
+from tokensafe.oumv_gateway import OUMVGateway
 
 
 class TestNoFakePassVerdict(unittest.TestCase):
