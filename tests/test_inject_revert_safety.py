@@ -501,7 +501,7 @@ class CliRevertOutputTest(InjectSafetyBase):
 
 class DotnetPinTest(unittest.TestCase):
     def test_pin_is_shared_and_matches_the_published_line(self):
-        self.assertEqual(BACKEND_DOTNET_VERSION, "0.9.0")
+        self.assertEqual(BACKEND_DOTNET_VERSION, "0.9.1")
         self.assertEqual(auto_inject._DOTNET_PACKAGE_VERSION, BACKEND_DOTNET_VERSION)
 
 
