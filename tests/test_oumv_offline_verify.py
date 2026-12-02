@@ -106,6 +106,18 @@ class OfflineVerifyTest(unittest.TestCase):
         result = self._verify("/api/definitely-not-here")
         self.assertEqual(result["status"], "UNKNOWN")
         self.assertIn("not proof of absence", result["hint"])
+        self.assertEqual(result["evidence"]["confidence"], "unknown")
+
+    def test_a_target_outside_the_workspace_is_refused_not_read(self):
+        outside = os.path.join(os.path.dirname(self.ws), "outside_target.py")
+        with open(outside, "w", encoding="utf-8") as handle:
+            handle.write("SECRET = 'outside'\n")
+        self.addCleanup(lambda: os.path.exists(outside) and os.remove(outside))
+        result = self._verify(outside)
+        self.assertEqual(result["status"], "FAILED")
+        self.assertFalse(result["checks"]["boundary"]["insideWorkspace"])
+        self.assertNotIn("syntax", result["checks"])
+        self.assertNotIn("currentVersion", result["checks"])
 
     def test_a_sandbox_request_is_reported_as_unavailable_offline(self):
         result = self._verify(self.app, sandbox={"mode": "rollback"})

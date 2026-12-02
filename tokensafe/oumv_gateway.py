@@ -1645,24 +1645,6 @@ class OUMVGateway:
                 content = f.read()
             current_version = "sha256:" + hashlib.sha256(content).hexdigest()
 
-        # OCC is the protocol's write contract, not an option: without a
-        # version an offline write silently overwrote whatever changed since
-        # the agent last looked. The current version is in the error, so the
-        # retry is one call.
-        if current_version is not None and not expected_version:
-            raise RuntimeError(
-                f"[OUMV VERSION_REQUIRED: -32602] expectedVersion is required to edit an existing file "
-                f"({path}); its current version is {current_version}. Re-read it if you have not "
-                "seen this version, then retry with expectedVersion."
-            )
-        if expected_version and current_version is None:
-            raise RuntimeError(
-                f"[OUMV CONFLICT: -32001] OCC version mismatch: expected {expected_version}, "
-                f"but {path} does not exist"
-            )
-        if expected_version and current_version and expected_version != current_version:
-            raise RuntimeError(f"[OUMV CONFLICT: -32001] OCC version mismatch: expected {expected_version}, current is {current_version}")
-
         # A symbol-scoped edit replaces that declaration only. Writing the
         # snippet as the whole file — which this path used to do — silently
         # truncated every other symbol in the target.
@@ -1700,6 +1682,28 @@ class OUMVGateway:
                 f"[OUMV SYNTAX_ERROR: -32002] Edit rejected by syntax guard "
                 f"({syntax_check.get('tool')}): {syntax_check.get('error')}"
             )
+
+        # Guard order (spec §3.1 rule 5, revision v1.21): policy -> boundary ->
+        # existence -> syntax -> expectedVersion -> OCC. The version checks run
+        # after the syntax pre-flight, so a stale version with a replacement
+        # that does not parse answers -32002 instead of claiming a conflict.
+        # OCC is the protocol's write contract, not an option: without a
+        # version an offline write silently overwrote whatever changed since
+        # the agent last looked. The current version is in the error, so the
+        # retry is one call.
+        if current_version is not None and not expected_version:
+            raise RuntimeError(
+                f"[OUMV VERSION_REQUIRED: -32011] expectedVersion is required to edit an existing file "
+                f"({path}); its current version is {current_version}. Re-read it if you have not "
+                "seen this version, then retry with expectedVersion."
+            )
+        if expected_version and current_version is None:
+            raise RuntimeError(
+                f"[OUMV CONFLICT: -32001] OCC version mismatch: expected {expected_version}, "
+                f"but {path} does not exist"
+            )
+        if expected_version and current_version and expected_version != current_version:
+            raise RuntimeError(f"[OUMV CONFLICT: -32001] OCC version mismatch: expected {expected_version}, current is {current_version}")
 
         # Automatic backup of previous content before overwriting
         from tokensafe.atomic_io import write_atomic
@@ -1822,7 +1826,10 @@ class OUMVGateway:
             if not isinstance(scope.get("checked"), list):
                 scope["checked"] = []
             checked = scope["checked"]
-            checked_entry = "in-memory dispatch against live runtime"
+            # The gateway reaches every server adapter over its HTTP RPC endpoint;
+            # calling that "in-memory dispatch" described the runtime's own routing,
+            # not what this call did.
+            checked_entry = "http-loopback dispatch against live runtime"
             if checked_entry not in checked:
                 checked.append(checked_entry)
             scope.setdefault("notExecuted", [
@@ -1858,6 +1865,31 @@ class OUMVGateway:
 
         abs_path = raw if os.path.isabs(raw) else os.path.join(ws, raw)
         if raw and os.path.isfile(abs_path):
+            # §12 boundary: verify is read-only, but reading a file outside the
+            # workspace still leaks it to the caller. Refuse instead of hashing
+            # and parsing whatever absolute path was passed.
+            real_ws = os.path.realpath(ws)
+            real_target = os.path.realpath(abs_path)
+            if real_target != real_ws and not real_target.startswith(real_ws + os.sep):
+                return {
+                    "status": "FAILED",
+                    "mode": "OFFLINE_STATIC_VERIFY",
+                    "target": raw,
+                    "action": action,
+                    "checks": {"boundary": {"path": raw, "insideWorkspace": False}},
+                    "scope": {
+                        "checked": ["workspace boundary"],
+                        "notExecuted": not_executed,
+                        "mode": "static",
+                    },
+                    "requiresRuntime": False,
+                    "evidence": {
+                        "provenance": "static",
+                        "sourceAdapter": "tokensafe-graph-engine",
+                        "confidence": "confirmed",
+                    },
+                    "hint": "verify reads only workspace files; pass a path inside the workspace.",
+                }
             resolved_file = True
             abs_path = os.path.abspath(abs_path)
             rel = os.path.relpath(abs_path, ws).replace(os.sep, "/")
@@ -1992,7 +2024,9 @@ class OUMVGateway:
             "evidence": {
                 "provenance": "static",
                 "sourceAdapter": "tokensafe-graph-engine",
-                "confidence": "confirmed",
+                # A target the static index does not contain proves nothing;
+                # "confirmed" there was a claim the data did not support.
+                "confidence": "unknown" if status == "UNKNOWN" else "confirmed",
             },
             "hint": hint,
         }
