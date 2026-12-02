@@ -246,10 +246,21 @@ def _flush_locked(cloud_url: Optional[str] = None, lic_key: Optional[str] = None
         acks: List[int] = []
         retry: List[Tuple[int, int]] = []
         drop: List[Tuple[int, int]] = []
+        by_error = {}
+        if isinstance(results, list):
+            for item in results:
+                if isinstance(item, dict) and isinstance(item.get("index"), int):
+                    by_error[item["index"]] = str(item.get("error") or "")
         for index, (entry_id, attempts, _payload) in enumerate(entries):
             if by_index.get(index, False):
                 acks.append(entry_id)
                 stats["acked"] += 1
+                continue
+            # A conflict is final: a newer signed entry already won, so
+            # retrying the stale payload can never succeed.
+            if by_error.get(index, "").startswith("conflict"):
+                drop.append((entry_id, attempts + 1))
+                stats["dropped"] += 1
             elif attempts + 1 >= MAX_ATTEMPTS:
                 drop.append((entry_id, attempts + 1))
                 stats["dropped"] += 1
@@ -306,5 +317,10 @@ def _run_flusher() -> None:
             return
         try:
             flush()
+        except Exception:
+            pass
+        try:
+            from tokensafe.team_cache import TeamCache
+            TeamCache.report_metrics()
         except Exception:
             pass

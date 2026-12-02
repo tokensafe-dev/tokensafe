@@ -326,6 +326,39 @@ class TestServer(PanelTestBase):
         removed = self.request(f"/api/projects/{created['id']}", method="DELETE")
         self.assertTrue(json.loads(removed.read().decode("utf-8"))["removed"])
 
+    def test_team_endpoint_returns_the_dashboard_shape(self):
+        response = self.request("/api/team")
+        self.assertEqual(response.status, 200)
+        payload = json.loads(response.read().decode("utf-8"))
+        # No team license in the test environment: the card must say why and
+        # still answer with the local view instead of failing the request.
+        self.assertIn("available", payload)
+        self.assertIsInstance(payload.get("local"), list)
+        if not payload["available"]:
+            self.assertTrue(payload.get("reason"))
+        self.assertEqual(self.status("/api/team", token=False), 403)
+
+
+class TestTeamDashboardData(unittest.TestCase):
+    def test_local_counters_are_exposed_in_the_team_payload(self):
+        from unittest import mock
+        from tokensafe.panel import data
+
+        data.invalidate("team")
+        snapshot = {"PROMPT": {"gets": 4, "hits": 3, "misses": 1, "bytes": 2048,
+                               "latency_ms_total": 80.0, "latency_ms_max": 30.0}}
+        with mock.patch("tokensafe.team_cache.TeamCache.team_dashboard",
+                        return_value={"available": False, "reason": "no license"}), \
+                mock.patch("tokensafe.team_cache.TeamCache.metrics_snapshot",
+                           return_value=snapshot):
+            payload = data.team_dashboard()
+        local = payload["local"][0]
+        self.assertEqual(local["cache_type"], "PROMPT")
+        self.assertAlmostEqual(local["hit_rate"], 0.75)
+        self.assertAlmostEqual(local["avg_latency_ms"], 20.0)
+        self.assertEqual(local["bytes"], 2048)
+        data.invalidate("team")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -256,6 +256,7 @@ kbd {
 
 .hero { grid-column: span 8; grid-row: span 2; display: flex; flex-direction: column; }
 .week { grid-column: span 4; }
+.team { grid-column: span 4; }
 .hero-number {
   margin: 2px 0 0; display: flex; align-items: baseline; gap: 10px;
   font-size: clamp(40px, 5.2vw, 64px); font-weight: 400; letter-spacing: -0.035em; line-height: 1;
