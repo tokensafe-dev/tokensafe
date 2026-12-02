@@ -417,6 +417,13 @@ class TeamCache:
         norm_type = cache_type.strip().upper()
         if norm_type not in cls.ALLOWED_CACHE_TYPES:
             return
+        # Team policy (audit §7.7): a repo may restrict which types it shares.
+        try:
+            from tokensafe.team_policy import TeamPolicy
+            if not TeamPolicy.is_sync_allowed(norm_type):
+                return
+        except Exception:
+            pass
 
         # Hard bounded payload (256 KiB of UTF-8, not 256k characters: the server
         # counts bytes and a non-ASCII value used to pass here and 413 there).

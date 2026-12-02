@@ -662,7 +662,13 @@ FULL_TOOLS = [   {   'annotations': {'readOnlyHint': True},
                        'TokenSafe folded.',
         'inputSchema': {   'properties': {   'hash': {   'description': '8-character hex hash from the fold marker '
                                                                         "(e.g. 'a1b2c3d4' or '#a1b2c3d4')",
-                                                         'type': 'string'}},
+                                                         'type': 'string'},
+                                         'offset': {'type': 'integer',
+                                                    'minimum': 0,
+                                                    'description': '0-based line offset for paging a large restore'},
+                                         'limit': {'type': 'integer',
+                                                   'minimum': 1,
+                                                   'description': 'maximum lines to return (omit for the rest of the block)'}},
                            'required': ['hash'],
                            'type': 'object'},
         'name': 'expand_ref'},
@@ -1295,6 +1301,12 @@ TOOLS = [{'name': 'smart_read_file',
                                  'lockfile_path': {'type': 'string'},
                                  'url': {'type': 'string'},
                                  'hash': {'type': 'string'},
+                                 'offset': {'type': 'integer',
+                                            'minimum': 0,
+                                            'description': 'expand: 0-based line offset for paging a large restore'},
+                                 'limit': {'type': 'integer',
+                                           'minimum': 1,
+                                           'description': 'expand: maximum lines to return (omit for the rest)'},
                                  'image_path': {'type': 'string'},
                                  'max_edge': {'type': 'integer'},
                                  'prompt': {'type': 'string'},
@@ -4710,13 +4722,36 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
         if not raw_hash:
             return _fallback_error("expand_ref", "missing required 'hash' argument")
         try:
-            from tokensafe.stash import retrieve_block
-            content = retrieve_block(str(raw_hash))
+            from tokensafe.stash import retrieve_block_page
+            try:
+                offset = max(0, int(args.get("offset") or 0))
+            except (TypeError, ValueError):
+                offset = 0
+            raw_limit = args.get("limit")
+            limit = None
+            if raw_limit is not None:
+                try:
+                    limit = max(1, int(raw_limit))
+                except (TypeError, ValueError):
+                    limit = None
+            content, total_lines, _total_chars = retrieve_block_page(
+                str(raw_hash), offset=offset, limit=limit)
             if content is None:
                 return {
                     "isError": True,
                     "content": [{"type": "text", "text": f"Error: Stashed reference '{raw_hash}' not found or expired (retention is 7 days)."}]
                 }
+            if offset or limit is not None:
+                start_line = offset + 1 if total_lines else 0
+                end_line = min(total_lines, offset + (total_lines - offset if limit is None else limit))
+                if content:
+                    content += (
+                        f"\n[TokenSafe: lines {start_line}-{end_line} of {total_lines}"
+                        + (f" — call expand_ref with offset={end_line} for the rest]"
+                           if end_line < total_lines else "]")
+                    )
+                else:
+                    content = f"[TokenSafe: offset {offset} is past the end ({total_lines} lines)]"
             return {"content": [{"type": "text", "text": content}]}
         except Exception as e:
             return _fallback_error("expand_ref", f"cannot retrieve stashed ref: {e}")

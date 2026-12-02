@@ -231,6 +231,18 @@ class MistakesLedger:
 
     @classmethod
     def _team_repo_fingerprint(cls, project_root: Optional[str] = None) -> str:
+        # Must match the team cache namespace: a cwd hash meant two clones of
+        # the same repository never saw each other's mistakes.
+        try:
+            from tokensafe.team_cache import TeamCache
+            root = os.path.abspath(project_root or os.getcwd())
+            cached = TeamCache._repo_scope_cache.get(root)
+            if cached is not None:
+                return cached
+            if root == os.path.abspath(os.getcwd()):
+                return TeamCache._repo_scope()
+        except Exception:
+            pass
         root = os.path.abspath(project_root or os.getcwd())
         return hashlib.sha256(root.encode("utf-8", "ignore")).hexdigest()[:16]
 
@@ -255,6 +267,15 @@ class MistakesLedger:
                 continue
             entry = dict(entry)
             entry["summary"] = summary
+            # Team trust policy (audit §7.7): require signed entries and/or a
+            # pinned signer when the repository asks for it.
+            try:
+                from tokensafe.team_policy import TeamPolicy
+                accepted, _reason = TeamPolicy.mistake_trust(entry, project_root)
+                if not accepted:
+                    continue
+            except Exception:
+                pass
             filtered.append(entry)
         return filtered
 
@@ -272,17 +293,20 @@ class MistakesLedger:
             parsed: List[Dict[str, Any]] = []
             for item in raw_entries:
                 val = item.get("value") or item.get("cached_value")
+                provenance = {k: item[k] for k in ("key_id", "author_email", "signature", "signed_at")
+                              if item.get(k)}
                 if isinstance(val, str):
                     try:
                         p_val = json.loads(val)
                         if isinstance(p_val, dict):
+                            p_val.update(provenance)
                             parsed.append(p_val)
                         else:
-                            parsed.append({"summary": str(val)[:120]})
+                            parsed.append(dict(provenance, summary=str(val)[:120]))
                     except Exception:
-                        parsed.append({"summary": str(val)[:120]})
+                        parsed.append(dict(provenance, summary=str(val)[:120]))
                 elif isinstance(val, dict):
-                    parsed.append(val)
+                    parsed.append(dict(val, **provenance))
 
             filtered = cls._filter_team_mistakes(parsed, project_root, now)
             with cls._team_mistakes_lock:

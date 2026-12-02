@@ -23,6 +23,7 @@ Key capabilities:
 import os
 import re
 import stat
+import hashlib
 import sys
 import difflib
 import shlex
@@ -1313,12 +1314,25 @@ def _execute_batch_edits_impl(
             # record the real line so the move is reported, never silent.
             if relocation:
                 relocated_hunks.append({"hunk": hunk_idx + 1, **relocation})
+            # The hunk -> lines map: where each hunk actually landed and how
+            # far it moved the rest of the file. A plain (unranged) hunk still
+            # reports its line: the target's position in the current text.
+            span = max(1, _count_lines(str(target)))
+            effective_start = None
             if s_val is not None:
                 effective_start = int(relocation["actual_line"]) if relocation else s_val - shift
-                span = max(1, _count_lines(str(target)))
+            elif relocation:
+                effective_start = int(relocation["actual_line"])
+            else:
+                found_at = current_text.find(str(target))
+                if found_at >= 0:
+                    effective_start = current_text.count("\n", 0, found_at) + 1
+            if effective_start is not None:
                 line_shifts.append({
+                    "hunk": hunk_idx + 1,
                     "start": effective_start,
                     "end": effective_start + span - 1,
+                    "lines": max(0, _count_lines(str(replacement))) if str(replacement) else 0,
                     "delta": _count_lines(new_text) - _count_lines(current_text),
                 })
 
@@ -1466,7 +1480,12 @@ def _execute_batch_edits_impl(
                     "noop_hunks": p_info.get("noop_hunks", 0),
                     "clamped_hunks": p_info.get("clamped_hunks", 0),
                     "is_create": not existed,
+                    # Post-write content hash: the next read/call can use it as
+                    # the version instead of guessing from mtime.
+                    "version": hashlib.sha256(p_info["new_content"].encode("utf-8")).hexdigest(),
                 }
+                if p_info.get("line_shifts"):
+                    written_info["line_shifts"] = p_info["line_shifts"]
                 if p_info.get("relocated"):
                     written_info["relocated"] = p_info["relocated"]
                 applied_files_info.append(written_info)
@@ -1487,8 +1506,11 @@ def _execute_batch_edits_impl(
                 "noop_hunks": p_info.get("noop_hunks", 0),
                 "clamped_hunks": p_info.get("clamped_hunks", 0),
                 "is_create": p_info["is_create"],
+                "version": hashlib.sha256(p_info["new_content"].encode("utf-8")).hexdigest(),
                 "dry_run": True
             }
+            if p_info.get("line_shifts"):
+                dry_info["line_shifts"] = p_info["line_shifts"]
             if p_info.get("relocated"):
                 dry_info["relocated"] = p_info["relocated"]
             applied_files_info.append(dry_info)
