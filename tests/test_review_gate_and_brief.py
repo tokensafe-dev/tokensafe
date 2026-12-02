@@ -1,0 +1,106 @@
+import json
+import os
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from tokensafe.review_brief import STICKY_COMMENT_MARKER, render_markdown, render_terminal
+from tokensafe.review_gate import evaluate_review, format_agent_loopback_message
+
+
+class _FakeHTTPResp:
+    def __init__(self, status: int, body: dict):
+        self.status = status
+        self._raw = json.dumps(body).encode("utf-8")
+
+    def read(self):
+        return self._raw
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
+
+
+def _init_repo(tmp: str) -> None:
+    subprocess.run(["git", "-C", tmp, "init", "-b", "main"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", tmp, "config", "user.email", "dev@tokensafe.test"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", tmp, "config", "user.name", "Test"], check=True, capture_output=True)
+    with open(os.path.join(tmp, "worker.py"), "w", encoding="utf-8") as fh:
+        fh.write("def run():\n    return 1\n")
+    subprocess.run(["git", "-C", tmp, "add", "."], check=True, capture_output=True)
+    subprocess.run(["git", "-C", tmp, "commit", "-m", "init"], check=True, capture_output=True)
+
+
+class TestReviewGateAndBrief(unittest.TestCase):
+    def test_license_required_blocks_eval(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _init_repo(tmp)
+            with patch("tokensafe.license_manager.LicenseManager.get_active_license", return_value=("solo", {})):
+                report = evaluate_review(tmp)
+                self.assertFalse(report.allowed)
+                self.assertIn("Team or Enterprise", report.access_error)
+
+    def test_security_guard_blocks_and_escalates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _init_repo(tmp)
+            # Dynamically construct test token pattern (>=24 chars after prefix) inside temp repo
+            fake_tok = "sk_" + "live_" + "a1b2c3d4e5f6g7h8i9j0k1l2m3n4"
+            with open(os.path.join(tmp, "worker.py"), "w", encoding="utf-8") as fh:
+                fh.write(f"def run():\n    return '{fake_tok}'\n")
+            with patch("tokensafe.license_manager.LicenseManager.get_active_license", return_value=("team", {})):
+                report = evaluate_review(tmp, run_critic=False)
+                self.assertTrue(report.allowed)
+                self.assertFalse(report.gate_passed)
+                self.assertEqual(report.tier, "tier_2")
+                self.assertTrue(any(f.severity == "blocker" for f in report.findings))
+                loop_msg = format_agent_loopback_message(report)
+                self.assertIn("worker.py", loop_msg)
+
+    def test_optional_cloud_gemini_critic_and_brief_render(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _init_repo(tmp)
+            with open(os.path.join(tmp, "worker.py"), "w", encoding="utf-8") as fh:
+                fh.write("def run():\n    return 2\n")
+
+            critic_payload = {
+                "success": True,
+                "distilled": json.dumps([
+                    {
+                        "file": "worker.py",
+                        "symbol": "run",
+                        "line": 2,
+                        "severity": "warning",
+                        "category": "edge_case",
+                        "fix_hint": "Document return value change.",
+                    }
+                ]),
+            }
+            with (
+                patch("tokensafe.license_manager.LicenseManager.get_active_license", return_value=("team", {})),
+                patch("tokensafe.license_manager.LicenseManager.get_active_license_key", return_value="TS2_FAKE_KEY"),
+                patch("urllib.request.urlopen", return_value=_FakeHTTPResp(200, critic_payload)) as mock_open,
+            ):
+                report = evaluate_review(tmp, run_critic=True, include_bundle=True)
+                self.assertTrue(report.allowed)
+                self.assertEqual(report.critic_status, "cloud_gemini_ok")
+                self.assertTrue(mock_open.called)
+                req_obj = mock_open.call_args[0][0]
+                sent = json.loads(req_obj.data.decode("utf-8"))
+                self.assertEqual(sent["mode"], "review")
+                self.assertIsNotNone(report.critic_bundle)
+
+                md = render_markdown(report)
+                self.assertIn(STICKY_COMMENT_MARKER, md)
+                self.assertIn("Blast Radius", md)
+                self.assertIn("Proof of Verification", md)
+                self.assertIn("Dry-Run ROI", md)
+
+                term = render_terminal(report)
+                self.assertIn("TokenSafe Review Gatekeeper", term)
+
+
+if __name__ == "__main__":
+    unittest.main()

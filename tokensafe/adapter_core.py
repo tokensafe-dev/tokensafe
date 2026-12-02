@@ -310,7 +310,55 @@ def guard_command(command: str, agent: str, session_id: str = "", cwd: str = "",
         if re.search(pat, text):
             blocked("INFINITE", "Command never terminates on its own (follow/streaming) — run it in the background or confirm intent", decision="ask")
             return result
+    pre_pr = guard_pre_pr_command(cmd, agent=agent, session_id=session_id, cwd=cwd)
+    if pre_pr is not None:
+        return pre_pr
     return result
+
+def guard_pre_pr_command(command: str, agent: str, session_id: str = "", cwd: str = "") -> Optional[Dict[str, Any]]:
+    """Pre-PR gatekeeper check on `git push` / `gh pr create` for Team/Enterprise tiers.
+    - In `dry_run` mode: never blocks; emits a non-blocking shadow risk advisory.
+    - In `enforce` mode: blocks with compact agent fix instructions when deterministic gate fails,
+      capped at `max_pre_review_loops` per diff hash to prevent infinite loops.
+    """
+    if not command or not re.search(r"\b(?:git(?:\s+-C\s+\S+)?\s+push|gh\s+pr\s+create)\b", command):
+        return None
+    try:
+        from tokensafe.review_policy import check_access, load_config, load_loop_state
+        from tokensafe.review_gate import evaluate_review, format_agent_loopback_message
+        if not check_access().get("allowed"):
+            return None
+        ws = os.path.abspath(cwd or os.getcwd())
+        cfg = load_config(ws)
+        prev_state = load_loop_state(ws)
+        report = evaluate_review(ws, run_critic=False, source=f"hook_{agent}")
+        if cfg.get("mode") == "dry_run":
+            return {
+                "decision": "allow",
+                "reason": (
+                    f"[TokenSafe Review Dry-Run] {report.tier.upper()} (score {report.assessment.score}/100, "
+                    f"gate={'PASS' if report.gate_passed else 'FAIL'}) — shadow mode, push allowed."
+                ),
+                "saved_tokens": 0,
+            }
+        if not report.gate_passed:
+            msg = format_agent_loopback_message(report)
+            same_diff = prev_state.get("diff_hash") == report.assessment.diff_hash
+            prior_loops = int(prev_state.get("loop_count") or 0) if same_diff else 0
+            if prior_loops >= report.max_loops:
+                return {
+                    "decision": "ask",
+                    "reason": f"{msg}\n(Auto-loop limit {report.max_loops} reached — confirm override if intentional.)",
+                    "saved_tokens": 0,
+                }
+            return {"decision": "deny", "reason": msg, "saved_tokens": 0}
+        return {
+            "decision": "allow",
+            "reason": f"[TokenSafe Review Gate] {report.tier.upper()} (score {report.assessment.score}/100) — gate passed.",
+            "saved_tokens": 0,
+        }
+    except Exception:
+        return None
 
 
 # Counterfactual for a blocked junk read. The read never ran, so the figure is

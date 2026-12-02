@@ -159,6 +159,23 @@ def _inject_facts(path: str) -> Dict[str, Any]:
     }
 
 
+def _review_facts(path: str) -> Dict[str, Any]:
+    try:
+        from tokensafe import review_policy
+        access = review_policy.check_access()
+        cfg = review_policy.load_config(path)
+        roi = review_policy.summarize_roi(path, limit=50)
+        return {
+            "allowed": bool(access.get("allowed")),
+            "tier": str(access.get("tier") or "guest"),
+            "mode": str(cfg.get("mode") or "dry_run"),
+            "auto_merge_tier0": bool(cfg.get("auto_merge_tier0", False)),
+            "critic_enabled": bool((cfg.get("semantic_critic") or {}).get("enabled", False)),
+            "roi": roi,
+        }
+    except Exception:
+        return {"allowed": False, "tier": "guest", "mode": "dry_run", "auto_merge_tier0": False, "roi": {}}
+
 def project_facts(path: str) -> Dict[str, Any]:
     """Cheap card facts: no handshakes, no subprocesses."""
     from tokensafe.retrofit import detect_project_stack_cached
@@ -183,6 +200,7 @@ def project_facts(path: str) -> Dict[str, Any]:
         "stack": trimmed,
         "inject": _inject_facts(path),
         "dev": jobs.dev_status(path),
+        "review": _review_facts(path),
         "dev_available": bool(frontend) and framework not in ("nextjs", "next"),
     }
 
@@ -228,6 +246,7 @@ def project_oumv(path: str) -> Dict[str, Any]:
         "policy": policy_refs(path),
         "inject": _inject_facts(path),
         "dev": jobs.dev_status(path),
+        "review": _review_facts(path),
         "dev_available": bool((stack or {}).get("frontend"))
         and str((((stack or {}).get("frontend") or {}).get("framework") or "")).lower() not in ("nextjs", "next"),
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
@@ -385,4 +404,14 @@ def run(path: str, action: str, params: Optional[Dict[str, Any]] = None) -> Dict
         return jobs.dev_stop(path)
     if action == "dev_prune":
         return prune_stale(path)
+    if action == "review_mode_set":
+        from tokensafe import review_policy
+        access = review_policy.check_access()
+        if not access.get("allowed"):
+            raise ValueError(str(access.get("reason") or "Team or Enterprise license required."))
+        mode = str(params.get("mode") or "dry_run")
+        auto_m = params.get("auto_merge_tier0")
+        cfg = review_policy.set_mode(path, mode, auto_merge_tier0=auto_m)
+        invalidate(path)
+        return {"ok": True, "mode": cfg["mode"], "auto_merge_tier0": cfg["auto_merge_tier0"]}
     raise ValueError(f"unknown action: {action}")

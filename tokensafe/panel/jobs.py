@@ -158,6 +158,18 @@ COMMANDS: Dict[str, Dict[str, Any]] = {
         "description": "Live frontend/backend runtime handshake",
         "argv": ["oumv", "status", "--workspace_dir", "{project}"],
     },
+    "review-gate": {
+        "label": "Review Gatekeeper",
+        "group": "project",
+        "description": "Risk Router + 1-screen Reviewer Brief",
+        "argv": ["review", "--project", "{project}"],
+    },
+    "review-status": {
+        "label": "Review ROI status",
+        "group": "project",
+        "description": "Dry-run / Enforce stats and hours saved",
+        "argv": ["review", "status", "--project", "{project}"],
+    },
     "inject-status": {
         "label": "Inject plan",
         "group": "project",

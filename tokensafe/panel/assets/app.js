@@ -504,6 +504,7 @@ function renderProjects() {
       p.inject && p.inject.wired,
       p.dev && p.dev.running,
       p.permissions,
+      p.review,
       p.pending,
       p.stack,
       doctor && doctor.doctor ? [doctor.doctor.ready_for_agent, doctor.doctor.runtimes] : null,
@@ -611,6 +612,10 @@ function projectCard(project) {
       </div>
       <div class="project-actions">
         <button class="btn tiny" data-action="details">Details</button>
+        <button class="btn tiny quiet" data-action="review">Review</button>
+        ${(project.review && project.review.allowed)
+          ? `<button class="btn tiny quiet" data-action="review-mode" title="Toggle Review Gatekeeper dry_run/enforce">${project.review.mode === "enforce" ? "Gate: Enforce" : "Gate: Dry-Run"}</button>`
+          : ""}
         <button class="btn tiny quiet" data-action="doctor">Doctor</button>
         ${wired
           ? `<button class="btn tiny quiet" data-action="revert">Revert</button>`
@@ -809,6 +814,7 @@ function resultMessage(action, result) {
   if (action === "dev_start") return result.running ? "Dev server started." : "Dev server did not start — check the log.";
   if (action === "dev_stop") return "Dev server stopped.";
   if (action === "dev_prune") return `Removed ${(result.removed || []).length} stale descriptor(s).`;
+  if (action === "review_mode_set") return `Review mode set to ${result.mode}.`;
   return "Done.";
 }
 
@@ -1197,7 +1203,11 @@ function bindEvents() {
     if (!project) return;
     const action = button.dataset.action;
     if (action === "details") openDrawer(project);
-    else if (action === "doctor") runCommand("oumv-doctor", project);
+    else if (action === "review") runCommand("review-gate", project);
+    else if (action === "review-mode") {
+      const cur = (project.review && project.review.mode) || "dry_run";
+      runAction(projectId, "review_mode_set", { mode: cur === "enforce" ? "dry_run" : "enforce" });
+    } else if (action === "doctor") runCommand("oumv-doctor", project);
     else if (action === "inject") runAction(projectId, "inject_apply");
     else if (action === "revert") runAction(projectId, "inject_revert");
     else if (action === "dev") {

@@ -1,0 +1,592 @@
+"""Pre-PR verification gate, token-minimal Critic Bundle, and optional Gemini critic.
+
+Deterministic checks run locally with zero LLM cost:
+  1. TokenSafeGuard security & hygiene scan on added diff lines
+  2. SecretRedactor leak scan
+  3. Syntax validation (python-ast / node --check via syntax_guard)
+  4. Optional test / OUMV verification
+
+Semantic critic is OPT-IN (``semantic_critic.enabled: true`` or ``--critic``):
+  - Sends a secret-redacted, DiffSlicer + oumv_brief bundle (~5-10x smaller than raw diffs)
+    to the TokenSafe Cloud ``/api/distill`` endpoint with ``mode="review"`` (reusing the
+    backend's Gemini pipeline) or BYOK Gemini when self-hosted.
+  - In IDE MCP mode, the Critic Bundle can also be returned directly to the calling agent
+    with zero external network calls.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional, Tuple
+
+from tokensafe.cloud_url import cloud_base_url
+from tokensafe.guard import TokenSafeGuard
+from tokensafe.license_manager import LicenseManager
+from tokensafe.oumv_brief import build_brief
+from tokensafe.review_policy import (
+    check_access,
+    load_config,
+    load_loop_state,
+    record_review_run,
+    save_loop_state,
+)
+from tokensafe.review_router import RiskAssessment, assess_risk
+from tokensafe.secret_redactor import SecretRedactor
+from tokensafe.syntax_guard import check_syntax
+from tokensafe.tokenizer import count_tokens
+
+_CRITIC_SYSTEM_PROMPT = (
+    "You are a senior code reviewer gatekeeper. Inspect ONLY the provided AST-sliced diff "
+    "and call-site brief. Ignore style nitpicks. Report at most 3 real bugs, broken invariants, "
+    "race conditions, missing edge-case guards, or architectural boundary violations.\n"
+    "Output strictly valid JSON array: "
+    '[{"file":"...","symbol":"...","line":1,"severity":"blocker|warning","category":"...","fix_hint":"..."}]. '
+    "If no real issues exist, output []."
+)
+
+
+@dataclass
+class ReviewFinding:
+    file: str
+    symbol: str
+    line: int
+    severity: str  # "blocker" | "warning"
+    category: str  # "security" | "secret" | "syntax" | "tests" | "semantic"
+    message: str
+    fix_hint: str
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "file": self.file,
+            "symbol": self.symbol,
+            "line": self.line,
+            "severity": self.severity,
+            "category": self.category,
+            "message": self.message,
+            "fix_hint": self.fix_hint,
+        }
+
+
+@dataclass
+class VerificationEvidence:
+    security_guard: str = "passed"
+    secret_scan: str = "passed"
+    syntax_check: str = "passed"
+    tests_check: str = "skipped"
+    contracts_unchanged: bool = True
+    details: List[str] = field(default_factory=list)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "security_guard": self.security_guard,
+            "secret_scan": self.secret_scan,
+            "syntax_check": self.syntax_check,
+            "tests_check": self.tests_check,
+            "contracts_unchanged": self.contracts_unchanged,
+            "details": self.details,
+        }
+
+
+@dataclass
+class ReviewReport:
+    allowed: bool
+    tier: str
+    mode: str
+    auto_merge_eligible: bool
+    gate_passed: bool
+    assessment: RiskAssessment
+    evidence: VerificationEvidence
+    findings: List[ReviewFinding]
+    critic_status: str
+    critic_bundle: Optional[Dict[str, Any]] = None
+    loop_count: int = 0
+    max_loops: int = 2
+    access_error: str = ""
+
+    def to_dict(self, include_bundle: bool = False) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {
+            "allowed": self.allowed,
+            "tier": self.tier,
+            "mode": self.mode,
+            "auto_merge_eligible": self.auto_merge_eligible,
+            "gate_passed": self.gate_passed,
+            "assessment": self.assessment.to_dict(),
+            "evidence": self.evidence.to_dict(),
+            "findings": [f.to_dict() for f in self.findings],
+            "critic_status": self.critic_status,
+            "loop_count": self.loop_count,
+            "max_loops": self.max_loops,
+        }
+        if self.access_error:
+            payload["access_error"] = self.access_error
+        if include_bundle and self.critic_bundle is not None:
+            payload["critic_bundle"] = self.critic_bundle
+        return payload
+
+
+def run_deterministic_gate(
+    workspace: str,
+    assessment: RiskAssessment,
+    *,
+    test_cmd: Optional[str] = None,
+) -> Tuple[VerificationEvidence, List[ReviewFinding]]:
+    """Run zero-LLM security, secret, syntax, and optional test checks."""
+    ws = os.path.abspath(workspace or ".")
+    evidence = VerificationEvidence(contracts_unchanged=(len(assessment.contract_changes) == 0))
+    findings: List[ReviewFinding] = []
+
+    syntax_ran = False
+    for cf in assessment.files:
+        if cf.ignored_asset:
+            continue
+
+        added_chunks = [txt for hunk in cf.hunks for _, txt in hunk.added_lines]
+        added_text = "\n".join(added_chunks)
+        first_line = cf.hunks[0].added_lines[0][0] if (cf.hunks and cf.hunks[0].added_lines) else 1
+        first_sym = (
+            cf.hunks[0].symbols[0]["name"]
+            if (cf.hunks and cf.hunks[0].symbols)
+            else os.path.basename(cf.path)
+        )
+
+        if added_text.strip():
+            guard_res = TokenSafeGuard.inspect_file_write(cf.path, added_text)
+            if guard_res.blocked:
+                evidence.security_guard = "failed"
+                findings.append(
+                    ReviewFinding(
+                        file=cf.path,
+                        symbol=first_sym,
+                        line=first_line,
+                        severity="blocker",
+                        category="security",
+                        message=str(guard_res.reason or f"Blocked by {guard_res.check_name}"),
+                        fix_hint=f"Resolve {guard_res.check_name or 'security guard'} violation in {cf.path}.",
+                    )
+                )
+
+            _, sec_count, sec_types = SecretRedactor.redact_text(added_text)
+            if sec_count > 0:
+                evidence.secret_scan = "failed"
+                findings.append(
+                    ReviewFinding(
+                        file=cf.path,
+                        symbol=first_sym,
+                        line=first_line,
+                        severity="blocker",
+                        category="secret",
+                        message=f"Detected {sec_count} potential secret(s): {', '.join(sec_types)}",
+                        fix_hint="Move credentials to environment variables; never commit secrets or fallback keys.",
+                    )
+                )
+
+        abs_path = os.path.join(ws, cf.path)
+        if os.path.isfile(abs_path) and not cf.is_doc:
+            try:
+                with open(abs_path, "r", encoding="utf-8", errors="replace") as fh:
+                    full_content = fh.read()
+                syn = check_syntax(abs_path, full_content)
+                if syn.get("status") == "passed":
+                    syntax_ran = True
+                elif syn.get("status") == "failed":
+                    evidence.syntax_check = "failed"
+                    findings.append(
+                        ReviewFinding(
+                            file=cf.path,
+                            symbol=first_sym,
+                            line=first_line,
+                            severity="blocker",
+                            category="syntax",
+                            message=f"Syntax check failed ({syn.get('tool')}): {syn.get('error')}",
+                            fix_hint=f"Fix syntax error in {cf.path}: {syn.get('error')}",
+                        )
+                    )
+            except OSError:
+                pass
+
+    if not syntax_ran and evidence.syntax_check == "passed":
+        evidence.syntax_check = "skipped"
+
+    if test_cmd:
+        try:
+            proc = subprocess.run(
+                test_cmd,
+                shell=True,
+                cwd=ws,
+                capture_output=True,
+                text=True,
+                timeout=90,
+                check=False,
+            )
+            if proc.returncode == 0:
+                evidence.tests_check = "passed"
+            else:
+                evidence.tests_check = "failed"
+                tail = "\n".join((proc.stderr or proc.stdout or "").splitlines()[-8:])
+                findings.append(
+                    ReviewFinding(
+                        file="(test suite)",
+                        symbol=test_cmd,
+                        line=1,
+                        severity="blocker",
+                        category="tests",
+                        message=f"Test command failed (exit {proc.returncode}): {tail[:240]}",
+                        fix_hint="Fix failing tests before pushing or opening PR.",
+                    )
+                )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            evidence.tests_check = "failed"
+            findings.append(
+                ReviewFinding(
+                    file="(test suite)",
+                    symbol=test_cmd,
+                    line=1,
+                    severity="blocker",
+                    category="tests",
+                    message=f"Test command failed/timed out: {exc}",
+                    fix_hint="Verify test suite completes within budget.",
+                )
+            )
+
+    return evidence, findings
+
+
+def build_critic_bundle(
+    workspace: str,
+    assessment: RiskAssessment,
+    *,
+    max_tokens: int = 4000,
+) -> Dict[str, Any]:
+    """Assemble a token-minimal semantic critic payload (DiffSlicer + oumv_brief)."""
+    ws = os.path.abspath(workspace or ".")
+    sections: List[str] = [
+        f"RISK_ROUTER: tier={assessment.tier} score={assessment.score} "
+        f"god_nodes={len(assessment.god_nodes_hit)} routes={len(assessment.routes_affected)} "
+        f"blast_radius_files={len(assessment.blast_radius_files)}",
+    ]
+    if assessment.reasons:
+        sections.append("REASONS: " + " | ".join(assessment.reasons[:4]))
+
+    brief_seen = set()
+    brief_blocks: List[str] = []
+    for hunk in assessment.hotspots[:3]:
+        if hunk.file in brief_seen:
+            continue
+        brief_seen.add(hunk.file)
+        sym_name = hunk.symbols[0]["name"] if hunk.symbols else None
+        try:
+            brief = build_brief(ws, hunk.file, symbol=sym_name)
+            call_sites = brief.get("callSites") or {}
+            brief_blocks.append(
+                json.dumps(
+                    {
+                        "file": hunk.file,
+                        "symbol": sym_name,
+                        "reasons": hunk.hotspot_reasons,
+                        "exports": (brief.get("exports") or [])[:10],
+                        "callers": (call_sites.get("edges") or [])[:8],
+                        "skeleton": str(brief.get("skeleton") or "")[:1200],
+                    },
+                    ensure_ascii=False,
+                )
+            )
+        except Exception:
+            continue
+
+    if brief_blocks:
+        sections.append("HOTSPOT_BRIEFS:\n" + "\n".join(brief_blocks))
+
+    diff_part = assessment.sliced_diff or ""
+    header_text = "\n\n".join(sections)
+    combined = f"{header_text}\n\nSLICED_DIFF:\n{diff_part}".strip()
+
+    # Enforce strict token cap by trimming diff tail if needed
+    cur_tokens = count_tokens(combined)
+    if cur_tokens > max_tokens and diff_part:
+        ratio = max(0.2, (max_tokens - count_tokens(header_text)) / max(1, count_tokens(diff_part)))
+        char_budget = max(400, int(len(diff_part) * ratio))
+        combined = f"{header_text}\n\nSLICED_DIFF (truncated to budget):\n{diff_part[:char_budget]}".strip()
+        cur_tokens = count_tokens(combined)
+
+    return {
+        "text": combined,
+        "tokens": cur_tokens,
+        "orig_diff_tokens": assessment.orig_diff_tokens,
+        "hotspot_files": sorted(brief_seen),
+    }
+
+
+def _parse_critic_findings(raw_text: str) -> List[ReviewFinding]:
+    text = (raw_text or "").strip()
+    if not text:
+        return []
+    m = re.search(r"\[.*\]", text, re.DOTALL)
+    if not m:
+        return []
+    try:
+        arr = json.loads(m.group(0))
+    except json.JSONDecodeError:
+        return []
+    if not isinstance(arr, list):
+        return []
+
+    parsed: List[ReviewFinding] = []
+    for item in arr[:3]:
+        if not isinstance(item, dict):
+            continue
+        sev = str(item.get("severity") or "warning").lower()
+        if sev not in ("blocker", "warning"):
+            sev = "warning"
+        parsed.append(
+            ReviewFinding(
+                file=str(item.get("file") or ""),
+                symbol=str(item.get("symbol") or ""),
+                line=int(item.get("line") or 1),
+                severity=sev,
+                category="semantic",
+                message=str(item.get("category") or "semantic_review"),
+                fix_hint=str(item.get("fix_hint") or ""),
+            )
+        )
+    return parsed
+
+
+def run_semantic_critic(
+    bundle_text: str,
+    *,
+    provider: str = "cloud",
+    timeout: float = 12.0,
+) -> Tuple[str, List[ReviewFinding]]:
+    """Invoke optional backend Gemini critic (/api/distill mode='review') or BYOK Gemini."""
+    scrubbed, _, _ = SecretRedactor.redact_text(bundle_text or "")
+    prompt_body = f"{_CRITIC_SYSTEM_PROMPT}\n\n{scrubbed}"
+
+    # 1. Preferred: TokenSafe backend (/api/distill mode='review' powered by Gemini)
+    if provider in ("cloud", "auto"):
+        lic_key = LicenseManager.get_active_license_key()
+        if lic_key:
+            endpoint = f"{cloud_base_url()}/api/distill"
+            payload = {"prompt": prompt_body, "mode": "review"}
+            req = urllib.request.Request(
+                endpoint,
+                data=json.dumps(payload).encode("utf-8"),
+                headers={
+                    "Authorization": f"Bearer {lic_key}",
+                    "Content-Type": "application/json",
+                    "User-Agent": "TokenSafe-ReviewGatekeeper/1.0",
+                },
+            )
+            try:
+                from tokensafe.ssl_context import shared_ssl_context
+
+                ssl_ctx = shared_ssl_context()
+                ctx_mgr = (
+                    urllib.request.urlopen(req, timeout=timeout, context=ssl_ctx)
+                    if ssl_ctx is not None
+                    else urllib.request.urlopen(req, timeout=timeout)
+                )
+                with ctx_mgr as resp:
+                    if resp.status == 200:
+                        data = json.loads(resp.read().decode("utf-8"))
+                        raw = str(data.get("distilled") or data.get("result") or "")
+                        return "cloud_gemini_ok", _parse_critic_findings(raw)
+            except Exception:
+                pass
+
+    # 2. Optional self-hosted BYOK Gemini fallback
+    gemini_key = (os.environ.get("GEMINI_API_KEY") or "").strip()
+    if gemini_key:
+        model = (os.environ.get("TOKENSAFE_REVIEW_GEMINI_MODEL") or "gemini-2.5-flash").strip()
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        body = {
+            "systemInstruction": {"parts": [{"text": _CRITIC_SYSTEM_PROMPT}]},
+            "contents": [{"parts": [{"text": scrubbed}]}],
+            "generationConfig": {"temperature": 0.0, "maxOutputTokens": 600},
+        }
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(body).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "x-goog-api-key": gemini_key,
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                if resp.status == 200:
+                    data = json.loads(resp.read().decode("utf-8"))
+                    cands = data.get("candidates") or []
+                    parts = (cands[0].get("content") or {}).get("parts") if cands else []
+                    raw = str(parts[0].get("text") or "") if parts else ""
+                    return "byok_gemini_ok", _parse_critic_findings(raw)
+        except Exception:
+            pass
+
+    return "unavailable", []
+
+
+def evaluate_review(
+    workspace: str,
+    *,
+    raw_diff: Optional[str] = None,
+    base: Optional[str] = None,
+    head: Optional[str] = None,
+    staged: bool = False,
+    run_critic: Optional[bool] = None,
+    include_bundle: bool = False,
+    test_cmd: Optional[str] = None,
+    source: str = "cli",
+    pr_number: Optional[int] = None,
+    record_telemetry: bool = True,
+) -> ReviewReport:
+    """Full Review Gatekeeper orchestration: access -> Risk Router -> Gate -> optional Critic."""
+    ws = os.path.abspath(workspace or ".")
+    access = check_access()
+    cfg = load_config(ws)
+
+    if not access.get("allowed"):
+        empty_risk = RiskAssessment(
+            tier="tier_2",
+            score=0,
+            diff_hash="",
+            base_ref=base or str(cfg.get("base_branch") or "main"),
+            head_ref=head or "HEAD",
+            reasons=[str(access.get("reason") or "Team/Enterprise license required.")],
+            escalated_by=["license_required"],
+            files=[],
+            hotspots=[],
+            god_nodes_hit=[],
+            routes_affected=[],
+            blast_radius_files=[],
+            contract_changes=[],
+            critical_paths_hit=[],
+            mechanical_summary={"tests": 0, "docs": 0, "assets": 0, "leaf_hunks": 0},
+            orig_diff_tokens=0,
+            sliced_diff="",
+            sliced_diff_tokens=0,
+        )
+        return ReviewReport(
+            allowed=False,
+            tier="tier_2",
+            mode=cfg["mode"],
+            auto_merge_eligible=False,
+            gate_passed=False,
+            assessment=empty_risk,
+            evidence=VerificationEvidence(),
+            findings=[],
+            critic_status="skipped",
+            access_error=str(access.get("reason") or ""),
+        )
+
+    assessment = assess_risk(ws, raw_diff=raw_diff, base=base, head=head, staged=staged, config=cfg)
+    evidence, findings = run_deterministic_gate(ws, assessment, test_cmd=test_cmd)
+
+    critic_cfg = cfg.get("semantic_critic") or {}
+    should_run_critic = bool(critic_cfg.get("enabled", False)) if run_critic is None else bool(run_critic)
+
+    bundle: Optional[Dict[str, Any]] = None
+    if should_run_critic or include_bundle:
+        bundle = build_critic_bundle(
+            ws,
+            assessment,
+            max_tokens=int(critic_cfg.get("max_bundle_tokens") or 4000),
+        )
+
+    critic_status = "disabled"
+    if should_run_critic and bundle and assessment.files:
+        critic_status, critic_findings = run_semantic_critic(
+            bundle["text"],
+            provider=str(critic_cfg.get("provider") or "cloud"),
+        )
+        findings.extend(critic_findings)
+
+    blockers = [f for f in findings if f.severity == "blocker"]
+    gate_passed = len(blockers) == 0
+
+    tier = assessment.tier
+    if not gate_passed and tier != "tier_2":
+        tier = "tier_2"
+        assessment.tier = "tier_2"
+        assessment.escalated_by.append("deterministic_gate_failed")
+
+    auto_merge_eligible = bool(
+        tier == "tier_0"
+        and gate_passed
+        and cfg["mode"] == "enforce"
+        and cfg["auto_merge_tier0"]
+    )
+
+    # Update loop state for IDE agent loopback
+    prev_state = load_loop_state(ws)
+    max_loops = int(cfg.get("max_pre_review_loops") or 2)
+    if prev_state.get("diff_hash") == assessment.diff_hash:
+        loop_count = int(prev_state.get("loop_count") or 0)
+    else:
+        loop_count = 0
+
+    if not gate_passed and cfg["mode"] == "enforce":
+        loop_count += 1
+
+    save_loop_state(
+        ws,
+        {
+            "diff_hash": assessment.diff_hash,
+            "tier": tier,
+            "mode": cfg["mode"],
+            "gate_passed": gate_passed,
+            "loop_count": loop_count,
+            "findings": [f.to_dict() for f in findings],
+        },
+    )
+
+    if record_telemetry:
+        record_review_run(
+            ws,
+            tier=tier,
+            score=assessment.score,
+            mode=cfg["mode"],
+            diff_hash=assessment.diff_hash,
+            gate_passed=gate_passed,
+            source=source,
+            orig_diff_tokens=assessment.orig_diff_tokens,
+            bundle_tokens=int((bundle or {}).get("tokens") or assessment.sliced_diff_tokens),
+            pr_number=pr_number,
+            hotspots_count=len(assessment.hotspots),
+        )
+
+    return ReviewReport(
+        allowed=True,
+        tier=tier,
+        mode=cfg["mode"],
+        auto_merge_eligible=auto_merge_eligible,
+        gate_passed=gate_passed,
+        assessment=assessment,
+        evidence=evidence,
+        findings=findings,
+        critic_status=critic_status,
+        critic_bundle=bundle if include_bundle else None,
+        loop_count=loop_count,
+        max_loops=max_loops,
+    )
+
+
+def format_agent_loopback_message(report: ReviewReport) -> str:
+    """Compact structured feedback returned to IDE coding agents on pre-PR block."""
+    lines = [
+        f"[TokenSafe Pre-Review Gate: {report.tier.upper()} | blockers={sum(1 for f in report.findings if f.severity == 'blocker')}]",
+        "Fix these issues before pushing or opening a PR:",
+    ]
+    for idx, f in enumerate(report.findings[:6], 1):
+        lines.append(f"{idx}. [{f.severity.upper()}] {f.file}:{f.line} ({f.symbol}) — {f.message}")
+        if f.fix_hint:
+            lines.append(f"   Fix: {f.fix_hint}")
+    if report.assessment.hotspots:
+        hs = ", ".join(f"{h.file}:L{h.new_start}" for h in report.assessment.hotspots[:3])
+        lines.append(f"Attention Hotspots: {hs}")
+    return "\n".join(lines)

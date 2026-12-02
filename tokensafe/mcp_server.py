@@ -1272,7 +1272,7 @@ TOOLS = [{'name': 'smart_read_file',
  {'name': 'run_helper',
   'annotations': {'readOnlyHint': False},
   'description': "Utilities: 'sanitize','guard','diff','deps','web','expand','image','compress','dict','bundle-probe',"
-                 "'compute' (restricted Python over repo files; inputs stay out of context).",
+                 "'compute','review' (Team Risk Router & pre-PR gate).",
   'inputSchema': {'type': 'object',
                   'properties': {'action': {'type': 'string',
                                             'enum': ['sanitize',
@@ -1285,7 +1285,8 @@ TOOLS = [{'name': 'smart_read_file',
                                                      'compress',
                                                      'dict',
                                                      'bundle-probe',
-                                                     'compute']},
+                                                     'compute',
+                                                     'review']},
                                  'command': {'type': 'string'},
                                  'code': {'type': 'string'},
                                  'program': {'type': 'string',
@@ -2985,6 +2986,7 @@ _HELPER_ACTIONS = {
     "compress": "compress_prompt",
     "dict": "dict_catalog",
     "bundle-probe": "bundle_probe",
+    "review": "review_gatekeeper",
 }
 
 
@@ -4820,6 +4822,31 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
             return {"content": [{"type": "text", "text": md_text}]}
         except Exception as e:
             return _fallback_error("bundle_probe", f"bundle probe failed: {e}")
+
+    elif name in ("review_gatekeeper", "review"):
+        ws = str(args.get("workspace_dir") or args.get("root") or _workspace_root() or os.getcwd())
+        try:
+            from tokensafe import review_brief, review_gate
+            run_critic = args.get("critic") if isinstance(args.get("critic"), bool) else None
+            include_bundle = bool(args.get("critic_bundle", True))
+            report = review_gate.evaluate_review(
+                ws,
+                base=args.get("base"),
+                head=args.get("head"),
+                staged=bool(args.get("staged", False)),
+                run_critic=run_critic,
+                include_bundle=include_bundle,
+                test_cmd=args.get("test_cmd"),
+                source="mcp",
+            )
+            fmt = str(args.get("format") or "json").lower()
+            if fmt == "markdown":
+                out_text = review_brief.render_markdown(report)
+            else:
+                out_text = json.dumps(report.to_dict(include_bundle=include_bundle), ensure_ascii=False, indent=2)
+            return {"content": [{"type": "text", "text": out_text}], "isError": (not report.allowed)}
+        except Exception as e:
+            return _fallback_error("review_gatekeeper", f"review gatekeeper failed: {e}")
 
     elif name == "query_dependency":
         pkg = str(args.get("package_name") or args.get("package") or "").strip()

@@ -468,6 +468,20 @@ def _handle(payload: dict) -> dict:
             _trigger_bg_sync()
             return {"decision": "deny", "reason": shell_verdict["reason"]}
 
+        try:
+            from tokensafe.adapter_core import guard_pre_pr_command
+            pre_pr = guard_pre_pr_command(cmd, agent="antigravity", session_id=conversation_id, cwd=hook_cwd)
+            if pre_pr is not None:
+                if pre_pr.get("decision") == "deny":
+                    _trigger_bg_sync()
+                    return {"decision": "deny", "reason": pre_pr["reason"]}
+                if pre_pr.get("decision") == "ask":
+                    return {"decision": "force_ask", "reason": pre_pr["reason"]}
+                if pre_pr.get("reason") and not response.get("reason"):
+                    response["reason"] = pre_pr["reason"]
+        except Exception:
+            pass
+
         # Anti-Stuck hybrid escalation check
         try:
             from tokensafe.mistakes import MistakesLedger

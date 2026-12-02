@@ -86,11 +86,11 @@ class LicenseManager:
     _QUOTA_TURN_COUNTERS: Dict[str, int] = {}
 
     TIERS = {
-        "guest": {"max_tokens_monthly": 50_000, "team_analytics": False},
-        "free": {"max_tokens_monthly": 500_000, "team_analytics": False},
-        "solo": {"max_tokens_monthly": None, "team_analytics": False},
-        "team": {"max_tokens_monthly": None, "team_analytics": True},
-        "enterprise": {"max_tokens_monthly": None, "team_analytics": True, "self_hosted": True}
+        "guest": {"max_tokens_monthly": 50_000, "team_analytics": False, "review_gatekeeper": False},
+        "free": {"max_tokens_monthly": 500_000, "team_analytics": False, "review_gatekeeper": False},
+        "solo": {"max_tokens_monthly": None, "team_analytics": False, "review_gatekeeper": False},
+        "team": {"max_tokens_monthly": None, "team_analytics": True, "review_gatekeeper": True},
+        "enterprise": {"max_tokens_monthly": None, "team_analytics": True, "self_hosted": True, "review_gatekeeper": True}
     }
 
     @classmethod

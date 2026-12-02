@@ -2691,9 +2691,123 @@ def main(argv: Optional[List[str]] = None):
         sys.exit(_panel.run(port=port_val, host=host_val, open_browser=open_browser,
                             project=project_val, verbose=verbose))
 
+    elif command in ("review", "gatekeeper"):
+        import json as _json
+        from tokensafe import review_brief, review_gate, review_github_app, review_policy
+
+        def _opt_val(flag: str, default: Optional[str] = None) -> Optional[str]:
+            for idx, a in enumerate(args):
+                if a == flag and idx + 1 < len(args):
+                    return args[idx + 1]
+                if a.startswith(flag + "="):
+                    return a.split("=", 1)[1]
+            return default
+
+        ws = os.path.abspath(_opt_val("--project") or os.getcwd())
+        sub = args[1] if len(args) > 1 and not args[1].startswith("-") else "run"
+
+        if sub in ("help", "--help") or "--help" in args or "-h" in args:
+            print(
+                "\n  tokensafe review [run|init|mode|status|github-app-serve|github-app-post]\n"
+                "  Options: [--project PATH] [--base REF] [--head REF] [--staged]\n"
+                "           [--json] [--markdown] [--critic] [--no-critic] [--critic-bundle] [--test-cmd CMD]\n"
+                "  Modes:   tokensafe review mode <dry_run|enforce> [--auto-merge-tier0 on|off]\n"
+                "  GitHub:  tokensafe review github-app-serve [--host 127.0.0.1] [--port 8080]\n"
+                "           tokensafe review github-app-post --repo owner/name --pr N\n"
+            )
+            return
+
+        if sub == "init":
+            access = review_policy.check_access()
+            if not access.get("allowed"):
+                print(f"\n\033[33m⚠ {access.get('reason')}\033[0m\n")
+                sys.exit(2)
+            mode_arg = _opt_val("--mode", "dry_run")
+            cfg_path, cfg = review_policy.ensure_repo_config(ws, mode=mode_arg)
+            print(f"\n\033[32m✔ Initialized Review Gatekeeper config at {cfg_path} (mode={cfg['mode']})\033[0m\n")
+            return
+
+        if sub == "mode":
+            access = review_policy.check_access()
+            if not access.get("allowed"):
+                print(f"\n\033[33m⚠ {access.get('reason')}\033[0m\n")
+                sys.exit(2)
+            target_mode = args[2] if len(args) > 2 else ""
+            auto_m_raw = _opt_val("--auto-merge-tier0")
+            auto_m = None if auto_m_raw is None else (auto_m_raw.lower() in ("1", "true", "yes", "on"))
+            try:
+                cfg = review_policy.set_mode(ws, target_mode, auto_merge_tier0=auto_m)
+                print(f"\n\033[32m✔ Review mode set to '{cfg['mode']}' (auto_merge_tier0={cfg['auto_merge_tier0']})\033[0m\n")
+            except ValueError as exc:
+                print(f"\n\033[31m✖ {exc}\033[0m\n")
+                sys.exit(1)
+            return
+
+        if sub == "status":
+            access = review_policy.check_access()
+            cfg = review_policy.load_config(ws)
+            roi = review_policy.summarize_roi(ws)
+            payload = {"access": access, "config": cfg, "roi": roi}
+            if "--json" in args:
+                print(_json.dumps(payload, indent=2, ensure_ascii=False))
+            else:
+                print(f"\nTokenSafe Review Gatekeeper Status ({ws})")
+                print(f"  License: {'allowed' if access.get('allowed') else 'locked'} (tier={access.get('tier')})")
+                print(f"  Mode:    {cfg['mode']} | auto_merge_tier0={cfg['auto_merge_tier0']} | critic={cfg['semantic_critic']['enabled']}")
+                print(f"  Runs:    {roi['total_runs']} | Tier0={roi['tiers']['tier_0']} ({roi['tier0_pct']}%) | Est. saved={roi['estimated_hours_saved']}h\n")
+            return
+
+        if sub == "github-app-serve":
+            host = _opt_val("--host", "127.0.0.1") or "127.0.0.1"
+            port = int(_opt_val("--port", "8080") or "8080")
+            review_github_app.serve_github_app(host=host, port=port)
+            return
+
+        if sub == "github-app-post":
+            repo_name = _opt_val("--repo", "") or ""
+            pr_num = int(_opt_val("--pr", "0") or "0")
+            if not repo_name or pr_num <= 0:
+                print("Usage: tokensafe review github-app-post --repo owner/name --pr N [--base main] [--head HEAD] [--critic]")
+                sys.exit(1)
+            run_critic = True if "--critic" in args else (False if "--no-critic" in args else None)
+            res = review_github_app.post_current_repo_pr(
+                ws, repo_full_name=repo_name, pr_number=pr_num,
+                base=_opt_val("--base"), head=_opt_val("--head"), run_critic=run_critic,
+            )
+            print(_json.dumps(res, indent=2, ensure_ascii=False))
+            return
+
+        run_critic = True if "--critic" in args else (False if "--no-critic" in args else None)
+        include_bundle = "--critic-bundle" in args
+        report = review_gate.evaluate_review(
+            ws,
+            base=_opt_val("--base"),
+            head=_opt_val("--head"),
+            staged="--staged" in args,
+            run_critic=run_critic,
+            include_bundle=include_bundle,
+            test_cmd=_opt_val("--test-cmd"),
+            source="cli",
+        )
+        if not report.allowed:
+            if "--json" in args:
+                print(_json.dumps(report.to_dict(), indent=2, ensure_ascii=False))
+            else:
+                print(review_brief.render_terminal(report))
+            sys.exit(2)
+        if "--json" in args:
+            print(_json.dumps(report.to_dict(include_bundle=include_bundle), indent=2, ensure_ascii=False))
+        elif "--markdown" in args:
+            print(review_brief.render_markdown(report))
+        else:
+            print(review_brief.render_terminal(report))
+        if report.mode == "enforce" and not report.gate_passed:
+            sys.exit(1)
+        return
+
     else:
         print(f"Unknown command: {command}")
-        print("Available commands: init, login, logout, stats, status, sync, panel, test, tests, expand-ref, consent, wrap, web, doctor, skills, providers, mcp, benchmark, proxy, graph, map, skeleton, guard, mistakes, vacuum, prune, digest, activate, license, markdown, install, uninstall, setup, update, check-update, reset. Run 'tokensafe help' for details.")
+        print("Available commands: init, login, logout, stats, status, sync, panel, review, test, tests, expand-ref, consent, wrap, web, doctor, skills, providers, mcp, benchmark, proxy, graph, map, skeleton, guard, mistakes, vacuum, prune, digest, activate, license, markdown, install, uninstall, setup, update, check-update, reset. Run 'tokensafe help' for details.")
         sys.exit(1)
 
 if __name__ == "__main__":

@@ -1,0 +1,154 @@
+"""1-Screen Reviewer Brief renderers (Terminal ANSI & GitHub PR Markdown)."""
+
+from __future__ import annotations
+
+from typing import List
+
+from tokensafe.review_gate import ReviewReport
+
+STICKY_COMMENT_MARKER = "<!-- tokensafe-review-brief -->"
+
+_TIER_TITLES = {
+    "tier_0": "TIER 0 — Auto-Merge Eligible",
+    "tier_1": "TIER 1 — Fast-Track Review",
+    "tier_2": "TIER 2 — Deep Human Review Required",
+}
+
+_EST_SAVED_MIN = {
+    "tier_0": 15,
+    "tier_1": 8,
+    "tier_2": 0,
+}
+
+
+def render_markdown(report: ReviewReport) -> str:
+    """Render a compact 1-screen GitHub PR brief with collapsible mechanical details."""
+    if not report.allowed:
+        return f"{STICKY_COMMENT_MARKER}\n### TokenSafe Review Gatekeeper\n> {report.access_error}\n"
+
+    a = report.assessment
+    ev = report.evidence
+    tier_title = _TIER_TITLES.get(report.tier, report.tier.upper())
+    mode_tag = " `[DRY-RUN SHADOW]`" if report.mode == "dry_run" else " `[ENFORCE]`"
+
+    lines: List[str] = [
+        STICKY_COMMENT_MARKER,
+        f"### {tier_title}{mode_tag}",
+        f"**Risk Score:** `{a.score}/100` · **Gate:** `{'PASS' if report.gate_passed else 'BLOCKED'}` · "
+        f"**Semantic Critic:** `{report.critic_status}`",
+        "",
+        "#### 1. Blast Radius & Architecture",
+        f"- **God Nodes hit:** {len(a.god_nodes_hit)}"
+        + (
+            " (" + ", ".join(f"`{g['file']}` ({g.get('dependents', 0)} deps)" for g in a.god_nodes_hit[:3]) + ")"
+            if a.god_nodes_hit
+            else ""
+        ),
+        f"- **Dependent files affected:** `{len(a.blast_radius_files)}`"
+        + (
+            " (" + ", ".join(f"`{p}`" for p in a.blast_radius_files[:4]) + ")"
+            if a.blast_radius_files
+            else ""
+        ),
+        f"- **API routes impacted:** {len(a.routes_affected)}"
+        + (
+            " (" + ", ".join(f"`{r.get('verb')} {r.get('route')}`" for r in a.routes_affected[:3]) + ")"
+            if a.routes_affected
+            else ""
+        ),
+    ]
+    if a.critical_paths_hit:
+        lines.append(f"- **Critical paths:** {', '.join(f'`{c}`' for c in a.critical_paths_hit[:4])}")
+
+    lines.extend([
+        "",
+        "#### 2. Proof of Verification",
+        f"| Check | Status |",
+        f"|---|---|",
+        f"| Security & Hygiene Guard | `{ev.security_guard}` |",
+        f"| Secret Leak Scan | `{ev.secret_scan}` |",
+        f"| Syntax Validation | `{ev.syntax_check}` |",
+        f"| Tests / Runtime | `{ev.tests_check}` |",
+        f"| Public Contracts Unchanged | `{'yes' if ev.contracts_unchanged else 'no (' + str(len(a.contract_changes)) + ' changed)'}` |",
+    ])
+
+    lines.extend(["", "#### 3. Attention Hotspots (Where Humans Should Look)"])
+    if a.hotspots:
+        for idx, h in enumerate(a.hotspots[:3], 1):
+            sym_str = ", ".join(s["name"] for s in h.symbols[:2]) or (h.header_context or f"L{h.new_start}")
+            reasons_str = "; ".join(h.hotspot_reasons[:3])
+            lines.append(f"{idx}. **`{h.file}`** `{sym_str}` (`L{h.new_start}`) — {reasons_str}")
+    else:
+        lines.append("- None — no architectural hubs, public contracts, or critical paths modified.")
+
+    if report.findings:
+        lines.extend(["", "#### Findings"])
+        for f in report.findings[:5]:
+            lines.append(f"- **`{f.severity.upper()}`** `{f.file}:{f.line}` (`{f.symbol}`): {f.message}")
+
+    mech = a.mechanical_summary
+    total_mech = sum(mech.values())
+    if total_mech > 0:
+        lines.extend([
+            "",
+            "<details>",
+            f"<summary>Collapsed mechanical changes ({total_mech} item(s): "
+            f"tests={mech.get('tests', 0)}, docs={mech.get('docs', 0)}, "
+            f"leaf={mech.get('leaf_hunks', 0)}, assets={mech.get('assets', 0)})</summary>",
+            "",
+            "Verified automatically with low blast radius and unchanged public contracts.",
+            "</details>",
+        ])
+
+    if report.mode == "dry_run":
+        est_min = _EST_SAVED_MIN.get(report.tier, 0) if report.gate_passed else 0
+        lines.extend([
+            "",
+            f"> **Dry-Run ROI:** In `enforce` mode this PR routes to **`{report.tier}`**"
+            + (f" (eligible for Tier 0 auto-merge, saving ~{est_min} min review)." if report.tier == "tier_0" and report.gate_passed else f" (est. {est_min} min saved)."),
+        ])
+
+    return "\n".join(lines) + "\n"
+
+
+def render_terminal(report: ReviewReport) -> str:
+    """Render a compact 1-screen terminal card for `tokensafe review`."""
+    if not report.allowed:
+        return f"\n\033[33m⚠ {report.access_error}\033[0m\n"
+
+    a = report.assessment
+    ev = report.evidence
+    tier_color = {"tier_0": "\033[32m", "tier_1": "\033[36m", "tier_2": "\033[31m"}.get(report.tier, "\033[37m")
+    reset = "\033[0m"
+    bold = "\033[1m"
+    tier_title = _TIER_TITLES.get(report.tier, report.tier.upper())
+    mode_label = "DRY-RUN" if report.mode == "dry_run" else "ENFORCE"
+
+    lines: List[str] = [
+        "",
+        f"{bold}TokenSafe Review Gatekeeper{reset} [{mode_label}]",
+        f"  Verdict: {tier_color}{bold}{tier_title}{reset} (score {a.score}/100 | gate={'PASS' if report.gate_passed else 'BLOCKED'})",
+        f"  Range:   {a.base_ref} -> {a.head_ref} (diff {a.orig_diff_tokens} -> {a.sliced_diff_tokens} tok, hash={a.diff_hash})",
+        "",
+        f"  {bold}Blast Radius:{reset} god_nodes={len(a.god_nodes_hit)}, dependents={len(a.blast_radius_files)}, routes={len(a.routes_affected)}, contracts_changed={len(a.contract_changes)}",
+        f"  {bold}Verification:{reset} security={ev.security_guard} | secrets={ev.secret_scan} | syntax={ev.syntax_check} | tests={ev.tests_check} | critic={report.critic_status}",
+    ]
+
+    if a.hotspots:
+        lines.append(f"\n  {bold}Attention Hotspots:{reset}")
+        for idx, h in enumerate(a.hotspots[:3], 1):
+            sym_str = ", ".join(s["name"] for s in h.symbols[:2]) or (h.header_context or f"L{h.new_start}")
+            lines.append(f"    {idx}. {h.file}:{h.new_start} ({sym_str}) — {'; '.join(h.hotspot_reasons[:2])}")
+
+    if report.findings:
+        lines.append(f"\n  {bold}Findings:{reset}")
+        for f in report.findings[:5]:
+            lines.append(f"    - [{f.severity.upper()}] {f.file}:{f.line} ({f.symbol}): {f.message}")
+
+    if report.mode == "dry_run":
+        est_min = _EST_SAVED_MIN.get(report.tier, 0) if report.gate_passed else 0
+        lines.append(
+            f"\n  \033[2mDry-run shadow mode: no blocks/merges applied. Est. review saved: ~{est_min} min.\033[0m"
+        )
+    lines.append("")
+    return "\n".join(lines)
