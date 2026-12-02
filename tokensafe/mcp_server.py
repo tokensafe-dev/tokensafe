@@ -293,6 +293,27 @@ def _workspace_root() -> Optional[str]:
     return get_active_workspace() or cwd or None
 
 
+def _recent_hook_workspace(exclude: str = "") -> str:
+    """Another repo whose hook wrote a TURN_START in the last 10 minutes.
+
+    One MCP server can be shared by several host windows; its cwd then belongs
+    to the first workspace while later calls come from another repo. A 0-match
+    search is the moment to retry against the hook-recorded workspace, but only
+    when a recent TURN_START proves that repo is live (a stale marker must never
+    redirect a search).
+    """
+    try:
+        from tokensafe.metrics import MetricsTracker
+        ws = MetricsTracker().get_recent_turn_start_root(
+            exclude_root=exclude, max_age_min=10.0
+        )
+        if ws and os.path.isdir(ws) and not is_plugin_or_system_dir(ws):
+            return ws
+    except Exception:
+        pass
+    return ""
+
+
 # Roots already nudged in this server process: one note per foreign repo, so a
 # 50-file migration outside the session root does not repeat it 50 times.
 _FOREIGN_ROOT_NOTIFIED: set = set()
@@ -582,7 +603,12 @@ FULL_TOOLS = [   {   'annotations': {'readOnlyHint': True},
                                                                 'type': 'integer'},
                                              'path': {   'description': 'Path to the directory (relative to workspace '
                                                                         "or absolute, e.g. '.', './src')",
-                                                         'type': 'string'}},
+                                                         'type': 'string'},
+                                             'root': {   'description': 'Workspace root for a relative path '
+                                                                        '(default: session root)',
+                                                         'type': 'string'},
+                                             'project_path': {   'description': 'Alias of root',
+                                                                  'type': 'string'}},
                            'required': ['path'],
                            'type': 'object'},
         'name': 'list_dir'},
@@ -1145,6 +1171,9 @@ TOOLS = [{'name': 'smart_read_file',
                                                      'recall_transcript', 'ingress_show', 'ingress_stats']},
                                  'model': {'type': 'string'},
                                  'transcript_path': {'type': 'string'},
+                                 'root': {'type': 'string',
+                                          'description': "turn: workspace root for the footer (default: MCP "
+                                                         "server root; pass it when the server cwd is another repo)"},
                                  'kind': {'type': 'string',
                                           'enum': ['decision', 'note', 'preference'],
                                           'description': 'remember: what kind of memory to store'},
@@ -4274,8 +4303,12 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
         return {"content": [{"type": "text", "text": dashboard.render_markdown()}]}
 
     elif name == "get_turn_savings":
-        # Compact footer source: three numbers, no dashboard payload.
-        turn = tracker.get_turn_summary(root=_workspace_root(), session_id=_mcp_session_id())
+        # Compact footer source: three numbers, no dashboard payload. An explicit
+        # root wins over the server cwd (multi-repo windows share one process);
+        # get_turn_summary falls back to the newest recent TURN_START and labels it.
+        explicit_root = str(args.get("root") or args.get("project_path") or "").strip()
+        turn_root = explicit_root or _workspace_root()
+        turn = tracker.get_turn_summary(root=turn_root, session_id=_mcp_session_id())
         return {"content": [{"type": "text", "text": json.dumps(turn, indent=2, ensure_ascii=False)}]}
 
     elif name == "get_import_neighborhood":
@@ -4417,7 +4450,12 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
 
     elif name == "list_dir":
         path = args.get("path") or args.get("directory") or ""
-        explicit_root = args.get("project_path") or args.get("root_dir")
+        # `root` is the same repo-scope argument every other file tool accepts;
+        # omitting it here made repo_map(view='tree', root=..., path=...) join a
+        # relative path to the server cwd instead of the requested repo.
+        explicit_root = (
+            args.get("root") or args.get("project_path") or args.get("root_dir")
+        )
         if not path and not explicit_root:
             return _fallback_error("list_dir", "missing required 'path' argument")
 
@@ -4597,6 +4635,46 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
             per_file=_safe_int(args.get("per_file"), 0, lo=0, hi=100),
             target_file=single_file
         )
+        # Wrong-root rescue: no explicit root and zero hits is exactly the
+        # signature of a shared MCP server whose cwd belongs to another repo.
+        # Retry once in the hook-recorded workspace (only if it had a TURN_START
+        # in the last 10 minutes) and label the switch; otherwise tell the caller
+        # how to pin the root. `path="."` / `root="."` mean "the session root",
+        # not a deliberate second repo, so they stay eligible for the rescue.
+        implicit_target = (
+            str(raw_path or "").strip() in ("", ".", "./")
+            and str(raw_cwd or "").strip() in ("", ".", "./")
+        )
+        if not res.get("total_matches") and implicit_target:
+            fallback = _recent_hook_workspace(target_path)
+            retried = None
+            if fallback:
+                retried = ScopedSearch.search(
+                    query=query,
+                    project_path=fallback,
+                    scope=scope,
+                    max_results=max_res,
+                    case_sensitive=c_sens,
+                    use_regex=u_regex,
+                    per_file=_safe_int(args.get("per_file"), 0, lo=0, hi=100),
+                    target_file=single_file
+                )
+            if retried is not None and retried.get("success", True) and retried.get("total_matches"):
+                retried["markdown"] = (
+                    f"_⚠️ No matches in `{os.path.basename(target_path) or target_path}` "
+                    f"(MCP server root); retried in the recent hook workspace "
+                    f"`{os.path.basename(fallback) or fallback}`._\n" + retried["markdown"]
+                )
+                res = retried
+                target_path = fallback
+            else:
+                tried = f"`{target_path}`"
+                if fallback:
+                    tried += f" or `{fallback}`"
+                res["markdown"] += (
+                    f"\n_No matches in {tried}. If you meant another repo, "
+                    f"pass root='/abs/repo'._"
+                )
         md_text = res["markdown"]
         if not res.get("success", True):
             return _fallback_error("scoped_search", md_text)

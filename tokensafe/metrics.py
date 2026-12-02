@@ -1259,6 +1259,43 @@ class MetricsTracker:
         except Exception:
             return ""
 
+    def get_recent_turn_start_root(self, exclude_root: str = "",
+                                   max_age_min: float = 10.0) -> str:
+        """Root of the newest TURN_START within the window ("" when none).
+
+        The MCP process cannot see the host's conversation id, so the newest
+        hook-recorded turn is the cross-process proof of which repo is live.
+        Used to retry a 0-match search against the right repo when the shared
+        server's cwd belongs to another workspace.
+        """
+        excluded = os.path.realpath(exclude_root) if exclude_root else ""
+        try:
+            cutoff = datetime.now() - timedelta(minutes=float(max_age_min))
+            with self._get_connection() as conn:
+                rows = conn.execute(
+                    "SELECT timestamp, details FROM events "
+                    "WHERE event_type = 'TURN_START' ORDER BY id DESC LIMIT 50"
+                ).fetchall()
+            for row in rows:
+                try:
+                    if datetime.fromisoformat(str(row["timestamp"])) < cutoff:
+                        break
+                except Exception:
+                    continue
+                try:
+                    details = json.loads(row["details"] or "{}")
+                except Exception:
+                    continue
+                event_root = str(details.get("root") or "")
+                if not event_root:
+                    continue
+                if excluded and os.path.realpath(event_root) == excluded:
+                    continue
+                return event_root
+        except Exception:
+            pass
+        return ""
+
     def get_turn_summary(self, root: Optional[str] = None, session_id: str = "") -> Dict[str, Any]:
         """Savings recorded since the last UserPromptSubmit marker.
 
@@ -1269,27 +1306,59 @@ class MetricsTracker:
         """
         wanted_root = os.path.realpath(root) if root else ""
         anchor = None
+        anchor_root = ""
+        root_fallback = False
+
+        def _root_matches(event_root: str) -> bool:
+            if not wanted_root or not event_root:
+                return False
+            real = os.path.realpath(event_root)
+            return (
+                real == wanted_root
+                or real.startswith(wanted_root + os.sep)
+                or wanted_root.startswith(real + os.sep)
+            )
+
         with self._get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute(
                 "SELECT id, session_id, timestamp, details FROM events "
                 "WHERE event_type = 'TURN_START' ORDER BY id DESC LIMIT 50"
             )
-            for row in cursor.fetchall():
+            rows = cursor.fetchall()
+            for row in rows:
                 details = self._event_row(row)["details"]
                 event_root = str(details.get("root") or "")
                 if wanted_root:
+                    if _root_matches(event_root):
+                        anchor = row
+                        anchor_root = event_root
+                        break
+                    continue
+                anchor = row
+                anchor_root = event_root
+                break
+            # The MCP server can be bound to a different cwd than the hook
+            # workspace (one Antigravity window per repo, a shared server). A
+            # footer must not report "unknown" when this session's TURN_START is
+            # right there under another root: fall back to the newest recent turn
+            # and label it, so the caller never sees a silently wrong scope.
+            if anchor is None and wanted_root:
+                for row in rows:
+                    details = self._event_row(row)["details"]
+                    event_root = str(details.get("root") or "")
                     if not event_root:
                         continue
-                    real = os.path.realpath(event_root)
-                    if not (
-                        real == wanted_root
-                        or real.startswith(wanted_root + os.sep)
-                        or wanted_root.startswith(real + os.sep)
-                    ):
+                    try:
+                        age = datetime.now() - datetime.fromisoformat(str(row["timestamp"]))
+                    except Exception:
                         continue
-                anchor = row
-                break
+                    if age > timedelta(minutes=30):
+                        continue
+                    anchor = row
+                    anchor_root = event_root
+                    root_fallback = True
+                    break
 
             turn_saved = 0
             turn_saved_estimated = 0
@@ -1326,6 +1395,18 @@ class MetricsTracker:
                     basis = "estimated"
 
         summary = self.get_summary()
+        if root_fallback:
+            note = (
+                f"no TURN_START matched root '{wanted_root}'; used the newest turn from "
+                f"'{anchor_root}' (root_fallback=true). Pass root='<workspace>' to pin the scope."
+            )
+        elif basis == "unknown":
+            note = (
+                "no TURN_START yet for this turn; n/a is correct for the turn fields. "
+                "Pass root='<workspace>' if the MCP server cwd is a different repo."
+            )
+        else:
+            note = "quote saved_tokens/steps/total_measured_tokens; n/a for the turn fields only when basis is unknown"
         return {
             "basis": basis,
             "saved_tokens": turn_saved,
@@ -1335,7 +1416,9 @@ class MetricsTracker:
             "total_measured_tokens": int(summary.get("total_saved_tokens_measured") or 0),
             "since": since,
             "root": wanted_root or None,
-            "note": "quote saved_tokens/steps/total_measured_tokens; n/a for the turn fields only when basis is unknown",
+            "turn_root": anchor_root or None,
+            "root_fallback": root_fallback,
+            "note": note,
         }
 
     def recalculate_sessions(self):

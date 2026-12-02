@@ -977,6 +977,21 @@ class ScopedSearch:
         lines = [
             f"### TokenSafe Scoped Search: '{query}' ({count_label} in {len(hit_files)} file{'s' if len(hit_files) != 1 else ''}, {target_label}, scope: {scope}{mode_suffix})"
         ]
+        # Put the coverage warning BEFORE the hits: a partial scan can miss the
+        # one file the agent needs, and the old tail-only note was easy to read
+        # past (the 2,500-file budget cut a large monorepo search in half).
+        if not path_is_file and (
+            timed_out or total_scanned_files >= max_scanned_files or not coverage_complete
+        ):
+            total_label = f"{total_files:,}" if total_files is not None else "unknown"
+            reason = stopped_reason or (
+                "file_budget" if total_scanned_files >= max_scanned_files
+                else "time_budget" if timed_out else "partial"
+            )
+            lines.append(
+                f"_⚠️ Partial scan: {total_scanned_files:,}/{total_label} files ({reason}). "
+                f"Re-run with a narrower `project_path` before concluding._"
+            )
         if not matches:
             where = f"file `{query_path}`" if path_is_file else f"{total_scanned_files} scanned files in `{root_dir}`"
             lines.append(f"_No matches found in {where}._")
