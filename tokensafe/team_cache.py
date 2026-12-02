@@ -12,6 +12,7 @@ import threading
 import urllib.request
 import urllib.error
 import urllib.parse
+import subprocess
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Optional, Dict, Any, Tuple, List, Sequence
 from tokensafe.license_manager import LicenseManager
@@ -85,13 +86,80 @@ class TeamCache:
     # global: a distilled prompt is useful across projects.
     REPO_SCOPED_TYPES = frozenset({"SKELETON", "ARCH_INDEX", "TEAM_MISTAKE"})
 
+    _repo_scope_cache: Dict[str, str] = {}
+
+    @classmethod
+    def _git(cls, *args: str) -> str:
+        try:
+            out = subprocess.run(
+                ["git", *args], capture_output=True, text=True, timeout=2.0, cwd=os.getcwd(),
+            )
+        except (OSError, subprocess.SubprocessError):
+            return ""
+        if out.returncode != 0:
+            return ""
+        return out.stdout.strip()
+
+    @staticmethod
+    def _normalize_remote(url: str) -> str:
+        """Normalises a git remote so every clone of a repo shares one namespace."""
+        url = (url or "").strip()
+        if not url:
+            return ""
+        # scp-like git@host:org/repo -> ssh://git@host/org/repo
+        if "://" not in url and ":" in url and not url.startswith("/"):
+            user_host, path = url.split(":", 1)
+            if "@" in user_host or "." in user_host.split("@")[-1]:
+                url = "ssh://%s/%s" % (user_host, path)
+        parsed = urllib.parse.urlsplit(url)
+        if not parsed.scheme:
+            return url.rstrip("/")
+        host = (parsed.hostname or "").lower()
+        path = parsed.path.rstrip("/")
+        if path.endswith(".git"):
+            path = path[:-4]
+        if parsed.port:
+            host = "%s:%d" % (host, parsed.port)
+        # Scheme is deliberately dropped: an ssh checkout and an https checkout
+        # of the same repository must land in the same namespace.
+        return "%s%s" % (host, path)
+
+    @classmethod
+    def _repo_identity(cls) -> str:
+        """Remote URL + default branch: the namespace is stable across machines.
+
+        A cwd hash made every clone and every second workstation a separate
+        namespace, so a team never shared skeletons for the same repository.
+        """
+        root = cls._git("rev-parse", "--show-toplevel")
+        if not root:
+            try:
+                root = os.path.realpath(os.getcwd())
+            except OSError:
+                return ""
+        remote = cls._normalize_remote(cls._git("config", "--get", "remote.origin.url"))
+        branch = cls._git("symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD")
+        if branch.startswith("origin/"):
+            branch = branch[len("origin/"):]
+        if not branch:
+            branch = cls._git("rev-parse", "--abbrev-ref", "HEAD")
+        if remote:
+            return "%s#%s" % (remote, branch or "HEAD")
+        # Local-only repository: the path is the only stable identity.
+        return "local:%s" % root
+
     @classmethod
     def _repo_scope(cls) -> str:
-        try:
-            root = os.path.realpath(os.getcwd())
-        except OSError:
-            return ""
-        return hashlib.sha256(root.encode("utf-8", "ignore")).hexdigest()[:16]
+        cwd = os.getcwd()
+        cached = cls._repo_scope_cache.get(cwd)
+        if cached is not None:
+            return cached
+        identity = cls._repo_identity()
+        scope = hashlib.sha256(identity.encode("utf-8", "ignore")).hexdigest()[:16] if identity else ""
+        if len(cls._repo_scope_cache) > 64:
+            cls._repo_scope_cache.clear()
+        cls._repo_scope_cache[cwd] = scope
+        return scope
 
     @classmethod
     def scoped_key(cls, cache_type: str, key_text: str) -> str:
@@ -270,6 +338,15 @@ class TeamCache:
                 "tokens_saved": max(0, int(tokens_saved or 0)),
                 "license_key": lic_key
             }
+            # Ed25519 provenance: the server verifies the signature against the
+            # public key this member registered, so a shared entry says who
+            # wrote it. Unsigned fallback keeps older clouds working.
+            try:
+                from tokensafe.team_signing import TeamSigning
+                payload.update(TeamSigning.sign_entry(
+                    cloud_url, lic_key, norm_type, h, safe_value, payload["tokens_saved"]))
+            except Exception:
+                pass
             endpoint = f"{cloud_url}/api/team/cache"
             req = urllib.request.Request(
                 endpoint,
