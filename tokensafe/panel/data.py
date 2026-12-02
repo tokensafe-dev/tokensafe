@@ -198,6 +198,20 @@ def _quality(tracker: Any) -> Dict[str, Any]:
     score["recommendation"] = budget.get("recommendation")
     score["measurement"] = budget.get("measurement")
     score["breakdown"] = budget.get("breakdown")
+    rules = audit.get("rules") or {}
+    score["environment"] = {
+        "total_static_tokens_per_turn": int(audit.get("total_static_tokens_per_turn", 0) or 0),
+        "mcp_tokens_per_turn": int(audit.get("mcp_tokens_per_turn", 0) or 0),
+        "skills_tokens_per_turn": int(audit.get("skills_tokens_per_turn", 0) or 0),
+        "total_tools": int(audit.get("total_tools", 0) or 0),
+        "total_active_servers": int(audit.get("total_active_servers", 0) or 0),
+        "total_skills": int(audit.get("total_skills", 0) or 0),
+        "bloated_servers": len(audit.get("bloated_servers") or []),
+        "ghost_tokens": int((audit.get("ghost_tokens") or {}).get("ghost_tokens_per_turn", 0) or 0),
+        "rules_files": int(rules.get("files", 0) or 0),
+        "rules_tokens": int(rules.get("total_tokens", 0) or 0),
+        "rules_issues": len(rules.get("violations") or []) + (1 if rules.get("budget_exceeded") else 0),
+    }
     return score
 
 
