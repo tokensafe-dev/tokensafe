@@ -91,6 +91,8 @@ class SigningIdentityTest(unittest.TestCase):
 
 class PutSignsPayloadTest(unittest.TestCase):
     def setUp(self):
+        from tokensafe import team_outbox
+
         self.home = tempfile.mkdtemp(prefix="ts_home_put_")
         self.addCleanup(shutil.rmtree, self.home, ignore_errors=True)
         self.env = mock.patch.dict(os.environ, {"TOKENSAFE_HOME": self.home}, clear=False)
@@ -98,10 +100,15 @@ class PutSignsPayloadTest(unittest.TestCase):
         self.addCleanup(self.env.stop)
         team_signing._registered.clear()
         team_signing._rotation_blocked.clear()
+        # The flush is driven synchronously below instead of by the shared
+        # background thread, so the assertion is deterministic.
+        team_outbox.disable_background()
+        self.addCleanup(team_outbox.enable_background)
 
     def test_put_includes_a_verifiable_signature(self):
+        from tokensafe import team_outbox
+
         captured = []
-        done = threading.Event()
 
         class FakeResponse:
             status = 200
@@ -126,7 +133,7 @@ class PutSignsPayloadTest(unittest.TestCase):
                 mock.patch.object(team_signing, "_register", new=lambda *a, **k: True), \
                 mock.patch("urllib.request.urlopen", new=fake_urlopen):
             TeamCache.put("TEAM_MISTAKE", "hash-put", "prefer pnpm over npm", tokens_saved=9)
-            self.assertTrue(done.wait(3.0), "put worker did not send a request")
+            team_outbox.flush()
 
         body = json.loads(captured[0].data.decode("utf-8"))
         self.assertIn("entries", body, "puts are flushed through the batch endpoint")
