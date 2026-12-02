@@ -311,10 +311,13 @@ function renderGrade(quality) {
   $("#ring-fill").style.strokeDashoffset = String(circumference * (1 - filled));
   $("#grade-letter").textContent = grade;
   $("#grade-label").textContent = quality.label || "Unknown";
-  $("#grade-headroom").textContent = quality.headroom_pct == null ? "—" : fmtPct(quality.headroom_pct);
+  const unknownHint = "awaiting data";
+  $("#grade-headroom").textContent = quality.headroom_pct == null ? unknownHint : fmtPct(quality.headroom_pct);
   $("#grade-tax").textContent = quality.static_tax_tokens ? "~" + fmtTokens(quality.static_tax_tokens) + "/turn" : "0";
-  $("#grade-score").textContent = hasScore ? `${score}/100` : "—";
-  $("#grade-note").textContent = quality.recommendation || quality.descriptor || "Waiting for a first measurement.";
+  $("#grade-score").textContent = hasScore ? `${score}/100` : unknownHint;
+  $("#grade-note").textContent = grade === "?"
+    ? "Static tax is measured from this environment. Headroom and grade appear after the host reports a prompt size for a session."
+    : (quality.recommendation || quality.descriptor || "Waiting for a first measurement.");
   const basis = quality.grade_basis || quality.measurement || "estimated";
   const tag = $("#grade-basis");
   tag.textContent = basis;
