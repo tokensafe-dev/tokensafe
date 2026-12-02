@@ -384,6 +384,9 @@ class TestAutoInject(unittest.TestCase):
         after = open(main_path, encoding="utf-8").read()
         self.assertIn("oumvgin.AutoMount(r)", after)
         self.assertIn("r.Run(port())", after)
+        # Mount must precede route registration: middleware is frozen at
+        # registration, so a later mount records no L4 traces.
+        self.assertLess(after.index("oumvgin.AutoMount(r)"), after.index('r.GET("/ping"'))
         # A dynamic port is not a fact: no PublicURL may be invented.
         self.assertNotIn("PublicURL", after)
 
