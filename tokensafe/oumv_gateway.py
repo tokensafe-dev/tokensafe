@@ -1578,7 +1578,9 @@ class OUMVGateway:
                 params["replacement"] = replacement
             if expected_version:
                 params["expectedVersion"] = expected_version
-            return cls._rpc_call(url, "oumv/applyEdit", params)
+            res = cls._rpc_call(url, "oumv/applyEdit", params)
+            cls._invalidate_graph_after_write(ws)
+            return res
         except RuntimeError as e:
             fallback_reason: Optional[str] = None
             if isinstance(e, OUMVRpcError) and e.transport == "refused":
@@ -1738,6 +1740,7 @@ class OUMVGateway:
         write_atomic(abs_path, new_content, mode=None if current_version is not None else 0o644)
 
         new_version = "sha256:" + hashlib.sha256(new_content.encode("utf-8")).hexdigest()
+        OUMVGateway._invalidate_graph_after_write(ws)
         try:
             OUMVGateway.prune_backups(ws)
         except Exception:
@@ -1770,6 +1773,17 @@ class OUMVGateway:
             result["mode"] = "RUNTIME_GONE_OFFLINE_FALLBACK"
             result["runtimeFallbackReason"] = fallback_reason
         return result
+
+    @staticmethod
+    def _invalidate_graph_after_write(ws: Optional[str]) -> None:
+        """A gateway write changed source: the warm graph must not serve symbols
+        from before the edit for the next 60 s. `apply_edits` already invalidates;
+        the `oumv mutate` path (live and offline) is the other writer."""
+        try:
+            from tokensafe.graph_engine import GraphEngine
+            GraphEngine.invalidate(ws or ".")
+        except Exception:
+            pass
 
     @classmethod
     def _enforce_write_policy(cls, ws: Optional[str], action: str, paths: List[Optional[str]] = ()) -> None:
