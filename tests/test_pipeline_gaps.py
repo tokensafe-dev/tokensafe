@@ -618,7 +618,11 @@ class TestGuardInspectCommandTiers(unittest.TestCase):
         import sqlite3
         conn = sqlite3.connect(os.path.join(self._tmp, "metrics.db"))
         try:
-            return conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+            # TOOL_CALL is the per-dispatch step counter (written for every MCP
+            # call, including guard_inspect); these tests assert on guard events.
+            return conn.execute(
+                "SELECT COUNT(*) FROM events WHERE event_type != 'TOOL_CALL'"
+            ).fetchone()[0]
         except sqlite3.OperationalError:
             return 0
         finally:

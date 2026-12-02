@@ -959,6 +959,9 @@ class AgentInstaller:
             bash_entry = {"matcher": "Bash", "hooks": [{"type": "command", "command": claude_cmd, "timeout": 10}]}
             write_entry = {"matcher": "Write", "hooks": [{"type": "command", "command": claude_cmd, "timeout": 10}]}
             read_entry = {"matcher": "Read", "hooks": [{"type": "command", "command": claude_cmd, "timeout": 10}]}
+            # Native search: without this matcher Claude's Grep/Glob never reach
+            # the hook, so strict MCP enforcement cannot redirect them.
+            search_entry = {"matcher": "Grep|Glob", "hooks": [{"type": "command", "command": claude_cmd, "timeout": 10}]}
             session_entry = {"hooks": [{"type": "command", "command": claude_cmd, "timeout": 10}]}
             post_bash_entry = {"matcher": "Bash", "hooks": [{"type": "command", "command": claude_cmd, "timeout": 10}]}
             # Stale-edit guard: PreToolUse asks on externally-changed targets;
@@ -978,7 +981,7 @@ class AgentInstaller:
             changed = any([
                 cls._sync_claude_event(hooks, "SessionStart", [session_entry], claude_cmd),
                 cls._sync_claude_event(hooks, "UserPromptSubmit", [prompt_entry], claude_cmd),
-                cls._sync_claude_event(hooks, "PreToolUse", [bash_entry, write_entry, read_entry, stale_edit_entry], claude_cmd),
+                cls._sync_claude_event(hooks, "PreToolUse", [bash_entry, write_entry, read_entry, stale_edit_entry, search_entry], claude_cmd),
                 cls._sync_claude_event(hooks, "PostToolUse", [post_bash_entry, post_track_entry], claude_cmd),
                 cls._sync_claude_event(hooks, "PreCompact", [precompact_entry], claude_cmd),
                 cls._sync_claude_event(hooks, "PostCompact", [postcompact_entry], claude_cmd),

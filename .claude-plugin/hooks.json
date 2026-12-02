@@ -63,6 +63,16 @@
             "timeout": 10
           }
         ]
+      },
+      {
+        "matcher": "Grep|Glob",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/bin/tokensafe-claude-hook\"",
+            "timeout": 10
+          }
+        ]
       }
     ],
     "PostToolUse": [

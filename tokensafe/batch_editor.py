@@ -1457,7 +1457,9 @@ def _execute_batch_edits_impl(
                 # Register the restore point before any byte of this file changes.
                 backups.append((abs_p, orig_bytes, p_info["new_content"].encode("utf-8")))
                 os.makedirs(os.path.dirname(abs_p), exist_ok=True)
-                _write_atomic(abs_p, p_info["new_content"], orig_mode)
+                # A created file must be readable by the project's tools: mkstemp's
+                # 0600 default left every new source file owner-only.
+                _write_atomic(abs_p, p_info["new_content"], orig_mode if orig_mode is not None else 0o644)
                 written_info = {
                     "path": p_info["rel_path"],
                     "hunks": p_info["hunk_count"],

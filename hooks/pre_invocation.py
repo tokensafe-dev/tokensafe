@@ -81,6 +81,7 @@ def _handle(payload: dict) -> dict:
         recent_events = tracker.get_last_events(conversation_id, (
             "HISTORY_FOLD",
             "GUARD_RAW_CODE_SEARCH",
+            "MCP_BYPASS",
             "PROTOCOL_REMINDER",
             "BUDGET_WARNING",
             "NOTIFICATION_TURN",
@@ -269,6 +270,19 @@ def _handle(payload: dict) -> dict:
                 )
             except Exception:
                 pass
+
+    # 4b. MCP bypass reminder: a raw read/search/edit slipped past the MCP
+    # tools in the previous step. One compact note per new bypass; the dedup
+    # event is written by protocol_reminder itself.
+    try:
+        from tokensafe.protocol_enforcement import protocol_reminder
+        mcp_note = protocol_reminder(tracker, conversation_id)
+        if mcp_note:
+            inject_steps.append({
+                "systemMessage": {"systemMessage": mcp_note, "metadata": {}}
+            })
+    except Exception:
+        pass
 
     # 5. Context Budget HUD warning
     try:

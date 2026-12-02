@@ -52,6 +52,20 @@ def main():
             args = tool_call.get("args") if isinstance(tool_call.get("args"), dict) else (
                 payload.get("tool_input") if isinstance(payload.get("tool_input"), dict) else {}
             )
+
+            # MCP protocol accounting: a successful TokenSafe MCP call proves the
+            # server is reachable, so strict PreToolUse enforcement may keep
+            # denying raw reads instead of degrading to advise.
+            try:
+                from tokensafe.protocol_enforcement import note_mcp_tool_used
+                note_mcp_tool_used(
+                    tool_name,
+                    session_id=str(payload.get("conversationId") or payload.get("session_id") or ""),
+                    agent="antigravity",
+                )
+            except Exception:
+                pass
+
             if tool_name in ("read_file", "view_file", "Read", "smart_read_file", "write_file",
                              "edit_file", "Write", "Edit", "MultiEdit", "replace_file_content",
                              "NotebookEdit"):

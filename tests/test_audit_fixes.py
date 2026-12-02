@@ -857,8 +857,10 @@ class TestProxyReplaceModeDedup(unittest.TestCase):
         self.assertNotIn("[TOCP Compressed Intent]", serialized)
         from tokensafe.metrics import MetricsTracker
         t = MetricsTracker()
-        s = t.get_summary()
-        self.assertEqual(s["total_events"], 0)
+        # TURN_START is a bookkeeping marker for the per-turn footer; the guard
+        # under test is that no PROMPT/TOCP event is recorded while the proxy
+        # owns compaction.
+        self.assertEqual(t.count_events("proxy_dedup_test", "PROMPT"), 0)
 
     def test_hook_compacts_again_when_heartbeat_stale(self):
         # Stale heartbeat (>120s) => hook resumes its own compaction

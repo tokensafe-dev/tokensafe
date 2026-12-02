@@ -42,6 +42,22 @@ def handle(event: str, payload: dict) -> dict:
     if event == "SessionStart":
         extra = TOKENSAFE_DIRECTIVES
         try:
+            from tokensafe.protocol_enforcement import (
+                consume_audit_note,
+                note_session_start,
+                session_mode_line,
+            )
+            _mode_cwd = str(payload.get("cwd") or "")
+            note_session_start(session_id, workspace=_mode_cwd, agent=AGENT)
+            mode_line = session_mode_line()
+            if mode_line:
+                extra = f"{extra}\n{mode_line}"
+            audit_note = consume_audit_note(_mode_cwd)
+            if audit_note:
+                extra = f"{extra}\n\n{audit_note}"
+        except Exception:
+            pass
+        try:
             from tokensafe.version_checker import VersionChecker
             VersionChecker.notify_os_update_background()
         except Exception:
@@ -61,16 +77,17 @@ def handle(event: str, payload: dict) -> dict:
                 extra = f"{extra}\n\n{guard}"
         except Exception:
             pass
-        # Routing brief: every open folder is classified, not only cwd.
+        # Routing brief: every open folder is classified, not only cwd. A folder
+        # of repos is classified per child; only plugin/system dirs are skipped.
         try:
-            from tokensafe.paths import is_project_root as _is_project_root
+            from tokensafe.paths import is_plugin_or_system_dir
             from tokensafe.session_brief import (
                 build_workspace_brief,
                 workspace_roots_from_env,
                 workspace_roots_from_payload,
             )
             kimi_cwd = str(payload.get("cwd") or os.getcwd())
-            if _is_project_root(kimi_cwd):
+            if not is_plugin_or_system_dir(kimi_cwd):
                 routing = build_workspace_brief(
                     kimi_cwd,
                     include_live=True,
@@ -177,6 +194,18 @@ def handle(event: str, payload: dict) -> dict:
         except Exception:
             pass
 
+        # MCP bypass reminder: one compact note per new bypass since the last prompt.
+        try:
+            from tokensafe.protocol_enforcement import protocol_reminder
+            if tracker is None:
+                from tokensafe.metrics import MetricsTracker
+                tracker = MetricsTracker()
+            mcp_note = protocol_reminder(tracker, session_id)
+            if mcp_note:
+                parts.append(mcp_note)
+        except Exception:
+            pass
+
         if parts:
             return {
                 "hookSpecificOutput": {
@@ -191,6 +220,11 @@ def handle(event: str, payload: dict) -> dict:
 
     if event == "PostToolUse":
         tool = str(payload.get("tool_name") or "")
+        try:
+            from tokensafe.protocol_enforcement import note_mcp_tool_used
+            note_mcp_tool_used(tool, session_id=session_id, agent=AGENT)
+        except Exception:
+            pass
         compacted, orig, new = None, 0, 0
         try:
             from tokensafe.command_sanitizer import CommandSanitizer

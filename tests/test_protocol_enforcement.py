@@ -1,0 +1,418 @@
+"""Protocol enforcement tests: mode precedence, strict verdicts, markers, audit."""
+import io
+import json
+import os
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, PROJECT_ROOT)
+
+from tokensafe import metrics as metrics_mod
+from tokensafe.metrics import MetricsTracker
+from tokensafe import protocol_enforcement as pe
+
+
+def _fresh_env(tmp: str):
+    os.environ["TOKENSAFE_DATA_DIR"] = tmp
+    os.environ["TOKENSAFE_DB_PATH"] = os.path.join(tmp, "metrics.db")
+    os.environ["TOKENSAFE_TELEMETRY_DISABLED"] = "1"
+    os.environ.pop("TOKENSAFE_MCP_ENFORCEMENT", None)
+    metrics_mod._INITIALIZED_METRICS_DBS.clear()
+
+
+def _big_py(tmp: str, name: str = "big.py", lines: int = 300) -> str:
+    path = os.path.join(tmp, name)
+    with open(path, "w", encoding="utf-8") as f:
+        for i in range(lines):
+            f.write(f"def fn_{i}():\n    return {i}\n")
+    return path
+
+
+def _small_py(tmp: str) -> str:
+    path = os.path.join(tmp, "small.py")
+    with open(path, "w", encoding="utf-8") as f:
+        for i in range(10):
+            f.write(f"def fn_{i}():\n    return {i}\n")
+    return path
+
+
+def _count(session_id: str, event_type: str) -> int:
+    return MetricsTracker().count_events(session_id, event_type)
+
+
+class _EnvTest(unittest.TestCase):
+    """Restores the ambient env so a deleted temp data dir never leaks into
+    the next test module (the loop detector resolves STATE_FILE at import)."""
+
+    _KEYS = ("TOKENSAFE_DATA_DIR", "TOKENSAFE_DB_PATH",
+             "TOKENSAFE_TELEMETRY_DISABLED", "TOKENSAFE_MCP_ENFORCEMENT")
+
+    def setUp(self):
+        self._env_prev = {key: os.environ.get(key) for key in self._KEYS}
+
+    def tearDown(self):
+        for key, value in self._env_prev.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+        metrics_mod._INITIALIZED_METRICS_DBS.clear()
+
+
+class TestToolNormalization(_EnvTest):
+    def test_host_qualified_names(self):
+        cases = {
+            "mcp__tokensafe__smart_read_file": "smart_read_file",
+            "mcp_tokensafe_smart_read_file": "smart_read_file",
+            "tokensafe:scoped_search": "scoped_search",
+            "mcp_tokensafe_tokensafe_oumv": "oumv",
+            "mcp__tokensafe__apply_edits": "apply_edits",
+            "smart_read_file": "smart_read_file",
+            "scoped_search": "scoped_search",
+            "oumv_observe": "oumv_observe",
+        }
+        for raw, expected in cases.items():
+            self.assertEqual(pe.normalize_mcp_tool(raw), expected, raw)
+            self.assertTrue(pe.is_tokensafe_mcp_tool(raw), raw)
+
+    def test_host_native_tools_are_not_mcp(self):
+        for raw in ("read_file", "grep_search", "list_dir", "Bash", "Grep", ""):
+            self.assertEqual(pe.normalize_mcp_tool(raw), "", raw)
+            self.assertFalse(pe.is_tokensafe_mcp_tool(raw), raw)
+
+
+class TestModePrecedence(_EnvTest):
+    def test_default_is_advise(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _fresh_env(tmp)
+            self.assertEqual(pe.enforcement_mode(), pe.MODE_ADVISE)
+
+    def test_config_file_sets_deny_and_env_wins(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _fresh_env(tmp)
+            with open(os.path.join(tmp, "config.json"), "w", encoding="utf-8") as f:
+                json.dump({"mcp_enforcement": {"mode": "deny"}}, f)
+            self.assertEqual(pe.enforcement_mode(), pe.MODE_DENY)
+            os.environ["TOKENSAFE_MCP_ENFORCEMENT"] = "off"
+            self.assertEqual(pe.enforcement_mode(), pe.MODE_OFF)
+            os.environ.pop("TOKENSAFE_MCP_ENFORCEMENT", None)
+
+    def test_config_string_form(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _fresh_env(tmp)
+            with open(os.path.join(tmp, "config.json"), "w", encoding="utf-8") as f:
+                json.dump({"mcp_enforcement": "off"}, f)
+            self.assertEqual(pe.enforcement_mode(), pe.MODE_OFF)
+
+
+class TestStrictVerdicts(_EnvTest):
+    def test_big_unbounded_read_denied(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _fresh_env(tmp)
+            ws = os.path.join(tmp, "ws")
+            os.makedirs(ws)
+            big = _big_py(ws)
+            os.environ["TOKENSAFE_MCP_ENFORCEMENT"] = "deny"
+            verdict = pe.read_verdict({"Path": big}, cwd=ws, workspace=ws,
+                                      session_id="s1", tool="read_file")
+            self.assertEqual(verdict["decision"], "deny")
+            self.assertIn("smart_read_file", verdict["reason"])
+            self.assertGreater(verdict["saved_tokens"], 0)
+            self.assertEqual(_count("s1", "MCP_BYPASS"), 1)
+            details = MetricsTracker().get_last_event("s1", "MCP_BYPASS")["details"]
+            self.assertEqual(details.get("action"), "deny")
+            self.assertEqual(details.get("kind"), "read")
+
+    def test_bounded_small_noncode_and_outside_workspace_allowed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _fresh_env(tmp)
+            ws = os.path.join(tmp, "ws")
+            other = os.path.join(tmp, "other")
+            os.makedirs(ws)
+            os.makedirs(other)
+            big = _big_py(ws)
+            small = _small_py(ws)
+            outside = _big_py(other)
+            md = os.path.join(ws, "doc.md")
+            with open(md, "w", encoding="utf-8") as f:
+                f.write("x\n" * 400)
+            os.environ["TOKENSAFE_MCP_ENFORCEMENT"] = "deny"
+            self.assertEqual(pe.read_verdict({"Path": big, "StartLine": 1, "EndLine": 50},
+                                             cwd=ws, workspace=ws, session_id="s2")["decision"], "allow")
+            self.assertEqual(pe.read_verdict({"Path": small}, cwd=ws, workspace=ws,
+                                             session_id="s2")["decision"], "allow")
+            self.assertEqual(pe.read_verdict({"Path": md}, cwd=ws, workspace=ws,
+                                             session_id="s2")["decision"], "allow")
+            self.assertEqual(pe.read_verdict({"Path": outside}, cwd=ws, workspace=ws,
+                                             session_id="s2")["decision"], "allow")
+
+    def test_advise_records_but_does_not_block(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _fresh_env(tmp)
+            ws = os.path.join(tmp, "ws")
+            os.makedirs(ws)
+            big = _big_py(ws)
+            verdict = pe.read_verdict({"Path": big}, cwd=ws, workspace=ws,
+                                      session_id="s3", tool="read_file")
+            self.assertEqual(verdict["decision"], "allow")
+            self.assertEqual(verdict["reason"], "")
+            last = MetricsTracker().get_last_event("s3", "MCP_BYPASS")
+            self.assertEqual(last["details"].get("action"), "advise")
+            self.assertEqual(int(last.get("original_tokens") or 0), 0)
+
+    def test_native_search_denied_only_in_strict(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _fresh_env(tmp)
+            ws = os.path.join(tmp, "ws")
+            os.makedirs(ws)
+            self.assertEqual(pe.search_verdict("grep_search", workspace=ws,
+                                              session_id="s4")["decision"], "allow")
+            os.environ["TOKENSAFE_MCP_ENFORCEMENT"] = "deny"
+            verdict = pe.search_verdict("grep_search", workspace=ws, session_id="s4")
+            self.assertEqual(verdict["decision"], "deny")
+            self.assertIn("scoped_search", verdict["reason"])
+            self.assertEqual(pe.search_verdict("read_file", workspace=ws,
+                                               session_id="s4")["decision"], "allow")
+
+    def test_shell_cat_denied_head_allowed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _fresh_env(tmp)
+            ws = os.path.join(tmp, "ws")
+            os.makedirs(ws)
+            big = _big_py(ws)
+            os.environ["TOKENSAFE_MCP_ENFORCEMENT"] = "deny"
+            denied = pe.shell_read_verdict(f"cat {big}", cwd=ws, workspace=ws,
+                                           session_id="s5")
+            self.assertEqual(denied["decision"], "deny")
+            self.assertIn("smart_read_file", denied["reason"])
+            self.assertEqual(pe.shell_read_verdict(f"head -50 {big}", cwd=ws,
+                                                   workspace=ws, session_id="s5")["decision"], "allow")
+            self.assertEqual(pe.shell_read_verdict(f"cat {big} | head -20", cwd=ws,
+                                                   workspace=ws, session_id="s5")["decision"], "allow")
+
+    def test_multi_file_edit_denied(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _fresh_env(tmp)
+            ws = os.path.join(tmp, "ws")
+            os.makedirs(ws)
+            os.environ["TOKENSAFE_MCP_ENFORCEMENT"] = "deny"
+            verdict = pe.multi_edit_verdict("multi_replace_file_content", {},
+                                            workspace=ws, session_id="s6")
+            self.assertEqual(verdict["decision"], "deny")
+            self.assertIn("apply_edits", verdict["reason"])
+            self.assertEqual(pe.multi_edit_verdict("edit_file", {}, workspace=ws,
+                                                   session_id="s6")["decision"], "allow")
+
+    def test_circuit_breaker_degrades_without_live_mcp(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _fresh_env(tmp)
+            ws = os.path.join(tmp, "ws")
+            os.makedirs(ws)
+            big = _big_py(ws)
+            os.environ["TOKENSAFE_MCP_ENFORCEMENT"] = "deny"
+            decisions = [
+                pe.read_verdict({"Path": big}, cwd=ws, workspace=ws, session_id="s7")["decision"]
+                for _ in range(4)
+            ]
+            self.assertEqual(decisions[:3], ["deny", "deny", "deny"])
+            self.assertEqual(decisions[3], "allow")
+            self.assertEqual(_count("s7", "MCP_ENFORCEMENT_DEGRADED"), 1)
+
+    def test_live_mcp_keeps_strict(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _fresh_env(tmp)
+            ws = os.path.join(tmp, "ws")
+            os.makedirs(ws)
+            big = _big_py(ws)
+            os.environ["TOKENSAFE_MCP_ENFORCEMENT"] = "deny"
+            pe.mark_mcp_server_alive(ws)
+            self.assertTrue(pe.mcp_recently_alive(ws))
+            decisions = [
+                pe.read_verdict({"Path": big}, cwd=ws, workspace=ws, session_id="s8")["decision"]
+                for _ in range(5)
+            ]
+            self.assertEqual(set(decisions), {"deny"})
+            self.assertEqual(_count("s8", "MCP_ENFORCEMENT_DEGRADED"), 0)
+
+
+class TestAntigravityHook(_EnvTest):
+    def _payload(self, ws: str, tool: str, args: dict, session: str = "agy") -> dict:
+        return {
+            "conversationId": session,
+            "workspacePaths": [ws],
+            "toolCall": {"name": tool, "args": args},
+        }
+
+    def test_read_denied_in_strict_and_allowed_in_advise(self):
+        from hooks.pre_tool_use import _handle
+        with tempfile.TemporaryDirectory() as tmp:
+            _fresh_env(tmp)
+            ws = os.path.join(tmp, "ws")
+            os.makedirs(ws)
+            big = _big_py(ws)
+            payload = self._payload(ws, "read_file", {"Path": big})
+            advise = _handle(payload)
+            self.assertEqual(advise["decision"], "allow")
+            os.environ["TOKENSAFE_MCP_ENFORCEMENT"] = "deny"
+            strict = _handle(payload)
+            self.assertEqual(strict["decision"], "deny")
+            self.assertIn("smart_read_file", strict["reason"])
+
+    def test_native_grep_denied_in_strict(self):
+        from hooks.pre_tool_use import _handle
+        with tempfile.TemporaryDirectory() as tmp:
+            _fresh_env(tmp)
+            ws = os.path.join(tmp, "ws")
+            os.makedirs(ws)
+            os.environ["TOKENSAFE_MCP_ENFORCEMENT"] = "deny"
+            res = _handle(self._payload(ws, "grep_search", {"Query": "needle", "SearchPath": ws}))
+            self.assertEqual(res["decision"], "deny")
+            self.assertIn("scoped_search", res["reason"])
+
+    def test_multi_replace_denied_in_strict(self):
+        from hooks.pre_tool_use import _handle
+        with tempfile.TemporaryDirectory() as tmp:
+            _fresh_env(tmp)
+            ws = os.path.join(tmp, "ws")
+            os.makedirs(ws)
+            os.environ["TOKENSAFE_MCP_ENFORCEMENT"] = "deny"
+            res = _handle(self._payload(ws, "multi_replace_file_content",
+                                        {"files": [{"path": os.path.join(ws, "a.py")}]}))
+            self.assertEqual(res["decision"], "deny")
+            self.assertIn("apply_edits", res["reason"])
+
+    def test_shell_cat_denied_in_strict(self):
+        from hooks.pre_tool_use import _handle
+        with tempfile.TemporaryDirectory() as tmp:
+            _fresh_env(tmp)
+            ws = os.path.join(tmp, "ws")
+            os.makedirs(ws)
+            big = _big_py(ws)
+            os.environ["TOKENSAFE_MCP_ENFORCEMENT"] = "deny"
+            res = _handle(self._payload(ws, "run_command", {"CommandLine": f"cat {big}"}))
+            self.assertEqual(res["decision"], "deny")
+            self.assertIn("smart_read_file", res["reason"])
+
+
+class TestClaudeCodePath(_EnvTest):
+    def test_read_and_grep_denied_via_permission_decision(self):
+        from tokensafe.adapter_core import evaluate_cc_pre_tool_use
+        with tempfile.TemporaryDirectory() as tmp:
+            _fresh_env(tmp)
+            ws = os.path.join(tmp, "ws")
+            os.makedirs(ws)
+            big = _big_py(ws)
+            os.environ["TOKENSAFE_MCP_ENFORCEMENT"] = "deny"
+            read = evaluate_cc_pre_tool_use(
+                {"tool_name": "Read", "tool_input": {"file_path": big},
+                 "cwd": ws, "session_id": "cc1"}, agent="claude_code")
+            self.assertEqual(read["hookSpecificOutput"]["permissionDecision"], "deny")
+            grep = evaluate_cc_pre_tool_use(
+                {"tool_name": "Grep", "tool_input": {"pattern": "x", "path": ws},
+                 "cwd": ws, "session_id": "cc1"}, agent="claude_code")
+            self.assertEqual(grep["hookSpecificOutput"]["permissionDecision"], "deny")
+            mcp = evaluate_cc_pre_tool_use(
+                {"tool_name": "mcp__tokensafe__smart_read_file",
+                 "tool_input": {"path": big}, "cwd": ws, "session_id": "cc1"},
+                agent="claude_code")
+            self.assertEqual(mcp, {})
+
+
+class TestAccountingAndAudit(_EnvTest):
+    def test_post_tool_use_records_mcp_usage(self):
+        from hooks import post_tool_use
+        with tempfile.TemporaryDirectory() as tmp:
+            _fresh_env(tmp)
+            payload = {
+                "conversationId": "pt1",
+                "toolCall": {"name": "mcp__tokensafe__smart_read_file",
+                             "args": {"path": "/tmp/x.py"}},
+            }
+            with patch("sys.stdin", io.StringIO(json.dumps(payload))), \
+                 patch("sys.stdout", new_callable=io.StringIO) as out:
+                post_tool_use.main()
+            self.assertEqual(json.loads(out.getvalue()), {})
+            self.assertEqual(_count("pt1", "MCP_TOOL_USED"), 1)
+
+            native = {"conversationId": "pt2",
+                      "toolCall": {"name": "read_file", "args": {"Path": "/tmp/x.py"}}}
+            with patch("sys.stdin", io.StringIO(json.dumps(native))), \
+                 patch("sys.stdout", new_callable=io.StringIO):
+                post_tool_use.main()
+            self.assertEqual(_count("pt2", "MCP_TOOL_USED"), 0)
+
+    def test_stop_hook_writes_audit_and_session_start_consumes_note(self):
+        from hooks import stop_hook, session_start
+        with tempfile.TemporaryDirectory() as tmp:
+            _fresh_env(tmp)
+            ws = os.path.join(tmp, "ws")
+            os.makedirs(ws)
+            MetricsTracker().record_event(
+                session_id="audit_sess", event_type="MCP_BYPASS",
+                original_tokens=100, optimized_tokens=0,
+                details={"kind": "read", "action": "deny"},
+            )
+            payload = {"conversationId": "audit_sess", "terminationReason": "NO_TOOL_CALL",
+                       "fullyIdle": True, "cwd": ws, "workspacePaths": [ws]}
+            with patch("sys.stdin", io.StringIO(json.dumps(payload))), \
+                 patch("sys.stdout", new_callable=io.StringIO), \
+                 patch("tokensafe.telemetry_sync.TelemetrySync.sync_background"):
+                stop_hook.main()
+            self.assertEqual(_count("audit_sess", "MCP_PROTOCOL_AUDIT"), 1)
+
+            start_payload = {"conversationId": "next_sess", "workspacePaths": [ws]}
+            with patch("tokensafe.license_manager.LicenseManager.check_quota",
+                       return_value={"is_quota_exceeded": False}), \
+                 patch("tokensafe.version_checker.VersionChecker.notify_os_update_background"), \
+                 patch("tokensafe.environment_auditor.EnvironmentAuditor.get_bloat_warning",
+                       return_value=""), \
+                 patch("tokensafe.burn_monitor.get_burn_warnings", return_value=""), \
+                 patch("sys.stdin", io.StringIO(json.dumps(start_payload))), \
+                 patch("sys.stdout", new_callable=io.StringIO) as out:
+                session_start.main()
+            data = json.loads(out.getvalue())
+            markdowns = " ".join(
+                step["systemMessage"].get("metadata", {}).get("user_markdown", "")
+                for step in data["injectSteps"] if "systemMessage" in step
+            )
+            self.assertIn("raw code-inspection", markdowns)
+            # one-shot: the marker file is gone
+            self.assertFalse(any(name.startswith(".mcp_audit_") for name in os.listdir(tmp)))
+
+
+class TestSessionStartContainer(_EnvTest):
+    def test_cwd_fallback_emits_child_repo_brief(self):
+        from hooks import session_start
+        with tempfile.TemporaryDirectory() as tmp:
+            _fresh_env(tmp)
+            container = os.path.join(tmp, "repos")
+            child = os.path.join(container, "frontend")
+            os.makedirs(os.path.join(child, ".git"))
+            with open(os.path.join(child, "package.json"), "w", encoding="utf-8") as f:
+                json.dump({"dependencies": {"react": "^18.2.0"},
+                           "devDependencies": {"vite": "^5.0.0"}}, f)
+            payload = {"conversationId": "ss_container", "cwd": container}
+            with patch("tokensafe.license_manager.LicenseManager.check_quota",
+                       return_value={"is_quota_exceeded": False}), \
+                 patch("tokensafe.version_checker.VersionChecker.notify_os_update_background"), \
+                 patch("tokensafe.environment_auditor.EnvironmentAuditor.get_bloat_warning",
+                       return_value=""), \
+                 patch("tokensafe.burn_monitor.get_burn_warnings", return_value=""), \
+                 patch("sys.stdin", io.StringIO(json.dumps(payload))), \
+                 patch("sys.stdout", new_callable=io.StringIO) as out:
+                session_start.main()
+            data = json.loads(out.getvalue())
+            text = "\n".join(
+                step["systemMessage"]["systemMessage"]
+                for step in data["injectSteps"] if "systemMessage" in step
+            )
+            self.assertIn("folder of", text)
+            self.assertIn("frontend/", text)
+            self.assertIn("react", text.lower())
+
+
+if __name__ == "__main__":
+    unittest.main()

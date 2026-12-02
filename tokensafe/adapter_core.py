@@ -20,6 +20,14 @@ import time
 from typing import Dict, Any, List, Optional, Tuple
 
 from tokensafe.tokenizer import count_tokens
+from tokensafe.protocol_enforcement import (
+    CODE_EXTS as _CODE_EXTS,
+    multi_edit_verdict,
+    normalize_mcp_tool,
+    read_verdict,
+    search_verdict,
+    shell_read_verdict,
+)
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if PROJECT_ROOT not in sys.path:
@@ -630,12 +638,6 @@ def guard_batch_payload(
     return result
 
 
-_CODE_EXTS = {
-    ".py", ".ts", ".tsx", ".js", ".jsx", ".go", ".rs", ".java", ".kt", ".swift",
-    ".c", ".cpp", ".h", ".hpp", ".cs", ".rb", ".php", ".vue", ".svelte",
-}
-
-
 def canonical_tool_name(name: str) -> str:
     """Maps agent-specific tool names onto canonical categories."""
     t = (name or "").strip()
@@ -652,6 +654,17 @@ def canonical_tool_name(name: str) -> str:
         "apply_patch", "applypatch",
     ):
         return "batch_edit"
+    if t.lower() in ("multi_replace_file_content", "multi_file_edit"):
+        return "batch_edit"
+    if t.lower() in ("grep_search", "grep", "search_codebase", "codebase_search"):
+        return "search"
+    if t.lower() == "find_by_name":
+        return "find"
+    if t.lower() == "list_dir":
+        return "list"
+    mcp_tool = normalize_mcp_tool(t)
+    if mcp_tool:
+        return f"mcp:{mcp_tool}"
     return t.lower()
 
 
@@ -824,6 +837,13 @@ def evaluate_cc_pre_tool_use(payload: Dict[str, Any], agent: str) -> Dict[str, A
     except Exception:
         pass
 
+    if canon == "search":
+        # Native grep/glob/glob-search: strict mode redirects to scoped_search.
+        search = search_verdict(tool, tool_input, workspace=cwd, session_id=session_id)
+        if search["decision"] == "deny":
+            return _cc_decision("deny", search["reason"])
+        return {}
+
     if canon == "bash":
         command = str(tool_input.get("command") or tool_input.get("CommandLine") or "")
         verdict = guard_command(command, agent, session_id, cwd=cwd, transcript_path=tp)
@@ -836,6 +856,9 @@ def evaluate_cc_pre_tool_use(payload: Dict[str, Any], agent: str) -> Dict[str, A
                 return _cc_decision("ask", f"[TokenSafe Anti-Stuck Guard] {m_reason}")
         except Exception:
             pass
+        shell = shell_read_verdict(command, cwd=cwd, workspace=cwd, session_id=session_id)
+        if shell["decision"] == "deny":
+            return _cc_decision("deny", shell["reason"])
         return {}
 
     if canon == "write":
@@ -917,6 +940,9 @@ def evaluate_cc_pre_tool_use(payload: Dict[str, Any], agent: str) -> Dict[str, A
         verdict = guard_batch_payload(tool_input, agent, session_id, transcript_path=tp)
         if verdict["decision"] == "deny":
             return _cc_decision("deny", verdict["reason"])
+        batch = multi_edit_verdict(tool, tool_input, workspace=cwd, session_id=session_id)
+        if batch["decision"] == "deny":
+            return _cc_decision("deny", batch["reason"])
         return {}
 
     if canon == "read":
@@ -924,6 +950,11 @@ def evaluate_cc_pre_tool_use(payload: Dict[str, Any], agent: str) -> Dict[str, A
         verdict = guard_read(file_path, agent, session_id, transcript_path=tp, cwd=cwd)
         if verdict["decision"] == "deny":
             return _cc_decision("deny", verdict["reason"])
+        enforcement = read_verdict(
+            tool_input, cwd=cwd, workspace=cwd, session_id=session_id, tool=tool
+        )
+        if enforcement["decision"] == "deny":
+            return _cc_decision("deny", enforcement["reason"])
         advisories = [
             msg for msg in (
                 _large_read_advisory(file_path, tool_input),
