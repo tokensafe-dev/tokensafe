@@ -358,6 +358,7 @@ kbd {
 .stack { display: flex; flex-wrap: wrap; gap: 5px; }
 .stack .chip { font-size: 9.5px; padding: 4px 7px; }
 .runtimes { display: flex; flex-wrap: wrap; gap: 6px; }
+.project-meta { margin: -4px 0 0; font-family: var(--font-mono); font-size: 10px; color: var(--ink-4); }
 .rt { display: inline-flex; align-items: center; gap: 6px; font-family: var(--font-mono); font-size: 9.5px; letter-spacing: 0.05em; padding: 4px 8px; border-radius: 999px; border: 1px solid var(--line); color: var(--ink-2); }
 .rt i { width: 5px; height: 5px; border-radius: 50%; background: var(--ink-4); }
 .rt.live { color: var(--accent-light); border-color: rgba(16, 185, 129, 0.3); background: var(--accent-soft); }

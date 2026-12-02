@@ -62,22 +62,14 @@
     </article>
 
     <article class="card grade" data-reveal>
-      <div class="card-top"><span class="eyebrow">Context health</span><span class="tag" id="grade-basis">estimated</span></div>
-      <div class="grade-row">
-        <div class="ring-wrap">
-          <svg class="ring" viewBox="0 0 128 128" aria-hidden="true">
-            <circle class="ring-track" cx="64" cy="64" r="54"></circle>
-            <circle class="ring-fill" id="ring-fill" cx="64" cy="64" r="54"></circle>
-          </svg>
-          <div class="grade-center"><span id="grade-letter">?</span><span id="grade-label">Unknown</span></div>
-        </div>
-        <dl class="grade-meta">
-          <div><dt>Headroom</dt><dd id="grade-headroom">—</dd></div>
-          <div><dt>Static tax</dt><dd id="grade-tax">—</dd></div>
-          <div><dt>Score</dt><dd id="grade-score">—</dd></div>
-        </dl>
+      <div class="card-top"><span class="eyebrow">Context tax</span><span class="tag" id="tax-basis">static</span></div>
+      <p class="metric"><span id="tax-total">0</span><span class="metric-unit">tokens / turn</span></p>
+      <div class="mini-rows">
+        <div><span>MCP</span><b id="tax-mcp">—</b></div>
+        <div><span>Skills</span><b id="tax-skills">—</b></div>
+        <div><span>Rules</span><b id="tax-rules">—</b></div>
       </div>
-      <p class="note" id="grade-note">Waiting for a first measurement.</p>
+      <p class="note" id="tax-note">Static tax is measured locally.</p>
     </article>
 
     <article class="card steps" data-reveal>

@@ -12,6 +12,7 @@ const state = {
   projects: [],
   commands: [],
   doctor: {},
+  doctorPending: new Set(),
   drawerId: null,
   drawerData: null,
   run: null,
@@ -189,7 +190,7 @@ function renderOverview() {
   renderVersionChips(versions);
   renderHero(stats);
   renderWeek(stats);
-  renderGrade(quality);
+  renderTax(quality);
   renderSteps(stats);
   renderLicense(license, health);
   renderVersions(versions, health);
@@ -292,36 +293,22 @@ function renderWeek(stats) {
   }).join("");
 }
 
-function renderGrade(quality) {
-  const score = Number(quality.score);
-  const hasScore = Number.isFinite(score) && quality.grade !== "?";
+function renderTax(quality) {
+  const env = quality.environment || {};
+  const total = Number(env.total_static_tokens_per_turn) || 0;
+  $("#tax-total").textContent = total ? "~" + fmtTokens(total) : "0";
+  $("#tax-mcp").textContent = `${fmtInt(env.total_tools || 0)} tools · ${fmtTokens(env.mcp_tokens_per_turn || 0)}`;
+  $("#tax-skills").textContent = `${fmtInt(env.total_skills || 0)} · ${fmtTokens(env.skills_tokens_per_turn || 0)}`;
+  const rulesIssues = Number(env.rules_issues || 0);
+  $("#tax-rules").textContent = rulesIssues ? `${rulesIssues} issues` : "ok";
   const grade = quality.grade || "?";
-  const palette = {
-    S: ["#34d399", "rgba(16,185,129,.3)"],
-    A: ["#10b981", "rgba(16,185,129,.28)"],
-    B: ["#38bdf8", "rgba(56,189,248,.28)"],
-    C: ["#f59e0b", "rgba(245,158,11,.28)"],
-    F: ["#f43f5e", "rgba(244,63,94,.28)"],
-    "?": ["#4a4a52", "rgba(255,255,255,.06)"],
-  };
-  const [color] = palette[grade] || palette["?"];
-  $("#ring-fill").style.setProperty("--ring-color", color);
-  const circumference = 339.3;
-  const filled = hasScore ? Math.max(0, Math.min(100, score)) / 100 : 0;
-  $("#ring-fill").style.strokeDashoffset = String(circumference * (1 - filled));
-  $("#grade-letter").textContent = grade;
-  $("#grade-label").textContent = quality.label || "Unknown";
-  const unknownHint = "awaiting data";
-  $("#grade-headroom").textContent = quality.headroom_pct == null ? unknownHint : fmtPct(quality.headroom_pct);
-  $("#grade-tax").textContent = quality.static_tax_tokens ? "~" + fmtTokens(quality.static_tax_tokens) + "/turn" : "0";
-  $("#grade-score").textContent = hasScore ? `${score}/100` : unknownHint;
-  $("#grade-note").textContent = grade === "?"
-    ? "Static tax is measured from this environment. Headroom and grade appear after the host reports a prompt size for a session."
-    : (quality.recommendation || quality.descriptor || "Waiting for a first measurement.");
-  const basis = quality.grade_basis || quality.measurement || "estimated";
-  const tag = $("#grade-basis");
-  tag.textContent = basis;
-  tag.className = "tag" + (basis === "measured" ? " ok" : "");
+  const hasGrade = grade !== "?" && quality.score != null;
+  const basis = $("#tax-basis");
+  basis.textContent = hasGrade ? (quality.grade_basis || quality.measurement || "measured") : "static";
+  basis.className = "tag" + (hasGrade && ["S", "A"].includes(grade) ? " ok" : hasGrade && grade === "F" ? " bad" : "");
+  $("#tax-note").textContent = hasGrade
+    ? `Environment grade ${grade} · ${fmtPct(quality.headroom_pct)} window headroom (${quality.label || ""})`
+    : "Static tax is measured locally. Headroom and grade appear after the host reports a prompt size for a session.";
 }
 
 function renderSteps(stats) {
@@ -394,12 +381,46 @@ function projectById(id) {
   return state.projects.find((project) => project.id === id);
 }
 
+function ensureDoctor(projectId) {
+  if (state.doctor[projectId] || state.doctorPending.has(projectId)) return;
+  state.doctorPending.add(projectId);
+  api(`/api/projects/${projectId}/oumv`)
+    .then((payload) => {
+      state.doctor[projectId] = payload;
+      renderProjects();
+      if (state.drawerId === projectId) renderDrawer(payload);
+    })
+    .catch(() => {
+      setTimeout(() => ensureDoctor(projectId), 8000);
+    })
+    .finally(() => state.doctorPending.delete(projectId));
+}
+
+function adapterMeta(project) {
+  const doctor = state.doctor[project.id];
+  if (!doctor || !doctor.doctor) return project.pending ? "detecting…" : "";
+  const items = Object.values(doctor.doctor.adapter_readiness || {});
+  if (!items.length) return "no supported adapter";
+  const ready = items.filter((item) => item.ready).length;
+  const unsupported = items.filter((item) => !item.supported).length;
+  const parts = [`${ready}/${items.length} adapters ready`];
+  if (unsupported) parts.push(`${unsupported} unsupported`);
+  const denials = Object.keys(doctor.doctor.policy_denials || {});
+  if (denials.length) parts.push("deny " + denials.join(", "));
+  const manifests = (project.inject && project.inject.manifests) || 0;
+  if (manifests) parts.push(`${manifests} manifests`);
+  return parts.join(" · ");
+}
+
 function projectStatus(project) {
   const doctor = state.doctor[project.id];
   if (doctor && doctor.doctor) {
-    if (doctor.doctor.ready_for_agent) return { level: "ok", label: "ready" };
-    if ((doctor.doctor.blocking || []).length) return { level: "warn", label: "blocked" };
-    return { level: "", label: "not wired" };
+    const doc = doctor.doctor;
+    if (doc.ready_for_agent) return { level: "ok", label: "ready" };
+    const items = Object.values(doc.adapter_readiness || {});
+    if (!items.length) return { level: "", label: "no stack" };
+    if (!items.some((item) => item.supported)) return { level: "", label: "unsupported" };
+    return { level: "warn", label: "blocked" };
   }
   if (project.inject && project.inject.wired) return { level: "ok", label: "wired" };
   if (project.config_present) return { level: "warn", label: "config only" };
@@ -432,6 +453,9 @@ function renderProjects() {
     return;
   }
   grid.innerHTML = state.projects.map((project) => projectCard(project)).join("");
+  state.projects.forEach((project, index) => {
+    setTimeout(() => ensureDoctor(project.id), Math.min(index, 9) * 150);
+  });
 }
 
 function updateProjectLiveBits() {
@@ -456,7 +480,8 @@ function runtimePills(project, doctor) {
   Object.entries(runtimes).forEach(([kind, runtime]) => {
     if (!runtime || runtime.state === "absent") return;
     const live = runtime.state === "live";
-    pills.push(`<span class="rt ${live ? "live" : "stale"}"><i></i>${esc(kind)} ${live ? "live" : "stale"}</span>`);
+    const where = String(runtime.url || "").replace(/^https?:\/\//, "");
+    pills.push(`<span class="rt ${live ? "live" : "stale"}"><i></i>${esc(kind)} ${live ? "live" : "stale"}${where ? " · " + esc(where) : ""}</span>`);
   });
   const dev = project.dev || {};
   if (dev.running) {
@@ -498,6 +523,7 @@ function projectCard(project) {
   const dev = project.dev || {};
   const wired = project.inject && project.inject.wired;
   const manual = project.manual;
+  const meta = adapterMeta(project);
   return `<div class="project-bezel">
     <article class="project" data-project-card="${esc(project.id)}">
       <div class="project-head">
@@ -509,6 +535,7 @@ function projectCard(project) {
       </div>
       <div class="stack">${stackChips(project)}</div>
       <div class="runtimes" data-runtimes>${runtimePills(project, state.doctor[project.id])}</div>
+      ${meta ? `<p class="project-meta" data-meta>${esc(meta)}</p>` : ""}
       <div class="toggles">
         ${toggleHtml(project, "observe")}
         ${toggleHtml(project, "mutate")}
