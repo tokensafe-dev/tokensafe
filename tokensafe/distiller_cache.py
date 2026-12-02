@@ -41,6 +41,10 @@ class DistillationCache:
     _template_memory_cache: OrderedDict = OrderedDict()
     _MAX_MEMORY_ENTRIES = 1000
     _MAX_SQLITE_ENTRIES = 5000
+    # §6 heuristic (revision v1.36): below this size a local distillation is cheaper
+    # than the L3 round trip (parallel lookups under one deadline still cost a
+    # network handshake and two cache reads).
+    _L3_MIN_PROMPT_CHARS = int(os.environ.get("TOKENSAFE_L3_MIN_PROMPT_CHARS", "600"))
     _db_path: Optional[str] = None
     _initialized_dbs: set = set()
     _hits: int = 0
@@ -277,6 +281,13 @@ class DistillationCache:
         try:
             if not booster_allowed:
                 raise RuntimeError("prompt booster consent not granted")
+            # §6: a short prompt is cheaper to distill locally than to look up remotely.
+            try:
+                l3_floor = int(os.environ.get("TOKENSAFE_L3_MIN_PROMPT_CHARS", str(cls._L3_MIN_PROMPT_CHARS)))
+            except ValueError:
+                l3_floor = cls._L3_MIN_PROMPT_CHARS
+            if len(prompt_text.strip()) < l3_floor:
+                raise RuntimeError("prompt below the L3 lookup floor")
             from tokensafe.team_cache import TeamCache
             exact_key = ("PROMPT", prompt_text)
             lookups = [exact_key]

@@ -97,6 +97,7 @@ class TestTeamSymbolIndex(unittest.TestCase):
         self.assertEqual(args[0], "arch_index")
         self.assertIn("god_nodes", json.loads(args[2]))
 
+    @patch.dict(os.environ, {"TOKENSAFE_L3_MIN_SYMBOLS": "0"})
     def test_api_surface_hit_and_miss(self):
         with patch.object(mcp, "TeamCache") as fake_tc:
             fake_tc.get.return_value = "# cached surface\n"

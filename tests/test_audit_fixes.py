@@ -924,7 +924,8 @@ class TestTeamCachePrewarm(unittest.TestCase):
         from unittest.mock import patch
         from tokensafe import mcp_server
         teammate_skel = "def alpha(x):\n    ..."
-        with patch.object(mcp_server.TeamCache, "_is_team_tier", return_value=(True, "TS2.x")), \
+        with patch.dict(os.environ, {"TOKENSAFE_L3_MIN_SKELETON_BYTES": "0"}), \
+             patch.object(mcp_server.TeamCache, "_is_team_tier", return_value=(True, "TS2.x")), \
              patch.object(mcp_server.TeamCache, "get", return_value=teammate_skel):
             res = mcp_server.handle_tool_call("smart_read_file", {"path": self.py_file, "symbol": "alpha"})
         text = "".join(p.get("text", "") for p in res.get("content", []))

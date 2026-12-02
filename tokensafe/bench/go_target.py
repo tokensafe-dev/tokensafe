@@ -376,23 +376,62 @@ class GoWorkspace:
         failure = self._ensure_helper(rebuild=live)
         if failure:
             return failure
-        request = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
-        proc = subprocess.run(
-            [str(self.helper)],
-            input=json.dumps(request) + "\n",
-            capture_output=True,
-            text=True,
-            timeout=120,
-            cwd=str(self.dir),
-            env={**os.environ, "APP_ENV": "development"},
-        )
-        line = (proc.stdout or "").strip().splitlines()
-        if not line:
-            return {"error": f"oumv helper produced no output: {(proc.stderr or '')[:200]}"}
+        # Wire 1.11.0: a metered runtime requires the handshake session.
+        return self._helper_request(method, params)
+
+    def _helper_request(self, method: str, params: Dict[str, Any]) -> Any:
+        # The helper serves one stdio process per call, and a runtime session lives
+        # in that process (wire 1.11.0). Drive it interactively: handshake, read the
+        # issued id, then send the real call with it.
+        needs_session = method not in ("oumv/handshake", "oumv/disconnect") and not params.get("sessionId")
         try:
-            payload = json.loads(line[-1])
+            proc = subprocess.Popen(
+                [str(self.helper)],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                cwd=str(self.dir),
+                env={**os.environ, "APP_ENV": "development"},
+            )
+        except OSError as exc:
+            return {"error": f"cannot start the oumv helper: {exc}"}
+        assert proc.stdin is not None and proc.stdout is not None
+        try:
+            if needs_session:
+                proc.stdin.write(json.dumps({
+                    "jsonrpc": "2.0", "id": 0, "method": "oumv/handshake",
+                    "params": {"protocolVersion": "1.11.0"},
+                }) + "\n")
+                proc.stdin.flush()
+                issued = proc.stdout.readline()
+                try:
+                    session = (json.loads(issued).get("result") or {}).get("sessionId")
+                except (json.JSONDecodeError, AttributeError):
+                    session = None
+                if session:
+                    params = {**params, "sessionId": session}
+            request = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
+            proc.stdin.write(json.dumps(request) + "\n")
+            proc.stdin.flush()
+            line = proc.stdout.readline().strip()
+        finally:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+            try:
+                stderr = proc.stderr.read() if proc.stderr else ""
+                proc.wait(timeout=120)
+            except (OSError, subprocess.TimeoutExpired):
+                proc.kill()
+                stderr = ""
+        if not line:
+            return {"error": f"oumv helper produced no output: {(stderr or '')[:200]}"}
+        try:
+            payload = json.loads(line)
         except json.JSONDecodeError:
-            return {"error": f"invalid JSON from helper: {line[-1][:200]}"}
+            return {"error": f"invalid JSON from helper: {line[:200]}"}
         if payload.get("error"):
             return {"error": payload["error"]}
         result = payload.get("result")

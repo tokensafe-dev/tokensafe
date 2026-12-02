@@ -1783,6 +1783,14 @@ def _team_skeleton_lookup(path: str, symbol: str, dep_mode: str = "signature") -
         is_team, lic_key = TeamCache._is_team_tier()
         if not is_team:
             return None
+        # §6 heuristic: for a small file the local skeleton is cheaper than an L3
+        # round trip, so the network is only consulted for non-trivial sources.
+        try:
+            floor = int(os.environ.get("TOKENSAFE_L3_MIN_SKELETON_BYTES", "8192"))
+            if os.path.getsize(path) < floor:
+                return None
+        except (OSError, ValueError):
+            pass
         cache_key = _team_cache_key(path, symbol, dep_mode=dep_mode)
         box: dict = {}
 
@@ -4366,12 +4374,15 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
         # the AST graph and the saving is real rather than reported after the fact.
         fp = _repo_fingerprint_from_root(target_abs)
         team_cached = None
-        try:
-            raw_cached = TeamCache.get("arch_index", fp)
-            if raw_cached:
-                team_cached = json.loads(raw_cached)
-        except Exception:
-            team_cached = None
+        # §6 heuristic: a warm local graph answers for free, so the L3 prefetch
+        # would only add latency. Cold roots still get the cross-machine index.
+        if not GraphEngine.is_warm(target_abs):
+            try:
+                raw_cached = TeamCache.get("arch_index", fp)
+                if raw_cached:
+                    team_cached = json.loads(raw_cached)
+            except Exception:
+                team_cached = None
         if isinstance(team_cached, dict) and team_cached.get("god_nodes") is not None:
             payload = dict(team_cached)
             payload["source"] = "team_symbol_index"
@@ -4431,10 +4442,16 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
         # Shared Team Symbol Index surface variant (separate key from the graph payload)
         fp = _repo_fingerprint(graph) + ":surface"
         team_cached_md = None
+        # §6 heuristic: rendering the surface locally is cheap for a normal-sized index.
         try:
-            team_cached_md = TeamCache.get("arch_index", fp)
-        except Exception:
-            team_cached_md = None
+            symbol_floor = int(os.environ.get("TOKENSAFE_L3_MIN_SYMBOLS", "2000"))
+        except ValueError:
+            symbol_floor = 2000
+        if len(graph.symbols) > symbol_floor:
+            try:
+                team_cached_md = TeamCache.get("arch_index", fp)
+            except Exception:
+                team_cached_md = None
         if team_cached_md:
             tracker.record_event(
                 session_id=_mcp_session_id(),
