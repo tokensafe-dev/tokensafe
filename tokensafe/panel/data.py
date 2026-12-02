@@ -273,6 +273,47 @@ def overview() -> Dict[str, Any]:
     return _cached("overview", 1.5, build)
 
 
+def _team_local_metrics() -> list:
+    """This machine's own traffic counters, same shape as the server rows."""
+    from tokensafe.team_cache import TeamCache
+    rows = []
+    for cache_type, row in TeamCache.metrics_snapshot().items():
+        gets = int(row.get("gets", 0))
+        hits = int(row.get("hits", 0))
+        misses = int(row.get("misses", 0))
+        lookups = hits + misses
+        rows.append({
+            "cache_type": cache_type,
+            "gets": gets,
+            "hits": hits,
+            "misses": misses,
+            "hit_rate": (hits / lookups) if lookups else 0.0,
+            "bytes": int(row.get("bytes", 0)),
+            "avg_latency_ms": (float(row.get("latency_ms_total", 0.0)) / gets) if gets else 0.0,
+            "max_latency_ms": float(row.get("latency_ms_max", 0.0)),
+        })
+    rows.sort(key=lambda item: item["gets"], reverse=True)
+    return rows
+
+
+def team_dashboard() -> Dict[str, Any]:
+    """Team cache dashboard (audit §7.8).
+
+    Server stats give stored entries/hits/bytes per type and the traffic other
+    members reported; ``local`` is this machine's own counters, so the card can
+    show the team view without inventing numbers.
+    """
+    def build():
+        from tokensafe.team_cache import TeamCache
+        payload = _safe(lambda: TeamCache.team_dashboard(timeout=2.0),
+                        {"available": False, "reason": "unavailable"})
+        payload = dict(payload)
+        payload["local"] = _safe(_team_local_metrics, [])
+        return payload
+
+    return _cached("team", 60.0, build)
+
+
 def invalidate_facts() -> None:
     """Forces the next projects poll to re-read manifests and stacks."""
     with _FACTS_COND:

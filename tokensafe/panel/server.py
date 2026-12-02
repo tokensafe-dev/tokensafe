@@ -219,6 +219,9 @@ class PanelHandler(BaseHTTPRequestHandler):
             if parts[1:] == ["overview"]:
                 self._send_json(200, data.overview())
                 return
+            if parts[1:] == ["team"]:
+                self._send_json(200, data.team_dashboard())
+                return
             if parts[1:] == ["projects"]:
                 if (query.get("force") or ["0"])[0] in ("1", "true", "yes"):
                     data.invalidate_facts()

@@ -59,6 +59,28 @@ class StashPagingTest(_StashDataCase):
         page, _total, _ = retrieve_block_page(hash8, offset=-5, limit=0)
         self.assertEqual(page, "a\n")
 
+    def test_a_large_block_round_trips_and_pages_exactly(self):
+        # ~170 KB: well past the 8.8 KB wire chunk the proxy folds at, so this
+        # is the regression for "expansion is silently truncated".
+        content = "".join(f"line-{i:05d} " + "z" * 60 + "\n" for i in range(2500))
+        self.assertGreater(len(content), 160_000)
+        hash8, _ = stash_block(content)
+        self.assertEqual(retrieve_block(hash8), content)
+
+        rebuilt = []
+        offset = 0
+        total = None
+        while True:
+            page, total, _chars = retrieve_block_page(hash8, offset=offset, limit=500)
+            if not page:
+                break
+            rebuilt.append(page)
+            offset += 500
+            if total is not None and offset >= total:
+                break
+        self.assertEqual("".join(rebuilt), content)
+        self.assertEqual("".join(rebuilt), retrieve_block(hash8))
+
     def test_missing_reference_still_reports_missing(self):
         page, total_lines, total_chars = retrieve_block_page("deadbeef", offset=2, limit=2)
         self.assertIsNone(page)

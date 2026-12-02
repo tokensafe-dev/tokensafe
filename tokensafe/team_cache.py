@@ -36,6 +36,12 @@ class TeamCache:
     # locally instead of paying another round-trip.
     _prefetch_cache: Dict[Tuple[str, str, str], Tuple[float, str]] = {}
     _PREFETCH_TTL_SEC: float = 60.0
+    # Client-side traffic counters for the team dashboard (audit §7.8): only
+    # the client knows hit/miss and how long a lookup actually took.
+    _metrics: Dict[str, Dict[str, float]] = {}
+    _metrics_lock = threading.Lock()
+    _metrics_reported_at: float = 0.0
+    _METRICS_MIN_INTERVAL_SEC: float = 300.0
 
     ALLOWED_CACHE_TYPES = frozenset({
         "PROMPT", "PROMPT_TMPL", "SKELETON", "ARCH_INDEX",
@@ -226,15 +232,19 @@ class TeamCache:
         )
 
         eff_timeout = cls.DEFAULT_TIMEOUT if timeout is None else max(0.05, float(timeout))
+        started = time.monotonic()
         try:
             with urllib.request.urlopen(req, timeout=eff_timeout, context=shared_ssl_context()) as resp:
                 if resp.status == 200:
                     data = json.loads(resp.read(1_048_576).decode("utf-8"))
                     val = data.get("value") or data.get("cached_value")
                     cls._clear_cooldown(cloud_url)
+                    elapsed_ms = (time.monotonic() - started) * 1000.0
                     if data.get("hit") and val:
                         cls._miss_cache.pop(miss_key, None)
+                        cls._record_metric(norm_type, True, elapsed_ms, len(str(val).encode("utf-8")))
                         return val
+                    cls._record_metric(norm_type, False, elapsed_ms, 0)
                     if len(cls._miss_cache) > 512:
                         cls._miss_cache.clear()
                     cls._miss_cache[miss_key] = now + cls._MISS_TTL_SEC
@@ -299,6 +309,124 @@ class TeamCache:
         return results
 
     @classmethod
+    def _record_metric(cls, cache_type: str, hit: bool, latency_ms: float, byte_count: int) -> None:
+        norm_type = (cache_type or "").strip().upper()
+        if not norm_type:
+            return
+        with cls._metrics_lock:
+            row = cls._metrics.setdefault(norm_type, {
+                "gets": 0, "hits": 0, "misses": 0, "bytes": 0,
+                "latency_ms_total": 0.0, "latency_ms_max": 0.0,
+            })
+            row["gets"] += 1
+            if hit:
+                row["hits"] += 1
+                row["bytes"] += max(0, int(byte_count))
+            else:
+                row["misses"] += 1
+            if latency_ms > 0:
+                row["latency_ms_total"] += latency_ms
+                row["latency_ms_max"] = max(row["latency_ms_max"], latency_ms)
+
+    @classmethod
+    def metrics_snapshot(cls) -> Dict[str, Dict[str, float]]:
+        with cls._metrics_lock:
+            return {name: dict(row) for name, row in cls._metrics.items()}
+
+    @classmethod
+    def report_metrics(cls, force: bool = False, timeout: Optional[float] = None,
+                       lic_key: Optional[str] = None) -> bool:
+        """Posts accumulated per-type counters to the cloud (dashboard §7.8)."""
+        now = time.time()
+        if not force and now - cls._metrics_reported_at < cls._METRICS_MIN_INTERVAL_SEC:
+            return False
+        with cls._metrics_lock:
+            snapshot = {name: dict(row) for name, row in cls._metrics.items()}
+        if not snapshot:
+            cls._metrics_reported_at = now
+            return False
+        if not lic_key:
+            is_team, resolved_key = cls._is_team_tier()
+            if not is_team:
+                return False
+            lic_key = resolved_key
+        cloud_url = cls._get_cloud_url()
+        if cls._is_in_cooldown(cloud_url):
+            return False
+        samples = []
+        for cache_type, row in snapshot.items():
+            samples.append({
+                "type": cache_type,
+                "gets": int(row.get("gets", 0)),
+                "hits": int(row.get("hits", 0)),
+                "misses": int(row.get("misses", 0)),
+                "bytes": int(row.get("bytes", 0)),
+                "latency_ms_total": int(row.get("latency_ms_total", 0)),
+                "latency_ms_max": int(row.get("latency_ms_max", 0)),
+            })
+        req = urllib.request.Request(
+            f"{cloud_url}/api/team/cache/metrics",
+            data=json.dumps({"samples": samples}).encode("utf-8"),
+            headers={
+                "Authorization": f"Bearer {lic_key}",
+                "Content-Type": "application/json",
+                "User-Agent": "TokenSafe-TeamCache/1.0",
+            },
+        )
+        eff_timeout = cls.DEFAULT_TIMEOUT if timeout is None else max(0.05, float(timeout))
+        try:
+            with urllib.request.urlopen(req, timeout=eff_timeout, context=shared_ssl_context()) as resp:
+                if resp.status != 200:
+                    return False
+        except urllib.error.HTTPError as he:
+            if he.code in (401, 403) or he.code >= 500:
+                cls._trip_cooldown(cloud_url)
+            return False
+        except Exception:
+            return False
+        # Subtract exactly what was sent: a concurrent get() may have added to
+        # the counters while the request was in flight.
+        with cls._metrics_lock:
+            for cache_type, row in snapshot.items():
+                current = cls._metrics.get(cache_type)
+                if current is None:
+                    continue
+                for key in ("gets", "hits", "misses", "bytes"):
+                    current[key] = max(0, current[key] - row[key])
+                for key in ("latency_ms_total", "latency_ms_max"):
+                    current[key] = max(0.0, current[key] - row[key])
+                if not current["gets"] and not current["bytes"]:
+                    cls._metrics.pop(cache_type, None)
+        cls._metrics_reported_at = now
+        return True
+
+    @classmethod
+    def team_dashboard(cls, timeout: Optional[float] = None) -> Dict[str, Any]:
+        """Returns /api/team/cache/stats for the panel, or an offline marker."""
+        is_team, lic_key = cls._is_team_tier()
+        if not is_team:
+            return {"available": False, "reason": "team license required"}
+        cloud_url = cls._get_cloud_url()
+        if cls._is_in_cooldown(cloud_url):
+            return {"available": False, "reason": "cloud unreachable (cooldown)"}
+        req = urllib.request.Request(
+            f"{cloud_url}/api/team/cache/stats",
+            headers={"Authorization": f"Bearer {lic_key}", "User-Agent": "TokenSafe-TeamCache/1.0"},
+        )
+        eff_timeout = max(1.0, float(timeout if timeout is not None else cls.DEFAULT_TIMEOUT))
+        try:
+            with urllib.request.urlopen(req, timeout=eff_timeout, context=shared_ssl_context()) as resp:
+                if resp.status != 200:
+                    return {"available": False, "reason": f"HTTP {resp.status}"}
+                data = json.loads(resp.read(1_048_576).decode("utf-8"))
+        except Exception as exc:
+            return {"available": False, "reason": str(exc)[:160]}
+        if not isinstance(data, dict):
+            return {"available": False, "reason": "unexpected response"}
+        data["available"] = True
+        return data
+
+    @classmethod
     def _prefetch_impl(
         cls,
         lookups: Sequence[Tuple[str, str]],
@@ -338,6 +466,7 @@ class TeamCache:
             },
         )
         eff_timeout = cls.DEFAULT_TIMEOUT if timeout is None else max(0.05, float(timeout))
+        started = time.monotonic()
         try:
             with urllib.request.urlopen(req, timeout=eff_timeout, context=shared_ssl_context()) as resp:
                 if resp.status != 200:
@@ -362,12 +491,16 @@ class TeamCache:
         expires_at = now + cls._PREFETCH_TTL_SEC
         if len(cls._prefetch_cache) > 256:
             cls._prefetch_cache.clear()
+        per_key_ms = (time.monotonic() - started) * 1000.0 / max(1, len(wire))
         for (original, norm_type, h), entry in zip(wanted, entries):
             if not isinstance(entry, dict) or not entry.get("hit"):
+                cls._record_metric(norm_type, False, per_key_ms, 0)
                 continue
             value = entry.get("value") or entry.get("cached_value")
             if not isinstance(value, str) or not value:
+                cls._record_metric(norm_type, False, per_key_ms, 0)
                 continue
+            cls._record_metric(norm_type, True, per_key_ms, len(value.encode("utf-8")))
             cls._prefetch_cache[(norm_type, h, lic_key or "")] = (expires_at, value)
             results[original] = value
         return results

@@ -9,6 +9,7 @@ const TAU = Math.PI * 2;
 
 const state = {
   overview: null,
+  team: null,
   projects: [],
   commands: [],
   doctor: {},
@@ -57,6 +58,15 @@ function fmtPct(value) {
   const n = Number(value);
   if (!Number.isFinite(n)) return "—";
   return (n >= 10 ? n.toFixed(0) : n.toFixed(1)) + "%";
+}
+
+function fmtBytes(value) {
+  const n = Number(value) || 0;
+  const abs = Math.abs(n);
+  if (abs >= 1 << 30) return (n / (1 << 30)).toFixed(1) + " GB";
+  if (abs >= 1 << 20) return (n / (1 << 20)).toFixed(1) + " MB";
+  if (abs >= 1 << 10) return (n / (1 << 10)).toFixed(1) + " KB";
+  return fmtInt(n) + " B";
 }
 
 function fmtDate(iso) {
@@ -309,6 +319,65 @@ function renderTax(quality) {
   $("#tax-note").textContent = hasGrade
     ? `Environment grade ${grade} · ${fmtPct(quality.headroom_pct)} window headroom (${quality.label || ""})`
     : "Static tax is measured locally. Headroom and grade appear after the host reports a prompt size for a session.";
+}
+
+function renderTeam() {
+  const team = state.team;
+  const stateEl = $("#team-state");
+  const hitEl = $("#team-hit");
+  const rowsEl = $("#team-rows");
+  const noteEl = $("#team-note");
+  if (!stateEl || !rowsEl) return;
+
+  if (!team || !team.available) {
+    stateEl.textContent = "local only";
+    stateEl.className = "tag";
+    hitEl.textContent = "—";
+    const reason = team && team.reason ? team.reason : "no team data";
+    const local = (team && team.local) || [];
+    rowsEl.innerHTML = local.length
+      ? local.slice(0, 5).map((row) => `
+          <div><span>${esc(row.cache_type)} · this machine</span><b>${fmtPct((Number(row.hit_rate) || 0) * 100)} · ${Math.round(Number(row.avg_latency_ms) || 0)} ms · ${fmtBytes(row.bytes)}</b></div>
+        `).join("")
+      : `<div><span>${esc(reason)}</span><b>—</b></div>`;
+    noteEl.textContent = "Server breakdown needs a team license; local counters stay on this machine.";
+    return;
+  }
+
+  stateEl.textContent = "live";
+  stateEl.className = "tag accent";
+  const traffic = Array.isArray(team.traffic) ? team.traffic : [];
+  const byType = Array.isArray(team.by_type) ? team.by_type : [];
+  const totalHits = traffic.reduce((sum, row) => sum + (Number(row.hits) || 0), 0);
+  const totalMisses = traffic.reduce((sum, row) => sum + (Number(row.misses) || 0), 0);
+  const lookups = totalHits + totalMisses;
+  hitEl.textContent = lookups ? fmtPct((totalHits / lookups) * 100) : "—";
+
+  const entriesByType = new Map(byType.map((row) => [row.cache_type, row]));
+  const types = new Set([...traffic.map((row) => row.cache_type), ...byType.map((row) => row.cache_type)]);
+  const rows = [...types].map((cacheType) => {
+    const seen = traffic.find((row) => row.cache_type === cacheType) || {};
+    const stored = entriesByType.get(cacheType) || {};
+    return {
+      cacheType,
+      gets: Number(seen.gets) || 0,
+      hitRate: Number(seen.hit_rate) || 0,
+      avgMs: Number(seen.avg_latency_ms) || 0,
+      bytes: Number(seen.bytes) || 0,
+      entries: Number(stored.entries) || 0,
+      storedBytes: Number(stored.bytes) || 0,
+    };
+  }).sort((a, b) => (b.bytes || b.storedBytes || 0) - (a.bytes || a.storedBytes || 0));
+
+  if (!rows.length) {
+    rowsEl.innerHTML = `<div><span>No team cache entries yet</span><b>—</b></div>`;
+  } else {
+    rowsEl.innerHTML = rows.slice(0, 5).map((row) => `
+        <div><span>${esc(row.cacheType)} · ${fmtInt(row.entries)} entr${row.entries === 1 ? "y" : "ies"}</span><b>${fmtPct(row.hitRate * 100)} · ${Math.round(row.avgMs)} ms · ${fmtBytes(row.bytes || row.storedBytes)}</b></div>
+      `).join("");
+  }
+  const storedTotal = byType.reduce((sum, row) => sum + (Number(row.bytes) || 0), 0);
+  noteEl.textContent = `${fmtInt(byType.length)} types · ${fmtBytes(storedTotal)} stored · ${team.traffic_window_days || 7}-day client traffic · ${fmtInt(byType.reduce((sum, row) => sum + (Number(row.entries) || 0), 0))} entries`;
 }
 
 function renderSteps(stats) {
@@ -983,6 +1052,7 @@ function submitPaletteParam() {
 
 async function refreshAll(force = false) {
   const overviewPromise = api("/api/overview");
+  const teamPromise = api(force ? "/api/team?force=1" : "/api/team");
   const projectsPromise = api(force ? "/api/projects?force=1" : "/api/projects");
 
   // Paint numbers as soon as they arrive: project discovery scans each repo and
@@ -994,6 +1064,15 @@ async function refreshAll(force = false) {
     setConnected(true);
   } catch {
     setConnected(false);
+  }
+  try {
+    const team = await teamPromise;
+    state.team = team;
+    renderTeam();
+    setConnected(true);
+  } catch {
+    state.team = { available: false, reason: "panel offline" };
+    renderTeam();
   }
   try {
     const projects = await projectsPromise;
