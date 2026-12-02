@@ -266,7 +266,17 @@ class DistillationCache:
                         pass
 
         # 4. Check L3 Shared Team Cache (exact + parametric template in one budget)
+        #    Gated on explicit consent (audit §7.11): a paid tier is not consent
+        #    to share prompts across machines.
+        booster_allowed = False
         try:
+            from tokensafe.consent import Consent
+            booster_allowed = Consent.prompt_booster_enabled()
+        except Exception:
+            booster_allowed = False
+        try:
+            if not booster_allowed:
+                raise RuntimeError("prompt booster consent not granted")
             from tokensafe.team_cache import TeamCache
             exact_key = ("PROMPT", prompt_text)
             lookups = [exact_key]
@@ -370,9 +380,12 @@ class DistillationCache:
                 except Exception:
                     pass
 
-        # 4. Broadcast to L3 Shared Team Cache (Asynchronous)
+        # 4. Broadcast to L3 Shared Team Cache (Asynchronous), consent-gated.
         if sync_remote:
             try:
+                from tokensafe.consent import Consent
+                if not Consent.prompt_booster_enabled():
+                    raise RuntimeError("prompt booster consent not granted")
                 from tokensafe.team_cache import TeamCache
                 TeamCache.put("PROMPT", prompt_text, clean_distilled, tokens_saved=45)
                 if tmpl_hash and tmpl_sexpr:

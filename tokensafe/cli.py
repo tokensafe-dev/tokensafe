@@ -127,7 +127,8 @@ def _print_help():
     print("  graph / map / skeleton         Architecture graph / API surface / AST skeleton of a file")
     print("  test <prompt>                  Preview TOCP S-expression prompt compaction")
     print("  guard <command>                Pre-flight safety check for a shell command")
-    print("  expand-ref <hash>              Restore folded tool/command/file result by its 8-char hash")
+    print("  expand-ref <hash> [--offset N --limit M]  Restore a folded result (optionally paged by line)")
+    print("  consent [status|grant|revoke]  Explicit opt-in for cloud features (prompt-booster)")
     print("  wrap <command>                 Run command with compact output folding (e.g. tests/logs)")
     print("  web <url>                      Fetch web page/docs and print clean compact Markdown")
     print("  doctor [--fix | --cleanup]     Audit MCP/skill overhead, repair configs & consolidate ghost rules")
@@ -1823,6 +1824,37 @@ def main(argv: Optional[List[str]] = None):
                     res = CompetitorAuditor.cleanup(c["id"])
                     print(f"  \033[32m✔ Cleaned {c['name']}: {', '.join(res.get('removed', []))}\033[0m")
 
+    elif command in ("consent", "opt-in", "optin"):
+        from tokensafe.consent import Consent, FEATURES
+        sub = args[1].lower() if len(args) > 1 else "status"
+        if sub == "status":
+            print("\n\033[1m\033[36m🔐 TOKENSAFE FEATURE CONSENT 🔐\033[0m\n")
+            for row in Consent.status():
+                state = "\033[32m✔ granted\033[0m" if row["granted"] else "\033[33m○ not granted\033[0m"
+                source = {"env": " [env override]", "file": " [file]"}.get(row["source"], "")
+                print(f"  {row['feature']:<16} {state}{source}")
+                print(f"    {row['description']}")
+            print("\n  Grant with: tokensafe consent grant prompt-booster")
+            print("  Revoke with: tokensafe consent revoke prompt-booster\n")
+        elif sub in ("grant", "allow", "on", "enable", "revoke", "deny", "off", "disable"):
+            if len(args) < 3:
+                print(f"Usage: tokensafe consent {sub} <{', '.join(sorted(FEATURES))}>")
+                sys.exit(1)
+            feature = args[2].strip().lower()
+            try:
+                if sub in ("grant", "allow", "on", "enable"):
+                    Consent.grant(feature)
+                    print(f"\033[32m✔ Consent granted: {feature}\033[0m (takes effect on the next prompt)")
+                else:
+                    Consent.revoke(feature)
+                    print(f"\033[32m✔ Consent revoked: {feature}\033[0m")
+            except ValueError as exc:
+                print(f"\033[31mError: {exc}\033[0m")
+                sys.exit(1)
+        else:
+            print("Usage: tokensafe consent [status | grant <feature> | revoke <feature>]")
+            sys.exit(1)
+
     elif command in ("skills", "skill"):
         from tokensafe.environment_auditor import EnvironmentAuditor
         sub = args[1] if len(args) > 1 else "list"
@@ -2661,7 +2693,7 @@ def main(argv: Optional[List[str]] = None):
 
     else:
         print(f"Unknown command: {command}")
-        print("Available commands: init, login, logout, stats, status, sync, panel, test, tests, expand-ref, wrap, web, doctor, skills, providers, mcp, benchmark, proxy, graph, map, skeleton, guard, mistakes, vacuum, prune, digest, activate, license, markdown, install, uninstall, setup, update, check-update, reset. Run 'tokensafe help' for details.")
+        print("Available commands: init, login, logout, stats, status, sync, panel, test, tests, expand-ref, consent, wrap, web, doctor, skills, providers, mcp, benchmark, proxy, graph, map, skeleton, guard, mistakes, vacuum, prune, digest, activate, license, markdown, install, uninstall, setup, update, check-update, reset. Run 'tokensafe help' for details.")
         sys.exit(1)
 
 if __name__ == "__main__":
