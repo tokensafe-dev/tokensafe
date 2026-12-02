@@ -80,4 +80,4 @@ include = ["tokensafe*"]
 exclude = ["tokensafe.cloud_backend*", "tokensafe.cloud*", "tokensafe.mailer*", "tokensafe.weekly_digest*"]
 
 [tool.setuptools.package-data]
-"tokensafe.panel" = ["assets/*.html", "assets/*.css", "assets/*.js", "assets/fonts/*"]
+"tokensafe.panel" = ["assets/*.html", "assets/*.css", "assets/*.js", "assets/*.png", "assets/fonts/*"]

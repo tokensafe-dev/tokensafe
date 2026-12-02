@@ -147,16 +147,16 @@ main, .topbar, .foot { position: relative; z-index: 2; }
   border: 1px solid var(--line);
   box-shadow: var(--e1);
 }
-.brand { display: flex; align-items: center; gap: 12px; min-width: 0; }
+.brand { display: flex; align-items: center; gap: 10px; min-width: 0; }
 .mark {
-  width: 32px; height: 32px; display: grid; place-items: center;
-  border-radius: 9px; color: var(--accent-light);
+  width: 30px; height: 30px; display: grid; place-items: center; flex: none;
+  border-radius: 8px; overflow: hidden;
   background: var(--surface-2);
   border: 1px solid var(--line);
 }
-.mark svg { width: 17px; height: 17px; }
+.mark img { width: 100%; height: 100%; display: block; object-fit: cover; }
 .brand-copy { display: flex; flex-direction: column; line-height: 1.1; }
-.brand-copy h1 { margin: 2px 0 0; font-size: 15px; font-weight: 550; letter-spacing: -0.01em; }
+.brand-copy h1 { margin: 1px 0 0; font-size: 14px; font-weight: 500; letter-spacing: -0.01em; }
 .top-actions { display: flex; align-items: center; gap: 10px; }
 .chips { display: flex; align-items: center; gap: 6px; }
 .chip {

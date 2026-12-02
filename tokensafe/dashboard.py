@@ -6,6 +6,7 @@ Provides colorful CLI reports, Markdown exports, and rich modern HTML widgets.
 import sys
 import os
 import json
+import base64
 import html as html_lib
 from datetime import datetime
 from typing import Dict, Any, List
@@ -358,9 +359,25 @@ class Dashboard:
         return "\n".join(md)
 
     def render_html(self) -> str:
-        """Returns modern, Apple-style interactive HTML dashboard."""
+        """Standalone local dashboard — the instrument-panel layout."""
         summary = self.tracker.get_summary()
         recent = self.tracker.get_recent_events(limit=15)
+
+        logo_b64 = ""
+        for candidate in (
+            os.path.join(os.path.dirname(os.path.abspath(__file__)), "panel", "assets", "logo.png"),
+            os.path.join(BASE_DIR, "assets", "logo.png"),
+        ):
+            try:
+                with open(candidate, "rb") as handle:
+                    logo_b64 = base64.b64encode(handle.read()).decode("ascii")
+                break
+            except OSError:
+                continue
+        logo_tag = (
+            f'<img class="logo" src="data:image/png;base64,{logo_b64}" alt="TokenSafe">'
+            if logo_b64 else '<span class="logo logo-fallback">TS</span>'
+        )
 
         ht = honest_totals(summary)
         total_saved = summary["total_saved_tokens"]  # share denominator only, never shown as a headline
@@ -368,26 +385,28 @@ class Dashboard:
         opt = summary["total_optimized_tokens"]
 
         breakdown_rows = ""
+        breakdown_items = []
         for source, data in summary.get("breakdown", {}).items():
             if source == "CACHE_OBS":
-                continue  # zero-savings observability event — kept out of the savings cards
-            s_name = html_lib.escape(str(EVENT_NAMES.get(source, source)))
-            s_pct = round((data['saved'] / total_saved * 100.0), 1) if total_saved > 0 else 0
+                continue  # zero-savings observability event — kept out of the savings rows
+            breakdown_items.append({
+                "name": html_lib.escape(str(EVENT_NAMES.get(source, source))),
+                "saved": int(data.get("saved", 0) or 0),
+                "count": int(data.get("count", 0) or 0),
+                "pct": round((data['saved'] / total_saved * 100.0), 1) if total_saved > 0 else 0,
+                "basis": html_lib.escape(basis_label(source, data)),
+            })
+        breakdown_items.sort(key=lambda item: item["saved"], reverse=True)
+        max_saved = max((item["saved"] for item in breakdown_items), default=1) or 1
+        for item in breakdown_items:
+            width = max(1.0, round(item["saved"] / max_saved * 100.0, 1))
             breakdown_rows += f"""
-            <div class="source-card">
-              <div class="source-header">
-                <span class="source-name">{s_name}</span>
-                <span class="source-saved">+{data['saved']:,} tokens</span>
-              </div>
-              <div class="progress-track">
-                <div class="progress-fill" style="width: {s_pct}%;"></div>
-              </div>
-              <div class="source-footer">
-                <span>{data['count']} events · {html_lib.escape(basis_label(source, data))}</span>
-                <span>{s_pct}% of total savings</span>
-              </div>
-            </div>
-            """
+            <div class="stage-row">
+              <span class="stage-name">{item['name']}</span>
+              <span class="stage-bar"><i style="width: {width}%"></i></span>
+              <span class="stage-value">+{item['saved']:,}</span>
+              <span class="stage-meta">{item['count']:,} · {item['basis']} · {item['pct']}%</span>
+            </div>"""
 
         recent_rows = ""
         for ev in recent:
@@ -396,42 +415,38 @@ class Dashboard:
             details = raw_details if isinstance(raw_details, dict) else {}
             scope = html_lib.escape(str(details.get("target_file") or details.get("action") or ev["event_type"]))
             ev_type_esc = html_lib.escape(str(ev['event_type']))
+            basis = html_lib.escape(str(ev.get("measurement") or "measured"))
             recent_rows += f"""
             <tr>
-              <td><span class="badge time">{t_str}</span></td>
-              <td><span class="badge type">{ev_type_esc}</span></td>
+              <td class="mono dim">{t_str}</td>
+              <td class="mono">{ev_type_esc}</td>
               <td class="scope-cell">{scope}</td>
-              <td class="tokens-cell">{ev['original_tokens']:,} ➔ {ev['optimized_tokens']:,}</td>
-              <td class="saved-cell">+{ev['saved_tokens']:,} (-{ev['reduction_pct']}%)</td>
-            </tr>
-            """
+              <td class="mono dim">{ev['original_tokens']:,} → {ev['optimized_tokens']:,}</td>
+              <td class="mono dim">{basis}</td>
+              <td class="saved-cell">+{ev['saved_tokens']:,}</td>
+            </tr>"""
 
         tier, payload = LicenseManager.get_active_license()
         if tier in ("guest", "free"):
             monthly_saved = self.tracker.get_monthly_saved_tokens()
             limit = 50_000 if tier == "guest" else 500_000
             q_pct = min(100.0, round(monthly_saved / limit * 100.0, 1))
-            edition_label = "Guest Mode (50k):" if tier == "guest" else "Community Edition:"
-            cta_text = "Login / Upgrade" if tier == "guest" else "Upgrade to Solo (Unlimited)"
+            edition = "Guest mode" if tier == "guest" else "Community"
+            cta_text = "Upgrade" if tier == "guest" else "Upgrade to Solo"
             banner_html = f"""
-    <div style="background: rgba(234, 179, 8, 0.1); border: 1px solid rgba(234, 179, 8, 0.3); border-radius: 12px; padding: 14px 18px; margin-bottom: 24px; display: flex; justify-content: space-between; align-items: center; font-size: 13px;">
-      <div>
-        <strong style="color: #eab308;">⚡ {edition_label}</strong> {monthly_saved:,} / {limit:,} free measured tokens saved this month ({q_pct}%).
-      </div>
-      <a href="https://tokensafe.dev/pricing" target="_blank" style="background: #10b981; color: #090a0f; font-weight: 700; padding: 6px 14px; border-radius: 8px; text-decoration: none; font-size: 12px;">{cta_text}</a>
-    </div>
-            """
+    <div class="license-strip">
+      <span class="license-text"><b>{edition}</b> · {monthly_saved:,} / {limit:,} measured tokens this month ({q_pct}%)</span>
+      <span class="license-meter"><i style="width: {q_pct}%"></i></span>
+      <a class="license-cta" href="https://tokensafe.dev/pricing" target="_blank" rel="noreferrer">{cta_text}</a>
+    </div>"""
         else:
             email_esc = html_lib.escape(str(payload.get('email', '')))
-            tier_esc = html_lib.escape(str(tier.upper()))
+            tier_label = html_lib.escape(str(tier).capitalize())
             banner_html = f"""
-    <div style="background: rgba(16, 185, 129, 0.1); border: 1px solid rgba(16, 185, 129, 0.3); border-radius: 12px; padding: 14px 18px; margin-bottom: 24px; display: flex; justify-content: space-between; align-items: center; font-size: 13px;">
-      <div>
-        <strong style="color: #10b981;">⚡ License Active:</strong> TokenSafe {tier_esc} Plan (Unlimited Tokens).
-      </div>
-      <span style="color: #9ca3af; font-size: 12px;">{email_esc}</span>
-    </div>
-            """
+    <div class="license-strip">
+      <span class="license-text"><b>{tier_label}</b> · unlimited local optimization</span>
+      <span class="license-email">{email_esc}</span>
+    </div>"""
 
         html = f"""<!DOCTYPE html>
 <html lang="en">
@@ -441,48 +456,112 @@ class Dashboard:
   <title>⚡ TokenSafe Context Optimizer Dashboard</title>
   <style>
     :root {{
-      --bg: #090a0f;
-      --card-bg: rgba(22, 27, 34, 0.7);
-      --border: rgba(255, 255, 255, 0.08);
-      --accent: #00f2fe;
-      --accent-grad: linear-gradient(135deg, #4facfe 0%, #00f2fe 100%);
-      --green: #10b981;
-      --text: #f3f4f6;
-      --text-dim: #9ca3af;
+      --canvas: #0d0d0e;
+      --surface: #151517;
+      --surface-2: #1b1b1e;
+      --line: rgba(255, 255, 255, 0.07);
+      --ink: #ededef;
+      --ink-2: #a1a1aa;
+      --ink-3: #8e8e96;
+      --ink-4: #6b6b73;
+      --accent: #10b981;
+      --accent-light: #34d399;
+      --mono: "JetBrains Mono", ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
     }}
-    * {{ box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", Roboto, sans-serif; }}
-    body {{ background: var(--bg); color: var(--text); padding: 40px 20px; display: flex; justify-content: center; }}
-    .container {{ width: 100%; max-width: 1000px; }}
-    .header {{ margin-bottom: 32px; display: flex; justify-content: space-between; align-items: flex-end; }}
-    .title {{ font-size: 28px; font-weight: 700; background: var(--accent-grad); -webkit-background-clip: text; -webkit-text-fill-color: transparent; }}
-    .subtitle {{ color: var(--text-dim); font-size: 14px; margin-top: 4px; }}
-    
-    .stats-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 16px; margin-bottom: 32px; }}
-    .stat-card {{ background: var(--card-bg); border: 1px solid var(--border); border-radius: 16px; padding: 20px; backdrop-filter: blur(12px); }}
-    .stat-label {{ font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; color: var(--text-dim); margin-bottom: 8px; }}
-    .stat-value {{ font-size: 32px; font-weight: 800; color: #fff; }}
-    .stat-value.highlight {{ color: var(--green); }}
+    * {{ box-sizing: border-box; margin: 0; padding: 0; }}
+    body {{
+      min-height: 100vh; padding: 20px 16px 40px;
+      background: var(--canvas); color: var(--ink);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Hiragino Sans", sans-serif;
+      font-size: 14px; line-height: 1.55; -webkit-font-smoothing: antialiased;
+    }}
+    .page {{ max-width: 1100px; margin: 0 auto; }}
+    .topbar {{
+      display: flex; align-items: center; justify-content: space-between; gap: 16px;
+      padding: 10px 14px; margin-bottom: 14px;
+      border: 1px solid var(--line); border-radius: 14px; background: var(--surface);
+    }}
+    .brand {{ display: flex; align-items: center; gap: 10px; min-width: 0; }}
+    .logo {{ width: 30px; height: 30px; border-radius: 8px; display: block; flex: none; }}
+    .logo-fallback {{
+      display: grid; place-items: center; background: var(--surface-2);
+      color: var(--accent-light); font-family: var(--mono); font-size: 11px; font-weight: 600;
+    }}
+    .brand h1 {{ font-size: 14px; font-weight: 500; letter-spacing: -0.01em; line-height: 1.2; }}
+    .brand p {{ font-size: 11px; color: var(--ink-3); }}
+    .live {{ display: inline-flex; align-items: center; gap: 7px; font-size: 11px; color: var(--ink-3); white-space: nowrap; }}
+    .live i {{ width: 6px; height: 6px; border-radius: 50%; background: var(--ink-4); }}
+    .live[data-state="live"] i {{ background: var(--accent); }}
+    .live[data-state="offline"] i {{ background: var(--danger, #e05572); }}
 
-    .section-title {{ font-size: 18px; font-weight: 700; margin-bottom: 16px; display: flex; align-items: center; gap: 8px; }}
-    .sources-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; margin-bottom: 32px; }}
-    .source-card {{ background: var(--card-bg); border: 1px solid var(--border); border-radius: 14px; padding: 18px; }}
-    .source-header {{ display: flex; justify-content: space-between; font-weight: 600; font-size: 14px; margin-bottom: 10px; }}
-    .source-saved {{ color: var(--green); }}
-    .progress-track {{ height: 8px; background: rgba(255,255,255,0.06); border-radius: 4px; overflow: hidden; margin-bottom: 8px; }}
-    .progress-fill {{ height: 100%; background: var(--accent-grad); border-radius: 4px; }}
-    .source-footer {{ display: flex; justify-content: space-between; font-size: 12px; color: var(--text-dim); }}
+    .license-strip {{
+      display: flex; align-items: center; gap: 14px; flex-wrap: wrap;
+      padding: 10px 14px; margin-bottom: 14px;
+      border: 1px solid var(--line); border-radius: 12px; background: var(--surface);
+      font-size: 12px; color: var(--ink-3);
+    }}
+    .license-text b {{ color: var(--ink-2); font-weight: 500; }}
+    .license-meter {{ flex: 1; min-width: 120px; height: 4px; border-radius: 2px; background: rgba(255, 255, 255, 0.07); overflow: hidden; }}
+    .license-meter i {{ display: block; height: 100%; background: var(--accent); }}
+    .license-cta {{ color: var(--accent-light); text-decoration: none; font-size: 12px; }}
+    .license-cta:hover {{ text-decoration: underline; }}
+    .license-email {{ margin-left: auto; font-family: var(--mono); font-size: 11px; }}
 
-    .table-card {{ background: var(--card-bg); border: 1px solid var(--border); border-radius: 16px; overflow: hidden; }}
-    table {{ width: 100%; border-collapse: collapse; text-align: left; font-size: 13px; }}
-    th {{ background: rgba(255,255,255,0.03); padding: 14px 18px; color: var(--text-dim); font-weight: 600; border-bottom: 1px solid var(--border); }}
-    td {{ padding: 14px 18px; border-bottom: 1px solid var(--border); }}
-    tr:last-child td {{ border-bottom: none; }}
-    .badge {{ padding: 3px 8px; border-radius: 6px; font-size: 11px; font-weight: 600; font-family: monospace; }}
-    .badge.time {{ background: rgba(255,255,255,0.06); color: var(--text-dim); }}
-    .badge.type {{ background: rgba(79, 172, 254, 0.15); color: #4facfe; }}
-    .scope-cell {{ font-weight: 500; }}
-    .tokens-cell {{ color: var(--text-dim); font-family: monospace; }}
-    .saved-cell {{ color: var(--green); font-weight: 600; }}
+    .hero {{
+      display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr);
+      margin-bottom: 24px; border: 1px solid var(--line); border-radius: 16px;
+      background: var(--surface); overflow: hidden;
+    }}
+    .hero-main {{ padding: 22px; border-right: 1px solid var(--line); }}
+    .hero-side {{ padding: 22px; display: flex; flex-direction: column; justify-content: center; gap: 12px; }}
+    .label {{ font-size: 11px; color: var(--ink-3); }}
+    .big {{
+      margin: 6px 0 0; font-size: clamp(38px, 5vw, 58px); font-weight: 400;
+      letter-spacing: -0.035em; line-height: 1; font-variant-numeric: tabular-nums;
+    }}
+    .hero-sub {{ margin: 8px 0 0; font-size: 12.5px; color: var(--ink-2); font-variant-numeric: tabular-nums; }}
+    .hero-sub .accent {{ color: var(--accent-light); font-weight: 500; }}
+    .hero-legend {{ display: flex; flex-wrap: wrap; gap: 10px 28px; margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--line); }}
+    .hero-legend div {{ display: flex; flex-direction: column; gap: 1px; }}
+    .hero-legend span {{ font-size: 11px; color: var(--ink-3); }}
+    .hero-legend b {{ font-family: var(--mono); font-weight: 500; font-size: 12px; color: var(--ink-2); font-variant-numeric: tabular-nums; }}
+    .side-row {{ display: flex; align-items: baseline; justify-content: space-between; gap: 12px; padding-bottom: 10px; border-bottom: 1px solid var(--line); }}
+    .side-row:last-child {{ border-bottom: 0; padding-bottom: 0; }}
+    .side-row span {{ font-size: 11px; color: var(--ink-3); }}
+    .side-row b {{ font-family: var(--mono); font-weight: 500; font-size: 13px; color: var(--ink-2); font-variant-numeric: tabular-nums; }}
+
+    .block {{ margin-bottom: 24px; }}
+    .block-head {{ display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 10px; }}
+    .block-head h2 {{ font-size: 16px; font-weight: 500; letter-spacing: -0.01em; }}
+    .block-head .meta {{ font-family: var(--mono); font-size: 10.5px; color: var(--ink-4); }}
+    .rows {{ border: 1px solid var(--line); border-radius: 14px; background: var(--surface); overflow: hidden; }}
+    .stage-row {{
+      display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(80px, 1fr) auto auto;
+      align-items: center; gap: 14px; padding: 9px 14px; border-bottom: 1px solid var(--line);
+    }}
+    .stage-row:last-child {{ border-bottom: 0; }}
+    .stage-name {{ font-size: 12px; color: var(--ink-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }}
+    .stage-bar {{ height: 4px; border-radius: 2px; background: rgba(255, 255, 255, 0.06); overflow: hidden; }}
+    .stage-bar i {{ display: block; height: 100%; background: var(--accent); }}
+    .stage-value {{ font-family: var(--mono); font-size: 11.5px; color: var(--ink-2); text-align: right; font-variant-numeric: tabular-nums; }}
+    .stage-meta {{ font-family: var(--mono); font-size: 10px; color: var(--ink-4); white-space: nowrap; }}
+
+    .table-wrap {{ border: 1px solid var(--line); border-radius: 14px; background: var(--surface); overflow: auto; }}
+    table {{ width: 100%; border-collapse: collapse; text-align: left; font-size: 12px; }}
+    th {{ padding: 10px 14px; font-size: 11px; font-weight: 500; color: var(--ink-3); border-bottom: 1px solid var(--line); white-space: nowrap; }}
+    td {{ padding: 9px 14px; border-bottom: 1px solid var(--line); }}
+    tr:last-child td {{ border-bottom: 0; }}
+    .mono {{ font-family: var(--mono); font-variant-numeric: tabular-nums; }}
+    .dim {{ color: var(--ink-3); }}
+    .scope-cell {{ color: var(--ink-2); max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }}
+    .saved-cell {{ font-family: var(--mono); color: var(--accent-light); text-align: right; font-variant-numeric: tabular-nums; }}
+    .foot {{ margin-top: 28px; font-size: 11px; color: var(--ink-4); text-align: center; }}
+    @media (max-width: 760px) {{
+      .hero {{ grid-template-columns: 1fr; }}
+      .hero-main {{ border-right: 0; border-bottom: 1px solid var(--line); }}
+      .stage-row {{ grid-template-columns: minmax(0, 1fr) auto; }}
+      .stage-bar, .stage-meta {{ display: none; }}
+    }}
   </style>
 </head>
 <body>
