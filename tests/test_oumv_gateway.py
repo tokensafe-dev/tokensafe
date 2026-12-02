@@ -512,6 +512,51 @@ class TestOUMVGateway(unittest.TestCase):
         finally:
             shutil.rmtree(tmp_home, ignore_errors=True)
 
+    def test_descriptor_written_by_a_dead_process_is_not_trusted(self):
+        # §9.2 (revision v1.36): pid liveness, not just mtime — a crashed writer
+        # must not keep pinning clients to a dead endpoint (or its token).
+        import subprocess
+        dead = subprocess.Popen(["true"])
+        dead.wait()
+        path = self._write_global_descriptor(self.test_dir, {
+            "pid": dead.pid,
+            "frontend": {"name": "dead", "url": "http://127.0.0.1:1/__oumv/rpc"},
+        })
+        self.assertFalse(OUMVGateway._descriptor_path_is_trusted(path, self.test_dir))
+
+        live = self._write_global_descriptor(self.test_dir, {
+            "pid": os.getpid(),
+            "frontend": {"name": "live", "url": "http://127.0.0.1:1/__oumv/rpc"},
+        })
+        self.assertTrue(OUMVGateway._descriptor_path_is_trusted(live, self.test_dir))
+
+    def test_descriptor_authToken_is_the_canonical_key(self):
+        # Wire 1.11.0 renamed the field; the gateway reads it and re-emits both keys.
+        tmp_home = tempfile.mkdtemp(prefix="tokensafe_home_")
+        try:
+            with patch.dict(os.environ, {"TOKENSAFE_HOME": tmp_home}):
+                live_url = f"http://127.0.0.1:{self._listener_port()}/__oumv/rpc"
+                global_rt = OUMVGateway.global_runtime_file(self.test_dir)
+                os.makedirs(os.path.dirname(global_rt), exist_ok=True)
+                with open(global_rt, "w", encoding="utf-8") as f:
+                    json.dump({
+                        "workspaceRoot": os.path.realpath(self.test_dir),
+                        "frontend": {
+                            "name": "vue",
+                            "version": "3.5.0",
+                            "url": live_url,
+                            "authToken": "new-token",
+                        },
+                    }, f)
+                os.chmod(global_rt, 0o600)
+                OUMVGateway._workspace_states.clear()
+                st = OUMVGateway._check_workspace_runtime_files(self.test_dir)
+                self.assertIsNotNone(st["fe"])
+                self.assertEqual(st["fe"]["authToken"], "new-token")
+                self.assertEqual(st["fe"]["sessionToken"], "new-token")
+        finally:
+            shutil.rmtree(tmp_home, ignore_errors=True)
+
     def test_corrupt_descriptor_is_reported_and_not_adopted(self):
         corrupt = self._write_global_descriptor(self.test_dir, {})
         with open(corrupt, "w", encoding="utf-8") as f:

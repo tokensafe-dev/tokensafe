@@ -1411,7 +1411,8 @@ def _runtime_liveness(workspace_dir: str) -> Dict[str, Dict[str, Any]]:
                              "reason": "descriptor points at a non-loopback host (refused)"})
                 continue
             token = (
-                info.get("session_token") or info.get("sessionToken")
+                info.get("auth_token") or info.get("authToken")
+                or info.get("session_token") or info.get("sessionToken")
                 or oumv_home.read_session_token(ws, kind)
             )
             key = (url, token)

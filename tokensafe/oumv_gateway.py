@@ -352,7 +352,7 @@ class OUMVGateway:
         for slot in ("fe", "be"):
             entry = st.get(slot)
             if entry and entry.get("source") != "descriptor":
-                handshake = cls._handshake(entry.get("url"), entry.get("sessionToken"))
+                handshake = cls._handshake(entry.get("url"), entry.get("authToken") or entry.get("sessionToken"))
                 if handshake is None or not cls._probed_runtime_belongs_to(handshake, entry["url"], ws):
                     st[slot] = None
 
@@ -407,6 +407,31 @@ class OUMVGateway:
         return os.path.join(tokensafe_home, "runtimes", f"{ws_id}.json")
 
     @staticmethod
+    def _pid_is_alive(pid: Any) -> bool:
+        """§9.2 liveness: a descriptor whose writer process is gone is stale.
+
+        POSIX only — Windows has no signal-0 probe, so there the mtime/heartbeat
+        age check (``_DESCRIPTOR_MAX_AGE_SEC``) remains the liveness signal.
+        """
+        try:
+            value = int(pid)
+        except (TypeError, ValueError):
+            return True
+        if value <= 0 or value == os.getpid():
+            return True
+        if os.name != "posix":
+            return True
+        try:
+            os.kill(value, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        except OSError:
+            return False
+        return True
+
+    @staticmethod
     def _descriptor_path_is_trusted(path: str, workspace_dir: Optional[str] = None) -> bool:
         """Only the global registry is trusted; a repo-local descriptor is not.
 
@@ -426,6 +451,10 @@ class OUMVGateway:
                 return False  # group/world-readable: the descriptor carries a token
             with open(canonical, "r", encoding="utf-8") as f:
                 data = json.load(f)
+            # §9.2 liveness (revision v1.36): a crashed run must not pin clients to
+            # a dead endpoint, and its token must not be read from a corpse.
+            if not OUMVGateway._pid_is_alive(data.get("pid")):
+                return False
             recorded = (
                 data.get("workspaceRoot")
                 or (data.get("frontend") or {}).get("workspaceRoot")
@@ -515,7 +544,8 @@ class OUMVGateway:
                 # Node given only the env token) were launched by TokenSafe with a
                 # token it recorded outside the repo.
                 token = (
-                    info.get("session_token") or info.get("sessionToken")
+                    info.get("auth_token") or info.get("authToken")
+                    or info.get("session_token") or info.get("sessionToken")
                     or oumv_home.read_session_token(workspace_dir, kind)
                 )
                 handshake = cls._handshake(url, token)
@@ -528,6 +558,8 @@ class OUMVGateway:
                     "version": info.get("version", "1.0.0"),
                     "url": url,
                     "sessionToken": token,
+                    # Wire 1.11.0 canonical name; the legacy key stays for one MINOR.
+                    "authToken": token,
                     "healthy": True,
                     "source": "descriptor",
                     "capabilities": cls._caps_from_handshake(handshake),
@@ -572,7 +604,7 @@ class OUMVGateway:
             for key in ("frontend", "backend"):
                 info = data.get(key)
                 if info and info.get("url") and cls._runtime_is_reachable(
-                    info["url"], info.get("sessionToken")
+                    info["url"], info.get("authToken") or info.get("sessionToken")
                 ):
                     live = True
             if not live:
@@ -713,6 +745,8 @@ class OUMVGateway:
                 "version": info.get("version", "1.0.0"),
                 "url": url,
                 "sessionToken": used_token,
+            # Wire 1.11.0 canonical name; the legacy key stays for one MINOR.
+            "authToken": used_token,
                 "healthy": True,
                 "source": "probe",
                 "capabilities": cls._caps_from_handshake(res),
@@ -792,8 +826,8 @@ class OUMVGateway:
             for _key, st in cls._states_snapshot():
                 for slot in ("fe", "be"):
                     entry = st.get(slot)
-                    if entry and entry.get("url") == endpoint_url and entry.get("sessionToken"):
-                        token = entry["sessionToken"]
+                    if entry and entry.get("url") == endpoint_url and (entry.get("authToken") or entry.get("sessionToken")):
+                        token = entry.get("authToken") or entry["sessionToken"]
                         break
                 if token:
                     break

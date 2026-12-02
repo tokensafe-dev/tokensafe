@@ -3376,6 +3376,15 @@ class GraphEngine:
             return lock
 
     @classmethod
+    def is_warm(cls, root_dir: str = ".") -> bool:
+        """True when a fresh graph already exists (§6: local beats an L3 lookup)."""
+        root_abs = os.path.abspath(root_dir)
+        rescan_ttl = float(os.environ.get("TOKENSAFE_GRAPH_TTL", "60.0"))
+        with cls._instances_lock:
+            graph = cls._instances.get(root_abs)
+        return bool(graph and graph.symbols and (time.time() - graph.last_scanned) <= rescan_ttl)
+
+    @classmethod
     def get_instance(cls, root_dir: str = ".") -> CodeGraph:
         root_abs = os.path.abspath(root_dir)
         # Rescans are full AST crawls; a 3s TTL caused near-constant rescans on every

@@ -65,7 +65,7 @@ class ConsentTest(unittest.TestCase):
 
     def test_distiller_uses_l3_when_consented(self):
         Consent.grant("prompt_booster")
-        with mock.patch(
+        with mock.patch.dict(os.environ, {"TOKENSAFE_L3_MIN_PROMPT_CHARS": "0"}), mock.patch(
             "tokensafe.team_cache.TeamCache.get_many",
             return_value={("PROMPT", "a very long prompt text for the cache"): "distilled!"},
         ):
