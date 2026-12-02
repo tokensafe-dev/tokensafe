@@ -1,0 +1,189 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="panel-token" content="__PANEL_TOKEN__">
+<meta name="color-scheme" content="dark">
+<title>TokenSafe · Control Panel</title>
+<link rel="stylesheet" href="/assets/app.css">
+<link rel="preload" as="font" type="font/woff2" href="/assets/fonts/PlusJakartaSans-latin.woff2" crossorigin>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%23161618'/%3E%3Cpath d='M18.4 5 9 18.2h5.2L13 27l9.6-13.4h-5.3L18.4 5Z' fill='%2310B981'/%3E%3C/svg%3E">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <span class="mark" aria-hidden="true">
+      <svg viewBox="0 0 24 24" fill="none"><path d="M13.6 2.5 5.2 14.1h4.6L9.2 21.5l8.6-12h-4.7l.5-7Z" fill="currentColor"/></svg>
+    </span>
+    <div class="brand-copy">
+      <span class="eyebrow">Local runtime</span>
+      <h1>Control Panel</h1>
+    </div>
+  </div>
+  <div class="top-actions">
+    <div class="chips" id="version-chips" aria-label="Versions"></div>
+    <span class="conn" id="conn"><i></i><span>local</span></span>
+    <button class="icon-btn" id="refresh" aria-label="Refresh data" title="Refresh">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4v7h-7"/></svg>
+    </button>
+    <button class="kbd-btn" id="palette-open" aria-label="Open command palette"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M15 6h4a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4"/><path d="M9 3h6v4H9z"/></svg><span>K</span></button>
+  </div>
+</header>
+
+<main>
+  <section class="bento" aria-label="Overview">
+    <article class="card hero" data-reveal>
+      <div class="card-top">
+        <span class="eyebrow">Measured · last 30 days</span>
+        <span class="tag" id="hero-basis">measured</span>
+      </div>
+      <p class="hero-number"><span id="hero-value">0</span><span class="hero-unit">tokens</span></p>
+      <p class="hero-sub"><span id="hero-usd">$0.00</span><span class="sep"></span><span id="hero-retained">0 from retained events</span></p>
+      <div class="spark-wrap">
+        <svg id="spark" viewBox="0 0 640 132" preserveAspectRatio="none" aria-hidden="true"></svg>
+        <div class="spark-axis"><span id="spark-start">—</span><span id="spark-end">today</span></div>
+      </div>
+      <dl class="hero-legend">
+        <div><dt>Retained live</dt><dd id="hero-live">—</dd></div>
+        <div><dt>Estimated</dt><dd id="hero-est">—</dd></div>
+        <div><dt>Legacy</dt><dd id="hero-legacy">—</dd></div>
+        <div><dt>Reduction</dt><dd id="hero-reduction">—</dd></div>
+      </dl>
+    </article>
+
+    <article class="card week" data-reveal>
+      <div class="card-top"><span class="eyebrow">This week</span><span class="mono dim" id="week-range"></span></div>
+      <p class="metric"><span id="week-value">0</span><span class="metric-unit">saved</span></p>
+      <div class="bars" id="week-bars" role="img" aria-label="Daily savings for the last seven days"></div>
+      <div class="mini-rows">
+        <div><span>Daily avg</span><b id="week-events">0</b></div>
+        <div><span>Value</span><b id="week-usd">$0.00</b></div>
+        <div><span>Today</span><b id="week-today">0 steps</b></div>
+      </div>
+    </article>
+
+    <article class="card grade" data-reveal>
+      <div class="card-top"><span class="eyebrow">Context health</span><span class="tag" id="grade-basis">estimated</span></div>
+      <div class="grade-row">
+        <div class="ring-wrap">
+          <svg class="ring" viewBox="0 0 128 128" aria-hidden="true">
+            <circle class="ring-track" cx="64" cy="64" r="54"></circle>
+            <circle class="ring-fill" id="ring-fill" cx="64" cy="64" r="54"></circle>
+          </svg>
+          <div class="grade-center"><span id="grade-letter">?</span><span id="grade-label">Unknown</span></div>
+        </div>
+        <dl class="grade-meta">
+          <div><dt>Headroom</dt><dd id="grade-headroom">—</dd></div>
+          <div><dt>Static tax</dt><dd id="grade-tax">—</dd></div>
+          <div><dt>Score</dt><dd id="grade-score">—</dd></div>
+        </dl>
+      </div>
+      <p class="note" id="grade-note">Waiting for a first measurement.</p>
+    </article>
+
+    <article class="card steps" data-reveal>
+      <div class="card-top"><span class="eyebrow">Today</span><span class="mono dim">statusline</span></div>
+      <p class="metric"><span id="today-steps">0</span><span class="metric-unit">steps</span></p>
+      <div class="mini-rows">
+        <div><span>Saved today</span><b id="today-saved">0</b></div>
+        <div><span>Sessions</span><b id="sessions">0</b></div>
+        <div><span>All events</span><b id="all-events">0</b></div>
+      </div>
+      <p class="note dim" id="steps-note">Positive-savings events since midnight.</p>
+    </article>
+
+    <article class="card license" data-reveal>
+      <div class="card-top"><span class="eyebrow">License</span><span class="tag" id="tier-tag">guest</span></div>
+      <p class="metric small"><span id="oumv-profile">read-only</span><span class="metric-unit">OUMV profile</span></p>
+      <div class="meter" id="quota-meter" hidden><div class="meter-fill" id="quota-fill"></div></div>
+      <p class="note dim" id="quota-note">—</p>
+      <div class="mini-rows">
+        <div><span>Telemetry</span><b id="sync-state">—</b></div>
+        <div><span>Pending</span><b id="sync-pending">—</b></div>
+      </div>
+    </article>
+
+    <article class="card versions" data-reveal>
+      <div class="card-top"><span class="eyebrow">Versions</span><button class="btn tiny" id="check-update">Check</button></div>
+      <dl class="version-rows" id="version-rows"></dl>
+      <p class="note dim" id="update-note">Update state comes from the local cache.</p>
+    </article>
+  </section>
+
+  <section class="projects-block" aria-label="Projects">
+    <div class="section-head" data-reveal>
+      <div>
+        <span class="eyebrow">OUMV</span>
+        <h2>Projects <span class="count" id="project-count">0</span></h2>
+      </div>
+      <button class="btn ghost" id="add-project">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+        Add project
+      </button>
+    </div>
+    <div class="project-grid" id="project-grid"></div>
+    <p class="empty" id="projects-empty" hidden>No projects discovered. Add one, or launch the panel from a project directory.</p>
+  </section>
+</main>
+
+<footer class="foot"><span id="foot-data">~/.tokensafe/data</span><span class="sep"></span>loopback only<span class="sep"></span>127.0.0.1</footer>
+
+<div class="overlay" id="add-layer" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="add-title">
+    <span class="eyebrow">Registry</span>
+    <h3 id="add-title">Add a project</h3>
+    <p class="note dim">Any directory with a package.json, go.mod, pyproject.toml or an OUMV config.</p>
+    <input id="add-path" placeholder="/Users/you/code/app" spellcheck="false" autocomplete="off">
+    <div class="modal-actions">
+      <button class="btn ghost" data-close>Cancel</button>
+      <button class="btn primary" id="add-submit">Add project</button>
+    </div>
+  </div>
+</div>
+
+<div class="overlay drawer-layer" id="drawer-layer" hidden>
+  <aside class="drawer" role="dialog" aria-modal="true" aria-labelledby="drawer-title">
+    <header class="drawer-head">
+      <div>
+        <span class="eyebrow" id="drawer-eyebrow">project</span>
+        <h2 id="drawer-title">—</h2>
+        <p class="mono dim" id="drawer-path"></p>
+      </div>
+      <button class="icon-btn" data-close aria-label="Close">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="m6 6 12 12M18 6 6 18"/></svg>
+      </button>
+    </header>
+    <div class="drawer-body" id="drawer-body"></div>
+  </aside>
+</div>
+
+<section class="console" id="console" hidden aria-label="Command output">
+  <header class="console-head">
+    <span class="console-title"><i class="spinner" id="console-spin" hidden></i><span id="console-label">Command</span></span>
+    <div class="console-actions">
+      <span class="mono dim" id="console-status"></span>
+      <button class="btn tiny" id="console-cancel" hidden>Stop</button>
+      <button class="icon-btn" id="console-close" aria-label="Close console">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="m6 6 12 12M18 6 6 18"/></svg>
+      </button>
+    </div>
+  </header>
+  <pre id="console-out" class="console-out" tabindex="0"></pre>
+</section>
+
+<div class="overlay palette-layer" id="palette-layer" hidden>
+  <div class="palette" role="dialog" aria-modal="true" aria-label="Command palette">
+    <div class="palette-input">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4.5 4.5"/></svg>
+      <input id="palette-input" placeholder="Run a command or jump to a project…" autocomplete="off" spellcheck="false">
+    </div>
+    <div class="palette-list" id="palette-list" role="listbox"></div>
+    <div class="palette-foot"><span><kbd>↑</kbd><kbd>↓</kbd> navigate</span><span><kbd>↵</kbd> run</span><span><kbd>esc</kbd> close</span></div>
+  </div>
+</div>
+
+<div class="toasts" id="toasts" aria-live="polite"></div>
+<script type="module" src="/assets/app.js"></script>
+</body>
+</html>
