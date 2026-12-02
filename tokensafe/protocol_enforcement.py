@@ -1,0 +1,637 @@
+"""Executable enforcement of the TokenSafe MCP protocol.
+
+The protocol used to live only in the system prompt: terminal ``grep``/``find``
+were blocked, but raw reads, native searches, shell ``cat`` and multi-file edits
+went through untouched. This module makes the rule observable (``MCP_BYPASS``
+events), reminds the agent on the next turn, and in ``deny`` mode redirects the
+four highest-cost bypasses to the MCP tools.
+
+Mode precedence: ``TOKENSAFE_MCP_ENFORCEMENT`` env > ``data/config.json``
+``mcp_enforcement`` > ``advise``. Every entry point is fail-open: a broken
+config or metrics DB must never block the host.
+"""
+
+import json
+import os
+import re
+import shlex
+import time
+from typing import Any, Dict, Optional
+
+MODE_OFF = "off"
+MODE_ADVISE = "advise"
+MODE_DENY = "deny"
+_MODES = (MODE_OFF, MODE_ADVISE, MODE_DENY)
+
+DEFAULT_MIN_LINES = 250
+DEFAULT_MIN_BYTES = 8000
+DEFAULT_MAX_DENIALS = 3
+
+CODE_EXTS = {
+    ".py", ".ts", ".tsx", ".js", ".jsx", ".go", ".rs", ".java", ".kt", ".swift",
+    ".c", ".cpp", ".h", ".hpp", ".cs", ".rb", ".php", ".vue", ".svelte",
+}
+
+# Modern MCP surface plus the legacy FULL_TOOLS names. Bare ambiguous host
+# names (list_dir, grep, glob) are deliberately excluded: a host's native
+# list_dir must never count as a TokenSafe MCP call.
+_MCP_MODERN = frozenset({
+    "smart_read_file", "scoped_search", "apply_edits", "repo_map",
+    "session_context", "oumv", "run_helper",
+})
+_MCP_LEGACY = frozenset({
+    "smart_bundle", "get_architecture_graph", "get_api_surface",
+    "compress_prompt", "context_budget", "compact_conversation",
+    "sanitize_command", "slice_diff", "get_token_savings_metrics",
+    "guard_inspect", "expand_ref", "read_web_page", "query_dependency",
+    "slice_external_type", "optimize_image", "prune_superseded",
+    "get_mistakes", "oumv_status", "oumv_observe", "oumv_understand",
+    "oumv_mutate", "oumv_verify", "oumv_graph", "batch_search",
+})
+_MCP_BARE_SAFE = _MCP_MODERN | _MCP_LEGACY
+
+_TARGET_PREFIX_RE = re.compile(r"^(?:mcp_+)?(?:tokensafe_+)+([a-z0-9_]+)$")
+
+_READ_BOUND_KEYS = (
+    "offset", "limit", "StartLine", "EndLine", "startLine", "endLine",
+    "start_line", "end_line",
+)
+_READ_PATH_KEYS = ("file_path", "Path", "path", "FilePath", "TargetFile")
+_SHELL_READ_TOKENS = ("cat", "bat", "less", "more")
+_NATIVE_SEARCH_NAMES = frozenset({"grep_search", "grep", "search_codebase", "codebase_search"})
+_MULTI_FILE_EDIT_NAMES = frozenset({"multi_replace_file_content", "multi_file_edit"})
+
+_EVENT_BYPASS = "MCP_BYPASS"
+_EVENT_MCP_USED = "MCP_TOOL_USED"
+_EVENT_DEGRADED = "MCP_ENFORCEMENT_DEGRADED"
+_EVENT_AUDIT = "MCP_PROTOCOL_AUDIT"
+
+REMINDER_TEXT = (
+    "[TokenSafe MCP protocol] A raw code-inspection call bypassed the TokenSafe tools. Route it through:\n"
+    "• tokensafe:smart_read_file(path, symbol) — code reads (bounds or force_full when needed)\n"
+    "• tokensafe:scoped_search(query, path='.', scope='code') — search (batch queries supported)\n"
+    "• tokensafe:apply_edits(edits=[...]) — multi-file edits with inline verification\n"
+    "• tokensafe:oumv(action='observe'|'understand'|'verify') — supported stacks"
+)
+
+
+def _data_dir() -> str:
+    from tokensafe.paths import resolve_data_dir
+    return resolve_data_dir()
+
+
+def _read_config() -> Dict[str, Any]:
+    try:
+        with open(os.path.join(_data_dir(), "config.json"), "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _config_block() -> Dict[str, Any]:
+    raw = _read_config().get("mcp_enforcement")
+    if isinstance(raw, str):
+        return {"mode": raw}
+    return raw if isinstance(raw, dict) else {}
+
+
+def enforcement_mode() -> str:
+    """off | advise | deny (env wins over data/config.json; default advise)."""
+    env = os.environ.get("TOKENSAFE_MCP_ENFORCEMENT", "").strip().lower()
+    if env in _MODES:
+        return env
+    mode = str(_config_block().get("mode") or "").strip().lower()
+    return mode if mode in _MODES else MODE_ADVISE
+
+
+def _options() -> Dict[str, Any]:
+    block = _config_block()
+    return {
+        "min_lines": int(block.get("min_lines") or DEFAULT_MIN_LINES),
+        "min_bytes": int(block.get("min_bytes") or DEFAULT_MIN_BYTES),
+        "max_denials_before_degrade": int(
+            block.get("max_denials_before_degrade") or DEFAULT_MAX_DENIALS
+        ),
+        "deny_native_search": bool(block.get("deny_native_search", True)),
+        "deny_shell_read": bool(block.get("deny_shell_read", True)),
+        "deny_multi_file_edit": bool(block.get("deny_multi_file_edit", True)),
+    }
+
+
+def _sha16(value: str) -> str:
+    import hashlib
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()[:16]
+
+
+def _real_workspace(workspace: str = "") -> str:
+    try:
+        from tokensafe.paths import get_active_workspace
+        ws = workspace or get_active_workspace() or ""
+        return os.path.realpath(ws) if ws and os.path.isdir(ws) else ""
+    except Exception:
+        return ""
+
+
+def _in_workspace(path: str, workspace: str) -> bool:
+    ws = _real_workspace(workspace)
+    if not ws:
+        return False
+    try:
+        return os.path.commonpath([ws, os.path.realpath(path)]) == ws
+    except Exception:
+        return False
+
+
+def normalize_mcp_tool(name: str) -> str:
+    """Returns the TokenSafe MCP tool name for a host-qualified tool name.
+
+    Understands ``mcp__tokensafe__smart_read_file``, ``tokensafe:scoped_search``,
+    ``mcp_tokensafe_smart_read_file``, ``mcp_tokensafe_tokensafe_oumv`` and the
+    bare modern/legacy names. Returns "" for host-native tools.
+    """
+    raw = str(name or "").strip().lower()
+    if not raw:
+        return ""
+    tail = re.split(r"[:/]+|__", raw)[-1].strip()
+    if tail in _MCP_BARE_SAFE:
+        return tail
+    match = _TARGET_PREFIX_RE.match(tail)
+    if match:
+        candidate = match.group(1)
+        if candidate in _MCP_BARE_SAFE:
+            return candidate
+    if raw.startswith(("oumv_", "oumv:")) and re.match(r"oumv[:_][a-z]+$", raw):
+        return "oumv"
+    return ""
+
+
+def is_tokensafe_mcp_tool(name: str) -> bool:
+    return bool(normalize_mcp_tool(name))
+
+
+def _tracker(tracker: Optional[Any] = None):
+    if tracker is not None:
+        return tracker
+    try:
+        from tokensafe.metrics import MetricsTracker
+        return MetricsTracker()
+    except Exception:
+        return None
+
+
+def _record(tracker: Optional[Any], session_id: str, event_type: str,
+            original_tokens: int = 0, optimized_tokens: int = 0,
+            details: Optional[Dict[str, Any]] = None) -> None:
+    tr = _tracker(tracker)
+    if tr is None:
+        return
+    try:
+        tr.record_event(
+            session_id=session_id or "default_session",
+            event_type=event_type,
+            original_tokens=original_tokens,
+            optimized_tokens=optimized_tokens,
+            details=details or {},
+            measurement="estimated",
+        )
+    except Exception:
+        pass
+
+
+def _allow() -> Dict[str, Any]:
+    return {"decision": "allow", "reason": "", "saved_tokens": 0, "kind": ""}
+
+
+def _verdict(decision: str, reason: str, kind: str, saved_tokens: int = 0) -> Dict[str, Any]:
+    return {
+        "decision": decision,
+        "reason": reason,
+        "saved_tokens": max(0, int(saved_tokens or 0)),
+        "kind": kind,
+    }
+
+
+def _alive_markers(workspace: str) -> list:
+    data_dir = _data_dir()
+    paths = [os.path.join(data_dir, ".mcp_alive")]
+    ws = _real_workspace(workspace)
+    if ws:
+        paths.append(os.path.join(data_dir, f".mcp_alive_{_sha16(ws)}"))
+    return paths
+
+
+def mark_mcp_server_alive(workspace: str = "") -> None:
+    """Touches the cross-process liveness marker read by the hooks."""
+    try:
+        data_dir = _data_dir()
+        os.makedirs(data_dir, exist_ok=True)
+        for path in _alive_markers(workspace):
+            try:
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(str(time.time()))
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
+def mcp_alive_since(timestamp: float, workspace: str = "") -> bool:
+    """True when the MCP server touched a marker at/after ``timestamp``."""
+    try:
+        for path in _alive_markers(workspace):
+            if os.path.isfile(path) and os.path.getmtime(path) >= float(timestamp or 0):
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def mcp_recently_alive(workspace: str = "", max_age_sec: float = 600.0) -> bool:
+    return mcp_alive_since(time.time() - float(max_age_sec), workspace)
+
+
+def _first_event_epoch(tracker: Optional[Any], session_id: str) -> float:
+    tr = _tracker(tracker)
+    if tr is None:
+        return 0.0
+    try:
+        raw = tr.get_first_event_timestamp(session_id)
+        if not raw:
+            return 0.0
+        from datetime import datetime
+        return datetime.fromisoformat(str(raw)).timestamp()
+    except Exception:
+        return 0.0
+
+
+def _count(tracker: Optional[Any], session_id: str, event_type: str) -> int:
+    tr = _tracker(tracker)
+    if tr is None:
+        return 0
+    try:
+        return int(tr.count_events(session_id, event_type) or 0)
+    except Exception:
+        return 0
+
+
+def _should_degrade(tracker: Optional[Any], session_id: str, kind: str,
+                    denials: int, workspace: str = "") -> bool:
+    """Strict mode must not brick a session whose MCP server never answered.
+
+    A live server is proof the tools are reachable, so strict keeps denying.
+    Otherwise the first ``max_denials_before_degrade`` calls still deny (the
+    model gets the redirect), then the session falls back to advise.
+    """
+    if mcp_recently_alive(workspace):
+        return False
+    tr = _tracker(tracker)
+    try:
+        if tr is not None and tr.get_last_event(session_id, _EVENT_DEGRADED):
+            return True
+    except Exception:
+        pass
+    if denials < _options()["max_denials_before_degrade"]:
+        return False
+    _record(tr, session_id, _EVENT_DEGRADED, details={"kind": kind, "denials": denials})
+    return True
+
+
+def _resolve_path(tool_input: Dict[str, Any], cwd: str = "") -> str:
+    raw = ""
+    for key in _READ_PATH_KEYS:
+        value = tool_input.get(key)
+        if isinstance(value, str) and value.strip():
+            raw = value.strip()
+            break
+    if not raw:
+        return ""
+    if os.path.isabs(raw):
+        return raw
+    return os.path.abspath(os.path.join(cwd or os.getcwd(), raw))
+
+
+def read_facts(tool_input: Dict[str, Any], cwd: str = "") -> Optional[Dict[str, Any]]:
+    """Facts for an unbounded read of a large code file, else None."""
+    if not isinstance(tool_input, dict):
+        return None
+    if any(tool_input.get(key) is not None for key in _READ_BOUND_KEYS):
+        return None
+    path = _resolve_path(tool_input, cwd)
+    if not path or not os.path.isfile(path):
+        return None
+    if os.path.splitext(path)[1].lower() not in CODE_EXTS:
+        return None
+    try:
+        opts = _options()
+        size = os.path.getsize(path)
+        if size < opts["min_bytes"]:
+            return None
+        with open(path, "r", encoding="utf-8", errors="ignore") as f:
+            lines = sum(1 for _ in f)
+        if lines < opts["min_lines"]:
+            return None
+        return {
+            "path": path,
+            "lines": lines,
+            "bytes": size,
+            "tokens": max(1, size // 4),
+        }
+    except Exception:
+        return None
+
+
+def _record_bypass(tracker: Optional[Any], session_id: str, kind: str,
+                   action: str, facts: Optional[Dict[str, Any]] = None,
+                   tool: str = "") -> None:
+    blocked = action == "deny"
+    tokens = int((facts or {}).get("tokens") or 0) if blocked else 0
+    _record(
+        tracker, session_id, _EVENT_BYPASS,
+        original_tokens=tokens, optimized_tokens=0,
+        details={
+            "kind": kind,
+            "action": action,
+            "tool": tool,
+            "file": os.path.basename(str((facts or {}).get("path") or "")),
+            "lines": int((facts or {}).get("lines") or 0),
+        },
+    )
+
+
+def _deny_or_advise(tracker: Optional[Any], session_id: str, kind: str,
+                    reason: str, facts: Optional[Dict[str, Any]],
+                    workspace: str = "", tool: str = "") -> Dict[str, Any]:
+    mode = enforcement_mode()
+    if mode == MODE_OFF:
+        return _allow()
+    tokens = int((facts or {}).get("tokens") or 0)
+    if mode == MODE_ADVISE:
+        _record_bypass(tracker, session_id, kind, "advise", facts, tool)
+        return _allow()
+    denials = _count(tracker, session_id, _EVENT_BYPASS)
+    if _should_degrade(tracker, session_id, kind, denials, workspace):
+        _record_bypass(tracker, session_id, kind, "degraded", facts, tool)
+        return _allow()
+    _record_bypass(tracker, session_id, kind, "deny", facts, tool)
+    return _verdict("deny", reason, kind, tokens)
+
+
+def read_verdict(tool_input: Dict[str, Any], cwd: str = "", workspace: str = "",
+                 session_id: str = "", tracker: Optional[Any] = None,
+                 tool: str = "") -> Dict[str, Any]:
+    facts = read_facts(tool_input, cwd)
+    if not facts:
+        return _allow()
+    if not _in_workspace(facts["path"], workspace or cwd):
+        return _allow()
+    reason = (
+        f"[TokenSafe MCP enforcement] Blocked unbounded read of "
+        f"'{os.path.basename(facts['path'])}' ({facts['lines']} lines, "
+        f"~{facts['tokens']:,} tokens). Use "
+        f"tokensafe:smart_read_file(path='{facts['path']}', symbol='<symbol>') "
+        f"to fetch just the slice you need (force_full=true only when the whole body is "
+        f"required). Bounded reads with start/end stay allowed."
+    )
+    return _deny_or_advise(tracker, session_id, "read", reason, facts,
+                           workspace or cwd, tool)
+
+
+def search_verdict(tool_name: str, tool_input: Dict[str, Any] = None,
+                   workspace: str = "", session_id: str = "",
+                   tracker: Optional[Any] = None) -> Dict[str, Any]:
+    raw = str(tool_name or "").strip().lower()
+    tail = re.split(r"[:/]+|__", raw)[-1]
+    if tail not in _NATIVE_SEARCH_NAMES:
+        return _allow()
+    if not _options()["deny_native_search"]:
+        return _allow()
+    reason = (
+        "[TokenSafe MCP enforcement] Native search is disabled. Use "
+        "tokensafe:scoped_search(query='<pattern>', path='.', scope='code') "
+        "(batch queries=[] supported) or repo_map(view='tree'|'graph') for structure."
+    )
+    return _deny_or_advise(tracker, session_id, "search", reason, None,
+                           workspace, str(tool_name or ""))
+
+
+def shell_read_verdict(command: str, cwd: str = "", workspace: str = "",
+                       session_id: str = "", tracker: Optional[Any] = None) -> Dict[str, Any]:
+    if not command or not _options()["deny_shell_read"]:
+        return _allow()
+    try:
+        from tokensafe.command_sanitizer import CommandSanitizer
+        stages = CommandSanitizer.split_stages(command)
+    except Exception:
+        return _allow()
+    # A pipeline (cat big.py | head) is bounded by the downstream stage; only a
+    # lone cat/less/more dumps the whole file into the model's context.
+    if not stages or len(stages) != 1:
+        return _allow()
+    try:
+        argv = shlex.split(stages[0][1], posix=True)
+    except Exception:
+        return _allow()
+    if not argv or os.path.basename(argv[0]) not in _SHELL_READ_TOKENS:
+        return _allow()
+    for arg in argv[1:]:
+        if arg.startswith("-"):
+            continue
+        path = os.path.abspath(os.path.join(cwd or os.getcwd(), arg))
+        if not os.path.isfile(path):
+            continue
+        if os.path.splitext(path)[1].lower() not in CODE_EXTS:
+            continue
+        facts = read_facts({"Path": path}, cwd)
+        if not facts or not _in_workspace(path, workspace or cwd):
+            continue
+        reason = (
+            f"[TokenSafe MCP enforcement] Blocked '{os.path.basename(argv[0])} "
+            f"{os.path.basename(path)}' ({facts['lines']} lines, ~{facts['tokens']:,} tokens). "
+            f"Use tokensafe:smart_read_file(path='{path}', symbol='<symbol>'); shell cat of a "
+            f"large code file bypasses the context firewall."
+        )
+        return _deny_or_advise(tracker, session_id, "shell", reason, facts,
+                               workspace or cwd, argv[0])
+    return _allow()
+
+
+def multi_edit_verdict(tool_name: str, tool_input: Dict[str, Any] = None,
+                       workspace: str = "", session_id: str = "",
+                       tracker: Optional[Any] = None) -> Dict[str, Any]:
+    raw = str(tool_name or "").strip().lower()
+    tail = re.split(r"[:/]+|__", raw)[-1]
+    if tail not in _MULTI_FILE_EDIT_NAMES:
+        return _allow()
+    if not _options()["deny_multi_file_edit"]:
+        return _allow()
+    reason = (
+        "[TokenSafe MCP enforcement] Multi-file raw edit blocked. Use "
+        "tokensafe:apply_edits(edits=[{path, hunks:[{target, replacement}]}]) — it applies "
+        "every file, reports relocations, and runs the project tests in the same call."
+    )
+    return _deny_or_advise(tracker, session_id, "edit", reason, None,
+                           workspace, str(tool_name or ""))
+
+
+def note_mcp_tool_used(tool_name: str, session_id: str = "",
+                       tracker: Optional[Any] = None, agent: str = "") -> None:
+    tool = normalize_mcp_tool(tool_name)
+    if not tool:
+        return
+    _record(tracker, session_id, _EVENT_MCP_USED,
+            details={"tool": tool, "agent": agent})
+
+
+def protocol_reminder(tracker: Optional[Any], session_id: str) -> str:
+    """One compact reminder per new bypass; empty when already reminded."""
+    tr = _tracker(tracker)
+    if tr is None or not session_id:
+        return ""
+    try:
+        latest = tr.get_last_events(session_id, [_EVENT_BYPASS, "PROTOCOL_REMINDER"])
+        bypass = latest.get(_EVENT_BYPASS)
+        if not bypass:
+            return ""
+        remind = latest.get("PROTOCOL_REMINDER") or {}
+        details = remind.get("details") if isinstance(remind.get("details"), dict) else {}
+        reminded_id = int(details.get("bypass_id", 0) or 0)
+        if int(bypass.get("id", 0) or 0) <= reminded_id:
+            return ""
+        tr.record_event(
+            session_id=session_id,
+            event_type="PROTOCOL_REMINDER",
+            original_tokens=0,
+            optimized_tokens=0,
+            details={"bypass_id": int(bypass["id"])},
+        )
+        return REMINDER_TEXT
+    except Exception:
+        return ""
+
+
+def audit_session(tracker: Optional[Any], session_id: str, workspace: str = "") -> Optional[Dict[str, Any]]:
+    """Returns a summary when code work bypassed TokenSafe MCP entirely."""
+    tr = _tracker(tracker)
+    if tr is None or not session_id:
+        return None
+    try:
+        bypasses = _count(tr, session_id, _EVENT_BYPASS)
+        if bypasses <= 0:
+            return None
+        mcp_used = _count(tr, session_id, _EVENT_MCP_USED)
+        first_ts = session_start_epoch(session_id, tr)
+        if mcp_used > 0 or mcp_alive_since(first_ts, workspace):
+            return None
+        details = {"bypasses": bypasses, "mcp_calls": 0, "mode": enforcement_mode()}
+        tr.record_event(
+            session_id=session_id,
+            event_type=_EVENT_AUDIT,
+            original_tokens=0,
+            optimized_tokens=0,
+            details=details,
+        )
+        return details
+    except Exception:
+        return None
+
+
+def _session_marker_path(session_id: str) -> str:
+    return os.path.join(
+        _data_dir(), f".mcp_session_{_sha16(session_id or 'default_session')}"
+    )
+
+
+def _gc_session_markers(max_age_sec: float = 7 * 86400) -> None:
+    try:
+        now = time.time()
+        for name in os.listdir(_data_dir()):
+            if not name.startswith(".mcp_session_"):
+                continue
+            path = os.path.join(_data_dir(), name)
+            try:
+                if now - os.path.getmtime(path) > max_age_sec:
+                    os.unlink(path)
+            except OSError:
+                pass
+    except Exception:
+        pass
+
+
+def note_session_start(session_id: str, workspace: str = "",
+                       agent: str = "", tracker: Optional[Any] = None) -> None:
+    """Writes the session start timestamp used by the Stop audit.
+
+    A marker file, not a metrics event: bookkeeping rows would inflate the
+    cumulative banner's step count (every event counts as a step).
+    """
+    try:
+        from tokensafe.atomic_io import write_text_atomic
+        _gc_session_markers()
+        write_text_atomic(
+            _session_marker_path(session_id),
+            json.dumps({
+                "ts": time.time(),
+                "agent": agent,
+                "workspace": os.path.basename(workspace or ""),
+                "mode": enforcement_mode(),
+            }),
+        )
+    except Exception:
+        pass
+
+
+def session_start_epoch(session_id: str, tracker: Optional[Any] = None) -> float:
+    try:
+        with open(_session_marker_path(session_id), "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return float(data.get("ts") or 0)
+    except Exception:
+        return _first_event_epoch(tracker, session_id)
+
+
+def session_mode_line() -> str:
+    """One-line SessionStart directive; only strict mode earns the extra tokens."""
+    if enforcement_mode() != MODE_DENY:
+        return ""
+    return (
+        "[TokenSafe MCP enforcement: deny] Unbounded raw reads of large code files, "
+        "native grep, shell cat/less of large code files, and multi-file raw edits are "
+        "blocked; use smart_read_file / scoped_search / apply_edits / oumv."
+    )
+
+
+def _audit_note_path(workspace: str) -> str:
+    ws = _real_workspace(workspace)
+    suffix = _sha16(ws) if ws else "global"
+    return os.path.join(_data_dir(), f".mcp_audit_{suffix}")
+
+
+def write_audit_note(workspace: str, summary: Dict[str, Any]) -> None:
+    try:
+        from tokensafe.atomic_io import write_text_atomic
+        write_text_atomic(_audit_note_path(workspace), json.dumps(summary, ensure_ascii=False))
+    except Exception:
+        pass
+
+
+def consume_audit_note(workspace: str) -> str:
+    """One-shot user-facing line for the next SessionStart."""
+    path = _audit_note_path(workspace)
+    try:
+        if not os.path.isfile(path):
+            return ""
+        with open(path, "r", encoding="utf-8") as f:
+            summary = json.load(f)
+        os.unlink(path)
+        if not isinstance(summary, dict):
+            return ""
+        bypasses = int(summary.get("bypasses") or 0)
+        if bypasses <= 0:
+            return ""
+        return (
+            f"⚡ **TokenSafe**: previous session recorded {bypasses} raw code-inspection "
+            "bypass(es) and no TokenSafe MCP calls. Run `tokensafe stats` for details."
+        )
+    except Exception:
+        return ""

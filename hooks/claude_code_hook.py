@@ -72,6 +72,24 @@ def handle(event: str, payload: dict, agent: str = AGENT) -> dict:
         except Exception:
             pass
         extra = TOKENSAFE_DIRECTIVES
+        # Protocol enforcement status + the one-shot audit from the previous
+        # session (Stop hook). Both are no-ops in advise mode / without a note.
+        try:
+            from tokensafe.protocol_enforcement import (
+                consume_audit_note,
+                note_session_start,
+                session_mode_line,
+            )
+            _mode_cwd = str(payload.get("cwd") or "")
+            note_session_start(session_id, workspace=_mode_cwd, agent=agent)
+            mode_line = session_mode_line()
+            if mode_line:
+                extra = f"{extra}\n{mode_line}"
+            audit_note = consume_audit_note(_mode_cwd)
+            if audit_note:
+                extra = f"{extra}\n\n{audit_note}"
+        except Exception:
+            pass
         try:
             from tokensafe.metrics import MetricsTracker
             from tokensafe.license_manager import LicenseManager
@@ -111,15 +129,18 @@ def handle(event: str, payload: dict, agent: str = AGENT) -> dict:
             pass
         # Routing brief: which stack is worked through OUMV vs TokenSafe tools.
         # Hosts that report several roots get all of them classified, not just cwd.
+        # A container folder (a parent of repos) is classified per child by
+        # build_workspace_brief; gating on is_project_root alone suppressed that
+        # exact case, so only plugin/system dirs are skipped here.
         try:
-            from tokensafe.paths import is_project_root as _is_project_root
+            from tokensafe.paths import is_plugin_or_system_dir
             from tokensafe.session_brief import (
                 build_workspace_brief,
                 workspace_roots_from_env,
                 workspace_roots_from_payload,
             )
             cwd_for_brief = str(payload.get("cwd") or os.getcwd())
-            if _is_project_root(cwd_for_brief):
+            if not is_plugin_or_system_dir(cwd_for_brief):
                 routing = build_workspace_brief(
                     cwd_for_brief,
                     include_live=True,
@@ -299,6 +320,19 @@ def handle(event: str, payload: dict, agent: str = AGENT) -> dict:
         except Exception:
             pass
 
+        # MCP bypass reminder: a raw read/search/edit slipped past the MCP
+        # tools since the last prompt. One compact note per new bypass.
+        try:
+            from tokensafe.protocol_enforcement import protocol_reminder
+            if tracker is None:
+                from tokensafe.metrics import MetricsTracker
+                tracker = MetricsTracker()
+            mcp_note = protocol_reminder(tracker, session_id)
+            if mcp_note:
+                parts.append(mcp_note)
+        except Exception:
+            pass
+
         if parts:
             return {
                 "hookSpecificOutput": {
@@ -316,6 +350,13 @@ def handle(event: str, payload: dict, agent: str = AGENT) -> dict:
         # feed the model a compact summary instead of letting it parse the full dump.
         # Fail-open: {} leaves the raw output untouched.
         tool = str(payload.get("tool_name") or "")
+        # MCP protocol accounting: ZCode/Kimi deliver every tool call here, so
+        # a TokenSafe MCP call is observed and strict enforcement stays armed.
+        try:
+            from tokensafe.protocol_enforcement import note_mcp_tool_used
+            note_mcp_tool_used(tool, session_id=session_id, agent=agent)
+        except Exception:
+            pass
         compacted, orig, new = None, 0, 0
         try:
             from tokensafe.command_sanitizer import CommandSanitizer
@@ -401,6 +442,17 @@ def handle(event: str, payload: dict, agent: str = AGENT) -> dict:
             if usage_tp and session_id:
                 from tokensafe.usage_ledger import update_from_transcript
                 update_from_transcript(usage_tp, agent=agent, session_id=session_id)
+        except Exception:
+            pass
+        # MCP protocol audit: code work happened with zero TokenSafe MCP calls.
+        # Metrics + a one-shot note for the next SessionStart; never a block.
+        try:
+            from tokensafe.metrics import MetricsTracker
+            from tokensafe.protocol_enforcement import audit_session, write_audit_note
+            workspace = str(payload.get("cwd") or "")
+            summary = audit_session(MetricsTracker(), session_id, workspace)
+            if summary:
+                write_audit_note(workspace, summary)
         except Exception:
             pass
         return {}

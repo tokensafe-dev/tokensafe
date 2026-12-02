@@ -68,6 +68,22 @@ def main():
             except Exception:
                 pass
 
+        # 1b. MCP protocol audit: code was read/edited raw and no TokenSafe MCP
+        # tool was ever called. Metrics event + a one-shot note consumed by the
+        # next SessionStart (never a "continue" — that would loop the session).
+        try:
+            from tokensafe.protocol_enforcement import audit_session, write_audit_note
+            raw_ws = payload.get("workspacePaths")
+            workspace = (
+                str(raw_ws[0]) if isinstance(raw_ws, list) and raw_ws
+                else str(payload.get("cwd") or "")
+            )
+            summary = audit_session(tracker, conversation_id, workspace)
+            if summary:
+                write_audit_note(workspace, summary)
+        except Exception:
+            pass
+
         # 2. One-shot continuation nudge on token-budget exhaustion.
         if termination_reason == "MAX_TOKEN_BUDGET_EXCEEDED":
             already = tracker.get_last_event(conversation_id, BUDGET_NUDGE_EVENT)

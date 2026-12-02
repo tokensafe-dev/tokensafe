@@ -97,6 +97,18 @@ def _handle(payload: dict) -> dict:
 
     response: dict = {"decision": "allow"}
 
+    # Native search tools (grep_search/Grep) never reach the guarded read/write
+    # set below; strict MCP enforcement redirects them to scoped_search before
+    # the fast-path allow.
+    if canon_tool == "search":
+        from tokensafe.protocol_enforcement import search_verdict
+        verdict = search_verdict(tool_name, args, workspace=hook_cwd,
+                                 session_id=conversation_id)
+        if verdict["decision"] == "deny":
+            _trigger_bg_sync()
+            return {"decision": "deny", "reason": verdict["reason"]}
+        return response
+
     # Search/list/other tools only ever answer "allow"; quota checks and event
     # recording are skipped for them. The guarded set is read/write/edit/bash.
     if canon_tool not in ("read", "write", "edit", "bash", "batch_edit"):
@@ -104,9 +116,43 @@ def _handle(payload: dict) -> dict:
 
     if canon_tool == "batch_edit":
         from tokensafe.adapter_core import guard_batch_payload
+        from tokensafe.protocol_enforcement import multi_edit_verdict
         verdict = guard_batch_payload(args, "antigravity", conversation_id)
         if verdict["decision"] == "deny":
             return {"decision": "deny", "reason": verdict["reason"]}
+        # multi_replace_file_content is a multi-file raw edit; strict mode
+        # redirects it to apply_edits. Best-effort security scan of the
+        # replacement strings covers the payload shape guard_batch_payload
+        # does not parse.
+        try:
+            from tokensafe.adapter_core import guard_file_content
+            chunks = []
+
+            def _walk(node):
+                if isinstance(node, dict):
+                    for key, value in node.items():
+                        if key.lower() in ("replacement", "new_string", "new_str",
+                                           "content", "file_text", "replacementtext"):
+                            if isinstance(value, str):
+                                chunks.append(value)
+                        else:
+                            _walk(value)
+                elif isinstance(node, list):
+                    for item in node:
+                        _walk(item)
+
+            _walk(args)
+            raw_path = str(args.get("Path") or args.get("path") or "")
+            sec = guard_file_content(raw_path, "\n".join(chunks), "antigravity", conversation_id)
+            if sec["decision"] == "deny":
+                return {"decision": "deny", "reason": sec["reason"]}
+        except Exception:
+            pass
+        batch = multi_edit_verdict(tool_name, args, workspace=hook_cwd,
+                                   session_id=conversation_id)
+        if batch["decision"] == "deny":
+            _trigger_bg_sync()
+            return {"decision": "deny", "reason": batch["reason"]}
         return response
 
     tracker = MetricsTracker()
@@ -218,6 +264,14 @@ def _handle(payload: dict) -> dict:
     elif canon_tool == "read":
         from tokensafe.slicer import ToolSlicer
         from tokensafe.skeletonizer import Skeletonizer
+        from tokensafe.protocol_enforcement import read_verdict
+        # Strict MCP enforcement: an unbounded read of a large code file is
+        # denied before any slicing work; bound reads and small files pass.
+        enforcement = read_verdict(args, cwd=hook_cwd, workspace=hook_cwd,
+                                   session_id=conversation_id, tool=tool_name)
+        if enforcement["decision"] == "deny":
+            _trigger_bg_sync()
+            return {"decision": "deny", "reason": enforcement["reason"]}
         raw_path = str(args.get("Path") or args.get("path") or args.get("FilePath") or args.get("file_path") or "")
         path = _resolve_hook_path(raw_path, hook_cwd)
         start_line = args.get("StartLine")
@@ -404,6 +458,15 @@ def _handle(payload: dict) -> dict:
             return {"decision": "deny", "reason": f"🛡️ TokenSafe Guard: {guard_res.reason}"}
         elif guard_res.warning_only:
             response["reason"] = f"⚠️ TokenSafe Guard Warning: {guard_res.reason}"
+
+        # Strict MCP enforcement: a lone `cat`/`less` of a large code file is a
+        # raw read through the shell; bounded head/tail/sed -n stay allowed.
+        from tokensafe.protocol_enforcement import shell_read_verdict
+        shell_verdict = shell_read_verdict(cmd, cwd=hook_cwd, workspace=hook_cwd,
+                                           session_id=conversation_id)
+        if shell_verdict["decision"] == "deny":
+            _trigger_bg_sync()
+            return {"decision": "deny", "reason": shell_verdict["reason"]}
 
         # Anti-Stuck hybrid escalation check
         try:

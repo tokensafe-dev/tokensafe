@@ -60,7 +60,7 @@ from tokensafe.session_context import current_root, current_session_id
 
 SERVER_INFO = {
     "name": "tokensafe-mcp",
-    "version": "5.0.9"
+    "version": "5.0.10"
 }
 
 # MCP client attribution: the initialize handshake carries clientInfo, which
@@ -3210,6 +3210,13 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
     # footer's step count). Recorded before the handler so a failing tool still
     # counts; `session_context` is meta-work and is skipped so the turn query
     # never counts itself. This is the tracker the handler already uses.
+    # Refresh the hook-visible liveness marker first: a crashing tool still
+    # proves the server is reachable, and strict PreToolUse enforcement reads it.
+    try:
+        from tokensafe.protocol_enforcement import mark_mcp_server_alive
+        mark_mcp_server_alive(_workspace_root() or "")
+    except Exception:
+        pass
     if requested_name != "session_context":
         try:
             tracker.record_event(
@@ -6691,6 +6698,14 @@ def run_mcp_server():
     _LAST_ACTIVITY = time.time()
     _RELOAD_PENDING = False
     _SERVER_ACTIVE = True
+    # Cross-process liveness for strict hook enforcement: the PreToolUse hook
+    # treats a fresh marker as proof the MCP tools are reachable and keeps
+    # denying raw reads instead of degrading to advise.
+    try:
+        from tokensafe.protocol_enforcement import mark_mcp_server_alive
+        mark_mcp_server_alive(_workspace_root() or "")
+    except Exception:
+        pass
     if auto_reload:
         _start_reload_watchdog(_reload_idle_seconds())
     _start_stuck_watchdog()

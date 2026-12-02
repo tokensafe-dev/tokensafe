@@ -84,56 +84,82 @@ def main():
         return
 
     # hooks.md: hook CWD is the plugin directory, not the workspace — use the
-    # workspacePaths from the payload for project-scoped audits.
+    # workspacePaths from the payload for project-scoped audits. Hosts that omit
+    # workspacePaths still expose cwd; accepting it lets a folder-of-repos
+    # session get the per-subproject routing brief instead of nothing.
     raw_ws = payload.get("workspacePaths")
     workspace_paths = [str(w) for w in raw_ws if str(w).strip()] if isinstance(raw_ws, list) else []
-    workspace_root = workspace_paths[0] if workspace_paths else os.getcwd()
+    declared_workspace = bool(workspace_paths)
+    payload_cwd = str(payload.get("cwd") or "").strip()
+    # workspace_root stays the audit root (cwd fallback included); explicit_root
+    # is what the host actually opened, and the ONLY gate for the cold-start
+    # brief. A plain chat with neither field must stay banner-free.
+    workspace_root = workspace_paths[0] if workspace_paths else (payload_cwd or os.getcwd())
+    explicit_root = workspace_paths[0] if workspace_paths else payload_cwd
     try:
         from tokensafe.paths import save_active_workspace, ensure_tokensafe_gitignore
-        if workspace_paths:
-            save_active_workspace(workspace_root)
-            ensure_tokensafe_gitignore(workspace_root)
+        from tokensafe.paths import is_project_root, is_plugin_or_system_dir
+        if explicit_root and os.path.isdir(explicit_root) and not is_plugin_or_system_dir(explicit_root):
+            save_active_workspace(explicit_root)
+            ensure_tokensafe_gitignore(explicit_root)
+    except Exception:
+        pass
+
+    try:
+        from tokensafe.protocol_enforcement import note_session_start
+        note_session_start(
+            str(payload.get("conversationId") or ""),
+            workspace=workspace_root,
+            agent="antigravity",
+        )
     except Exception:
         pass
 
     directives = PROTOCOL_DIRECTIVES
-    # Cold-start brief (project-gated): the God Nodes banner is mapped only
-    # when the host actually opened a workspace folder. Plain chats (no
-    # workspacePaths) previously scanned the hook CWD (plugin/system dir) —
-    # junk topology + wasted scan time; they now skip the banner entirely.
-    # Opened-folder sessions behave exactly as before (regression-minimal
-    # gate: folder-opened is the ONLY condition — no project-marker sniffing).
     try:
-        if workspace_paths:
-            from tokensafe.graph_engine import GraphEngine
-            # A warm index answers without a rescan; only a repo that has never
-            # been indexed pays the one-time crawl (the banner is the product).
-            graph = GraphEngine.get_cached(workspace_root)
-            if graph is None:
-                graph = GraphEngine.get_instance(workspace_root)
-            banner = graph.format_topology_banner()
+        from tokensafe.protocol_enforcement import session_mode_line
+        mode_line = session_mode_line()
+        if mode_line:
+            directives = f"{directives}\n{mode_line}"
+    except Exception:
+        pass
+    # Cold-start brief: the God Nodes banner is mapped only for a real project
+    # (declared workspacePaths or a project-marked cwd). A plain chat's cwd
+    # (home, plugin/system dir) must stay banner-free. The routing brief also
+    # accepts a container-of-repos folder, where God Nodes has no single root.
+    try:
+        from tokensafe.paths import is_project_root, is_plugin_or_system_dir
+        if explicit_root and os.path.isdir(explicit_root) and not is_plugin_or_system_dir(explicit_root):
             extra = []
-            if banner:
-                extra.append(
-                    f"{banner}\n"
-                    "⚡ Core God Nodes and dependency hubs mapped above. "
-                    "Call 'tokensafe:repo_map(view=\"graph\", project_path=...)' for full dependency trees."
-                )
-            # Separate try: an OUMV brief failure must not drop the God-Nodes banner.
-            try:
-                from tokensafe.retrofit import format_oumv_workspace_brief
-                oumv_brief = format_oumv_workspace_brief(workspace_root, include_live=True)
-                if oumv_brief:
-                    extra.append(oumv_brief)
-            except Exception:
-                pass
+            if declared_workspace or is_project_root(explicit_root):
+                from tokensafe.graph_engine import GraphEngine
+                # A warm index answers without a rescan; only a repo that has never
+                # been indexed pays the one-time crawl (the banner is the product).
+                graph = GraphEngine.get_cached(explicit_root)
+                if graph is None:
+                    graph = GraphEngine.get_instance(explicit_root)
+                banner = graph.format_topology_banner()
+                if banner:
+                    extra.append(
+                        f"{banner}\n"
+                        "⚡ Core God Nodes and dependency hubs mapped above. "
+                        "Call 'tokensafe:repo_map(view=\"graph\", project_path=...)' for full dependency trees."
+                    )
+                # Separate try: an OUMV brief failure must not drop the God-Nodes banner.
+                try:
+                    from tokensafe.retrofit import format_oumv_workspace_brief
+                    oumv_brief = format_oumv_workspace_brief(explicit_root, include_live=True)
+                    if oumv_brief:
+                        extra.append(oumv_brief)
+                except Exception:
+                    pass
             # Routing brief: what goes through OUMV, what goes through TokenSafe tools.
             # Every open folder is routed: the first path is the session root, the
             # rest are additional working directories the agent may edit.
             try:
                 from tokensafe.session_brief import build_workspace_brief, workspace_roots_from_env
                 routing = build_workspace_brief(
-                    workspace_root,
+                    explicit_root,
                     include_live=True,
                     extra_workspaces=workspace_paths[1:] + workspace_roots_from_env(),
                 )
@@ -176,6 +202,16 @@ def main():
     inject_steps = [
         {"systemMessage": {"systemMessage": "\n\n".join(system_sections), "metadata": {}}}
     ]
+
+    # One-shot audit from the previous session (Stop hook): surface a session
+    # that did code work with zero TokenSafe MCP calls, then delete the marker.
+    try:
+        from tokensafe.protocol_enforcement import consume_audit_note
+        audit_note = consume_audit_note(workspace_root)
+        if audit_note:
+            inject_steps.append(_user_markdown(audit_note))
+    except Exception:
+        pass
 
     try:
         tracker = MetricsTracker()

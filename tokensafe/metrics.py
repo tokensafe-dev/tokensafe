@@ -46,6 +46,9 @@ ESTIMATED_EVENT_TYPES = frozenset({
     "GUARD_JUNK_READ",
     "GUARD_INFINITE",
     "GUARD_RAW_CODE_SEARCH",
+    # A blocked raw code-inspection call: the read/search never ran, so its
+    # original_tokens is a bytes/4 counterfactual (zero in advise mode).
+    "MCP_BYPASS",
     # Re-read mass of a stale file is a bytes/4 guess of a read that never ran.
     "STALE_EDIT_ASK",
     # Consolidation/analysis baselines: the "original" is a heuristic multiple
@@ -1229,6 +1232,32 @@ class MetricsTracker:
     def get_last_event(self, session_id: str, event_type: str) -> Optional[Dict[str, Any]]:
         """Returns the most recent event of a given type for a session."""
         return self.get_last_events(session_id, [event_type]).get(str(event_type))
+
+    def count_events(self, session_id: str, event_type: str, since_iso: str = "") -> int:
+        """Number of events of one type for a session (protocol enforcement)."""
+        try:
+            sql = "SELECT COUNT(*) FROM events WHERE session_id = ? AND event_type = ?"
+            params: list = [session_id, event_type]
+            if since_iso:
+                sql += " AND timestamp >= ?"
+                params.append(since_iso)
+            with self._get_connection() as conn:
+                row = conn.execute(sql, tuple(params)).fetchone()
+            return int(row[0]) if row else 0
+        except Exception:
+            return 0
+
+    def get_first_event_timestamp(self, session_id: str) -> str:
+        """ISO timestamp of the session's earliest event ("" when unknown)."""
+        try:
+            with self._get_connection() as conn:
+                row = conn.execute(
+                    "SELECT MIN(timestamp) FROM events WHERE session_id = ?",
+                    (session_id,),
+                ).fetchone()
+            return str(row[0]) if row and row[0] else ""
+        except Exception:
+            return ""
 
     def get_turn_summary(self, root: Optional[str] = None, session_id: str = "") -> Dict[str, Any]:
         """Savings recorded since the last UserPromptSubmit marker.
