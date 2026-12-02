@@ -359,28 +359,33 @@ class TestWave3IntelligenceMetricsAndCli(unittest.TestCase):
             val = TeamCache.get("SKELETON", "some_key", timeout=0.5)
             self.assertEqual(val, "def foo(): ...")
 
-        # Put must redact secrets before sending over network
+        # Put must redact secrets before the payload leaves the process. The
+        # payload is queued in the durable outbox, so the assertion is on the
+        # queued entry rather than on the immediate network call.
         fake_stripe = "sk_live_" + "1234567890abcdef12345678"
+        queued = []
         with patch.object(TeamCache, "_is_team_tier", return_value=(True, "TS2.key")), \
-             patch("urllib.request.urlopen") as mock_url:
+             patch("tokensafe.team_outbox.enqueue",
+                   side_effect=lambda payload: queued.append(payload) or True):
             TeamCache.put("PROMPT", "prompt", f'key = "{fake_stripe}"')
-            time.sleep(0.05)
-            self.assertTrue(mock_url.called)
-            req = mock_url.call_args[0][0]
-            body = json.loads(req.data.decode("utf-8"))
-            self.assertNotIn(fake_stripe, body["value"])
-            self.assertIn("mock_tokensafe_anchor", body["value"])
+        self.assertTrue(queued)
+        self.assertNotIn(fake_stripe, queued[0]["value"])
+        self.assertIn("mock_tokensafe_anchor", queued[0]["value"])
 
         # Cooldown blocks the operation that failed, without spawning network
         # calls: get and put keep independent breakers.
         TeamCache._trip_cooldown("https://api.tokensafe.dev", "get")
         TeamCache._trip_cooldown("https://api.tokensafe.dev", "put")
+        enqueued = []
         with patch.object(TeamCache, "_is_team_tier", return_value=(True, "TS2.key")), \
+             patch("tokensafe.team_outbox.enqueue",
+                   side_effect=lambda payload: enqueued.append(payload) or True), \
              patch("urllib.request.urlopen") as mock_url:
             self.assertIsNone(TeamCache.get("SKELETON", "k2"))
             TeamCache.put("SKELETON", "k2", "val2")
             time.sleep(0.03)
             self.assertFalse(mock_url.called)
+            self.assertFalse(enqueued, "a put in cooldown must not be queued")
         TeamCache._clear_cooldown("https://api.tokensafe.dev", "get")
         TeamCache._clear_cooldown("https://api.tokensafe.dev", "put")
 
