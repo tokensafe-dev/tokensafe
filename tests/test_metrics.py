@@ -193,6 +193,34 @@ class TestMetricsConnectionsAndBatching(unittest.TestCase):
         self.assertEqual(self.tracker.get_last_event("s1", "PROMPT")["id"], batched["PROMPT"]["id"])
         self.assertIsNone(self.tracker.get_last_event("s1", "BUDGET_WARNING"))
 
+    def test_turn_summary_reads_savings_since_prompt_marker(self):
+        self.tracker.record_event("conv1", "TURN_START", 0, 0, {"root": "/repo/a"})
+        self.tracker.record_event(
+            "conv1", "PROMPT", 1000, 600, {"action": "REFACTOR"}, measurement="measured"
+        )
+        self.tracker.record_event("mcp:zcode", "TOOL_CALL", 0, 0, {"tool": "scoped_search"})
+        self.tracker.record_event("other_conv", "TOOL_CALL", 0, 0, {"tool": "leak"})
+
+        turn = self.tracker.get_turn_summary(root="/repo/a", session_id="mcp:zcode")
+        self.assertEqual(turn["basis"], "measured")
+        self.assertEqual(turn["saved_tokens"], 400)
+        self.assertEqual(turn["steps"], 1)
+        self.assertEqual(turn["turn_events"], 2)
+        self.assertGreaterEqual(turn["total_measured_tokens"], 400)
+        self.assertIsNotNone(turn["since"])
+        self.assertFalse(any(
+            e["event_type"] in ("TOOL_CALL", "TURN_START")
+            for e in self.tracker.get_recent_events(limit=10)
+        ))
+
+    def test_turn_summary_without_marker_is_unknown(self):
+        self.tracker.record_event("mcp:zcode", "TOOL_CALL", 0, 0, {"tool": "scoped_search"})
+        turn = self.tracker.get_turn_summary(root="/repo/a", session_id="mcp:zcode")
+        self.assertEqual(turn["basis"], "unknown")
+        self.assertEqual(turn["saved_tokens"], 0)
+        self.assertEqual(turn["steps"], 0)
+        self.assertIsNone(turn["since"])
+
     def test_the_batch_issues_exactly_one_query(self):
         self.tracker.record_event("s1", "PROMPT", 100, 40)
         with patch.object(self.tracker, "_get_connection", wraps=self.tracker._get_connection) as opened:

@@ -324,8 +324,8 @@ class Dashboard:
         md.append("| Pipeline Stage | Basis | Events | Tokens Saved |")
         md.append("| :--- | :--- | :--- | :--- |")
         for source, data in summary.get("breakdown", {}).items():
-            if source == "CACHE_OBS":
-                continue  # zero-savings observability event — has its own panel below
+            if source in ("CACHE_OBS", "TOOL_CALL", "TURN_START"):
+                continue  # zero-savings bookkeeping events (observability/turn markers)
             s_name = EVENT_NAMES.get(source, source)
             md.append(f"| **{s_name}** | {basis_label(source, data)} | {data['count']} | `{data['saved']:,}` |")
 

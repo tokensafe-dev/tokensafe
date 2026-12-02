@@ -122,6 +122,35 @@ class TestPreInvocationLeanTurn(unittest.TestCase):
             self.assertNotIn("BLOAT_BANNER", output)
             self.assertNotIn("Mandatory Directives", output)
 
+    def test_turn_marker_is_recorded_for_the_footer(self):
+        from hooks import pre_invocation
+        prev = {k: os.environ.get(k) for k in ("TOKENSAFE_DATA_DIR", "TOKENSAFE_DB_PATH", "TOKENSAFE_TELEMETRY_DISABLED")}
+        with tempfile.TemporaryDirectory() as tmp:
+            _fresh_env(tmp)
+            try:
+                payload = {
+                    "lastUserInput": "x",
+                    "conversationId": "turn_sess",
+                    "invocationNum": 1,
+                    "cwd": tmp,
+                }
+                with patch("tokensafe.license_manager.LicenseManager.check_quota",
+                           return_value={"is_quota_exceeded": False, "tier": "free"}), \
+                     patch("sys.stdin", io.StringIO(json.dumps(payload))), \
+                     patch("sys.stdout", new_callable=io.StringIO):
+                    pre_invocation.main()
+
+                tracker = MetricsTracker(db_path=os.path.join(tmp, "metrics.db"))
+                with tracker._get_connection() as conn:
+                    row = conn.execute(
+                        "SELECT session_id, details FROM events WHERE event_type = 'TURN_START'"
+                    ).fetchone()
+                self.assertIsNotNone(row)
+                self.assertEqual(row["session_id"], "turn_sess")
+                self.assertEqual(_event_details(row["details"]).get("root"), tmp)
+            finally:
+                _restore_env(prev)
+
 
 class TestSessionStartHook(unittest.TestCase):
     def test_injects_directives_and_quota_banner_once(self):

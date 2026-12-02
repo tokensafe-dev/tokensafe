@@ -54,7 +54,7 @@ At the end of your response for any turn where tools were executed, files were i
 `⚡ **TokenSafe**: +<tokens> tokens / <steps> steps | Total <total> tokens`
 Example:
 `⚡ **TokenSafe**: +3,520 tokens / 4 steps | Total 3.04M tokens`
-Take the numbers from `session_context(action="metrics")` or a tool's own savings line; when the turn was not measured, write `n/a` — never estimate.
+Call `session_context(action="turn")` once at the end of a tool-using turn and quote its `saved_tokens`, `steps` and `total_measured_tokens`; write `n/a` for the turn fields only when `basis` is `unknown` — never estimate.
 
 ### 5. Secret Leak Prevention Directive (Zero Hardcoded Fallbacks)
 1. **Never Hardcode Credential Fallbacks**: Never provide real private keys, API secrets, access tokens, or webhook secrets as default fallback arguments in `os.environ.get()`, `os.getenv()`, or `process.env`. If an environment variable is absent, raise an explicit configuration error or use an empty string / test mock. Real credentials must exist strictly in environment variables.

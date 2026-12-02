@@ -1133,15 +1133,16 @@ TOOLS = [{'name': 'smart_read_file',
  {'name': 'session_context',
   'annotations': {'readOnlyHint': False},
   'description': "Context hygiene: 'budget' (score S-F), 'compact' (fold transcript), 'prune' (drop "
-                 "superseded reads), 'mistakes', 'metrics', 'remember' (store a decision/note/preference), "
+                 "superseded reads), 'mistakes', 'metrics', 'turn' (per-turn footer numbers), "
+                 "'remember' (store a decision/note/preference), "
                  "'recall' (read project memory), 'forget' (remove one entry by id), "
                  "'recall_transcript' (BM25 search over prior session transcripts), "
                  "'ingress_show' (exact section of a staged long prompt), 'ingress_stats'.",
   'inputSchema': {'type': 'object',
                   'properties': {'action': {'type': 'string',
                                             'enum': ['budget', 'compact', 'prune', 'mistakes', 'metrics',
-                                                     'remember', 'recall', 'forget', 'recall_transcript',
-                                                     'ingress_show', 'ingress_stats']},
+                                                     'turn', 'remember', 'recall', 'forget',
+                                                     'recall_transcript', 'ingress_show', 'ingress_stats']},
                                  'model': {'type': 'string'},
                                  'transcript_path': {'type': 'string'},
                                  'kind': {'type': 'string',
@@ -2909,6 +2910,7 @@ _SESSION_CONTEXT_ACTIONS = {
     "prune": "prune_superseded",
     "mistakes": "get_mistakes",
     "metrics": "get_token_savings_metrics",
+    "turn": "get_turn_savings",
 }
 _OUMV_ACTIONS = {
     "status": "oumv_status",
@@ -3073,6 +3075,7 @@ def _render_diff_read(
 
 def _dispatch_tool_call(name: str, args: dict) -> dict:
     global _EPOCH_GEN
+    requested_name = name
     # Route consolidated tools to canonical internal handlers (zero logic duplication).
     if name == "smart_read_file":
         if args.get("targets"):
@@ -3202,6 +3205,22 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
     tracker = _get_safe_tracker()
     quota = LicenseManager.check_quota(tracker)
     is_quota_exceeded = bool(quota.get("is_quota_exceeded", False))
+
+    # One zero-value TOOL_CALL marker per invocation (the proof-of-savings
+    # footer's step count). Recorded before the handler so a failing tool still
+    # counts; `session_context` is meta-work and is skipped so the turn query
+    # never counts itself. This is the tracker the handler already uses.
+    if requested_name != "session_context":
+        try:
+            tracker.record_event(
+                session_id=_mcp_session_id(),
+                event_type="TOOL_CALL",
+                original_tokens=0,
+                optimized_tokens=0,
+                details={"tool": requested_name},
+            )
+        except Exception:
+            pass
 
     # Observation is free on every plan; the OUMV write profile is licensed, not
     # metered. Refuse exactly where a read-only adapter has no method at all, so
@@ -4246,6 +4265,11 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
     elif name == "get_token_savings_metrics":
         dashboard = Dashboard(tracker)
         return {"content": [{"type": "text", "text": dashboard.render_markdown()}]}
+
+    elif name == "get_turn_savings":
+        # Compact footer source: three numbers, no dashboard payload.
+        turn = tracker.get_turn_summary(root=_workspace_root(), session_id=_mcp_session_id())
+        return {"content": [{"type": "text", "text": json.dumps(turn, indent=2, ensure_ascii=False)}]}
 
     elif name == "get_import_neighborhood":
         target_abs, err = _resolve_project_root(args)

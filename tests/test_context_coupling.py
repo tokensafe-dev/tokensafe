@@ -166,10 +166,12 @@ class TestContextCoupling(unittest.TestCase):
         ctx = result["hookSpecificOutput"]["additionalContext"]
         self.assertIn("[TOCP State Ledger]", ctx)
         self.assertTrue(recorded)
-        self.assertEqual(recorded[0]["event_type"], "HISTORY_FOLD")
+        self.assertEqual(recorded[0]["event_type"], "TURN_START")
+        fold_events = [e for e in recorded if e["event_type"] == "HISTORY_FOLD"]
+        self.assertTrue(fold_events)
         # The digest is added to the context, the history stays: no savings.
-        self.assertEqual(recorded[0]["original_tokens"], recorded[0]["optimized_tokens"])
-        self.assertGreater(recorded[0]["details"]["history_tokens"], recorded[0]["original_tokens"])
+        self.assertEqual(fold_events[0]["original_tokens"], fold_events[0]["optimized_tokens"])
+        self.assertGreater(fold_events[0]["details"]["history_tokens"], fold_events[0]["original_tokens"])
         self.assertNotIn("saved", ctx.split("[TOCP State Ledger]")[1].split("\n(TokenSafe History Compactor")[1].split(")")[0])
 
     def test_claude_code_hook_sessionstart_runs_updater(self):

@@ -8,7 +8,7 @@ Exposed via Model Context Protocol (stdio JSON-RPC 2.0) as **7 consolidated tool
 | `tokensafe:scoped_search` | Single `query+scope` (`mode`: `auto`\|`text`\|`regex`\|`glob`\|`fuzzy`\|`git`); or `queries=[...]` batch (up to 20 concurrent queries in <70ms). | **-90% to -95%** vs grep/find |
 | `tokensafe:apply_edits` | `edits=[...]` (up to 50 files, `best_effort`, `dry_run`) + optional `verify` command in 1 turn. | Replaces serial edit/test loops |
 | `tokensafe:repo_map` | `view="graph"` (God Nodes & deps), `"api"` (exported types/classes), `"tree"` (clean dir tree). | **~200–500 tokens** vs 50k crawl |
-| `tokensafe:session_context` | `action="budget"` (Grade S–F), `"compact"` (State Ledger), `"prune"` (superseded reads), `"mistakes"` (anti-stuck), `"metrics"`. | **-80% to -95%** history mass |
+| `tokensafe:session_context` | `action="budget"` (Grade S–F), `"compact"` (State Ledger), `"prune"` (superseded reads), `"mistakes"` (anti-stuck), `"metrics"`, `"turn"` (per-turn footer numbers). | **-80% to -95%** history mass |
 | `tokensafe:oumv` | `action="status"`\|`"brief"`\|`"observe"` (`L0–L4`)\|`"understand"`\|`"index"`\|`"graph"`\|`"mutate"` (OCC)\|`"preview"`\|`"verify"` (sandbox)\|`"build"`\|`"cancel"`. Write actions need Solo+. | Live runtime or offline static analysis |
 | `tokensafe:run_helper` | `action="sanitize"`\|`"guard"`\|`"diff"`\|`"deps"`\|`"web"`\|`"expand"`\|`"image"`\|`"compress"`. | Unified utility surface |
 
