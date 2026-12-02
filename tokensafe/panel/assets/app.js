@@ -951,9 +951,9 @@ function submitPaletteParam() {
 
 /* ------------------------------------------------------------------ actions */
 
-async function refreshAll() {
+async function refreshAll(force = false) {
   const overviewPromise = api("/api/overview");
-  const projectsPromise = api("/api/projects");
+  const projectsPromise = api(force ? "/api/projects?force=1" : "/api/projects");
 
   // Paint numbers as soon as they arrive: project discovery scans each repo and
   // must not hold the overview hostage on a cold cache.
@@ -1044,7 +1044,7 @@ async function checkUpdate() {
 function bindEvents() {
   $("#refresh").addEventListener("click", async () => {
     $("#refresh").classList.add("busy");
-    await refreshAll();
+    await refreshAll(true);
     if (state.drawerId) loadDoctor(state.drawerId, true);
   });
 

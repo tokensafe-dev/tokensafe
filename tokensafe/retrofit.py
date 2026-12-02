@@ -230,6 +230,34 @@ def _iter_monorepo_package_dirs(workspace_dir: str) -> List[str]:
     return candidates
 
 
+_CSPROJ_SKIP_DIRS = frozenset({
+    "node_modules", ".git", "bin", "obj", "dist", "build", "target", "vendor",
+    "venv", "env", "__pycache__", "coverage", ".next", ".nuxt", ".svelte-kit",
+    ".turbo", ".gradle", "Pods", "DerivedData", "TestResults",
+})
+
+
+def _iter_csproj(root: str, max_depth: int = 6):
+    """Finds .csproj files without descending into package/build trees.
+
+    The previous ``glob(..., recursive=True)`` walked ``node_modules`` and
+    ``.git`` inside every monorepo subdirectory; on a large checkout that alone
+    cost seconds of CPU per stack detection.
+    """
+    root = os.path.abspath(root)
+    for current, dirs, files in os.walk(root, topdown=True):
+        rel = os.path.relpath(current, root)
+        depth = 0 if rel == "." else rel.count(os.sep) + 1
+        if depth >= max_depth:
+            dirs[:] = []
+        else:
+            dirs[:] = [name for name in dirs
+                       if name not in _CSPROJ_SKIP_DIRS and not name.startswith(".")]
+        for name in files:
+            if name.endswith(".csproj"):
+                yield os.path.join(current, name)
+
+
 def detect_project_stack(workspace_dir: str) -> Dict[str, Any]:
     """Inspects workspace and monorepo manifests to detect frontend and backend frameworks."""
     stack: Dict[str, Any] = {
@@ -466,7 +494,7 @@ def detect_project_stack(workspace_dir: str) -> Dict[str, Any]:
 
         # ASP.NET Core detection: Microsoft.NET.Sdk.Web or the ASP.NET Core
         # framework reference in a csproj.
-        for csproj in sorted(glob.glob(os.path.join(target_dir, "**", "*.csproj"), recursive=True)):
+        for csproj in _iter_csproj(target_dir):
             if any(part in ("bin", "obj", "node_modules") for part in Path(csproj).parts):
                 continue
             try:
@@ -1274,7 +1302,7 @@ def _sidecar_presence(workspace_dir: str, provider: str) -> Dict[str, Any]:
 
 def _dotnet_presence(workspace_dir: str, pkg_dir: str) -> Dict[str, Any]:
     pattern = re.compile(r"<(?:PackageReference|ProjectReference)\b[^>]*Include\s*=\s*\"[^\"]*TokenSafe\.Oumv", re.I)
-    for csproj in sorted(glob.glob(os.path.join(pkg_dir, "**", "*.csproj"), recursive=True)):
+    for csproj in _iter_csproj(pkg_dir):
         if any(part in ("bin", "obj", "node_modules") for part in Path(csproj).parts):
             continue
         try:
