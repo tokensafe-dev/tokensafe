@@ -27,15 +27,29 @@ class ScrubFailureTest(unittest.TestCase):
         with mock.patch(
             "tokensafe.secret_redactor.SecretRedactor.redact_text",
             side_effect=RuntimeError("redactor bug"),
-        ), mock.patch("tokensafe.team_cache.threading.Thread") as thread:
+        ), mock.patch("tokensafe.team_outbox.enqueue") as enqueue:
             TeamCache.put("PROMPT", "cache-key", "password=hunter2", lic_key="TS1.test")
-        thread.assert_not_called()
+        enqueue.assert_not_called()
 
-    def test_a_successful_scrub_starts_the_upload(self):
+    def test_a_successful_scrub_queues_the_redacted_value(self):
+        queued = []
         with mock.patch(
             "tokensafe.secret_redactor.SecretRedactor.redact_text",
             return_value=("[REDACTED]", 1, []),
-        ), mock.patch("tokensafe.team_cache.threading.Thread") as thread:
+        ), mock.patch(
+            "tokensafe.team_outbox.enqueue",
+            side_effect=lambda payload: queued.append(payload) or True,
+        ):
+            TeamCache.put("PROMPT", "cache-key", "password=hunter2", lic_key="TS1.test")
+        self.assertEqual(len(queued), 1)
+        self.assertEqual(queued[0]["value"], "[REDACTED]")
+
+    def test_an_unavailable_outbox_falls_back_to_the_direct_upload(self):
+        with mock.patch(
+            "tokensafe.secret_redactor.SecretRedactor.redact_text",
+            return_value=("[REDACTED]", 1, []),
+        ), mock.patch("tokensafe.team_outbox.enqueue", return_value=False), \
+                mock.patch("tokensafe.team_cache.threading.Thread") as thread:
             TeamCache.put("PROMPT", "cache-key", "password=hunter2", lic_key="TS1.test")
         thread.assert_called_once()
 
