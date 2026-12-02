@@ -543,6 +543,17 @@ class LicenseManager:
             expired_days_ago = (now - expires_at) // 86400
             return False, payload, f"License expired {expired_days_ago} day(s) ago"
 
+        # Signed revocation feed (audit §7.10): the issuer publishes sha256
+        # prefixes of revoked keys. A matching hash invalidates an otherwise
+        # well-signed, unexpired key; the check reads only the verified cache.
+        try:
+            from tokensafe.revocation_feed import RevocationFeed
+            RevocationFeed.maybe_refresh_async()
+            if RevocationFeed.is_revoked(license_key):
+                return False, payload, "License has been revoked by the issuer"
+        except Exception:
+            pass
+
         # Cache the successful verification, bounded by both the TTL and the
         # license's own expiry so an expiring key is re-checked in time.
         ttl = cls._VALIDATION_CACHE_TTL
