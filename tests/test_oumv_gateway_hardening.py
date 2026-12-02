@@ -292,6 +292,20 @@ class TestOfflineMutateContract(_Base):
         self.assertIn("CONFLICT", str(ctx.exception))
         self.assertFalse(os.path.exists(os.path.join(self.ws, "new.py")))
 
+    def test_an_offline_edit_invalidates_the_warm_graph(self):
+        self.write("graph_target.py", "value = 1\n")
+        calls = []
+        from tokensafe.graph_engine import GraphEngine
+        with patch.object(GraphEngine, "invalidate", classmethod(lambda cls, *a, **k: calls.append(a))):
+            with self.offline():
+                OUMVGateway.mutate(
+                    path="graph_target.py",
+                    replacement="value = 2\n",
+                    expected_version=_version("value = 1\n"),
+                    workspace_dir=self.ws,
+                )
+        self.assertTrue(calls, "a successful write must invalidate the cached graph")
+
     def test_new_file_gets_ordinary_permissions(self):
         with self.offline():
             OUMVGateway.mutate(path="pkg/new.py", replacement="n = 1\n", workspace_dir=self.ws)
