@@ -47,6 +47,7 @@ TokenSafe 4.0 is a major architecture release designed for **Zero Mid-Day Lockou
 - **🧹 Transcript Superseded Output Pruning (`prune_superseded`, `tokensafe prune-superseded`)**: Prunes obsolete intermediate tool reads that were superseded by subsequent edits or re-reads in long agent transcripts (-30-40% context).
 - **🧼 ANSI Escape Sequence Stripper**: Cleans all ANSI/VT100 escape codes from tool outputs, test runners, and proxy streams before they enter model context.
 - **👻 Ghost Tokens Auditor (`tokensafe doctor`)**: Detects and cleans redundant multi-IDE configuration files (`.cursorrules`, `CLAUDE.md`, `.windsurfrules`, `.clinerules`) and oversized rule files, saving 2,000–5,000 wasted ghost tokens on every turn.
+- **🖥️ Local Control Panel (`tokensafe panel`)**: Loopback-only browser panel over the same local store — measured savings and versions, one card per discovered project with OUMV adapter readiness, live runtimes, observe/mutate permissions, reversible wiring, and a curated command runner. No extra dependencies.
 - **🛡️ Exact Code Context & Reversible Stash (`expand_ref`)**: 100% byte-exact target symbol preservation with reversible 8-char hash anchors (`#a1b2c3d4`) to instantly recover any folded block.
 - **🌲 C# Tree-sitter Support**: Native AST slicing and God Nodes detection for C# (`tree-sitter-c-sharp`) alongside TypeScript, JavaScript, Python, Go, Rust, Java, Kotlin, and PHP.
 
@@ -122,6 +123,17 @@ Context Traffic:      4,889,255 raw → 370,574 optimized (2,132 events)
 • Multi-turn History Fold        : 2,897,897 tokens saved (471 events)
 • Prompt Compactor (local+cache) :    43,502 tokens saved (1,255 events)
 ```
+
+```bash
+# Control panel in the browser: savings, versions, OUMV per project, commands
+tokensafe panel
+```
+
+The panel is served from `127.0.0.1` only, needs no extra dependencies, and shows
+the measured savings figure (estimated/legacy mass is reported separately), the
+engine + OUMV wire versions, and one card per discovered project with adapter
+readiness, live runtimes, `observe`/`mutate` permissions, reversible wiring, and
+a curated command runner. `--no-open` prints the URL; `--port 0` picks a free port.
 
 ```bash
 # Audit your environment: MCP tool overhead, skills tax, risky settings
@@ -573,10 +585,11 @@ Endpoint: `https://api.tokensafe.dev/mcp`, auth `Authorization: Bearer <TS1./TS2
 </details>
 
 <details>
-<summary><b>Full CLI reference (33 commands)</b></summary>
+<summary><b>Full CLI reference (34 commands)</b></summary>
 
 ```text
 tokensafe stats / markdown / html     Savings analytics (terminal / .md report / dashboard)
+tokensafe panel [--port N] [--no-open]  Local GUI: savings, versions, OUMV projects, commands
 tokensafe search <query> [--path <p>] Fast SQLite FTS5 BM25 code search (<1ms)
 tokensafe index [dir] [--clear]       Index repository into SQLite FTS5 trigram database
 tokensafe expand-ref <hash8>          Restore folded tool/command/file result by its 8-char hash

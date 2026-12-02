@@ -846,6 +846,65 @@ class MetricsTracker:
         except Exception:
             return dict(empty)
 
+    def get_daily_saved(self, days: int = 14) -> List[Dict[str, Any]]:
+        """Per-day measured savings for the panel sparkline.
+
+        `quota_daily` is monotonic and survives event pruning, so it is the
+        primary series; today's live events can run ahead of the daily upsert,
+        so today is reconciled against `events` as well. Missing days are
+        returned as zeros rather than omitted (the chart needs a dense axis).
+        """
+        days = max(1, min(90, int(days or 14)))
+        today = datetime.now().date()
+        start = today - timedelta(days=days - 1)
+        buckets: Dict[str, int] = {
+            (start + timedelta(days=offset)).isoformat(): 0 for offset in range(days)
+        }
+        try:
+            with self._get_connection() as conn:
+                rows = conn.cursor().execute(
+                    "SELECT day_key, measured_saved FROM quota_daily WHERE day_key >= ? ORDER BY day_key",
+                    (start.isoformat(),),
+                ).fetchall()
+                for row in rows:
+                    key = str(row["day_key"] or "")
+                    if key in buckets:
+                        buckets[key] = int(row["measured_saved"] or 0)
+                live = conn.cursor().execute(
+                    """
+                    SELECT COALESCE(SUM(saved_tokens), 0) AS saved
+                    FROM events
+                    WHERE timestamp >= ? AND measurement = 'measured' AND saved_tokens > 0
+                    """,
+                    (today.isoformat() + "T00:00:00",),
+                ).fetchone()
+                if live:
+                    day_key = today.isoformat()
+                    buckets[day_key] = max(buckets.get(day_key, 0), int(live["saved"] or 0))
+        except Exception:
+            pass
+        return [{"date": key, "saved": value} for key, value in buckets.items()]
+
+    def get_today_saved(self) -> Dict[str, int]:
+        """Today's measured positive-savings events and tokens (panel card)."""
+        start = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
+        try:
+            with self._get_connection() as conn:
+                row = conn.cursor().execute(
+                    """
+                    SELECT COUNT(*) AS events, COALESCE(SUM(saved_tokens), 0) AS saved
+                    FROM events
+                    WHERE timestamp >= ? AND saved_tokens > 0 AND measurement = 'measured'
+                    """,
+                    (start,),
+                ).fetchone()
+                return {
+                    "steps": int(row["events"] or 0) if row else 0,
+                    "saved": int(row["saved"] or 0) if row else 0,
+                }
+        except Exception:
+            return {"steps": 0, "saved": 0}
+
     def get_cache_obs(self, limit: int = 300) -> Dict[str, Any]:
         """Aggregates CACHE_OBS proxy events into clean-vs-mutated cache-hit
         ratios — the evidence for the cache-stability claim: history-mutation

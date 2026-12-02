@@ -78,3 +78,6 @@ tokensafe-stats = "tokensafe.dashboard:main"
 [tool.setuptools.packages.find]
 include = ["tokensafe*"]
 exclude = ["tokensafe.cloud_backend*", "tokensafe.cloud*", "tokensafe.mailer*", "tokensafe.weekly_digest*"]
+
+[tool.setuptools.package-data]
+"tokensafe.panel" = ["assets/*.html", "assets/*.css", "assets/*.js", "assets/fonts/*"]

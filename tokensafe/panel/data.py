@@ -1,0 +1,305 @@
+"""Read-only data assembly for the control panel.
+
+Everything here is a thin, cached view over modules the CLI already uses:
+`MetricsTracker` (SQLite), `savings`, `quality_score`, `license_manager`,
+`oumv_policy`, `version_checker` and `backend_release`. The panel never
+invents numbers: the headline is always the measured figure, with the
+counterfactual (estimated/legacy) mass reported separately.
+"""
+
+from __future__ import annotations
+
+import os
+import threading
+import time
+from typing import Any, Callable, Dict, Optional
+
+from . import discovery
+
+_CACHE: Dict[str, tuple] = {}
+_CACHE_LOCK = threading.Lock()
+
+# Per-project card facts are expensive on monorepos (stack detection walks each
+# repo), so they are built off-request with a short page budget. A slow project
+# never blocks the first paint; its card arrives on the next poll.
+_FACTS: Dict[str, tuple] = {}
+_INFLIGHT: set = set()
+_FACTS_COND = threading.Condition()
+_FACTS_TTL = 60.0
+_FACTS_BUDGET = 2.5
+
+
+def _cached(key: str, ttl: float, build: Callable[[], Any]) -> Any:
+    now = time.time()
+    with _CACHE_LOCK:
+        hit = _CACHE.get(key)
+        if hit and now - hit[0] < ttl:
+            return hit[1]
+    value = build()
+    with _CACHE_LOCK:
+        _CACHE[key] = (time.time(), value)
+    return value
+
+
+def invalidate(*keys: str) -> None:
+    with _CACHE_LOCK:
+        if not keys:
+            _CACHE.clear()
+        else:
+            for key in keys:
+                _CACHE.pop(key, None)
+    if not keys:
+        with _FACTS_COND:
+            _FACTS.clear()
+
+
+def _safe(build: Callable[[], Any], fallback: Any) -> Any:
+    try:
+        return build()
+    except Exception:
+        return fallback
+
+
+def _repo_root() -> str:
+    return os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+
+def find_oumv_release() -> Dict[str, Any]:
+    """Reads a local OUMV checkout's compatibility ledger when one is on disk.
+
+    The wheel does not ship the protocol repo, so this is a bonus row in the
+    versions card, not a dependency: absence simply omits it.
+    """
+
+    def build() -> Dict[str, Any]:
+        candidates = []
+        env = os.environ.get("TOKENSAFE_OUMV_REPO", "").strip()
+        if env:
+            candidates.append(env)
+        repo_root = _repo_root()
+        candidates += [
+            os.path.join(os.path.dirname(repo_root), "oumv"),
+            os.path.join(repo_root, "oumv"),
+            os.path.join(os.getcwd(), "oumv"),
+            os.path.join(os.path.dirname(os.getcwd()), "oumv"),
+        ]
+        for base in candidates:
+            path = os.path.join(base, "compatibility.json")
+            if not os.path.isfile(path):
+                continue
+            try:
+                import json
+                with open(path, "r", encoding="utf-8") as handle:
+                    data = json.load(handle)
+                current = data.get("current") or {}
+                packages = current.get("packages") or {}
+                return {
+                    "path": path,
+                    "release": str(current.get("release") or ""),
+                    "wireProtocolVersion": str(current.get("wireProtocolVersion") or ""),
+                    "specRevision": str(current.get("specRevision") or ""),
+                    "packages": {str(k): str(v) for k, v in packages.items()},
+                }
+            except (OSError, ValueError):
+                continue
+        return {}
+
+    return _cached("oumv_release", 60.0, build)
+
+
+def versions() -> Dict[str, Any]:
+    from tokensafe import oumv_gateway
+    from tokensafe.backend_release import (
+        BACKEND_DOTNET_VERSION,
+        BACKEND_NPM_VERSION,
+        BACKEND_RELEASE_TAG,
+        BACKEND_WIRE_VERSION,
+    )
+    from tokensafe.version_checker import CURRENT_VERSION, VersionChecker
+
+    cache = _safe(VersionChecker.load_cache, None) or {}
+    update: Dict[str, Any] = {"state": "unknown"}
+    if cache:
+        update = {
+            "state": "available" if cache.get("update_available") else "current",
+            "client_version": cache.get("client_version"),
+            "latest_version": cache.get("latest_version"),
+            "message": cache.get("message"),
+            "checked_at": cache.get("checked_at"),
+            "update_command": cache.get("update_command"),
+        }
+    return {
+        "tokensafe": CURRENT_VERSION,
+        "wire": BACKEND_WIRE_VERSION,
+        "client_protocol": str(getattr(oumv_gateway, "_CLIENT_PROTOCOL_VERSION", "") or ""),
+        "pins": {
+            "go": BACKEND_RELEASE_TAG,
+            "node": BACKEND_NPM_VERSION,
+            "dotnet": BACKEND_DOTNET_VERSION,
+        },
+        "oumv": find_oumv_release(),
+        "update": update,
+    }
+
+
+def _stats(tracker: Any) -> Dict[str, Any]:
+    from tokensafe.metrics import USD_PER_TOKEN
+
+    summary = tracker.get_summary()
+    measured = int(summary.get("total_saved_tokens_measured", 0) or 0)
+    # The monotonic ledger outlives the 5k event window: use it (reconciled with
+    # events and the sidecar mirror) for the 30-day headline, and say so.
+    measured_30d = int(tracker.get_monthly_saved_tokens())
+    daily = tracker.get_daily_saved(14)
+    # `get_weekly_saved` reads raw events, which autopruning caps at 5k rows —
+    # the monotonic quota_daily ledger is the honest week figure for the panel.
+    week_saved = sum(int(point.get("saved", 0) or 0) for point in daily[-7:])
+    return {
+        "measured": measured,
+        "measured_30d": measured_30d or measured,
+        "usd_30d": round((measured_30d or measured) * USD_PER_TOKEN, 2),
+        "estimated": int(summary.get("total_saved_tokens_estimated", 0) or 0),
+        "legacy": int(summary.get("total_saved_tokens_legacy", 0) or 0),
+        "usd_measured": float(summary.get("total_usd_saved_measured", 0.0) or 0.0),
+        "usd_estimated": float(summary.get("total_usd_saved_estimated", 0.0) or 0.0),
+        "usd_legacy": float(summary.get("total_usd_saved_legacy", 0.0) or 0.0),
+        "reduction_pct": float(summary.get("measured_reduction_pct", 0.0) or 0.0),
+        "sessions": int(summary.get("session_count", 0) or 0),
+        "events": int(summary.get("total_events", 0) or 0),
+        "today": tracker.get_today_saved(),
+        "week": tracker.get_weekly_saved(),
+        "week_saved": week_saved,
+        "week_usd": round(week_saved * USD_PER_TOKEN, 4),
+        "daily": daily,
+        "by_agent": summary.get("by_agent") or {},
+        "breakdown": summary.get("breakdown") or {},
+    }
+
+
+def _quality(tracker: Any) -> Dict[str, Any]:
+    from tokensafe.environment_auditor import EnvironmentAuditor
+    from tokensafe.governor import ContextBudget
+    from tokensafe.quality_score import ContextQualityScore
+
+    budget = ContextBudget.estimate(tracker, session_id="panel_session", model="")
+    audit = EnvironmentAuditor.audit()
+    score = ContextQualityScore.calculate(budget=budget, audit=audit)
+    score["recommendation"] = budget.get("recommendation")
+    score["measurement"] = budget.get("measurement")
+    score["breakdown"] = budget.get("breakdown")
+    return score
+
+
+def _license(tracker: Any) -> Dict[str, Any]:
+    from tokensafe import oumv_policy
+    from tokensafe.license_manager import LicenseManager
+
+    tier, _payload = LicenseManager.get_active_license()
+    quota = LicenseManager.check_quota(tracker)
+    profile, profile_tier = oumv_policy.current()
+    return {
+        "tier": str(tier or "guest"),
+        "quota": quota,
+        "oumv_profile": profile,
+        "oumv_tier": profile_tier,
+    }
+
+
+def _health(tracker: Any) -> Dict[str, Any]:
+    from tokensafe.paths import resolve_data_dir
+
+    db_path = str(getattr(tracker, "db_path", "") or "")
+    try:
+        db_size = os.path.getsize(db_path) if db_path and os.path.isfile(db_path) else 0
+    except OSError:
+        db_size = 0
+    sync: Dict[str, Any] = {}
+    try:
+        from tokensafe.telemetry_sync import TelemetrySync
+        sync = TelemetrySync.get_sync_status()
+    except Exception:
+        sync = {}
+    return {
+        "data_dir": resolve_data_dir(),
+        "db_path": db_path,
+        "db_size": db_size,
+        "sync": sync,
+    }
+
+
+def overview() -> Dict[str, Any]:
+    """One poll-sized payload: versions, stats, quality, license, health."""
+
+    def build() -> Dict[str, Any]:
+        from tokensafe.metrics import MetricsTracker
+
+        tracker = MetricsTracker()
+        stats = _safe(lambda: _stats(tracker), {"measured": 0, "estimated": 0, "legacy": 0})
+        quality = _cached("quality", 45.0, lambda: _safe(lambda: _quality(tracker), {}))
+        return {
+            "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "versions": _cached("versions", 30.0, versions),
+            "stats": stats,
+            "quality": quality,
+            "license": _cached("license", 30.0, lambda: _safe(lambda: _license(tracker), {})),
+            "health": _cached("health", 30.0, lambda: _safe(lambda: _health(tracker), {})),
+        }
+
+    return _cached("overview", 1.5, build)
+
+
+def _facts_worker(path: str) -> None:
+    from . import actions
+
+    try:
+        facts = actions.project_facts(path)
+    except Exception as exc:
+        facts = {"error": str(exc)}
+    with _FACTS_COND:
+        _FACTS[path] = (time.time(), facts)
+        _INFLIGHT.discard(path)
+        _FACTS_COND.notify_all()
+
+
+def _facts_for(paths: list, budget: float = _FACTS_BUDGET) -> Dict[str, Any]:
+    now = time.time()
+    with _FACTS_COND:
+        for path in paths:
+            hit = _FACTS.get(path)
+            if hit and now - hit[0] < _FACTS_TTL:
+                continue
+            if path in _INFLIGHT:
+                continue
+            _INFLIGHT.add(path)
+            threading.Thread(target=_facts_worker, args=(path,), name="panel-facts", daemon=True).start()
+        deadline = now + max(0.0, budget)
+        while True:
+            missing = []
+            for path in paths:
+                hit = _FACTS.get(path)
+                if not (hit and time.time() - hit[0] < _FACTS_TTL):
+                    missing.append(path)
+            if not missing:
+                break
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                break
+            _FACTS_COND.wait(remaining)
+        return {path: (_FACTS.get(path) or (0.0, {"pending": True}))[1] for path in paths}
+
+
+def projects_list() -> Dict[str, Any]:
+    """Card data with a page budget — slow monorepos never block the first paint."""
+    def build() -> Dict[str, Any]:
+        refs = discovery.known_projects()
+        facts = _facts_for([ref["path"] for ref in refs])
+        items = []
+        for ref in refs:
+            card = dict(ref)
+            card.update(facts.get(ref["path"]) or {"pending": True})
+            items.append(card)
+        return {"projects": items, "cwd": os.getcwd()}
+
+    # The card payload only needs to be fresh enough for polling; actions
+    # invalidate this cache explicitly.
+    return _cached("projects", 5.0, build)

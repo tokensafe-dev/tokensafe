@@ -108,6 +108,7 @@ def _print_help():
     print("  create <name> [--template ...] Greenfield project scaffolder (tokensafe-ui + tokensafe-backend)")
     print("  init [--template ...]          Initialize TokenSafe stack in current directory")
     print("  stats / markdown / html        Savings analytics (terminal / .md report / dashboard)")
+    print("  panel [--port N] [--no-open]   Local GUI control panel: stats, versions, OUMV projects, commands")
     print("  savings [--json]               Canonical totals + last event (cite these numbers, never guess)")
     print("  usage [--json] [--session ID]  Per-session context report: peak, host compactions, cache-miss events")
     print("  recall <query> [--sessions this|project|all] [--json] [--id S:N]  BM25 search over prior session transcripts")
@@ -2546,9 +2547,60 @@ def main(argv: Optional[List[str]] = None):
         else:
             print("Reset cancelled.")
 
+    elif command in ("panel", "gui"):
+        from tokensafe import panel as _panel
+
+        port_val = 7788
+        host_val = "127.0.0.1"
+        open_browser = True
+        project_val = ""
+        verbose = False
+        i = 1
+        while i < len(args):
+            arg = args[i]
+            nxt = args[i + 1] if i + 1 < len(args) else None
+            if arg.startswith("--port="):
+                try:
+                    port_val = int(arg.split("=", 1)[1])
+                except ValueError:
+                    print("invalid --port value")
+                    sys.exit(2)
+            elif arg == "--port" and nxt is not None:
+                try:
+                    port_val = int(nxt)
+                    i += 1
+                except ValueError:
+                    print("invalid --port value")
+                    sys.exit(2)
+            elif arg.startswith("--host="):
+                host_val = arg.split("=", 1)[1]
+            elif arg == "--host" and nxt is not None:
+                host_val = nxt
+                i += 1
+            elif arg.startswith("--project="):
+                project_val = arg.split("=", 1)[1]
+            elif arg == "--project" and nxt is not None:
+                project_val = nxt
+                i += 1
+            elif arg in ("--no-open", "--headless"):
+                open_browser = False
+            elif arg in ("--verbose", "-v"):
+                verbose = True
+            elif arg in ("--help", "-h"):
+                print(
+                    "\n  tokensafe panel [--port N|0] [--host H] [--no-open] [--project PATH] [--verbose]\n"
+                    "\n  Starts a local GUI control panel (loopback only by default): measured savings,\n"
+                    "  engine/OUMV versions, per-project OUMV wiring + permissions, curated commands.\n"
+                    "  --port 0 picks a free port; --no-open prints the URL without a browser.\n"
+                )
+                return
+            i += 1
+        sys.exit(_panel.run(port=port_val, host=host_val, open_browser=open_browser,
+                            project=project_val, verbose=verbose))
+
     else:
         print(f"Unknown command: {command}")
-        print("Available commands: init, login, logout, stats, status, sync, html, test, tests, expand-ref, wrap, web, doctor, skills, providers, mcp, benchmark, proxy, graph, map, skeleton, guard, mistakes, vacuum, prune, digest, activate, license, markdown, install, uninstall, setup, update, check-update, reset. Run 'tokensafe help' for details.")
+        print("Available commands: init, login, logout, stats, status, sync, html, panel, test, tests, expand-ref, wrap, web, doctor, skills, providers, mcp, benchmark, proxy, graph, map, skeleton, guard, mistakes, vacuum, prune, digest, activate, license, markdown, install, uninstall, setup, update, check-update, reset. Run 'tokensafe help' for details.")
         sys.exit(1)
 
 if __name__ == "__main__":
