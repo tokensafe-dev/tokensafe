@@ -107,7 +107,7 @@ def _print_help():
     print("  oumv doctor --prune            Remove descriptors with no live OUMV runtime")
     print("  create <name> [--template ...] Greenfield project scaffolder (tokensafe-ui + tokensafe-backend)")
     print("  init [--template ...]          Initialize TokenSafe stack in current directory")
-    print("  stats / markdown / html        Savings analytics (terminal / .md report / dashboard)")
+    print("  stats / markdown               Savings analytics (terminal report / .md export)")
     print("  panel [--port N] [--no-open]   Local GUI control panel: stats, versions, OUMV projects, commands")
     print("  savings [--json]               Canonical totals + last event (cite these numbers, never guess)")
     print("  usage [--json] [--session ID]  Per-session context report: peak, host compactions, cache-miss events")
@@ -604,29 +604,10 @@ def main(argv: Optional[List[str]] = None):
         print(dashboard.render_terminal())
 
     elif command in ("html", "dashboard-html"):
-        from tokensafe.paths import resolve_data_dir
-        tracker = MetricsTracker()
-        dashboard = Dashboard(tracker)
-        html_content = dashboard.render_html()
-        out_path = os.path.join(resolve_data_dir(), "dashboard.html")
-        os.makedirs(os.path.dirname(out_path), exist_ok=True)
-        with open(out_path, "w", encoding="utf-8") as f:
-            f.write(html_content)
-        print(f"\n⚡ Interactive HTML Dashboard generated at: {out_path}")
-        try:
-            if sys.platform == "darwin":
-                subprocess.run(["open", out_path], check=False)
-            elif os.name == "nt":
-                os.startfile(out_path)  # type: ignore[attr-defined]
-            else:
-                subprocess.run(["xdg-open", out_path], check=False)
-            print("   Opened in default browser.")
-        except Exception:
-            try:
-                import webbrowser
-                webbrowser.open(f"file://{os.path.abspath(out_path)}")
-            except Exception:
-                pass
+        # The static file dashboard was retired in favour of the live panel.
+        print("\n  The HTML dashboard moved into `tokensafe panel` — starting it now.\n")
+        from tokensafe import panel as _panel
+        sys.exit(_panel.run(open_browser=True))
 
     elif command in ("benchmark", "bench"):
         if "--real" in args:
@@ -2600,7 +2581,7 @@ def main(argv: Optional[List[str]] = None):
 
     else:
         print(f"Unknown command: {command}")
-        print("Available commands: init, login, logout, stats, status, sync, html, panel, test, tests, expand-ref, wrap, web, doctor, skills, providers, mcp, benchmark, proxy, graph, map, skeleton, guard, mistakes, vacuum, prune, digest, activate, license, markdown, install, uninstall, setup, update, check-update, reset. Run 'tokensafe help' for details.")
+        print("Available commands: init, login, logout, stats, status, sync, panel, test, tests, expand-ref, wrap, web, doctor, skills, providers, mcp, benchmark, proxy, graph, map, skeleton, guard, mistakes, vacuum, prune, digest, activate, license, markdown, install, uninstall, setup, update, check-update, reset. Run 'tokensafe help' for details.")
         sys.exit(1)
 
 if __name__ == "__main__":

@@ -18,14 +18,16 @@ from . import discovery
 
 _CACHE: Dict[str, tuple] = {}
 _CACHE_LOCK = threading.Lock()
+_BUILD_LOCKS: Dict[str, threading.Lock] = {}
 
 # Per-project card facts are expensive on monorepos (stack detection walks each
 # repo), so they are built off-request with a short page budget. A slow project
-# never blocks the first paint; its card arrives on the next poll.
+# never blocks the first paint; its card arrives on the next poll. The facts
+# survive for ten minutes: manifests rarely change, and actions invalidate them.
 _FACTS: Dict[str, tuple] = {}
 _INFLIGHT: set = set()
 _FACTS_COND = threading.Condition()
-_FACTS_TTL = 60.0
+_FACTS_TTL = 600.0
 _FACTS_BUDGET = 2.5
 
 
@@ -35,9 +37,18 @@ def _cached(key: str, ttl: float, build: Callable[[], Any]) -> Any:
         hit = _CACHE.get(key)
         if hit and now - hit[0] < ttl:
             return hit[1]
-    value = build()
-    with _CACHE_LOCK:
-        _CACHE[key] = (time.time(), value)
+        lock = _BUILD_LOCKS.setdefault(key, threading.Lock())
+    # One builder per key: two tabs polling at the same boundary must not run
+    # the expensive stack scan twice.
+    with lock:
+        now = time.time()
+        with _CACHE_LOCK:
+            hit = _CACHE.get(key)
+            if hit and now - hit[0] < ttl:
+                return hit[1]
+        value = build()
+        with _CACHE_LOCK:
+            _CACHE[key] = (time.time(), value)
     return value
 
 
@@ -246,6 +257,12 @@ def overview() -> Dict[str, Any]:
         }
 
     return _cached("overview", 1.5, build)
+
+
+def invalidate_facts() -> None:
+    """Forces the next projects poll to re-read manifests and stacks."""
+    with _FACTS_COND:
+        _FACTS.clear()
 
 
 def _facts_worker(path: str) -> None:

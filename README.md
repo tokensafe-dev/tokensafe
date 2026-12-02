@@ -588,7 +588,7 @@ Endpoint: `https://api.tokensafe.dev/mcp`, auth `Authorization: Bearer <TS1./TS2
 <summary><b>Full CLI reference (34 commands)</b></summary>
 
 ```text
-tokensafe stats / markdown / html     Savings analytics (terminal / .md report / dashboard)
+tokensafe stats / markdown           Savings analytics (terminal report / .md export)
 tokensafe panel [--port N] [--no-open]  Local GUI: savings, versions, OUMV projects, commands
 tokensafe search <query> [--path <p>] Fast SQLite FTS5 BM25 code search (<1ms)
 tokensafe index [dir] [--clear]       Index repository into SQLite FTS5 trigram database
