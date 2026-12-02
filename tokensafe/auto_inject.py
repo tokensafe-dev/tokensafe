@@ -432,17 +432,13 @@ def find_go_entrypoint(workspace: str, framework: Optional[str] = None) -> Tuple
 
 
 def _go_anchor(source: str, framework: str) -> Optional[int]:
-    """Insertion point: immediately before the server starts listening.
+    """Insertion point: right after the router is constructed.
 
-    Mounting must happen after every route is registered, otherwise L1/L2 observe
-    discovers nothing. Fall back to the router-construction line if the entrypoint
-    starts the server indirectly.
+    Middleware is frozen at route registration (gin and chi both), so mounting
+    before ``r.Run`` was too late: routes were captured, but no request ever
+    produced an L4 trace. The adapters refresh their route table on the first
+    request, so the early anchor keeps both L1 routes and L4 traces.
     """
-    for marker in ("r.Run(", ".ListenAndServe(", "ListenAndServeTLS("):
-        idx = source.find(marker)
-        if idx != -1:
-            return source.rfind("\n", 0, idx) + 1
-
     _, _, anchor_a, anchor_b, _ = _GO_ADAPTERS[framework]
     for anchor in (anchor_a, anchor_b):
         if not anchor:
@@ -452,6 +448,11 @@ def _go_anchor(source: str, framework: str) -> Optional[int]:
             continue
         line_end = source.find("\n", idx)
         return line_end if line_end != -1 else len(source)
+
+    for marker in ("r.Run(", ".ListenAndServe(", "ListenAndServeTLS("):
+        idx = source.find(marker)
+        if idx != -1:
+            return source.rfind("\n", 0, idx) + 1
     return None
 
 
