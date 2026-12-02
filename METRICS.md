@@ -37,6 +37,8 @@ Both labels appear in every surface that aggregates savings:
 | `GRAPH_TOPOLOGY` | estimated | A hypothetical full-file crawl the graph made unnecessary |
 | `HISTORY_FOLD` | estimated | The folded digest is **injected** as a system message; the raw history physically remains in the context window, so the event records the injected digest mass with **zero** savings (`history_tokens` in details is the history it summarizes). |
 | `PROMPT` | estimated | TOCP-compressed form of the prompt (injected alongside the original until replace-mode is verified end-to-end) |
+| `TOOL_CALL` | measured | Zero-value bookkeeping marker written once per MCP tool invocation; the proof-of-savings footer's step count. Excluded from the recent-events table. |
+| `TURN_START` | measured | Zero-value bookkeeping marker written by the UserPromptSubmit hook; events after it are the current turn's savings. Excluded from the recent-events table. |
 | `ROLLUP_LIFETIME` | estimated | Pruned historical events of mixed provenance, conservatively labelled |
 
 ## Rules we hold ourselves to

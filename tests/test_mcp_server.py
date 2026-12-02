@@ -4,7 +4,7 @@ import io
 import os
 import time
 from unittest.mock import patch
-from tokensafe.mcp_server import handle_tool_call, _execute_with_timeout, run_mcp_server, TOOLS, FULL_TOOLS
+from tokensafe.mcp_server import handle_tool_call, _execute_with_timeout, run_mcp_server, TOOLS, FULL_TOOLS, _mcp_session_id
 
 
 class _LockstepStdin:
@@ -807,6 +807,33 @@ class TestMCPServer(unittest.TestCase):
         data = json.loads(res["content"][0]["text"])
         self.assertIn("window_tokens", data)
         self.assertIn("threshold", data)
+
+    def test_turn_action_reads_the_current_turn(self):
+        from tokensafe.metrics import MetricsTracker
+        tracker = MetricsTracker()
+        tracker.record_event("conv-turn", "TURN_START", 0, 0, {"root": os.getcwd()})
+        tracker.record_event(_mcp_session_id(), "TOOL_CALL", 0, 0, {"tool": "scoped_search"})
+        tracker.record_event("conv-turn", "PROMPT", 500, 100, measurement="measured")
+
+        res = handle_tool_call("session_context", {"action": "turn"})
+        self.assertNotIn("isError", res)
+        data = json.loads(res["content"][0]["text"])
+        self.assertEqual(data["basis"], "measured")
+        self.assertEqual(data["saved_tokens"], 400)
+        self.assertEqual(data["steps"], 1)
+        self.assertGreaterEqual(data["total_measured_tokens"], 400)
+
+    def test_turn_action_without_marker_is_unknown(self):
+        res = handle_tool_call("session_context", {"action": "turn"})
+        self.assertNotIn("isError", res)
+        data = json.loads(res["content"][0]["text"])
+        self.assertEqual(data["basis"], "unknown")
+        self.assertIn("total_measured_tokens", data)
+
+    @patch("tokensafe.metrics.MetricsTracker.record_event")
+    def test_turn_query_is_not_counted_as_a_step(self, mock_record):
+        handle_tool_call("session_context", {"action": "turn"})
+        self.assertFalse(mock_record.called)
 
     def test_slice_diff_mcp_call(self):
         diff_text = """diff --git a/src/cli.py b/src/cli.py

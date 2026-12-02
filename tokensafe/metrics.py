@@ -1172,6 +1172,7 @@ class MetricsTracker:
                        optimized_tokens, saved_tokens, reduction_pct, est_usd_saved, details,
                        measurement
                 FROM events
+                WHERE event_type NOT IN ('TOOL_CALL', 'TURN_START')
                 ORDER BY id DESC
                 LIMIT ?
             """, (limit,))
@@ -1228,6 +1229,85 @@ class MetricsTracker:
     def get_last_event(self, session_id: str, event_type: str) -> Optional[Dict[str, Any]]:
         """Returns the most recent event of a given type for a session."""
         return self.get_last_events(session_id, [event_type]).get(str(event_type))
+
+    def get_turn_summary(self, root: Optional[str] = None, session_id: str = "") -> Dict[str, Any]:
+        """Savings recorded since the last UserPromptSubmit marker.
+
+        Only the prompt hook knows where a turn begins, so it writes a zero-value
+        TURN_START event; every event after it belongs to that turn. MCP tool
+        calls add one TOOL_CALL event each (the step count). Without a marker for
+        this workspace the turn is reported as unknown - a footer must never guess.
+        """
+        wanted_root = os.path.realpath(root) if root else ""
+        anchor = None
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT id, session_id, timestamp, details FROM events "
+                "WHERE event_type = 'TURN_START' ORDER BY id DESC LIMIT 50"
+            )
+            for row in cursor.fetchall():
+                details = self._event_row(row)["details"]
+                event_root = str(details.get("root") or "")
+                if wanted_root:
+                    if not event_root:
+                        continue
+                    real = os.path.realpath(event_root)
+                    if not (
+                        real == wanted_root
+                        or real.startswith(wanted_root + os.sep)
+                        or wanted_root.startswith(real + os.sep)
+                    ):
+                        continue
+                anchor = row
+                break
+
+            turn_saved = 0
+            turn_saved_estimated = 0
+            steps = 0
+            turn_events = 0
+            since = None
+            basis = "unknown"
+            if anchor is not None:
+                since = anchor["timestamp"]
+                # Only this conversation's hook events and this server's tool
+                # events belong to the turn; concurrent sessions in the same
+                # metrics DB must not inflate the footer.
+                scope = [str(anchor["session_id"] or "")]
+                if session_id and session_id not in scope:
+                    scope.append(str(session_id))
+                placeholders = ",".join("?" for _ in scope)
+                cursor.execute(
+                    "SELECT COUNT(*) AS events,"
+                    " COALESCE(SUM(CASE WHEN measurement = 'measured' THEN saved_tokens ELSE 0 END), 0) AS measured_saved,"
+                    " COALESCE(SUM(CASE WHEN measurement <> 'measured' THEN saved_tokens ELSE 0 END), 0) AS estimated_saved,"
+                    " COALESCE(SUM(CASE WHEN event_type = 'TOOL_CALL' THEN 1 ELSE 0 END), 0) AS steps,"
+                    " COALESCE(SUM(CASE WHEN measurement = 'measured' THEN 1 ELSE 0 END), 0) AS measured_events"
+                    f" FROM events WHERE id > ? AND session_id IN ({placeholders})",
+                    (int(anchor["id"]), *scope),
+                )
+                row = cursor.fetchone()
+                turn_events = int(row["events"] or 0)
+                turn_saved = int(row["measured_saved"] or 0)
+                turn_saved_estimated = int(row["estimated_saved"] or 0)
+                steps = int(row["steps"] or 0)
+                if int(row["measured_events"] or 0) > 0:
+                    basis = "measured"
+                elif turn_events > 0:
+                    basis = "estimated"
+
+        summary = self.get_summary()
+        return {
+            "basis": basis,
+            "saved_tokens": turn_saved,
+            "estimated_saved_tokens": turn_saved_estimated,
+            "steps": steps,
+            "turn_events": turn_events,
+            "total_measured_tokens": int(summary.get("total_saved_tokens_measured") or 0),
+            "since": since,
+            "root": wanted_root or None,
+            "note": "quote saved_tokens/steps/total_measured_tokens; n/a for the turn fields only when basis is unknown",
+        }
 
     def recalculate_sessions(self):
         """Recalculates sessions table aggregates directly from events table."""

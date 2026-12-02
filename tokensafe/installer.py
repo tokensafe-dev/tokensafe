@@ -69,7 +69,7 @@ UNIFIED_TOKENSAFE_RULE = (
     "10. **Secret Leak Prevention (Zero Hardcoded Fallbacks)**: Never hardcode real private keys, API secrets, or webhook secrets as fallback arguments in `os.environ.get()`, `os.getenv()`, or `process.env`. Whenever blocked, state:\n"
     "`🛡️ **TokenSafe Security Guard**: Prevented secret / private key leak into git (<target_file>: <details>)`\n"
     "11. **Proof-of-Savings Turn Footer (strictly English)**: Append on tool-using turns:\n"
-    "`⚡ **TokenSafe**: +<tokens> tokens / <steps> steps | Total <total> tokens` (numbers from `session_context(action='metrics')` or a tool's savings line; write `n/a` when the turn was not measured, never estimate)\n"
+    "`⚡ **TokenSafe**: +<tokens> tokens / <steps> steps | Total <total> tokens` (call `session_context(action='turn')` once at the end of a tool-using turn and quote its `saved_tokens`, `steps` and `total_measured_tokens`; write `n/a` for the turn fields only when `basis` is `unknown`, never estimate)\n"
     "12.**Universal OUMV Protocol (`oumv`)**: When a workspace profile is OUMV-supported (React+Vite, Vue, Solid, Angular, Go/Gin+Chi, FastAPI/Starlette, Express/Fastify, Next.js, Elysia on Bun, Spring Boot, Laravel/Symfony, ASP.NET Core; Flask/Django mount explicitly as WSGI), "
     "ALWAYS prefer `tokensafe:oumv(action='status'|'observe'|'understand'|'verify'|'mutate'|'graph', ...)` BEFORE full file crawls, raw curls, or browser checks — "
     "static OUMV works offline on read/edit tasks too (verify answers a labelled static subset without a runtime), and `tokensafe dev` starts zero-footprint live Vite RPC without touching repo files. "
@@ -90,7 +90,7 @@ POINTER_RULE = (
     "`tokensafe:session_context(action='budget'|'compact'|'prune'|'mistakes')` for context & anti-stuck hygiene, and "
     "`tokensafe:run_helper(action='sanitize'|'guard'|'diff'|'deps'|'web'|'expand'|'image'|'compress'|'dict')` "
     "(string catalogs: `dict lint --locale <l>`, then `dict apply`, never read whole catalogs); "
-    "never hardcode secret fallbacks; append the `⚡ **TokenSafe**: +<tokens> tokens / <steps> steps | Total <total> tokens` footer on tool-using turns.\n"
+    "never hardcode secret fallbacks; append the `⚡ **TokenSafe**` footer from `session_context(action='turn')` on tool-using turns.\n"
 )
 
 AGENTS_REGISTRY = {

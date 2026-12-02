@@ -21,7 +21,11 @@ PROJECT_ROOT = os.path.dirname(HOOK_DIR)
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
-from tokensafe.adapter_core import TOKENSAFE_DIRECTIVES as PROTOCOL_DIRECTIVES, resolve_event_model
+from tokensafe.adapter_core import (
+    TOKENSAFE_DIRECTIVES as PROTOCOL_DIRECTIVES,
+    record_turn_start,
+    resolve_event_model,
+)
 from tokensafe.license_manager import LicenseManager
 from tokensafe.metrics import MetricsTracker
 from tokensafe.paths import resolve_data_dir
@@ -86,6 +90,10 @@ def _handle(payload: dict) -> dict:
     inject_steps = []
     workspace_paths = payload.get("workspacePaths") if isinstance(payload.get("workspacePaths"), list) else []
     hook_cwd = str(payload.get("cwd") or (workspace_paths[0] if workspace_paths else "") or os.getcwd())
+
+    # Turn boundary for the proof-of-savings footer: every event recorded after
+    # this zero-value marker belongs to this user turn.
+    record_turn_start(tracker, conversation_id, root=hook_cwd, agent="antigravity", invocation=invocation_num)
 
     # 0. Asynchronous telemetry sync (detached & throttled to 20s)
     try:

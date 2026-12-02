@@ -984,3 +984,26 @@ def format_cumulative_banner(tracker: Optional[Any] = None) -> str:
         return f"[TokenSafe Cumulative: {_fmt_tokens(measured)} measured tokens saved{extra_str}{suffix}]"
     except Exception:
         return ""
+
+
+def record_turn_start(tracker, session_id: str, root: str = "", agent: str = "", **details) -> None:
+    """Write the zero-value TURN_START marker that opens a user turn.
+
+    The proof-of-savings footer needs per-turn numbers, and only the prompt hook
+    knows where a turn begins. Best-effort: a metrics failure must never block
+    the prompt. The root lets concurrent repos' turns stay apart.
+    """
+    if tracker is None:
+        return
+    try:
+        payload = {"root": root or "", "agent": agent}
+        payload.update({k: v for k, v in details.items() if v is not None})
+        tracker.record_event(
+            session_id=session_id,
+            event_type="TURN_START",
+            original_tokens=0,
+            optimized_tokens=0,
+            details=payload,
+        )
+    except Exception:
+        pass

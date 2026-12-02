@@ -80,7 +80,7 @@ Quick reference:
 - `tokensafe:scoped_search(query, path=".", scope="code")` / `(queries=[...])`
 - `tokensafe:apply_edits(edits=[...], verify="...")`
 - `tokensafe:repo_map(view="graph"|"api"|"tree", project_path=".")`
-- `tokensafe:session_context(action="budget"|"compact"|"prune"|"mistakes"|"metrics", ...)`
+- `tokensafe:session_context(action="budget"|"compact"|"prune"|"mistakes"|"metrics"|"turn", ...)`
 - `tokensafe:oumv(action="status"|"brief"|"observe"|"understand"|"index"|"graph"|"mutate"|"preview"|"verify"|"build"|"cancel", ...)` (full protocol: the `oumv-protocol` skill)
 - `tokensafe:run_helper(action="sanitize"|"guard"|"diff"|"deps"|"web"|"expand"|"image"|"compress"|"dict", ...)`
 
@@ -223,6 +223,6 @@ mount_tokensafe(app, port=8000)
 At the end of any response where tools were executed, files were inspected, commands were sanitized, or prompts were compacted, append a compact 1-line footer in English:
 `⚡ **TokenSafe**: +<tokens> tokens / <steps> steps | Total <total> tokens`
 
-Take `<tokens>` and `<total>` from `session_context(action='metrics')` or a tool's own savings line; when the turn was not measured, write `n/a` — never estimate.
+Call `session_context(action='turn')` once at the end of a tool-using turn and quote its `saved_tokens`, `steps` and `total_measured_tokens`; write `n/a` for the turn fields only when `basis` is `unknown` — never estimate.
 
 The USD figure is **derived** (tokens × $1.5/M blended rate) — an approximation for planning, never a bill. Cumulative analytics distinguish `measured` (metered I/O delta) from `estimated` (counterfactual baseline) savings — see METRICS.md.
