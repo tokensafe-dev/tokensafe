@@ -6788,6 +6788,57 @@ def _start_stuck_watchdog() -> None:
     threading.Thread(target=_watch, name="tokensafe-mcp-watchdog", daemon=True).start()
 
 
+_PREFETCHED_ROOTS: Dict[str, float] = {}
+_PREFETCH_INTERVAL_SEC = 600.0
+
+
+def _prefetch_team_cache_background(roots) -> None:
+    """Bulk team-cache prefetch at session start (audit §6).
+
+    The architecture index key is the one cache key predictable before any
+    tool call: a content fingerprint of the workspace tree. Computing it and
+    fetching it in one batch request off the request path means the first
+    get_architecture_graph answers from the local cache instead of paying a
+    round-trip. Failures are silent; the tool path recomputes as usual.
+    """
+    clean_roots = []
+    for root in roots or []:
+        try:
+            if root and os.path.isdir(root):
+                clean_roots.append(os.path.abspath(root))
+        except OSError:
+            continue
+    if not clean_roots:
+        return
+    # A re-initialize must not re-walk a large tree: one prefetch per root per
+    # ten minutes is enough for a value that lives in a one-minute cache.
+    now = time.time()
+    fresh_roots = []
+    for root in clean_roots[:2]:
+        if now - _PREFETCHED_ROOTS.get(root, 0.0) >= _PREFETCH_INTERVAL_SEC:
+            _PREFETCHED_ROOTS[root] = now
+            fresh_roots.append(root)
+    if not fresh_roots:
+        return
+    clean_roots = fresh_roots
+
+    def _run():
+        try:
+            from tokensafe.team_cache import TeamCache
+            lookups = []
+            for root in clean_roots[:2]:
+                try:
+                    lookups.append(("ARCH_INDEX", _repo_fingerprint_from_root(root)))
+                except Exception:
+                    continue
+            if lookups:
+                TeamCache.prefetch(lookups)
+        except Exception:
+            pass
+
+    threading.Thread(target=_run, name="tokensafe-team-prefetch", daemon=True).start()
+
+
 def _initialize_result(params: dict) -> dict:
     global _CLIENT_HAS_ROOTS
     try:
@@ -6846,6 +6897,10 @@ def _initialize_result(params: dict) -> dict:
         )
         if brief:
             result["instructions"] = brief
+    except Exception:
+        pass
+    try:
+        _prefetch_team_cache_background([_workspace_root()] + list(client_roots()))
     except Exception:
         pass
     return result

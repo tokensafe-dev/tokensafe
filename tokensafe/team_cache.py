@@ -32,6 +32,10 @@ class TeamCache:
     # every prompt on the hot path.
     _miss_cache: Dict[Tuple[str, str, str], float] = {}
     _MISS_TTL_SEC: float = 60.0
+    # Values pulled by prefetch(): a later get() for the same key answers
+    # locally instead of paying another round-trip.
+    _prefetch_cache: Dict[Tuple[str, str, str], Tuple[float, str]] = {}
+    _PREFETCH_TTL_SEC: float = 60.0
 
     ALLOWED_CACHE_TYPES = frozenset({
         "PROMPT", "PROMPT_TMPL", "SKELETON", "ARCH_INDEX",
@@ -203,6 +207,12 @@ class TeamCache:
         h = cls.hash_key(cls.scoped_key(norm_type, key_text))
         miss_key = (norm_type, h, lic_key or "")
         now = time.time()
+        prefetched = cls._prefetch_cache.get(miss_key)
+        if prefetched is not None:
+            expires_at, value = prefetched
+            if expires_at > now:
+                return value
+            cls._prefetch_cache.pop(miss_key, None)
         if cls._miss_cache.get(miss_key, 0.0) > now:
             return None
         endpoint = f"{cloud_url}/api/team/cache?type={urllib.parse.quote(norm_type)}&hash={h}"
@@ -269,6 +279,11 @@ class TeamCache:
             remaining = max(0.05, deadline - time.monotonic())
             return item, cls.get(item[0], item[1], timeout=remaining, lic_key=lic_key)
 
+        if len(lookups) > 1 and not cls._is_in_cooldown(cls._get_cloud_url()):
+            batched = cls._prefetch_impl(lookups, timeout=eff_timeout, lic_key=lic_key)
+            if batched is not None:
+                return batched
+
         with ThreadPoolExecutor(max_workers=min(4, len(lookups))) as pool:
             futures = [pool.submit(_fetch, item) for item in lookups]
             try:
@@ -282,6 +297,98 @@ class TeamCache:
                 # Deadline reached: whatever answered stays, the rest are misses.
                 pass
         return results
+
+    @classmethod
+    def _prefetch_impl(
+        cls,
+        lookups: Sequence[Tuple[str, str]],
+        timeout: Optional[float] = None,
+        lic_key: Optional[str] = None,
+    ) -> Optional[Dict[Tuple[str, str], Optional[str]]]:
+        """One batch lookup for up to 20 keys.
+
+        Returns None when the server cannot answer the batch endpoint (an older
+        cloud without /api/team/cache/lookup, or a transport failure): the
+        caller falls back to per-key requests under its own budget.
+        """
+        results: Dict[Tuple[str, str], Optional[str]] = {item: None for item in lookups}
+        if not lookups:
+            return results
+        cloud_url = cls._get_cloud_url()
+
+        wire = []
+        wanted: List[Tuple[Tuple[str, str], str, str]] = []
+        for cache_type, key_text in lookups[:20]:
+            norm_type = (cache_type or "").strip().upper()
+            if norm_type not in cls.ALLOWED_CACHE_TYPES or not key_text:
+                continue
+            h = cls.hash_key(cls.scoped_key(norm_type, key_text))
+            wire.append({"type": norm_type, "hash": h})
+            wanted.append(((cache_type, key_text), norm_type, h))
+        if not wire:
+            return results
+
+        req = urllib.request.Request(
+            f"{cloud_url}/api/team/cache/lookup",
+            data=json.dumps({"lookups": wire}).encode("utf-8"),
+            headers={
+                "Authorization": f"Bearer {lic_key}",
+                "Content-Type": "application/json",
+                "User-Agent": "TokenSafe-TeamCache/1.0",
+            },
+        )
+        eff_timeout = cls.DEFAULT_TIMEOUT if timeout is None else max(0.05, float(timeout))
+        try:
+            with urllib.request.urlopen(req, timeout=eff_timeout, context=shared_ssl_context()) as resp:
+                if resp.status != 200:
+                    return None
+                data = json.loads(resp.read(1_048_576).decode("utf-8"))
+        except urllib.error.HTTPError as he:
+            if he.code in (404, 405):
+                # Old cloud without the batch endpoint: per-key requests still work.
+                return None
+            if he.code in (401, 403) or he.code >= 500:
+                cls._trip_cooldown(cloud_url)
+            return None
+        except Exception:
+            cls._trip_cooldown(cloud_url)
+            return None
+
+        cls._clear_cooldown(cloud_url)
+        entries = data.get("entries") if isinstance(data, dict) else None
+        if not isinstance(entries, list):
+            return None
+        now = time.time()
+        expires_at = now + cls._PREFETCH_TTL_SEC
+        if len(cls._prefetch_cache) > 256:
+            cls._prefetch_cache.clear()
+        for (original, norm_type, h), entry in zip(wanted, entries):
+            if not isinstance(entry, dict) or not entry.get("hit"):
+                continue
+            value = entry.get("value") or entry.get("cached_value")
+            if not isinstance(value, str) or not value:
+                continue
+            cls._prefetch_cache[(norm_type, h, lic_key or "")] = (expires_at, value)
+            results[original] = value
+        return results
+
+    @classmethod
+    def prefetch(
+        cls,
+        lookups: Sequence[Tuple[str, str]],
+        timeout: Optional[float] = None,
+        lic_key: Optional[str] = None,
+    ) -> Dict[Tuple[str, str], Optional[str]]:
+        """Bulk-prefetches cache entries; hits are also cached locally for get()."""
+        if not lic_key:
+            is_team, resolved_key = cls._is_team_tier()
+            if not is_team:
+                return {item: None for item in lookups}
+            lic_key = resolved_key
+        batched = cls._prefetch_impl(lookups, timeout=timeout, lic_key=lic_key)
+        if batched is not None:
+            return batched
+        return {item: None for item in lookups}
 
     @classmethod
     def put(
@@ -330,14 +437,25 @@ class TeamCache:
 
         h = cls.hash_key(cls.scoped_key(norm_type, key_text))
 
+        payload = {
+            "type": norm_type,
+            "hash": h,
+            "value": safe_value,
+            "tokens_saved": max(0, int(tokens_saved or 0)),
+        }
+        # Durable outbox first: one long-lived flusher batches many puts into a
+        # single request instead of opening a connection per put.
+        try:
+            from tokensafe.team_outbox import enqueue, ensure_flusher
+            if enqueue(payload):
+                ensure_flusher()
+                return
+        except Exception:
+            pass
+
         def _worker():
-            payload = {
-                "type": norm_type,
-                "hash": h,
-                "value": safe_value,
-                "tokens_saved": max(0, int(tokens_saved or 0)),
-                "license_key": lic_key
-            }
+            payload = dict(payload)
+            payload["license_key"] = lic_key
             # Ed25519 provenance: the server verifies the signature against the
             # public key this member registered, so a shared entry says who
             # wrote it. Unsigned fallback keeps older clouds working.

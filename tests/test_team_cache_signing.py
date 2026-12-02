@@ -106,6 +106,9 @@ class PutSignsPayloadTest(unittest.TestCase):
         class FakeResponse:
             status = 200
 
+            def read(self, _limit=-1):
+                return b'{"results":[{"index":0,"success":true}]}'
+
             def __enter__(self):
                 return self
 
@@ -125,7 +128,9 @@ class PutSignsPayloadTest(unittest.TestCase):
             TeamCache.put("TEAM_MISTAKE", "hash-put", "prefer pnpm over npm", tokens_saved=9)
             self.assertTrue(done.wait(3.0), "put worker did not send a request")
 
-        payload = json.loads(captured[0].data.decode("utf-8"))
+        body = json.loads(captured[0].data.decode("utf-8"))
+        self.assertIn("entries", body, "puts are flushed through the batch endpoint")
+        payload = body["entries"][0]
         self.assertEqual(payload["type"], "TEAM_MISTAKE")
         self.assertEqual(payload["tokens_saved"], 9)
         self.assertIn("key_id", payload)
