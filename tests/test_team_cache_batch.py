@@ -23,6 +23,8 @@ class TeamCacheBatchTest(unittest.TestCase):
 
         with mock.patch.object(
             TeamCache, "_is_team_tier", new=classmethod(lambda cls: (True, "TS2.test"))
+        ), mock.patch.object(
+            TeamCache, "_prefetch_impl", new=classmethod(lambda cls, *a, **k: None)
         ), mock.patch.object(TeamCache, "get", new=staticmethod(fake_get)):
             started = time.monotonic()
             result = TeamCache.get_many(
@@ -58,6 +60,8 @@ class TeamCacheBatchTest(unittest.TestCase):
 
         with mock.patch.object(
             TeamCache, "_is_team_tier", new=classmethod(lambda cls: (True, "TS2.test"))
+        ), mock.patch.object(
+            TeamCache, "_prefetch_impl", new=classmethod(lambda cls, *a, **k: None)
         ), mock.patch.object(TeamCache, "get", new=staticmethod(slow_get)):
             started = time.monotonic()
             result = TeamCache.get_many(
@@ -69,6 +73,29 @@ class TeamCacheBatchTest(unittest.TestCase):
         # wait is one response window, not two stacked budgets.
         self.assertEqual(result, {("PROMPT", "a"): None, ("PROMPT_TMPL", "b"): None})
         self.assertLess(elapsed, 0.6)
+
+
+    def test_two_lookups_use_one_batch_request_when_the_cloud_answers(self):
+        calls = []
+
+        def fake_prefetch(cls, lookups, timeout=None, lic_key=None):
+            calls.append(list(lookups))
+            return {item: ("batched" if item[0] == "PROMPT" else None) for item in lookups}
+
+        def explode(*_args, **_kwargs):
+            raise AssertionError("per-key get must not run when the batch answered")
+
+        with mock.patch.object(
+            TeamCache, "_is_team_tier", new=classmethod(lambda cls: (True, "TS2.test"))
+        ), mock.patch.object(
+            TeamCache, "_prefetch_impl", new=classmethod(fake_prefetch)
+        ), mock.patch.object(TeamCache, "get", new=staticmethod(explode)):
+            result = TeamCache.get_many(
+                [("PROMPT", "a"), ("PROMPT_TMPL", "b")], timeout=1.0
+            )
+
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(result, {("PROMPT", "a"): "batched", ("PROMPT_TMPL", "b"): None})
 
 
 if __name__ == "__main__":

@@ -776,6 +776,46 @@ def main(argv: Optional[List[str]] = None):
                 for rel_p, check, reason in violations:
                     print(f"    \033[31m• [{check}]\033[0m {rel_p}: {reason}")
                 print()
+        elif sub == "explain" and len(args) > 2:
+            # Machine-checkable dry run: exit 2 when the command would be
+            # blocked, and suggest the sanitised form to run instead.
+            json_out = "--json" in args
+            cmd_to_test = " ".join(a for a in args[2:] if a != "--json")
+            res = TokenSafeGuard.inspect_command(cmd_to_test)
+            status = "blocked" if res.blocked else ("warning" if getattr(res, "warning_only", False) else "allowed")
+            suggestion = None
+            if res.blocked:
+                try:
+                    from tokensafe.command_sanitizer import CommandSanitizer
+                    sanitized, _code, _note = CommandSanitizer.sanitize(cmd_to_test)
+                    if sanitized and sanitized.strip() and sanitized.strip() != cmd_to_test:
+                        suggestion = sanitized.strip()
+                except Exception:
+                    suggestion = None
+            if json_out:
+                import json as _json
+                print(_json.dumps({
+                    "command": cmd_to_test,
+                    "status": status,
+                    "check": res.check_name,
+                    "reason": res.reason,
+                    "suggestion": suggestion,
+                }, ensure_ascii=False))
+            else:
+                print(f"\n\033[1m\033[36m🛡️ TOKENSAFE GUARD EXPLAIN 🛡️\033[0m\n")
+                print(f"  Command: \033[1m{cmd_to_test}\033[0m")
+                if status == "blocked":
+                    print(f"  Status:  \033[31m\033[1mBLOCKED\033[0m [{res.check_name}]")
+                    print(f"  Reason:  {res.reason}")
+                    if suggestion:
+                        print(f"  Instead: {suggestion}")
+                elif status == "warning":
+                    print(f"  Status:  \033[33m\033[1mWARNING\033[0m [{res.check_name}]")
+                    print(f"  Notice:  {res.reason}")
+                else:
+                    print("  Status:  \033[32m\033[1mALLOWED\033[0m (Command is safe and policy-compliant)")
+                print()
+            sys.exit(0 if status == "allowed" else 2)
         elif sub in ("check", "test") and len(args) > 2:
             cmd_to_test = " ".join(args[2:])
             print(f"\n\033[1m\033[36m🛡️ TOKENSAFE COMMAND GUARD CHECK 🛡️\033[0m\n")
@@ -806,6 +846,7 @@ def main(argv: Optional[List[str]] = None):
             print("\nUsage:")
             print("  tokensafe guard \"<command>\"       Audit a terminal command line")
             print("  tokensafe guard check \"<command>\" Audit a terminal command line")
+            print("  tokensafe guard explain \"<cmd>\" [--json]  Dry run: why it would be blocked (exit 2) + a safer form")
             print("  tokensafe guard audit [path]      Recursively audit source files for secrets & vulnerabilities\n")
 
     elif command in ("create", "new"):
@@ -1731,6 +1772,19 @@ def main(argv: Optional[List[str]] = None):
                 for path in fixed_perms:
                     print(f"  \033[32m✔\033[0m chmod 600 {path}")
             print(EnvironmentAuditor.format_prod_report())
+            # OUMV exposure check (audit §7.3): is /__oumv reachable in the
+            # production build or deploy? --url probes a live instance.
+            try:
+                from tokensafe.prod_doctor import format_report, run_prod_doctor
+                probe_url = None
+                for i, a in enumerate(args):
+                    if a == "--url" and i + 1 < len(args):
+                        probe_url = args[i + 1]
+                    elif a.startswith("--url="):
+                        probe_url = a.split("=", 1)[1]
+                print(format_report(run_prod_doctor(os.getcwd(), url=probe_url)))
+            except Exception:
+                pass
 
         # Honest per-host feature matrix: what is enforced vs merely available.
         try:
