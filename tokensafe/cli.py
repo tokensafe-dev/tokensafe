@@ -2495,15 +2495,41 @@ def main(argv: Optional[List[str]] = None):
 
     elif command in ("expand-ref", "expand_ref", "expand"):
         if len(args) < 2:
-            print("Usage: tokensafe expand-ref <hash8>")
+            print("Usage: tokensafe expand-ref <hash8> [--offset N] [--limit M]")
             sys.exit(1)
         ref_hash = args[1].strip()
-        from tokensafe.stash import retrieve_block
-        content = retrieve_block(ref_hash)
+        offset, limit = 0, None
+        rest = args[2:]
+        i = 0
+        while i < len(rest):
+            arg = rest[i]
+            if arg in ("--offset", "--limit") and i + 1 < len(rest):
+                try:
+                    value = int(rest[i + 1])
+                except ValueError:
+                    print(f"\033[31mError: {arg} expects an integer.\033[0m")
+                    sys.exit(1)
+                if arg == "--offset":
+                    offset = max(0, value)
+                else:
+                    limit = max(1, value)
+                i += 2
+                continue
+            if arg.startswith("--offset="):
+                offset = max(0, int(arg.split("=", 1)[1]))
+            elif arg.startswith("--limit="):
+                limit = max(1, int(arg.split("=", 1)[1]))
+            i += 1
+        from tokensafe.stash import retrieve_block_page
+        content, total_lines, _total_chars = retrieve_block_page(ref_hash, offset=offset, limit=limit)
         if content is None:
             print(f"\033[31mError: Stashed reference '{ref_hash}' not found or expired.\033[0m")
             sys.exit(1)
-        print(content)
+        print(content, end="" if content.endswith("\n") else "\n")
+        if offset or limit is not None:
+            start_line = offset + 1 if total_lines else 0
+            end_line = min(total_lines, offset + (total_lines - offset if limit is None else limit))
+            print(f"[TokenSafe: lines {start_line}-{end_line} of {total_lines}]", file=sys.stderr)
 
     elif command in ("optimize-image", "image-opt", "image"):
         if len(args) < 2:

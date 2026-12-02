@@ -159,6 +159,47 @@ def retrieve_block(hash_or_marker: str) -> Optional[str]:
     return None
 
 
+def retrieve_block_page(
+    hash_or_marker: str,
+    offset: int = 0,
+    limit: Optional[int] = None,
+) -> Tuple[Optional[str], int, int]:
+    """Returns ``(page, total_lines, total_chars)`` for a stashed block.
+
+    ``offset`` is a 0-based line index and ``limit`` caps the returned lines.
+    With no paging the exact original bytes come back (trailing newline
+    preserved), so the plain restore path can never corrupt content.
+    """
+    content = retrieve_block(hash_or_marker)
+    if content is None:
+        return None, 0, 0
+    lines = content.splitlines()
+    total_lines = len(lines)
+    total_chars = len(content)
+
+    try:
+        start = max(0, int(offset or 0))
+    except (TypeError, ValueError):
+        start = 0
+    if limit is None and start == 0:
+        return content, total_lines, total_chars
+    if start >= total_lines:
+        return "", total_lines, total_chars
+    if limit is None:
+        end = total_lines
+    else:
+        try:
+            span = max(1, int(limit))
+        except (TypeError, ValueError):
+            span = total_lines - start
+        end = min(total_lines, start + span)
+
+    page = "\n".join(lines[start:end])
+    if page and content.endswith("\n"):
+        page += "\n"
+    return page, total_lines, total_chars
+
+
 # Alias for expand_ref
 expand_ref = retrieve_block
 
