@@ -42,8 +42,10 @@ MAX_ROWS = 512
 MAX_BACKOFF = 300.0
 
 _lock = threading.Lock()
+_flush_lock = threading.Lock()
 _flusher: Optional[threading.Thread] = None
 _wake = threading.Event()
+_disabled = False
 
 
 def db_path() -> str:
@@ -175,7 +177,16 @@ def _signed_payloads(entries: List[Tuple[int, int, Dict[str, Any]]], cloud_url: 
 
 
 def flush(cloud_url: Optional[str] = None, lic_key: Optional[str] = None) -> Dict[str, int]:
-    """Sends due entries in batches. Returns {sent, acked, retried, dropped}."""
+    """Sends due entries in batches. Returns {sent, acked, retried, dropped}.
+
+    Serialized: the flusher and an explicit caller must not both send the same
+    due rows.
+    """
+    with _flush_lock:
+        return _flush_locked(cloud_url=cloud_url, lic_key=lic_key)
+
+
+def _flush_locked(cloud_url: Optional[str] = None, lic_key: Optional[str] = None) -> Dict[str, int]:
     stats = {"sent": 0, "acked": 0, "retried": 0, "dropped": 0}
     from tokensafe.team_cache import TeamCache
 
@@ -248,10 +259,31 @@ def flush(cloud_url: Optional[str] = None, lic_key: Optional[str] = None) -> Dic
         _settle(acks, retry, drop)
 
 
+def disable_background() -> None:
+    """Stops and joins the background flusher (tests and one-shot CLIs)."""
+    global _disabled
+    with _lock:
+        _disabled = True
+        _wake.set()
+        thread = _flusher
+    if thread is not None and thread.is_alive():
+        # A flush already in flight includes a registration attempt and a 3 s
+        # request timeout; wait it out so a test cannot race a live sender.
+        thread.join(timeout=6.0)
+
+
+def enable_background() -> None:
+    global _disabled
+    with _lock:
+        _disabled = False
+
+
 def ensure_flusher() -> None:
     """Starts the background flusher (idempotent) and wakes it."""
     global _flusher
     with _lock:
+        if _disabled:
+            return
         _wake.set()
         if _flusher is not None and _flusher.is_alive():
             return
@@ -267,7 +299,11 @@ def _run_flusher() -> None:
         # periodic interval (so a retry fires even when nothing new arrives).
         _wake.wait(FLUSH_INTERVAL)
         _wake.clear()
+        if _disabled:
+            return
         time.sleep(DEBOUNCE)  # let a burst accumulate into one batch
+        if _disabled:
+            return
         try:
             flush()
         except Exception:

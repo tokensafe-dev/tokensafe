@@ -39,6 +39,10 @@ class _OutboxBase(unittest.TestCase):
         TeamCache._prefetch_cache.clear()
         TeamCache._cooldowns.clear()
         TeamCache._cooldown_until = 0.0
+        # No shared background flusher: every test drives flush() itself so a
+        # leftover thread from another module cannot ack the rows first.
+        team_outbox.disable_background()
+        self.addCleanup(team_outbox.enable_background)
         conn = team_outbox._connect()
         if conn is not None:
             conn.execute("DELETE FROM outbox;")
