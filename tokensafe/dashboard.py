@@ -453,7 +453,8 @@ class Dashboard:
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>⚡ TokenSafe Context Optimizer Dashboard</title>
+  <meta name="color-scheme" content="dark">
+  <title>TokenSafe · Local dashboard</title>
   <style>
     :root {{
       --canvas: #0d0d0e;
@@ -565,80 +566,83 @@ class Dashboard:
   </style>
 </head>
 <body>
-  <div class="container">
-    <div class="header">
-      <div>
-        <h1 class="title">⚡ TokenSafe</h1>
-        <p class="subtitle">Local-First AI Coding Guardrails &amp; Context Telemetry</p>
+  <div class="page">
+    <header class="topbar">
+      <div class="brand">
+        {logo_tag}
+        <div>
+          <h1>TokenSafe</h1>
+          <p>Local dashboard · SQLite telemetry</p>
+        </div>
       </div>
-      <div id="live-pill" class="subtitle" style="display: flex; align-items: center; gap: 6px;">
-        <span style="color: #10b981;">●</span> Live SQLite Tracking
-      </div>
-    </div>
+      <div id="live-pill" class="live" data-state="static"><i></i><span>Static snapshot</span></div>
+    </header>
 
     {banner_html}
 
-    <div class="stats-grid">
-      <div class="stat-card">
-        <div class="stat-label">Measured Tokens Saved</div>
-        <div id="val-total-saved" class="stat-value highlight">{ht['measured']:,}</div>
+    <section class="hero">
+      <div class="hero-main">
+        <span class="label">Measured Tokens Saved</span>
+        <p class="big" id="val-total-saved">{ht['measured']:,}</p>
+        <p class="hero-sub">≈ <span class="accent" id="val-usd-saved">${ht['usd_measured']:.2f}</span> at {USD_RATE_LABEL} · <span id="val-efficiency-gain">{ht['measured_pct']:.1f}%</span> reduction</p>
+        <div class="hero-legend">
+          <div><span>Estimated (not measured)</span><b id="val-estimated">{ht['estimated']:,}</b></div>
+          <div><span>Legacy (unclassified)</span><b id="val-legacy">{ht['legacy']:,}</b></div>
+          <div><span>Context traffic (all bases)</span><b id="val-traffic">{orig:,} → {opt:,}</b></div>
+        </div>
       </div>
-      <div class="stat-card">
-        <div class="stat-label">Measured Reduction</div>
-        <div id="val-efficiency-gain" class="stat-value">{ht['measured_pct']:.1f}%</div>
+      <div class="hero-side">
+        <div class="side-row"><span>Events</span><b>{summary.get('total_events', 0):,}</b></div>
+        <div class="side-row"><span>Sessions</span><b>{summary.get('session_count', 0):,}</b></div>
+        <div class="side-row"><span>Rate basis</span><b>{USD_RATE_LABEL}</b></div>
       </div>
-      <div class="stat-card">
-        <div class="stat-label">Measured Value (≈{USD_RATE_LABEL})</div>
-        <div id="val-usd-saved" class="stat-value highlight">≈${ht['usd_measured']:.2f}</div>
-      </div>
-      <div class="stat-card">
-        <div class="stat-label">Estimated (not measured)</div>
-        <div id="val-estimated" class="stat-value" style="font-size: 20px; line-height: 38px;">{ht['estimated']:,}</div>
-      </div>
-      <div class="stat-card">
-        <div class="stat-label">Legacy (unclassified)</div>
-        <div id="val-legacy" class="stat-value" style="font-size: 20px; line-height: 38px;">{ht['legacy']:,}</div>
-      </div>
-      <div class="stat-card">
-        <div class="stat-label">Context Traffic (all bases)</div>
-        <div id="val-traffic" class="stat-value" style="font-size: 20px; line-height: 38px;">{orig:,} ➔ {opt:,}</div>
-      </div>
-    </div>
+    </section>
 
-    <h2 class="section-title">Pipeline Breakdown</h2>
-    <div class="sources-grid">
-      {breakdown_rows}
-    </div>
+    <section class="block">
+      <div class="block-head"><h2>Pipeline breakdown</h2><span class="meta">{len(summary.get("breakdown", {}))} stages</span></div>
+      <div class="rows">
+        {breakdown_rows}
+      </div>
+    </section>
 
-    <h2 class="section-title">Recent Optimization Stream</h2>
-    <div class="table-card">
-      <table>
-        <thead>
-          <tr>
-            <th>Time</th>
-            <th>Stage</th>
-            <th>Target Scope</th>
-            <th>Context Window</th>
-            <th>Savings</th>
-          </tr>
-        </thead>
-        <tbody id="events-tbody">
-          {recent_rows}
-        </tbody>
-      </table>
-    </div>
+    <section class="block">
+      <div class="block-head"><h2>Recent optimization stream</h2><span class="meta">last {len(recent)} events</span></div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Time</th>
+              <th>Stage</th>
+              <th>Target scope</th>
+              <th>Context window</th>
+              <th>Basis</th>
+              <th style="text-align: right;">Savings</th>
+            </tr>
+          </thead>
+          <tbody id="events-tbody">
+            {recent_rows}
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <p class="foot">Local SQLite metrics · live over SSE when served by the proxy</p>
   </div>
   <script>
     (function() {{
       const pill = document.getElementById('live-pill');
+      const setPill = (state, text) => {{
+        if (!pill) return;
+        pill.dataset.state = state;
+        const label = pill.querySelector('span');
+        if (label) label.textContent = text;
+      }};
       if (location.protocol === 'file:' || !window.EventSource) {{
-        if (pill) pill.innerHTML = '<span style="color: #64748b;">●</span> Static Snapshot (local HTML)';
+        setPill('static', 'Static snapshot');
         return;
       }}
       const source = new EventSource('/api/events');
-      source.onopen = () => {{
-        if (pill) pill.innerHTML = '<span style="color: #10b981;">●</span> LIVE SSE STREAMING';
-      }};
+      source.onopen = () => setPill('live', 'Live');
       const applyStats = (e) => {{
         try {{
           const data = JSON.parse(e.data);
@@ -652,7 +656,7 @@ class Dashboard:
           }}
           if (data.total_usd_saved_measured !== undefined) {{
             const el = document.getElementById('val-usd-saved');
-            if (el) el.innerText = '≈$' + data.total_usd_saved_measured.toFixed(2);
+            if (el) el.innerText = '$' + data.total_usd_saved_measured.toFixed(2);
           }}
           if (data.total_saved_tokens_estimated !== undefined) {{
             const el = document.getElementById('val-estimated');
@@ -664,15 +668,13 @@ class Dashboard:
           }}
           if (data.total_original_tokens !== undefined && data.total_optimized_tokens !== undefined) {{
             const el = document.getElementById('val-traffic');
-            if (el) el.innerText = Number(data.total_original_tokens).toLocaleString() + ' ➔ ' + Number(data.total_optimized_tokens).toLocaleString();
+            if (el) el.innerText = Number(data.total_original_tokens).toLocaleString() + ' → ' + Number(data.total_optimized_tokens).toLocaleString();
           }}
         }} catch (err) {{}}
       }};
       source.addEventListener('init', applyStats);
       source.addEventListener('stats_update', applyStats);
-      source.onerror = () => {{
-        if (pill) pill.innerHTML = '<span style="color: #64748b;">○</span> Disconnected (Reconnecting)';
-      }};
+      source.onerror = () => setPill('offline', 'Reconnecting');
     }})();
   </script>
 </body>
