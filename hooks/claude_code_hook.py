@@ -22,9 +22,10 @@ PROJECT_ROOT = os.path.dirname(HOOK_DIR)
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
-from tokensafe.adapter_core import TOKENSAFE_DIRECTIVES, compact_for_injection, evaluate_cc_pre_tool_use
-
 AGENT = "claude_code"
+
+# Heavy subsystems are imported per event, not at module load: a SessionStart or
+# compaction hook must not pay for the guard/metrics/loop-detector stack (§6).
 
 
 def handle(event: str, payload: dict, agent: str = AGENT) -> dict:
@@ -71,6 +72,7 @@ def handle(event: str, payload: dict, agent: str = AGENT) -> dict:
             VersionChecker.notify_os_update_background()
         except Exception:
             pass
+        from tokensafe.adapter_core import TOKENSAFE_DIRECTIVES
         extra = TOKENSAFE_DIRECTIVES
         # Protocol enforcement status + the one-shot audit from the previous
         # session (Stop hook). Both are no-ops in advise mode / without a note.
@@ -232,6 +234,7 @@ def handle(event: str, payload: dict, agent: str = AGENT) -> dict:
                 }
             return {}
 
+        from tokensafe.adapter_core import compact_for_injection
         context, meta = compact_for_injection(prompt, agent, session_id, transcript_path=str(payload.get("transcript_path") or ""))
         if context and meta.get("compacted"):
             parts.append(
@@ -343,6 +346,7 @@ def handle(event: str, payload: dict, agent: str = AGENT) -> dict:
         return {}
 
     if event == "PreToolUse":
+        from tokensafe.adapter_core import evaluate_cc_pre_tool_use
         return evaluate_cc_pre_tool_use(payload, agent=agent)
 
     if event == "PostToolUse":

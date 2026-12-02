@@ -157,6 +157,12 @@ class MetricsTracker:
         #     short-lived, and a per-thread cache leaked one handle per thread.
         # Threads never share a handle (sqlite3 connections are not safe to
         # interleave).
+        # No background writer thread by design (§6): lifecycle hooks are
+        # short-lived processes that can be SIGKILLed at any moment, so a queued
+        # batch would lose events the synchronous transaction already persisted.
+        # WAL + one transaction per call serialises concurrent writers instead;
+        # `tests/test_metrics_writer.py` proves no thread or process loses a
+        # record.
         self._conn_lock = threading.Lock()
         self._conns: Dict[int, Any] = {}
         self._depth_state = threading.local()
