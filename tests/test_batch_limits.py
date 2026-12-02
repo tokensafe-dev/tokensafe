@@ -70,6 +70,14 @@ class TestBatchLimits(unittest.TestCase):
         self.assertFalse(result["success"])
         self.assertIn("payload", result["error"].lower())
 
+    def test_created_file_is_world_readable_like_a_normal_source_file(self):
+        result = execute_batch_edits(
+            [{"path": "created.py", "create": "value = 1\n"}], cwd=self.tmp
+        )
+        self.assertTrue(result["success"], result)
+        mode = os.stat(os.path.join(self.tmp, "created.py")).st_mode & 0o777
+        self.assertEqual(mode, 0o644)
+
     def test_wide_hunk_warns_but_succeeds(self):
         replacement = "\n".join(f"def fn_{i}():\n    return {i + 100}" for i in range(40))
         result = execute_batch_edits(

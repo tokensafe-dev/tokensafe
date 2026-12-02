@@ -5551,7 +5551,57 @@ def _drop_slice_prelude(text: str) -> str:
     return "\n".join(kept)
 
 
-def _fold_text_for_guard(text: str, limit_bytes: int, tool_name: str) -> str:
+def _focus_source_block(text: str, tool_args: Optional[Dict[str, Any]]) -> Optional[Tuple[int, int]]:
+    """Character span of the requested symbol's body inside a rendered read result.
+
+    `smart_read_file(dep_mode="full")` renders the file in source order, so the
+    requested declaration can sit between a long prelude and the file tail. A
+    plain head/tail fold drops exactly the block the caller paid for; this finds
+    it by its source lines so the fold can keep it.
+    """
+    if not isinstance(tool_args, dict):
+        return None
+    path = tool_args.get("path")
+    symbol = tool_args.get("symbol")
+    if not isinstance(path, str) or not isinstance(symbol, str) or not path or not symbol:
+        return None
+    try:
+        from tokensafe.graph_engine import GraphEngine
+        graph, rel_path = GraphEngine.for_file(path)
+        candidates = [
+            sym for sym in graph.symbols.values()
+            if getattr(sym, "file_path", None) == rel_path
+            and getattr(sym, "name", "") == symbol
+        ]
+        if not candidates:
+            return None
+        target = max(candidates, key=lambda sym: sym.line_end - sym.line_start)
+        with open(path, "r", encoding="utf-8", errors="replace") as handle:
+            source = handle.read().splitlines()
+        block = source[max(0, target.line_start - 1): target.line_end]
+        first = next((line for line in block if line.strip()), None)
+        last = next((line for line in reversed(block) if line.strip()), None)
+        if not first or not last:
+            return None
+        start = text.find(first)
+        if start < 0:
+            start = text.find(first.strip())
+        if start < 0:
+            return None
+        end = text.find(last, start)
+        if end < 0:
+            return None
+        return start, end + len(last)
+    except Exception:
+        return None
+
+
+def _fold_text_for_guard(
+    text: str,
+    limit_bytes: int,
+    tool_name: str,
+    tool_args: Optional[Dict[str, Any]] = None,
+) -> str:
     """Folds `text` into at most `limit_bytes` WIRE bytes (JSON-escaped cost).
 
     Never raises and never returns an over-budget string: if the stash write is
@@ -5591,6 +5641,28 @@ def _fold_text_for_guard(text: str, limit_bytes: int, tool_name: str) -> str:
     if budget <= 40:
         return _fit_prefix(marker, limit_bytes)
 
+    if tool_name in _SLICE_TOOLS:
+        focus = _focus_source_block(clean_text, tool_args)
+        if focus:
+            focus_start, focus_end = focus
+            body = clean_text[focus_start:focus_end]
+            note = "\n... [prelude and trailing declarations folded by TokenSafe Zero-Spill Guard; requested symbol kept] ...\n"
+            body_bytes = _wire_bytes(body)
+            note_bytes = _wire_bytes(note)
+            if body_bytes + note_bytes + 80 <= budget:
+                head_budget = budget - body_bytes - note_bytes
+                head_lines: List[str] = []
+                for line in clean_text[:focus_start].splitlines():
+                    candidate = "\n".join(head_lines + [line])
+                    if _wire_bytes(candidate + "\n") <= head_budget:
+                        head_lines.append(line)
+                    else:
+                        break
+                head_part = "\n".join(head_lines).rstrip()
+                folded = f"{head_part}{note}{body}{footer}" if head_part else f"{note.lstrip()}{body}{footer}"
+                if _wire_bytes(folded) <= limit_bytes:
+                    return folded
+
     lines = clean_text.splitlines()
     if len(lines) > 35:
         head = lines[:20]
@@ -5625,7 +5697,12 @@ def _fold_text_for_guard(text: str, limit_bytes: int, tool_name: str) -> str:
     return folded
 
 
-def _cap_mcp_output_size(result: Any, tool_name: str = "tool", max_bytes: int = 8800) -> Any:
+def _cap_mcp_output_size(
+    result: Any,
+    tool_name: str = "tool",
+    max_bytes: int = 8800,
+    tool_args: Optional[Dict[str, Any]] = None,
+) -> Any:
     """Zero-Spill Guard: keeps the whole tools/call payload under `max_bytes`.
 
     The budget is per RESPONSE, not per text block, and it is measured in the
@@ -5657,14 +5734,14 @@ def _cap_mcp_output_size(result: Any, tool_name: str = "tool", max_bytes: int = 
         target = max(200, budget - others)
         if target >= sizes[i]:
             continue
-        folded = _fold_text_for_guard(str(content[i].get("text") or ""), target, tool_name)
+        folded = _fold_text_for_guard(str(content[i].get("text") or ""), target, tool_name, tool_args)
         new_content[i] = {**content[i], "text": folded}
         total = total - sizes[i] + _wire_bytes(folded)
 
     if total > budget:
         # Last resort: keep only the first block, folded to the full budget.
         first = text_idx[0]
-        kept = _fold_text_for_guard(str(content[first].get("text") or ""), budget, tool_name)
+        kept = _fold_text_for_guard(str(content[first].get("text") or ""), budget, tool_name, tool_args)
         for i in text_idx[1:]:
             new_content[i] = {**new_content[i], "text": ""}
         # Final guarantee on the wire budget even if the fold overshot.
@@ -6153,6 +6230,7 @@ class _ToolCall:
         self.interrupted = False  # the handler stopped itself via check_cancelled()
         self.lock_mode = ""  # "write" | "read" (build/verify) | "" (no workspace lock)
         self.holds_write = False
+        self.locks_released = False
         self.timeout = MCP_TOOL_TIMEOUT
         self.started_at: Optional[float] = None  # time.monotonic() when the handler started
         self.ctx = _call_context.CallContext(tool_name)
@@ -6176,6 +6254,28 @@ def _forward_oumv_cancel(request_id: Optional[str]) -> None:
         OUMVGateway.cancel_inflight(request_id)
     except Exception:
         pass
+
+
+def _release_write_when_written(call: _ToolCall, acquired: List["_RWLock"]) -> None:
+    """Drops the exclusive workspace lock once the bytes are on disk.
+
+    `apply_edits` marks `write_phase_done` before its inline verify runs. A verify
+    is a read: holding the write side for its whole 120 s budget made every
+    parallel build/verify in that workspace wait or fail with "another write is
+    still running". The per-file locks are already released at the same point;
+    this is the workspace-level counterpart.
+    """
+    while not call.ctx.write_phase_done and not call.done:
+        time.sleep(0.02)
+    if not call.ctx.write_phase_done:
+        return
+    with call.lock:
+        if call.locks_released:
+            return
+        call.locks_released = True
+        call.holds_write = False
+    for lock in acquired:
+        lock.release("write")
 
 
 def _run_call(call: _ToolCall, roots: List[str]) -> None:
@@ -6214,6 +6314,13 @@ def _run_call(call: _ToolCall, roots: List[str]) -> None:
         with _ACTIVE_LOCK:
             _LIVE_RUNNERS[id(call)] = call
         call.changed.set()
+        if mode == "write" and roots:
+            threading.Thread(
+                target=_release_write_when_written,
+                args=(call, acquired),
+                name=f"tokensafe-mcp-downgrade-{call.key[:24]}",
+                daemon=True,
+            ).start()
         try:
             with _call_context.bind(call.ctx):
                 call.result = handle_tool_call(call.tool_name, call.args)
@@ -6224,9 +6331,13 @@ def _run_call(call: _ToolCall, roots: List[str]) -> None:
         finally:
             call.release_slot()
     finally:
-        call.holds_write = False
-        for lock in reversed(acquired):
-            lock.release(mode)
+        with call.lock:
+            released = call.locks_released
+            call.locks_released = True
+            call.holds_write = False
+        if not released:
+            for lock in reversed(acquired):
+                lock.release(mode)
         with _ACTIVE_LOCK:
             _LIVE_RUNNERS.pop(id(call), None)
         call.done = True
@@ -6259,7 +6370,7 @@ def _shape_result(tool_name: str, raw: Any, tool_args: Optional[Dict[str, Any]] 
         # it folds the same content again, so the caller is told to expand a result
         # that is already a fold marker: an endless loop instead of the payload.
         return redacted
-    return _cap_mcp_output_size(redacted, tool_name=tool_name)
+    return _cap_mcp_output_size(redacted, tool_name=tool_name, tool_args=tool_args)
 
 
 def _supervise_call(call: _ToolCall) -> None:

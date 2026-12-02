@@ -655,6 +655,30 @@ class RWLockTest(unittest.TestCase):
         self.assertEqual(lock.waiting_writers, 0)
         self.assertTrue(lock.acquire_read(abort=lambda: True))
 
+    def test_write_lock_is_released_when_the_write_phase_ends(self):
+        """apply_edits' inline verify is a read: it must not hold the write side."""
+        call = mcp._ToolCall("downgrade-1", "apply_edits", {})
+        lock = mcp._RWLock()
+        self.assertTrue(lock.acquire_write())
+        call.holds_write = True
+        worker = threading.Thread(
+            target=mcp._release_write_when_written, args=(call, [lock]), daemon=True
+        )
+        worker.start()
+        try:
+            # Until the bytes are on disk the write side stays exclusive.
+            self.assertFalse(lock.acquire_read(abort=lambda: True))
+            call.ctx.write_phase_done = True
+            self.assertTrue(_wait_until(lambda: call.locks_released, 2.0))
+            self.assertFalse(call.holds_write)
+            self.assertTrue(lock.acquire_read(abort=lambda: True))
+            lock.release_read()
+        finally:
+            if not call.locks_released:
+                lock.release_write()
+                call.locks_released = True
+            worker.join(2)
+
 
 if __name__ == "__main__":
     unittest.main()

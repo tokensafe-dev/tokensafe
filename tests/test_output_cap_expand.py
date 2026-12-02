@@ -64,6 +64,32 @@ class OutputCapExpandTest(unittest.TestCase):
         self.assertNotIn("DEP_BODY_MARKER_0", capped)
         self.assertLess(len(capped), len(text))
 
+    def test_fold_keeps_the_requested_symbol_when_it_sits_mid_file(self):
+        """dep_mode='full' renders in source order; the fold must not drop the target."""
+        path = os.path.join(self.tmp, "midfile_target.py")
+        body = ["def target_fn(value):", "    TARGET_BODY_MARKER = value  # the declaration the caller asked for"]
+        body += [f"    step_{i}()" for i in range(120)]
+        body += ["    return TARGET_BODY_MARKER"]
+        source = ["import os"] + [f"PRELUDE_{i} = 'prelude marker padding padding padding {i}'" for i in range(200)] + body
+        source += [f"TAIL_{i} = 'tail marker padding padding padding {i}'" for i in range(200)]
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write("\n".join(source) + "\n")
+
+        rendered = (
+            "// [TokenSafe Graph-Guided Skeleton for 'target_fn' | Full body + 1-hop dependencies]\n"
+            + "\n".join(source)
+            + "\n"
+        )
+        self.assertGreater(len(rendered), 8800)
+        capped = _cap_mcp_output_size(
+            {"content": [{"type": "text", "text": rendered}]},
+            tool_name="smart_read_file",
+            tool_args={"path": path, "symbol": "target_fn"},
+        )["content"][0]["text"]
+        self.assertIn("TARGET_BODY_MARKER", capped)
+        self.assertIn("requested symbol kept", capped)
+        self.assertLessEqual(len(capped.encode("utf-8")), 8800)
+
     def test_drop_slice_prelude_keeps_the_header_and_the_body(self):
         text = (
             "// [TokenSafe Graph-Guided Skeleton for 'fn']\n"
