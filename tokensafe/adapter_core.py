@@ -1038,3 +1038,26 @@ def record_turn_start(tracker, session_id: str, root: str = "", agent: str = "",
         )
     except Exception:
         pass
+
+
+def record_turn_end(tracker, session_id: str, agent: str = "", **details) -> None:
+    """Write the zero-value TURN_END marker when an execution loop finishes.
+
+    Hooks like Antigravity PreInvocation fire on every LLM step inside one user
+    turn rather than once per prompt; pairing TURN_END with TURN_START lets the
+    next user prompt open a fresh turn even if the prompt text repeats.
+    """
+    if tracker is None:
+        return
+    try:
+        payload = {"agent": agent}
+        payload.update({k: v for k, v in details.items() if v is not None})
+        tracker.record_event(
+            session_id=session_id,
+            event_type="TURN_END",
+            original_tokens=0,
+            optimized_tokens=0,
+            details=payload,
+        )
+    except Exception:
+        pass

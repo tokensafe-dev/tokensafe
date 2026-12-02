@@ -96,6 +96,21 @@ def main():
                     details={"terminationReason": termination_reason},
                 )
                 response = {"decision": "continue", "reason": BUDGET_NUDGE_REASON}
+
+        if response.get("decision") != "continue":
+            turn_events = tracker.get_last_events(conversation_id, ("TURN_START", "TURN_END"))
+            last_start = turn_events.get("TURN_START")
+            last_end = turn_events.get("TURN_END")
+            if last_start and not (
+                last_end and int(last_end.get("id", 0) or 0) > int(last_start.get("id", 0) or 0)
+            ):
+                from tokensafe.adapter_core import record_turn_end
+                record_turn_end(
+                    tracker,
+                    conversation_id,
+                    agent="antigravity",
+                    terminationReason=termination_reason or None,
+                )
     except Exception:
         response = {}
 

@@ -151,6 +151,91 @@ class TestPreInvocationLeanTurn(unittest.TestCase):
             finally:
                 _restore_env(prev)
 
+    def test_multistep_turn_keeps_single_turn_start_until_stop_or_new_prompt(self):
+        from hooks import pre_invocation, stop_hook
+        prev = {k: os.environ.get(k) for k in ("TOKENSAFE_DATA_DIR", "TOKENSAFE_DB_PATH", "TOKENSAFE_TELEMETRY_DISABLED")}
+        with tempfile.TemporaryDirectory() as tmp:
+            _fresh_env(tmp)
+            try:
+                def _invoke(prompt_text: str, inv: int):
+                    payload = {
+                        "lastUserInput": prompt_text,
+                        "conversationId": "multi_sess",
+                        "invocationNum": inv,
+                        "cwd": tmp,
+                    }
+                    with patch("tokensafe.license_manager.LicenseManager.check_quota",
+                               return_value={"is_quota_exceeded": False, "tier": "free"}), \
+                         patch("sys.stdin", io.StringIO(json.dumps(payload))), \
+                         patch("sys.stdout", new_callable=io.StringIO):
+                        pre_invocation.main()
+
+                _invoke("fix the bug", 1)
+                tracker = MetricsTracker(db_path=os.path.join(tmp, "metrics.db"))
+                tracker.record_event("mcp:antigravity-client", "TOOL_CALL", 0, 0, {"tool": "smart_read_file"})
+                tracker.record_event("mcp:antigravity-client", "AST_SLICE", 1000, 200, measurement="measured")
+
+                # Duplicate invocationNum=1 and continuation invocationNum=2 inside
+                # the same user turn must not wipe out earlier steps/savings.
+                _invoke("fix the bug", 1)
+                _invoke("fix the bug", 2)
+
+                turn = tracker.get_turn_summary(root=tmp, session_id="mcp:antigravity-client")
+                self.assertEqual(turn["basis"], "measured")
+                self.assertEqual(turn["saved_tokens"], 800)
+                self.assertEqual(turn["steps"], 1)
+
+                with tracker._get_connection() as conn:
+                    starts = conn.execute(
+                        "SELECT COUNT(*) FROM events WHERE event_type = 'TURN_START'"
+                    ).fetchone()[0]
+                self.assertEqual(starts, 1)
+
+                # Stop hook closes the turn cleanly; an identical prompt next turn
+                # starts a fresh window.
+                with patch("sys.stdin", io.StringIO(json.dumps({"conversationId": "multi_sess", "terminationReason": "NO_TOOL_CALL"}))), \
+                     patch("sys.stdout", new_callable=io.StringIO):
+                    stop_hook.main()
+
+                _invoke("fix the bug", 1)
+                with tracker._get_connection() as conn:
+                    starts = conn.execute(
+                        "SELECT COUNT(*) FROM events WHERE event_type = 'TURN_START'"
+                    ).fetchone()[0]
+                self.assertEqual(starts, 2)
+                turn2 = tracker.get_turn_summary(root=tmp, session_id="mcp:antigravity-client")
+                self.assertEqual(turn2["steps"], 0)
+                self.assertEqual(turn2["saved_tokens"], 0)
+            finally:
+                _restore_env(prev)
+
+    def test_different_prompt_opens_new_turn_without_stop(self):
+        from hooks import pre_invocation
+        prev = {k: os.environ.get(k) for k in ("TOKENSAFE_DATA_DIR", "TOKENSAFE_DB_PATH", "TOKENSAFE_TELEMETRY_DISABLED")}
+        with tempfile.TemporaryDirectory() as tmp:
+            _fresh_env(tmp)
+            try:
+                for text in ("first prompt", "second prompt"):
+                    payload = {
+                        "lastUserInput": text,
+                        "conversationId": "interrupt_sess",
+                        "invocationNum": 1,
+                        "cwd": tmp,
+                    }
+                    with patch("tokensafe.license_manager.LicenseManager.check_quota",
+                               return_value={"is_quota_exceeded": False, "tier": "free"}), \
+                         patch("sys.stdin", io.StringIO(json.dumps(payload))), \
+                         patch("sys.stdout", new_callable=io.StringIO):
+                        pre_invocation.main()
+                tracker = MetricsTracker(db_path=os.path.join(tmp, "metrics.db"))
+                with tracker._get_connection() as conn:
+                    starts = conn.execute(
+                        "SELECT COUNT(*) FROM events WHERE event_type = 'TURN_START'"
+                    ).fetchone()[0]
+                self.assertEqual(starts, 2)
+            finally:
+                _restore_env(prev)
+
 
 class TestSessionStartHook(unittest.TestCase):
     def test_injects_directives_and_quota_banner_once(self):

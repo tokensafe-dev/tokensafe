@@ -145,6 +145,14 @@ def handle(event: str, payload: dict) -> dict:
         except Exception:
             pass
 
+        # Turn boundary for the proof-of-savings footer; recorded before the
+        # quota branch so an exceeded turn still reports its own numbers.
+        try:
+            from tokensafe.adapter_core import record_turn_start
+            record_turn_start(tracker, session_id, root=str(payload.get("cwd") or os.getcwd()), agent=AGENT)
+        except Exception:
+            pass
+
         if quota.get("is_quota_exceeded"):
             try:
                 from tokensafe.license_manager import LicenseManager

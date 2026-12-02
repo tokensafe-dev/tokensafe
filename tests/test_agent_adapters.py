@@ -334,9 +334,31 @@ class TestCursorAdapter(AdapterBase):
             "hook_event_name": "beforeSubmitPrompt",
             "prompt": VERBOSE_PROMPT,
             "conversation_id": "cur_test",
+            "cwd": "/repo/cursor",
         })
         self.assertEqual(out, {"continue": True})
         self.assertEqual(self._summary()["breakdown"].get("PROMPT", {}).get("count", 0), 0)
+        from tokensafe.metrics import MetricsTracker
+        tr = MetricsTracker()
+        tr.record_event("mcp:cursor", "TOOL_CALL", 0, 0, {"tool": "scoped_search"})
+        turn = tr.get_turn_summary(root="/repo/cursor", session_id="mcp:cursor")
+        self.assertNotEqual(turn["basis"], "unknown")
+        self.assertEqual(turn["steps"], 1)
+
+    def test_kimi_prompt_hook_records_turn_start(self):
+        from hooks import kimi_hook
+        out = kimi_hook.handle("UserPromptSubmit", {
+            "prompt": "hello",
+            "session_id": "kimi_turn_test",
+            "cwd": "/repo/kimi",
+        })
+        self.assertIsInstance(out, dict)
+        from tokensafe.metrics import MetricsTracker
+        tr = MetricsTracker()
+        tr.record_event("mcp:kimi", "TOOL_CALL", 0, 0, {"tool": "scoped_search"})
+        turn = tr.get_turn_summary(root="/repo/kimi", session_id="mcp:kimi")
+        self.assertNotEqual(turn["basis"], "unknown")
+        self.assertEqual(turn["steps"], 1)
 
     def test_fail_open_emits_valid_allow_json(self):
         import subprocess

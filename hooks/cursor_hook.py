@@ -100,8 +100,17 @@ def handle(event: str, payload: dict) -> dict:
         return {"permission": "allow"}
 
     if event == "beforeSubmitPrompt":
-        # Cursor cannot inject context (allow/deny only). Nothing honest to
-        # record: the model still sees the full prompt. Always allow.
+        # Cursor cannot inject context (allow/deny only), but it still runs
+        # MCP tools and uses the footer rule: open a turn boundary so
+        # session_context(action='turn') reports real turn stats instead of n/a.
+        try:
+            from tokensafe.adapter_core import record_turn_start
+            from tokensafe.metrics import MetricsTracker
+            ws_roots = payload.get("workspace_roots")
+            turn_root = cwd or (str(ws_roots[0]) if isinstance(ws_roots, list) and ws_roots and ws_roots[0] else "") or os.getcwd()
+            record_turn_start(MetricsTracker(), session_id, root=turn_root, agent=AGENT)
+        except Exception:
+            pass
         return {"continue": True}
 
     if event in ("afterFileEdit", "postToolUse"):

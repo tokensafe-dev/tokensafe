@@ -1894,6 +1894,14 @@ WantedBy=default.target
             migrated = False
             if (os.name != "nt" or plugin_ready) and os.path.isfile(os.path.join(PROJECT_ROOT, "mcp_config.json")):
                 migrated = cls._remove_user_level_tokensafe_mcp()
+            gemini_md = os.path.join(info.get("detect_path") or os.path.join(HOME, ".gemini"), "GEMINI.md")
+            if os.path.isfile(gemini_md):
+                try:
+                    with open(gemini_md, "r", encoding="utf-8", errors="replace") as f:
+                        if "<!-- tokensafe -->" in f.read():
+                            cls._inject_global_rule(gemini_md, UNIFIED_TOKENSAFE_RULE)
+                except OSError:
+                    pass
             msg = f"Symlinked plugin into {target}"
             if migrated:
                 msg += "; migrated user-level MCP entry to the plugin-declared server"
@@ -2187,7 +2195,9 @@ WantedBy=default.target
             if legacy and os.path.islink(legacy):
                 r2 = cls._remove_path_safely(legacy)
             r3 = cls._remove_user_level_tokensafe_mcp()
-            if r1 or r2 or r3:
+            gemini_md = os.path.join(info.get("detect_path") or os.path.join(HOME, ".gemini"), "GEMINI.md")
+            r4 = cls._remove_global_rule(gemini_md)
+            if r1 or r2 or r3 or r4:
                 return True, f"Removed TokenSafe plugin from Antigravity ({target})"
             return True, "TokenSafe plugin not found in Antigravity"
 

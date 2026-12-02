@@ -262,6 +262,53 @@ class TestAntigravityPluginInstall(unittest.TestCase):
                 if os.path.islink(target):
                     os.unlink(target)
 
+    def test_antigravity_refreshes_existing_gemini_md_rule(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            plugins = os.path.join(tmpdir, "plugins")
+            os.makedirs(plugins)
+            target = os.path.join(plugins, "tokensafe")
+            gemini_md = os.path.join(tmpdir, "GEMINI.md")
+            with open(gemini_md, "w", encoding="utf-8") as f:
+                f.write("# User rules\n<!-- tokensafe -->\nstale rule\n<!-- /tokensafe -->\n")
+
+            orig_entry = AGENTS_REGISTRY["antigravity"]
+            AGENTS_REGISTRY["antigravity"] = {
+                "name": "Google Antigravity",
+                "type": "plugin",
+                "target_path": target,
+                "detect_path": tmpdir,
+            }
+            try:
+                with patch("tokensafe.installer.PROJECT_ROOT", tmpdir):
+                    ok, _ = AgentInstaller.install_mcp_config("antigravity")
+                self.assertTrue(ok)
+                with open(gemini_md, "r", encoding="utf-8") as f:
+                    updated = f.read()
+                self.assertIn("# User rules", updated)
+                self.assertNotIn("stale rule", updated)
+                self.assertIn("session_context(action='turn'", updated)
+
+                ok_u, _ = AgentInstaller.uninstall_mcp_config("antigravity")
+                self.assertTrue(ok_u)
+                with open(gemini_md, "r", encoding="utf-8") as f:
+                    after_u = f.read()
+                self.assertIn("# User rules", after_u)
+                self.assertNotIn("<!-- tokensafe -->", after_u)
+            finally:
+                AGENTS_REGISTRY["antigravity"] = orig_entry
+                if os.path.islink(target):
+                    os.unlink(target)
+
+    def test_cli_install_self_heal_runs_without_interactive_prompt(self):
+        import sys
+        from tokensafe import cli
+        with patch("tokensafe.installer.AgentInstaller.maybe_self_heal", return_value={"action": "up-to-date"}) as heal_mock, \
+             patch("tokensafe.installer.AgentInstaller.run_interactive") as inter_mock, \
+             patch.object(sys, "argv", ["tokensafe", "install", "--self-heal"]):
+            cli.main()
+        heal_mock.assert_called_once()
+        inter_mock.assert_not_called()
+
 
 class TestUserLevelMcpMigration(unittest.TestCase):
     """Once the plugin declares its own mcp_config.json, leftover user-level

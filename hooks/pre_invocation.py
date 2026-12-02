@@ -15,6 +15,7 @@ hook stays per-turn lean.
 import sys
 import os
 import json
+import hashlib
 
 HOOK_DIR = os.path.dirname(os.path.realpath(__file__))
 PROJECT_ROOT = os.path.dirname(HOOK_DIR)
@@ -56,6 +57,39 @@ def _proxy_is_active() -> bool:
         pass
     return False
 
+def _prompt_digest(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()[:16] if text else ""
+
+
+def _should_record_turn_start(recent_events: dict, prompt_hash: str, invocation_num: int) -> bool:
+    """True only when this PreInvocation opens a new user turn.
+
+    Antigravity invokes PreInvocation before every LLM call inside a tool loop
+    (invocationNum 1, 1, 2, 3, ...), not once per user prompt. Resetting
+    TURN_START on continuation steps discards earlier tool calls and savings
+    from the same user turn.
+    """
+    last_start = recent_events.get("TURN_START")
+    if not last_start:
+        return True
+    last_end = recent_events.get("TURN_END")
+    if last_end and int(last_end.get("id", 0) or 0) > int(last_start.get("id", 0) or 0):
+        return True
+    prev_hash = str((last_start.get("details") or {}).get("prompt_hash") or "")
+    if prompt_hash and prev_hash != prompt_hash:
+        if prev_hash or invocation_num <= 1:
+            return True
+    last_fold = recent_events.get("HISTORY_FOLD")
+    if (
+        invocation_num <= 1
+        and last_fold
+        and int(last_fold.get("id", 0) or 0) > int(last_start.get("id", 0) or 0)
+        and int((last_fold.get("details") or {}).get("turns", 0) or 0) > 1
+    ):
+        return True
+    return False
+
+
 def _handle(payload: dict) -> dict:
     last_user_input = str(payload.get("lastUserInput") or "")
     conversation_id = str(payload.get("conversationId") or "default_session")
@@ -79,6 +113,8 @@ def _handle(payload: dict) -> dict:
     recent_events: dict = {}
     try:
         recent_events = tracker.get_last_events(conversation_id, (
+            "TURN_START",
+            "TURN_END",
             "HISTORY_FOLD",
             "GUARD_RAW_CODE_SEARCH",
             "MCP_BYPASS",
@@ -92,9 +128,18 @@ def _handle(payload: dict) -> dict:
     workspace_paths = payload.get("workspacePaths") if isinstance(payload.get("workspacePaths"), list) else []
     hook_cwd = str(payload.get("cwd") or (workspace_paths[0] if workspace_paths else "") or os.getcwd())
 
-    # Turn boundary for the proof-of-savings footer: every event recorded after
-    # this zero-value marker belongs to this user turn.
-    record_turn_start(tracker, conversation_id, root=hook_cwd, agent="antigravity", invocation=invocation_num)
+    # Turn boundary for the proof-of-savings footer: recorded only when a new
+    # user turn begins, never on intermediate tool-loop invocations.
+    prompt_hash = _prompt_digest(last_user_input)
+    if _should_record_turn_start(recent_events, prompt_hash, invocation_num):
+        record_turn_start(
+            tracker,
+            conversation_id,
+            root=hook_cwd,
+            agent="antigravity",
+            invocation=invocation_num,
+            prompt_hash=prompt_hash or None,
+        )
 
     # 0. Asynchronous telemetry sync (detached & throttled to 20s)
     try:

@@ -1175,7 +1175,7 @@ class MetricsTracker:
                        optimized_tokens, saved_tokens, reduction_pct, est_usd_saved, details,
                        measurement
                 FROM events
-                WHERE event_type NOT IN ('TOOL_CALL', 'TURN_START')
+                WHERE event_type NOT IN ('TOOL_CALL', 'TURN_START', 'TURN_END')
                 ORDER BY id DESC
                 LIMIT ?
             """, (limit,))
@@ -1381,7 +1381,7 @@ class MetricsTracker:
                     " COALESCE(SUM(CASE WHEN measurement <> 'measured' THEN saved_tokens ELSE 0 END), 0) AS estimated_saved,"
                     " COALESCE(SUM(CASE WHEN event_type = 'TOOL_CALL' THEN 1 ELSE 0 END), 0) AS steps,"
                     " COALESCE(SUM(CASE WHEN measurement = 'measured' THEN 1 ELSE 0 END), 0) AS measured_events"
-                    f" FROM events WHERE id > ? AND session_id IN ({placeholders})",
+                    f" FROM events WHERE id > ? AND event_type <> 'TURN_END' AND session_id IN ({placeholders})",
                     (int(anchor["id"]), *scope),
                 )
                 row = cursor.fetchone()

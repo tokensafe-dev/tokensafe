@@ -681,6 +681,8 @@ def main(argv: Optional[List[str]] = None):
                     agents_plugin = args[idx + 1]
             res = AgentInstaller.install_project(os.getcwd(), agents_plugin_path=agents_plugin)
             print(f"\n\033[32m✔ TokenSafe rules injected into project: {', '.join(res['created_rules'])}\033[0m\n")
+        elif "--self-heal" in args:
+            AgentInstaller.maybe_self_heal()
         elif "--refresh" in args or "--sync-installed" in args:
             res = AgentInstaller.refresh_installed_agents()
             print(f"\n\033[32m✔ Synchronized {res['synced_count']} installed/configured agent environment(s).\033[0m\n")
