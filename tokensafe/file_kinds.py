@@ -56,7 +56,10 @@ POLICY_PATH = ".tokensafe/review.json"
 
 
 def _norm(rel: str) -> str:
-    return str(rel or "").replace("\\", "/").lstrip("./").lower()
+    path = str(rel or "").replace("\\", "/").strip()
+    while path.startswith("./"):
+        path = path[2:]
+    return path.lower()
 
 
 def is_doc_like(rel: str) -> bool:

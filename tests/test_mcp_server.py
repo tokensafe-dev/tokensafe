@@ -109,15 +109,15 @@ class TestMCPServer(unittest.TestCase):
         tool_names = [t["name"] for t in TOOLS]
         expected_tools = [
             "smart_read_file", "scoped_search", "apply_edits",
-            "repo_map", "session_context", "oumv", "run_helper",
+            "repo_map", "session_context", "oumv", "review_gatekeeper", "run_helper",
         ]
-        self.assertEqual(len(tool_names), 7)
+        self.assertEqual(len(tool_names), 8)
         for t in expected_tools:
             self.assertIn(t, tool_names)
             matching = [s for s in TOOLS if s["name"] == t][0]
             self.assertTrue(len(matching["description"]) > 10)
             self.assertEqual(matching["inputSchema"]["type"], "object")
-        self.assertEqual(len(FULL_TOOLS), 28)
+        self.assertEqual(len(FULL_TOOLS), 29)
 
     def test_consolidated_tools_routing_and_legacy_aliases(self):
         # 1. repo_map -> tree/graph/api
@@ -157,7 +157,7 @@ class TestMCPServer(unittest.TestCase):
              patch("sys.stdout", fake_out):
             run_mcp_server()
         resp = json.loads(fake_out.getvalue().strip())
-        self.assertEqual(len(resp["result"]["tools"]), 28)
+        self.assertEqual(len(resp["result"]["tools"]), 29)
 
     def test_compress_prompt_mcp(self):
         res = handle_tool_call("compress_prompt", {"prompt": "Слушай, перепиши функцию get_balance в wallet.ts"})

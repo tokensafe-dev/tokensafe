@@ -33,7 +33,7 @@ TAIL_LINES = 10
 # tests/test_mcp_proxy.py asserts both lists stay in sync.
 DEFAULT_PROFILE_TOOLS = frozenset({
     "smart_read_file", "scoped_search", "apply_edits", "repo_map",
-    "session_context", "oumv", "run_helper",
+    "session_context", "oumv", "review_gatekeeper", "run_helper",
 })
 LEAN_PROFILE_TOOLS = frozenset({
     "smart_read_file", "scoped_search", "apply_edits", "repo_map", "oumv",

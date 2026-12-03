@@ -109,6 +109,7 @@ def _print_help():
     print("  init [--template ...]          Initialize TokenSafe stack in current directory")
     print("  stats / markdown               Savings analytics (terminal report / .md export)")
     print("  panel [--port N] [--no-open]   Local GUI control panel: stats, versions, OUMV projects, commands")
+    print("  review [run|init|mode|status|github-app-serve|github-app-post]  Review Gatekeeper (Team): Risk Router, brief, GitHub App")
     print("  savings [--json]               Canonical totals + last event (cite these numbers, never guess)")
     print("  usage [--json] [--session ID]  Per-session context report: peak, host compactions, cache-miss events")
     print("  recall <query> [--sessions this|project|all] [--json] [--id S:N]  BM25 search over prior session transcripts")
@@ -2756,7 +2757,13 @@ def main(argv: Optional[List[str]] = None):
                 print(f"\nTokenSafe Review Gatekeeper Status ({ws})")
                 print(f"  License: {'allowed' if access.get('allowed') else 'locked'} (tier={access.get('tier')})")
                 print(f"  Mode:    {cfg['mode']} | auto_merge_tier0={cfg['auto_merge_tier0']} | critic={cfg['semantic_critic']['enabled']}")
-                print(f"  Runs:    {roi['total_runs']} | Tier0={roi['tiers']['tier_0']} ({roi['tier0_pct']}%) | Est. saved={roi['estimated_hours_saved']}h\n")
+                print(f"  Tests:   {cfg.get('test_command') or '(not configured)'} | ci_checks={cfg.get('check_ci')}")
+                print(f"  Runs:    {roi['total_runs']} | Tier0={roi['tiers']['tier_0']} ({roi['tier0_pct']}%) | Est. saved={roi['estimated_hours_saved']}h")
+                loop_state = review_policy.load_loop_state(ws)
+                if loop_state:
+                    print(f"  Loop:    diff={loop_state.get('diff_hash')} loops={loop_state.get('loop_count')} gate_passed={loop_state.get('gate_passed')}\n")
+                else:
+                    print()
             return
 
         if sub == "github-app-serve":

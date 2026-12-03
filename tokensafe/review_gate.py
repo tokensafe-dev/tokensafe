@@ -341,40 +341,60 @@ def _parse_critic_findings(raw_text: str) -> Tuple[List[ReviewFinding], bool]:
 
     `parsed_ok=False` means the provider answered but not in the review shape
     (e.g. a version-skewed API returning an S-expression); the caller must not
-    report that as a clean review.
+    report that as a clean review. An empty array is only trusted when the whole
+    answer is a JSON array — a stray `[ ]` inside prose is not a review.
     """
     text = (raw_text or "").strip()
     if not text:
         return [], False
-    m = re.search(r"\[.*\]", text, re.DOTALL)
-    if not m:
-        return [], False
-    try:
-        arr = json.loads(m.group(0))
-    except json.JSONDecodeError:
-        return [], False
-    if not isinstance(arr, list):
-        return [], False
+    if text.startswith("```"):
+        text = re.sub(r"^```[a-zA-Z0-9_-]*\s*", "", text)
+        text = re.sub(r"\s*```$", "", text).strip()
 
-    parsed: List[ReviewFinding] = []
-    for item in arr[:3]:
-        if not isinstance(item, dict):
-            continue
-        sev = str(item.get("severity") or "warning").lower()
-        if sev not in ("blocker", "warning"):
-            sev = "warning"
-        parsed.append(
-            ReviewFinding(
-                file=str(item.get("file") or ""),
-                symbol=str(item.get("symbol") or ""),
-                line=int(item.get("line") or 1),
-                severity=sev,
-                category="semantic",
-                message=str(item.get("category") or "semantic_review"),
-                fix_hint=str(item.get("fix_hint") or ""),
+    def _build(arr: Any) -> Optional[List[ReviewFinding]]:
+        if not isinstance(arr, list):
+            return None
+        parsed: List[ReviewFinding] = []
+        for item in arr[:3]:
+            if not isinstance(item, dict):
+                return None
+            sev = str(item.get("severity") or "warning").lower()
+            if sev not in ("blocker", "warning"):
+                sev = "warning"
+            parsed.append(
+                ReviewFinding(
+                    file=str(item.get("file") or ""),
+                    symbol=str(item.get("symbol") or ""),
+                    line=int(item.get("line") or 1),
+                    severity=sev,
+                    category="semantic",
+                    message=str(item.get("category") or "semantic_review"),
+                    fix_hint=str(item.get("fix_hint") or ""),
+                )
             )
-        )
-    return parsed, True
+        return parsed
+
+    # A bare (optionally fenced) JSON array is authoritative, including [].
+    try:
+        whole = json.loads(text)
+    except json.JSONDecodeError:
+        whole = None
+    if isinstance(whole, list):
+        built = _build(whole)
+        if built is not None:
+            return built, True
+
+    # Prose-wrapped arrays are accepted only when they carry review objects.
+    m = re.search(r"\[.*\]", text, re.DOTALL)
+    if m:
+        try:
+            arr = json.loads(m.group(0))
+        except json.JSONDecodeError:
+            arr = None
+        built = _build(arr) if arr else None
+        if built:
+            return built, True
+    return [], False
 
 
 def run_semantic_critic(

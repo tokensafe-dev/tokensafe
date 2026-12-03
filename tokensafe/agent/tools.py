@@ -19,6 +19,7 @@ DEFAULT_TOOL_NAMES: Sequence[str] = (
     "repo_map",
     "session_context",
     "oumv",
+    "review_gatekeeper",
     "run_helper",
 )
 
@@ -35,6 +36,7 @@ _TOOL_KINDS = {
     "run_helper": "other",
     "session_context": "other",
     "oumv": "other",
+    "review_gatekeeper": "other",
 }
 
 

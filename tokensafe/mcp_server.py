@@ -1042,7 +1042,20 @@ FULL_TOOLS = [   {   'annotations': {'readOnlyHint': True},
                                                             'type': 'array'}},
                            'required': ['queries'],
                            'type': 'object'},
-        'name': 'batch_search'}]
+        'name': 'batch_search'},
+ {'name': 'review_gatekeeper',
+  'annotations': {'readOnlyHint': False},
+  'description': 'Team Review Gatekeeper: Risk Router (Tier 0/1/2), pre-PR gate '
+                 '(guard/secrets/syntax/tests/CI) and a 1-screen brief.',
+  'inputSchema': {'type': 'object',
+                  'properties': {'workspace_dir': {'type': 'string'},
+                                 'base': {'type': 'string'},
+                                 'head': {'type': 'string'},
+                                 'staged': {'type': 'boolean'},
+                                 'critic': {'type': 'boolean'},
+                                 'critic_bundle': {'type': 'boolean'},
+                                 'test_cmd': {'type': 'string'},
+                                 'format': {'type': 'string', 'enum': ['json', 'markdown']}}}}]
 
 # Compact MCP surface (default): 7 consolidated tools (~2.2k tok vs ~6.0k tok for 28 schemas).
 # All 28 legacy tool names remain callable in _dispatch_tool_call for backward compatibility.
@@ -1269,6 +1282,24 @@ TOOLS = [{'name': 'smart_read_file',
                                                    'description': 'Target repo root; for '
                                                                   'status/observe/understand/verify/graph/index/preview/build/cancel '
                                                                   'also accepted as path'}}}},
+ {'name': 'review_gatekeeper',
+  'annotations': {'readOnlyHint': False},
+  'description': 'Team Review Gatekeeper: deterministic Risk Router (Tier 0/1/2), pre-PR gate '
+                 '(guard/secrets/syntax/tests/CI), blast radius, routes and a 1-screen brief. '
+                 'run_helper(action="review") stays as an alias.',
+  'inputSchema': {'type': 'object',
+                  'properties': {'workspace_dir': {'type': 'string',
+                                                   'description': 'Target repo root (defaults to the session workspace)'},
+                                 'root': {'type': 'string', 'description': 'Alias for workspace_dir'},
+                                 'base': {'type': 'string', 'description': 'Base ref (defaults to repo policy base_branch)'},
+                                 'head': {'type': 'string', 'description': 'Head ref (default HEAD)'},
+                                 'staged': {'type': 'boolean', 'description': 'Review the staged index instead of a range'},
+                                 'critic': {'type': 'boolean', 'description': 'Force the optional Gemini critic on/off'},
+                                 'critic_bundle': {'type': 'boolean', 'description': 'Include the token-bounded critic bundle'},
+                                 'test_cmd': {'type': 'string', 'description': 'Override the repo test_command'},
+                                 'format': {'type': 'string',
+                                            'enum': ['json', 'markdown'],
+                                            'description': 'Output format (default json)'}}}},
  {'name': 'run_helper',
   'annotations': {'readOnlyHint': False},
   'description': "Utilities: 'sanitize','guard','diff','deps','web','expand','image','compress','dict','bundle-probe',"

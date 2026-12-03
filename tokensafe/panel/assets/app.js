@@ -606,6 +606,9 @@ function projectCard(project) {
       <div class="stack">${stackChips(project)}</div>
       <div class="runtimes" data-runtimes>${runtimePills(project, state.doctor[project.id])}</div>
       ${meta ? `<p class="project-meta" data-meta>${esc(meta)}</p>` : ""}
+      ${(project.review && project.review.allowed && project.review.runs)
+        ? `<p class="project-meta" data-review-roi>Tier 0 ${project.review.tier0_pct}% · est. saved ${project.review.saved_hours}h · ${project.review.auto_merge_tier0 ? "auto-merge on" : "auto-merge off"}</p>`
+        : ""}
       <div class="toggles">
         ${toggleHtml(project, "observe")}
         ${toggleHtml(project, "mutate")}
@@ -614,7 +617,8 @@ function projectCard(project) {
         <button class="btn tiny" data-action="details">Details</button>
         <button class="btn tiny quiet" data-action="review">Review</button>
         ${(project.review && project.review.allowed)
-          ? `<button class="btn tiny quiet" data-action="review-mode" title="Toggle Review Gatekeeper dry_run/enforce">${project.review.mode === "enforce" ? "Gate: Enforce" : "Gate: Dry-Run"}</button>`
+          ? `<button class="btn tiny quiet" data-action="review-mode" title="Toggle Review Gatekeeper dry_run/enforce">${project.review.mode === "enforce" ? "Gate: Enforce" : "Gate: Dry-Run"}</button>
+             <button class="btn tiny quiet" data-action="review-auto-merge" title="Toggle Tier 0 auto-merge (only applies in enforce mode)">Auto-merge: ${project.review.auto_merge_tier0 ? "On" : "Off"}</button>`
           : ""}
         <button class="btn tiny quiet" data-action="doctor">Doctor</button>
         ${wired
@@ -1207,6 +1211,12 @@ function bindEvents() {
     else if (action === "review-mode") {
       const cur = (project.review && project.review.mode) || "dry_run";
       runAction(projectId, "review_mode_set", { mode: cur === "enforce" ? "dry_run" : "enforce" });
+    } else if (action === "review-auto-merge") {
+      const review = project.review || {};
+      runAction(projectId, "review_mode_set", {
+        mode: review.mode || "dry_run",
+        auto_merge_tier0: !review.auto_merge_tier0,
+      });
     } else if (action === "doctor") runCommand("oumv-doctor", project);
     else if (action === "inject") runAction(projectId, "inject_apply");
     else if (action === "revert") runAction(projectId, "inject_revert");

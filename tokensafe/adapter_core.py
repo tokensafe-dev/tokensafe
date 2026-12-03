@@ -320,18 +320,25 @@ def guard_pre_pr_command(command: str, agent: str, session_id: str = "", cwd: st
     - In `dry_run` mode: never blocks; emits a non-blocking shadow risk advisory.
     - In `enforce` mode: blocks with compact agent fix instructions when deterministic gate fails,
       capped at `max_pre_review_loops` per diff hash to prevent infinite loops.
+
+    The gate reviews the commits being pushed (`for_push=True`), not the dirty
+    working tree, and resolves the git toplevel so subdirectory pushes still see
+    the whole repository.
     """
     if not command or not re.search(r"\b(?:git(?:\s+-C\s+\S+)?\s+push|gh\s+pr\s+create)\b", command):
         return None
+    ws = os.path.abspath(cwd or os.getcwd())
     try:
         from tokensafe.review_policy import check_access, load_config, load_loop_state
         from tokensafe.review_gate import evaluate_review, format_agent_loopback_message
+        from tokensafe.review_router import resolve_workspace
+
         if not check_access().get("allowed"):
             return None
-        ws = os.path.abspath(cwd or os.getcwd())
+        ws = resolve_workspace(ws)
         cfg = load_config(ws)
         prev_state = load_loop_state(ws)
-        report = evaluate_review(ws, run_critic=False, source=f"hook_{agent}")
+        report = evaluate_review(ws, run_critic=False, source=f"hook_{agent}", for_push=True)
         if cfg.get("mode") == "dry_run":
             return {
                 "decision": "allow",
@@ -357,8 +364,28 @@ def guard_pre_pr_command(command: str, agent: str, session_id: str = "", cwd: st
             "reason": f"[TokenSafe Review Gate] {report.tier.upper()} (score {report.assessment.score}/100) — gate passed.",
             "saved_tokens": 0,
         }
-    except Exception:
-        return None
+    except Exception as exc:
+        # An internal failure must not silently disable an enforce-mode gate.
+        # Ask (not deny) so a human can confirm; the explicit escape hatch keeps
+        # CI-less/broken checkouts usable.
+        raw_escape = (os.environ.get("TOKENSAFE_REVIEW_FAIL_OPEN") or "").strip().lower()
+        if raw_escape in ("1", "true", "yes", "on"):
+            return None
+        try:
+            from tokensafe.review_policy import load_config
+
+            if load_config(ws).get("mode") != "enforce":
+                return None
+        except Exception:
+            return None
+        return {
+            "decision": "ask",
+            "reason": (
+                f"[TokenSafe Review Gate] internal error in enforce mode: {exc}. "
+                "Confirm to override, or set TOKENSAFE_REVIEW_FAIL_OPEN=1 to disable fail-closed behavior."
+            ),
+            "saved_tokens": 0,
+        }
 
 
 # Counterfactual for a blocked junk read. The read never ran, so the figure is

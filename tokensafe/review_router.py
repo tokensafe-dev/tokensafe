@@ -226,12 +226,16 @@ def _push_base_ref(workspace: str, cfg: Dict[str, Any]) -> Tuple[str, bool]:
     candidates = []
     if branch and branch != "HEAD":
         candidates.append(f"origin/{branch}")
-    candidates.append(configured)
     candidates.append(f"origin/{configured}")
     for ref in candidates:
         rc, _ = _run_git(workspace, ["rev-parse", "--verify", "--quiet", ref])
         if rc == 0:
             return ref, True
+    # A local base branch is not an upstream: on a direct push HEAD *is* that
+    # branch, so comparing against it would hide every commit.
+    rc, _ = _run_git(workspace, ["rev-parse", "--verify", "--quiet", configured])
+    if rc == 0:
+        return configured, False
     if branch and branch != "HEAD":
         return "HEAD~1", False
     return _resolve_base_ref(workspace, configured), False
@@ -694,6 +698,8 @@ def assess_risk(
                 structural.append("infra_change")
             if cf.is_policy and "policy_file_modified" not in structural:
                 structural.append("policy_file_modified")
+            if cf.is_binary and not cf.is_test and not cf.is_doc and "binary_change" not in structural:
+                structural.append("binary_change")
 
             # Documentation and tests stay mechanical, but only with the narrow
             # classifier: .yml/.json are infrastructure, not docs.
@@ -872,11 +878,35 @@ def assess_risk(
     else:
         tier = "tier_2"
 
+    if "binary_change" in structural:
+        reasons.append("Modifies an opaque binary file that cannot be reviewed statically.")
+
+    # A config/manifest/script change without indexed symbols (package.json,
+    # tsconfig, shell scripts, stray YAML) is not leaf source code: it must not
+    # auto-merge on a clean score alone.
+    opaque_changes = [
+        cf
+        for cf in changed_files
+        if not cf.ignored_asset
+        and not cf.is_doc
+        and not cf.is_test
+        and not cf.is_infra
+        and not cf.is_policy
+        and not cf.is_binary
+        and cf.status not in ("deleted", "renamed")
+        and not any(h.symbols for h in cf.hunks)
+    ]
+
     # Tier 0 is reserved for genuinely mechanical work. A hotspot (route handler,
     # contract edge, God Node) or a structural edit is never auto-merge eligible.
     if tier == "tier_0" and (hotspots or file_operations):
         tier = "tier_1"
         reasons.append("Hotspot or structural edit present — auto-merge disabled.")
+    elif tier == "tier_0" and opaque_changes:
+        tier = "tier_1"
+        reasons.append(
+            "Configuration/script change without indexed symbols — auto-merge disabled."
+        )
 
     # Keep hotspots ordered by risk severity (critical/schema/contract/God Node first)
     hotspots.sort(key=lambda h: (h.signature_changed, len(h.hotspot_reasons), len(h.added_lines)), reverse=True)

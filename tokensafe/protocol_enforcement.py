@@ -37,7 +37,7 @@ CODE_EXTS = {
 # list_dir must never count as a TokenSafe MCP call.
 _MCP_MODERN = frozenset({
     "smart_read_file", "scoped_search", "apply_edits", "repo_map",
-    "session_context", "oumv", "run_helper",
+    "session_context", "oumv", "run_helper", "review_gatekeeper",
 })
 _MCP_LEGACY = frozenset({
     "smart_bundle", "get_architecture_graph", "get_api_surface",

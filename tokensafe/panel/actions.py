@@ -165,12 +165,18 @@ def _review_facts(path: str) -> Dict[str, Any]:
         access = review_policy.check_access()
         cfg = review_policy.load_config(path)
         roi = review_policy.summarize_roi(path, limit=50)
+        latest = roi.get("latest") or {}
         return {
             "allowed": bool(access.get("allowed")),
             "tier": str(access.get("tier") or "guest"),
             "mode": str(cfg.get("mode") or "dry_run"),
             "auto_merge_tier0": bool(cfg.get("auto_merge_tier0", False)),
             "critic_enabled": bool((cfg.get("semantic_critic") or {}).get("enabled", False)),
+            "test_command": str(cfg.get("test_command") or ""),
+            "runs": int(roi.get("total_runs") or 0),
+            "tier0_pct": float(roi.get("tier0_pct") or 0.0),
+            "saved_hours": float(roi.get("estimated_hours_saved") or 0.0),
+            "latest_tier": str(latest.get("tier") or ""),
             "roi": roi,
         }
     except Exception:

@@ -68,9 +68,12 @@ class TestReviewHooksAndGitHubApp(unittest.TestCase):
             subprocess.run(["git", "-C", tmp, "add", "."], check=True, capture_output=True)
             subprocess.run(["git", "-C", tmp, "commit", "-m", "init"], check=True, capture_output=True)
 
-            # Broken syntax so deterministic gate fails
+            # Broken syntax so the deterministic gate fails. Commit it: a push
+            # gate reviews the commits being pushed, not the dirty working tree.
             with open(os.path.join(tmp, "app.py"), "w", encoding="utf-8") as fh:
                 fh.write("def broken(:\n    pass\n")
+            subprocess.run(["git", "-C", tmp, "add", "."], check=True, capture_output=True)
+            subprocess.run(["git", "-C", tmp, "commit", "-m", "broken"], check=True, capture_output=True)
 
             with patch("tokensafe.license_manager.LicenseManager.get_active_license", return_value=("team", {})):
                 # 1. Default dry_run never blocks git push
