@@ -82,7 +82,9 @@ def _normalise(raw: Dict[str, Any]) -> Dict[str, Any]:
     else:
         clean_pinned = []
     return {
-        "disable_sync": bool(raw.get("disable_sync", False)),
+        # Audit P0-4: a team.json that names sync_types is the admin's explicit
+        # opt-in; a file that only pins mistakes (or no file at all) keeps sync off.
+        "disable_sync": bool(raw.get("disable_sync", clean_types is None)),
         "sync_types": clean_types,
         "require_signed_mistakes": bool(raw.get("require_signed_mistakes", False)),
         "pinned_mistake_keys": clean_pinned,
@@ -93,7 +95,10 @@ class TeamPolicy:
     """Reads and applies the team policy for the active workspace."""
 
     DEFAULTS: Dict[str, Any] = {
-        "disable_sync": False,
+        # Audit P0-4: strict opt-in. A team must put an explicit
+        # `.tokensafe/team.json` with `disable_sync: false` (or a sync allowlist)
+        # on disk before any skeleton leaves the machine.
+        "disable_sync": True,
         "sync_types": None,
         "require_signed_mistakes": False,
         "pinned_mistake_keys": [],

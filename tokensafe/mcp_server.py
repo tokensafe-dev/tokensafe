@@ -1813,6 +1813,8 @@ def _team_skeleton_lookup(path: str, symbol: str, dep_mode: str = "signature") -
     the thread join so discarded timeouts don't inflate cloud hit_count.
     Non-team installs skip the network entirely."""
     try:
+        if dep_mode != "signature":
+            return None
         is_team, lic_key = TeamCache._is_team_tier()
         if not is_team:
             return None
@@ -1836,7 +1838,16 @@ def _team_skeleton_lookup(path: str, symbol: str, dep_mode: str = "signature") -
         t = threading.Thread(target=_fetch, daemon=True)
         t.start()
         t.join(0.45)
-        return box.get("value")
+        value = box.get("value")
+        if not value:
+            return None
+        # Fail closed: legacy entries may carry a target body (or 1-hop bodies).
+        # Re-skeletonize every hit so only declarations ever reach the caller.
+        try:
+            ext = os.path.splitext(path)[1]
+            return Skeletonizer.skeletonize_code(value, ext, keep_symbols=None, collapse_imports=True) or None
+        except Exception:
+            return None
     except Exception:
         return None
 
@@ -1851,10 +1862,23 @@ def _team_skeleton_prewarm(
     """Publishes a freshly built skeleton to the team cache (async, team tier only).
 
     Teammate B's later smart_read_file on the same symbol hits the cache instead
-    of re-reading and re-skeletonizing the file."""
+    of re-reading and re-skeletonizing the file. Only a signature-only rendering
+    is ever published: a target body or a 1-hop dependency body in L3 would move
+    source code across machines (audit P0-4).
+    """
+    if dep_mode != "signature":
+        return
     try:
+        with open(path, "r", encoding="utf-8", errors="replace") as _sf:
+            raw_code = _sf.read()
+        ext = os.path.splitext(path)[1]
+        signature_only = Skeletonizer.skeletonize_code(
+            raw_code, ext, keep_symbols=None, collapse_imports=True
+        )
+        if not signature_only:
+            return
         cache_key = _team_cache_key(path, symbol, dep_mode=dep_mode)
-        TeamCache.put("SKELETON", cache_key, skeleton_text, tokens_saved=tokens_saved)
+        TeamCache.put("SKELETON", cache_key, signature_only, tokens_saved=tokens_saved)
     except Exception:
         pass
 
@@ -4443,10 +4467,14 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
             payload = dict(team_cached)
             payload["source"] = "team_symbol_index"
             hit_text = json.dumps(payload, indent=2, ensure_ascii=False)
+            hit_original = 20000
+            files_hint = int(payload.get("total_files") or 0)
+            if files_hint > 0:
+                hit_original = min(50000, max(5000, min(80, files_hint) * 600))
             tracker.record_event(
                 session_id=_mcp_session_id(),
                 event_type="TEAM_CACHE_HIT",
-                original_tokens=20000,
+                original_tokens=hit_original,
                 optimized_tokens=topo_tokens,
                 details={"source": "team_symbol_index"}
             )
@@ -4490,20 +4518,12 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
         if is_quota_exceeded:
             LicenseManager.should_emit_quota_banner(tracker, session_id=_mcp_session_id(), every_n_turns=5)
             return {"content": [{"type": "text", "text": f"{quota.get('warning', '')}\n\nAPI surface map generation is paused over the 500k Community limit. Use scoped_search or list_dir, or activate a subscription at https://tokensafe.dev/#pricing."}]}
-        graph = GraphEngine.get_instance(target_abs)
-        # Cap estimated crawl tokens to max 60,000
-        capped_files = min(100, len(graph.file_symbols))
-        est_orig_tokens = min(60000, max(10000, capped_files * 600))
-
-        # Shared Team Symbol Index surface variant (separate key from the graph payload)
-        fp = _repo_fingerprint(graph) + ":surface"
+        # Shared Team Symbol Index surface variant (separate key from the graph
+        # payload): consult it *before* building the graph. Indexing first made a
+        # cold cache hit pay the full crawl it was supposed to avoid.
+        fp = _repo_fingerprint_from_root(target_abs) + ":surface"
         team_cached_md = None
-        # §6 heuristic: rendering the surface locally is cheap for a normal-sized index.
-        try:
-            symbol_floor = int(os.environ.get("TOKENSAFE_L3_MIN_SYMBOLS", "2000"))
-        except ValueError:
-            symbol_floor = 2000
-        if len(graph.symbols) > symbol_floor:
+        if not GraphEngine.is_warm(target_abs):
             try:
                 team_cached_md = TeamCache.get("arch_index", fp)
             except Exception:
@@ -4512,11 +4532,16 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
             tracker.record_event(
                 session_id=_mcp_session_id(),
                 event_type="TEAM_CACHE_HIT",
-                original_tokens=est_orig_tokens,
+                original_tokens=count_tokens(team_cached_md),
                 optimized_tokens=count_tokens(team_cached_md),
                 details={"source": "team_symbol_index", "type": "API_SURFACE"}
             )
             return {"content": [{"type": "text", "text": team_cached_md}]}
+
+        graph = GraphEngine.get_instance(target_abs)
+        # Cap estimated crawl tokens to max 60,000
+        capped_files = min(100, len(graph.file_symbols))
+        est_orig_tokens = min(60000, max(10000, capped_files * 600))
 
         surface_md = graph.generate_api_surface()
         surface_tokens = count_tokens(surface_md)

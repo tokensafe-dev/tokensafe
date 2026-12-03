@@ -653,7 +653,18 @@ class PromptCompactor:
 
         action = "TASK"
         matched_action_regex = None
+        # A negated destructive verb is not an instruction ("do NOT delete"):
+        # leaving it to ACTION_PATTERNS compiled the prompt to CLEAN and the
+        # compactor dropped the actual request.
+        negated_destructive = re.search(
+            r"\b(?:not|never|don't|do\s+not|no\s+need\s+to|without)\s+"
+            r"(?:\w+\s+){0,2}(?:delete|remove|clean(?:up)?|prune|drop)\b",
+            raw_text,
+            re.I,
+        ) is not None
         for act_name, regex in cls.ACTION_PATTERNS:
+            if act_name == "CLEAN" and negated_destructive:
+                continue
             if regex.search(raw_text):
                 action = act_name
                 matched_action_regex = regex

@@ -3436,6 +3436,54 @@ class GraphEngine:
             graph.last_scanned = 0.0
 
     @classmethod
+    def invalidate_paths(cls, root_dir: str = ".", rel_paths: Optional[List[str]] = None) -> None:
+        """Re-index only the named files after an in-process write.
+
+        `invalidate()` resets `last_scanned`, so the next observe re-walks the
+        whole repository. When the writer knows exactly which files changed
+        (`apply_edits`, the OUMV gateway), re-index those paths on a private fork
+        and publish it; every other path keeps its warm AST.
+        """
+        root_abs = os.path.abspath(root_dir)
+        with cls._instances_lock:
+            graph = cls._instances.get(root_abs)
+        if graph is None or not rel_paths:
+            return
+        changed = [str(p).replace("\\", "/") for p in rel_paths if p]
+        if not changed:
+            return
+        with graph._scan_mutex:
+            work = graph._fork()
+            work.backend = graph.backend
+            work._walked_files = set(getattr(graph, "_walked_files", set()))
+            reindexed = 0
+            for rel_path in changed:
+                full_path = os.path.join(root_abs, rel_path)
+                try:
+                    if os.path.isfile(full_path):
+                        work._index_file(full_path, rel_path)
+                        st = os.stat(full_path)
+                        work.file_stats[rel_path] = (st.st_mtime, st.st_size)
+                        work.file_mtimes[rel_path] = st.st_mtime
+                        work._dirty_files.add(rel_path)
+                        reindexed += 1
+                    else:
+                        work._drop_file(rel_path)
+                except Exception:
+                    work._drop_file(rel_path)
+            try:
+                work._resolve_local_imports()
+                work._link_api_routes()
+            except Exception:
+                pass
+            work.last_scanned = time.time()
+            if work._dirty_edge_sources is not None:
+                work._dirty_edge_sources |= _changed_edge_sources(graph.edges, work.edges)
+            graph._adopt(work)
+            if reindexed or graph._deleted_files:
+                graph._save_disk_cache()
+
+    @classmethod
     def get_cached(cls, root_dir: str = ".") -> Optional[CodeGraph]:
         """Warm instance or the on-disk index — never starts a repository crawl.
 

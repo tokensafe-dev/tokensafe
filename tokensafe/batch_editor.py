@@ -1512,11 +1512,15 @@ def _execute_batch_edits_impl(
     if release_locks is not None:
         release_locks()
     if not dry_run and applied_files_info:
-        # The process just changed source files: the warm graph must re-index on
-        # the next observe/search instead of serving pre-edit symbols.
+        # The process just changed source files: re-index exactly those paths
+        # instead of dirtying the whole graph (a full invalidate re-walks the repo).
         try:
             from tokensafe.graph_engine import GraphEngine
-            GraphEngine.invalidate(cwd or ".")
+            changed_paths = [str(info.get("path") or "") for info in applied_files_info]
+            if any(changed_paths):
+                GraphEngine.invalidate_paths(cwd or ".", changed_paths)
+            else:
+                GraphEngine.invalidate(cwd or ".")
         except Exception:
             pass
     if not dry_run:

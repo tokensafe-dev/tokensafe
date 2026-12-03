@@ -56,7 +56,18 @@ _UNSUPPORTED_HINTS = (
 )
 
 # Handshake version this gateway speaks (previewEdit/batch/sandbox need 1.6.0).
-_CLIENT_PROTOCOL_VERSION = "1.6.0"
+_CLIENT_PROTOCOL_VERSION = "1.11.0"
+_CLIENT_MIN_VERSION = "1.6.0"
+
+
+def _wire_at_least(version: str, floor: str) -> bool:
+    """True when `version` is >= `floor` on MAJOR.MINOR.PATCH."""
+    def _parts(value: str):
+        try:
+            return tuple(int(part) for part in str(value).split(".")[:3])
+        except ValueError:
+            return (0, 0, 0)
+    return _parts(version) >= _parts(floor)
 
 # Per-method HTTP budgets. A write that outlives its budget may still land in the
 # runtime, so these are sized for real work, not for liveness probes.
@@ -302,10 +313,38 @@ class OUMVGateway:
         return dropped
 
     @classmethod
+    def _disconnect_endpoint(cls, url: Optional[str], token: Optional[str] = None) -> None:
+        """Best-effort session close before an endpoint is dropped or the process exits."""
+        if not url:
+            return
+        try:
+            handshake = cls._handshake(url, token)
+            session_id = (handshake or {}).get("sessionId")
+            if isinstance(session_id, str) and session_id:
+                cls._rpc_call(url, "oumv/disconnect", {"sessionId": session_id}, timeout=1.0, token=token)
+        except Exception:
+            pass
+
+    @classmethod
+    def shutdown(cls) -> None:
+        """Close every known live runtime session (process-exit hook)."""
+        seen = set()
+        for _key, st in cls._states_snapshot():
+            for slot in ("fe", "be"):
+                entry = st.get(slot)
+                url = (entry or {}).get("url")
+                if not url or url in seen:
+                    continue
+                seen.add(url)
+                if cls._is_url_live(url):
+                    cls._disconnect_endpoint(url, entry.get("authToken") or entry.get("sessionToken"))
+
+    @classmethod
     def _forget_endpoint(cls, url: Optional[str]) -> None:
         """Drops every cached endpoint at `url` (it refused a connection)."""
         if not url:
             return
+        cls._disconnect_endpoint(url)
         for _key, st in cls._states_snapshot():
             for slot in ("fe", "be"):
                 entry = st.get(slot)
@@ -692,10 +731,13 @@ class OUMVGateway:
         if cached and now - cached[0] < cls._HANDSHAKE_TTL_SEC:
             return cached[1]
         try:
-            res = cls._rpc_call(url, "oumv/handshake", {"protocolVersion": _CLIENT_PROTOCOL_VERSION}, token=token)
+            res = cls._rpc_call(url, "oumv/handshake", {"protocolVersion": _CLIENT_PROTOCOL_VERSION, "minVersion": _CLIENT_MIN_VERSION}, token=token)
         except Exception:
             return None
         if isinstance(res, dict) and "runtimeInfo" in res:
+            negotiated = res.get("negotiatedVersion")
+            if isinstance(negotiated, str) and negotiated and not _wire_at_least(negotiated, _CLIENT_MIN_VERSION):
+                return None
             cls._handshake_cache[key] = (now, res)
             return res
         return None
@@ -1612,8 +1654,12 @@ class OUMVGateway:
                 params["replacement"] = replacement
             if expected_version:
                 params["expectedVersion"] = expected_version
+            # Spec §3: give the runtime a hard budget and a stable per-request key so
+            # a retry after a transport loss cannot apply the same edit twice.
+            params["timeoutMs"] = int(os.environ.get("TOKENSAFE_OUMV_MUTATE_TIMEOUT_MS", "30000"))
+            params["idempotencyKey"] = uuid.uuid4().hex
             res = cls._rpc_call(url, "oumv/applyEdit", params)
-            cls._invalidate_graph_after_write(ws)
+            cls._invalidate_graph_after_write(ws, [path])
             return res
         except RuntimeError as e:
             fallback_reason: Optional[str] = None
@@ -1774,7 +1820,7 @@ class OUMVGateway:
         write_atomic(abs_path, new_content, mode=None if current_version is not None else 0o644)
 
         new_version = "sha256:" + hashlib.sha256(new_content.encode("utf-8")).hexdigest()
-        OUMVGateway._invalidate_graph_after_write(ws)
+        OUMVGateway._invalidate_graph_after_write(ws, [abs_path])
         try:
             OUMVGateway.prune_backups(ws)
         except Exception:
@@ -1809,13 +1855,28 @@ class OUMVGateway:
         return result
 
     @staticmethod
-    def _invalidate_graph_after_write(ws: Optional[str]) -> None:
-        """A gateway write changed source: the warm graph must not serve symbols
-        from before the edit for the next 60 s. `apply_edits` already invalidates;
-        the `oumv mutate` path (live and offline) is the other writer."""
+    def _invalidate_graph_after_write(ws: Optional[str], paths: Optional[List[str]] = None) -> None:
+        """A gateway write changed source: re-index exactly those paths.
+
+        `apply_edits` already invalidates; the `oumv mutate` path (live and
+        offline) is the other writer. Re-indexing the named files keeps the warm
+        graph honest without a full repository re-walk on the next observe."""
         try:
             from tokensafe.graph_engine import GraphEngine
-            GraphEngine.invalidate(ws or ".")
+            rel_paths: List[str] = []
+            for raw in paths or []:
+                if not raw:
+                    continue
+                base = os.path.abspath(ws or os.getcwd())
+                abs_path = raw if os.path.isabs(raw) else os.path.join(base, raw)
+                try:
+                    rel_paths.append(os.path.relpath(abs_path, base).replace("\\", "/"))
+                except ValueError:
+                    continue
+            if rel_paths:
+                GraphEngine.invalidate_paths(ws or ".", rel_paths)
+            else:
+                GraphEngine.invalidate(ws or ".")
         except Exception:
             pass
 
@@ -1857,13 +1918,23 @@ class OUMVGateway:
         cls._enforce_write_policy(workspace_dir, "verify")
         params = {
             "target": target,
-            "componentId": target,
             "action": action,
             "payload": payload or {},
         }
-        # spec §4 (wire 1.4.0): the runtime decides whether it can honour the
-        # sandbox; we forward the request instead of guessing.
+        # §4.5/§18 (revision v1.18): `verify.sandbox` is only meaningful when the
+        # runtime advertises sandboxRollback. Sending it to an older runtime used
+        # to execute the probe unsandboxed; refuse before the call.
         if isinstance(sandbox, dict) and sandbox.get("mode"):
+            handshake = cls._handshake(url) or {}
+            capabilities = handshake.get("capabilities") if isinstance(handshake, dict) else {}
+            verify_caps = capabilities.get("verify") if isinstance(capabilities, dict) else {}
+            if not (isinstance(verify_caps, dict) and verify_caps.get("sandboxRollback")):
+                return {
+                    "status": "unsupported",
+                    "code": -32006,
+                    "reason": "capability_not_advertised",
+                    "message": "verify.sandboxRollback is not advertised by this runtime; the sandbox request was not sent.",
+                }
             params["sandbox"] = sandbox
         res = cls._rpc_call(url, "oumv/verify", params)
         # Honest verification scope (spec §13): state exactly what was verified.

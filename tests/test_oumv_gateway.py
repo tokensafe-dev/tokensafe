@@ -181,8 +181,9 @@ class TestOUMVGateway(unittest.TestCase):
         self.assertEqual(res["frontend"]["status"], "HEALTHY")
         self.assertEqual(res["backend"]["routesCount"], 5)
 
+    @patch.object(OUMVGateway, "_handshake", return_value={"capabilities": {"verify": {"sandboxRollback": True}}})
     @patch.object(OUMVGateway, "_rpc_call")
-    def test_verify_dispatch(self, mock_rpc):
+    def test_verify_dispatch(self, mock_rpc, mock_handshake):
         with patch("tokensafe.oumv_gateway.get_active_workspace", return_value=self.test_dir):
             self._prime_state(be={"url": "http://localhost:8000/__oumv/rpc"})
             mock_rpc.return_value = {
@@ -197,6 +198,7 @@ class TestOUMVGateway(unittest.TestCase):
             self.assertTrue(res["rolledBack"])
             sent = mock_rpc.call_args[0][2]
             self.assertNotIn("sandbox", sent)
+            self.assertNotIn("componentId", sent)
 
             OUMVGateway.verify(
                 target="POST /api/products",
@@ -205,6 +207,59 @@ class TestOUMVGateway(unittest.TestCase):
             )
         sent = mock_rpc.call_args[0][2]
         self.assertEqual(sent["sandbox"], {"mode": "rollback"})
+
+    @patch.object(OUMVGateway, "_handshake", return_value={"capabilities": {"verify": {}}})
+    @patch.object(OUMVGateway, "_rpc_call")
+    def test_verify_sandbox_requires_capability(self, mock_rpc, mock_handshake):
+        with patch("tokensafe.oumv_gateway.get_active_workspace", return_value=self.test_dir):
+            self._prime_state(be={"url": "http://localhost:8000/__oumv/rpc"})
+            res = OUMVGateway.verify(
+                target="POST /api/products",
+                payload={"title": "Widget"},
+                sandbox={"mode": "rollback"},
+            )
+        self.assertEqual(res["status"], "unsupported")
+        self.assertEqual(res["code"], -32006)
+        self.assertEqual(res["reason"], "capability_not_advertised")
+        mock_rpc.assert_not_called()
+
+    @patch.object(OUMVGateway, "_rpc_call")
+    def test_mutate_sends_timeout_and_idempotency(self, mock_rpc):
+        mock_rpc.return_value = {"status": "APPLIED"}
+        with patch("tokensafe.oumv_gateway.get_active_workspace", return_value=self.test_dir):
+            self._prime_state(be={"url": "http://localhost:8000/__oumv/rpc"})
+            OUMVGateway.mutate(path="src/a.py", replacement="x = 1\n", expected_version="sha256:abc")
+        sent = mock_rpc.call_args[0][2]
+        self.assertIn("timeoutMs", sent)
+        self.assertGreater(sent["timeoutMs"], 0)
+        self.assertTrue(sent["idempotencyKey"])
+
+    @patch.object(OUMVGateway, "_rpc_call")
+    def test_handshake_negotiates_min_version(self, mock_rpc):
+        OUMVGateway._handshake_cache.clear()
+        mock_rpc.return_value = {
+            "runtimeInfo": {"name": "x"},
+            "sessionId": "s1",
+            "negotiatedVersion": "1.6.0",
+        }
+        self.assertIsNotNone(OUMVGateway._handshake("http://localhost:1234/rpc"))
+        sent = mock_rpc.call_args[0][2]
+        self.assertEqual(sent["minVersion"], "1.6.0")
+        OUMVGateway._handshake_cache.clear()
+        mock_rpc.return_value = {"runtimeInfo": {"name": "x"}, "negotiatedVersion": "1.5.0"}
+        self.assertIsNone(OUMVGateway._handshake("http://localhost:1234/rpc"))
+
+    @patch.object(OUMVGateway, "_rpc_call")
+    def test_forget_endpoint_disconnects_the_session(self, mock_rpc):
+        OUMVGateway._handshake_cache.clear()
+        self._prime_state(be={"url": "http://localhost:8000/__oumv/rpc"})
+        mock_rpc.return_value = {"runtimeInfo": {"name": "x"}, "sessionId": "sess-1"}
+        OUMVGateway._forget_endpoint("http://localhost:8000/__oumv/rpc")
+        methods = [call[0][1] for call in mock_rpc.call_args_list]
+        self.assertIn("oumv/handshake", methods)
+        self.assertIn("oumv/disconnect", methods)
+        disconnect = next(call for call in mock_rpc.call_args_list if call[0][1] == "oumv/disconnect")
+        self.assertEqual(disconnect[0][2]["sessionId"], "sess-1")
 
     def test_mutate_out_of_the_box_direct_edit(self):
         with patch("tokensafe.oumv_gateway.get_active_workspace", return_value=self.test_dir):

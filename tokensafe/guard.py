@@ -303,6 +303,20 @@ class TokenSafeGuard:
             if tok in ("sudo", "env", "command", "time", "nohup", "exec", "builtin"):
                 i += 1
                 continue
+            if tok == "timeout":
+                # timeout [OPTIONS] DURATION COMMAND...
+                i += 1
+                while i < len(tokens) and tokens[i].startswith("-"):
+                    i += 2 if tokens[i] in ("-s", "--signal", "-k", "--kill-after") else 1
+                if i < len(tokens):
+                    i += 1
+                continue
+            if tok == "nice":
+                # nice [-n ADJUSTMENT] COMMAND...
+                i += 1
+                while i < len(tokens) and tokens[i].startswith("-"):
+                    i += 2 if tokens[i] in ("-n", "--adjustment") else 1
+                continue
             if "=" in tok and not tok.startswith("-") and tok.split("=", 1)[0].replace("_", "").isalnum():
                 i += 1
                 continue
@@ -409,6 +423,25 @@ class TokenSafeGuard:
         cmd = command.strip()
         stages = [st for _, st in CommandSanitizer.split_stages(cmd) if st]
 
+        # Credentials in command arguments (audit 2026-12-03): `curl -H
+        # 'Authorization: ...'`, `export TOKEN=...` and `echo ...` used to reach
+        # the shell (and the transcript) unredacted.
+        secret_arg = re.search(
+            r"(npm_[A-Za-z0-9]{20,}|sk-ant-[A-Za-z0-9_-]{20,}|sk-proj-[A-Za-z0-9_-]{20,}|"
+            r"hooks\.slack\.com/services/[A-Za-z0-9/]+)",
+            cmd,
+        )
+        if secret_arg:
+            return GuardResult(
+                blocked=True,
+                check_name="SECRET_IN_COMMAND",
+                reason=(
+                    "Command contains a credential literal "
+                    f"('{secret_arg.group(0)[:12]}…'). Pass secrets through the environment "
+                    "instead of embedding them in a shell command."
+                ),
+            )
+
         # 1. Destructive Unbounded File Deletion (rm -rf /, rm -rf ~, rm -rf *, etc.)
         _DANGEROUS_RM_TARGETS = {"", "/", "~", "~/", "~/*", "$HOME", "${HOME}", "..", ".", "./", "*", "/*", "./*"}
         for stage in stages:
@@ -511,6 +544,35 @@ class TokenSafeGuard:
                     break
             subcmd = cmd_args[sub_idx] if sub_idx < len(cmd_args) else ""
             sub_args = cmd_args[sub_idx + 1 :]
+
+            # Destructive git commands (audit 2026-12-03): force-push rewrites
+            # remote history and reset --hard discards local work. Warn by default
+            # so a deliberate history rewrite is still possible; set
+            # TOKENSAFE_GIT_DESTRUCTIVE=block to refuse it outright.
+            destructive_mode = (os.environ.get("TOKENSAFE_GIT_DESTRUCTIVE") or "warn").strip().lower()
+            destructive = None
+            if subcmd == "push" and any(
+                a in ("-f", "--force", "--force-with-lease", "--force-if-includes")
+                or (a.startswith("-") and not a.startswith("--") and "f" in a)
+                for a in sub_args
+            ):
+                destructive = ("GIT_FORCE_PUSH", "git push --force rewrites remote history")
+            elif subcmd == "reset" and "--hard" in sub_args:
+                destructive = ("GIT_HARD_RESET", "git reset --hard discards uncommitted work")
+            if destructive and destructive_mode != "off":
+                reason = f"Destructive git command detected: '{cmd}' — {destructive[1]}."
+                if destructive_mode == "block":
+                    return GuardResult(
+                        blocked=True,
+                        check_name=destructive[0],
+                        reason=reason + " Set TOKENSAFE_GIT_DESTRUCTIVE=warn (or off) if this is intentional.",
+                    )
+                return GuardResult(
+                    blocked=False,
+                    warning_only=True,
+                    check_name=destructive[0],
+                    reason=reason + " This cannot be undone easily.",
+                )
 
             if subcmd == "add":
                 blanket = False
@@ -760,9 +822,9 @@ class TokenSafeGuard:
         # Wrapper bypasses: the payload hides the search one level down.
         lowered = cmd.lower()
         hidden_search = (
-            re.search(r"\bxargs\s+(?:grep|egrep|rg|ripgrep)\b", lowered)
-            or re.search(r"\b(?:sh|bash|zsh)\s+-c\b[^|;]*\b(?:grep|egrep|rg|ripgrep)\b", lowered)
-            or re.search(r"-exec\s+(?:grep|egrep|rg|ripgrep)\b", lowered)
+            re.search(r"\bxargs\s+(?:grep|egrep|rg|ripgrep|ag|ack)\b", lowered)
+            or re.search(r"\b(?:sh|bash|zsh)\s+-c\b[^|;]*\b(?:grep|egrep|rg|ripgrep|ag|ack)\b", lowered)
+            or re.search(r"-exec\s+(?:grep|egrep|rg|ripgrep|ag|ack)\b", lowered)
         )
         if hidden_search:
             return cls._raw_search_blocked(cmd)
@@ -782,7 +844,7 @@ class TokenSafeGuard:
             if len(pipe_parts) == 1:
                 targets_to_check = [pipe_parts[0]]
             else:
-                if first_tok in ("grep", "egrep", "rg", "ripgrep", "find") or (first_tok == "git" and "grep" in first_args[:3]):
+                if first_tok in ("grep", "egrep", "rg", "ripgrep", "ag", "ack", "find") or (first_tok == "git" and "grep" in first_args[:3]):
                     targets_to_check.append(pipe_parts[0])
                 if first_tok in ("cat", "less", "more"):
                     # `cat src/app.py | grep foo`: the reading stage names the code
@@ -795,7 +857,7 @@ class TokenSafeGuard:
                 cmd_tok, cmd_args = cls._stage_cmd_tokens(sub_cmd)
                 is_git_grep = cmd_tok == "git" and "grep" in cmd_args[:3]
 
-                if cmd_tok in ("grep", "egrep", "rg", "ripgrep") or is_git_grep:
+                if cmd_tok in ("grep", "egrep", "rg", "ripgrep", "ag", "ack") or is_git_grep:
                     effective_args = cmd_args[cmd_args.index("grep") + 1:] if is_git_grep else cmd_args
                     # `rg --version` is not a search at all.
                     if any(a in ("--version", "-V") for a in effective_args) and not any(
@@ -812,7 +874,7 @@ class TokenSafeGuard:
                         (a.startswith("-") and not a.startswith("--") and ("r" in a or "R" in a)) or a == "--recursive"
                         for a in effective_args
                     )
-                    is_rg = cmd_tok in ("rg", "ripgrep")
+                    is_rg = cmd_tok in ("rg", "ripgrep", "ag", "ack")
                     # A flag value (`-C 15`) is a positional too: judge by the one
                     # positional that resolves to an existing file.
                     existing_files = [
@@ -831,6 +893,15 @@ class TokenSafeGuard:
                     # git grep without a single-file target is a repo-wide search.
                     if has_code_ext or has_code_dir or is_recursive_grep or is_rg or is_git_grep:
                         return cls._raw_search_blocked(sub_cmd)
+
+                elif cmd_tok == "fd":
+                    # `fd --version` is not a search; every other invocation is a
+                    # recursive tree walk that scoped_search replaces.
+                    if any(a in ("--version", "-V") for a in cmd_args) and not any(
+                        not a.startswith("-") for a in cmd_args
+                    ):
+                        continue
+                    return cls._raw_search_blocked(sub_cmd)
 
                 elif cmd_tok == "find":
                     # Whole extension only: a substring test took `.js` in
