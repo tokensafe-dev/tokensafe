@@ -191,6 +191,12 @@ def build_github_check_payload(report: ReviewReport, head_sha: str) -> Dict[str,
     elif not report.gate_passed:
         conclusion = "action_required"
         title = f"BLOCKED ({tier_label} · deterministic gate failed)"
+    elif report.action == "request_approval":
+        conclusion = "neutral"
+        title = f"APPROVAL REQUIRED ({tier_label} · CODEOWNER approval before auto-merge)"
+    elif report.action == "label":
+        conclusion = "success"
+        title = f"[REPORT] {tier_label} — gate passed, auto-merge disabled (score {report.assessment.score}/100)"
     elif report.tier == "tier_2":
         conclusion = "neutral"
         title = f"{tier_label} — Deep human review recommended (score {report.assessment.score}/100)"
@@ -452,6 +458,301 @@ def _clone_pr_workspace(clone_url: str, token: str, base_sha: str, head_sha: str
     )
 
 
+def _payload_repo(payload: Dict[str, Any]) -> str:
+    return str((payload.get("repository") or {}).get("full_name") or "")
+
+
+def _payload_pr(payload: Dict[str, Any]) -> Dict[str, Any]:
+    pr = payload.get("pull_request")
+    return pr if isinstance(pr, dict) else {}
+
+
+def _iso_ts(value: Any) -> int:
+    text = str(value or "").strip()
+    if not text:
+        return 0
+    try:
+        from datetime import datetime, timezone
+
+        return int(datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp())
+    except (ValueError, TypeError):
+        return 0
+
+
+def _payload_token(payload: Dict[str, Any], token: Optional[str] = None) -> str:
+    if token:
+        return token
+    inst_id = int((payload.get("installation") or {}).get("id") or 0)
+    app_id = (os.environ.get("GITHUB_APP_ID") or "").strip()
+    pem = load_private_key_pem()
+    if inst_id and app_id and pem:
+        return get_installation_token(app_id, pem, inst_id)
+    return ""
+
+
+def _store_for(repo_full: str):
+    from tokensafe.review_store import ReviewStore
+
+    return ReviewStore(repo_full or "repo")
+
+
+def _pr_file_names(owner: str, repo: str, pr_number: int, token: str) -> List[str]:
+    if not token or not pr_number:
+        return []
+    status, data = _gh_request(
+        "GET",
+        f"{_github_api_base()}/repos/{owner}/{repo}/pulls/{pr_number}/files?per_page=100",
+        token,
+    )
+    if status != 200 or not isinstance(data, list):
+        return []
+    names: List[str] = []
+    for item in data:
+        if isinstance(item, dict):
+            name = str(item.get("filename") or "")
+            if name:
+                names.append(name)
+    return names
+
+
+def _fetch_base_file(owner: str, repo: str, ref: str, path: str, token: str) -> str:
+    """Read a file from the base ref via the contents API (CODEOWNERS, policy)."""
+    if not (owner and repo and ref and path and token):
+        return ""
+    status, data = _gh_request(
+        "GET",
+        f"{_github_api_base()}/repos/{owner}/{repo}/contents/{urllib.parse.quote(path)}?ref={urllib.parse.quote(ref)}",
+        token,
+    )
+    if status != 200 or not isinstance(data, dict):
+        return ""
+    encoded = str(data.get("content") or "").replace("\n", "")
+    if not encoded:
+        return ""
+    try:
+        return base64.b64decode(encoded).decode("utf-8", "replace")
+    except (ValueError, TypeError):
+        return ""
+
+
+def handle_pr_closed_event(payload: Dict[str, Any], token: Optional[str] = None) -> Dict[str, Any]:
+    """Record the merge outcome that calibration and ROI are computed from."""
+    if str(payload.get("action") or "") != "closed":
+        return {"ignored": True, "reason": "not a closed action"}
+    pr = _payload_pr(payload)
+    repo_full = _payload_repo(payload)
+    number = int(pr.get("number") or 0)
+    if "/" not in repo_full or number <= 0:
+        return {"ignored": True, "reason": "missing repository/pull_request"}
+    owner, repo = repo_full.split("/", 1)
+    head_sha = str((pr.get("head") or {}).get("sha") or "")
+    store = _store_for(repo_full)
+    decision = store.find_decision(number, head_sha) or store.find_decision(number)
+    if not decision:
+        return {"ignored": True, "reason": "no decision for PR"}
+
+    from tokensafe.review_outcomes import (
+        apply_incident,
+        apply_review_event,
+        base_outcome,
+    )
+    from tokensafe.review_policy import load_config_from_dict
+
+    merged = bool(pr.get("merged"))
+    merged_at = _iso_ts(pr.get("merged_at")) or int(time.time())
+    created_at = _iso_ts(pr.get("created_at")) or merged_at
+    labels = [str((l or {}).get("name") or "") for l in (pr.get("labels") or []) if isinstance(l, dict)]
+    files = _pr_file_names(owner, repo, number, _payload_token(payload, token)) if merged else []
+
+    outcome = base_outcome(
+        decision,
+        merged_at=merged_at,
+        merge_commit=str(pr.get("merge_commit_sha") or ""),
+        pr_title=str(pr.get("title") or ""),
+        files=files,
+    )
+    outcome["state"] = "merged" if merged else "closed_unmerged"
+    outcome["time_to_merge_seconds"] = max(0, merged_at - created_at) if merged else 0
+
+    if merged:
+        events = store.pr_events(number)
+        for event in events:
+            if event.get("kind") == "review":
+                data = event.get("payload") or {}
+                outcome = apply_review_event(
+                    outcome,
+                    submitted_at=int(event.get("ts") or 0),
+                    state=str(data.get("state") or ""),
+                    is_bot=bool(data.get("bot")),
+                    comment_count=0,
+                )
+        if labels:
+            cfg = load_config_from_dict({})
+            outcome = apply_incident(
+                outcome,
+                labels=labels,
+                configured_labels=cfg["outcomes"]["incident_labels"],
+                ref=",".join(labels),
+            )
+        store.record_pr_event(number, "merged", {"merge_commit": outcome.get("merge_commit", ""), "tier": outcome.get("tier")})
+    store.upsert_outcome(outcome)
+    return {
+        "processed": True,
+        "repo": repo_full,
+        "pr": number,
+        "state": outcome.get("state"),
+        "tier": outcome.get("tier"),
+        "reverted": outcome.get("reverted"),
+        "hotfix": outcome.get("hotfix"),
+        "incident": outcome.get("incident"),
+    }
+
+
+def handle_review_event(payload: Dict[str, Any], token: Optional[str] = None) -> Dict[str, Any]:
+    """Record reviews; in the approval stage, enable auto-merge for a CODEOWNER."""
+    if str(payload.get("action") or "") not in ("submitted", ""):
+        return {"ignored": True, "reason": "unhandled review action"}
+    review = payload.get("review") or {}
+    pr = _payload_pr(payload)
+    repo_full = _payload_repo(payload)
+    number = int(pr.get("number") or 0)
+    if "/" not in repo_full or number <= 0:
+        return {"ignored": True, "reason": "missing repository/pull_request"}
+    owner, repo = repo_full.split("/", 1)
+    login = str(((review.get("user") or {})).get("login") or "")
+    user_type = str(((review.get("user") or {})).get("type") or "")
+    state = str(review.get("state") or "")
+    submitted_at = _iso_ts(review.get("submitted_at")) or int(time.time())
+    head_sha = str((pr.get("head") or {}).get("sha") or "")
+    store = _store_for(repo_full)
+    decision = store.find_decision(number, head_sha) or store.find_decision(number)
+    if not decision:
+        store.record_pr_event(number, "review", {"state": state, "login": login, "bot": user_type == "Bot"})
+        return {"ignored": True, "reason": "no decision for PR"}
+
+    from tokensafe.review_outcomes import apply_review_event
+
+    store.record_pr_event(number, "review", {"state": state, "login": login, "bot": user_type == "Bot"})
+    outcome = store.get_outcome(str(decision.get("decision_id") or ""))
+    if outcome:
+        outcome = apply_review_event(
+            outcome,
+            submitted_at=submitted_at,
+            state=state,
+            is_bot=user_type == "Bot",
+            comment_count=1,
+        )
+        store.upsert_outcome(outcome)
+
+    result: Dict[str, Any] = {
+        "processed": True,
+        "repo": repo_full,
+        "pr": number,
+        "state": state,
+        "approver": login,
+    }
+    if state.upper() != "APPROVED" or str(decision.get("action") or "") != "request_approval":
+        return result
+
+    from tokensafe.review_owners import all_owners, approver_allowed, is_bot, parse_codeowners
+    from tokensafe.review_policy import load_config_from_dict
+
+    token = _payload_token(payload, token)
+    base_sha = str((pr.get("base") or {}).get("sha") or "")
+    files = _pr_file_names(owner, repo, number, token)
+    codeowners_text = ""
+    for path in (".github/CODEOWNERS", "CODEOWNERS", "docs/CODEOWNERS"):
+        codeowners_text = _fetch_base_file(owner, repo, base_sha, path, token)
+        if codeowners_text:
+            break
+    owners = all_owners(parse_codeowners(codeowners_text), files) if codeowners_text else set()
+    policy_text = _fetch_base_file(owner, repo, base_sha, ".tokensafe/review.json", token)
+    try:
+        policy = json.loads(policy_text) if policy_text.strip() else {}
+    except json.JSONDecodeError:
+        policy = {}
+    cfg = load_config_from_dict(policy if isinstance(policy, dict) else {})
+    require_codeowner = bool(cfg["rollout"].get("approval_requires_codeowner", True))
+    allowed, source = approver_allowed(
+        approver=login,
+        author=str(((pr.get("user") or {})).get("login") or ""),
+        owners=owners,
+        require_codeowner=require_codeowner,
+    )
+    result["approval_source"] = source
+    if not allowed or is_bot(login):
+        result["auto_merge"] = False
+        result["reason"] = "approval rejected by CODEOWNER policy"
+        return result
+    node_id = str(pr.get("node_id") or "")
+    if node_id:
+        result["auto_merge"] = _enable_auto_merge(node_id, token)
+    return result
+
+
+def handle_push_event(payload: Dict[str, Any], token: Optional[str] = None) -> Dict[str, Any]:
+    """Detect reverts/hotfixes of recently merged review decisions."""
+    repo_full = _payload_repo(payload)
+    if "/" not in repo_full:
+        return {"ignored": True, "reason": "missing repository"}
+    store = _store_for(repo_full)
+    from tokensafe.review_outcomes import apply_hotfix, apply_revert
+    from tokensafe.review_policy import load_config_from_dict
+
+    cfg = load_config_from_dict({})
+    outcome_cfg = cfg["outcomes"]
+    window_seconds = int(outcome_cfg["hotfix_window_days"]) * 86400
+    outcomes = store.recent_outcomes(since=int(time.time()) - window_seconds)
+    if not outcomes:
+        return {"processed": True, "updated": 0}
+
+    updated = 0
+    for commit in payload.get("commits") or []:
+        if not isinstance(commit, dict):
+            continue
+        message = str(commit.get("message") or "")
+        commit_id = str(commit.get("id") or "")
+        files = (
+            list(commit.get("modified") or [])
+            + list(commit.get("added") or [])
+            + list(commit.get("removed") or [])
+        )
+        for outcome in outcomes:
+            revert_candidate = apply_revert(outcome, message=message, ref=commit_id)
+            if revert_candidate.get("reverted") and not outcome.get("reverted"):
+                store.upsert_outcome(revert_candidate)
+                updated += 1
+                continue
+            hotfix_candidate = apply_hotfix(
+                outcome,
+                message=message,
+                changed_files=files,
+                ref=commit_id,
+            )
+            if hotfix_candidate.get("hotfix") and not outcome.get("hotfix"):
+                store.upsert_outcome(hotfix_candidate)
+                updated += 1
+    if updated:
+        store.record_pr_event(0, "push_outcomes", {"updated": updated, "ref": str(payload.get("ref") or "")})
+    return {"processed": True, "updated": updated}
+
+
+def dispatch_webhook_event(event: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Route a verified GitHub webhook event to its handler."""
+    name = str(event or "").strip()
+    if name == "pull_request":
+        if str(payload.get("action") or "") == "closed":
+            return handle_pr_closed_event(payload)
+        return handle_pull_request_event(payload)
+    if name == "pull_request_review":
+        return handle_review_event(payload)
+    if name == "push":
+        return handle_push_event(payload)
+    if name == "installation":
+        return {"ignored": True, "event": "installation"}
+    return {"ignored": True, "event": name}
+
+
 def handle_pull_request_event(payload: Dict[str, Any], token: Optional[str] = None) -> Dict[str, Any]:
     """Process a GitHub `pull_request` webhook payload end-to-end."""
     action = str(payload.get("action") or "")
@@ -503,6 +804,7 @@ def handle_pull_request_event(payload: Dict[str, Any], token: Optional[str] = No
             pr_number=pr_number,
             config_override=base_policy if base_policy is not None else {},
             ci_evidence=ci_evidence,
+            repo=full_name,
         )
         publish_res = publish_pr_review(
             owner=owner,
@@ -690,11 +992,11 @@ def _remember_delivery(delivery_id: str) -> bool:
 def _run_webhook_worker(stop_event: threading.Event) -> None:
     while not stop_event.is_set():
         try:
-            payload = _WEBHOOK_QUEUE.get(timeout=0.5)
+            item = _WEBHOOK_QUEUE.get(timeout=0.5)
         except queue.Empty:
             continue
         try:
-            handle_pull_request_event(payload)
+            dispatch_webhook_event(str(item.get("event") or ""), item.get("payload") or {})
         except Exception as exc:  # never kill the worker on one bad delivery
             print(f"tokensafe github app: delivery failed: {exc}", file=sys.stderr)
         finally:
@@ -757,7 +1059,7 @@ class _WebhookHandler(BaseHTTPRequestHandler):
         if event == "ping":
             self._send_json(200, {"ok": True, "pong": True})
             return
-        if event != "pull_request":
+        if event not in ("pull_request", "pull_request_review", "push", "installation"):
             self._send_json(200, {"ignored": True, "event": event})
             return
 
@@ -774,7 +1076,7 @@ class _WebhookHandler(BaseHTTPRequestHandler):
 
         if _inline_mode():
             try:
-                res = handle_pull_request_event(payload)
+                res = dispatch_webhook_event(event, payload)
             except Exception as exc:
                 self._send_json(500, {"error": str(exc)})
                 return
@@ -782,11 +1084,11 @@ class _WebhookHandler(BaseHTTPRequestHandler):
             return
 
         try:
-            _WEBHOOK_QUEUE.put_nowait(payload)
+            _WEBHOOK_QUEUE.put_nowait({"event": event, "payload": payload})
         except queue.Full:
             self._send_json(503, {"error": "queue full"})
             return
-        self._send_json(202, {"queued": True, "delivery": delivery})
+        self._send_json(202, {"queued": True, "event": event, "delivery": delivery})
 
 
 def serve_github_app(host: str = "127.0.0.1", port: int = 8080) -> None:

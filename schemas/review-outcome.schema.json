@@ -1,0 +1,37 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://tokensafe.dev/schemas/review-outcome.schema.json",
+  "title": "Review Gatekeeper outcome",
+  "description": "What actually happened after a decision: merge, revert, hotfix, incident, or returned review. Calibration and ROI are computed only from these records.",
+  "type": "object",
+  "required": [
+    "schema_version", "outcome_id", "decision_id", "repo", "pr", "tier",
+    "evaluator", "state", "merged_at", "reverted", "hotfix", "incident",
+    "returned", "time_to_merge_seconds", "updated_at"
+  ],
+  "properties": {
+    "schema_version": {"const": 1},
+    "outcome_id": {"type": "string", "minLength": 1},
+    "decision_id": {"type": "string", "minLength": 1},
+    "repo": {"type": "string", "minLength": 1},
+    "pr": {"type": "integer", "minimum": 0},
+    "tier": {"enum": ["tier_0", "tier_1", "tier_2"]},
+    "evaluator": {"enum": ["engine-graph", "cloud-files"]},
+    "state": {"enum": ["merged", "closed_unmerged"]},
+    "merge_commit": {"type": "string"},
+    "merged_at": {"type": "integer", "minimum": 0},
+    "reverted": {"type": "boolean"},
+    "revert_ref": {"type": "string"},
+    "hotfix": {"type": "boolean"},
+    "hotfix_ref": {"type": "string"},
+    "incident": {"type": "boolean"},
+    "incident_ref": {"type": "string"},
+    "returned": {"type": "boolean"},
+    "first_review_at": {"type": "integer", "minimum": 0},
+    "review_comments": {"type": "integer", "minimum": 0},
+    "changes_requested": {"type": "integer", "minimum": 0},
+    "time_to_merge_seconds": {"type": "integer", "minimum": 0},
+    "window_days": {"type": "integer", "minimum": 1},
+    "updated_at": {"type": "integer", "minimum": 0}
+  }
+}

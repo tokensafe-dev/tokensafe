@@ -1,0 +1,101 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://tokensafe.dev/schemas/review-policy.schema.json",
+  "title": "Review Gatekeeper policy (.tokensafe/review.json)",
+  "description": "Repository policy read from the base ref. Unknown fields are ignored; every default is fail-safe (dry_run, report stage).",
+  "type": "object",
+  "properties": {
+    "mode": {"enum": ["dry_run", "enforce"]},
+    "auto_merge_tier0": {
+      "type": "boolean",
+      "description": "Legacy flag: true migrates the installation to the full stage with a visible legacy_full_migrated marker."
+    },
+    "tier0_max_score": {"type": "integer", "minimum": 0, "maximum": 100},
+    "tier1_max_score": {"type": "integer", "minimum": 1, "maximum": 100},
+    "critical_paths": {"type": "array", "items": {"type": "string"}},
+    "check_ci": {"type": "boolean"},
+    "test_command": {"type": "string"},
+    "max_pre_review_loops": {"type": "integer", "minimum": 1},
+    "rollout": {
+      "type": "object",
+      "properties": {
+        "stage": {"enum": ["report", "approval", "full"]},
+        "probation_clean_tier0": {"type": "integer", "minimum": 0},
+        "approval_requires_codeowner": {"type": "boolean"},
+        "freeze": {"type": "boolean"},
+        "freeze_reason": {"type": "string"},
+        "legacy_full_migrated": {"type": "boolean"}
+      }
+    },
+    "outcomes": {
+      "type": "object",
+      "properties": {
+        "window_days": {"type": "integer", "minimum": 1},
+        "hotfix_window_days": {"type": "integer", "minimum": 1},
+        "incident_labels": {"type": "array", "items": {"type": "string"}},
+        "revert_patterns": {"type": "array", "items": {"type": "string"}}
+      }
+    },
+    "roi": {
+      "type": "object",
+      "properties": {
+        "min_sample": {"type": "integer", "minimum": 1},
+        "baseline": {"enum": ["tier_1_2", "pre_enforce"]}
+      }
+    },
+    "audit": {
+      "type": "object",
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "cloud": {"type": "boolean"},
+        "retention_days": {"type": "integer", "minimum": 1},
+        "sink": {
+          "type": "object",
+          "properties": {
+            "url": {"type": "string"},
+            "token_env": {"type": "string"},
+            "format": {"enum": ["jsonl", "cef"]},
+            "batch": {"type": "integer", "minimum": 1}
+          }
+        }
+      }
+    },
+    "routing": {
+      "type": "object",
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "max_reviewers": {"type": "integer", "minimum": 1},
+        "load_balance": {"type": "boolean"},
+        "exclude_bots": {"type": "boolean"}
+      }
+    },
+    "rules": {
+      "type": "object",
+      "properties": {
+        "packs": {"type": "array", "items": {"type": "string"}},
+        "overrides": {"type": "object"}
+      }
+    },
+    "fix": {
+      "type": "object",
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "allow_tier2": {"type": "boolean"}
+      }
+    },
+    "platforms": {
+      "type": "object",
+      "properties": {
+        "github": {"type": "object", "properties": {"enabled": {"type": "boolean"}}},
+        "gitlab": {
+          "type": "object",
+          "properties": {
+            "enabled": {"type": "boolean"},
+            "base_url": {"type": "string"},
+            "token_env": {"type": "string"}
+          }
+        }
+      }
+    }
+  }
+}

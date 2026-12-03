@@ -1,0 +1,69 @@
+{
+  "version": 1,
+  "comment": "Shared Review Gatekeeper parity corpus. Executed by tests/test_review_golden.py (engine) and pkg/services/review_golden_test.go (hosted API). Bump version on any semantic change and copy this file to tokensafe-api/pkg/services/testdata/review_golden.json.",
+  "actions": [
+    {"stage": "report", "mode": "enforce", "tier": "tier_0", "gate_passed": true, "freeze": false, "expect": "label"},
+    {"stage": "approval", "mode": "enforce", "tier": "tier_0", "gate_passed": true, "freeze": false, "expect": "request_approval"},
+    {"stage": "full", "mode": "enforce", "tier": "tier_0", "gate_passed": true, "freeze": false, "expect": "enable_auto_merge"},
+    {"stage": "full", "mode": "dry_run", "tier": "tier_0", "gate_passed": true, "freeze": false, "expect": "none"},
+    {"stage": "full", "mode": "enforce", "tier": "tier_1", "gate_passed": true, "freeze": false, "expect": "none"},
+    {"stage": "full", "mode": "enforce", "tier": "tier_2", "gate_passed": true, "freeze": false, "expect": "none"},
+    {"stage": "full", "mode": "enforce", "tier": "tier_0", "gate_passed": false, "freeze": false, "expect": "none"},
+    {"stage": "full", "mode": "enforce", "tier": "tier_0", "gate_passed": true, "freeze": true, "expect": "none"},
+    {"stage": "warp", "mode": "enforce", "tier": "tier_0", "gate_passed": true, "freeze": false, "expect": "none"}
+  ],
+  "policies": [
+    {
+      "name": "legacy_auto_merge_migrates_to_full",
+      "input": {"mode": "enforce", "auto_merge_tier0": true},
+      "expect": {"mode": "enforce", "stage": "full", "legacy_full_migrated": true}
+    },
+    {
+      "name": "explicit_report_plus_auto_merge_still_migrates",
+      "input": {"mode": "enforce", "auto_merge_tier0": true, "rollout": {"stage": "report"}},
+      "expect": {"mode": "enforce", "stage": "full", "legacy_full_migrated": true}
+    },
+    {
+      "name": "explicit_approval_is_preserved",
+      "input": {"mode": "enforce", "rollout": {"stage": "approval"}},
+      "expect": {"mode": "enforce", "stage": "approval", "legacy_full_migrated": false}
+    },
+    {
+      "name": "safe_defaults",
+      "input": {},
+      "expect": {"mode": "dry_run", "stage": "report", "legacy_full_migrated": false, "approval_requires_codeowner": true}
+    },
+    {
+      "name": "invalid_values_fall_back",
+      "input": {"mode": "turbo", "rollout": {"stage": "warp"}},
+      "expect": {"mode": "dry_run", "stage": "report", "legacy_full_migrated": false}
+    }
+  ],
+  "files": [
+    {"path": "README.md", "doc": true, "test": false, "infra": false, "policy": false},
+    {"path": "docs/guide.mdx", "doc": true, "test": false, "infra": false, "policy": false},
+    {"path": "LICENSE", "doc": true, "test": false, "infra": false, "policy": false},
+    {"path": "CHANGELOG.md", "doc": true, "test": false, "infra": false, "policy": false},
+    {"path": "tests/test_api.py", "doc": false, "test": true, "infra": false, "policy": false},
+    {"path": "src/app.test.ts", "doc": false, "test": true, "infra": false, "policy": false},
+    {"path": "src/handler_spec.rb", "doc": false, "test": true, "infra": false, "policy": false},
+    {"path": "__tests__/button.tsx", "doc": false, "test": true, "infra": false, "policy": false},
+    {"path": "conftest.py", "doc": false, "test": true, "infra": false, "policy": false},
+    {"path": ".github/workflows/deploy.yml", "doc": false, "test": false, "infra": true, "policy": false},
+    {"path": "infra/k8s/deployment.yaml", "doc": false, "test": false, "infra": true, "policy": false},
+    {"path": "Dockerfile", "doc": false, "test": false, "infra": true, "policy": false},
+    {"path": "docker-compose.yml", "doc": false, "test": false, "infra": true, "policy": false},
+    {"path": ".tokensafe/review.json", "doc": false, "test": false, "infra": false, "policy": true},
+    {"path": "src/utils.ts", "doc": false, "test": false, "infra": false, "policy": false},
+    {"path": "package.json", "doc": false, "test": false, "infra": false, "policy": false}
+  ],
+  "critical_paths": [
+    {"path": "auth/sso.go", "patterns": ["auth"], "expect": true},
+    {"path": "src/utils.ts", "patterns": ["auth"], "expect": false},
+    {"path": "docs/auth.md", "patterns": ["auth"], "expect": true},
+    {"path": ".github/workflows/deploy.yml", "patterns": [".github/workflows"], "expect": true},
+    {"path": "DB/Migrations/0001_init.sql", "patterns": ["migration"], "expect": true},
+    {"path": "src/payments/stripe.ts", "patterns": ["stripe"], "expect": true},
+    {"path": "src/readme-editor.ts", "patterns": ["secret"], "expect": false}
+  ]
+}

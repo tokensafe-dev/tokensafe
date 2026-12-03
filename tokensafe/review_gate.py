@@ -29,6 +29,7 @@ from tokensafe.cloud_url import cloud_base_url
 from tokensafe.guard import TokenSafeGuard
 from tokensafe.license_manager import LicenseManager
 from tokensafe.oumv_brief import build_brief
+from tokensafe.review_contracts import decision_action
 from tokensafe.review_policy import (
     check_access,
     load_config,
@@ -112,6 +113,14 @@ class ReviewReport:
     loop_count: int = 0
     max_loops: int = 2
     access_error: str = ""
+    policy_hash: str = ""
+    policy_source: str = ""
+    stage: str = "report"
+    action: str = "none"
+    decision_id: str = ""
+    evaluator: str = "engine-graph"
+    rules_fired: List[str] = field(default_factory=list)
+    source: str = "cli"
 
     def to_dict(self, include_bundle: bool = False) -> Dict[str, Any]:
         payload: Dict[str, Any] = {
@@ -126,6 +135,13 @@ class ReviewReport:
             "critic_status": self.critic_status,
             "loop_count": self.loop_count,
             "max_loops": self.max_loops,
+            "policy_hash": self.policy_hash,
+            "policy_source": self.policy_source,
+            "stage": self.stage,
+            "action": self.action,
+            "decision_id": self.decision_id,
+            "evaluator": self.evaluator,
+            "rules_fired": self.rules_fired,
         }
         if self.access_error:
             payload["access_error"] = self.access_error
@@ -514,6 +530,93 @@ def _apply_ci_evidence(
     return []
 
 
+def _resolve_sha(workspace: str, ref: str) -> str:
+    value = str(ref or "").strip()
+    if not value or value in ("WORKING", "STAGED", "INDEX"):
+        return ""
+    if re.fullmatch(r"[0-9a-fA-F]{7,40}", value):
+        return value
+    try:
+        proc = subprocess.run(
+            ["git", "-C", workspace, "rev-parse", "--verify", "--quiet", value],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        return (proc.stdout or "").strip() if proc.returncode == 0 else ""
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def _decision_signals(evidence: VerificationEvidence, ci_evidence: Optional[Dict[str, Any]]) -> List[str]:
+    signals = ["files", "graph"]
+    if evidence.tests_source == "local":
+        signals.append("tests")
+    if isinstance(ci_evidence, dict):
+        signals.append("ci")
+    return signals
+
+
+def _actor_type(source: str) -> str:
+    value = str(source or "").lower()
+    if value.startswith("hook_"):
+        return "hook"
+    if value.startswith("github_app"):
+        return "github_app"
+    if value in ("cli", "github_app_post", "mcp"):
+        return "cli"
+    return "system"
+
+
+def _persist_decision(
+    workspace: str,
+    report: ReviewReport,
+    cfg: Dict[str, Any],
+    *,
+    repo: Optional[str],
+    pr_number: Optional[int],
+    stage: str,
+    action: str,
+    ci_evidence: Optional[Dict[str, Any]],
+) -> None:
+    """Append the decision locally; never fail the review on a store error."""
+    try:
+        from tokensafe.review_contracts import decision_record
+        from tokensafe.review_store import ReviewStore
+
+        store = ReviewStore(
+            repo
+            or os.environ.get("TOKENSAFE_REVIEW_REPO")
+            or os.path.basename(os.path.abspath(workspace))
+            or "repo"
+        )
+        record = decision_record(
+            report=report,
+            repo=store.repo,
+            pr=pr_number,
+            base_sha=_resolve_sha(workspace, report.assessment.base_ref),
+            head_sha=_resolve_sha(workspace, report.assessment.head_ref),
+            action=action,
+            stage=stage,
+            evaluator="engine-graph",
+            signals=_decision_signals(report.evidence, ci_evidence),
+            actor_type=_actor_type(str(getattr(report, "source", "") or "")),
+            policy_source=str(cfg.get("policy_source") or ""),
+        )
+        chained = store.append_decision(record)
+        report.decision_id = str(chained.get("decision_id") or report.decision_id)
+        try:
+            from tokensafe.review_audit import enqueue_cloud, enqueue_sink
+
+            enqueue_cloud(store, chained, cfg)
+            enqueue_sink(store, chained, cfg)
+        except Exception:
+            pass
+    except Exception:
+        pass
+
+
 def evaluate_review(
     workspace: str,
     *,
@@ -530,6 +633,7 @@ def evaluate_review(
     for_push: bool = False,
     config_override: Optional[Dict[str, Any]] = None,
     ci_evidence: Optional[Dict[str, Any]] = None,
+    repo: Optional[str] = None,
 ) -> ReviewReport:
     """Full Review Gatekeeper orchestration: access -> Risk Router -> Gate -> optional Critic."""
     ws = resolve_workspace(workspace)
@@ -568,6 +672,12 @@ def evaluate_review(
             findings=[],
             critic_status="skipped",
             access_error=str(access.get("reason") or ""),
+            policy_hash=str(cfg.get("policy_hash") or ""),
+            policy_source=str(cfg.get("policy_source") or ""),
+            stage=str((cfg.get("rollout") or {}).get("stage") or "report"),
+            action="none",
+            evaluator="engine-graph",
+            source=source,
         )
 
     assessment = assess_risk(
@@ -620,12 +730,11 @@ def evaluate_review(
         assessment.tier = "tier_2"
         assessment.escalated_by.append("deterministic_gate_failed")
 
-    auto_merge_eligible = bool(
-        tier == "tier_0"
-        and gate_passed
-        and cfg["mode"] == "enforce"
-        and cfg["auto_merge_tier0"]
-    )
+    rollout = cfg.get("rollout") or {}
+    stage = str(rollout.get("stage") or "report")
+    freeze = bool(rollout.get("freeze"))
+    action = decision_action(stage, cfg["mode"], tier, gate_passed, freeze)
+    auto_merge_eligible = action == "enable_auto_merge"
 
     # Update loop state for IDE agent loopback
     prev_state = load_loop_state(ws)
@@ -666,7 +775,9 @@ def evaluate_review(
             loop_count=loop_count,
         )
 
-    return ReviewReport(
+    from tokensafe.review_contracts import new_decision_id
+
+    report = ReviewReport(
         allowed=True,
         tier=tier,
         mode=cfg["mode"],
@@ -679,7 +790,27 @@ def evaluate_review(
         critic_bundle=bundle if include_bundle else None,
         loop_count=loop_count,
         max_loops=max_loops,
+        policy_hash=str(cfg.get("policy_hash") or ""),
+        policy_source=str(cfg.get("policy_source") or ""),
+        stage=stage,
+        action=action,
+        decision_id=new_decision_id(),
+        evaluator="engine-graph",
+        rules_fired=list(assessment.escalated_by),
+        source=source,
     )
+    if record_telemetry and bool((cfg.get("audit") or {}).get("enabled", True)):
+        _persist_decision(
+            ws,
+            report,
+            cfg,
+            repo=repo,
+            pr_number=pr_number,
+            stage=stage,
+            action=action,
+            ci_evidence=ci_evidence,
+        )
+    return report
 
 
 def format_agent_loopback_message(report: ReviewReport) -> str:
