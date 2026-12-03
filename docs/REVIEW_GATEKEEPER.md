@@ -163,8 +163,11 @@ tokensafe review gitlab-post --project-id 42 --mr 7 --repo group/project
 ```
 
 - `POST /webhook/gitlab` compares `X-Gitlab-Token` in constant time, deduplicates
-  `X-Gitlab-Event-UUID`, and handles `merge_request` (open/reopen/update with a
-  new commit/approved/merge/close), `push` and `pipeline` events.
+  deliveries on `webhook-id`/`Idempotency-Key` (GitLab 19.0+/17.4+; the payload
+  hash on older releases) so a timed-out delivery runs once, and keeps
+  `X-Gitlab-Event-UUID` as a second, recursion-only layer. It handles
+  `merge_request` (open/reopen/update with a new commit/approved/merge/close),
+  `push` and `pipeline` events.
 - The policy is read from the merge request's target branch; CI evidence folds
   commit statuses; the verdict is a `tokensafe/review-gate` commit status, a
   sticky note and a tier label.

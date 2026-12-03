@@ -31,7 +31,7 @@ import urllib.parse
 import urllib.request
 from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from tokensafe.review_brief import STICKY_COMMENT_MARKER, render_markdown
 from tokensafe.review_gate import ReviewReport, evaluate_review
@@ -1038,19 +1038,31 @@ def _prune_deliveries(now: float) -> None:
         _DELIVERIES.popitem(last=False)
 
 
-def _remember_delivery(delivery_id: str) -> bool:
-    """Return False when this X-GitHub-Delivery id was already accepted."""
-    if not delivery_id:
+def _remember_deliveries(delivery_ids: Sequence[str]) -> bool:
+    """Return False when any id was already accepted, otherwise remember them all.
+
+    The whole set is checked and inserted under one lock: a partial insert would
+    make the retry that follows look like a duplicate while the first delivery
+    still has work to do.
+    """
+    ids = [item for item in delivery_ids if item]
+    if not ids:
         return True
     now = time.time()
     with _DELIVERY_LOCK:
         _prune_deliveries(now)
-        if delivery_id in _DELIVERIES:
+        if any(item in _DELIVERIES for item in ids):
             return False
-        _DELIVERIES[delivery_id] = now
+        for item in ids:
+            _DELIVERIES[item] = now
         while len(_DELIVERIES) > _DELIVERY_MAX_ENTRIES:
             _DELIVERIES.popitem(last=False)
     return True
+
+
+def _remember_delivery(delivery_id: str) -> bool:
+    """Return False when this X-GitHub-Delivery id was already accepted."""
+    return _remember_deliveries([delivery_id])
 
 
 def _run_webhook_worker(stop_event: threading.Event) -> None:

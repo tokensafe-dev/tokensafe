@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import http.client
+import json
 import os
 import subprocess
 import tempfile
+import threading
 import unittest
+from http.server import ThreadingHTTPServer
 from unittest.mock import patch
 
 from tokensafe import review_gitlab
@@ -359,6 +363,125 @@ class TestPlatformAdapters(unittest.TestCase):
             platform.enable_merge({"report": self._report()})
             merge.assert_called_once()
 
+
+
+class TestWebhookDeliveryDedupe(unittest.TestCase):
+    SECRET = "test-webhook-secret"
+
+    def setUp(self):
+        self.server = ThreadingHTTPServer(
+            ("127.0.0.1", 0), review_gitlab._make_gitlab_handler(self.SECRET)
+        )
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.dispatched: list = []
+        patcher = patch.object(review_gitlab, "dispatch_gitlab_event", side_effect=self._dispatch)
+        self.dispatch_patch = patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=5)
+
+    def _dispatch(self, event, payload, token=None):
+        self.dispatched.append((event, payload))
+        return {"ok": True}
+
+    def _post(self, body, headers):
+        conn = http.client.HTTPConnection("127.0.0.1", self.server.server_address[1], timeout=5)
+        try:
+            conn.request(
+                "POST",
+                "/webhook/gitlab",
+                body=json.dumps(body),
+                headers={"X-Gitlab-Token": self.SECRET, **headers},
+            )
+            response = conn.getresponse()
+            return response.status, json.loads(response.read() or b"{}")
+        finally:
+            conn.close()
+
+    def test_retry_with_same_webhook_id_is_processed_once(self):
+        body = {"object_kind": "merge_request", "object_attributes": {"iid": 11, "action": "open"}}
+        headers = {
+            "X-Gitlab-Event": "Merge Request Hook",
+            "webhook-id": "wh-retry-1",
+            "X-Gitlab-Event-UUID": "uuid-retry-1",
+        }
+        self.assertEqual(self._post(body, headers)[0], 200)
+        status, payload = self._post(body, headers)
+        self.assertEqual(status, 200)
+        self.assertTrue(payload.get("duplicate"))
+        self.assertEqual(len(self.dispatched), 1)
+
+    def test_idempotency_key_header_is_honored(self):
+        body = {"object_kind": "push", "before": "a" * 40, "after": "b" * 40}
+        headers = {"X-Gitlab-Event": "Push Hook", "Idempotency-Key": "ik-retry-1"}
+        self.assertEqual(self._post(body, headers)[0], 200)
+        _, payload = self._post(body, headers)
+        self.assertTrue(payload.get("duplicate"))
+        self.assertEqual(len(self.dispatched), 1)
+
+    def test_legacy_gitlab_without_idempotency_headers_uses_body_hash(self):
+        body = {"object_kind": "pipeline", "object_attributes": {"id": 501, "status": "success"}}
+        headers = {"X-Gitlab-Event": "Pipeline Hook"}
+        self.assertEqual(self._post(body, headers)[0], 200)
+        _, payload = self._post(body, headers)
+        self.assertTrue(payload.get("duplicate"))
+        self.assertEqual(len(self.dispatched), 1)
+
+    def test_recursive_delivery_sharing_event_uuid_is_dropped(self):
+        # Our own label write fires a second MR webhook: new delivery id, same
+        # event UUID. It must not re-enter the gate and loop.
+        first = {"object_kind": "merge_request", "object_attributes": {"iid": 12, "action": "open"}}
+        recursion = {
+            "object_kind": "merge_request",
+            "object_attributes": {"iid": 12, "action": "update"},
+            "labels": [{"title": "tokensafe:tier-0"}],
+        }
+        self.assertEqual(
+            self._post(
+                first,
+                {
+                    "X-Gitlab-Event": "Merge Request Hook",
+                    "webhook-id": "wh-recursion-a",
+                    "X-Gitlab-Event-UUID": "uuid-recursion",
+                },
+            )[0],
+            200,
+        )
+        _, payload = self._post(
+            recursion,
+            {
+                "X-Gitlab-Event": "Merge Request Hook",
+                "webhook-id": "wh-recursion-b",
+                "X-Gitlab-Event-UUID": "uuid-recursion",
+            },
+        )
+        self.assertTrue(payload.get("duplicate"))
+        self.assertEqual(len(self.dispatched), 1)
+
+    def test_distinct_events_are_both_processed(self):
+        headers = {"X-Gitlab-Event": "Merge Request Hook"}
+        self._post(
+            {"object_kind": "merge_request", "object_attributes": {"iid": 13}},
+            {**headers, "webhook-id": "wh-distinct-a", "X-Gitlab-Event-UUID": "uuid-distinct-a"},
+        )
+        _, payload = self._post(
+            {"object_kind": "merge_request", "object_attributes": {"iid": 14}},
+            {**headers, "webhook-id": "wh-distinct-b", "X-Gitlab-Event-UUID": "uuid-distinct-b"},
+        )
+        self.assertFalse(payload.get("duplicate", False))
+        self.assertEqual(len(self.dispatched), 2)
+
+    def test_wrong_token_is_rejected_before_dedupe(self):
+        status, _ = self._post(
+            {"object_kind": "merge_request"},
+            {"X-Gitlab-Token": "wrong", "X-Gitlab-Event": "Merge Request Hook"},
+        )
+        self.assertEqual(status, 401)
+        self.assertEqual(self.dispatched, [])
 
 
 if __name__ == "__main__":

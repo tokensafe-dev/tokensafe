@@ -14,6 +14,7 @@ Design constraints (deliberate):
 from __future__ import annotations
 
 import base64
+import hashlib
 import hmac
 import json
 import os
@@ -572,13 +573,33 @@ def dispatch_gitlab_event(event: str, payload: Dict[str, Any], token: Optional[s
     return {"ignored": True, "reason": f"unhandled GitLab event '{event}'"}
 
 
-def serve_gitlab_webhook(host: str = "127.0.0.1", port: int = 8081, secret: Optional[str] = None) -> None:
-    """Minimal webhook server; the secret comes from env, never from argv."""
-    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+def delivery_keys(headers: Any, raw: bytes) -> List[str]:
+    """Return the dedupe keys for one GitLab webhook delivery.
 
-    webhook_secret = (secret if secret is not None else os.environ.get("GITLAB_WEBHOOK_SECRET", "")).strip()
-    if not webhook_secret:
-        raise RuntimeError("GITLAB_WEBHOOK_SECRET must be set to serve the GitLab webhook")
+    ``webhook-id`` (19.0+) and its alias ``Idempotency-Key`` (17.4+) are the
+    retry-stable ids: they survive timeouts and "Resend Request", so a delivery
+    that GitLab replays after a slow response is processed once. Older GitLab
+    sends neither header, and a retry repeats the payload byte for byte, so the
+    body hash is the fallback.
+
+    ``X-Gitlab-Event-UUID`` is a second layer, not a retry id: it is shared by
+    webhooks caused by another webhook. It suppresses the events our own label
+    and status writes bounce back without swallowing a real retry.
+    """
+    lowered = {str(key).lower(): str(value) for key, value in headers.items()}
+    retry_id = (lowered.get("webhook-id") or lowered.get("idempotency-key") or "").strip()
+    if retry_id:
+        keys = ["gitlab:retry:" + retry_id]
+    else:
+        keys = ["gitlab:body:" + hashlib.sha256(raw).hexdigest()]
+    event_uuid = (lowered.get("x-gitlab-event-uuid") or "").strip()
+    if event_uuid:
+        keys.append("gitlab:uuid:" + event_uuid)
+    return keys
+
+
+def _make_gitlab_handler(webhook_secret: str) -> type:
+    from http.server import BaseHTTPRequestHandler
 
     class _Handler(BaseHTTPRequestHandler):
         server_version = "TokenSafeGitLab/1.0"
@@ -601,10 +622,9 @@ def serve_gitlab_webhook(host: str = "127.0.0.1", port: int = 8081, secret: Opti
             try:
                 payload = json.loads(raw.decode("utf-8") or "{}")
                 event = self.headers.get("X-Gitlab-Event", "")
-                from tokensafe.review_github_app import _remember_delivery
+                from tokensafe.review_github_app import _remember_deliveries
 
-                delivery = self.headers.get("X-Gitlab-Event-UUID", "")
-                if delivery and not _remember_delivery("gitlab:" + delivery):
+                if not _remember_deliveries(delivery_keys(self.headers, raw)):
                     body = json.dumps({"received": True, "duplicate": True}).encode("utf-8")
                     self.send_response(200)
                 else:
@@ -619,7 +639,18 @@ def serve_gitlab_webhook(host: str = "127.0.0.1", port: int = 8081, secret: Opti
             self.end_headers()
             self.wfile.write(body)
 
-    server = ThreadingHTTPServer((host, port), _Handler)
+    return _Handler
+
+
+def serve_gitlab_webhook(host: str = "127.0.0.1", port: int = 8081, secret: Optional[str] = None) -> None:
+    """Minimal webhook server; the secret comes from env, never from argv."""
+    from http.server import ThreadingHTTPServer
+
+    webhook_secret = (secret if secret is not None else os.environ.get("GITLAB_WEBHOOK_SECRET", "")).strip()
+    if not webhook_secret:
+        raise RuntimeError("GITLAB_WEBHOOK_SECRET must be set to serve the GitLab webhook")
+
+    server = ThreadingHTTPServer((host, port), _make_gitlab_handler(webhook_secret))
     try:
         server.serve_forever()
     finally:
