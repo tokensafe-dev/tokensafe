@@ -418,6 +418,10 @@ def set_stage(workspace: str, stage: str) -> Dict[str, Any]:
     rollout["stage"] = norm
     rollout["legacy_full_migrated"] = False
     cfg["rollout"] = rollout
+    if norm != "full":
+        # An explicit demotion must stay demoted: the 5.0/5.1 legacy flag would
+        # otherwise be re-migrated to `full` on the very next load.
+        cfg["auto_merge_tier0"] = False
     save_config(workspace, cfg)
     return load_config(workspace)
 

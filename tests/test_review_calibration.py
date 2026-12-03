@@ -296,6 +296,17 @@ class TestRolloutAndApproval(unittest.TestCase):
             )
             self.assertEqual(review_policy.load_config(tmp)["rollout"]["stage"], "report")
 
+    def test_explicit_demotion_clears_legacy_auto_merge(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _init(tmp, {".tokensafe/review.json": '{"mode": "enforce", "auto_merge_tier0": true}\n'})
+            self.assertEqual(review_policy.load_config(tmp)["rollout"]["stage"], "full")
+            cfg = review_policy.set_stage(tmp, "approval")
+            self.assertEqual(cfg["rollout"]["stage"], "approval")
+            self.assertFalse(cfg["auto_merge_tier0"])
+            reloaded = review_policy.load_config(tmp)
+            self.assertEqual(reloaded["rollout"]["stage"], "approval")
+            self.assertFalse(reloaded["rollout"]["legacy_full_migrated"])
+
     def test_approver_policy(self):
         allowed, source = review_owners.approver_allowed(
             approver="alice", author="bob", owners={"alice", "org/team"}
