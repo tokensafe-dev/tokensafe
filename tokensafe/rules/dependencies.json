@@ -1,0 +1,25 @@
+{
+  "pack": "dependencies",
+  "rules": [
+    {
+      "id": "deps.manifest_without_lock",
+      "tier": "tier_2",
+      "reason": "Dependency manifest changed without its lockfile",
+      "path_basenames": [
+        "package.json", "pyproject.toml", "go.mod", "gemfile", "composer.json",
+        "cargo.toml", "requirements.txt"
+      ],
+      "requires_no_path_basenames": [
+        "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "poetry.lock",
+        "go.sum", "gemfile.lock", "composer.lock", "cargo.lock"
+      ]
+    },
+    {
+      "id": "deps.range_widened",
+      "tier": "tier_1",
+      "reason": "Dependency version range widened",
+      "path_basenames": ["package.json", "pyproject.toml", "go.mod", "gemfile", "composer.json", "cargo.toml"],
+      "added_regex": "(\\^|~|>=|\\*\\\"|\\.x\\\")"
+    }
+  ]
+}

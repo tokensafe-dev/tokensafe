@@ -1,0 +1,20 @@
+{
+  "pack": "openapi",
+  "rules": [
+    {
+      "id": "api.contract_key_removed",
+      "tier": "tier_2",
+      "reason": "OpenAPI contract key removed (breaking for consumers)",
+      "path_contains": ["openapi", "swagger"],
+      "path_suffixes": [".yaml", ".yml", ".json"],
+      "removed_regex": "(?i)^\\s*(get|post|put|patch|delete|parameters|required|type|properties|responses):"
+    },
+    {
+      "id": "api.contract_changed",
+      "tier": "tier_1",
+      "reason": "OpenAPI document changed",
+      "path_contains": ["openapi", "swagger"],
+      "path_suffixes": [".yaml", ".yml", ".json"]
+    }
+  ]
+}

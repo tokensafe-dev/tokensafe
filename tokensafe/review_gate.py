@@ -29,6 +29,7 @@ from tokensafe.cloud_url import cloud_base_url
 from tokensafe.guard import TokenSafeGuard
 from tokensafe.license_manager import LicenseManager
 from tokensafe.oumv_brief import build_brief
+from tokensafe.review_contracts import decision_action
 from tokensafe.review_policy import (
     check_access,
     load_config,
@@ -112,6 +113,16 @@ class ReviewReport:
     loop_count: int = 0
     max_loops: int = 2
     access_error: str = ""
+    policy_hash: str = ""
+    policy_source: str = ""
+    stage: str = "report"
+    action: str = "none"
+    decision_id: str = ""
+    evaluator: str = "engine-graph"
+    rules_fired: List[str] = field(default_factory=list)
+    source: str = "cli"
+    routing: Dict[str, Any] = field(default_factory=dict)
+    rules: List[Dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self, include_bundle: bool = False) -> Dict[str, Any]:
         payload: Dict[str, Any] = {
@@ -126,6 +137,15 @@ class ReviewReport:
             "critic_status": self.critic_status,
             "loop_count": self.loop_count,
             "max_loops": self.max_loops,
+            "policy_hash": self.policy_hash,
+            "policy_source": self.policy_source,
+            "stage": self.stage,
+            "action": self.action,
+            "decision_id": self.decision_id,
+            "evaluator": self.evaluator,
+            "rules_fired": self.rules_fired,
+            "routing": self.routing,
+            "rules": self.rules,
         }
         if self.access_error:
             payload["access_error"] = self.access_error
@@ -490,6 +510,8 @@ def _apply_ci_evidence(
     status = str(ci_evidence.get("status") or "skipped").lower()
     if status not in ("passed", "failed", "pending", "skipped"):
         status = "skipped"
+    provider = str(ci_evidence.get("provider") or "github").strip().lower() or "github"
+    provider_label = "GitLab" if provider == "gitlab" else "GitHub"
     evidence.ci_checks = status
 
     if status == "failed":
@@ -498,20 +520,111 @@ def _apply_ci_evidence(
         return [
             ReviewFinding(
                 file="(CI)",
-                symbol="github-checks",
+                symbol=f"{provider}-checks",
                 line=1,
                 severity="blocker",
                 category="tests",
-                message=f"GitHub checks failed{detail}",
+                message=f"{provider_label} checks failed{detail}",
                 fix_hint="Make the required CI checks green before requesting review.",
             )
         ]
     if status == "passed" and evidence.tests_check == "skipped":
         evidence.tests_check = "passed"
-        evidence.tests_source = "github"
+        evidence.tests_source = provider
     elif status == "pending":
-        evidence.details.append("GitHub checks are still running; re-run the gate after CI completes.")
+        evidence.details.append(f"{provider_label} checks are still running; re-run the gate after CI completes.")
     return []
+
+
+def _resolve_sha(workspace: str, ref: str) -> str:
+    value = str(ref or "").strip()
+    if not value or value in ("WORKING", "STAGED", "INDEX"):
+        return ""
+    if re.fullmatch(r"[0-9a-fA-F]{7,40}", value):
+        return value
+    try:
+        proc = subprocess.run(
+            ["git", "-C", workspace, "rev-parse", "--verify", "--quiet", value],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        return (proc.stdout or "").strip() if proc.returncode == 0 else ""
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def _decision_signals(evidence: VerificationEvidence, ci_evidence: Optional[Dict[str, Any]]) -> List[str]:
+    signals = ["files", "graph"]
+    if evidence.tests_source == "local":
+        signals.append("tests")
+    if isinstance(ci_evidence, dict):
+        signals.append("ci")
+    return signals
+
+
+def _actor_type(source: str) -> str:
+    value = str(source or "").lower()
+    if value.startswith("hook_"):
+        return "hook"
+    if value.startswith("github_app"):
+        return "github_app"
+    if value in ("cli", "github_app_post", "mcp"):
+        return "cli"
+    return "system"
+
+
+def _persist_decision(
+    workspace: str,
+    report: ReviewReport,
+    cfg: Dict[str, Any],
+    *,
+    repo: Optional[str],
+    pr_number: Optional[int],
+    stage: str,
+    action: str,
+    ci_evidence: Optional[Dict[str, Any]],
+) -> None:
+    """Append the decision locally; never fail the review on a store error."""
+    try:
+        from tokensafe.review_contracts import decision_record
+        from tokensafe.review_store import ReviewStore
+
+        store = ReviewStore(
+            repo
+            or os.environ.get("TOKENSAFE_REVIEW_REPO")
+            or os.path.basename(os.path.abspath(workspace))
+            or "repo"
+        )
+        record = decision_record(
+            report=report,
+            repo=store.repo,
+            pr=pr_number,
+            base_sha=_resolve_sha(workspace, report.assessment.base_ref),
+            head_sha=_resolve_sha(workspace, report.assessment.head_ref),
+            action=action,
+            stage=stage,
+            evaluator="engine-graph",
+            signals=_decision_signals(report.evidence, ci_evidence),
+            actor_type=_actor_type(str(getattr(report, "source", "") or "")),
+            policy_source=str(cfg.get("policy_source") or ""),
+        )
+        if report.routing:
+            record["routing"] = report.routing
+        if report.rules:
+            record["rules"] = report.rules
+        chained = store.append_decision(record)
+        report.decision_id = str(chained.get("decision_id") or report.decision_id)
+        try:
+            from tokensafe.review_audit import enqueue_cloud, enqueue_sink
+
+            enqueue_cloud(store, chained, cfg)
+            enqueue_sink(store, chained, cfg)
+        except Exception:
+            pass
+    except Exception:
+        pass
 
 
 def evaluate_review(
@@ -530,6 +643,8 @@ def evaluate_review(
     for_push: bool = False,
     config_override: Optional[Dict[str, Any]] = None,
     ci_evidence: Optional[Dict[str, Any]] = None,
+    repo: Optional[str] = None,
+    author: str = "",
 ) -> ReviewReport:
     """Full Review Gatekeeper orchestration: access -> Risk Router -> Gate -> optional Critic."""
     ws = resolve_workspace(workspace)
@@ -568,6 +683,12 @@ def evaluate_review(
             findings=[],
             critic_status="skipped",
             access_error=str(access.get("reason") or ""),
+            policy_hash=str(cfg.get("policy_hash") or ""),
+            policy_source=str(cfg.get("policy_source") or ""),
+            stage=str((cfg.get("rollout") or {}).get("stage") or "report"),
+            action="none",
+            evaluator="engine-graph",
+            source=source,
         )
 
     assessment = assess_risk(
@@ -620,12 +741,39 @@ def evaluate_review(
         assessment.tier = "tier_2"
         assessment.escalated_by.append("deterministic_gate_failed")
 
-    auto_merge_eligible = bool(
-        tier == "tier_0"
-        and gate_passed
-        and cfg["mode"] == "enforce"
-        and cfg["auto_merge_tier0"]
-    )
+    rules_cfg = cfg.get("rules") or {}
+    rule_hits: List[Dict[str, Any]] = []
+    if rules_cfg.get("packs"):
+        try:
+            from tokensafe.review_router import collect_git_diff
+            from tokensafe.review_rules import escalate_tier, evaluate_rules
+
+            diff_text = raw_diff
+            if diff_text is None:
+                diff_text, _, _ = collect_git_diff(ws, base, head, staged=staged, for_push=for_push)
+            rule_hits = evaluate_rules(
+                [getattr(changed, "path", str(changed)) for changed in assessment.files],
+                diff_text,
+                packs=rules_cfg.get("packs"),
+                overrides=rules_cfg.get("overrides"),
+                critical_patterns=cfg.get("critical_paths"),
+            )
+            escalated = escalate_tier(tier, rule_hits)
+            if escalated != tier:
+                tier = escalated
+                assessment.tier = escalated
+            for hit in rule_hits:
+                rule_id = f"rule:{hit['id']}"
+                if rule_id not in assessment.escalated_by:
+                    assessment.escalated_by.append(rule_id)
+        except Exception:
+            rule_hits = []
+
+    rollout = cfg.get("rollout") or {}
+    stage = str(rollout.get("stage") or "report")
+    freeze = bool(rollout.get("freeze"))
+    action = decision_action(stage, cfg["mode"], tier, gate_passed, freeze)
+    auto_merge_eligible = action == "enable_auto_merge"
 
     # Update loop state for IDE agent loopback
     prev_state = load_loop_state(ws)
@@ -666,7 +814,26 @@ def evaluate_review(
             loop_count=loop_count,
         )
 
-    return ReviewReport(
+    from tokensafe.review_contracts import new_decision_id
+
+    routing: Dict[str, Any] = {}
+    routing_cfg = cfg.get("routing") or {}
+    if routing_cfg.get("enabled") and tier in ("tier_1", "tier_2") and assessment.files:
+        from tokensafe.review_owners import changed_ranges_from_diff, route_reviewers
+
+        changes = changed_ranges_from_diff(assessment.sliced_diff or "")
+        if not changes and raw_diff:
+            changes = changed_ranges_from_diff(raw_diff)
+        routing = route_reviewers(
+            ws,
+            [getattr(changed, "path", str(changed)) for changed in assessment.files],
+            changes=changes,
+            author=author,
+            max_reviewers=int(routing_cfg.get("max_reviewers") or 2),
+            exclude_bots=bool(routing_cfg.get("exclude_bots", True)),
+        )
+
+    report = ReviewReport(
         allowed=True,
         tier=tier,
         mode=cfg["mode"],
@@ -679,7 +846,29 @@ def evaluate_review(
         critic_bundle=bundle if include_bundle else None,
         loop_count=loop_count,
         max_loops=max_loops,
+        policy_hash=str(cfg.get("policy_hash") or ""),
+        policy_source=str(cfg.get("policy_source") or ""),
+        stage=stage,
+        action=action,
+        decision_id=new_decision_id(),
+        evaluator="engine-graph",
+        rules_fired=list(assessment.escalated_by),
+        source=source,
+        routing=routing,
+        rules=rule_hits,
     )
+    if record_telemetry and bool((cfg.get("audit") or {}).get("enabled", True)):
+        _persist_decision(
+            ws,
+            report,
+            cfg,
+            repo=repo,
+            pr_number=pr_number,
+            stage=stage,
+            action=action,
+            ci_evidence=ci_evidence,
+        )
+    return report
 
 
 def format_agent_loopback_message(report: ReviewReport) -> str:

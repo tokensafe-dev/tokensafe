@@ -12,11 +12,17 @@ editor and future consumers cannot drift apart.
 from __future__ import annotations
 
 import os
+import re
 from typing import Iterable
 
 DOC_EXTS = frozenset({".md", ".mdx", ".markdown", ".rst", ".txt", ".adoc"})
 ASSET_EXTS = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico"})
 DOC_BASENAMES = frozenset({"license", "notice", "authors", "changelog", "contributing", ".gitignore"})
+TEST_FILE_RE = re.compile(
+    r"(?:^|/)(?:__tests__|__mocks__|tests?|specs?|mocks?|fixtures?)(?:/|$)"
+    r"|(?:^|/)(?:test_[^/]+|[^/]+_test\.[^/]+|[^/]+_spec\.[^/]+|[^/]+\.(?:test|spec)\.[^/]+|conftest\.py)$",
+    re.IGNORECASE,
+)
 
 # Executable infrastructure: config-as-code that can run arbitrary commands or
 # change what a protected branch deploys. Always a hotspot, never "mechanical".
@@ -76,6 +82,11 @@ def is_doc_or_asset(rel: str) -> bool:
     if name in DOC_BASENAMES:
         return True
     return os.path.splitext(name)[1] in (DOC_EXTS | ASSET_EXTS)
+
+
+def is_test_like(rel: str) -> bool:
+    """Test/spec/fixture paths — mechanical only when they are not infra."""
+    return bool(TEST_FILE_RE.search(_norm(rel)))
 
 
 def is_infra_like(rel: str) -> bool:

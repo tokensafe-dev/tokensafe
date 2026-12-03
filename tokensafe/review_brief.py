@@ -86,7 +86,7 @@ def render_markdown(report: ReviewReport) -> str:
         f"| Secret Leak Scan | `{ev.secret_scan}` |",
         f"| Syntax Validation | `{ev.syntax_check}` |",
         f"| Tests / Runtime | `{ev.tests_check}` (source: `{ev.tests_source}`) |",
-        f"| GitHub Checks | `{ev.ci_checks}` |",
+        f"| CI Checks (GitHub/GitLab) | `{ev.ci_checks}` |",
         f"| Public Contracts Unchanged | `{'yes' if ev.contracts_unchanged else 'no (' + str(len(a.contract_changes)) + ' changed)'}` |",
     ])
 

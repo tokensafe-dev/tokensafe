@@ -350,6 +350,47 @@ def guard_pre_pr_command(command: str, agent: str, session_id: str = "", cwd: st
             }
         if not report.gate_passed:
             msg = format_agent_loopback_message(report)
+            try:
+                from tokensafe.review_waivers import active_waiver, security_blocked
+
+                waiver = None
+                if not security_blocked(report.findings):
+                    waiver = active_waiver(
+                        ws,
+                        diff_hash=report.assessment.diff_hash,
+                    )
+            except Exception:
+                waiver = None
+            if waiver:
+                try:
+                    from tokensafe.review_store import ReviewStore
+
+                    ReviewStore(
+                        os.environ.get("TOKENSAFE_REVIEW_REPO")
+                        or os.path.basename(os.path.abspath(ws))
+                        or "repo"
+                    ).record_pr_event(
+                        0,
+                        "waiver",
+                        {
+                            "waiver_id": waiver.get("id"),
+                            "reason": waiver.get("reason"),
+                            "actor": waiver.get("actor"),
+                            "diff_hash": report.assessment.diff_hash,
+                            "agent": agent,
+                        },
+                    )
+                except Exception:
+                    pass
+                return {
+                    "decision": "allow",
+                    "reason": (
+                        f"[TokenSafe Review Gate] waived (id={waiver.get('id')}) by "
+                        f"{waiver.get('actor') or 'operator'}: {waiver.get('reason')}. "
+                        f"Security blockers are never waived."
+                    ),
+                    "saved_tokens": 0,
+                }
             same_diff = prev_state.get("diff_hash") == report.assessment.diff_hash
             prior_loops = int(prev_state.get("loop_count") or 0) if same_diff else 0
             if prior_loops >= report.max_loops:

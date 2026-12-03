@@ -1,0 +1,11 @@
+{
+  "pack": "license",
+  "rules": [
+    {
+      "id": "license.terms_changed",
+      "tier": "tier_1",
+      "reason": "License file changed: legal terms need a human sign-off",
+      "path_basenames": ["license", "license.md", "license.txt", "copying", "notice"]
+    }
+  ]
+}

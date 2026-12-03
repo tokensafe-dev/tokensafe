@@ -53,6 +53,47 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "test_command": "",
     "test_timeout_seconds": 120,
     "check_ci": True,
+    "rollout": {
+        "stage": "report",
+        "probation_clean_tier0": 10,
+        "approval_requires_codeowner": True,
+        "freeze": False,
+        "freeze_reason": "",
+        "legacy_full_migrated": False,
+    },
+    "outcomes": {
+        "window_days": 7,
+        "hotfix_window_days": 14,
+        "incident_labels": ["incident", "sev1", "sev2", "security"],
+        "revert_patterns": ["^revert\\b", "this reverts commit"],
+    },
+    "roi": {"min_sample": 30, "baseline": "tier_1_2"},
+    "audit": {
+        "enabled": True,
+        "cloud": True,
+        "retention_days": 400,
+        "sink": {
+            "url": "",
+            "token_env": "TOKENSAFE_AUDIT_TOKEN",
+            "format": "jsonl",
+            "batch": 50,
+        },
+    },
+    "routing": {
+        "enabled": False,
+        "max_reviewers": 2,
+        "load_balance": True,
+        "exclude_bots": True,
+    },
+    "rules": {
+        "packs": ["migrations", "dependencies", "openapi", "network", "license"],
+        "overrides": {},
+    },
+    "fix": {"enabled": False, "allow_tier2": False},
+    "platforms": {
+        "github": {"enabled": True},
+        "gitlab": {"enabled": False, "base_url": "", "token_env": "GITLAB_TOKEN"},
+    },
     "semantic_critic": {
         "enabled": False,
         "max_bundle_tokens": 4000,
@@ -160,6 +201,8 @@ def _deep_merge_config(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[s
 
 def _normalize_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
     """Coerce an arbitrary config dict into the effective, safe shape."""
+    from tokensafe.review_contracts import STAGES, canonical_policy_hash
+
     cfg = _deep_merge_config(DEFAULT_CONFIG, cfg)
     repo_mode = _normalize_mode(cfg.get("mode"), "dry_run")
     env_mode = (os.environ.get("TOKENSAFE_REVIEW_MODE") or "").strip().lower().replace("-", "_")
@@ -186,6 +229,97 @@ def _normalize_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
     cfg["test_timeout_seconds"] = _coerce_int(cfg.get("test_timeout_seconds", 120), 120, 10)
     cfg["check_ci"] = bool(cfg.get("check_ci", True))
 
+    rollout = cfg.get("rollout") if isinstance(cfg.get("rollout"), dict) else {}
+    stage = str(rollout.get("stage") or "report").strip().lower()
+    if stage not in STAGES:
+        stage = "report"
+    legacy_full = bool(cfg.get("auto_merge_tier0")) and stage == "report"
+    if legacy_full:
+        # 5.0/5.1 teams that already enabled auto-merge keep the previous
+        # behaviour; the flag is surfaced so the UI can ask for a re-confirmation.
+        stage = "full"
+    env_freeze = (os.environ.get("TOKENSAFE_REVIEW_FREEZE") or "").strip().lower()
+    cfg["rollout"] = {
+        "stage": stage,
+        "probation_clean_tier0": _coerce_int(rollout.get("probation_clean_tier0", 10), 10, 0),
+        "approval_requires_codeowner": bool(rollout.get("approval_requires_codeowner", True)),
+        "freeze": bool(rollout.get("freeze", False)) or env_freeze in _TRUTHY,
+        "freeze_reason": str(rollout.get("freeze_reason") or "").strip(),
+        "legacy_full_migrated": bool(rollout.get("legacy_full_migrated", False)) or legacy_full,
+    }
+
+    outcomes = cfg.get("outcomes") if isinstance(cfg.get("outcomes"), dict) else {}
+    labels = outcomes.get("incident_labels")
+    patterns = outcomes.get("revert_patterns")
+    cfg["outcomes"] = {
+        "window_days": _coerce_int(outcomes.get("window_days", 7), 7, 1),
+        "hotfix_window_days": _coerce_int(outcomes.get("hotfix_window_days", 14), 14, 1),
+        "incident_labels": [str(x).strip().lower() for x in labels if str(x).strip()]
+        if isinstance(labels, list)
+        else list(DEFAULT_CONFIG["outcomes"]["incident_labels"]),
+        "revert_patterns": [str(x) for x in patterns if str(x).strip()]
+        if isinstance(patterns, list)
+        else list(DEFAULT_CONFIG["outcomes"]["revert_patterns"]),
+    }
+
+    roi = cfg.get("roi") if isinstance(cfg.get("roi"), dict) else {}
+    baseline = str(roi.get("baseline") or "tier_1_2").strip().lower()
+    cfg["roi"] = {
+        "min_sample": _coerce_int(roi.get("min_sample", 30), 30, 1),
+        "baseline": baseline if baseline in ("tier_1_2", "pre_enforce") else "tier_1_2",
+    }
+
+    audit = cfg.get("audit") if isinstance(cfg.get("audit"), dict) else {}
+    sink = audit.get("sink") if isinstance(audit.get("sink"), dict) else {}
+    fmt = str(sink.get("format") or "jsonl").strip().lower()
+    cfg["audit"] = {
+        "enabled": bool(audit.get("enabled", True)),
+        "cloud": bool(audit.get("cloud", True)),
+        "retention_days": _coerce_int(audit.get("retention_days", 400), 400, 1),
+        "sink": {
+            "url": str(sink.get("url") or "").strip(),
+            "token_env": str(sink.get("token_env") or "TOKENSAFE_AUDIT_TOKEN").strip(),
+            "format": fmt if fmt in ("jsonl", "cef") else "jsonl",
+            "batch": _coerce_int(sink.get("batch", 50), 50, 1),
+        },
+    }
+
+    routing = cfg.get("routing") if isinstance(cfg.get("routing"), dict) else {}
+    cfg["routing"] = {
+        "enabled": bool(routing.get("enabled", False)),
+        "max_reviewers": _coerce_int(routing.get("max_reviewers", 2), 2, 1),
+        "load_balance": bool(routing.get("load_balance", True)),
+        "exclude_bots": bool(routing.get("exclude_bots", True)),
+    }
+
+    rules = cfg.get("rules") if isinstance(cfg.get("rules"), dict) else {}
+    packs = rules.get("packs")
+    overrides = rules.get("overrides")
+    cfg["rules"] = {
+        "packs": [str(x).strip() for x in packs if str(x).strip()]
+        if isinstance(packs, list)
+        else list(DEFAULT_CONFIG["rules"]["packs"]),
+        "overrides": dict(overrides) if isinstance(overrides, dict) else {},
+    }
+
+    fix = cfg.get("fix") if isinstance(cfg.get("fix"), dict) else {}
+    cfg["fix"] = {
+        "enabled": bool(fix.get("enabled", False)),
+        "allow_tier2": bool(fix.get("allow_tier2", False)),
+    }
+
+    platforms = cfg.get("platforms") if isinstance(cfg.get("platforms"), dict) else {}
+    github = platforms.get("github") if isinstance(platforms.get("github"), dict) else {}
+    gitlab = platforms.get("gitlab") if isinstance(platforms.get("gitlab"), dict) else {}
+    cfg["platforms"] = {
+        "github": {"enabled": bool(github.get("enabled", True))},
+        "gitlab": {
+            "enabled": bool(gitlab.get("enabled", False)),
+            "base_url": str(gitlab.get("base_url") or "").strip().rstrip("/"),
+            "token_env": str(gitlab.get("token_env") or "GITLAB_TOKEN").strip(),
+        },
+    }
+
     critic = cfg.get("semantic_critic")
     if not isinstance(critic, dict):
         critic = copy.deepcopy(DEFAULT_CONFIG["semantic_critic"])
@@ -193,6 +327,7 @@ def _normalize_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
     critic["max_bundle_tokens"] = _coerce_int(critic.get("max_bundle_tokens", 4000), 4000, 500)
     critic["provider"] = str(critic.get("provider") or "cloud").strip().lower() or "cloud"
     cfg["semantic_critic"] = critic
+    cfg["policy_hash"] = canonical_policy_hash(cfg)
     return cfg
 
 
@@ -269,6 +404,33 @@ def set_mode(workspace: str, mode: str, auto_merge_tier0: Optional[bool] = None)
         cfg["auto_merge_tier0"] = bool(auto_merge_tier0)
     save_config(workspace, cfg)
     return cfg
+
+
+def set_stage(workspace: str, stage: str) -> Dict[str, Any]:
+    """Set the rollout stage: report | approval | full (explicit operator action)."""
+    from tokensafe.review_contracts import STAGES
+
+    norm = str(stage or "").strip().lower()
+    if norm not in STAGES:
+        raise ValueError(f"Invalid rollout stage '{stage}'. Expected one of {', '.join(STAGES)}.")
+    cfg = load_config(workspace)
+    rollout = dict(cfg.get("rollout") or {})
+    rollout["stage"] = norm
+    rollout["legacy_full_migrated"] = False
+    cfg["rollout"] = rollout
+    save_config(workspace, cfg)
+    return load_config(workspace)
+
+
+def set_freeze(workspace: str, frozen: bool, reason: str = "") -> Dict[str, Any]:
+    """Freeze/unfreeze auto-merge for a repo; checks and briefs keep running."""
+    cfg = load_config(workspace)
+    rollout = dict(cfg.get("rollout") or {})
+    rollout["freeze"] = bool(frozen)
+    rollout["freeze_reason"] = str(reason or "").strip() if frozen else ""
+    cfg["rollout"] = rollout
+    save_config(workspace, cfg)
+    return load_config(workspace)
 
 
 def load_loop_state(workspace: str) -> Dict[str, Any]:

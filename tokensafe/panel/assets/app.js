@@ -607,7 +607,7 @@ function projectCard(project) {
       <div class="runtimes" data-runtimes>${runtimePills(project, state.doctor[project.id])}</div>
       ${meta ? `<p class="project-meta" data-meta>${esc(meta)}</p>` : ""}
       ${(project.review && project.review.allowed && project.review.runs)
-        ? `<p class="project-meta" data-review-roi>Tier 0 ${project.review.tier0_pct}% · est. saved ${project.review.saved_hours}h · ${project.review.auto_merge_tier0 ? "auto-merge on" : "auto-merge off"}</p>`
+        ? `<p class="project-meta" data-review-roi>Tier 0 ${project.review.tier0_pct}% · est. saved ${project.review.saved_hours}h · ${project.review.auto_merge_tier0 ? "auto-merge on" : "auto-merge off"}${project.review.stats && project.review.stats.tier_0_merged ? ` · precision ${(project.review.stats.tier_0_precision * 100).toFixed(1)}% (N=${project.review.stats.tier_0_merged})` : ""}</p>`
         : ""}
       <div class="toggles">
         ${toggleHtml(project, "observe")}
@@ -618,7 +618,9 @@ function projectCard(project) {
         <button class="btn tiny quiet" data-action="review">Review</button>
         ${(project.review && project.review.allowed)
           ? `<button class="btn tiny quiet" data-action="review-mode" title="Toggle Review Gatekeeper dry_run/enforce">${project.review.mode === "enforce" ? "Gate: Enforce" : "Gate: Dry-Run"}</button>
-             <button class="btn tiny quiet" data-action="review-auto-merge" title="Toggle Tier 0 auto-merge (only applies in enforce mode)">Auto-merge: ${project.review.auto_merge_tier0 ? "On" : "Off"}</button>`
+             <button class="btn tiny quiet" data-action="review-stage" title="Cycle rollout stage: report → approval → full">Stage: ${esc((project.review.stage || "report").replace(/^./, (c) => c.toUpperCase()))}</button>
+             <button class="btn tiny quiet ${project.review.freeze ? "danger" : ""}" data-action="review-freeze" title="Freeze auto-merge (checks keep running)">${project.review.freeze ? "Frozen" : "Freeze"}</button>
+             <button class="btn tiny quiet" data-action="review-auto-merge" title="Toggle Tier 0 auto-merge (only applies in the full stage)">Auto-merge: ${project.review.auto_merge_tier0 ? "On" : "Off"}</button>`
           : ""}
         <button class="btn tiny quiet" data-action="doctor">Doctor</button>
         ${wired
@@ -678,6 +680,7 @@ function renderDrawer(payload) {
   const plan = payload.plan || {};
   const gateway = payload.gateway || {};
   const policy = payload.policy || {};
+  const review = payload.review || {};
   const project = payload.project || {};
   $("#drawer-title").textContent = project.name || "Project";
   $("#drawer-path").textContent = project.path || "";
@@ -762,6 +765,25 @@ function renderDrawer(payload) {
     </section>
 
     <section class="drawer-section">
+      <h4>Review Gatekeeper</h4>
+      ${review.allowed
+        ? `<div class="kv">
+        <div><dt>Stage</dt><dd>${esc(review.stage || "report")}</dd></div>
+        <div><dt>Auto-merge</dt><dd>${review.freeze ? "frozen" : (review.auto_merge_tier0 ? "enabled" : "off")}${review.freeze_reason ? ` — ${esc(review.freeze_reason)}` : ""}</dd></div>
+        <div><dt>Tier 0 precision</dt><dd>${review.stats && review.stats.tier_0_merged ? `${(review.stats.tier_0_precision * 100).toFixed(1)}% (N=${review.stats.tier_0_merged})` : "no merged data yet"}</dd></div>
+        <div><dt>False escalation</dt><dd>${review.stats && review.stats.tier_1_2_merged ? `${(review.stats.false_escalation_rate * 100).toFixed(1)}% of ${review.stats.tier_1_2_merged}` : "no data"}</dd></div>
+        <div><dt>ROI basis</dt><dd>${esc((review.stats && review.stats.roi && review.stats.roi.basis) || "estimated")} · ${esc(String((review.stats && review.stats.roi && review.stats.roi.minutes_saved_per_pr) || 0))} min/PR</dd></div>
+        <div><dt>Audit chain</dt><dd>${review.chain_ok ? "ok" : "BROKEN"} ${esc(review.chain_head || "")}</dd></div>
+        <div><dt>Waivers</dt><dd>${Number(review.waivers || 0)}</dd></div>
+      </div>
+      <div class="drawer-actions" style="margin-top:12px">
+        <button class="btn tiny quiet" data-drawer-action="review_stage_cycle">Cycle stage</button>
+        <button class="btn tiny ${review.freeze ? "danger" : "quiet"}" data-drawer-action="review_freeze_toggle">${review.freeze ? "Unfreeze" : "Freeze"}</button>
+      </div>`
+        : `<p class="note dim">Review Gatekeeper requires a Team or Enterprise license.</p>`}
+    </section>
+
+    <section class="drawer-section">
       <h4>Runtime</h4>
       <div class="kv">${runtimeRows}</div>
       <div class="drawer-actions" style="margin-top:12px">
@@ -819,6 +841,9 @@ function resultMessage(action, result) {
   if (action === "dev_stop") return "Dev server stopped.";
   if (action === "dev_prune") return `Removed ${(result.removed || []).length} stale descriptor(s).`;
   if (action === "review_mode_set") return `Review mode set to ${result.mode}.`;
+  if (action === "review_stage_cycle") return `Rollout stage: ${result.stage}.`;
+  if (action === "review_freeze_toggle") return result.freeze ? "Auto-merge frozen." : "Auto-merge unfrozen.";
+  if (action === "review_waive_revoke") return result.ok ? "Waiver revoked." : "Waiver not found.";
   return "Done.";
 }
 
@@ -1217,6 +1242,10 @@ function bindEvents() {
         mode: review.mode || "dry_run",
         auto_merge_tier0: !review.auto_merge_tier0,
       });
+    } else if (action === "review-stage") {
+      runAction(projectId, "review_stage_cycle");
+    } else if (action === "review-freeze") {
+      runAction(projectId, "review_freeze_toggle");
     } else if (action === "doctor") runCommand("oumv-doctor", project);
     else if (action === "inject") runAction(projectId, "inject_apply");
     else if (action === "revert") runAction(projectId, "inject_revert");

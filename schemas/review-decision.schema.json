@@ -1,0 +1,61 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://tokensafe.dev/schemas/review-decision.schema.json",
+  "title": "Review Gatekeeper decision (append-only)",
+  "description": "One risk decision. Written by the engine (evaluator=engine-graph) or the hosted GitHub App (evaluator=cloud-files); hash-chained with prev_hash/entry_hash.",
+  "type": "object",
+  "required": [
+    "schema_version", "decision_id", "ts", "repo", "pr", "tier", "score",
+    "stage", "action", "mode", "gate_passed", "policy_hash", "evaluator",
+    "signals", "rules_fired", "findings", "actor"
+  ],
+  "properties": {
+    "schema_version": {"const": 1},
+    "decision_id": {"type": "string", "minLength": 1},
+    "ts": {"type": "integer", "minimum": 0},
+    "repo": {"type": "string", "minLength": 1},
+    "pr": {"type": "integer", "minimum": 0},
+    "base_sha": {"type": "string"},
+    "head_sha": {"type": "string"},
+    "diff_hash": {"type": "string"},
+    "tier": {"enum": ["tier_0", "tier_1", "tier_2"]},
+    "score": {"type": "integer", "minimum": 0, "maximum": 100},
+    "stage": {"enum": ["report", "approval", "full"]},
+    "action": {"enum": ["none", "label", "request_approval", "enable_auto_merge", "enqueue"]},
+    "mode": {"enum": ["dry_run", "enforce"]},
+    "gate_passed": {"type": "boolean"},
+    "policy_hash": {"type": "string"},
+    "policy_source": {"type": "string"},
+    "evaluator": {"enum": ["engine-graph", "cloud-files"]},
+    "signals": {"type": "array", "items": {"enum": ["files", "graph", "ci", "tests"]}},
+    "rules_fired": {"type": "array", "items": {"type": "string"}},
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "severity": {"type": "string"},
+          "category": {"type": "string"},
+          "file": {"type": "string"},
+          "line": {"type": "integer"},
+          "symbol": {"type": "string"}
+        }
+      }
+    },
+    "critic_status": {"type": "string"},
+    "tests_check": {"type": "string"},
+    "ci_checks": {"type": "string"},
+    "actor": {
+      "type": "object",
+      "required": ["type"],
+      "properties": {
+        "type": {"enum": ["cli", "hook", "github_app", "cloud", "user", "system"]},
+        "id": {"type": "string"}
+      }
+    },
+    "merge_commit": {"type": "string"},
+    "outcome_id": {"type": "string"},
+    "prev_hash": {"type": "string"},
+    "entry_hash": {"type": "string"}
+  }
+}

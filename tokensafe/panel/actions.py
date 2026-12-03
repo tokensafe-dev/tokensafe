@@ -161,26 +161,55 @@ def _inject_facts(path: str) -> Dict[str, Any]:
 
 def _review_facts(path: str) -> Dict[str, Any]:
     try:
-        from tokensafe import review_policy
+        from tokensafe import review_outcomes, review_policy, review_store, review_waivers
         access = review_policy.check_access()
         cfg = review_policy.load_config(path)
         roi = review_policy.summarize_roi(path, limit=50)
         latest = roi.get("latest") or {}
+        stats = None
+        chain_ok = True
+        chain_head = ""
+        waivers = 0
+        try:
+            store = review_store.ReviewStore(
+                os.environ.get("TOKENSAFE_REVIEW_REPO") or os.path.basename(os.path.abspath(path))
+            )
+            stats = review_outcomes.compute_stats(
+                store.decisions(500),
+                store.outcomes(500),
+                min_sample=int((cfg.get("roi") or {}).get("min_sample") or 30),
+            )
+            chain_ok = not store.verify()
+            chain_head = store.chain_head()
+        except Exception:
+            stats = None
+        try:
+            waivers = len(review_waivers.load_waivers(path))
+        except Exception:
+            waivers = 0
         return {
             "allowed": bool(access.get("allowed")),
             "tier": str(access.get("tier") or "guest"),
             "mode": str(cfg.get("mode") or "dry_run"),
+            "stage": str((cfg.get("rollout") or {}).get("stage") or "report"),
+            "freeze": bool((cfg.get("rollout") or {}).get("freeze")),
+            "freeze_reason": str((cfg.get("rollout") or {}).get("freeze_reason") or ""),
             "auto_merge_tier0": bool(cfg.get("auto_merge_tier0", False)),
             "critic_enabled": bool((cfg.get("semantic_critic") or {}).get("enabled", False)),
             "test_command": str(cfg.get("test_command") or ""),
+            "policy_hash": str(cfg.get("policy_hash") or ""),
             "runs": int(roi.get("total_runs") or 0),
             "tier0_pct": float(roi.get("tier0_pct") or 0.0),
             "saved_hours": float(roi.get("estimated_hours_saved") or 0.0),
             "latest_tier": str(latest.get("tier") or ""),
+            "stats": stats,
+            "chain_ok": chain_ok,
+            "chain_head": chain_head,
+            "waivers": waivers,
             "roi": roi,
         }
     except Exception:
-        return {"allowed": False, "tier": "guest", "mode": "dry_run", "auto_merge_tier0": False, "roi": {}}
+        return {"allowed": False, "tier": "guest", "mode": "dry_run", "stage": "report", "auto_merge_tier0": False, "roi": {}}
 
 def project_facts(path: str) -> Dict[str, Any]:
     """Cheap card facts: no handshakes, no subprocesses."""
@@ -420,4 +449,26 @@ def run(path: str, action: str, params: Optional[Dict[str, Any]] = None) -> Dict
         cfg = review_policy.set_mode(path, mode, auto_merge_tier0=auto_m)
         invalidate(path)
         return {"ok": True, "mode": cfg["mode"], "auto_merge_tier0": cfg["auto_merge_tier0"]}
+    if action in ("review_stage_cycle", "review_freeze_toggle", "review_waive_revoke"):
+        from tokensafe import review_contracts, review_policy, review_waivers
+        access = review_policy.check_access()
+        if not access.get("allowed"):
+            raise ValueError(str(access.get("reason") or "Team or Enterprise license required."))
+        cfg = review_policy.load_config(path)
+        if action == "review_stage_cycle":
+            order = list(review_contracts.STAGES)
+            current = str((cfg.get("rollout") or {}).get("stage") or "report")
+            idx = order.index(current) if current in order else 0
+            cfg = review_policy.set_stage(path, order[min(idx + 1, len(order) - 1)])
+            invalidate(path)
+            return {"ok": True, "stage": cfg["rollout"]["stage"]}
+        if action == "review_freeze_toggle":
+            frozen = not bool((cfg.get("rollout") or {}).get("freeze"))
+            cfg = review_policy.set_freeze(path, frozen, str(params.get("reason") or ""))
+            invalidate(path)
+            return {"ok": True, "freeze": cfg["rollout"]["freeze"], "reason": cfg["rollout"]["freeze_reason"]}
+        waiver_id = str(params.get("id") or "")
+        ok = review_waivers.revoke_waiver(path, waiver_id) if waiver_id else False
+        invalidate(path)
+        return {"ok": ok, "id": waiver_id}
     raise ValueError(f"unknown action: {action}")

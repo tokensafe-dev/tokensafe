@@ -1,0 +1,19 @@
+{
+  "pack": "migrations",
+  "rules": [
+    {
+      "id": "schema.migration_ddl",
+      "tier": "tier_2",
+      "reason": "DDL migration change: schema rollback is the expensive failure mode",
+      "path_suffixes": [".sql"],
+      "added_regex": "(?i)\\b(create|alter|drop)\\s+(table|index|column|type|extension)\\b"
+    },
+    {
+      "id": "schema.migration_file",
+      "tier": "tier_1",
+      "reason": "Migration file touched",
+      "path_contains": ["migrations/", "migrate/"],
+      "path_suffixes": [".sql", ".py", ".ts", ".js", ".go", ".rb"]
+    }
+  ]
+}
