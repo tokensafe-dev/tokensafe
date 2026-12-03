@@ -1126,7 +1126,8 @@ TOOLS = [{'name': 'smart_read_file',
                                              'items': {'type': 'object'}}}}},
  {'name': 'apply_edits',
   'annotations': {'readOnlyHint': False, 'destructiveHint': False},
-  'description': 'Multi-hunk editor (up to 50 files) with optional inline verify: the edit and its verdict '
+  'description': 'Multi-hunk editor (up to 50 files) with optional inline verify. PREFER target/replacement '
+                 'as arrays of lines for any multi-line text (JSON-safe; never embed raw newlines). The edit and its verdict '
                  'come back in one call. Shape: edits=[{path, hunks:[{target, replacement}]}]; a '
                  'top-level path fills edits that omit one (single-file shorthand). target/replacement '
                  'take a string or an array of lines; in a single string escape every newline as \\n and '
@@ -2331,6 +2332,28 @@ def _resolve_dep_mode(args: dict) -> Tuple[bool, str]:
     if raw_mode in ("signature", "full"):
         return True, raw_mode
     return True, "signature"
+
+
+def _graph_for_read(path: str) -> Tuple[Any, str]:
+    """Graph used by a read: the project graph only when it is already warm.
+
+    A cold crawl of a vendor/monorepo root can exceed the host's tool deadline,
+    while a symbol read only needs the target file's declarations. A warm graph
+    keeps cross-file dependency signatures; a cold one gets a one-file graph
+    (one parse, no directory walk).
+    """
+    abs_path = os.path.abspath(path)
+    try:
+        root = GraphEngine.find_project_root(abs_path)
+        if GraphEngine.is_warm(root):
+            return GraphEngine.for_file(path)
+        # A small project (fixture repo, script dir) is cheap to crawl and keeps
+        # cross-file symbols; a vendor/monorepo root is not.
+        if GraphEngine._crawl_is_bounded(root, max_files=200, max_sec=0.25):
+            return GraphEngine.for_file(path)
+    except Exception:
+        pass
+    return GraphEngine.for_file_local(abs_path), os.path.basename(abs_path)
 
 
 def _endpoint_symbol_index(graph: Any) -> Dict[str, List[Tuple[str, str, int, int]]]:
@@ -3747,7 +3770,7 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
             try:
                 with open(path, "r", encoding="utf-8", errors="replace") as _sf:
                     raw_for_scope = _sf.read()
-                graph_for_scope, rel_for_scope = GraphEngine.for_file(path)
+                graph_for_scope, rel_for_scope = _graph_for_read(path)
                 scope_plan = _symbol_scope(graph_for_scope, rel_for_scope, symbol, raw_for_scope)
             except Exception:
                 scope_plan = None
@@ -3790,7 +3813,7 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                 return {"content": [{"type": "text", "text": (prefetch_block or "") + header + team_skel}]}
 
             try:
-                graph, rel_path = GraphEngine.for_file(path)
+                graph, rel_path = _graph_for_read(path)
                 graph_skel = graph.graph_guided_skeletonize(
                     path,
                     target_symbol=symbol,
@@ -3934,7 +3957,7 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
 
             if inc_deps and keep:
                 try:
-                    graph, rel = GraphEngine.for_file(p)
+                    graph, rel = _graph_for_read(p)
                     if graph and rel:
                         with graph.snapshot():
                             for sym in keep:
@@ -5755,7 +5778,7 @@ def _focus_source_block(text: str, tool_args: Optional[Dict[str, Any]]) -> Optio
         return None
     try:
         from tokensafe.graph_engine import GraphEngine
-        graph, rel_path = GraphEngine.for_file(path)
+        graph, rel_path = _graph_for_read(path)
         candidates = [
             sym for sym in graph.symbols.values()
             if getattr(sym, "file_path", None) == rel_path

@@ -3531,7 +3531,7 @@ class GraphEngine:
         return any(os.path.exists(os.path.join(root, m)) for m in _PROJECT_MARKERS)
 
     @classmethod
-    def _crawl_is_bounded(cls, root: str) -> bool:
+    def _crawl_is_bounded(cls, root: str, max_files: Optional[int] = None, max_sec: Optional[float] = None) -> bool:
         """Whether a marker-less directory is small enough to crawl as a project.
 
         Counts indexable files the way `_plan_scan` would walk them and stops at
@@ -3541,7 +3541,9 @@ class GraphEngine:
         """
         if _is_unbounded_root(root):
             return False
-        deadline = time.monotonic() + cls._LONE_DIR_MAX_SEC
+        file_cap = cls._LONE_DIR_MAX_FILES if max_files is None else max_files
+        sec_cap = cls._LONE_DIR_MAX_SEC if max_sec is None else max_sec
+        deadline = time.monotonic() + sec_cap
         count = 0
         for _dirpath, dirnames, filenames in os.walk(root):
             dirnames[:] = [
@@ -3551,7 +3553,7 @@ class GraphEngine:
             for filename in filenames:
                 if os.path.splitext(filename)[1].lower() in SUPPORTED_EXTS:
                     count += 1
-                    if count > cls._LONE_DIR_MAX_FILES:
+                    if count > file_cap:
                         return False
             if time.monotonic() > deadline:
                 return False
@@ -3569,6 +3571,15 @@ class GraphEngine:
                     cls._single_file_instances.pop(next(iter(cls._single_file_instances)))
         graph.scan()  # one stat + at most one parse
         return graph
+
+    @classmethod
+    def for_file_local(cls, file_path: str) -> CodeGraph:
+        """A graph of just this file — no directory crawl, no project scan.
+
+        Reads only need the target file's declarations; the owning project graph
+        can cost a cold vendor/monorepo crawl (longer than a host tool deadline).
+        """
+        return cls._single_file_graph(os.path.abspath(file_path))
 
     @classmethod
     def for_file(cls, file_path: str) -> Tuple[CodeGraph, str]:
