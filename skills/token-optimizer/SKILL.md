@@ -12,7 +12,7 @@ description: >-
 
 TokenSafe is the zero-loss token economy, context governor, security engine, and runtime verification layer for autonomous AI coding agents.
 It replaces brute-force terminal crawls (`grep`, `find`, `cat`) with deterministic AST symbol extraction,
-folds multi-turn conversation history, guards against secret leaks, and standardizes live runtime interaction via the **Universal OUMV Protocol (UARP)**.
+folds multi-turn conversation history, guards against secret leaks, and standardizes live runtime interaction via the **Universal OUMV Protocol**.
 
 ---
 
@@ -69,7 +69,7 @@ folds multi-turn conversation history, guards against secret leaks, and standard
 
 ---
 
-## Core MCP Tools (`tokensafe` — 7 Consolidated Tools)
+## Core MCP Tools (`tokensafe` — 8 Consolidated Tools)
 
 - [`references/mcp-tools.md`](references/mcp-tools.md) — Core MCP Tools table + JSON workflow examples
 - [`references/guard-checks.md`](references/guard-checks.md) — Security & Hygiene Guard check matrix
@@ -93,7 +93,7 @@ For long-running autonomous sessions, TokenSafe actively manages context bloat:
 1. **Multi-Turn History Compaction & Post-Compaction Orientation Digest**:
    - At conversation turn >= 3, automatically compiles past turns into a lean **Consolidated State Ledger** paired with a deterministic 3-line **Post-Compaction Orientation Digest** (`1. Active Goal: ...`, `2. Last State: ...`, `3. Next Focus: ...`).
    - Preserves active file paths, modified symbols, and pending tasks while discarding transient tool output noise and preventing post-compaction amnesia.
-   - **Manual trigger**: call `tokensafe:compact_conversation` with the session's `transcript_path` any time you need to shed context between subtasks — it returns the ledger JSON, orientation digest, and exact token counts.
+   - **Manual trigger**: call `tokensafe:session_context(action="compact", transcript_path=...)` with the session's `transcript_path` any time you need to shed context between subtasks — it returns the ledger JSON, orientation digest, and exact token counts.
 2. **Subagent Deduplication Firewall**:
    - Caches file reads across subagents and sessions using SHA-256 content hashes. Interactive MCP clients receive self-healing pointer hits on unchanged repeat reads inside the same session; fresh subagents or post-compaction callers recover automatically with `force_full=true`.
 3. **Loop Guard**:
@@ -116,7 +116,7 @@ TokenSafe actively maximizes provider KV-cache hit rates alongside token compres
 
 ## Universal OUMV Protocol (Runtime Introspection & Verification)
 
-TokenSafe integrates the **Universal Agent-Runtime Protocol (UARP / OUMV)** to inspect, reason about, edit, and verify Frontend (`tokensafe-ui`, React 18/19 + Vite, Vue 3) and Backend (`Go` Gin/Chi/net-http, `FastAPI`) services without heavy headless browsers or unconstrained shell curls.
+TokenSafe integrates the **OUMV protocol** to inspect, reason about, edit, and verify Frontend (React/Vue/Solid/Angular + Vite via `tokensafe-ui`) and Backend (`Go` Gin/Chi/net-http, `FastAPI`/Starlette/Flask/Django, Express/Fastify/Next.js, Elysia on Bun, Spring Boot, Laravel/Symfony, ASP.NET Core) services without heavy headless browsers or unconstrained shell curls.
 
 ### OUMV-First Policy, Zero-Footprint & Mixed Monorepos
 - **Mandatory When Supported (Even Without Dev/Build Running)**: If the workspace contains a supported profile (`frontend/react`, `frontend/vue`, `frontend/solid`, `frontend/angular`, `backend/go`, `backend/fastapi`, `backend/node` (Express/Fastify/Next.js), `backend/elysia`, `backend/aspnetcore`), prefer `tokensafe:oumv` (`status` -> `observe` L0/L1/L2 -> `understand` impact -> `mutate` -> `verify`) BEFORE brute-force reading components or running `curl`/browsers. Static OUMV works offline even when the agent only reads and edits files.
@@ -195,7 +195,7 @@ export const UserCard = defineComponent({
 ```
 
 ### 2. Backend: `tokensafe-python` (FastAPI)
-`tokensafe-python` instruments FastAPI services with UARP JSON-RPC 2.0 (`/__oumv/rpc`) and SQLAlchemy transactional sandboxes.
+`tokensafe-python` instruments FastAPI services with OUMV JSON-RPC 2.0 (`/__oumv/rpc`) and SQLAlchemy transactional sandboxes.
 
 ```python
 from fastapi import FastAPI
@@ -212,7 +212,7 @@ class TaskCreate(BaseModel):
 def create_task(task: TaskCreate):
     return {"id": 1, **task.model_dump()}
 
-# 1-line UARP mounting: registers /__oumv/rpc, /__oumv/health, and writes .tokensafe/runtime.json
+# 1-line OUMV mounting: registers /__oumv/rpc, /__oumv/health, and writes .tokensafe/runtime.json
 mount_tokensafe(app, port=8000)
 ```
 
