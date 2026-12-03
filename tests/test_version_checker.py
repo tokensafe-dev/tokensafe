@@ -277,9 +277,11 @@ class TestVersionChecker(unittest.TestCase):
         from tokensafe.version_checker import CACHE_FILE
         # A fresh data dir really means no cache: an earlier test in this class
         # can leave a fresh matching cache behind, and cache_only is then
-        # correct to answer from it.
-        if os.path.exists(CACHE_FILE):
-            os.remove(CACHE_FILE)
+        # correct to answer from it. Remove the path the class actually reads
+        # (it honours TOKENSAFE_DATA_DIR, so the module constant can differ).
+        for stale in {CACHE_FILE, VersionChecker.get_cache_path()}:
+            if os.path.exists(stale):
+                os.remove(stale)
         with patch("urllib.request.urlopen", side_effect=AssertionError("network touched in cache_only mode")):
             res = VersionChecker.check_version(current_version="2.4.2", cache_only=True)
         self.assertEqual(res["client_version"], "2.4.2")
