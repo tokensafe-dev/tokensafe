@@ -30,6 +30,9 @@ _FACTS_COND = threading.Condition()
 _FACTS_TTL = 600.0
 _FACTS_BUDGET = 2.5
 
+# One-shot background seed of the version cache (see overview()).
+_VERSION_SEED_STARTED = False
+
 
 def _cached(key: str, ttl: float, build: Callable[[], Any]) -> Any:
     now = time.time()
@@ -131,13 +134,17 @@ def versions() -> Dict[str, Any]:
     cache = _safe(VersionChecker.load_cache, None) or {}
     update: Dict[str, Any] = {"state": "unknown"}
     if cache:
+        raw_state = str(cache.get("state") or "")
+        state = raw_state if raw_state in ("offline", "error") else (
+            "available" if cache.get("update_available") else "current")
         update = {
-            "state": "available" if cache.get("update_available") else "current",
+            "state": state,
             "client_version": cache.get("client_version"),
             "latest_version": cache.get("latest_version"),
             "message": cache.get("message"),
             "checked_at": cache.get("checked_at"),
             "update_command": cache.get("update_command"),
+            "source": cache.get("source"),
         }
     return {
         "tokensafe": CURRENT_VERSION,
@@ -257,14 +264,26 @@ def overview() -> Dict[str, Any]:
     """One poll-sized payload: versions, stats, quality, license, health."""
 
     def build() -> Dict[str, Any]:
+        global _VERSION_SEED_STARTED
         from tokensafe.metrics import MetricsTracker
+        from tokensafe.version_checker import VersionChecker
 
         tracker = MetricsTracker()
+        # Seed the version cache in the background so a fresh data dir never
+        # shows "unknown" forever: a cache_only read writes the offline-fallback
+        # payload without any network traffic at boot.
+        if not _VERSION_SEED_STARTED:
+            _VERSION_SEED_STARTED = True
+            threading.Thread(
+                target=lambda: _safe(
+                    lambda: VersionChecker.check_version(cache_only=True), {}),
+                daemon=True,
+            ).start()
         stats = _safe(lambda: _stats(tracker), {"measured": 0, "estimated": 0, "legacy": 0})
         quality = _cached("quality", 45.0, lambda: _safe(lambda: _quality(tracker), {}))
         return {
             "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
-            "versions": _cached("versions", 30.0, versions),
+            "versions": _cached("versions", 30.0, lambda: _safe(versions, {})),
             "stats": stats,
             "quality": quality,
             "license": _cached("license", 30.0, lambda: _safe(lambda: _license(tracker), {})),
@@ -272,6 +291,88 @@ def overview() -> Dict[str, Any]:
         }
 
     return _cached("overview", 1.5, build)
+
+
+def config_snapshot() -> Dict[str, Any]:
+    """data/config.json keys the engine reads, plus which env vars would win."""
+    from tokensafe.paths import resolve_data_dir
+
+    import json as _json
+
+    raw: Dict[str, Any] = {}
+    try:
+        with open(os.path.join(resolve_data_dir(), "config.json"), "r", encoding="utf-8") as handle:
+            loaded = _json.load(handle)
+        if isinstance(loaded, dict):
+            raw = loaded
+    except Exception:
+        raw = {}
+
+    mcp_block = raw.get("mcp_enforcement")
+    if isinstance(mcp_block, str):
+        mode = mcp_block.strip()
+    elif isinstance(mcp_block, dict):
+        mode = str(mcp_block.get("mode") or "").strip()
+    else:
+        mode = ""
+
+    cloud = raw.get("cloud_distill")
+
+    def _bool(value: Any) -> bool:
+        if isinstance(value, bool):
+            return value
+        return str(value or "").strip().lower() not in ("0", "false", "no", "off", "")
+
+    overrides = []
+    for var, key in (
+        ("TOKENSAFE_MCP_ENFORCEMENT", "mcp_enforcement"),
+        ("TOKENSAFE_VERIFY_DEFAULT", "verify_default"),
+        ("TOKENSAFE_CLOUD_DISTILL", "cloud_distill"),
+        ("TOKENSAFE_MCP_PROFILE", ""),
+        ("TOKENSAFE_DATA_DIR", ""),
+    ):
+        value = os.environ.get(var, "")
+        overrides.append({"var": var, "key": key, "value": value, "wins": bool(value)})
+    return {
+        "config": {
+            "mcp_enforcement": mode,
+            "cloud_distill": True if cloud is None else _bool(cloud),
+            "verify_default": str(raw.get("verify_default") or "").strip(),
+        },
+        "env_overrides": overrides,
+    }
+
+
+def write_config(updates: Dict[str, Any]) -> Dict[str, Any]:
+    """Atomic read-modify-write of the panel-editable data/config.json keys."""
+    from tokensafe.paths import resolve_data_dir
+
+    import json as _json
+
+    allowed = ("mcp_enforcement", "cloud_distill", "verify_default")
+    data_dir = resolve_data_dir()
+    path = os.path.join(data_dir, "config.json")
+    raw: Dict[str, Any] = {}
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            loaded = _json.load(handle)
+        if isinstance(loaded, dict):
+            raw = loaded
+    except Exception:
+        raw = {}
+    for key in allowed:
+        if key not in updates:
+            continue
+        if updates[key] is None:
+            raw.pop(key, None)
+        else:
+            raw[key] = updates[key]
+    os.makedirs(data_dir, exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as handle:
+        _json.dump(raw, handle, indent=1)
+    os.replace(tmp, path)
+    return config_snapshot()
 
 
 def _team_local_metrics() -> list:

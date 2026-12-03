@@ -105,6 +105,17 @@ def enforcement_mode() -> str:
     return mode if mode in _MODES else MODE_ADVISE
 
 
+def _as_bool(value: Any, default: bool = False) -> bool:
+    """Config JSON may carry 'false'/'0' strings; bool('false') is True."""
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    return str(value).strip().lower() not in ("0", "false", "no", "off", "disabled", "none", "")
+
+
 def _options() -> Dict[str, Any]:
     block = _config_block()
     return {
@@ -113,9 +124,9 @@ def _options() -> Dict[str, Any]:
         "max_denials_before_degrade": int(
             block.get("max_denials_before_degrade") or DEFAULT_MAX_DENIALS
         ),
-        "deny_native_search": bool(block.get("deny_native_search", True)),
-        "deny_shell_read": bool(block.get("deny_shell_read", True)),
-        "deny_multi_file_edit": bool(block.get("deny_multi_file_edit", True)),
+        "deny_native_search": _as_bool(block.get("deny_native_search"), True),
+        "deny_shell_read": _as_bool(block.get("deny_shell_read"), True),
+        "deny_multi_file_edit": _as_bool(block.get("deny_multi_file_edit"), True),
     }
 
 
@@ -275,6 +286,21 @@ def _count(tracker: Optional[Any], session_id: str, event_type: str) -> int:
         return 0
 
 
+def _count_denials(tracker: Optional[Any], session_id: str) -> int:
+    """Strict denials only: advise/degraded bypasses must not fuel the degrade
+    ladder when a session switches from advise to deny mode."""
+    tr = _tracker(tracker)
+    if tr is None:
+        return 0
+    try:
+        counter = getattr(tr, "count_events_by_action", None)
+        if callable(counter):
+            return int(counter(session_id, _EVENT_BYPASS, "deny") or 0)
+    except Exception:
+        pass
+    return _count(tr, session_id, _EVENT_BYPASS)
+
+
 def _should_degrade(tracker: Optional[Any], session_id: str, kind: str,
                     denials: int, workspace: str = "") -> bool:
     """Strict mode must not brick a session whose MCP server never answered.
@@ -369,7 +395,7 @@ def _deny_or_advise(tracker: Optional[Any], session_id: str, kind: str,
     if mode == MODE_ADVISE:
         _record_bypass(tracker, session_id, kind, "advise", facts, tool)
         return _allow()
-    denials = _count(tracker, session_id, _EVENT_BYPASS)
+    denials = _count_denials(tracker, session_id)
     if _should_degrade(tracker, session_id, kind, denials, workspace):
         _record_bypass(tracker, session_id, kind, "degraded", facts, tool)
         return _allow()
@@ -521,7 +547,12 @@ def audit_session(tracker: Optional[Any], session_id: str, workspace: str = "") 
             return None
         mcp_used = _count(tr, session_id, _EVENT_MCP_USED)
         first_ts = session_start_epoch(session_id, tr)
-        if mcp_used > 0 or mcp_alive_since(first_ts, workspace):
+        if mcp_used > 0:
+            return None
+        # first_ts == 0 means no SessionStart marker and no event timestamp:
+        # mcp_alive_since(0) compares marker mtime >= 0 and always passes, so
+        # skip the liveness check entirely instead of suppressing the audit.
+        if first_ts > 0 and mcp_alive_since(first_ts, workspace):
             return None
         details = {"bypasses": bypasses, "mcp_calls": 0, "mode": enforcement_mode()}
         tr.record_event(

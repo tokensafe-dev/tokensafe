@@ -209,7 +209,35 @@ class TestVersionChecker(unittest.TestCase):
         self.assertEqual(res["client_version"], "2.4.2")
         self.assertFalse(res["update_available"])
 
-    def test_offline_fallback_ignores_mismatched_version_cache(self):
+    def test_offline_fallback_marks_failure_and_preserves_verdict(self):
+        """A failed recheck must never masquerade as 'up to date': the fallback
+        payload records the failure state and keeps the previous cache's update
+        verdict instead of overwriting it with False (the overwrite hid real
+        updates for up to 24h after an outage)."""
+        from unittest.mock import patch
+        VersionChecker.save_cache({
+            "checked_at": int(time.time()) - 90000,
+            "client_version": "2.4.2",
+            "latest_version": "2.4.3",
+            "update_available": True,
+            "force_update": False,
+        })
+        with patch("urllib.request.urlopen", side_effect=OSError("offline")):
+            res = VersionChecker.check_version(current_version="2.4.2", license_key="TS2.dummy")
+        self.assertEqual(res["client_version"], "2.4.2")
+        self.assertTrue(res["update_available"])
+        self.assertEqual(res["state"], "offline")
+        self.assertEqual(res["source"], "offline")
+        self.assertEqual(res["latest_version"], "2.4.3")
+        # The failure state is persisted, not a fresh "up to date" answer.
+        saved = VersionChecker.load_cache() or {}
+        self.assertEqual(saved["state"], "offline")
+        self.assertTrue(saved["update_available"])
+        self.assertEqual(saved["latest_version"], "2.4.3")
+
+    def test_offline_fallback_marks_mismatched_version_cache_failed(self):
+        """Even a stale cache from another client version must not silently
+        flip update_available to False when the check fails."""
         from unittest.mock import patch
         VersionChecker.save_cache({
             "checked_at": int(time.time()),
@@ -221,7 +249,52 @@ class TestVersionChecker(unittest.TestCase):
         with patch("urllib.request.urlopen", side_effect=OSError("offline")):
             res = VersionChecker.check_version(current_version="2.4.2", license_key="TS2.dummy")
         self.assertEqual(res["client_version"], "2.4.2")
+        self.assertEqual(res["state"], "offline")
+        self.assertEqual(res["source"], "offline")
+        self.assertTrue(res["update_available"])
+
+    def test_network_success_records_source_and_state(self):
+        """Successful network answers carry provenance for the panel."""
+        from unittest.mock import patch, MagicMock
+        mock_resp = MagicMock()
+        mock_resp.status = 200
+        mock_resp.read.return_value = json.dumps({
+            "ok": True,
+            "latest_version": "2.4.3",
+            "update_available": True,
+        }).encode("utf-8")
+        mock_resp.__enter__.return_value = mock_resp
+        with patch("urllib.request.urlopen", return_value=mock_resp):
+            res = VersionChecker.check_version(current_version="2.4.2", license_key="TS2.dummy")
+        self.assertEqual(res["source"], "network")
+        self.assertEqual(res["state"], "ok")
+        self.assertTrue(res["update_available"])
+
+    def test_cache_only_never_touches_network(self):
+        """cache_only reads must never dial the network: a fresh data dir gets
+        the offline-fallback payload so the panel never shows 'unknown' forever."""
+        from unittest.mock import patch
+        with patch("urllib.request.urlopen", side_effect=AssertionError("network touched in cache_only mode")):
+            res = VersionChecker.check_version(current_version="2.4.2", cache_only=True)
+        self.assertEqual(res["client_version"], "2.4.2")
+        self.assertEqual(res["state"], "offline")
         self.assertFalse(res["update_available"])
+        saved = VersionChecker.load_cache() or {}
+        self.assertEqual(saved["state"], "offline")
+
+    def test_cache_only_returns_matching_cache_without_network(self):
+        from unittest.mock import patch
+        VersionChecker.save_cache({
+            "checked_at": int(time.time()),
+            "client_version": "2.4.2",
+            "latest_version": "2.4.3",
+            "update_available": True,
+            "force_update": False,
+        })
+        with patch("urllib.request.urlopen", side_effect=AssertionError("network touched in cache_only mode")):
+            res = VersionChecker.check_version(current_version="2.4.2", cache_only=True)
+        self.assertTrue(res["update_available"])
+        self.assertEqual(res["latest_version"], "2.4.3")
 
     def test_notify_background_not_skipped_after_client_upgrade(self):
         from unittest.mock import patch

@@ -162,7 +162,8 @@ class VersionChecker:
         current_version: str = CURRENT_VERSION,
         license_key: str = "",
         force_fetch: bool = False,
-        timeout: float = 1.5
+        timeout: float = 1.5,
+        cache_only: bool = False
     ) -> Dict[str, Any]:
         """
         Retrieves version status. Returns cached result if within TTL and matching
@@ -186,18 +187,37 @@ class VersionChecker:
             if now - checked_at < ttl:
                 return cached
 
-        # Default payload (offline fallback — cached only briefly, see FALLBACK_CACHE_TTL)
+        # Offline fallback payload (cached only briefly, see FALLBACK_CACHE_TTL).
+        # A failed check is NEVER "up to date": it records the failure state and
+        # preserves whatever update verdict the previous cache had instead of
+        # silently overwriting it with False (that overwrite is what made real
+        # updates invisible for 24h after an outage).
+        previous = cached or {}
         payload = {
             "checked_at": now,
             "ttl": FALLBACK_CACHE_TTL,
             "client_version": current_version,
-            "latest_version": current_version,
-            "min_supported_version": "1.1.0",
-            "update_available": False,
-            "force_update": False,
-            "message": f"TokenSafe is up to date (v{current_version}).",
-            "update_command": "tokensafe update"
+            "latest_version": cls.safe_version(previous.get("latest_version"), current_version),
+            "min_supported_version": previous.get("min_supported_version", "1.1.0"),
+            "state": "offline",
+            "source": "offline",
+            "update_available": bool(previous.get("update_available")),
+            "force_update": bool(previous.get("force_update")),
+            "message": "Version check failed (offline or network error) — showing last known status.",
+            "update_command": cls.safe_update_command(previous.get("update_command")),
         }
+        for k in ("last_os_notify_version", "last_os_notify_at"):
+            if k in previous:
+                payload[k] = previous[k]
+
+        # cache_only (panel boot seed): never touch the network. A matching
+        # cache is returned as-is; a fresh data dir gets the offline payload so
+        # the panel shows a failed-check state instead of "unknown" forever.
+        if cache_only:
+            if cache_matches:
+                return cached
+            cls.save_cache(payload)
+            return payload
 
         try:
             import platform as _plat
@@ -218,6 +238,10 @@ class VersionChecker:
                     if not isinstance(data, dict):
                         raise ValueError("version check response is not an object")
                     data["checked_at"] = now
+                    # Provenance for the panel: where this answer came from and
+                    # that the check itself succeeded.
+                    data["source"] = "network"
+                    data.setdefault("state", "ok")
                     # Never let the network choose what runs locally.
                     data["update_command"] = cls.safe_update_command(data.get("update_command"))
                     data["latest_version"] = cls.safe_version(data.get("latest_version"), current_version)
@@ -248,9 +272,8 @@ class VersionChecker:
         except Exception:
             pass
 
-        # Stale cache fallback if available for the same installed version
-        if cache_matches:
-            return cached
+        # Network failure: record the failed check (state/source above) with the
+        # previous verdict preserved — never return or cache a fresh "up to date".
         cls.save_cache(payload)
         return payload
 
@@ -440,6 +463,10 @@ class VersionChecker:
         Returns True if prompt was dispatched, False otherwise.
         """
         info = cls.check_version(current_version=current_version, license_key=license_key, timeout=timeout)
+        # A failed check is not an update: never dispatch a dialog from the
+        # offline fallback payload (its verdict is last-known, not verified).
+        if str(info.get("state") or "") in ("offline", "error"):
+            return False
         update_available = info.get("update_available", False)
         latest = info.get("latest_version", current_version)
         cmd = cls.safe_update_command(info.get("update_command"))

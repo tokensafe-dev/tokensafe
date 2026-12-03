@@ -318,6 +318,18 @@ kbd {
 .steps { grid-column: span 4; }
 .license { grid-column: span 4; }
 .versions { grid-column: span 4; }
+.settings { grid-column: span 4; }
+
+.settings-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+.settings .field { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+.settings .field span { font-size: 11px; letter-spacing: 0; text-transform: none; color: var(--ink-3); }
+.settings .field select {
+  width: 100%; padding: 6px 8px; border-radius: 8px; border: 1px solid var(--line);
+  background: var(--surface); color: var(--ink-1); font-family: var(--font-mono); font-size: 12px;
+}
+.settings .field select:disabled { opacity: 0.55; }
+#settings-form { display: flex; align-items: flex-end; gap: 10px; }
+#settings-form .btn { margin-bottom: 2px; }
 
 .meter { height: 6px; border-radius: 999px; background: rgba(255, 255, 255, 0.06); overflow: hidden; margin: 6px 0 10px; }
 .meter-fill { height: 100%; width: 0%; border-radius: inherit; background: linear-gradient(90deg, var(--accent-dark), var(--accent-light)); transition: width 700ms var(--spring); }

@@ -1157,11 +1157,11 @@ FULL_TOOLS = [   {   'annotations': {'readOnlyHint': True},
                                  'test_cmd': {'type': 'string'},
                                  'format': {'type': 'string', 'enum': ['json', 'markdown']}}}}]
 
-# Compact MCP surface (default): 7 consolidated tools (~2.2k tok vs ~6.0k tok for 28 schemas).
-# All 28 legacy tool names remain callable in _dispatch_tool_call for backward compatibility.
+# Compact MCP surface (default): 8 consolidated tools (~2.2k tok vs ~6.0k tok for 31 schemas).
+# All 31 legacy tool names remain callable in _dispatch_tool_call for backward compatibility.
 # Set TOKENSAFE_MCP_PROFILE=full to expose FULL_TOOLS in tools/list, or =lean for the
 # five tools a code session uses (read / search / edit / map / oumv). Each advertised tool is
-# re-sent in every request, so an unused tool is a per-step tax: the seven-tool surface
+# re-sent in every request, so an unused tool is a per-step tax: the eight-tool surface
 # costs ~1,615 tokens per request, the lean one ~1,100.
 _LEAN_TOOL_NAMES = frozenset({"smart_read_file", "scoped_search", "apply_edits", "repo_map", "oumv"})
 # Slim tool surface: 7 tools, every enum kept, prose and unused optional
@@ -1261,8 +1261,21 @@ TOOLS = [{'name': 'smart_read_file',
                                                         'inside a known root are rebased automatically'},
                                  'root': {'type': 'string', 'description': 'Alias of cwd'},
                                  'verify': {'type': 'string',
-                                            'description': "Command run after the edit; 'auto' = the "
-                                                           "project's declared test command"}},
+                                            'description': "Command run after the edit. 'auto' is the "
+                                                           "DEFAULT when the param is omitted (via "
+                                                           "TOKENSAFE_VERIFY_DEFAULT): the project's declared "
+                                                           "test command, bounded by the tool-call budget. "
+                                                           "'off', 'none' and 'skip' are also accepted to "
+                                                           "disable the inline verify."},
+                                 'strict_verify': {'type': 'boolean',
+                                                   'description': 'Restore the edited files when verify '
+                                                                  'fails (default false: the edits stay and the '
+                                                                  'verdict is reported)'},
+                                 'verify_timeout_sec': {'type': 'integer',
+                                                        'description': 'Verification timeout in seconds '
+                                                                       '(default min(120, '
+                                                                       'TOKENSAFE_TOOL_TIMEOUT-5); hard cap '
+                                                                       '120)'}},
                   'required': ['edits']}},
  {'name': 'repo_map',
   'annotations': {'readOnlyHint': True},
@@ -1323,15 +1336,13 @@ TOOLS = [{'name': 'smart_read_file',
                                  'workspace_dir': {'type': 'string'}}}},
  {'name': 'oumv',
   'annotations': {'readOnlyHint': False},
-  'description': "Call this FIRST on an OUMV-supported stack: status/brief/observe before grep or full-file "
-                 "reads. OUMV runtime: 'status'|'observe' L0-L4 (a file target at L1+ returns the same skeleton a "
-                 "read would and seeds the read cache: a later smart_read_file returns a pointer)|'brief' (skeleton + "
-                 "call sites + props + module state in one call)|'understand'|'verify'|'mutate' (OCC edit)|'graph'|"
-                 "'index' (repo-wide symbol search: query, kinds?, limit?)|'preview' (dry-run diff, no write)|'build' "
-                 "(run the runtime's build/test command, §14.3)|'cancel' (cooperative, by requestId). Offline the "
-                 "static graph answers observe/understand/index and a labelled verify subset (exists/syntax/OCC/"
-                 "symbol/route presence). Observation is free on every plan; the write actions (verify, mutate, "
-                 "preview, build) need Solo or higher and are refused with a read-only notice on guest/free.",
+  'description': "Call this FIRST on an OUMV-supported stack (React/Vue/Solid/Angular+Vite, Go Gin/Chi/net-http, "
+                 "FastAPI/Starlette/Flask/Django, Express/Fastify/Next.js, Elysia, ASP.NET Core, Spring Boot, "
+                 "Laravel/Symfony): 'status' first, then 'brief' (target= file|symbol) or 'observe' L0-L4 instead "
+                 "of a first read; 'understand' (query=) before edits. Other actions: 'verify' (verify_action=), "
+                 "'mutate' (OCC edit, expectedVersion=), 'graph', 'index' (query, kinds?, limit?), 'preview' "
+                 "(batch= dry-run), 'build' (timeout_ms=), 'cancel' (requestId=). Reads work offline via the "
+                 "static graph; writes need Solo+ (read-only on guest/free).",
   'inputSchema': {'type': 'object',
                   'properties': {'action': {'type': 'string',
                                             'enum': ['status',
@@ -6332,7 +6343,20 @@ def _cap_mcp_output_size(
 
 
 def _verify_default_enabled() -> bool:
-    return os.environ.get("TOKENSAFE_VERIFY_DEFAULT", "auto").strip().lower() not in (
+    raw = os.environ.get("TOKENSAFE_VERIFY_DEFAULT", "").strip().lower()
+    if not raw:
+        # Panel-editable fallback: data/config.json `verify_default`. Env wins.
+        try:
+            from tokensafe.paths import resolve_data_dir
+            with open(os.path.join(resolve_data_dir(), "config.json"), "r", encoding="utf-8") as f:
+                cfg = json.load(f)
+            if isinstance(cfg, dict):
+                raw = str(cfg.get("verify_default") or "").strip().lower()
+        except Exception:
+            raw = ""
+    if not raw:
+        raw = "auto"
+    return raw not in (
         "0", "off", "false", "no", "disabled",
     )
 

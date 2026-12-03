@@ -10,6 +10,7 @@ const TAU = Math.PI * 2;
 const state = {
   overview: null,
   team: null,
+  config: null,
   projects: [],
   commands: [],
   doctor: {},
@@ -452,7 +453,10 @@ function renderVersions(versions, health) {
   if (update.state === "available") {
     note.innerHTML = `${esc(update.message || "A newer version is available.")} <kbd>${esc(update.update_command || "tokensafe update")}</kbd>`;
   } else if (update.state === "current") {
-    note.textContent = `Up to date · checked ${timeAgo(update.checked_at)}`;
+    const source = update.source ? ` · ${esc(update.source)}` : "";
+    note.textContent = `Up to date · checked ${timeAgo(update.checked_at)}${source}`;
+  } else if (update.state === "offline" || update.state === "error") {
+    note.textContent = "Update check failed (offline?) — press Check to retry.";
   } else {
     note.textContent = "No update cache yet — press Check.";
   }
@@ -1097,6 +1101,56 @@ function submitPaletteParam() {
   runCommand(command.id, project, { locale: value });
 }
 
+/* ----------------------------------------------------------------- settings */
+
+function renderSettings() {
+  const envRows = (state.config && state.config.env_overrides) || [];
+  const cfg = (state.config && state.config.config) || {};
+  const envWins = (key) => envRows.some((row) => row.key === key && row.wins);
+
+  const enforcement = $("#cfg-enforcement");
+  if (enforcement) {
+    enforcement.value = cfg.mcp_enforcement || "";
+    enforcement.disabled = envWins("mcp_enforcement");
+  }
+  const cloud = $("#cfg-cloud");
+  if (cloud) {
+    cloud.value = cfg.cloud_distill ? "1" : "0";
+    cloud.disabled = envWins("cloud_distill");
+  }
+  const verify = $("#cfg-verify");
+  if (verify) {
+    verify.value = cfg.verify_default || "";
+    verify.disabled = envWins("verify_default");
+  }
+  $("#env-rows").innerHTML = envRows.map((row) => {
+    const value = row.value ? esc(row.value) : "—";
+    const wins = row.wins ? " · env wins" : "";
+    return `<div><span>${esc(row.var)}</span><b${row.wins ? ' class="accent"' : ""}>${value}${wins}</b></div>`;
+  }).join("");
+}
+
+async function saveSettings(event) {
+  event.preventDefault();
+  const body = {
+    mcp_enforcement: $("#cfg-enforcement").value,
+    cloud_distill: $("#cfg-cloud").value === "1",
+    verify_default: $("#cfg-verify").value,
+  };
+  const button = $("#settings-save");
+  button.disabled = true;
+  try {
+    const payload = await api("/api/config", { method: "PUT", body });
+    state.config = payload;
+    renderSettings();
+    toast("Settings saved.", "ok");
+  } catch (err) {
+    toast(err.message, "bad");
+  } finally {
+    button.disabled = false;
+  }
+}
+
 /* ------------------------------------------------------------------ actions */
 
 async function refreshAll(force = false) {
@@ -1122,6 +1176,14 @@ async function refreshAll(force = false) {
   } catch {
     state.team = { available: false, reason: "panel offline" };
     renderTeam();
+  }
+  try {
+    const config = await api("/api/config");
+    state.config = config;
+    renderSettings();
+    setConnected(true);
+  } catch {
+    setConnected(false);
   }
   try {
     const projects = await projectsPromise;
@@ -1185,8 +1247,12 @@ async function checkUpdate() {
   try {
     const payload = await api("/api/update-check", { method: "POST", body: {} });
     const update = payload.update || {};
-    toast(update.message || (update.state === "available" ? "Update available." : "TokenSafe is up to date."),
-      update.state === "available" ? "" : "ok");
+    if (update.state === "error" || update.state === "offline") {
+      toast("Update check failed (offline?) — retry when back online.", "bad");
+    } else {
+      toast(update.message || (update.state === "available" ? "Update available." : "TokenSafe is up to date."),
+        update.state === "available" ? "" : "ok");
+    }
     state.overview = state.overview || {};
     state.overview.versions = payload.versions;
     renderVersions(payload.versions, (state.overview.health || {}));
@@ -1213,6 +1279,7 @@ function bindEvents() {
     if (event.key === "Enter") submitAddProject();
   });
   $("#check-update").addEventListener("click", checkUpdate);
+  $("#settings-form").addEventListener("submit", saveSettings);
 
   $("#palette-input").addEventListener("input", (event) => {
     if (state.palette.param) return;

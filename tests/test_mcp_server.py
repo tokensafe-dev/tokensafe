@@ -124,6 +124,20 @@ class TestMCPServer(unittest.TestCase):
         self.assertIn("oumv", [tool["name"] for tool in FULL_TOOLS])
         self.assertEqual(len(FULL_TOOLS), 31)
 
+    def test_verify_default_falls_back_to_panel_config(self):
+        """Env wins; when it is unset, data/config.json `verify_default` decides
+        whether an omitted `verify` param means 'auto'."""
+        from tokensafe import mcp_server
+
+        os.environ.pop("TOKENSAFE_VERIFY_DEFAULT", None)
+        self.assertTrue(mcp_server._verify_default_enabled())
+        with open(os.path.join(self._tmp_data, "config.json"), "w", encoding="utf-8") as f:
+            json.dump({"verify_default": "off"}, f)
+        self.assertFalse(mcp_server._verify_default_enabled())
+        os.environ["TOKENSAFE_VERIFY_DEFAULT"] = "auto"
+        self.addCleanup(os.environ.pop, "TOKENSAFE_VERIFY_DEFAULT", None)
+        self.assertTrue(mcp_server._verify_default_enabled())
+
     def test_consolidated_tools_routing_and_legacy_aliases(self):
         # 1. repo_map -> tree/graph/api
         tree_res = handle_tool_call("repo_map", {"view": "tree", "path": "tokensafe", "depth": 2})
