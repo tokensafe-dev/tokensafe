@@ -14,6 +14,7 @@ repository code.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -70,8 +71,18 @@ class ReviewStore:
         conn.execute("PRAGMA synchronous=NORMAL;")
         return conn
 
+    @contextlib.contextmanager
+    def _connection(self):
+        """Commit-or-rollback context that also closes the handle."""
+        conn = self._connect()
+        try:
+            with conn:
+                yield conn
+        finally:
+            conn.close()
+
     def _init_db(self) -> None:
-        with self._lock, self._connect() as conn:
+        with self._lock, self._connection() as conn:
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS decisions (
@@ -162,7 +173,7 @@ class ReviewStore:
                 return existing
             chained = wrap_decision(record, self.last_decision_hash())
             self._append_line(self.decisions_path, chained)
-            with self._connect() as conn:
+            with self._connection() as conn:
                 conn.execute(
                     "INSERT OR IGNORE INTO decisions "
                     "(decision_id, ts, repo, pr, tier, stage, action, policy_hash, evaluator, prev_hash, entry_hash, payload) "
@@ -187,7 +198,7 @@ class ReviewStore:
     def get_decision(self, decision_id: str) -> Dict[str, Any]:
         if not decision_id:
             return {}
-        with self._lock, self._connect() as conn:
+        with self._lock, self._connection() as conn:
             row = conn.execute(
                 "SELECT payload FROM decisions WHERE decision_id = ?;", (decision_id,)
             ).fetchone()
@@ -200,7 +211,7 @@ class ReviewStore:
 
     def find_decision(self, pr: int, head_sha: str = "") -> Dict[str, Any]:
         """Latest decision for a PR (optionally pinned to a head SHA)."""
-        with self._lock, self._connect() as conn:
+        with self._lock, self._connection() as conn:
             rows = conn.execute(
                 "SELECT payload FROM decisions WHERE repo = ? AND pr = ? ORDER BY ts DESC;",
                 (self.repo, int(pr or 0)),
@@ -215,7 +226,7 @@ class ReviewStore:
         return {}
 
     def recent_outcomes(self, since: int = 0) -> List[Dict[str, Any]]:
-        with self._lock, self._connect() as conn:
+        with self._lock, self._connection() as conn:
             rows = conn.execute(
                 "SELECT payload FROM outcomes WHERE repo = ? AND merged_at >= ? ORDER BY merged_at DESC LIMIT 500;",
                 (self.repo, int(since or 0)),
@@ -229,7 +240,7 @@ class ReviewStore:
         return out
 
     def decisions(self, limit: int = 200) -> List[Dict[str, Any]]:
-        with self._lock, self._connect() as conn:
+        with self._lock, self._connection() as conn:
             rows = conn.execute(
                 "SELECT payload FROM decisions ORDER BY rowid DESC LIMIT ?;",
                 (max(1, int(limit)),),
@@ -273,7 +284,7 @@ class ReviewStore:
         record["updated_at"] = int(record.get("updated_at") or time.time())
         with self._lock:
             self._append_line(self.outcomes_path, record)
-            with self._connect() as conn:
+            with self._connection() as conn:
                 conn.execute(
                     "INSERT INTO outcomes "
                     "(decision_id, outcome_id, repo, pr, tier, state, merged_at, reverted, hotfix, incident, returned, updated_at, payload) "
@@ -301,7 +312,7 @@ class ReviewStore:
         return record
 
     def get_outcome(self, decision_id: str) -> Dict[str, Any]:
-        with self._lock, self._connect() as conn:
+        with self._lock, self._connection() as conn:
             row = conn.execute(
                 "SELECT payload FROM outcomes WHERE decision_id = ?;", (decision_id,)
             ).fetchone()
@@ -320,7 +331,7 @@ class ReviewStore:
             params.append(tier)
         query += " ORDER BY updated_at DESC LIMIT ?;"
         params.append(max(1, int(limit)))
-        with self._lock, self._connect() as conn:
+        with self._lock, self._connection() as conn:
             rows = conn.execute(query, params).fetchall()
         out: List[Dict[str, Any]] = []
         for (payload,) in rows:
@@ -332,7 +343,7 @@ class ReviewStore:
 
     # -- PR events (ROI counting) ---------------------------------------
     def record_pr_event(self, pr: int, kind: str, payload: Dict[str, Any]) -> None:
-        with self._lock, self._connect() as conn:
+        with self._lock, self._connection() as conn:
             conn.execute(
                 "INSERT INTO pr_events (repo, pr, kind, ts, payload) VALUES (?, ?, ?, ?, ?);",
                 (
@@ -345,7 +356,7 @@ class ReviewStore:
             )
 
     def pr_events(self, pr: int) -> List[Dict[str, Any]]:
-        with self._lock, self._connect() as conn:
+        with self._lock, self._connection() as conn:
             rows = conn.execute(
                 "SELECT kind, ts, payload FROM pr_events WHERE repo = ? AND pr = ? ORDER BY id;",
                 (self.repo, int(pr or 0)),
@@ -362,7 +373,7 @@ class ReviewStore:
     # -- calibration helpers --------------------------------------------
     def merged_decisions(self, limit: int = 5000) -> List[Dict[str, Any]]:
         """Decisions that were actually merged (outcome exists and state=merged)."""
-        with self._lock, self._connect() as conn:
+        with self._lock, self._connection() as conn:
             rows = conn.execute(
                 "SELECT d.payload FROM decisions d JOIN outcomes o ON o.decision_id = d.decision_id "
                 "WHERE o.state = 'merged' ORDER BY d.ts DESC LIMIT ?;",
@@ -377,7 +388,7 @@ class ReviewStore:
         return out
 
     def summary(self) -> Dict[str, Any]:
-        with self._lock, self._connect() as conn:
+        with self._lock, self._connection() as conn:
             counts = {
                 row[0]: int(row[1])
                 for row in conn.execute(

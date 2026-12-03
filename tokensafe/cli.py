@@ -2709,13 +2709,14 @@ def main(argv: Optional[List[str]] = None):
 
         if sub in ("help", "--help") or "--help" in args or "-h" in args:
             print(
-                "\n  tokensafe review [run|init|mode|status|stats|explain|owners|waive|freeze|rollout|audit|outcomes]\n"
+                "\n  tokensafe review [run|init|mode|status|stats|explain|owners|fix|waive|freeze|rollout|audit|outcomes]\n"
                 "                    [link|unlink|github-app-serve|github-app-post]\n"
                 "  Options: [--project PATH] [--base REF] [--head REF] [--staged]\n"
                 "           [--json] [--markdown] [--critic] [--no-critic] [--critic-bundle] [--test-cmd CMD]\n"
                 "  Modes:   tokensafe review mode <dry_run|enforce> [--auto-merge-tier0 on|off]\n"
                 "  Rollout: tokensafe review rollout [status|promote] | freeze on|off [--reason TEXT]\n"
                 "  Owners:  tokensafe review owners [--author LOGIN] [--json]\n"
+                "  Fix:     tokensafe review fix [--apply] [--allow-tier2] [--no-formatter] [--json]\n"
                 "  Waivers: tokensafe review waive --reason TEXT [--ttl-hours 24] [--list|--revoke ID]\n"
                 "  Audit:   tokensafe review audit [verify|export --format jsonl|cef]\n"
                 "  GitHub:  tokensafe review link --installation-id ID [--mode dry_run|enforce] [--auto-merge-tier0] [--critic]\n"
@@ -2919,6 +2920,54 @@ def main(argv: Optional[List[str]] = None):
             if not routing.get("candidates"):
                 print("  No CODEOWNERS match and no blame owners for this diff.")
             print()
+            return
+
+        if sub == "fix":
+            from tokensafe import review_fix
+            from tokensafe.review_router import collect_git_diff
+
+            raw_diff, base_ref, _head_ref = collect_git_diff(ws, staged="--staged" in args)
+            report = review_gate.evaluate_review(
+                ws,
+                raw_diff=raw_diff,
+                base=_opt_val("--base"),
+                head=_opt_val("--head"),
+                staged="--staged" in args,
+                run_critic=False,
+                record_telemetry=False,
+            )
+            plan = review_fix.plan_fixes(
+                ws,
+                raw_diff=raw_diff,
+                report=report,
+                apply="--apply" in args,
+                allow_tier2="--allow-tier2" in args,
+                run_formatter="--no-formatter" not in args,
+            )
+            if "--json" in args:
+                print(_json.dumps(plan, indent=2, ensure_ascii=False))
+                return
+            if plan.get("refused"):
+                print(f"\nTokenSafe Review fix refused: {plan.get('reason')}\n")
+                sys.exit(1)
+            mode = "applied" if plan["apply"] else "dry-run"
+            print(f"\nTokenSafe Review fix ({mode}, base {base_ref}, tier {report.tier})")
+            for fix in plan.get("fixes") or []:
+                print(f"  secret → env: {fix['file']} → ${fix['env_var']}")
+            for item in plan.get("formatter") or []:
+                command = item.get("command") or "formatter"
+                if item.get("skipped") or item.get("dry_run"):
+                    print(f"  formatter: {command} ({item.get('skipped') or 'dry-run'})")
+                else:
+                    print(f"  formatter: {command} (exit {item.get('status')})")
+            for note in plan.get("skipped") or []:
+                print(f"  skipped: {note}")
+            if not plan.get("fixes"):
+                print("  Nothing mechanical to fix.")
+            if not plan["apply"]:
+                print("\n  Re-run with --apply to write these changes.\n")
+            else:
+                print()
             return
 
         if sub == "explain":
