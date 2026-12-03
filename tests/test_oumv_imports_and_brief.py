@@ -3,6 +3,7 @@
 The paidz session reported `directDependents: []` for a component consumed only
 through `React.lazy(() => import('./X'))`; these fixtures reproduce that shape.
 """
+import json
 import os
 import shutil
 import tempfile
@@ -141,6 +142,35 @@ class TestOumvBrief(unittest.TestCase):
         text_files = [c["file"] for c in res["callSites"]["textLevel"]]
         self.assertIn("src/components/LegacyUsage.tsx", text_files)
         self.assertGreaterEqual(res["callSites"]["total"], 3)
+
+    def test_compact_brief_stays_under_the_transport_cap(self):
+        from tokensafe.oumv_brief import build_brief
+        compact = build_brief(self.root, "src/components/VipPresaleSheet.tsx")
+        full = build_brief(self.root, "src/components/VipPresaleSheet.tsx", verbose=True)
+        compact_bytes = len(json.dumps(compact, ensure_ascii=False).encode("utf-8"))
+        self.assertLessEqual(compact_bytes, 8800)
+        for key in ("target", "exports", "callSites", "coverage", "skeleton"):
+            self.assertIn(key, compact)
+        self.assertGreaterEqual(len(full["skeleton"]), len(compact["skeleton"]))
+
+    def test_compact_brief_truncates_long_arrays_with_counts(self):
+        from tokensafe.oumv_brief import _compact_brief
+        brief = {
+            "target": "src/x.ts",
+            "targetResolved": True,
+            "exports": [{"name": f"f{i}"} for i in range(40)],
+            "callSites": {"graph": [{"file": f"c{i}.ts"} for i in range(40)], "textLevel": []},
+            "moduleState": [],
+            "skeleton": "s" * 20000,
+            "warnings": [],
+            "coverage": {},
+            "evidence": {},
+        }
+        out = _compact_brief(dict(brief))
+        self.assertEqual(out["callSites"]["graph"][-1], {"_omitted": 25})
+        self.assertEqual(out["exports"][-1], {"_omitted": 25})
+        self.assertIn("truncated", out["skeleton"])
+        self.assertLessEqual(len(json.dumps(out, ensure_ascii=False).encode("utf-8")), 8800)
 
     def test_brief_resolves_a_bare_component_name_to_its_own_file(self):
         from tokensafe.oumv_brief import build_brief

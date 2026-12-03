@@ -145,6 +145,14 @@ class ServerRootPrecedenceTest(unittest.TestCase):
             # The test process cwd is the repo: a real launch directory.
             self.assertEqual(os.path.realpath(self.mcp._workspace_root()), os.path.realpath(os.getcwd()))
 
+    def test_installed_package_cwd_does_not_win_over_client_roots(self):
+        set_client_roots([self.client])
+        package = os.path.join(self.client, "node_modules", "tokensafe")
+        os.makedirs(package, exist_ok=True)
+        with mock.patch.object(self.mcp.os, "getcwd", return_value=package), \
+             mock.patch.object(self.mcp, "get_active_workspace", return_value=self.stale):
+            self.assertEqual(os.path.realpath(self.mcp._workspace_root()), os.path.realpath(self.client))
+
     def test_stdio_roundtrip_requests_roots_and_never_answers_the_response(self):
         target = os.path.join(self.client, "pkg")
         os.makedirs(target)

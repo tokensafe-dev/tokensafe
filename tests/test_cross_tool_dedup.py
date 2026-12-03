@@ -1,8 +1,8 @@
-"""Cross-tool deduplication: any tool that delivered a payload seeds the cache.
+"""Cross-tool deduplication: only a body read may seed a body pointer.
 
-`oumv observe` already proved this for a file target; `oumv brief` now seeds the
-same payload the read path returns, while `oumv index` delivers signatures only
-and must never make a later body read answer with a pointer.
+`oumv observe` attaches the same skeleton the read path returns, so it seeds the
+cache. `oumv brief` returns signatures and `oumv index` returns match rows;
+neither may make a later body read answer with a pointer.
 """
 
 import json
@@ -62,7 +62,7 @@ class CrossToolDedupTest(unittest.TestCase):
         args.update(extra)
         return mcp.handle_tool_call("smart_read_file", args)["content"][0]["text"]
 
-    def test_brief_then_read_is_a_pointer(self):
+    def test_brief_never_creates_a_body_pointer(self):
         path = self._write("big.py", _large_module())
         raw = mcp.handle_tool_call("oumv", {
             "action": "brief",
@@ -72,9 +72,11 @@ class CrossToolDedupTest(unittest.TestCase):
         brief = json.loads(raw["content"][0]["text"])
         self.assertTrue(brief.get("targetResolved"), brief)
 
-        pointer = self._read(path)
-        self.assertIn("Pointer Hit", pointer)
-        self.assertLess(len(pointer), 400)
+        # A brief delivers signatures, not the body: a later read must not claim
+        # the model already saw text that only a skeleton covered.
+        body = self._read(path)
+        self.assertNotIn("Pointer Hit", body)
+        self.assertIn("handler_25", body)
 
     def test_index_delivers_signatures_and_never_seeds_a_body_pointer(self):
         path = self._write("big.py", _large_module())

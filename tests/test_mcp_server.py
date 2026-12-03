@@ -117,7 +117,11 @@ class TestMCPServer(unittest.TestCase):
             matching = [s for s in TOOLS if s["name"] == t][0]
             self.assertTrue(len(matching["description"]) > 10)
             self.assertEqual(matching["inputSchema"]["type"], "object")
-        self.assertEqual(len(FULL_TOOLS), 29)
+
+    def test_full_profile_still_advertises_the_footer_tool(self):
+        from tokensafe.mcp_server import FULL_TOOLS
+        self.assertIn("session_context", [tool["name"] for tool in FULL_TOOLS])
+        self.assertEqual(len(FULL_TOOLS), 30)
 
     def test_consolidated_tools_routing_and_legacy_aliases(self):
         # 1. repo_map -> tree/graph/api
@@ -157,7 +161,7 @@ class TestMCPServer(unittest.TestCase):
              patch("sys.stdout", fake_out):
             run_mcp_server()
         resp = json.loads(fake_out.getvalue().strip())
-        self.assertEqual(len(resp["result"]["tools"]), 29)
+        self.assertEqual(len(resp["result"]["tools"]), 30)
 
     def test_compress_prompt_mcp(self):
         res = handle_tool_call("compress_prompt", {"prompt": "Слушай, перепиши функцию get_balance в wallet.ts"})

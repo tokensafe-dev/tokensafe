@@ -90,6 +90,8 @@ class TestTurnRootFallback(_EnvTest):
         self.assertTrue(turn["root_fallback"])
         self.assertEqual(os.path.realpath(turn["turn_root"]), os.path.realpath(root_a))
         self.assertIn("root_fallback=true", turn["note"])
+        self.assertIn("+400 tokens / 1 steps", turn["footer"])
+        self.assertIn("Total", turn["footer"])
 
     def test_no_turn_at_all_stays_unknown_with_hint(self):
         tr = MetricsTracker()
@@ -97,6 +99,18 @@ class TestTurnRootFallback(_EnvTest):
         self.assertEqual(turn["basis"], "unknown")
         self.assertFalse(turn["root_fallback"])
         self.assertIn("Pass root=", turn["note"])
+        self.assertIn("+n/a tokens / n/a steps", turn["footer"])
+        self.assertRegex(turn["footer"], r"Total [\d,]+ tokens")
+
+    def test_measured_zero_still_has_a_numeric_total(self):
+        root = self._repo("repo-zero")
+        tr = MetricsTracker()
+        tr.record_event("convA", "TURN_START", 0, 0, {"root": root})
+        tr.record_event("mcp:x", "TOOL_CALL", 0, 0, {"tool": "oumv"})
+        turn = tr.get_turn_summary(root=root, session_id="mcp:x")
+        self.assertEqual(turn["basis"], "measured")
+        self.assertIn("+0 tokens / 1 steps", turn["footer"])
+        self.assertRegex(turn["footer"], r"Total [\d,]+ tokens")
 
     def test_recent_turn_root_lookup_and_exclusion(self):
         root_a = self._repo("repo-a")

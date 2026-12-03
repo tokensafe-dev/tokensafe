@@ -348,6 +348,29 @@ class TestTestRunnerWatchGuard(unittest.TestCase):
         self.assertIn("--no-progress", new_cmd)
         self.assertGreater(saved, 0)
 
+    def test_cosmetic_rewrites_below_the_threshold_are_skipped(self):
+        with patch.object(
+            CommandSanitizer, "_optimize_stage",
+            return_value=("ls -1", 50, "cosmetic flag swap", None),
+        ):
+            self.assertEqual(CommandSanitizer.sanitize("ls -la"), (None, 0, ""))
+
+        with patch.object(
+            CommandSanitizer, "_optimize_stage",
+            return_value=("ls -1", 200, "useful rewrite", None),
+        ):
+            new_cmd, saved, _reason = CommandSanitizer.sanitize("ls -la")
+        self.assertEqual(new_cmd, "ls -1")
+        self.assertEqual(saved, 200)
+
+    def test_the_threshold_is_tunable(self):
+        with patch.dict(os.environ, {"TOKENSAFE_MIN_COMMAND_SAVINGS": "0"}), \
+             patch.object(
+                 CommandSanitizer, "_optimize_stage",
+                 return_value=("ls -1", 50, "cosmetic flag swap", None),
+             ):
+            self.assertEqual(CommandSanitizer.sanitize("ls -la")[0], "ls -1")
+
     def test_git_push_already_has_quiet_or_no_progress(self):
         for cmd in ("git push --no-progress origin main", "git push -q origin main", "git push --quiet"):
             with self.subTest(cmd=cmd):

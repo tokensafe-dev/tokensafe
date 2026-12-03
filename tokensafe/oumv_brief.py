@@ -8,6 +8,7 @@ skeleton, exports, public props, mutable module state and every call site.
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 from typing import Any, Dict, List, Optional
@@ -370,7 +371,42 @@ def _call_sites(graph: Any, names: List[str], impact: Dict[str, Any]) -> Dict[st
     }
 
 
-def build_brief(workspace: str, target: str, symbol: Optional[str] = None) -> Dict[str, Any]:
+_COMPACT_CALL_SITES = 15
+_COMPACT_SKELETON_CHARS = 5000
+_COMPACT_BRIEF_BYTES = 8400
+
+
+def _compact_brief(brief: Dict[str, Any]) -> Dict[str, Any]:
+    """Keeps the brief under the MCP transport cap before the guard sees it.
+
+    The 16 KB skeleton alone exceeds the 8.8 KB wire budget; the Zero-Spill
+    fold then dropped call sites and coverage. A compact brief keeps every
+    top-level key, caps long arrays with an explicit `_omitted` count and
+    trims the skeleton last, so the caller can still decide to pass
+    verbose=True instead of expanding an opaque marker.
+    """
+    for key in ("exports", "moduleState"):
+        items = brief.get(key)
+        if isinstance(items, list) and len(items) > _COMPACT_CALL_SITES:
+            brief[key] = items[:_COMPACT_CALL_SITES] + [{"_omitted": len(items) - _COMPACT_CALL_SITES}]
+    call_sites = brief.get("callSites")
+    if isinstance(call_sites, dict):
+        for key in ("graph", "textLevel"):
+            items = call_sites.get(key)
+            if isinstance(items, list) and len(items) > _COMPACT_CALL_SITES:
+                call_sites[key] = items[:_COMPACT_CALL_SITES] + [{"_omitted": len(items) - _COMPACT_CALL_SITES}]
+    skeleton = str(brief.get("skeleton") or "")
+    if len(skeleton) > _COMPACT_SKELETON_CHARS:
+        skeleton = skeleton[:_COMPACT_SKELETON_CHARS] + "\n// [brief: skeleton truncated; pass verbose=true for the full view]"
+        brief["skeleton"] = skeleton
+    while len(json.dumps(brief, ensure_ascii=False)) > _COMPACT_BRIEF_BYTES and len(brief.get("skeleton") or "") > 1000:
+        current = str(brief.get("skeleton") or "")
+        brief["skeleton"] = current[:max(1000, len(current) - 1000)] + "\n// [brief: skeleton truncated]"
+    return brief
+
+
+def build_brief(workspace: str, target: str, symbol: Optional[str] = None,
+                verbose: bool = False) -> Dict[str, Any]:
     """Builds the single-call brief for one file or symbol."""
     raw = (target or "").strip()
     evidence = {
@@ -393,7 +429,8 @@ def build_brief(workspace: str, target: str, symbol: Optional[str] = None) -> Di
     # rescan publishing between two lookups mixed file_symbols of one version
     # with symbols of another.
     with graph.snapshot():
-        return _build_brief_from_graph(graph, raw, symbol, evidence)
+        brief = _build_brief_from_graph(graph, raw, symbol, evidence)
+    return brief if verbose else _compact_brief(brief)
 
 
 def _build_brief_from_graph(graph: Any, raw: str, symbol: Optional[str], evidence: Dict[str, Any]) -> Dict[str, Any]:

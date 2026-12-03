@@ -645,7 +645,7 @@ tokensafe providers                   List distillation providers and active mod
 tokensafe sync                        Sync local telemetry with the cloud dashboard
 tokensafe prune [--days N]            Compact metrics database (roll old events)
 tokensafe vacuum                      Reclaim SQLite disk space
-tokensafe tests [pytest]              Run the unit test suite (compact failure report)
+tokensafe tests [cmd]                 Run the project's test suite (auto-detect; compact failure report)
 tokensafe reset                       Reset all local token metrics
 tokensafe --version                   Print version and exit
 ```
@@ -699,7 +699,7 @@ More documentation: [docs/OUMV.md](docs/OUMV.md) · [docs/AGENT_SETUP.md](docs/A
 The client runs on CPython 3.10+ with `cryptography>=42.0` as its only *required* runtime dependency for Ed25519 license checks and fail-closed RS256 session verification. `tree-sitter` grammars and `Pillow` are optional accelerators with stdlib fallbacks, so the engine still slices, guards, and records metrics when they are absent. If no Python 3.10+ exists, the npm launcher downloads a pinned, SHA-256-verified CPython into `~/.tokensafe/runtime`; all AST slicing, SQLite metrics, MCP tooling, and guardrails run on the standard library ([details](docs/AGENT_SETUP.md#6-runtime-dependencies)).
 
 ```bash
-# Run the unit test suite (compact failure report; full: --traceback / -v)
+# Run the project's test suite (auto-detects package.json/go/pytest; full: --traceback / -v)
 tokensafe tests
 ```
 

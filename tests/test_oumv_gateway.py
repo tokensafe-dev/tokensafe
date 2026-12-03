@@ -112,7 +112,7 @@ class TestOUMVGateway(unittest.TestCase):
 
         with patch("tokensafe.oumv_gateway.get_active_workspace", return_value=self.test_dir):
             self._prime_state()
-            status = OUMVGateway.status(workspace_dir=self.test_dir)
+            status = OUMVGateway.status(workspace_dir=self.test_dir, verbose=True)
 
         adapters = status.get("adapters", [])
         self.assertEqual(len(adapters), 2)
@@ -128,6 +128,22 @@ class TestOUMVGateway(unittest.TestCase):
         # Adapter Contract fields present
         self.assertTrue(fe_adapter["capabilities"])
         self.assertEqual(fe_adapter["security"]["workspaceBoundary"], True)
+
+    def test_status_compact_hides_the_capability_matrix(self):
+        package_json = {"dependencies": {"react": "^18.2.0"}, "devDependencies": {"vite": "^5.0.0"}}
+        with open(os.path.join(self.test_dir, "package.json"), "w", encoding="utf-8") as handle:
+            json.dump(package_json, handle)
+        with patch("tokensafe.oumv_gateway.get_active_workspace", return_value=self.test_dir):
+            self._prime_state()
+            compact = OUMVGateway.status(workspace_dir=self.test_dir)
+            full = OUMVGateway.status(workspace_dir=self.test_dir, verbose=True)
+
+        self.assertTrue(compact["adapters"])
+        for item in compact["adapters"]:
+            self.assertNotIn("capabilities", item)
+            self.assertIn("status", item)
+        self.assertTrue(any("capabilities" in item for item in full["adapters"]))
+        self.assertLess(len(json.dumps(compact, ensure_ascii=False)), len(json.dumps(full, ensure_ascii=False)))
 
     def test_discovery_from_runtime_json(self):
         # Descriptor adoption now requires the advertised port to be listening.
@@ -863,6 +879,56 @@ class TestOumvIndexAndPreview(unittest.TestCase):
     def test_index_requires_query(self):
         res = OUMVGateway.index(query="", workspace_dir=self.test_dir)
         self.assertEqual(res.get("error"), "VALIDATION_FAILED")
+
+    def _build_fts(self):
+        from tokensafe.fts_index import CodeFTSIndex
+        return CodeFTSIndex(self.test_dir).index_files()
+
+    def test_index_fts_fallback_keeps_code_and_omits_locale_catalogs(self):
+        self._write(
+            "src/views/DashboardView.tsx",
+            "export const DashboardView = () => {\n"
+            "  return <div>GitHub App & rollout settings moved to the Review tab</div>;\n"
+            "};\n",
+        )
+        for locale in ("en", "ru", "ja", "de", "fr", "es", "pt", "tr", "pl", "ko", "kk", "vi"):
+            self._write(
+                f"src/i18n/messages/{locale}/nav.ts",
+                "reviewGatekeeper: 'Review Gatekeeper',\n",
+            )
+        self._build_fts()
+
+        res = OUMVGateway.index("Review", limit=25, workspace_dir=self.test_dir)
+        self.assertEqual(res["provenance"], "fts-content-index")
+        files = [match["file"] for match in res["matches"]]
+        self.assertTrue(any("DashboardView" in file for file in files), files)
+        self.assertFalse(any("/i18n/" in file for file in files), files)
+        self.assertGreater(res.get("corpusFiles", 0), 0)
+        self.assertEqual(res["evidence"]["sourceAdapter"], "tokensafe-fts-index")
+
+    def test_index_fts_fallback_groups_identical_lines(self):
+        for name in ("a", "b", "c"):
+            self._write(f"src/{name}/nav.ts", "reviewGatekeeper: 'Review Gatekeeper',\n")
+        self._build_fts()
+
+        res = OUMVGateway.index("reviewGatekeeper", workspace_dir=self.test_dir)
+        self.assertEqual(len(res["matches"]), 1, res["matches"])
+        self.assertEqual(res["matches"][0].get("locales"), 3)
+        self.assertEqual(res["totalMatches"], 1)
+        self.assertFalse(res["truncated"])
+
+    def test_index_kinds_excludes_text_fallback_honestly(self):
+        self._write("src/views/DashboardView.tsx", "// Gatekeeper banner lives here\n")
+        self._build_fts()
+
+        res = OUMVGateway.index("Gatekeeper", kinds=["function"], workspace_dir=self.test_dir)
+        self.assertEqual(res["matches"], [])
+        self.assertIn("kinds excludes 'text'", res.get("note", ""))
+
+    def test_index_without_fts_corpus_says_so(self):
+        res = OUMVGateway.index("definitely_absent_zz", workspace_dir=self.test_dir)
+        self.assertEqual(res.get("corpusFiles"), 0)
+        self.assertIn("tokensafe index", res.get("note", ""))
 
     def test_preview_offline_full_file_diff_without_writing(self):
         self._write("app.py", "def a():\n    return 1\n")
