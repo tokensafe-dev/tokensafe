@@ -232,10 +232,20 @@ the security/secret/syntax checks plus your test command; the pre-PR hook blocks
 `git push` / `gh pr create` with a compact fix list in enforce mode; and the
 GitHub App publishes one Check Run plus a sticky 1-screen brief per PR.
 
-Defaults are fail-safe: `dry_run` and `auto_merge_tier0: false`. Policy is read
+Defaults are fail-safe: `dry_run` and a `report` rollout stage. Policy is read
 from the base branch, CI/infra and policy edits are never Tier 0, and deletions
 or renames of hubs escalate instead of disappearing from a post-change graph.
-Setup, config and threat model: [docs/REVIEW_GATEKEEPER.md](docs/REVIEW_GATEKEEPER.md).
+
+Auto-merge is earned, not switched on: `report → approval → full` is promoted
+manually after clean Tier 0 merges, approval requires a CODEOWNER, and a per-repo
+freeze is always one command away. Every decision is hash-chained; outcomes
+(revert/hotfix/incident) produce Tier 0 precision with a Wilson interval and a
+ROI marked `measured` only when the sample supports it. Later phases add
+ownership routing (`review owners`), rule packs + `review explain`, mechanical
+`review fix`, and a self-hosted GitLab path with merge-when-pipeline-succeeds.
+Setup, config and threat model: [docs/REVIEW_GATEKEEPER.md](docs/REVIEW_GATEKEEPER.md);
+audit contract: [docs/REVIEW_AUDIT.md](docs/REVIEW_AUDIT.md); public numbers:
+[docs/REVIEW_BENCHMARK_PROTOCOL.md](docs/REVIEW_BENCHMARK_PROTOCOL.md).
 
 ## Reads, ingress, recovery, and host coverage
 

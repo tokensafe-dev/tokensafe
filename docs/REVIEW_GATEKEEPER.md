@@ -48,7 +48,34 @@ whenever a hotspot is present.
   "test_command": "",
   "test_timeout_seconds": 120,
   "check_ci": true,
-  "semantic_critic": {"enabled": false, "max_bundle_tokens": 4000, "provider": "cloud"}
+  "semantic_critic": {"enabled": false, "max_bundle_tokens": 4000, "provider": "cloud"},
+  "rollout": {
+    "stage": "report",
+    "probation_clean_tier0": 10,
+    "approval_requires_codeowner": true,
+    "freeze": false,
+    "freeze_reason": ""
+  },
+  "outcomes": {
+    "window_days": 7,
+    "hotfix_window_days": 14,
+    "incident_labels": ["incident", "sev1", "sev2", "security"],
+    "revert_patterns": ["^revert\\b", "this reverts commit"]
+  },
+  "roi": {"min_sample": 30, "baseline": "tier_1_2"},
+  "audit": {
+    "enabled": true,
+    "cloud": true,
+    "retention_days": 400,
+    "sink": {"url": "", "token_env": "TOKENSAFE_AUDIT_TOKEN", "format": "jsonl", "batch": 50}
+  },
+  "routing": {"enabled": false, "max_reviewers": 2, "load_balance": true, "exclude_bots": true},
+  "rules": {"packs": ["migrations", "dependencies", "openapi", "network", "license"], "overrides": {}},
+  "fix": {"enabled": false, "allow_tier2": false},
+  "platforms": {
+    "github": {"enabled": true},
+    "gitlab": {"enabled": false, "base_url": "", "token_env": "GITLAB_TOKEN"}
+  }
 }
 ```
 
@@ -58,8 +85,99 @@ whenever a hotspot is present.
   the verdict: failed checks block, pending checks do not.
 - Environment: `TOKENSAFE_REVIEW_MODE` may tighten `dry_run` to `enforce`; a
   downgrade of a committed `enforce` is ignored unless
-  `TOKENSAFE_REVIEW_MODE_ALLOW_DOWNGRADE=1`. `TOKENSAFE_REVIEW_DISABLED=1` is the
-  operator kill switch.
+  `TOKENSAFE_REVIEW_MODE_ALLOW_DOWNGRADE=1`. `TOKENSAFE_REVIEW_DISABLED=1` and
+  `TOKENSAFE_REVIEW_FREEZE=1` are the operator kill switches.
+- `auto_merge_tier0: true` from 5.0/5.1 is migrated to `rollout.stage: "full"`
+  with `rollout.legacy_full_migrated: true`, so an existing setup keeps merging
+  while the UI can ask for a re-confirmation.
+
+## Rollout stages (why auto-merge is no longer a boolean)
+
+| Stage | Action for a clean Tier 0 |
+|---|---|
+| `report` (default) | label only — nothing merges |
+| `approval` | `request_approval`: auto-merge arms after an `APPROVED` review from a CODEOWNER (never the author, never a bot) |
+| `full` | `enable_auto_merge` (the 5.1 behaviour) |
+
+Promotion is manual by contract: `tokensafe review rollout promote approval|full`
+(or the panel button) after `probation_clean_tier0` clean merges. Rollback is the
+same command in reverse, plus `tokensafe review freeze on --reason "..."` for an
+incident; freeze keeps evaluating and commenting but never arms a merge. When a
+repository has no CODEOWNERS entry for the changed files, `approval` accepts any
+non-author approval and records `approval_source: "any_approver"` in the decision.
+
+## Calibration and measured ROI
+
+`tokensafe review stats` answers the only question that matters before trusting
+Tier 0: *how often is a Tier 0 merge followed by a revert, hotfix or incident?*
+
+- Outcomes come from `pull_request.closed`, `pull_request_review` and `push`
+  webhooks (revert message/commit reference, hotfix overlap on the same files,
+  incident labels) and from `tokensafe review outcomes sync` for missed
+  deliveries.
+- `tier_0_precision` is clean merges / all merged Tier 0, always with a 95 %
+  Wilson interval and `N`; `false_escalation_rate` measures Tier 1/2 PRs that
+  merged without changes requested and with ≤1 review comment.
+- ROI is `measured` only with at least `roi.min_sample` merges in both cohorts
+  (median time-to-merge for Tier 0 vs Tier 1/2); otherwise it is labelled
+  `estimated`. `tokensafe review explain` shows the policy hash, rules and
+  evidence behind one verdict.
+
+## Append-only audit
+
+Every decision is written to a hash-chained log (`prev_hash`/`entry_hash`) and
+pushed to the cloud decision log for Team; self-hosted keeps the NDJSON source
+and an optional SIEM sink (`jsonl` or CEF). `tokensafe review audit verify`
+detects tampering, `audit export --format jsonl|cef` feeds a collector, and no
+code path updates or deletes a decision. See
+[REVIEW_AUDIT.md](REVIEW_AUDIT.md).
+
+## Waivers (never a kill switch)
+
+`tokensafe review waive --reason "..." --pr N` mints a bounded waiver (default
+24 h) for the pre-PR loop cap only. Waivers are recorded in the audit log and
+never bypass security blockers: secrets, guard hits, failing CI and policy changes
+stay blocking. This exists so a team does not disable `enforce` to get unstuck.
+
+## Ownership routing, rule packs and mechanical fixes
+
+- `tokensafe review owners` maps changed files to CODEOWNERS (last match wins),
+  falling back to `git blame` over the changed ranges with a 30-day login cache;
+  the least-loaded reviewer (by open review requests) is requested first. GitHub
+  requests `reviewers`; GitLab resolves usernames to reviewer ids.
+- Rule packs (`tokensafe/rules/*.json`) cover migrations, dependency manifests
+  without lockfiles, OpenAPI contract removals, new outbound network calls and
+  license changes. Each hit carries `{id, tier, reason, evidence}`; the maximum
+  tier wins and `rules.overrides` can disable or re-tier one rule by id.
+- `tokensafe review fix` is mechanical only: a configured formatter (ruff/black/
+  prettier), unambiguous imports, and moving a detected secret literal to
+  `os.environ[...]`/`process.env` plus an empty `.env.example` entry. Tier 2 is
+  refused unless `--allow-tier2`, and every applied fix is audited.
+
+## GitLab (self-hosted)
+
+```bash
+GITLAB_TOKEN=glpat-... GITLAB_WEBHOOK_SECRET=... \
+tokensafe review gitlab-serve --host 0.0.0.0 --port 8081
+tokensafe review gitlab-post --project-id 42 --mr 7 --repo group/project
+```
+
+- `POST /webhook/gitlab` compares `X-Gitlab-Token` in constant time, deduplicates
+  `X-Gitlab-Event-UUID`, and handles `merge_request` (open/reopen/update with a
+  new commit/approved/merge/close), `push` and `pipeline` events.
+- The policy is read from the merge request's target branch; CI evidence folds
+  commit statuses; the verdict is a `tokensafe/review-gate` commit status, a
+  sticky note and a tier label.
+- A clean Tier 0 arms GitLab's own *merge when pipeline succeeds*. There is no
+  TokenSafe merge queue on either forge: the required check plus the label are
+  the contract, and teams that want a queue can put GitHub's or Mergify's in
+  front of the same check.
+
+## Public benchmark
+
+Claims about saved review time must be reproducible. The protocol (fixed N,
+window, baseline, percentile reporting, synthetic + opt-in repositories) is in
+[REVIEW_BENCHMARK_PROTOCOL.md](REVIEW_BENCHMARK_PROTOCOL.md).
 
 ## Security model
 

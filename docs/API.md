@@ -38,6 +38,26 @@ Content-Type: application/json
 
 Review mode is deliberately **not** cached in the shared team cache (each PR diff is unique) and returns `success: false` with a 4xx when the provider key is absent. Client-side callers treat a 200 whose `distilled` is not a JSON array as `*_unparsed`, never as "no findings".
 
+## Review Gatekeeper endpoints
+
+Team decision log, outcomes and calibration. Appends accept the Team license as
+`Authorization: Bearer <license>`; reads/exports require an organization owner
+(or an admin session). All writes are idempotent; reads never mutate.
+
+| Method | Endpoint | Auth Required | Headers / Parameters | Description |
+|---|---|---|---|---|
+| `POST` | `/api/team/review/decisions` | **License/Owner** | JSON `{decision}` or `{decisions:[...]}` (≤500) | Append decisions to the team hash chain; a repeated `decision_id` returns the stored record. |
+| `GET` | `/api/team/review/decisions` | **Owner** | `?since=<unix>&limit=&order=asc&format=jsonl` | Paginate or export the chain (`jsonl` = newline-delimited). |
+| `POST` | `/api/team/review/outcomes` | **License/Owner** | JSON `{outcome}` or `{outcomes:[...]}` | Upsert merge/close/revert/hotfix/incident outcomes. |
+| `GET` | `/api/team/review/outcomes` | **Owner** | `?limit=` | Recent outcomes. |
+| `GET` | `/api/team/review/stats` | **Owner** | `?min_sample=30` | Tier 0 precision with Wilson CI, false-escalation rate, per-tier medians, ROI with `basis` (`measured` only with enough samples). |
+| `POST` | `/api/team/github/settings` | **Owner** | JSON `{installation_id, rollout_stage?, freeze?, freeze_reason?, mode?, auto_merge_tier0?, semantic_critic_enabled?}` | Manual rollout promotion and per-repo freeze; never auto-promotes. |
+
+A compact line per decision is also written to `org_audit_log` as
+`review.decision`, so existing audit pagination applies. Decision/outcome record
+shapes and the hash-chain rules are documented in
+[REVIEW_AUDIT.md](REVIEW_AUDIT.md).
+
 ## Remote MCP Endpoint
 
 The same capabilities are also exposed as MCP tools over streamable HTTP at `https://api.tokensafe.dev/mcp` (see [Agent Setup](AGENT_SETUP.md#7-cloud-mcp-endpoint)). Thirteen tools total: four public (`get_public_stats`, `check_latest_version`, `get_setup_instructions`, `search_docs`) and nine license-gated (`get_license_status`, `get_team_metrics`, `distill_prompt`, `team_cache_lookup`, `team_cache_store`, `list_invoices`, `generate_team_seat`, `revoke_team_seat`, `preview_weekly_digest`).
