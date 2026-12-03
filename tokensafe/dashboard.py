@@ -175,6 +175,23 @@ class Dashboard:
             out.append("")
         out.append(f"  {BOLD}Context Traffic:{RESET}     {orig:,} raw ➔ {opt:,} optimized ({events_count} events, all bases incl. estimated)\n")
 
+        # OUMV adoption: the tool that returns graph truth must be visible,
+        # not inferred from savings.
+        try:
+            adoption = self.tracker.get_oumv_adoption()
+        except Exception:
+            adoption = {}
+        if adoption and adoption.get("tool_calls"):
+            def _adopt_pct(value):
+                return f"{value * 100:.1f}%" if value is not None else "n/a"
+            out.append(
+                f"  {BOLD}OUMV Adoption (30d):{RESET}  {adoption['oumv_calls']:,} / "
+                f"{adoption['tool_calls']:,} tool calls ({_adopt_pct(adoption.get('oumv_call_share'))}) · "
+                f"followthrough {_adopt_pct(adoption.get('oumv_followthrough'))} · "
+                f"backed edits {_adopt_pct(adoption.get('oumv_backed_share'))}\n"
+            )
+
+
         # Egress economy (v3.0.0): output tokens cost ~4x input — surfaced apart
         breakdown_early = summary.get("breakdown", {})
         og = breakdown_early.get("OUTPUT_GUARD") or {}
@@ -307,6 +324,35 @@ class Dashboard:
                 f"— history rolled up before measured/estimated were tracked separately; not counted as measured |"
             )
         md.append(f"| Context traffic (all bases) | {orig:,} raw ➔ {opt:,} across {summary['total_events']:,} events |\n")
+
+        try:
+            adoption = self.tracker.get_oumv_adoption()
+        except Exception:
+            adoption = {}
+        if adoption and adoption.get("tool_calls"):
+            def _adopt_pct(value):
+                return f"{value * 100:.1f}%" if value is not None else "n/a"
+            md.append("\n### OUMV Adoption (last 30 days)\n")
+            md.append("| Metric | Value |")
+            md.append("| :--- | :--- |")
+            md.append(
+                f"| **oumv calls** | {adoption['oumv_calls']:,} / {adoption['tool_calls']:,} tool calls "
+                f"({_adopt_pct(adoption.get('oumv_call_share'))}) |"
+            )
+            actions = adoption.get("oumv_by_action") or {}
+            if actions:
+                md.append("| **By action** | " + " · ".join(f"{k} {v}" for k, v in list(actions.items())[:6]) + " |")
+            md.append(
+                f"| **Followthrough** | {adoption['oumv_informed_edit_sessions']} / "
+                f"{adoption.get('supported_edit_sessions', adoption['edit_sessions'])} supported edit sessions "
+                f"({_adopt_pct(adoption.get('oumv_followthrough'))}) |"
+            )
+            md.append(
+                f"| **Backed edits** | {adoption['oumv_backed_edits']} / {adoption['supported_edits']} "
+                f"({_adopt_pct(adoption.get('oumv_backed_share'))}) |"
+            )
+            md.append(f"| **Basis** | event details, {adoption['window_days']}d window |")
+
 
         try:
             usage = self.tracker.get_usage_summary()

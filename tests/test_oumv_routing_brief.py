@@ -31,7 +31,8 @@ class TestOumvRoutingBrief(unittest.TestCase):
         brief = build_workspace_brief(self.tmp)
         self.assertIn("frontend react/react", brief)
         self.assertIn("tokensafe dev", brief)
-        self.assertIn("tokensafe:oumv", brief)
+        self.assertIn("the oumv tool", brief)
+        self.assertNotIn("tokensafe:oumv", brief)
 
     def test_fastapi_brief_routes_through_run_backend(self):
         self._write("requirements.txt", "fastapi\nuvicorn\n")
@@ -54,7 +55,8 @@ class TestOumvRoutingBrief(unittest.TestCase):
         self._write("package.json", json.dumps({"dependencies": {"vue": "^3.5.0", "vite": "^6.0.0"}}))
         brief = build_workspace_brief(self.tmp)
         self.assertIn("tokensafe dev --framework vue", brief)
-        self.assertIn("tokensafe:oumv", brief)
+        self.assertIn("the oumv tool", brief)
+        self.assertNotIn("tokensafe:oumv", brief)
 
     def test_angular_brief_points_at_the_zero_footprint_dev_server(self):
         self._write(
@@ -67,7 +69,8 @@ class TestOumvRoutingBrief(unittest.TestCase):
         brief = build_workspace_brief(self.tmp)
         self.assertIn("frontend angular/angular", brief)
         self.assertIn("tokensafe dev --framework angular", brief)
-        self.assertIn("tokensafe:oumv", brief)
+        self.assertIn("the oumv tool", brief)
+        self.assertNotIn("tokensafe:oumv", brief)
 
     def test_node_brief_explains_how_to_mount(self):
         self._write("package.json", json.dumps({"dependencies": {"express": "^4.19.0"}}))

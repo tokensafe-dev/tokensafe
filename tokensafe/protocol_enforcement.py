@@ -71,7 +71,7 @@ REMINDER_TEXT = (
     "• tokensafe:smart_read_file(path, symbol) — code reads (bounds or force_full when needed)\n"
     "• tokensafe:scoped_search(query, path='.', scope='code') — search (batch queries supported)\n"
     "• tokensafe:apply_edits(edits=[...]) — multi-file edits with inline verification\n"
-    "• tokensafe:oumv(action='observe'|'understand'|'verify') — supported stacks"
+    "• the oumv tool (action='status'|'brief'|'understand') — supported stacks"
 )
 
 

@@ -170,6 +170,7 @@ def _print_help():
     print("  adapters [list]                Catalog of frontend/backend OUMV runtime adapters")
     print("  oumv doctor / status           Diagnose OUMV configuration, ports, and permissions")
     print("  oumv doctor --prune            Remove descriptors with no live OUMV runtime")
+    print("  oumv adoption [--days N] [--json]  OUMV call share, followthrough, backed edits")
     print("  create <name> [--template ...] Greenfield project scaffolder (tokensafe-ui + tokensafe-backend)")
     print("  init [--template ...]          Initialize TokenSafe stack in current directory")
     print("  stats / markdown               Savings analytics (terminal report / .md export)")
@@ -1218,6 +1219,48 @@ def main(argv: Optional[List[str]] = None):
 
     elif command == "oumv":
         sub = args[1] if len(args) > 1 else "status"
+        if sub == "adoption":
+            days = 30
+            for i, arg in enumerate(args):
+                if arg == "--days" and i + 1 < len(args):
+                    try:
+                        days = int(args[i + 1])
+                    except ValueError:
+                        days = 30
+                elif arg.startswith("--days="):
+                    try:
+                        days = int(arg.split("=", 1)[1])
+                    except ValueError:
+                        days = 30
+            adoption = MetricsTracker().get_oumv_adoption(days=days)
+            if "--json" in args:
+                import json as _adoption_json
+                print(_adoption_json.dumps(adoption, indent=2, ensure_ascii=False))
+                return
+
+            def _pct(value):
+                return f"{value * 100:.1f}%" if value is not None else "n/a"
+
+            print(f"\nTokenSafe OUMV adoption (last {adoption['window_days']}d)")
+            print(
+                f"  oumv calls:    {adoption['oumv_calls']:,} / {adoption['tool_calls']:,} "
+                f"tool calls ({_pct(adoption.get('oumv_call_share'))})"
+            )
+            actions = adoption.get("oumv_by_action") or {}
+            if actions:
+                print("  by action:     " + ", ".join(f"{k}={v}" for k, v in actions.items()))
+            print(
+                f"  followthrough: {adoption['oumv_informed_edit_sessions']} / "
+                f"{adoption.get('supported_edit_sessions', adoption['edit_sessions'])} "
+                f"supported edit sessions ({_pct(adoption.get('oumv_followthrough'))})"
+            )
+            print(
+                f"  backed edits:  {adoption['oumv_backed_edits']} / {adoption['supported_edits']} "
+                f"({_pct(adoption.get('oumv_backed_share'))})"
+            )
+            print(f"  basis:         {adoption['basis']} · details kept {adoption['window_days']}d\n")
+            return
+
         # A session may hold several repos: `oumv status --workspace_dir <repo>`
         # must answer for that repo, not for the process cwd. The routing brief
         # and the apply_edits nudge both point at this form.

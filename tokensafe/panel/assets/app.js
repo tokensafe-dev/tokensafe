@@ -203,6 +203,7 @@ function renderOverview() {
   renderTax(quality);
   renderSteps(stats);
   renderLicense(license, health);
+  renderOumvAdoption(stats.oumv_adoption);
   renderVersions(versions, health);
 
   if (health.data_dir) $("#foot-data").textContent = shortPath(health.data_dir);
@@ -319,6 +320,19 @@ function renderTax(quality) {
   $("#tax-note").textContent = hasGrade
     ? `Environment grade ${grade} · ${fmtPct(quality.headroom_pct)} window headroom (${quality.label || ""})`
     : "Static tax is measured locally. Headroom and grade appear after the host reports a prompt size for a session.";
+}
+
+function renderOumvAdoption(adoption) {
+  const data = adoption || {};
+  const share = $("#oumv-share");
+  if (!share) return;
+  const pct = (value) => (value == null ? "—" : `${(value * 100).toFixed(1)}%`);
+  share.textContent = pct(data.oumv_call_share);
+  $("#oumv-tag").textContent = data.tool_calls ? `${fmtInt(data.oumv_calls)} / ${fmtInt(data.tool_calls)}` : "no data";
+  $("#oumv-calls").textContent = data.tool_calls ? `${fmtInt(data.oumv_calls)} / ${fmtInt(data.tool_calls)}` : "—";
+  $("#oumv-follow").textContent = data.supported_edit_sessions ? pct(data.oumv_followthrough) : "—";
+  $("#oumv-backed").textContent = data.supported_edits ? `${fmtInt(data.oumv_backed_edits)} / ${fmtInt(data.supported_edits)}` : "—";
+  $("#oumv-note").textContent = data.note || "Edits with static graph impact.";
 }
 
 function renderTeam() {
