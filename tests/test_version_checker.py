@@ -274,6 +274,12 @@ class TestVersionChecker(unittest.TestCase):
         """cache_only reads must never dial the network: a fresh data dir gets
         the offline-fallback payload so the panel never shows 'unknown' forever."""
         from unittest.mock import patch
+        from tokensafe.version_checker import CACHE_FILE
+        # A fresh data dir really means no cache: an earlier test in this class
+        # can leave a fresh matching cache behind, and cache_only is then
+        # correct to answer from it.
+        if os.path.exists(CACHE_FILE):
+            os.remove(CACHE_FILE)
         with patch("urllib.request.urlopen", side_effect=AssertionError("network touched in cache_only mode")):
             res = VersionChecker.check_version(current_version="2.4.2", cache_only=True)
         self.assertEqual(res["client_version"], "2.4.2")
