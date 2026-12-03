@@ -10,7 +10,7 @@ from __future__ import annotations
 
 # Backend tag (`vX.Y.Z`); the Go module resolves against the matching `go/vX.Y.Z`,
 # which the backend release workflow creates alongside it.
-BACKEND_RELEASE_TAG = "v0.23.8"
+BACKEND_RELEASE_TAG = "v0.23.17"
 
 # Wire version that tag speaks. Printed in briefs so an agent never mixes a
 # backend release with an older protocol line.
