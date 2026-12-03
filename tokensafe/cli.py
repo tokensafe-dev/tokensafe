@@ -2710,7 +2710,7 @@ def main(argv: Optional[List[str]] = None):
         if sub in ("help", "--help") or "--help" in args or "-h" in args:
             print(
                 "\n  tokensafe review [run|init|mode|status|stats|explain|owners|fix|waive|freeze|rollout|audit|outcomes]\n"
-                "                    [link|unlink|github-app-serve|github-app-post]\n"
+                "                    [link|unlink|github-app-serve|github-app-post|gitlab-post|gitlab-serve]\n"
                 "  Options: [--project PATH] [--base REF] [--head REF] [--staged]\n"
                 "           [--json] [--markdown] [--critic] [--no-critic] [--critic-bundle] [--test-cmd CMD]\n"
                 "  Modes:   tokensafe review mode <dry_run|enforce> [--auto-merge-tier0 on|off]\n"
@@ -2723,6 +2723,8 @@ def main(argv: Optional[List[str]] = None):
                 "           tokensafe review unlink --installation-id ID\n"
                 "           tokensafe review github-app-serve [--host 127.0.0.1] [--port 8080]\n"
                 "           tokensafe review github-app-post --repo owner/name --pr N\n"
+                "  GitLab:  tokensafe review gitlab-post --project-id N --mr IID --repo group/project\n"
+                "           tokensafe review gitlab-serve [--host 127.0.0.1] [--port 8081]\n"
             )
             return
 
@@ -2838,6 +2840,48 @@ def main(argv: Optional[List[str]] = None):
                 base=_opt_val("--base"), head=_opt_val("--head"), run_critic=run_critic,
             )
             print(_json.dumps(res, indent=2, ensure_ascii=False))
+            return
+
+        if sub == "gitlab-post":
+            from tokensafe import review_gitlab
+
+            project_id = int(_opt_val("--project-id", "0") or "0")
+            mr_iid = int(_opt_val("--mr", "0") or "0")
+            repo_name = _opt_val("--repo", "") or ""
+            if project_id <= 0 or mr_iid <= 0 or not repo_name:
+                print(
+                    "Usage: tokensafe review gitlab-post --project-id N --mr IID --repo group/project "
+                    "[--base main] [--author LOGIN]"
+                )
+                sys.exit(1)
+            try:
+                res = review_gitlab.post_current_repo_mr(
+                    ws,
+                    project_id=project_id,
+                    mr_iid=mr_iid,
+                    repo_full_name=repo_name,
+                    target_branch=_opt_val("--base"),
+                    author=_opt_val("--author", "") or "",
+                )
+            except Exception as exc:
+                print(f"\n\033[31m✖ {exc}\033[0m\n")
+                sys.exit(1)
+            print(_json.dumps(res, indent=2, ensure_ascii=False))
+            return
+
+        if sub == "gitlab-serve":
+            from tokensafe import review_gitlab
+
+            host = _opt_val("--host", "127.0.0.1") or "127.0.0.1"
+            port = int(_opt_val("--port", "8081") or "8081")
+            try:
+                print(f"TokenSafe GitLab webhook listening on http://{host}:{port}/webhook/gitlab")
+                review_gitlab.serve_gitlab_webhook(host, port)
+            except KeyboardInterrupt:
+                return
+            except Exception as exc:
+                print(f"\n\033[31m✖ {exc}\033[0m\n")
+                sys.exit(1)
             return
 
         if sub == "stats":

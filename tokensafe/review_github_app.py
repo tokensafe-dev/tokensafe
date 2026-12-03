@@ -35,6 +35,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from tokensafe.review_brief import STICKY_COMMENT_MARKER, render_markdown
 from tokensafe.review_gate import ReviewReport, evaluate_review
+from tokensafe.review_platform import ReviewPlatform
 from tokensafe.review_policy import check_access, load_config_from_dict
 
 _TIER_LABELS = ("tokensafe:tier-0", "tokensafe:tier-1", "tokensafe:tier-2")
@@ -353,6 +354,37 @@ def publish_pr_review(
         "auto_merge": auto_merge_res,
         "reviewers": reviewers_res,
     }
+
+
+class GitHubPlatform(ReviewPlatform):
+    """Thin ReviewPlatform adapter over one pull request."""
+
+    name = "github"
+
+    def __init__(self, owner: str, repo: str, pr_number: int, head_sha: str, token: str, pr_node_id: str = ""):
+        self.owner = owner
+        self.repo = repo
+        self.pr_number = int(pr_number)
+        self.head_sha = str(head_sha or "")
+        self.token = token
+        self.pr_node_id = str(pr_node_id or "")
+
+    def publish(self, verdict: Dict[str, Any]) -> Dict[str, Any]:
+        return publish_pr_review(
+            owner=self.owner,
+            repo=self.repo,
+            pr_number=self.pr_number,
+            head_sha=str(verdict.get("head_sha") or self.head_sha),
+            token=self.token,
+            report=verdict["report"],
+            pr_node_id=self.pr_node_id,
+        )
+
+    def request_reviewers(self, logins: List[str]) -> Dict[str, Any]:
+        return _request_reviewers(self.owner, self.repo, self.pr_number, self.token, list(logins or []))
+
+    def enable_merge(self, verdict: Dict[str, Any]) -> Dict[str, Any]:
+        return _enable_auto_merge(self.pr_node_id, self.token)
 
 
 def _git_auth_env(token: str) -> Dict[str, str]:

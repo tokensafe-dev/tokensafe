@@ -510,6 +510,8 @@ def _apply_ci_evidence(
     status = str(ci_evidence.get("status") or "skipped").lower()
     if status not in ("passed", "failed", "pending", "skipped"):
         status = "skipped"
+    provider = str(ci_evidence.get("provider") or "github").strip().lower() or "github"
+    provider_label = "GitLab" if provider == "gitlab" else "GitHub"
     evidence.ci_checks = status
 
     if status == "failed":
@@ -518,19 +520,19 @@ def _apply_ci_evidence(
         return [
             ReviewFinding(
                 file="(CI)",
-                symbol="github-checks",
+                symbol=f"{provider}-checks",
                 line=1,
                 severity="blocker",
                 category="tests",
-                message=f"GitHub checks failed{detail}",
+                message=f"{provider_label} checks failed{detail}",
                 fix_hint="Make the required CI checks green before requesting review.",
             )
         ]
     if status == "passed" and evidence.tests_check == "skipped":
         evidence.tests_check = "passed"
-        evidence.tests_source = "github"
+        evidence.tests_source = provider
     elif status == "pending":
-        evidence.details.append("GitHub checks are still running; re-run the gate after CI completes.")
+        evidence.details.append(f"{provider_label} checks are still running; re-run the gate after CI completes.")
     return []
 
 
