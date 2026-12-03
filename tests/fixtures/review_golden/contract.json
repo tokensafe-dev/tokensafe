@@ -121,5 +121,36 @@
       "expect": ["license.terms_changed"],
       "expect_tier": "tier_2"
     }
+  ],
+  "stats": [
+    {
+      "name": "measured_roi",
+      "min_sample": 30,
+      "tier0": {"count": 30, "minutes": 5, "dirty": 0},
+      "tier1": {"count": 30, "minutes": 20, "returned": 0, "changes_requested": 0, "comments": 0},
+      "expect": {
+        "tier_0_precision": 1.0,
+        "tier_0_merged": 30,
+        "tier_0_dirty": 0,
+        "false_escalation_rate": 1.0,
+        "roi_basis": "measured",
+        "minutes_saved_per_pr": 15.0,
+        "sample_sufficient": true
+      }
+    },
+    {
+      "name": "small_sample_stays_estimated",
+      "min_sample": 30,
+      "tier0": {"count": 2, "minutes": 5, "dirty": 1},
+      "tier1": {"count": 2, "minutes": 20, "returned": 1, "changes_requested": 1, "comments": 2},
+      "expect": {
+        "tier_0_precision": 0.5,
+        "tier_0_merged": 2,
+        "tier_0_dirty": 1,
+        "false_escalation_rate": 0.0,
+        "roi_basis": "estimated",
+        "sample_sufficient": false
+      }
+    }
   ]
 }

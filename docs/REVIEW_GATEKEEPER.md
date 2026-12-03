@@ -212,6 +212,14 @@ tokensafe review github-app-serve --host 0.0.0.0 --port 8080
   `enablePullRequestAutoMerge` only for Tier 0 in enforce mode with the flag on.
 - `GITHUB_TOKEN` + `tokensafe review github-app-post --repo owner/name --pr N`
   publishes from a developer machine without the webhook server.
+- Required App permissions: **Checks: write** (check runs), **Contents: read**
+  (base policy, CODEOWNERS, repository tree), **Pull requests: write** (labels,
+  reviewer requests, GraphQL auto-merge), **Metadata: read**. Add
+  **Members: read** only if you want the team-membership fallback for approvals.
+- Required event subscriptions: `pull_request`, `pull_request_review`, `push`
+  and `installation`. Without `push` the calibration ledger cannot see reverts or
+  hotfixes; without `pull_request_review` the `approval` stage never arms;
+  without `installation` suspended/deleted installs keep being evaluated.
 
 ## MCP
 
