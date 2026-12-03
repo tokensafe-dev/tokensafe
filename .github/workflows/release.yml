@@ -90,18 +90,23 @@ jobs:
         # 4.6.2 took 55 minutes, 4.6.3 was reported green to GitHub while npm had
         # nothing). Wait up to ~65 minutes, then fail the tag so a release can never
         # be "green" without an installable artifact.
+        #
+        # The version DOCUMENT answering 200 is not enough: on 2026-12-03 the 5.5.1
+        # metadata row existed (and `latest` had already moved to it) while the
+        # tarball answered 404, so `npm i -g tokensafe` was broken. Fetch the
+        # tarball itself, exactly like the backend's npm-dist-tag workflow does.
         run: |
           VERSION=$(python3 -c "import json;print(json.load(open('package.json'))['version'])")
           for i in $(seq 1 26); do
-            CODE=$(curl -s -o /dev/null -w '%{http_code}' "https://registry.npmjs.org/tokensafe/${VERSION}?t=$(date +%s)")
-            if [ "$CODE" = "200" ]; then
-              echo "tokensafe@${VERSION} is available on npm."
+            TARBALL=$(npm view "tokensafe@${VERSION}" dist.tarball 2>/dev/null || true)
+            if [ -n "$TARBALL" ] && curl -fsSL -o /dev/null "$TARBALL"; then
+              echo "tokensafe@${VERSION} tarball is installable: $TARBALL"
               exit 0
             fi
-            echo "attempt ${i}/26: registry HTTP ${CODE} for tokensafe@${VERSION} (npm validation queue)"
+            echo "attempt ${i}/26: tarball for tokensafe@${VERSION} does not answer yet (npm validation queue)"
             sleep 150
           done
-          echo "::error::tokensafe@${VERSION} is not visible on the npm registry after ~65 minutes."
+          echo "::error::tokensafe@${VERSION} metadata exists but its tarball is still missing after ~65 minutes."
           echo "If the publish is staged, approve it on npmjs.com (package → pending publish) or rerun with an OTP."
           exit 1
 
@@ -115,6 +120,14 @@ jobs:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           VERSION=$(python3 -c "import json;print(json.load(open('package.json'))['version'])")
+          # Only an installable version may hold the tag: a staged publish leaves a
+          # metadata row whose tarball 404s, and moving `latest` onto it breaks
+          # `npx tokensafe` for every user.
+          TARBALL=$(npm view "tokensafe@${VERSION}" dist.tarball 2>/dev/null || true)
+          if [ -z "$TARBALL" ] || ! curl -fsSL -o /dev/null "$TARBALL"; then
+            echo "::error::refusing to move npm latest to ${VERSION}: its tarball does not answer."
+            exit 1
+          fi
           CURRENT=$(npm view tokensafe dist-tags.latest 2>/dev/null || echo "")
           if [ "$CURRENT" = "$VERSION" ]; then
             echo "npm latest already points at tokensafe@${VERSION}."
