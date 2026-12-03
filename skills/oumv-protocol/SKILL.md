@@ -3,7 +3,7 @@ name: oumv-protocol
 description: "OUMV (Observe, Understand, Mutate, Verify) protocol guide for agents working on a running frontend or backend through tokensafe:oumv or an OUMV JSON-RPC endpoint (/__oumv/rpc). Use when a workspace has an OUMV-supported stack, when asked why a UI state or request fails, before editing with an OCC expectedVersion, when verifying an endpoint or UI action, or when handling an OUMV error code (-32001 to -32012)."
 ---
 
-# OUMV protocol (wire 1.11.0, spec revision v1.37, release v1.17.16)
+# OUMV protocol (wire 1.11.0, spec revision v1.38, release v1.17.17)
 
 One protocol, two profiles: **frontend** (components, surface, signals) and **backend** (endpoints, DTOs, traces). JSON-RPC 2.0; HTTP `POST <base>/__oumv/rpc` is mandatory, SSE/WebSocket are optional and advertised, stdio serves CLI/MCP bridges.
 
