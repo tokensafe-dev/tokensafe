@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from tokensafe.diff_slicer import DiffSlicer
+from tokensafe.file_kinds import is_doc_like, is_infra_like, is_policy_file
 from tokensafe.guard import TokenSafeGuard
 from tokensafe.review_policy import load_config
 
@@ -32,8 +33,12 @@ _SIGNATURE_LINE_RE = re.compile(
     r"@(?:app|router|bp|api)\.(?:get|post|put|patch|delete|route|api_route)\b)",
     re.IGNORECASE,
 )
+_SYMBOL_NAME_RE = re.compile(
+    r"(?:def|class|func|fn|interface|type|enum|struct|trait|const|let|var)\s+([A-Za-z_$][\w$]*)"
+)
 _SCHEMA_EXTS = (".sql", ".prisma", ".proto", ".graphql", ".gql")
 _SCHEMA_FILES = ("openapi.json", "openapi.yaml", "openapi.yml", "swagger.json", "swagger.yaml")
+_MAX_PREIMAGE_BYTES = 2 * 1024 * 1024
 
 
 @dataclass
@@ -69,16 +74,22 @@ class ChangedHunk:
 @dataclass
 class ChangedFile:
     path: str
+    old_path: str = ""
+    status: str = "modified"  # modified | added | deleted | renamed
+    is_binary: bool = False
     ignored_asset: bool = False
     is_test: bool = False
     is_doc: bool = False
     is_schema: bool = False
+    is_infra: bool = False
+    is_policy: bool = False
     is_god_node: bool = False
     centrality: int = 0
     importers_count: int = 0
     callers_count: int = 0
     importers_sample: List[str] = field(default_factory=list)
     callers_sample: List[str] = field(default_factory=list)
+    text_refs: int = 0
     endpoints_count: int = 0
     critical_matches: List[str] = field(default_factory=list)
     hunks: List[ChangedHunk] = field(default_factory=list)
@@ -86,16 +97,22 @@ class ChangedFile:
     def to_dict(self) -> Dict[str, Any]:
         return {
             "path": self.path,
+            "old_path": self.old_path,
+            "status": self.status,
+            "is_binary": self.is_binary,
             "ignored_asset": self.ignored_asset,
             "is_test": self.is_test,
             "is_doc": self.is_doc,
             "is_schema": self.is_schema,
+            "is_infra": self.is_infra,
+            "is_policy": self.is_policy,
             "is_god_node": self.is_god_node,
             "centrality": self.centrality,
             "importers_count": self.importers_count,
             "callers_count": self.callers_count,
             "importers_sample": self.importers_sample,
             "callers_sample": self.callers_sample,
+            "text_refs": self.text_refs,
             "endpoints_count": self.endpoints_count,
             "critical_matches": self.critical_matches,
             "hunks_count": len(self.hunks),
@@ -122,6 +139,7 @@ class RiskAssessment:
     orig_diff_tokens: int
     sliced_diff: str
     sliced_diff_tokens: int
+    file_operations: List[Dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -142,6 +160,7 @@ class RiskAssessment:
             "mechanical_summary": self.mechanical_summary,
             "orig_diff_tokens": self.orig_diff_tokens,
             "sliced_diff_tokens": self.sliced_diff_tokens,
+            "file_operations": self.file_operations,
         }
 
 
@@ -159,6 +178,21 @@ def _run_git(workspace: str, args: Sequence[str], timeout: float = 10.0) -> Tupl
         return 1, ""
 
 
+def resolve_workspace(workspace: str) -> str:
+    """Resolve the git toplevel so subdirectory callers still see the whole repo."""
+    ws = os.path.abspath(workspace or ".")
+    try:
+        if not os.path.isdir(ws):
+            return ws
+    except OSError:
+        return ws
+    rc, out = _run_git(ws, ["rev-parse", "--show-toplevel"])
+    top = (out or "").strip()
+    if rc == 0 and top and os.path.isdir(top):
+        return os.path.abspath(top)
+    return ws
+
+
 def _resolve_base_ref(workspace: str, preferred: str) -> str:
     candidates = [preferred] if preferred else []
     for fallback in ("origin/main", "main", "origin/master", "master", "HEAD~1"):
@@ -171,14 +205,51 @@ def _resolve_base_ref(workspace: str, preferred: str) -> str:
     return "HEAD"
 
 
+def _push_base_ref(workspace: str, cfg: Dict[str, Any]) -> Tuple[str, bool]:
+    """Resolve the ref a `git push` is compared against.
+
+    Returns (base_ref, has_upstream). `has_upstream=False` means the branch was
+    never pushed, so the safe fallback is the last commit.
+    """
+    rc, branch_out = _run_git(workspace, ["rev-parse", "--abbrev-ref", "HEAD"])
+    branch = (branch_out or "").strip() if rc == 0 else ""
+    if branch and branch != "HEAD":
+        for upstream_args in (["@{push}"], ["@{upstream}"]):
+            rc, out = _run_git(
+                workspace,
+                ["rev-parse", "--abbrev-ref", "--symbolic-full-name", *upstream_args],
+            )
+            ref = (out or "").strip()
+            if rc == 0 and ref and ref not in ("@{push}", "@{upstream}"):
+                return ref, True
+    configured = str(cfg.get("base_branch") or "main")
+    candidates = []
+    if branch and branch != "HEAD":
+        candidates.append(f"origin/{branch}")
+    candidates.append(configured)
+    candidates.append(f"origin/{configured}")
+    for ref in candidates:
+        rc, _ = _run_git(workspace, ["rev-parse", "--verify", "--quiet", ref])
+        if rc == 0:
+            return ref, True
+    if branch and branch != "HEAD":
+        return "HEAD~1", False
+    return _resolve_base_ref(workspace, configured), False
+
+
 def collect_git_diff(
     workspace: str,
     base: Optional[str] = None,
     head: Optional[str] = None,
     staged: bool = False,
+    for_push: bool = False,
 ) -> Tuple[str, str, str]:
-    """Collect unified diff (-U2) for staged, branch range, or working tree."""
-    ws = os.path.abspath(workspace or ".")
+    """Collect unified diff (-U2) for staged, branch range, push or working tree.
+
+    `for_push=True` is the pre-PR hook path: it must review the commits being
+    pushed, never the dirty working tree (which an agent can leave behind).
+    """
+    ws = resolve_workspace(workspace)
     if staged:
         rc, out = _run_git(ws, ["diff", "--cached", "-U2"])
         return (out if rc == 0 else ""), "INDEX", "STAGED"
@@ -194,18 +265,63 @@ def collect_git_diff(
             rc, out = _run_git(ws, ["diff", "-U2", b_ref, h_ref])
         return (out if rc == 0 else ""), b_ref, h_ref
 
+    cfg = load_config(ws)
+    if for_push:
+        b_ref, has_upstream = _push_base_ref(ws, cfg)
+        if b_ref and b_ref != "HEAD":
+            rc, out = _run_git(ws, ["diff", "-U2", f"{b_ref}...HEAD"])
+            if rc != 0 or not out.strip():
+                rc, out = _run_git(ws, ["diff", "-U2", b_ref, "HEAD"])
+            if out.strip():
+                return out, b_ref, "HEAD"
+            if has_upstream:
+                # Nothing to push: do not fabricate a range from the last commit.
+                return "", b_ref, "HEAD"
+        if b_ref == "HEAD~1" or not has_upstream:
+            rc, out = _run_git(ws, ["diff", "-U2", "HEAD~1", "HEAD"])
+            return (out if rc == 0 else ""), "HEAD~1", "HEAD"
+        return "", b_ref, "HEAD"
+
     # Default local pre-PR flow: working tree vs HEAD if dirty, else branch vs base
     rc_wt, out_wt = _run_git(ws, ["diff", "-U2", "HEAD"])
     if rc_wt == 0 and out_wt.strip():
         return out_wt, "HEAD", "WORKING"
 
-    cfg = load_config(ws)
     b_ref = _resolve_base_ref(ws, str(cfg.get("base_branch") or "main"))
     if b_ref != "HEAD":
         rc, out = _run_git(ws, ["diff", "-U2", f"{b_ref}...HEAD"])
         if rc == 0 and out.strip():
             return out, b_ref, "HEAD"
     return "", b_ref, "HEAD"
+
+
+def _decode_git_path(raw: str) -> str:
+    path = (raw or "").strip()
+    if len(path) >= 2 and path[0] == '"' and path[-1] == '"':
+        path = path[1:-1]
+        path = path.replace('\\"', '"').replace("\\t", "\t").replace("\\\\", "\\")
+    return path.replace("\\", "/")
+
+
+def _diff_git_paths(line: str) -> Tuple[str, str]:
+    """Return (a_path, b_path) from `diff --git a/... b/...` (rename-aware)."""
+    body = line[len("diff --git ") :].strip()
+    if body.startswith('"'):
+        parts = re.findall(r'"((?:\\.|[^"])*)"', body)
+        if len(parts) >= 2:
+            a_raw, b_raw = parts[0], parts[1]
+        else:
+            a_raw = b_raw = body
+    else:
+        a_raw, sep, b_raw = body.partition(" b/")
+        b_raw = "b/" + b_raw if sep else body
+    a_path = _decode_git_path(a_raw)
+    b_path = _decode_git_path(b_raw)
+    if a_path.startswith("a/"):
+        a_path = a_path[2:]
+    if b_path.startswith("b/"):
+        b_path = b_path[2:]
+    return a_path, b_path
 
 
 def parse_unified_diff(raw_diff: str) -> List[ChangedFile]:
@@ -217,19 +333,18 @@ def parse_unified_diff(raw_diff: str) -> List[ChangedFile]:
 
     for line in (raw_diff or "").splitlines():
         if line.startswith("diff --git "):
-            m = re.match(r'^diff --git\s+"?(?:a/)?(.+?)"?\s+"?(?:b/)?(.+?)"?\s*$', line)
-            rel = (m.group(2) if m else line.split(" ")[-1].strip('"')).replace("\\", "/")
-            if rel.startswith("b/"):
-                rel = rel[2:]
+            a_path, b_path = _diff_git_paths(line)
+            rel = b_path or a_path
             is_ignored = any(p in rel for p in DiffSlicer.IGNORED_DIFF_PATTERNS) or rel.endswith(
                 (".lock", ".lockb", ".sum", ".map", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".woff2")
             )
             lower = rel.lower()
             cur_file = ChangedFile(
                 path=rel,
+                old_path="",
                 ignored_asset=is_ignored,
                 is_test=TokenSafeGuard.is_test_file(rel),
-                is_doc=TokenSafeGuard.is_doc_file(rel),
+                is_doc=is_doc_like(rel),
                 is_schema=lower.endswith(_SCHEMA_EXTS) or os.path.basename(lower) in _SCHEMA_FILES,
             )
             files.append(cur_file)
@@ -237,6 +352,32 @@ def parse_unified_diff(raw_diff: str) -> List[ChangedFile]:
             continue
 
         if cur_file is None or cur_file.ignored_asset:
+            continue
+
+        if line.startswith("deleted file mode"):
+            cur_file.status = "deleted"
+            continue
+        if line.startswith("new file mode"):
+            cur_file.status = "added"
+            continue
+        if line.startswith("rename from "):
+            cur_file.old_path = _decode_git_path(line[len("rename from ") :])
+            cur_file.status = "renamed"
+            continue
+        if line.startswith("rename to "):
+            cur_file.path = _decode_git_path(line[len("rename to ") :]) or cur_file.path
+            cur_file.status = "renamed"
+            continue
+        if line.startswith("similarity index") or line.startswith("index "):
+            continue
+        if line.startswith("Binary files "):
+            cur_file.is_binary = True
+            continue
+        if line.startswith("--- ") and line[4:].strip() == "/dev/null":
+            cur_file.status = "added"
+            continue
+        if line.startswith("+++ ") and line[4:].strip() == "/dev/null":
+            cur_file.status = "deleted"
             continue
 
         if line.startswith("@@ "):
@@ -333,35 +474,130 @@ def _hunk_symbols(graph: Any, rel_path: str, hunk: ChangedHunk) -> Tuple[List[Di
     return matched, sig_changed
 
 
+def _is_public_symbol(name: str) -> bool:
+    base = (name or "").strip()
+    return bool(base) and not base.startswith("_")
+
+
+def _symbol_name_from_line(line: str) -> str:
+    m = _SYMBOL_NAME_RE.search(line or "")
+    return m.group(1) if m else ""
+
+
+def _hunk_removed_symbols(cf: ChangedFile) -> List[str]:
+    """Fallback symbol list from the removed lines when the pre-image is unavailable."""
+    names: List[str] = []
+    for hunk in cf.hunks:
+        for line in hunk.removed_lines:
+            if _SIGNATURE_LINE_RE.match(line):
+                name = _symbol_name_from_line(line)
+                if name and name not in names:
+                    names.append(name)
+        for sym in hunk.symbols:
+            name = str(sym.get("name") or "")
+            if name and name not in names:
+                names.append(name)
+    return names
+
+
+def _base_file_text(workspace: str, ref: str, rel_path: str) -> str:
+    if not ref or not rel_path:
+        return ""
+    rc, out = _run_git(workspace, ["show", f"{ref}:{rel_path}"], timeout=15.0)
+    if rc != 0 or not out:
+        return ""
+    if len(out.encode("utf-8", "ignore")) > _MAX_PREIMAGE_BYTES:
+        return ""
+    return out
+
+
+def _base_symbols(workspace: str, ref: str, rel_path: str) -> List[str]:
+    """Names declared in the pre-image of a deleted/renamed file."""
+    text = _base_file_text(workspace, ref, rel_path)
+    if not text:
+        return []
+    ext = os.path.splitext(rel_path)[1].lower()
+    names: List[str] = []
+    try:
+        from tokensafe.treesitter_backend import TreeSitterBackend
+
+        data = TreeSitterBackend.extract_graph_data(text, ext, rel_path)
+        for sym in (data or {}).get("symbols") or []:
+            name = str(sym.get("name") or "").strip()
+            if name and name not in names:
+                names.append(name)
+    except Exception:
+        names = []
+    if not names:
+        for line in text.splitlines():
+            if _SIGNATURE_LINE_RE.match(line):
+                name = _symbol_name_from_line(line)
+                if name and name not in names:
+                    names.append(name)
+    return names
+
+
+def _missing_file_impact(graph: Any, rel_path: str, *, exclude_file: str = "") -> Tuple[int, int]:
+    """Estimate dependents of a path that no longer exists in the graph.
+
+    A post-change scan purges the file node and its incoming edges, so
+    `get_file_impact_summary` returns zeros. `get_static_impact` still runs the
+    bounded text-level reference scan, which is the only honest signal left.
+    """
+    try:
+        res = graph.get_static_impact(rel_path, max_depth=1)
+    except Exception:
+        return 0, 0
+    if not isinstance(res, dict):
+        return 0, 0
+    direct_entries = [d for d in (res.get("directDependents") or []) if isinstance(d, dict)]
+    direct = len({str(d.get("file") or d.get("name") or "") for d in direct_entries})
+    refs = [r for r in (res.get("textLevelReferences") or []) if isinstance(r, dict)]
+    refs = [r for r in refs if str(r.get("file") or "") != exclude_file]
+    text = max(len(refs), int((res.get("counts") or {}).get("textLevel") or 0))
+    return direct, text
+
+
 def _find_routes_for_files(workspace: str, graph: Any, rel_paths: Sequence[str]) -> List[Dict[str, Any]]:
     routes: List[Dict[str, Any]] = []
-    seen: Set[Tuple[str, str, int]] = set()
+    seen: Set[Tuple[str, str, str, int]] = set()
     for rel in rel_paths:
         for ep in graph.file_endpoints.get(rel, []) or []:
+            line = 0
+            handler = ""
             if isinstance(ep, dict):
                 verb = str(ep.get("verb") or ep.get("method") or "ANY")
                 path = str(ep.get("route") or ep.get("path") or "")
                 line = int(ep.get("line") or 0)
+                handler = str(ep.get("handler") or "")
+            elif isinstance(ep, (tuple, list)) and len(ep) >= 3:
+                # GraphEngine stores (norm_route, sym_key, http_method).
+                path = str(ep[0] or "")
+                handler = str(ep[1] or "")
+                verb = str(ep[2] or "ANY")
             else:
-                verb, path, line = "ROUTE", str(ep), 0
-            key = (rel, path, line)
+                verb, path = "ROUTE", str(ep)
+            key = (rel, verb, path, line)
             if key not in seen:
                 seen.add(key)
-                routes.append({"file": rel, "verb": verb, "route": path, "line": line})
+                routes.append({"file": rel, "verb": verb, "route": path, "line": line, "handler": handler})
 
-    # Fallback check with route_index on code files that had no cached file_endpoints
+    # Fallback for code files the graph has no cached endpoints for.
     try:
         from tokensafe.route_index import find_registrations
-        abs_targets = [
-            os.path.join(workspace, rel)
+
+        rel_targets = [
+            rel
             for rel in rel_paths
             if not graph.file_endpoints.get(rel) and os.path.isfile(os.path.join(workspace, rel))
         ]
-        if abs_targets:
-            hits, _ = find_registrations(workspace, "", "", files=abs_targets, max_hits=12)
+        if rel_targets:
+            hits, _ = find_registrations(
+                workspace, "", "", files=rel_targets, max_hits=12, match_all=True
+            )
             for h in hits:
-                rel = os.path.relpath(h.file, workspace).replace("\\", "/")
-                key = (rel, h.route, h.line)
+                rel = os.path.relpath(h.file, workspace).replace("\\", "/") if os.path.isabs(h.file) else h.file
+                key = (rel, h.verb, h.route, int(h.line or 0))
                 if key not in seen:
                     seen.add(key)
                     routes.append({
@@ -384,13 +620,16 @@ def assess_risk(
     head: Optional[str] = None,
     staged: bool = False,
     config: Optional[Dict[str, Any]] = None,
+    for_push: bool = False,
 ) -> RiskAssessment:
     """Assess deterministic PR/diff risk against GraphEngine and RouteIndex."""
-    ws = os.path.abspath(workspace or ".")
+    ws = resolve_workspace(workspace)
     cfg = config if isinstance(config, dict) else load_config(ws)
 
     if raw_diff is None:
-        raw_diff, base_ref, head_ref = collect_git_diff(ws, base=base, head=head, staged=staged)
+        raw_diff, base_ref, head_ref = collect_git_diff(
+            ws, base=base, head=head, staged=staged, for_push=for_push
+        )
     else:
         base_ref = base or str(cfg.get("base_branch") or "main")
         head_ref = head or "HEAD"
@@ -419,6 +658,7 @@ def assess_risk(
             orig_diff_tokens=orig_tokens,
             sliced_diff=sliced_diff,
             sliced_diff_tokens=sliced_tokens,
+            file_operations=[],
         )
 
     from tokensafe.graph_engine import GraphEngine
@@ -434,6 +674,8 @@ def assess_risk(
     contract_changes: List[Dict[str, Any]] = []
     critical_paths_hit: List[str] = []
     hotspots: List[ChangedHunk] = []
+    file_operations: List[Dict[str, Any]] = []
+    structural: List[str] = []
     mechanical_summary = {"tests": 0, "docs": 0, "assets": 0, "leaf_hunks": 0}
     code_rel_paths: List[str] = []
 
@@ -445,15 +687,29 @@ def assess_risk(
             if cf.ignored_asset:
                 mechanical_summary["assets"] += 1
                 continue
-            if cf.is_doc:
+
+            cf.is_infra = is_infra_like(cf.path) or (bool(cf.old_path) and is_infra_like(cf.old_path))
+            cf.is_policy = is_policy_file(cf.path) or (bool(cf.old_path) and is_policy_file(cf.old_path))
+            if cf.is_infra and "infra_change" not in structural:
+                structural.append("infra_change")
+            if cf.is_policy and "policy_file_modified" not in structural:
+                structural.append("policy_file_modified")
+
+            # Documentation and tests stay mechanical, but only with the narrow
+            # classifier: .yml/.json are infrastructure, not docs.
+            if cf.is_doc and not cf.is_infra:
                 mechanical_summary["docs"] += len(cf.hunks) or 1
                 continue
-            if cf.is_test:
+            if cf.is_test and not cf.is_infra:
                 mechanical_summary["tests"] += len(cf.hunks) or 1
                 continue
 
             code_rel_paths.append(cf.path)
             cf.critical_matches = _is_critical_path(cf.path, critical_patterns)
+            if cf.old_path:
+                for m in _is_critical_path(cf.old_path, critical_patterns):
+                    if m not in cf.critical_matches:
+                        cf.critical_matches.append(m)
             for m in cf.critical_matches:
                 if f"{cf.path} ({m})" not in critical_paths_hit:
                     critical_paths_hit.append(f"{cf.path} ({m})")
@@ -469,7 +725,13 @@ def assess_risk(
             blast_radius_set.update(cf.callers_sample)
 
             god_entry = god_map.get(cf.path)
-            is_real_hub = bool(god_entry and (int(god_entry.get("dependents") or 0) >= 2 or int(god_entry.get("centrality") or 0) >= 4))
+            is_real_hub = bool(
+                god_entry
+                and (
+                    int(god_entry.get("dependents") or 0) >= 2
+                    or int(god_entry.get("centrality") or 0) >= 4
+                )
+            )
             if is_real_hub or cf.importers_count >= 5:
                 cf.is_god_node = True
                 g_info = god_entry or {
@@ -482,14 +744,46 @@ def assess_risk(
                 cf.centrality = int(g_info.get("centrality") or 0)
                 god_nodes_hit.append(g_info)
 
+            if cf.status in ("deleted", "renamed"):
+                old_path = cf.old_path or cf.path
+                base_names = _base_symbols(ws, base_ref, old_path) or _hunk_removed_symbols(cf)
+                public_names = [n for n in base_names if _is_public_symbol(n)]
+                direct, text_refs = _missing_file_impact(graph, old_path, exclude_file=cf.path)
+                cf.text_refs = text_refs
+                file_operations.append(
+                    {
+                        "path": cf.path,
+                        "old_path": old_path,
+                        "status": cf.status,
+                        "removed_symbols": base_names[:20],
+                        "public_symbols": public_names[:20],
+                        "direct_dependents": direct,
+                        "text_refs": text_refs,
+                    }
+                )
+                hub = bool(public_names) or direct >= 1 or text_refs >= 3
+                if cf.is_policy or cf.is_infra or cf.critical_matches or hub:
+                    marker = "deleted_hub" if cf.status == "deleted" else "renamed_hub"
+                    if marker not in structural:
+                        structural.append(marker)
+                cf.is_god_node = cf.is_god_node or hub
+
             for hunk in cf.hunks:
                 syms, sig_changed = _hunk_symbols(graph, cf.path, hunk)
                 hunk.symbols = syms
                 hunk.signature_changed = sig_changed
 
                 h_reasons: List[str] = []
+                if cf.status == "deleted":
+                    h_reasons.append("file deleted")
+                elif cf.status == "renamed":
+                    h_reasons.append("file renamed")
                 if cf.critical_matches:
                     h_reasons.append(f"critical path ({', '.join(cf.critical_matches)})")
+                if cf.is_policy:
+                    h_reasons.append("review policy file")
+                if cf.is_infra:
+                    h_reasons.append("CI/CD or infrastructure")
                 if cf.is_schema:
                     h_reasons.append("schema/migration edit")
                 if cf.is_god_node:
@@ -540,6 +834,17 @@ def assess_risk(
         score += 40
         escalated_by.append("critical_path_touched")
         reasons.append(f"Touches critical path(s): {', '.join(critical_paths_hit[:4])}.")
+    if file_operations:
+        score += min(30, 15 + 5 * len(file_operations))
+        reasons.append(
+            "Deletes or renames "
+            + ", ".join(f"{op['status']} `{op['old_path']}`" for op in file_operations[:3])
+            + "."
+        )
+
+    for marker in structural:
+        if marker not in escalated_by:
+            escalated_by.append(marker)
 
     # Isolated production edit without high centrality still gets a small base score
     prod_code_files = [cf for cf in changed_files if not cf.ignored_asset and not cf.is_test and not cf.is_doc]
@@ -567,6 +872,12 @@ def assess_risk(
     else:
         tier = "tier_2"
 
+    # Tier 0 is reserved for genuinely mechanical work. A hotspot (route handler,
+    # contract edge, God Node) or a structural edit is never auto-merge eligible.
+    if tier == "tier_0" and (hotspots or file_operations):
+        tier = "tier_1"
+        reasons.append("Hotspot or structural edit present — auto-merge disabled.")
+
     # Keep hotspots ordered by risk severity (critical/schema/contract/God Node first)
     hotspots.sort(key=lambda h: (h.signature_changed, len(h.hotspot_reasons), len(h.added_lines)), reverse=True)
 
@@ -589,4 +900,5 @@ def assess_risk(
         orig_diff_tokens=orig_tokens,
         sliced_diff=sliced_diff,
         sliced_diff_tokens=sliced_tokens,
+        file_operations=file_operations,
     )

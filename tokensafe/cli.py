@@ -2708,11 +2708,13 @@ def main(argv: Optional[List[str]] = None):
 
         if sub in ("help", "--help") or "--help" in args or "-h" in args:
             print(
-                "\n  tokensafe review [run|init|mode|status|github-app-serve|github-app-post]\n"
+                "\n  tokensafe review [run|init|mode|status|link|unlink|github-app-serve|github-app-post]\n"
                 "  Options: [--project PATH] [--base REF] [--head REF] [--staged]\n"
                 "           [--json] [--markdown] [--critic] [--no-critic] [--critic-bundle] [--test-cmd CMD]\n"
                 "  Modes:   tokensafe review mode <dry_run|enforce> [--auto-merge-tier0 on|off]\n"
-                "  GitHub:  tokensafe review github-app-serve [--host 127.0.0.1] [--port 8080]\n"
+                "  GitHub:  tokensafe review link --installation-id ID [--mode dry_run|enforce] [--auto-merge-tier0] [--critic]\n"
+                "           tokensafe review unlink --installation-id ID\n"
+                "           tokensafe review github-app-serve [--host 127.0.0.1] [--port 8080]\n"
                 "           tokensafe review github-app-post --repo owner/name --pr N\n"
             )
             return
@@ -2761,6 +2763,54 @@ def main(argv: Optional[List[str]] = None):
             host = _opt_val("--host", "127.0.0.1") or "127.0.0.1"
             port = int(_opt_val("--port", "8080") or "8080")
             review_github_app.serve_github_app(host=host, port=port)
+            return
+
+        if sub == "link":
+            inst_raw = _opt_val("--installation-id") or (args[2] if len(args) > 2 and not args[2].startswith("-") else "0")
+            try:
+                inst_id = int(inst_raw or 0)
+            except ValueError:
+                inst_id = 0
+            if inst_id <= 0:
+                print("Usage: tokensafe review link --installation-id <ID> [--mode dry_run|enforce] [--auto-merge-tier0] [--critic] [--org-id ID]")
+                sys.exit(1)
+            try:
+                res = review_github_app.link_cloud_installation(
+                    inst_id,
+                    mode=_opt_val("--mode", "dry_run") or "dry_run",
+                    auto_merge_tier0="--auto-merge-tier0" in args,
+                    semantic_critic="--critic" in args,
+                    account_login=_opt_val("--login", "") or "",
+                    org_id=_opt_val("--org-id", "") or "",
+                )
+                if "--json" in args:
+                    print(_json.dumps(res, indent=2, ensure_ascii=False))
+                else:
+                    inst = res.get("installation") or {}
+                    print(f"\n\033[32m✔ Linked GitHub App installation #{inst_id} (mode={inst.get('mode')}, subscribed={inst.get('subscribed')})\033[0m\n")
+            except Exception as exc:
+                print(f"\n\033[31m✖ {exc}\033[0m\n")
+                sys.exit(1)
+            return
+
+        if sub == "unlink":
+            inst_raw = _opt_val("--installation-id") or (args[2] if len(args) > 2 and not args[2].startswith("-") else "0")
+            try:
+                inst_id = int(inst_raw or 0)
+            except ValueError:
+                inst_id = 0
+            if inst_id <= 0:
+                print("Usage: tokensafe review unlink --installation-id <ID> [--org-id ID]")
+                sys.exit(1)
+            try:
+                res = review_github_app.unlink_cloud_installation(inst_id, org_id=_opt_val("--org-id", "") or "")
+                if "--json" in args:
+                    print(_json.dumps(res, indent=2, ensure_ascii=False))
+                else:
+                    print(f"\n\033[32m✔ Unlinked GitHub App installation #{inst_id}\033[0m\n")
+            except Exception as exc:
+                print(f"\n\033[31m✖ {exc}\033[0m\n")
+                sys.exit(1)
             return
 
         if sub == "github-app-post":

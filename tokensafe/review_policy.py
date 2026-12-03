@@ -37,6 +37,7 @@ DEFAULT_CRITICAL_PATHS: Tuple[str, ...] = (
     "rbac",
     "acl",
     ".github/workflows",
+    ".tokensafe/review.json",
     "secret",
 )
 
@@ -49,6 +50,9 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "god_node_top_n": 10,
     "tier0_max_score": 20,
     "tier1_max_score": 55,
+    "test_command": "",
+    "test_timeout_seconds": 120,
+    "check_ci": True,
     "semantic_critic": {
         "enabled": False,
         "max_bundle_tokens": 4000,
@@ -73,6 +77,20 @@ def _normalize_mode(value: Any, default: str = "dry_run") -> str:
     if norm in VALID_MODES:
         return norm
     return default
+
+
+def _coerce_int(value: Any, default: int, minimum: int = 0) -> int:
+    """Tolerate malformed repo config: a bad value falls back, never raises."""
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        parsed = int(default)
+    return max(minimum, parsed)
+
+
+def _env_allow_downgrade() -> bool:
+    raw = (os.environ.get("TOKENSAFE_REVIEW_MODE_ALLOW_DOWNGRADE") or "").strip().lower()
+    return raw in _TRUTHY
 
 
 def check_access() -> Dict[str, Any]:
@@ -140,39 +158,85 @@ def _deep_merge_config(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[s
     return merged
 
 
-def load_config(workspace: str) -> Dict[str, Any]:
-    """Load effective repo review config merged over safe defaults."""
+def _normalize_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """Coerce an arbitrary config dict into the effective, safe shape."""
+    cfg = _deep_merge_config(DEFAULT_CONFIG, cfg)
+    repo_mode = _normalize_mode(cfg.get("mode"), "dry_run")
+    env_mode = (os.environ.get("TOKENSAFE_REVIEW_MODE") or "").strip().lower().replace("-", "_")
+    if env_mode in VALID_MODES:
+        # The environment may tighten (dry_run -> enforce) but must not silently
+        # downgrade a repo that declared enforce; operators need the explicit
+        # TOKENSAFE_REVIEW_MODE_ALLOW_DOWNGRADE escape hatch.
+        if repo_mode == "enforce" and env_mode == "dry_run" and not _env_allow_downgrade():
+            cfg["mode"] = repo_mode
+        else:
+            cfg["mode"] = env_mode
+    else:
+        cfg["mode"] = repo_mode
+
+    cfg["auto_merge_tier0"] = bool(cfg.get("auto_merge_tier0", False))
+    cfg["max_pre_review_loops"] = _coerce_int(cfg.get("max_pre_review_loops", 2), 2, 1)
+    cfg["god_node_top_n"] = _coerce_int(cfg.get("god_node_top_n", 10), 10, 1)
+    cfg["tier0_max_score"] = _coerce_int(cfg.get("tier0_max_score", 20), 20, 0)
+    cfg["tier1_max_score"] = max(
+        cfg["tier0_max_score"] + 1,
+        _coerce_int(cfg.get("tier1_max_score", 55), 55, 1),
+    )
+    cfg["test_command"] = str(cfg.get("test_command") or "").strip()
+    cfg["test_timeout_seconds"] = _coerce_int(cfg.get("test_timeout_seconds", 120), 120, 10)
+    cfg["check_ci"] = bool(cfg.get("check_ci", True))
+
+    critic = cfg.get("semantic_critic")
+    if not isinstance(critic, dict):
+        critic = copy.deepcopy(DEFAULT_CONFIG["semantic_critic"])
+    critic["enabled"] = bool(critic.get("enabled", False))
+    critic["max_bundle_tokens"] = _coerce_int(critic.get("max_bundle_tokens", 4000), 4000, 500)
+    critic["provider"] = str(critic.get("provider") or "cloud").strip().lower() or "cloud"
+    cfg["semantic_critic"] = critic
+    return cfg
+
+
+def load_config_from_dict(raw: Any, *, source: str = "override") -> Dict[str, Any]:
+    """Build an effective config from an already-parsed policy dict.
+
+    The GitHub App uses this with `.tokensafe/review.json` read from the BASE
+    ref: a pull request must never be able to choose its own gate policy.
+    """
+    base = copy.deepcopy(DEFAULT_CONFIG)
+    if isinstance(raw, dict):
+        base = _deep_merge_config(base, raw)
+    else:
+        base.setdefault("policy_source", source)
+    cfg = _normalize_config(base)
+    cfg["policy_source"] = source
+    return cfg
+
+
+def load_config(workspace: str, *, config_override: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Load effective repo review config merged over safe defaults.
+
+    `config_override` bypasses the on-disk file entirely (base-ref policy for
+    the GitHub App).
+    """
+    if config_override is not None:
+        return load_config_from_dict(config_override, source="override")
+
     cfg = copy.deepcopy(DEFAULT_CONFIG)
     path = config_path(workspace)
+    source = "defaults"
     if os.path.isfile(path):
         try:
             with open(path, "r", encoding="utf-8") as fh:
                 raw = json.load(fh)
             if isinstance(raw, dict):
                 cfg = _deep_merge_config(cfg, raw)
+                source = "repo"
         except (OSError, json.JSONDecodeError):
-            pass
+            source = "defaults"
 
-    env_mode = (os.environ.get("TOKENSAFE_REVIEW_MODE") or "").strip().lower().replace("-", "_")
-    if env_mode in VALID_MODES:
-        cfg["mode"] = env_mode
-    else:
-        cfg["mode"] = _normalize_mode(cfg.get("mode"), "dry_run")
-
-    cfg["auto_merge_tier0"] = bool(cfg.get("auto_merge_tier0", False))
-    cfg["max_pre_review_loops"] = max(1, int(cfg.get("max_pre_review_loops", 2) or 2))
-    cfg["god_node_top_n"] = max(1, int(cfg.get("god_node_top_n", 10) or 10))
-    cfg["tier0_max_score"] = max(0, int(cfg.get("tier0_max_score", 20) or 20))
-    cfg["tier1_max_score"] = max(cfg["tier0_max_score"] + 1, int(cfg.get("tier1_max_score", 55) or 55))
-
-    critic = cfg.get("semantic_critic")
-    if not isinstance(critic, dict):
-        critic = copy.deepcopy(DEFAULT_CONFIG["semantic_critic"])
-    critic["enabled"] = bool(critic.get("enabled", False))
-    critic["max_bundle_tokens"] = max(500, int(critic.get("max_bundle_tokens", 4000) or 4000))
-    critic["provider"] = str(critic.get("provider") or "cloud").strip().lower() or "cloud"
-    cfg["semantic_critic"] = critic
-    return cfg
+    effective = _normalize_config(cfg)
+    effective["policy_source"] = source
+    return effective
 
 
 def save_config(workspace: str, cfg: Dict[str, Any]) -> str:
@@ -238,6 +302,7 @@ def record_review_run(
     bundle_tokens: int = 0,
     pr_number: Optional[int] = None,
     hotspots_count: int = 0,
+    loop_count: int = 0,
 ) -> Dict[str, Any]:
     """Append a review telemetry entry locally and into MetricsTracker."""
     est_min = _EST_MINUTES_BY_TIER.get(tier, 0) if gate_passed else 0
@@ -251,6 +316,7 @@ def record_review_run(
         "source": source,
         "pr_number": pr_number,
         "hotspots_count": int(hotspots_count),
+        "loop_count": int(loop_count),
         "estimated_minutes_saved": est_min,
         "orig_diff_tokens": int(orig_diff_tokens),
         "bundle_tokens": int(bundle_tokens),
@@ -268,14 +334,28 @@ def record_review_run(
         from tokensafe.metrics import MetricsTracker
 
         tracker = MetricsTracker()
-        tracker.record_event(
-            session_id=f"review_{os.path.basename(os.path.abspath(workspace or '.'))}",
-            event_type="REVIEW_GATE_RUN",
-            original_tokens=max(0, int(orig_diff_tokens)),
-            optimized_tokens=max(0, int(bundle_tokens)) if bundle_tokens > 0 else max(0, int(orig_diff_tokens)),
-            details=entry,
-            measurement="measured" if orig_diff_tokens > 0 and bundle_tokens > 0 else "estimated",
-        )
+        measurement = "measured" if orig_diff_tokens > 0 and bundle_tokens > 0 else "estimated"
+        orig = max(0, int(orig_diff_tokens))
+        opt = max(0, int(bundle_tokens)) if bundle_tokens > 0 else orig
+
+        def _emit(event_type: str, details: Dict[str, Any]) -> None:
+            tracker.record_event(
+                session_id=f"review_{os.path.basename(os.path.abspath(workspace or '.'))}",
+                event_type=event_type,
+                original_tokens=orig,
+                optimized_tokens=opt,
+                details=details,
+                measurement=measurement,
+            )
+
+        _emit("REVIEW_GATE_RUN", entry)
+        if tier == "tier_0" and gate_passed:
+            _emit(
+                "REVIEW_TIER_0_ELIGIBLE",
+                {**entry, "estimated_minutes_saved": _EST_MINUTES_BY_TIER.get("tier_0", 15)},
+            )
+        if str(source).startswith("hook_"):
+            _emit("REVIEW_AGENT_LOOPBACK", {**entry, "agent": str(source)[5:]})
     except Exception:
         pass
 

@@ -144,6 +144,39 @@ class TestReviewHooksAndGitHubApp(unittest.TestCase):
             self.assertTrue(any("/check-runs" in c[1] for c in calls))
             self.assertTrue(any("graphql" in c[1] for c in calls))
 
+    def test_cloud_installation_link_and_unlink(self):
+        class _FakeResp:
+            def __init__(self, body):
+                self._raw = json.dumps(body).encode("utf-8")
+            def read(self):
+                return self._raw
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+
+        with (
+            patch("tokensafe.license_manager.LicenseManager.get_active_license", return_value=("team", {})),
+            patch("tokensafe.license_manager.LicenseManager.get_active_license_key", return_value="TS2_TEAM_KEY"),
+            patch("urllib.request.urlopen", return_value=_FakeResp({"success": True, "installation": {"installation_id": 777, "mode": "dry_run", "subscribed": True}})) as mock_open,
+        ):
+            res = review_github_app.link_cloud_installation(777, mode="enforce", auto_merge_tier0=True, semantic_critic=True)
+            self.assertTrue(res["success"])
+            req_obj = mock_open.call_args[0][0]
+            self.assertTrue(req_obj.full_url.endswith("/api/team/github/link"))
+            self.assertEqual(req_obj.get_method(), "POST")
+            sent = json.loads(req_obj.data.decode("utf-8"))
+            self.assertEqual(sent["installation_id"], 777)
+            self.assertEqual(sent["mode"], "enforce")
+            self.assertTrue(sent["auto_merge_tier0"])
+            self.assertTrue(sent["semantic_critic_enabled"])
+
+            ures = review_github_app.unlink_cloud_installation(777)
+            self.assertTrue(ures["success"])
+            ureq = mock_open.call_args[0][0]
+            self.assertEqual(ureq.get_method(), "DELETE")
+            self.assertIn("installation_id=777", ureq.full_url)
+
 
 if __name__ == "__main__":
     unittest.main()

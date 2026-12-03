@@ -1,0 +1,101 @@
+"""Narrow, review-facing file classifiers.
+
+`TokenSafeGuard.is_doc_file` intentionally treats JSON/YAML as non-executable
+text (it is a token-economy heuristic). Review risk classification must not use
+that broad list: `.github/workflows/*.yml`, `package.json`, `openapi.yaml` and
+Kubernetes manifests are executable infrastructure, not documentation.
+
+This module keeps the narrow truth in one place so the review router, the batch
+editor and future consumers cannot drift apart.
+"""
+
+from __future__ import annotations
+
+import os
+from typing import Iterable
+
+DOC_EXTS = frozenset({".md", ".mdx", ".markdown", ".rst", ".txt", ".adoc"})
+ASSET_EXTS = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico"})
+DOC_BASENAMES = frozenset({"license", "notice", "authors", "changelog", "contributing", ".gitignore"})
+
+# Executable infrastructure: config-as-code that can run arbitrary commands or
+# change what a protected branch deploys. Always a hotspot, never "mechanical".
+INFRA_DIR_PATTERNS = (
+    ".github/workflows/",
+    ".github/actions/",
+    ".gitlab/ci/",
+    ".circleci/",
+    "terraform/",
+    "k8s/",
+    "kubernetes/",
+    "helm/",
+    "charts/",
+    "deploy/",
+)
+INFRA_BASENAMES = frozenset(
+    {
+        ".gitlab-ci.yml",
+        "jenkinsfile",
+        "dockerfile",
+        "docker-compose.yml",
+        "docker-compose.yaml",
+        "compose.yml",
+        "compose.yaml",
+        "chart.yaml",
+        "values.yaml",
+        "skaffold.yaml",
+        "cloudbuild.yaml",
+        "serverless.yml",
+        "procfile",
+        "fly.toml",
+        "vercel.json",
+        "netlify.toml",
+    }
+)
+POLICY_PATH = ".tokensafe/review.json"
+
+
+def _norm(rel: str) -> str:
+    return str(rel or "").replace("\\", "/").lstrip("./").lower()
+
+
+def is_doc_like(rel: str) -> bool:
+    """Markdown/reST/text documentation only (never JSON/YAML manifests)."""
+    name = os.path.basename(_norm(rel))
+    if name in DOC_BASENAMES:
+        return True
+    return os.path.splitext(name)[1] in DOC_EXTS
+
+
+def is_doc_or_asset(rel: str) -> bool:
+    """Documentation or binary asset (the batch editor's low-risk set)."""
+    name = os.path.basename(_norm(rel))
+    if name in DOC_BASENAMES:
+        return True
+    return os.path.splitext(name)[1] in (DOC_EXTS | ASSET_EXTS)
+
+
+def is_infra_like(rel: str) -> bool:
+    """CI/CD, container, IaC and deploy configuration."""
+    low = _norm(rel)
+    if not low:
+        return False
+    name = os.path.basename(low)
+    if name in INFRA_BASENAMES:
+        return True
+    if name.startswith("dockerfile") or name.startswith("docker-compose"):
+        return True
+    if low.startswith(".github/workflows/") or low.startswith(".github/actions/"):
+        return True
+    return any(f"/{pattern}" in f"/{low}" or low.startswith(pattern) for pattern in INFRA_DIR_PATTERNS)
+
+
+def is_policy_file(rel: str) -> bool:
+    """The repository review policy itself, never trusted from a PR head."""
+    return _norm(rel) == POLICY_PATH
+
+
+def matches_any(rel: str, patterns: Iterable[str]) -> bool:
+    """Case-insensitive substring match, mirroring the review critical paths."""
+    low = _norm(rel)
+    return any(str(p or "").strip().lower() in low for p in patterns if str(p or "").strip())

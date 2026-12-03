@@ -328,11 +328,14 @@ def find_registrations(
     max_files: int = 3000,
     max_hits: int = 6,
     max_file_bytes: int = 2_000_000,
+    match_all: bool = False,
 ) -> Tuple[List[RouteHit], int]:
     """All registrations matching (verb, route). Returns (hits, files_scanned).
 
     `files` are workspace-relative paths (the code graph's `file_stats` keys);
     without it a bounded walk is used, which keeps the function testable.
+    `match_all=True` lists every registration in the given files (used by the
+    review router when a changed file has no cached endpoint index).
     Ordering is deterministic — exact routes first, then route-named files, real
     code before tests, then alphabetical — so two runs answer identically.
     """
@@ -373,7 +376,10 @@ def find_registrations(
                 idx += 1
                 continue
             hit_verb, hit_route, kind, handler, via, offset = parsed
-            matched, exact = route_matches(hit_route, route)
+            if match_all:
+                matched, exact = True, False
+            else:
+                matched, exact = route_matches(hit_route, route)
             if not matched or (verb and hit_verb != verb and hit_verb != "ALL"):
                 idx = max(end, idx + 1)
                 continue

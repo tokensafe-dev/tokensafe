@@ -673,18 +673,11 @@ def resolve_auto_verify(base_dir: str, files: Optional[List[str]] = None) -> Tup
     return argv, note
 
 
-_DOC_ASSET_EXTS = frozenset({
-    ".md", ".mdx", ".markdown", ".rst", ".txt", ".adoc",
-    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico",
-})
-_DOC_BASENAMES = frozenset({"license", "notice", "authors", "changelog", "contributing", ".gitignore"})
-
-
 def _is_doc_or_asset(rel: str) -> bool:
-    name = os.path.basename(str(rel)).lower()
-    if name in _DOC_BASENAMES:
-        return True
-    return os.path.splitext(name)[1] in _DOC_ASSET_EXTS
+    """Delegates to the shared narrow classifier (docs + binary assets)."""
+    from tokensafe.file_kinds import is_doc_or_asset
+
+    return is_doc_or_asset(rel)
 
 
 _MODULE_PROBE_CACHE: Dict[Tuple[str, str, str], bool] = {}

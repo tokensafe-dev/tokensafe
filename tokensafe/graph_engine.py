@@ -2601,7 +2601,14 @@ class CodeGraph:
             t = rel
         root_name = os.path.basename(self.root_dir)
         if root_name and t.startswith(root_name + "/"):
-            t = t[len(root_name) + 1:]
+            stripped = t[len(root_name) + 1:]
+            # The root directory name can legitimately be the repository's
+            # top-level package (repo `tokensafe/` containing `tokensafe/`).
+            # Only strip when the untouched path does not resolve.
+            stripped_known = stripped in self.file_stats or stripped in self.file_symbols
+            untouched_known = t in self.file_stats or t in self.file_symbols
+            if stripped_known and not untouched_known:
+                t = stripped
         return t
 
     def _file_facts(self, rel_path: str) -> Dict[str, Any]:

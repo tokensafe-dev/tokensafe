@@ -19,24 +19,37 @@ import hashlib
 import hmac
 import json
 import os
+import queue
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, List, Optional, Tuple
 
 from tokensafe.review_brief import STICKY_COMMENT_MARKER, render_markdown
 from tokensafe.review_gate import ReviewReport, evaluate_review
-from tokensafe.review_policy import check_access, load_config
+from tokensafe.review_policy import check_access, load_config_from_dict
 
 _TIER_LABELS = ("tokensafe:tier-0", "tokensafe:tier-1", "tokensafe:tier-2")
+_CHECK_NAME = "TokenSafe Review Gate"
 _INSTALL_TOKEN_CACHE: Dict[int, Tuple[str, float]] = {}
 _INSTALL_TOKEN_LOCK = threading.Lock()
+
+# Webhook delivery dedupe: GitHub retries a delivery for hours; processing the
+# same PR twice burns clones, graph scans and API quota.
+_DELIVERY_TTL_SECONDS = 900.0
+_DELIVERY_MAX_ENTRIES = 512
+_DELIVERIES: "OrderedDict[str, float]" = OrderedDict()
+_DELIVERY_LOCK = threading.Lock()
+_WEBHOOK_QUEUE: "queue.Queue[Dict[str, Any]]" = queue.Queue(maxsize=64)
+_WORKER_COUNT = 2
 
 
 def _b64url(data: bytes) -> str:
@@ -255,6 +268,38 @@ def _enable_auto_merge(pr_node_id: str, token: str) -> Dict[str, Any]:
     return {"status": status, "data": data}
 
 
+def _upsert_check_run(
+    owner: str, repo: str, token: str, payload: Dict[str, Any]
+) -> Tuple[int, Any]:
+    """Update the existing TokenSafe check for this SHA instead of stacking runs."""
+    base = _github_api_base()
+    head_sha = str(payload.get("head_sha") or "")
+    if head_sha:
+        status, data = _gh_request(
+            "GET",
+            f"{base}/repos/{owner}/{repo}/commits/{head_sha}/check-runs"
+            f"?check_name={urllib.parse.quote(_CHECK_NAME)}&per_page=100",
+            token,
+        )
+        if status == 200 and isinstance(data, dict):
+            for run in data.get("check_runs") or []:
+                if isinstance(run, dict) and str(run.get("name") or "") == _CHECK_NAME:
+                    run_id = run.get("id")
+                    if run_id:
+                        patch_body = {
+                            "status": payload.get("status", "completed"),
+                            "conclusion": payload.get("conclusion"),
+                            "output": payload.get("output") or {},
+                        }
+                        return _gh_request(
+                            "PATCH",
+                            f"{base}/repos/{owner}/{repo}/check-runs/{run_id}",
+                            token,
+                            body=patch_body,
+                        )
+    return _gh_request("POST", f"{base}/repos/{owner}/{repo}/check-runs", token, body=payload)
+
+
 def publish_pr_review(
     *,
     owner: str,
@@ -266,14 +311,8 @@ def publish_pr_review(
     pr_node_id: str = "",
 ) -> Dict[str, Any]:
     """Publish Check Run, sticky PR brief comment, tier label, and optional Tier 0 auto-merge."""
-    base = _github_api_base()
     check_payload = build_github_check_payload(report, head_sha)
-    chk_status, chk_data = _gh_request(
-        "POST",
-        f"{base}/repos/{owner}/{repo}/check-runs",
-        token,
-        body=check_payload,
-    )
+    chk_status, chk_data = _upsert_check_run(owner, repo, token, check_payload)
 
     comment_res = _upsert_sticky_comment(owner, repo, pr_number, token, render_markdown(report))
     label_res = _sync_tier_labels(owner, repo, pr_number, token, report.tier) if report.allowed else {"skipped": True}
@@ -290,30 +329,118 @@ def publish_pr_review(
     }
 
 
-def _clone_pr_workspace(clone_url: str, token: str, base_sha: str, head_sha: str, target_dir: str) -> None:
-    """Clone PR head and base into an isolated temporary directory without leaking token in CLI args."""
+def _git_auth_env(token: str) -> Dict[str, str]:
+    """Pass the installation token through git config env, never through argv.
+
+    `git -c http.extraheader=...` is visible in `ps`; the env-based config is not
+    (it is still readable by the same user via /proc, which is the local trust
+    boundary for a self-hosted runner).
+    """
     auth_b64 = base64.b64encode(f"x-access-token:{token}".encode("utf-8")).decode("ascii")
-    extra_header = f"http.extraheader=Authorization: basic {auth_b64}"
+    env = dict(os.environ)
+    env["GIT_CONFIG_COUNT"] = "1"
+    env["GIT_CONFIG_KEY_0"] = "http.extraheader"
+    env["GIT_CONFIG_VALUE_0"] = f"Authorization: basic {auth_b64}"
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    return env
+
+
+def _load_base_policy(workspace: str, base_ref: str) -> Tuple[Optional[Dict[str, Any]], str]:
+    """Read `.tokensafe/review.json` from the BASE commit, never from the PR head."""
+    if not base_ref:
+        return None, "missing base ref"
+    try:
+        proc = subprocess.run(
+            ["git", "-C", workspace, "show", f"{base_ref}:.tokensafe/review.json"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return None, f"base policy unreadable: {exc}"
+    if proc.returncode != 0 or not (proc.stdout or "").strip():
+        return None, "base policy absent (defaults apply)"
+    try:
+        raw = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        return None, "base policy is not valid JSON (defaults apply)"
+    return (raw if isinstance(raw, dict) else None), "" if isinstance(raw, dict) else "base policy is not an object"
+
+
+def _fetch_ci_evidence(owner: str, repo: str, head_sha: str, token: str) -> Dict[str, Any]:
+    """Summarise GitHub check-runs + commit statuses for the PR head."""
+    base = _github_api_base()
+    failing: List[str] = []
+    pending = 0
+    seen = 0
+    if not head_sha:
+        return {"status": "skipped", "failing": [], "pending": 0}
+
+    status, data = _gh_request(
+        "GET",
+        f"{base}/repos/{owner}/{repo}/commits/{head_sha}/check-runs?per_page=100",
+        token,
+    )
+    if status == 200 and isinstance(data, dict):
+        for run in data.get("check_runs") or []:
+            if not isinstance(run, dict):
+                continue
+            if str(run.get("name") or "") == _CHECK_NAME:
+                continue  # never gate on our own run
+            seen += 1
+            conclusion = str(run.get("conclusion") or "").lower()
+            if conclusion in ("failure", "timed_out", "cancelled", "action_required"):
+                failing.append(str(run.get("name") or "check"))
+            elif str(run.get("status") or "completed") != "completed":
+                pending += 1
+
+    st_status, combined = _gh_request(
+        "GET", f"{base}/repos/{owner}/{repo}/commits/{head_sha}/status", token
+    )
+    combined_state = ""
+    if st_status == 200 and isinstance(combined, dict):
+        combined_state = str(combined.get("state") or "").lower()
+        if combined_state == "failure" or combined_state == "error":
+            failing.append("commit-status")
+        elif combined_state == "pending":
+            pending += 1
+
+    if failing:
+        return {"status": "failed", "failing": failing[:5], "pending": pending}
+    if pending:
+        return {"status": "pending", "failing": [], "pending": pending}
+    if seen or combined_state == "success":
+        return {"status": "passed", "failing": [], "pending": 0}
+    return {"status": "skipped", "failing": [], "pending": 0}
+
+
+def _clone_pr_workspace(clone_url: str, token: str, base_sha: str, head_sha: str, target_dir: str) -> None:
+    """Clone PR head and base into an isolated temporary directory."""
+    env = _git_auth_env(token)
     subprocess.run(
-        ["git", "-c", extra_header, "init", target_dir],
+        ["git", "init", target_dir],
         check=True,
         capture_output=True,
         text=True,
         timeout=20,
+        env=env,
     )
     subprocess.run(
-        ["git", "-C", target_dir, "-c", extra_header, "remote", "add", "origin", clone_url],
+        ["git", "-C", target_dir, "remote", "add", "origin", clone_url],
         check=True,
         capture_output=True,
         text=True,
         timeout=20,
+        env=env,
     )
     subprocess.run(
-        ["git", "-C", target_dir, "-c", extra_header, "fetch", "--depth=1", "origin", base_sha, head_sha],
+        ["git", "-C", target_dir, "fetch", "--depth=1", "origin", base_sha, head_sha],
         check=True,
         capture_output=True,
         text=True,
         timeout=60,
+        env=env,
     )
     subprocess.run(
         ["git", "-C", target_dir, "checkout", "--force", head_sha],
@@ -321,6 +448,7 @@ def _clone_pr_workspace(clone_url: str, token: str, base_sha: str, head_sha: str
         capture_output=True,
         text=True,
         timeout=20,
+        env=env,
     )
 
 
@@ -357,14 +485,24 @@ def handle_pull_request_event(payload: Dict[str, Any], token: Optional[str] = No
     tmp_dir = tempfile.mkdtemp(prefix="tokensafe_gh_pr_")
     try:
         _clone_pr_workspace(clone_url, token, base_sha, head_sha, tmp_dir)
-        cfg = load_config(tmp_dir)
+        # Policy comes from the BASE commit. A pull request must never choose
+        # its own mode, thresholds, critical paths or auto-merge flag.
+        base_policy, policy_note = _load_base_policy(tmp_dir, base_sha)
+        policy_cfg = load_config_from_dict(
+            base_policy or {}, source=f"base:{(base_sha or 'unknown')[:12]}"
+        )
+        ci_evidence = None
+        if bool(policy_cfg.get("check_ci", True)):
+            ci_evidence = _fetch_ci_evidence(owner, repo, head_sha, token)
         report = evaluate_review(
             tmp_dir,
             base=base_sha,
             head=head_sha,
-            run_critic=bool((cfg.get("semantic_critic") or {}).get("enabled", False)),
+            run_critic=bool((policy_cfg.get("semantic_critic") or {}).get("enabled", False)),
             source="github_app",
             pr_number=pr_number,
+            config_override=base_policy if base_policy is not None else {},
+            ci_evidence=ci_evidence,
         )
         publish_res = publish_pr_review(
             owner=owner,
@@ -382,6 +520,9 @@ def handle_pull_request_event(payload: Dict[str, Any], token: Optional[str] = No
             "tier": report.tier,
             "mode": report.mode,
             "gate_passed": report.gate_passed,
+            "policy": "base" if base_policy is not None else "defaults",
+            "policy_note": policy_note,
+            "ci": ci_evidence,
             "publish": publish_res,
         }
     finally:
@@ -439,6 +580,131 @@ def post_current_repo_pr(
     )
     return {"report": report.to_dict(), "publish": publish_res}
 
+def link_cloud_installation(
+    installation_id: int,
+    *,
+    mode: str = "dry_run",
+    auto_merge_tier0: bool = False,
+    semantic_critic: bool = False,
+    account_login: str = "",
+    org_id: str = "",
+) -> Dict[str, Any]:
+    """Link a GitHub App installation_id to the active Team license on TokenSafe Cloud."""
+    from tokensafe.cloud_url import cloud_base_url
+    from tokensafe.license_manager import LicenseManager
+    from tokensafe.ssl_context import shared_ssl_context
+
+    access = check_access()
+    if not access.get("allowed"):
+        raise RuntimeError(str(access.get("reason") or "Team or Enterprise license required."))
+    lic_key = LicenseManager.get_active_license_key()
+    if not lic_key:
+        raise RuntimeError("No active license key found. Run 'tokensafe activate <key>' first.")
+    endpoint = f"{cloud_base_url()}/api/team/github/link"
+    payload = {
+        "installation_id": int(installation_id),
+        "mode": "enforce" if str(mode).lower() == "enforce" else "dry_run",
+        "auto_merge_tier0": bool(auto_merge_tier0),
+        "semantic_critic_enabled": bool(semantic_critic),
+    }
+    if account_login:
+        payload["account_login"] = str(account_login).strip()
+    if org_id:
+        payload["org_id"] = str(org_id).strip()
+    req = urllib.request.Request(
+        endpoint,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {lic_key}",
+            "Content-Type": "application/json",
+            "User-Agent": "TokenSafe-CLI/1.0",
+        },
+        method="POST",
+    )
+    ssl_ctx = shared_ssl_context()
+    ctx_mgr = (
+        urllib.request.urlopen(req, timeout=15.0, context=ssl_ctx)
+        if ssl_ctx is not None
+        else urllib.request.urlopen(req, timeout=15.0)
+    )
+    with ctx_mgr as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+def unlink_cloud_installation(installation_id: int, *, org_id: str = "") -> Dict[str, Any]:
+    """Unlink a GitHub App installation_id from the active Team license on TokenSafe Cloud."""
+    from tokensafe.cloud_url import cloud_base_url
+    from tokensafe.license_manager import LicenseManager
+    from tokensafe.ssl_context import shared_ssl_context
+
+    access = check_access()
+    if not access.get("allowed"):
+        raise RuntimeError(str(access.get("reason") or "Team or Enterprise license required."))
+    lic_key = LicenseManager.get_active_license_key()
+    if not lic_key:
+        raise RuntimeError("No active license key found. Run 'tokensafe activate <key>' first.")
+    qs = urllib.parse.urlencode(
+        {k: v for k, v in (("installation_id", str(int(installation_id))), ("org_id", org_id.strip())) if v}
+    )
+    endpoint = f"{cloud_base_url()}/api/team/github/link?{qs}"
+    req = urllib.request.Request(
+        endpoint,
+        headers={
+            "Authorization": f"Bearer {lic_key}",
+            "User-Agent": "TokenSafe-CLI/1.0",
+        },
+        method="DELETE",
+    )
+    ssl_ctx = shared_ssl_context()
+    ctx_mgr = (
+        urllib.request.urlopen(req, timeout=15.0, context=ssl_ctx)
+        if ssl_ctx is not None
+        else urllib.request.urlopen(req, timeout=15.0)
+    )
+    with ctx_mgr as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _prune_deliveries(now: float) -> None:
+    while _DELIVERIES:
+        oldest_id, ts = next(iter(_DELIVERIES.items()))
+        if now - ts <= _DELIVERY_TTL_SECONDS:
+            break
+        _DELIVERIES.popitem(last=False)
+
+
+def _remember_delivery(delivery_id: str) -> bool:
+    """Return False when this X-GitHub-Delivery id was already accepted."""
+    if not delivery_id:
+        return True
+    now = time.time()
+    with _DELIVERY_LOCK:
+        _prune_deliveries(now)
+        if delivery_id in _DELIVERIES:
+            return False
+        _DELIVERIES[delivery_id] = now
+        while len(_DELIVERIES) > _DELIVERY_MAX_ENTRIES:
+            _DELIVERIES.popitem(last=False)
+    return True
+
+
+def _run_webhook_worker(stop_event: threading.Event) -> None:
+    while not stop_event.is_set():
+        try:
+            payload = _WEBHOOK_QUEUE.get(timeout=0.5)
+        except queue.Empty:
+            continue
+        try:
+            handle_pull_request_event(payload)
+        except Exception as exc:  # never kill the worker on one bad delivery
+            print(f"tokensafe github app: delivery failed: {exc}", file=sys.stderr)
+        finally:
+            _WEBHOOK_QUEUE.task_done()
+
+
+def _inline_mode() -> bool:
+    raw = (os.environ.get("TOKENSAFE_GITHUB_APP_INLINE") or "").strip().lower()
+    return raw in ("1", "true", "yes", "on")
+
 
 class _WebhookHandler(BaseHTTPRequestHandler):
     server_version = "TokenSafeGitHubApp/1.0"
@@ -456,7 +722,15 @@ class _WebhookHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:  # noqa: N802
         if self.path == "/healthz":
-            self._send_json(200, {"ok": True, "service": "tokensafe-github-app"})
+            self._send_json(
+                200,
+                {
+                    "ok": True,
+                    "service": "tokensafe-github-app",
+                    "queue_depth": _WEBHOOK_QUEUE.qsize(),
+                    "workers": _WORKER_COUNT,
+                },
+            )
             return
         self._send_json(404, {"error": "not found"})
 
@@ -487,17 +761,44 @@ class _WebhookHandler(BaseHTTPRequestHandler):
             self._send_json(200, {"ignored": True, "event": event})
             return
 
+        delivery = (self.headers.get("X-GitHub-Delivery") or "").strip()
+        if not _remember_delivery(delivery):
+            self._send_json(200, {"duplicate": True, "delivery": delivery})
+            return
+
         try:
             payload = json.loads(raw_body.decode("utf-8"))
-            res = handle_pull_request_event(payload)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            self._send_json(400, {"error": "invalid JSON payload"})
+            return
+
+        if _inline_mode():
+            try:
+                res = handle_pull_request_event(payload)
+            except Exception as exc:
+                self._send_json(500, {"error": str(exc)})
+                return
             self._send_json(200, res)
-        except Exception as exc:
-            self._send_json(500, {"error": str(exc)})
+            return
+
+        try:
+            _WEBHOOK_QUEUE.put_nowait(payload)
+        except queue.Full:
+            self._send_json(503, {"error": "queue full"})
+            return
+        self._send_json(202, {"queued": True, "delivery": delivery})
 
 
 def serve_github_app(host: str = "127.0.0.1", port: int = 8080) -> None:
     """Start the standalone GitHub App webhook HTTP server."""
     server = ThreadingHTTPServer((host, int(port)), _WebhookHandler)
+    stop_event = threading.Event()
+    workers = [
+        threading.Thread(target=_run_webhook_worker, args=(stop_event,), daemon=True)
+        for _ in range(_WORKER_COUNT)
+    ]
+    for worker in workers:
+        worker.start()
     actual_host, actual_port = server.server_address[:2]
     print(f"TokenSafe GitHub App listening on http://{actual_host}:{actual_port}/webhook/github")
     try:
@@ -505,4 +806,7 @@ def serve_github_app(host: str = "127.0.0.1", port: int = 8080) -> None:
     except KeyboardInterrupt:
         pass
     finally:
+        stop_event.set()
+        for worker in workers:
+            worker.join(timeout=2.0)
         server.server_close()

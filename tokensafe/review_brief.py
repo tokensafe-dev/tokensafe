@@ -21,6 +21,16 @@ _EST_SAVED_MIN = {
 }
 
 
+def _md_text(value: str, limit: int = 0) -> str:
+    """Neutralise PR-controlled text before it reaches a sticky comment."""
+    text = str(value or "").replace("`", "'").replace("|", "\\|")
+    return text[:limit] if limit else text
+
+
+def _md_code(value: str) -> str:
+    return f"`{_md_text(value)}`"
+
+
 def render_markdown(report: ReviewReport) -> str:
     """Render a compact 1-screen GitHub PR brief with collapsible mechanical details."""
     if not report.allowed:
@@ -40,25 +50,32 @@ def render_markdown(report: ReviewReport) -> str:
         "#### 1. Blast Radius & Architecture",
         f"- **God Nodes hit:** {len(a.god_nodes_hit)}"
         + (
-            " (" + ", ".join(f"`{g['file']}` ({g.get('dependents', 0)} deps)" for g in a.god_nodes_hit[:3]) + ")"
+            " (" + ", ".join(f"{_md_code(g['file'])} ({g.get('dependents', 0)} deps)" for g in a.god_nodes_hit[:3]) + ")"
             if a.god_nodes_hit
             else ""
         ),
         f"- **Dependent files affected:** `{len(a.blast_radius_files)}`"
         + (
-            " (" + ", ".join(f"`{p}`" for p in a.blast_radius_files[:4]) + ")"
+            " (" + ", ".join(_md_code(p) for p in a.blast_radius_files[:4]) + ")"
             if a.blast_radius_files
             else ""
         ),
         f"- **API routes impacted:** {len(a.routes_affected)}"
         + (
-            " (" + ", ".join(f"`{r.get('verb')} {r.get('route')}`" for r in a.routes_affected[:3]) + ")"
+            " (" + ", ".join(f"{_md_code(r.get('verb'))} {_md_code(r.get('route'))}" for r in a.routes_affected[:3]) + ")"
             if a.routes_affected
             else ""
         ),
     ]
     if a.critical_paths_hit:
-        lines.append(f"- **Critical paths:** {', '.join(f'`{c}`' for c in a.critical_paths_hit[:4])}")
+        lines.append(f"- **Critical paths:** {', '.join(_md_code(c) for c in a.critical_paths_hit[:4])}")
+    if a.file_operations:
+        lines.append(
+            "- **Deletions/renames:** "
+            + ", ".join(
+                f"{_md_code(op.get('status'))} {_md_code(op.get('old_path'))}" for op in a.file_operations[:4]
+            )
+        )
 
     lines.extend([
         "",
@@ -68,23 +85,26 @@ def render_markdown(report: ReviewReport) -> str:
         f"| Security & Hygiene Guard | `{ev.security_guard}` |",
         f"| Secret Leak Scan | `{ev.secret_scan}` |",
         f"| Syntax Validation | `{ev.syntax_check}` |",
-        f"| Tests / Runtime | `{ev.tests_check}` |",
+        f"| Tests / Runtime | `{ev.tests_check}` (source: `{ev.tests_source}`) |",
+        f"| GitHub Checks | `{ev.ci_checks}` |",
         f"| Public Contracts Unchanged | `{'yes' if ev.contracts_unchanged else 'no (' + str(len(a.contract_changes)) + ' changed)'}` |",
     ])
 
     lines.extend(["", "#### 3. Attention Hotspots (Where Humans Should Look)"])
     if a.hotspots:
         for idx, h in enumerate(a.hotspots[:3], 1):
-            sym_str = ", ".join(s["name"] for s in h.symbols[:2]) or (h.header_context or f"L{h.new_start}")
-            reasons_str = "; ".join(h.hotspot_reasons[:3])
-            lines.append(f"{idx}. **`{h.file}`** `{sym_str}` (`L{h.new_start}`) — {reasons_str}")
+            sym_str = ", ".join(_md_text(s["name"]) for s in h.symbols[:2]) or _md_text(h.header_context or f"L{h.new_start}")
+            reasons_str = _md_text("; ".join(h.hotspot_reasons[:3]))
+            lines.append(f"{idx}. **{_md_code(h.file)}** `{sym_str}` (`L{h.new_start}`) — {reasons_str}")
     else:
         lines.append("- None — no architectural hubs, public contracts, or critical paths modified.")
 
     if report.findings:
         lines.extend(["", "#### Findings"])
         for f in report.findings[:5]:
-            lines.append(f"- **`{f.severity.upper()}`** `{f.file}:{f.line}` (`{f.symbol}`): {f.message}")
+            lines.append(
+                f"- **`{f.severity.upper()}`** {_md_code(f.file)}:{f.line} (`{_md_text(f.symbol)}`): {_md_text(f.message)}"
+            )
 
     mech = a.mechanical_summary
     total_mech = sum(mech.values())

@@ -36,7 +36,7 @@ from tokensafe.review_policy import (
     record_review_run,
     save_loop_state,
 )
-from tokensafe.review_router import RiskAssessment, assess_risk
+from tokensafe.review_router import RiskAssessment, assess_risk, resolve_workspace
 from tokensafe.secret_redactor import SecretRedactor
 from tokensafe.syntax_guard import check_syntax
 from tokensafe.tokenizer import count_tokens
@@ -79,6 +79,8 @@ class VerificationEvidence:
     secret_scan: str = "passed"
     syntax_check: str = "passed"
     tests_check: str = "skipped"
+    tests_source: str = "none"  # none | local | github
+    ci_checks: str = "skipped"  # skipped | passed | failed | pending
     contracts_unchanged: bool = True
     details: List[str] = field(default_factory=list)
 
@@ -88,6 +90,8 @@ class VerificationEvidence:
             "secret_scan": self.secret_scan,
             "syntax_check": self.syntax_check,
             "tests_check": self.tests_check,
+            "tests_source": self.tests_source,
+            "ci_checks": self.ci_checks,
             "contracts_unchanged": self.contracts_unchanged,
             "details": self.details,
         }
@@ -135,6 +139,7 @@ def run_deterministic_gate(
     assessment: RiskAssessment,
     *,
     test_cmd: Optional[str] = None,
+    test_timeout: float = 120.0,
 ) -> Tuple[VerificationEvidence, List[ReviewFinding]]:
     """Run zero-LLM security, secret, syntax, and optional test checks."""
     ws = os.path.abspath(workspace or ".")
@@ -214,6 +219,7 @@ def run_deterministic_gate(
         evidence.syntax_check = "skipped"
 
     if test_cmd:
+        evidence.tests_source = "local"
         try:
             proc = subprocess.run(
                 test_cmd,
@@ -221,7 +227,7 @@ def run_deterministic_gate(
                 cwd=ws,
                 capture_output=True,
                 text=True,
-                timeout=90,
+                timeout=max(10.0, float(test_timeout or 120.0)),
                 check=False,
             )
             if proc.returncode == 0:
@@ -281,7 +287,9 @@ def build_critic_bundle(
         brief_seen.add(hunk.file)
         sym_name = hunk.symbols[0]["name"] if hunk.symbols else None
         try:
-            brief = build_brief(ws, hunk.file, symbol=sym_name)
+            # Symbol targets resolve across the graph; a relative path only works
+            # when the repo root name is not also a top-level package directory.
+            brief = build_brief(ws, sym_name or hunk.file, symbol=sym_name)
             call_sites = brief.get("callSites") or {}
             brief_blocks.append(
                 json.dumps(
@@ -314,6 +322,12 @@ def build_critic_bundle(
         combined = f"{header_text}\n\nSLICED_DIFF (truncated to budget):\n{diff_part[:char_budget]}".strip()
         cur_tokens = count_tokens(combined)
 
+    # Last resort: hotspot briefs + reasons can exceed the budget on their own.
+    if cur_tokens > max_tokens and combined:
+        char_budget = max(400, int(len(combined) * (max_tokens / max(1, cur_tokens))))
+        combined = combined[:char_budget] + "\n[critic bundle truncated to token budget]"
+        cur_tokens = count_tokens(combined)
+
     return {
         "text": combined,
         "tokens": cur_tokens,
@@ -322,19 +336,25 @@ def build_critic_bundle(
     }
 
 
-def _parse_critic_findings(raw_text: str) -> List[ReviewFinding]:
+def _parse_critic_findings(raw_text: str) -> Tuple[List[ReviewFinding], bool]:
+    """Parse the critic JSON array. Returns (findings, parsed_ok).
+
+    `parsed_ok=False` means the provider answered but not in the review shape
+    (e.g. a version-skewed API returning an S-expression); the caller must not
+    report that as a clean review.
+    """
     text = (raw_text or "").strip()
     if not text:
-        return []
+        return [], False
     m = re.search(r"\[.*\]", text, re.DOTALL)
     if not m:
-        return []
+        return [], False
     try:
         arr = json.loads(m.group(0))
     except json.JSONDecodeError:
-        return []
+        return [], False
     if not isinstance(arr, list):
-        return []
+        return [], False
 
     parsed: List[ReviewFinding] = []
     for item in arr[:3]:
@@ -354,7 +374,7 @@ def _parse_critic_findings(raw_text: str) -> List[ReviewFinding]:
                 fix_hint=str(item.get("fix_hint") or ""),
             )
         )
-    return parsed
+    return parsed, True
 
 
 def run_semantic_critic(
@@ -394,8 +414,11 @@ def run_semantic_critic(
                 with ctx_mgr as resp:
                     if resp.status == 200:
                         data = json.loads(resp.read().decode("utf-8"))
+                        if isinstance(data, dict) and data.get("success") is False:
+                            return "cloud_gemini_unparsed", []
                         raw = str(data.get("distilled") or data.get("result") or "")
-                        return "cloud_gemini_ok", _parse_critic_findings(raw)
+                        findings, parsed_ok = _parse_critic_findings(raw)
+                        return ("cloud_gemini_ok" if parsed_ok else "cloud_gemini_unparsed"), findings
             except Exception:
                 pass
 
@@ -424,11 +447,51 @@ def run_semantic_critic(
                     cands = data.get("candidates") or []
                     parts = (cands[0].get("content") or {}).get("parts") if cands else []
                     raw = str(parts[0].get("text") or "") if parts else ""
-                    return "byok_gemini_ok", _parse_critic_findings(raw)
+                    findings, parsed_ok = _parse_critic_findings(raw)
+                    return ("byok_gemini_ok" if parsed_ok else "byok_gemini_unparsed"), findings
         except Exception:
             pass
 
     return "unavailable", []
+
+
+def _apply_ci_evidence(
+    cfg: Dict[str, Any],
+    evidence: VerificationEvidence,
+    ci_evidence: Optional[Dict[str, Any]],
+) -> List[ReviewFinding]:
+    """Fold GitHub check-runs/statuses into the deterministic verdict."""
+    if not isinstance(ci_evidence, dict):
+        return []
+    if not bool(cfg.get("check_ci", True)):
+        evidence.ci_checks = "skipped"
+        return []
+
+    status = str(ci_evidence.get("status") or "skipped").lower()
+    if status not in ("passed", "failed", "pending", "skipped"):
+        status = "skipped"
+    evidence.ci_checks = status
+
+    if status == "failed":
+        failing = [str(x) for x in (ci_evidence.get("failing") or [])][:3]
+        detail = f": {', '.join(failing)}" if failing else ""
+        return [
+            ReviewFinding(
+                file="(CI)",
+                symbol="github-checks",
+                line=1,
+                severity="blocker",
+                category="tests",
+                message=f"GitHub checks failed{detail}",
+                fix_hint="Make the required CI checks green before requesting review.",
+            )
+        ]
+    if status == "passed" and evidence.tests_check == "skipped":
+        evidence.tests_check = "passed"
+        evidence.tests_source = "github"
+    elif status == "pending":
+        evidence.details.append("GitHub checks are still running; re-run the gate after CI completes.")
+    return []
 
 
 def evaluate_review(
@@ -444,11 +507,14 @@ def evaluate_review(
     source: str = "cli",
     pr_number: Optional[int] = None,
     record_telemetry: bool = True,
+    for_push: bool = False,
+    config_override: Optional[Dict[str, Any]] = None,
+    ci_evidence: Optional[Dict[str, Any]] = None,
 ) -> ReviewReport:
     """Full Review Gatekeeper orchestration: access -> Risk Router -> Gate -> optional Critic."""
-    ws = os.path.abspath(workspace or ".")
+    ws = resolve_workspace(workspace)
     access = check_access()
-    cfg = load_config(ws)
+    cfg = load_config(ws, config_override=config_override)
 
     if not access.get("allowed"):
         empty_risk = RiskAssessment(
@@ -484,8 +550,27 @@ def evaluate_review(
             access_error=str(access.get("reason") or ""),
         )
 
-    assessment = assess_risk(ws, raw_diff=raw_diff, base=base, head=head, staged=staged, config=cfg)
-    evidence, findings = run_deterministic_gate(ws, assessment, test_cmd=test_cmd)
+    assessment = assess_risk(
+        ws,
+        raw_diff=raw_diff,
+        base=base,
+        head=head,
+        staged=staged,
+        config=cfg,
+        for_push=for_push,
+    )
+    effective_test_cmd = (
+        test_cmd
+        if test_cmd is not None
+        else (str(cfg.get("test_command") or "").strip() or None)
+    )
+    evidence, findings = run_deterministic_gate(
+        ws,
+        assessment,
+        test_cmd=effective_test_cmd,
+        test_timeout=float(cfg.get("test_timeout_seconds") or 120),
+    )
+    findings.extend(_apply_ci_evidence(cfg, evidence, ci_evidence))
 
     critic_cfg = cfg.get("semantic_critic") or {}
     should_run_critic = bool(critic_cfg.get("enabled", False)) if run_critic is None else bool(run_critic)
@@ -558,6 +643,7 @@ def evaluate_review(
             bundle_tokens=int((bundle or {}).get("tokens") or assessment.sliced_diff_tokens),
             pr_number=pr_number,
             hotspots_count=len(assessment.hotspots),
+            loop_count=loop_count,
         )
 
     return ReviewReport(
