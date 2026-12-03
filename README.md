@@ -6,10 +6,9 @@
 <!-- mcp-name: dev.tokensafe/tokensafe -->
 
 <p align="center">
-  <b>Your AI agent is smart enough to code all day. Now it actually can.</b><br>
-  Stop letting bloated file reads, noisy test dumps, and broken prompt caches drain your limits by lunch.<br>
-  TokenSafe runs locally, filtering context down to what the model actually touches while keeping secrets out of git.<br>
-  Works with <b>Cursor, Claude Code, Codex, Windsurf, Google Antigravity, Kimi Code, and ChatGPT</b>.
+  <b>Your agent stops guessing. Your main branch stops breaking.</b><br>
+  TokenSafe cuts what your agent reads and keeps your keys on your machine. Sextant makes it check the running app before it says done. Review Gatekeeper sends a human only the diffs that can break production.<br>
+  One local install. Works with <b>Cursor, Claude Code, Codex, Windsurf, Google Antigravity, Kimi Code, and ChatGPT</b>.
 </p>
 
 <p align="center">
