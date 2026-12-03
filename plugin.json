@@ -3,7 +3,7 @@
   "displayName": "TokenSafe",
   "version": "5.5.0",
   "license": "Apache-2.0",
-  "description": "Your AI agent is smart enough to code all day. Now it actually can. Local runtime firewall & zero-loss context optimizer for AI coding agents.",
+  "description": "TokenSafe cuts what your agent reads, Sextant checks the running app, Review Gatekeeper gates the merge. One local install.",
   "logo": "assets/logo.png",
   "developerName": "TokenSafe",
   "author": {
