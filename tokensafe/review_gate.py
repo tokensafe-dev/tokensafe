@@ -121,6 +121,7 @@ class ReviewReport:
     evaluator: str = "engine-graph"
     rules_fired: List[str] = field(default_factory=list)
     source: str = "cli"
+    routing: Dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self, include_bundle: bool = False) -> Dict[str, Any]:
         payload: Dict[str, Any] = {
@@ -142,6 +143,7 @@ class ReviewReport:
             "decision_id": self.decision_id,
             "evaluator": self.evaluator,
             "rules_fired": self.rules_fired,
+            "routing": self.routing,
         }
         if self.access_error:
             payload["access_error"] = self.access_error
@@ -604,6 +606,8 @@ def _persist_decision(
             actor_type=_actor_type(str(getattr(report, "source", "") or "")),
             policy_source=str(cfg.get("policy_source") or ""),
         )
+        if report.routing:
+            record["routing"] = report.routing
         chained = store.append_decision(record)
         report.decision_id = str(chained.get("decision_id") or report.decision_id)
         try:
@@ -634,6 +638,7 @@ def evaluate_review(
     config_override: Optional[Dict[str, Any]] = None,
     ci_evidence: Optional[Dict[str, Any]] = None,
     repo: Optional[str] = None,
+    author: str = "",
 ) -> ReviewReport:
     """Full Review Gatekeeper orchestration: access -> Risk Router -> Gate -> optional Critic."""
     ws = resolve_workspace(workspace)
@@ -777,6 +782,23 @@ def evaluate_review(
 
     from tokensafe.review_contracts import new_decision_id
 
+    routing: Dict[str, Any] = {}
+    routing_cfg = cfg.get("routing") or {}
+    if routing_cfg.get("enabled") and tier in ("tier_1", "tier_2") and assessment.files:
+        from tokensafe.review_owners import changed_ranges_from_diff, route_reviewers
+
+        changes = changed_ranges_from_diff(assessment.sliced_diff or "")
+        if not changes and raw_diff:
+            changes = changed_ranges_from_diff(raw_diff)
+        routing = route_reviewers(
+            ws,
+            [getattr(changed, "path", str(changed)) for changed in assessment.files],
+            changes=changes,
+            author=author,
+            max_reviewers=int(routing_cfg.get("max_reviewers") or 2),
+            exclude_bots=bool(routing_cfg.get("exclude_bots", True)),
+        )
+
     report = ReviewReport(
         allowed=True,
         tier=tier,
@@ -798,6 +820,7 @@ def evaluate_review(
         evaluator="engine-graph",
         rules_fired=list(assessment.escalated_by),
         source=source,
+        routing=routing,
     )
     if record_telemetry and bool((cfg.get("audit") or {}).get("enabled", True)):
         _persist_decision(

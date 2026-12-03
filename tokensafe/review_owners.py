@@ -11,7 +11,10 @@ from __future__ import annotations
 import fnmatch
 import os
 import re
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+import sqlite3
+import subprocess
+import time
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 CODEOWNERS_CANDIDATES = (
     ".github/CODEOWNERS",
@@ -163,3 +166,237 @@ def approver_allowed(
     if known_team_members and login.lower() in {m.lower() for m in known_team_members}:
         return True, "codeowner"
     return False, "rejected"
+
+
+# ---------------------------------------------------------------------------
+# Ownership routing (P1): CODEOWNERS first, git blame + login cache as the
+# fallback, least-loaded reviewer first. No graph centrality is claimed here:
+# the engine only routes to humans it can actually name.
+# ---------------------------------------------------------------------------
+
+LOGIN_CACHE_TTL_DAYS = 30
+
+_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+$")
+_LOGIN_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$")
+_HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+
+
+def _review_data_dir(workspace: str) -> str:
+    base = os.environ.get("TOKENSAFE_REVIEW_DATA_DIR") or os.path.join(
+        os.path.expanduser("~"), ".tokensafe", "review"
+    )
+    slug = re.sub(r"[^A-Za-z0-9_.-]+", "-", os.path.basename(os.path.abspath(workspace or "."))).strip("-")
+    return os.path.join(base, slug or "repo")
+
+
+def _cache_path(workspace: str) -> str:
+    return os.path.join(_review_data_dir(workspace), "owners_cache.db")
+
+
+def _open_cache(workspace: str) -> Optional[sqlite3.Connection]:
+    try:
+        os.makedirs(_review_data_dir(workspace), exist_ok=True)
+        conn = sqlite3.connect(_cache_path(workspace), timeout=5)
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS owner_logins ("
+            "email TEXT PRIMARY KEY, login TEXT NOT NULL, source TEXT NOT NULL DEFAULT '', resolved_at INTEGER NOT NULL);"
+        )
+        return conn
+    except (OSError, sqlite3.Error):
+        return None
+
+
+def login_for_email(
+    workspace: str,
+    email: str,
+    resolver: Optional[Callable[[str], str]] = None,
+    *,
+    now: Optional[float] = None,
+    ttl_days: int = LOGIN_CACHE_TTL_DAYS,
+) -> str:
+    """Resolve a commit author email to a GitHub login, cached for 30 days.
+
+    Without a resolver only a conservative local-part heuristic is used and the
+    entry is stored with ``source='heuristic'`` so a later real resolution wins.
+    """
+    address = str(email or "").strip().lower().strip("<>")
+    if not _EMAIL_RE.match(address):
+        return ""
+    ts = int(now if now is not None else time.time())
+    ttl = max(1, int(ttl_days)) * 86400
+    conn = _open_cache(workspace)
+    if conn is not None:
+        try:
+            row = conn.execute(
+                "SELECT login, source, resolved_at FROM owner_logins WHERE email = ?;", (address,)
+            ).fetchone()
+            if row and ts - int(row[2]) < ttl and (row[1] == "api" or resolver is None):
+                return str(row[0] or "")
+        except sqlite3.Error:
+            pass
+    login = ""
+    source = ""
+    if resolver is not None:
+        try:
+            login = str(resolver(address) or "").strip()
+            source = "api"
+        except Exception:
+            login = ""
+    if not login:
+        local = address.split("@", 1)[0]
+        if _LOGIN_RE.match(local) and not is_bot(local):
+            login = local
+            source = "heuristic"
+    if conn is not None and login:
+        try:
+            conn.execute(
+                "INSERT INTO owner_logins (email, login, source, resolved_at) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(email) DO UPDATE SET login=excluded.login, source=excluded.source, "
+                "resolved_at=excluded.resolved_at WHERE excluded.source = 'api' OR owner_logins.source != 'api';",
+                (address, login, source, ts),
+            )
+            conn.commit()
+        except sqlite3.Error:
+            pass
+    if conn is not None:
+        conn.close()
+    return login
+
+
+def changed_ranges_from_diff(raw_diff: str) -> Dict[str, List[Tuple[int, int]]]:
+    """Map new-file line ranges from a unified diff (``@@ -a,b +c,d @@``)."""
+    ranges: Dict[str, List[Tuple[int, int]]] = {}
+    current = ""
+    for line in str(raw_diff or "").splitlines():
+        if line.startswith("+++ "):
+            target = line[4:].strip()
+            if target.startswith("b/"):
+                target = target[2:]
+            current = "" if target == "/dev/null" else _normalize_path(target)
+            continue
+        if not current:
+            continue
+        match = _HUNK_RE.match(line)
+        if not match:
+            continue
+        start = int(match.group(1))
+        count = int(match.group(2) or "1")
+        if count <= 0:
+            continue
+        ranges.setdefault(current, []).append((start, start + count - 1))
+    return ranges
+
+
+def blame_owners(
+    workspace: str,
+    changes: Dict[str, List[Tuple[int, int]]],
+    *,
+    resolver: Optional[Callable[[str], str]] = None,
+    max_files: int = 10,
+    max_ranges: int = 40,
+    timeout: float = 15.0,
+    now: Optional[float] = None,
+) -> List[str]:
+    """Rank logins by how many changed lines they last touched (git blame)."""
+    counts: Dict[str, int] = {}
+    seen = 0
+    for rel, ranges in changes.items():
+        if seen >= max_files:
+            break
+        seen += 1
+        for start, end in ranges[:max_ranges]:
+            try:
+                proc = subprocess.run(
+                    ["git", "-C", os.path.abspath(workspace), "blame", "--porcelain", "-L", f"{start},{end}", "--", rel],
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout,
+                )
+            except (OSError, subprocess.SubprocessError):
+                continue
+            if proc.returncode != 0:
+                continue
+            email = ""
+            for line in proc.stdout.splitlines():
+                if line.startswith("author-mail "):
+                    email = line[len("author-mail ") :].strip().strip("<>")
+                elif line.startswith("\t") and email:
+                    login = login_for_email(workspace, email, resolver, now=now) if resolver else login_for_email(
+                        workspace, email, None, now=now
+                    )
+                    if login and not is_bot(login):
+                        counts[login] = counts.get(login, 0) + 1
+                    email = ""
+    return [login for login, _ in sorted(counts.items(), key=lambda item: (-item[1], item[0].lower()))]
+
+
+def pick_reviewers(
+    candidates: Iterable[str],
+    *,
+    author: str = "",
+    max_reviewers: int = 2,
+    open_counts: Optional[Dict[str, int]] = None,
+    exclude_bots: bool = True,
+) -> List[str]:
+    """Least-loaded first; the author and bots are never requested."""
+    author_low = str(author or "").strip().lower()
+    counts = open_counts or {}
+    unique: Dict[str, str] = {}
+    for raw in candidates:
+        name = str(raw or "").strip().lstrip("@")
+        if not name or "/" in name:
+            # Team handles need the separate team-reviewers API; keep them out
+            # of the user request instead of sending an invalid payload.
+            continue
+        low = name.lower()
+        if low == author_low or (exclude_bots and is_bot(name)):
+            continue
+        unique.setdefault(low, name)
+    ranked = sorted(unique.values(), key=lambda name: (int(counts.get(name, 0)), name.lower()))
+    return ranked[: max(1, int(max_reviewers or 1))]
+
+
+def route_reviewers(
+    workspace: str,
+    changed_files: Iterable[str],
+    *,
+    changes: Optional[Dict[str, List[Tuple[int, int]]]] = None,
+    author: str = "",
+    max_reviewers: int = 2,
+    open_counts: Optional[Dict[str, int]] = None,
+    exclude_bots: bool = True,
+    resolver: Optional[Callable[[str], str]] = None,
+) -> Dict[str, Any]:
+    """Choose reviewers: CODEOWNERS when the repo declares them, else blame."""
+    files = [str(f) for f in changed_files or [] if str(f)]
+    codeowners: List[str] = []
+    source = "none"
+    path = find_codeowners_file(workspace)
+    if path:
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                entries = parse_codeowners(fh.read())
+        except OSError:
+            entries = []
+        codeowners = sorted(all_owners(entries, files))
+        if codeowners:
+            source = "codeowners"
+    blame: List[str] = []
+    if not codeowners and changes:
+        blame = blame_owners(workspace, {k: v for k, v in changes.items() if k in set(files)}, resolver=resolver)
+        if blame:
+            source = "blame"
+    candidates = codeowners or blame
+    reviewers = pick_reviewers(
+        candidates,
+        author=author,
+        max_reviewers=max_reviewers,
+        open_counts=open_counts,
+        exclude_bots=exclude_bots,
+    )
+    return {
+        "source": source,
+        "candidates": candidates,
+        "reviewers": reviewers,
+        "teams": [c for c in codeowners if "/" in c],
+    }

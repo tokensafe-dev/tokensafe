@@ -262,6 +262,20 @@ def _sync_tier_labels(owner: str, repo: str, pr_number: int, token: str, target_
     return {"label": desired, "status": 200, "unchanged": True}
 
 
+def _request_reviewers(owner: str, repo: str, pr_number: int, token: str, logins: List[str]) -> Dict[str, Any]:
+    """Ask the routed logins for review (tier_1/2 only; tier_0 is noise)."""
+    wanted = [login for login in logins if login]
+    if not wanted:
+        return {"skipped": True, "reason": "no reviewers routed"}
+    status, data = _gh_request(
+        "POST",
+        f"{_github_api_base()}/repos/{owner}/{repo}/pulls/{pr_number}/requested_reviewers",
+        token,
+        body={"reviewers": wanted},
+    )
+    return {"status": status, "requested": wanted, "error": (data or {}).get("message") if isinstance(data, dict) else None}
+
+
 def _enable_auto_merge(pr_node_id: str, token: str) -> Dict[str, Any]:
     if not pr_node_id:
         return {"skipped": True, "reason": "missing pull_request.node_id"}
@@ -327,11 +341,17 @@ def publish_pr_review(
     if report.auto_merge_eligible and pr_node_id:
         auto_merge_res = {"triggered": True, **_enable_auto_merge(pr_node_id, token)}
 
+    reviewers_res: Dict[str, Any] = {"skipped": True, "reason": "not routed"}
+    routed = list((report.routing or {}).get("reviewers") or [])
+    if report.allowed and report.tier in ("tier_1", "tier_2") and routed:
+        reviewers_res = _request_reviewers(owner, repo, pr_number, token, routed)
+
     return {
         "check_run": {"status": chk_status, "id": (chk_data or {}).get("id") if isinstance(chk_data, dict) else None},
         "comment": comment_res,
         "label": label_res,
         "auto_merge": auto_merge_res,
+        "reviewers": reviewers_res,
     }
 
 
@@ -805,6 +825,7 @@ def handle_pull_request_event(payload: Dict[str, Any], token: Optional[str] = No
             config_override=base_policy if base_policy is not None else {},
             ci_evidence=ci_evidence,
             repo=full_name,
+            author=str((pr.get("user") or {}).get("login") or ""),
         )
         publish_res = publish_pr_review(
             owner=owner,
@@ -863,13 +884,24 @@ def post_current_repo_pr(
 
     head_sha = str((pr_data.get("head") or {}).get("sha") or head or "HEAD")
     pr_node_id = str(pr_data.get("node_id") or "")
+    base_ref = base or str((pr_data.get("base") or {}).get("ref") or "main")
+    # A published PR is gated by the BASE policy, exactly like the webhook path.
+    base_policy, _policy_note = _load_base_policy(ws, base_ref)
+    policy_cfg = load_config_from_dict(base_policy or {}, source="base:local")
+    ci_evidence = None
+    if bool(policy_cfg.get("check_ci", True)):
+        ci_evidence = _fetch_ci_evidence(owner, repo, head_sha, token)
     report = evaluate_review(
         ws,
-        base=base or str((pr_data.get("base") or {}).get("ref") or "main"),
+        base=base_ref,
         head=head or "HEAD",
         run_critic=run_critic,
         source="github_app_post",
         pr_number=pr_number,
+        config_override=base_policy if base_policy is not None else {},
+        ci_evidence=ci_evidence,
+        repo=repo_full_name,
+        author=str((pr_data.get("user") or {}).get("login") or ""),
     )
     publish_res = publish_pr_review(
         owner=owner,

@@ -2709,12 +2709,13 @@ def main(argv: Optional[List[str]] = None):
 
         if sub in ("help", "--help") or "--help" in args or "-h" in args:
             print(
-                "\n  tokensafe review [run|init|mode|status|stats|explain|waive|freeze|rollout|audit|outcomes]\n"
+                "\n  tokensafe review [run|init|mode|status|stats|explain|owners|waive|freeze|rollout|audit|outcomes]\n"
                 "                    [link|unlink|github-app-serve|github-app-post]\n"
                 "  Options: [--project PATH] [--base REF] [--head REF] [--staged]\n"
                 "           [--json] [--markdown] [--critic] [--no-critic] [--critic-bundle] [--test-cmd CMD]\n"
                 "  Modes:   tokensafe review mode <dry_run|enforce> [--auto-merge-tier0 on|off]\n"
                 "  Rollout: tokensafe review rollout [status|promote] | freeze on|off [--reason TEXT]\n"
+                "  Owners:  tokensafe review owners [--author LOGIN] [--json]\n"
                 "  Waivers: tokensafe review waive --reason TEXT [--ttl-hours 24] [--list|--revoke ID]\n"
                 "  Audit:   tokensafe review audit [verify|export --format jsonl|cef]\n"
                 "  GitHub:  tokensafe review link --installation-id ID [--mode dry_run|enforce] [--auto-merge-tier0] [--critic]\n"
@@ -2876,6 +2877,48 @@ def main(argv: Optional[List[str]] = None):
                 )
             print(f"  Audit chain: {'ok' if payload['chain']['chain_ok'] else 'BROKEN'} "
                   f"(head {payload['chain']['chain_head'] or '-'})\n")
+            return
+
+        if sub == "owners":
+            from tokensafe import review_owners
+            from tokensafe.review_router import collect_git_diff, parse_unified_diff
+
+            raw_diff, base_ref, head_ref = collect_git_diff(
+                ws, _opt_val("--base"), _opt_val("--head"), staged="--staged" in args
+            )
+            changed = [cf.path for cf in parse_unified_diff(raw_diff)]
+            cfg = review_policy.load_config(ws)
+            routing_cfg = cfg.get("routing") or {}
+            routing = review_owners.route_reviewers(
+                ws,
+                changed,
+                changes=review_owners.changed_ranges_from_diff(raw_diff),
+                author=_opt_val("--author", "") or "",
+                max_reviewers=int(routing_cfg.get("max_reviewers") or 2),
+                exclude_bots=bool(routing_cfg.get("exclude_bots", True)),
+            )
+            payload = {
+                "repo": os.path.basename(os.path.abspath(ws)),
+                "base": base_ref,
+                "head": head_ref,
+                "files": changed,
+                "enabled": bool(routing_cfg.get("enabled")),
+                **routing,
+            }
+            if "--json" in args:
+                print(_json.dumps(payload, indent=2, ensure_ascii=False))
+                return
+            print(f"\nTokenSafe Review owners ({payload['repo']}, {len(changed)} files)")
+            print(f"  Source: {routing.get('source')} · routing enabled={payload['enabled']}")
+            if routing.get("reviewers"):
+                print(f"  Request: {', '.join('@' + r for r in routing['reviewers'])}")
+            if routing.get("candidates"):
+                print(f"  Candidates: {', '.join(routing['candidates'][:10])}")
+            if routing.get("teams"):
+                print(f"  Teams (separate API): {', '.join(routing['teams'][:10])}")
+            if not routing.get("candidates"):
+                print("  No CODEOWNERS match and no blame owners for this diff.")
+            print()
             return
 
         if sub == "explain":
