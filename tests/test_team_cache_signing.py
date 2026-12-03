@@ -130,6 +130,7 @@ class PutSignsPayloadTest(unittest.TestCase):
         with mock.patch.object(TeamCache, "_get_cloud_url", new=classmethod(lambda cls: "https://cloud.test")), \
                 mock.patch.object(TeamCache, "_is_in_cooldown", new=classmethod(lambda cls, *a, **k: False)), \
                 mock.patch.object(TeamCache, "_is_team_tier", new=classmethod(lambda cls: (True, "TS2.lic"))), \
+                mock.patch("tokensafe.team_policy.TeamPolicy.is_sync_allowed", return_value=True), \
                 mock.patch.object(team_signing, "_register", new=lambda *a, **k: True), \
                 mock.patch("urllib.request.urlopen", new=fake_urlopen):
             TeamCache.put("TEAM_MISTAKE", "hash-put", "prefer pnpm over npm", tokens_saved=9)

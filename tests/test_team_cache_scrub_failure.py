@@ -27,7 +27,8 @@ class ScrubFailureTest(unittest.TestCase):
         with mock.patch(
             "tokensafe.secret_redactor.SecretRedactor.redact_text",
             side_effect=RuntimeError("redactor bug"),
-        ), mock.patch("tokensafe.team_outbox.enqueue") as enqueue:
+        ), mock.patch("tokensafe.team_policy.TeamPolicy.is_sync_allowed", return_value=True), \
+                mock.patch("tokensafe.team_outbox.enqueue") as enqueue:
             TeamCache.put("PROMPT", "cache-key", "password=hunter2", lic_key="TS1.test")
         enqueue.assert_not_called()
 
@@ -36,7 +37,8 @@ class ScrubFailureTest(unittest.TestCase):
         with mock.patch(
             "tokensafe.secret_redactor.SecretRedactor.redact_text",
             return_value=("[REDACTED]", 1, []),
-        ), mock.patch(
+        ), mock.patch("tokensafe.team_policy.TeamPolicy.is_sync_allowed", return_value=True), \
+                mock.patch(
             "tokensafe.team_outbox.enqueue",
             side_effect=lambda payload: queued.append(payload) or True,
         ):
@@ -48,7 +50,8 @@ class ScrubFailureTest(unittest.TestCase):
         with mock.patch(
             "tokensafe.secret_redactor.SecretRedactor.redact_text",
             return_value=("[REDACTED]", 1, []),
-        ), mock.patch("tokensafe.team_outbox.enqueue", return_value=False), \
+        ), mock.patch("tokensafe.team_policy.TeamPolicy.is_sync_allowed", return_value=True), \
+                mock.patch("tokensafe.team_outbox.enqueue", return_value=False), \
                 mock.patch("tokensafe.team_cache.threading.Thread") as thread:
             TeamCache.put("PROMPT", "cache-key", "password=hunter2", lic_key="TS1.test")
         thread.assert_called_once()
