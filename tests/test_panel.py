@@ -340,6 +340,20 @@ class TestServer(PanelTestBase):
         self.assertEqual(self.status("/api/team", token=False), 403)
 
     def test_config_roundtrip_and_env_overrides(self):
+        # This is the one panel test that writes the real config file, and the
+        # proxy suite (cloud-distill fold) reads it in the same process: restore
+        # whatever was there so the suites stay order-independent.
+        cfg_path = os.path.join(self.data_dir, "config.json")
+        if os.path.exists(cfg_path):
+            with open(cfg_path, "rb") as handle:
+                previous = handle.read()
+
+            def _restore(previous=previous):
+                with open(cfg_path, "wb") as handle:
+                    handle.write(previous)
+            self.addCleanup(_restore)
+        else:
+            self.addCleanup(lambda: os.path.exists(cfg_path) and os.remove(cfg_path))
         snapshot = json.loads(self.request("/api/config").read().decode("utf-8"))
         self.assertIn("config", snapshot)
         self.assertIn("env_overrides", snapshot)
