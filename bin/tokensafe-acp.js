@@ -15,12 +15,14 @@
 const { spawn } = require('child_process');
 const path = require('path');
 
-const ROOT_DIR = path.resolve(__dirname, '..');
 const launcher = path.join(__dirname, 'tokensafe.js');
 
+// Keep the editor's working directory: the engine treats cwd as the project
+// root, and the package directory can be replaced by a reinstall while this
+// process is still running.
 const child = spawn(process.execPath, [launcher, 'acp', ...process.argv.slice(2)], {
   stdio: 'inherit',
-  cwd: ROOT_DIR,
+  cwd: process.cwd(),
   env: process.env,
 });
 

@@ -58,7 +58,7 @@ folds multi-turn conversation history, guards against secret leaks, and standard
    - `action="compress"` (`prompt`): TOCP S-expression prompt compression.
 
 8. **COMPACT TEST EXECUTION & MULTIMODAL ISOLATION**:
-   - Run unit tests via `tokensafe tests [cmd]` or `tokensafe wrap '<cmd>'` (1-line summary on pass, full traceback on failure).
+   - Run tests via `tokensafe tests [cmd]` (auto-detects the project runner) or `tokensafe wrap '<cmd>'` (1-line summary on pass, full traceback on failure).
    - Never load raw screenshots into long (>150k) sessions; delegate visual inspection to a subagent returning text-only findings.
 
 9. **STRING CATALOGS / i18n (`dict`)**:

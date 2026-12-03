@@ -10,6 +10,7 @@ Used by:
 import sys
 import os
 import shutil
+import shlex
 import subprocess
 from typing import Optional, List, Dict, Any
 
@@ -96,6 +97,70 @@ def summarize_unittest_output(raw: str, full_traceback: bool = False) -> str:
     return "\n".join(out)
 
 
+def _run_wrapped_command(sub_cmd: str) -> int:
+    """Runs a shell command and prints its compacted output.
+
+    Shared by `tokensafe wrap` and the installed-package path of `tokensafe
+    tests`; returns the child's exit code instead of exiting so the caller can
+    choose how to surface it.
+    """
+    try:
+        proc = subprocess.run(sub_cmd, shell=True, capture_output=True, text=True)
+        raw = (proc.stdout or "") + (proc.stderr or "")
+    except Exception as e:
+        print(f"Error running command: {e}")
+        return 1
+
+    from tokensafe.format_parsers.ansi import strip_ansi
+    from tokensafe.test_parsers import TestOutputParser
+    from tokensafe.build_parsers import BuildOutputParser
+    from tokensafe.stash import stash_block
+
+    raw = strip_ansi(raw)
+    compacted, was_test = TestOutputParser.compact(raw)
+    if was_test:
+        print(compacted)
+        return proc.returncode
+
+    compacted_build, was_build = BuildOutputParser.compact(raw, exit_code=proc.returncode, cmd=sub_cmd)
+    if was_build:
+        print(compacted_build)
+        return proc.returncode
+
+    # Container build reducer (docker build, docker compose build)
+    try:
+        from tokensafe.format_parsers.docker_k8s import ContainerAndK8sReducer
+        compacted_docker, was_docker = ContainerAndK8sReducer.reduce_docker_build(raw)
+        if was_docker:
+            print(compacted_docker)
+            return proc.returncode
+    except Exception:
+        pass
+
+    # Structured NDJSON / JSON log reducer
+    try:
+        from tokensafe.format_parsers.json_log import JSONLogReducer
+        if JSONLogReducer.is_ndjson_log(raw):
+            compacted_logs, was_logs = JSONLogReducer.reduce(raw)
+            if was_logs:
+                print(compacted_logs)
+                return proc.returncode
+    except Exception:
+        pass
+
+    lines = raw.splitlines()
+    if len(lines) > 40:
+        head = lines[:15]
+        tail = lines[-15:]
+        omitted = len(lines) - 30
+        _, marker = stash_block(raw, source="wrap")
+        folded = "\n".join(head + [f"... [{omitted} lines omitted by TokenSafe] ..."] + tail + [marker])
+        print(folded)
+    else:
+        print(raw)
+    return proc.returncode
+
+
 def _print_help():
     print("TokenSafe CLI — usage: tokensafe <command> [args]\n")
     print("Commands:")
@@ -134,7 +199,7 @@ def _print_help():
     print("  web <url>                      Fetch web page/docs and print clean compact Markdown")
     print("  doctor [--fix | --cleanup]     Audit MCP/skill overhead, repair configs & consolidate ghost rules")
     print("  skills [list|disable|enable]   Inspect and toggle active skills to cut turn context tax")
-    print("  tests [pytest] [--traceback]   Run the unit test suite (compact failure report)")
+    print("  tests [cmd] [--traceback]      Run the project's test suite (auto-detect) or the engine suite in its checkout")
     print("  prune [--days N | --max N]     Compact metrics database (roll old events)")
     print("  vacuum                         Reclaim SQLite disk space")
     print("  reset                          Reset all local token metrics")
@@ -2393,69 +2458,26 @@ def main(argv: Optional[List[str]] = None):
         if len(args) < 2:
             print("Usage: tokensafe wrap <command>")
             sys.exit(1)
-        sub_cmd = " ".join(args[1:])
-        try:
-            proc = subprocess.run(sub_cmd, shell=True, capture_output=True, text=True)
-            raw = (proc.stdout or "") + (proc.stderr or "")
-        except Exception as e:
-            print(f"Error running command: {e}")
-            sys.exit(1)
-
-        from tokensafe.format_parsers.ansi import strip_ansi
-        from tokensafe.test_parsers import TestOutputParser
-        from tokensafe.build_parsers import BuildOutputParser
-        from tokensafe.stash import stash_block
-
-        raw = strip_ansi(raw)
-        compacted, was_test = TestOutputParser.compact(raw)
-        if was_test:
-            print(compacted)
-            sys.exit(proc.returncode)
-
-        compacted_build, was_build = BuildOutputParser.compact(raw, exit_code=proc.returncode, cmd=sub_cmd)
-        if was_build:
-            print(compacted_build)
-            sys.exit(proc.returncode)
-
-        # Container build reducer (docker build, docker compose build)
-        try:
-            from tokensafe.format_parsers.docker_k8s import ContainerAndK8sReducer
-            compacted_docker, was_docker = ContainerAndK8sReducer.reduce_docker_build(raw)
-            if was_docker:
-                print(compacted_docker)
-                sys.exit(proc.returncode)
-        except Exception:
-            pass
-
-        # Structured NDJSON / JSON log reducer
-        try:
-            from tokensafe.format_parsers.json_log import JSONLogReducer
-            if JSONLogReducer.is_ndjson_log(raw):
-                compacted_logs, was_logs = JSONLogReducer.reduce(raw)
-                if was_logs:
-                    print(compacted_logs)
-                    sys.exit(proc.returncode)
-        except Exception:
-            pass
-
-        lines = raw.splitlines()
-        if len(lines) > 40:
-            head = lines[:15]
-            tail = lines[-15:]
-            omitted = len(lines) - 30
-            _, marker = stash_block(raw, source="wrap")
-            folded = "\n".join(head + [f"... [{omitted} lines omitted by TokenSafe] ..."] + tail + [marker])
-            print(folded)
-        else:
-            print(raw)
-        sys.exit(proc.returncode)
+        sys.exit(_run_wrapped_command(" ".join(args[1:])))
 
     elif command in ("tests", "testsuite", "unittest"):
         tests_dir = os.path.join(PROJECT_ROOT, "tests")
         if not os.path.isdir(tests_dir):
-            print("No tests/ directory found — run from a repository checkout "
-                  "(installed packages do not ship the unit-test suite).")
-            sys.exit(1)
+            # Installed package: `tests` is documented as `tokensafe tests [cmd]`,
+            # so run the project's own suite instead of refusing (the engine
+            # checkout path below still runs THIS repo's unittest suite).
+            raw_args = args[1:]
+            explicit = " ".join(raw_args).strip() if raw_args and not raw_args[0].startswith("-") else ""
+            if not explicit:
+                from tokensafe.batch_editor import detect_verify_command
+                detected = detect_verify_command(os.getcwd())
+                if not detected:
+                    print("No project test runner detected — pass a command, e.g. "
+                          "tokensafe tests \"bun test\" (or tokensafe wrap \"<cmd>\").")
+                    sys.exit(1)
+                explicit = shlex.join(detected)
+                print(f"⚡ Detected project test command: {explicit}")
+            sys.exit(_run_wrapped_command(explicit))
         verbose = "--verbose" in args or "-v" in args
         full_tb = "--traceback" in args or "-tb" in args
         launcher = next((a for a in args[1:] if not a.startswith("-")), "unittest")

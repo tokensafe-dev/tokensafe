@@ -74,6 +74,24 @@ class TestDeliveredPointerPersistence(unittest.TestCase):
         self.assertEqual(mcp._EPOCH_GEN, 1)
         self.assertEqual(mcp._IN_PROCESS_DELIVERED, {})
 
+    def test_a_zero_spill_fold_drops_only_that_reads_pointer(self):
+        path = os.path.join(self.tmp, "big.py")
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write("\n".join(f"line {i} = {i}" for i in range(2000)))
+        abs_path = mcp._read_cache_key(path)
+        mcp._remember_delivered(abs_path, "", "signature", "hash-1")
+        mcp._remember_delivered("/ws/other.py", "", "signature", "hash-2")
+
+        mcp._shape_result(
+            "smart_read_file",
+            {"content": [{"type": "text", "text": "x" * 20000}]},
+            {"path": path},
+        )
+
+        self.assertNotIn((abs_path, "", "signature"), mcp._IN_PROCESS_DELIVERED)
+        # Unrelated pointers are not collateral damage.
+        self.assertIn(("/ws/other.py", "", "signature"), mcp._IN_PROCESS_DELIVERED)
+
     def test_a_different_session_does_not_inherit_entries(self):
         mcp._remember_delivered("/ws/app.py", "", "signature", "hash-1")
         self._reset_state()

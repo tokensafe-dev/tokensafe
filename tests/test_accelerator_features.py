@@ -832,6 +832,26 @@ class TestAcceleratorFeatures(unittest.TestCase):
         kept = capped["content"][0]["text"]
         self.assertTrue(kept.startswith("строка") or kept.startswith("...") or "folded" in kept)
 
+    def test_zero_spill_guard_keeps_large_json_parseable(self):
+        """oumv brief/index are JSON; a head/tail line slice used to destroy them."""
+        payload = json.dumps({
+            "target": "src/x.ts",
+            "targetResolved": True,
+            "exports": [{"name": f"f{i}"} for i in range(200)],
+            "skeleton": "s" * 20000,
+            "callSites": {"graph": [{"file": f"c{i}.ts"} for i in range(50)]},
+            "coverage": {"partial": True},
+        }, indent=2)
+        capped = _cap_mcp_output_size(
+            {"content": [{"type": "text", "text": payload}]}, tool_name="oumv_brief",
+        )
+        text = capped["content"][0]["text"]
+        preview = text.split("\n[TokenSafe folded:", 1)[0]
+        data = json.loads(preview)
+        self.assertEqual(data["target"], "src/x.ts")
+        for key in ("exports", "callSites", "coverage"):
+            self.assertIn(key, data)
+
     def test_transcript_analyzer(self):
         """Tests parsing of JSONL transcript and A/B comparison."""
         transcript_a = os.path.join(self.tmp_dir, "transcript_a.jsonl")

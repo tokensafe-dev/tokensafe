@@ -51,6 +51,12 @@ def _filter_tools_list(tools: List[Any], profile: str) -> List[Any]:
     return [t for t in tools if isinstance(t, dict) and t.get("name") in keep]
 
 
+def _is_expand_call(tool_name: str, args: Optional[Dict[str, Any]]) -> bool:
+    if tool_name == "expand_ref":
+        return True
+    return tool_name == "run_helper" and str((args or {}).get("action") or "").strip().lower() == "expand"
+
+
 def fold_tool_text(text: str, tool_name: str = "mcp_tool") -> Tuple[str, bool]:
     """Folds oversized text and returns (folded_text, was_folded).
     Strictly enforces MAX_UNFOLDED_BYTES (8800 bytes) to prevent disk spills."""
@@ -92,11 +98,20 @@ def fold_tool_text(text: str, tool_name: str = "mcp_tool") -> Tuple[str, bool]:
     return folded_res, True
 
 
-def compact_mcp_response(resp: Dict[str, Any], toolsafe_server: bool = False) -> Dict[str, Any]:
+def compact_mcp_response(
+    resp: Dict[str, Any],
+    toolsafe_server: bool = False,
+    tool_name: str = "",
+    tool_args: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
     """Compacts tools/call content blocks, and (for our own server only) trims
     `tools/list` to the declared profile so a host never pays for tool schemas
     the user turned off."""
     if not isinstance(resp, dict):
+        return resp
+    if _is_expand_call(tool_name, tool_args):
+        # expand_ref restores exactly the bytes a fold marker pointed at; folding
+        # it again creates a new hash and tells the caller to expand the expand.
         return resp
 
     result = resp.get("result")
@@ -122,7 +137,7 @@ def compact_mcp_response(resp: Dict[str, Any], toolsafe_server: bool = False) ->
         for block in content:
             if isinstance(block, dict) and block.get("type") == "text":
                 raw_text = block.get("text", "")
-                folded_text, was_folded = fold_tool_text(raw_text)
+                folded_text, was_folded = fold_tool_text(raw_text, tool_name or "mcp_tool")
                 if was_folded:
                     new_block = dict(block)
                     new_block["text"] = folded_text
@@ -143,6 +158,36 @@ def compact_mcp_response(resp: Dict[str, Any], toolsafe_server: bool = False) ->
     new_resp = dict(resp)
     new_resp["result"] = new_result
     return new_resp
+
+
+_CALL_META: Dict[Any, Tuple[str, Dict[str, Any]]] = {}
+_CALL_META_LOCK = threading.Lock()
+
+
+def _remember_call(msg: Any) -> None:
+    """Keeps the tool name/args for a tools/call request, keyed by JSON-RPC id.
+
+    The response carries no tool name; without this map the proxy cannot know
+    that an oversized payload is an expand_ref restore and must not be folded.
+    """
+    if not isinstance(msg, dict) or msg.get("method") != "tools/call":
+        return
+    params = msg.get("params") or {}
+    name = params.get("name")
+    if not name:
+        return
+    args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+    with _CALL_META_LOCK:
+        _CALL_META[msg.get("id")] = (str(name), dict(args))
+        if len(_CALL_META) > 256:
+            _CALL_META.pop(next(iter(_CALL_META)), None)
+
+
+def _take_call(msg: Any) -> Tuple[str, Dict[str, Any]]:
+    if not isinstance(msg, dict):
+        return "", {}
+    with _CALL_META_LOCK:
+        return _CALL_META.pop(msg.get("id"), ("", {}))
 
 
 def run_proxy(target_cmd: List[str]):
@@ -170,6 +215,10 @@ def run_proxy(target_cmd: List[str]):
                 line = sys.stdin.readline()
                 if not line:
                     break
+                try:
+                    _remember_call(json.loads(line))
+                except Exception:
+                    pass
                 if proc.stdin and not proc.stdin.closed:
                     proc.stdin.write(line.encode("utf-8"))
                     proc.stdin.flush()
@@ -197,7 +246,11 @@ def run_proxy(target_cmd: List[str]):
             # Parse JSON-RPC line
             try:
                 msg = json.loads(line_str)
-                compacted = compact_mcp_response(msg, toolsafe_server=toolsafe_server)
+                call_name, call_args = _take_call(msg)
+                compacted = compact_mcp_response(
+                    msg, toolsafe_server=toolsafe_server,
+                    tool_name=call_name, tool_args=call_args,
+                )
                 out_line = json.dumps(compacted, ensure_ascii=False) + "\n"
             except Exception:
                 out_line = line_str + "\n"

@@ -40,6 +40,22 @@ class TestMCPProxy(unittest.TestCase):
         restored = retrieve_block(folded)
         self.assertEqual(restored, long_text)
 
+    def test_expand_result_is_not_refolded(self):
+        long_text = "x" * 20000
+        response = {
+            "jsonrpc": "2.0",
+            "id": 7,
+            "result": {"content": [{"type": "text", "text": long_text}]},
+        }
+        self.assertIs(compact_mcp_response(response, tool_name="expand_ref"), response)
+        self.assertIs(
+            compact_mcp_response(response, tool_name="run_helper", tool_args={"action": "expand"}),
+            response,
+        )
+        # A normal oversized result is still folded.
+        folded = compact_mcp_response(response, tool_name="github_search")
+        self.assertNotEqual(folded["result"]["content"][0]["text"], long_text)
+
     def test_compact_mcp_response(self):
         long_text = "\n".join([f"Item {i}: data record with keys and metadata values" for i in range(80)])
         req_resp = {

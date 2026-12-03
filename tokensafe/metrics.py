@@ -1472,18 +1472,31 @@ class MetricsTracker:
             )
         else:
             note = "quote saved_tokens/steps/total_measured_tokens; n/a for the turn fields only when basis is unknown"
+        total_measured = int(summary.get("total_saved_tokens_measured") or 0)
+        if basis == "measured":
+            turn_label = f"+{turn_saved:,}"
+        elif basis == "estimated":
+            turn_label = f"+~{turn_saved_estimated:,}"
+        else:
+            turn_label = "+n/a"
+        step_label = str(steps) if basis != "unknown" else "n/a"
+        footer = (
+            f"⚡ **TokenSafe**: {turn_label} tokens / {step_label} steps "
+            f"| Total {total_measured:,} tokens"
+        )
         return {
             "basis": basis,
             "saved_tokens": turn_saved,
             "estimated_saved_tokens": turn_saved_estimated,
             "steps": steps,
             "turn_events": turn_events,
-            "total_measured_tokens": int(summary.get("total_saved_tokens_measured") or 0),
+            "total_measured_tokens": total_measured,
             "since": since,
             "root": wanted_root or None,
             "turn_root": anchor_root or None,
             "root_fallback": root_fallback,
             "note": note,
+            "footer": footer,
         }
 
     def recalculate_sessions(self):

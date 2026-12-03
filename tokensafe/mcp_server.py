@@ -44,7 +44,7 @@ from tokensafe.scoped_search import ScopedSearch
 from tokensafe import route_index
 from tokensafe import oumv_policy
 from tokensafe.license_manager import LicenseManager
-from tokensafe.paths import get_active_workspace, is_plugin_or_system_dir
+from tokensafe.paths import get_active_workspace, is_installed_package_dir, is_plugin_or_system_dir, safe_getcwd
 from tokensafe.workspace_roots import (
     known_roots,
     client_roots,
@@ -60,7 +60,7 @@ from tokensafe.session_context import current_root, current_session_id
 
 SERVER_INFO = {
     "name": "tokensafe-mcp",
-    "version": "5.4.2"
+    "version": "5.4.3"
 }
 
 # MCP client attribution: the initialize handshake carries clientInfo, which
@@ -241,6 +241,32 @@ def _remember_delivered(abs_path: str, symbol: str, dep_mode: str, content_hash:
         _schedule_delivered_save()
 
 
+def _forget_delivered_for_read(tool_args: Optional[Dict[str, Any]]) -> None:
+    """Drop the pointer for a read whose response the guard just folded.
+
+    Delivery is recorded before `_shape_result` applies the Zero-Spill cap. If
+    the cap then removes the body, a later read must not answer "reuse the
+    content returned earlier" — the model never saw that middle. Dropping the
+    one key (not the whole epoch) keeps every other pointer intact.
+    """
+    args = dict(tool_args or {})
+    path = args.get("path") or args.get("file_path") or args.get("file") or ""
+    if not path:
+        return
+    symbol = str(args.get("symbol") or args.get("sym") or args.get("target") or "").strip()
+    try:
+        _inc_deps, dep_mode = _resolve_dep_mode(args)
+        abs_path = _resolve_read_cache_path(path, args.get("root") or args.get("cwd"))
+    except Exception:
+        return
+    if not abs_path:
+        return
+    with _DELIVERED_LOCK:
+        _ensure_delivered_loaded()
+        if _IN_PROCESS_DELIVERED.pop((abs_path, symbol, dep_mode), None) is not None:
+            _schedule_delivered_save()
+
+
 def _bump_delivered_epoch() -> None:
     """A fold rewrote the history: earlier deliveries are no longer in context."""
     global _EPOCH_GEN
@@ -268,29 +294,60 @@ def _mcp_session_id() -> str:
     return f"mcp:{_MCP_CLIENT_NAME}" if _MCP_CLIENT_NAME else "mcp_session"
 
 
+_LAST_GOOD_WORKSPACE: Optional[str] = None
+
+
+def _remember_workspace_root(path: Optional[str]) -> Optional[str]:
+    global _LAST_GOOD_WORKSPACE
+    if path:
+        try:
+            _LAST_GOOD_WORKSPACE = os.path.realpath(path)
+        except Exception:
+            _LAST_GOOD_WORKSPACE = path
+    return path
+
+
+def _cwd_is_workspace(path: Optional[str]) -> bool:
+    """A spawn cwd that can be used as the project root.
+
+    Scratch space is allowed here on purpose: the host may legitimately launch
+    the server in a temp benchmark workspace. Installed package/venv dirs are
+    not: the npm launcher lives in `node_modules/tokensafe`, and treating that
+    as the root made every real repo look foreign."""
+    return bool(path) and os.path.isdir(path) and not is_plugin_or_system_dir(str(path)) \
+        and not is_installed_package_dir(str(path))
+
+
 def _workspace_root() -> Optional[str]:
     """Project root for relative-path resolution.
 
-    Session scope first, then this server's own spawn cwd — the host starts one
-    server per workspace, so cwd is per-server and race-free. The machine-wide
-    marker is only a fallback: it is rewritten by the hooks of *every* concurrent
-    session, so preferring it made a server spawned in repo A answer relative
-    paths (and endpoint lookups) for repo B. A spawn cwd may live in scratch
-    space — that is still the workspace the host asked for; the scratch filter
-    belongs to the marker, which must never leak a temp dir machine-wide."""
+    Precedence: session scope, a usable spawn cwd, the roots the client
+    declared for this connection, the newest hook TURN_START, then the
+    machine-wide marker. The marker is rewritten by the hooks of *every*
+    concurrent session, so it stays last. A cwd is skipped when it is a
+    system/plugin dir or the installed package itself; when the package is
+    replaced under a live server, `safe_getcwd()` returns "" instead of
+    raising and the client root takes over."""
     scoped = current_root()
-    if scoped:
-        return scoped
-    cwd = os.getcwd()
-    if cwd and os.path.isdir(cwd) and not is_plugin_or_system_dir(cwd):
-        return cwd
-    # A GUI host spawns the server with cwd `/`: the roots the client declared
-    # for this connection outrank the machine-wide marker, which another
-    # session's hooks may have rewritten to an unrelated repo.
+    if scoped and os.path.isdir(scoped):
+        return _remember_workspace_root(scoped)
+    cwd = safe_getcwd()
+    if _cwd_is_workspace(cwd):
+        return _remember_workspace_root(cwd)
+    # A GUI host spawns the server with cwd `/` or inside the plugin package:
+    # the roots the client declared outrank a cwd we already rejected.
     client_root = primary_client_root()
     if client_root:
-        return client_root
-    return get_active_workspace() or cwd or None
+        return _remember_workspace_root(client_root)
+    recent = _recent_hook_workspace()
+    if recent:
+        return _remember_workspace_root(recent)
+    marker = get_active_workspace()
+    if marker:
+        return _remember_workspace_root(marker)
+    # Nothing live named a root (deleted cwd, no client roots, no marker): the
+    # last root this process resolved is a better answer than a rejected cwd.
+    return _LAST_GOOD_WORKSPACE
 
 
 def _recent_hook_workspace(exclude: str = "") -> str:
@@ -332,40 +389,54 @@ def _foreign_root_note(cwd: str) -> str:
         target = os.path.realpath(str(cwd or ""))
     except Exception:
         return ""
-    if not primary or not target or target == primary or is_within(primary, target):
+    # A package/venv primary is not a project root; without this guard every
+    # repo edited by a host-spawned server was called "foreign".
+    if not _cwd_is_workspace(primary) or not target:
         return ""
-    key = (primary, target)
+    if target == primary or is_within(primary, target):
+        return ""
+    key = (_mcp_session_id(), primary, target)
     if key in _FOREIGN_ROOT_NOTIFIED:
         return ""
     try:
+        from tokensafe.oumv_gateway import OUMVGateway
+        if OUMVGateway.was_recently_used(target):
+            return ""
         from tokensafe.retrofit import detect_project_stack_cached
         stack = detect_project_stack_cached(target)
     except Exception:
         return ""
-    supported = any(
-        isinstance((stack.get(kind) or {}).get("oumv_supported"), bool)
-        and (stack.get(kind) or {}).get("oumv_supported")
-        for kind in ("frontend", "backend")
+    profile = next(
+        (kind for kind in ("frontend", "backend")
+         if isinstance((stack.get(kind) or {}).get("oumv_supported"), bool)
+         and (stack.get(kind) or {}).get("oumv_supported")),
+        "",
     )
-    if not supported:
+    if not profile:
         return ""
+    detected = stack.get(profile) or {}
+    label = "/".join(
+        str(detected.get(key) or "?") for key in ("provider", "framework")
+    )
     if len(_FOREIGN_ROOT_NOTIFIED) > 64:
         _FOREIGN_ROOT_NOTIFIED.clear()
     _FOREIGN_ROOT_NOTIFIED.add(key)
     return (
-        f"  ⇢ `{target}` is outside this session's root (`{primary}`): call "
-        f"tokensafe:oumv(action='status', workspace_dir='{target}') before editing here."
+        f"  ⇢ `{target}` is outside this session's root (`{primary}`) and has an "
+        f"OUMV-supported stack ({label}): call the oumv tool with "
+        f"action='status', workspace_dir='{target}' before editing here."
     )
 
 
 def _plausible_project_root(path: Optional[str]) -> bool:
     """True when a directory can act as this server's workspace root.
 
-    Rejects missing/non-dirs, system/plugin dirs, and OS scratch space — the
-    same classes of roots the lifecycle hooks refuse for the active marker."""
+    Rejects missing/non-dirs, system/plugin dirs, installed packages/venvs and
+    OS scratch space — the same classes of roots the lifecycle hooks refuse
+    for the active marker."""
     if not path or not os.path.isdir(path):
         return False
-    if is_plugin_or_system_dir(path):
+    if is_plugin_or_system_dir(path) or is_installed_package_dir(path):
         return False
     try:
         from tokensafe.paths import is_transient_dir
@@ -390,17 +461,17 @@ def _oumv_default_workspace() -> Optional[str]:
     # (benchmark and smoke workspaces legitimately live in temp dirs), so only
     # existence and system-dir checks apply here.
     if scoped and os.path.isdir(scoped) and not is_plugin_or_system_dir(scoped):
-        return scoped
-    cwd = os.getcwd()
+        return _remember_workspace_root(scoped)
+    cwd = safe_getcwd()
     if _plausible_project_root(cwd):
-        return cwd
+        return _remember_workspace_root(cwd)
     client_root = primary_client_root()
     if client_root:
-        return client_root
+        return _remember_workspace_root(client_root)
     marker = get_active_workspace()
     if marker:
-        return marker
-    return cwd or None
+        return _remember_workspace_root(marker)
+    return _LAST_GOOD_WORKSPACE or (cwd or None)
 
 
 def _client_supports_pointers() -> bool:
@@ -878,7 +949,8 @@ FULL_TOOLS = [   {   'annotations': {'readOnlyHint': True},
                                                                 'type': 'boolean'},
                                              'cwd': {'description': 'Optional working directory', 'type': 'string'},
                                              'dry_run': {   'description': 'If true, validates all hunks without touching '
-                                                                           'disk',
+                                                                           'disk. Use it first when the file reports a '
+                                                                           'high static impact (many importers)',
                                                             'type': 'boolean'},
                                              'edits': {   'description': 'Array of up to 50 file edit objects',
                                                           'items': {   'properties': {   'create': {   'description': 'Optional '
@@ -1260,6 +1332,9 @@ TOOLS = [{'name': 'smart_read_file',
                                            'items': {'type': 'string'},
                                            'description': 'index: symbol-kind filter (function, class, ...)'},
                                  'limit': {'type': 'integer'},
+                                 'verbose': {'type': 'boolean',
+                                             'description': 'status/brief: return the full adapter contract / '
+                                                            'full skeleton instead of the compact default'},
                                  'batch': {'type': 'array',
                                            'items': {'type': 'object'},
                                            'description': 'preview: batch edits envelope (wire 1.5.0+)'},
@@ -1369,10 +1444,13 @@ def _tighten_apply_edits_schema() -> None:
             continue
         hunks = tool["inputSchema"]["properties"]["edits"]["items"]["properties"]["hunks"]
         hunks["description"] = (
-            "Replacement hunks. Copy start_line/end_line from the read slice header "
-            "(`// --- Lx-Ly`): a target that occurs more than once is rejected with the "
-            "occurrence lines and a scoped retry, and a ranged hunk is never ambiguous. "
-            "The tool auto-scopes when the last read window contains exactly one occurrence."
+            "Replacement hunks. Each item is an object with `target`/`replacement` "
+            "(+ optional `start_line`/`end_line`/`replace_all`); never place a bare "
+            "`{end_line: N}` object in this array. Copy start_line/end_line from the read "
+            "slice header (`// --- Lx-Ly`): a target that occurs more than once is rejected "
+            "with the occurrence lines and a scoped retry, and a ranged hunk is never "
+            "ambiguous. The tool auto-scopes when the last read window contains exactly "
+            "one occurrence."
         )
         hunks["items"]["properties"]["start_line"]["description"] = (
             "1-based first line to search; take it from the slice header (// --- Lx-Ly)"
@@ -1381,6 +1459,12 @@ def _tighten_apply_edits_schema() -> None:
 
 
 _tighten_apply_edits_schema()
+
+# The full profile is the legacy-compatible surface; it must still expose the
+# turn-footer tool, or a host that reconnects with TOKENSAFE_MCP_PROFILE=full
+# makes the documented footer uncallable (`unknown tool: session_context`).
+if not any(tool.get("name") == "session_context" for tool in FULL_TOOLS):
+    FULL_TOOLS.append(next(tool for tool in TOOLS if tool.get("name") == "session_context"))
 
 def format_file_size(size_bytes: int) -> str:
     if size_bytes < 1024:
@@ -1540,7 +1624,7 @@ def _resolve_project_root(args: dict) -> Tuple[Optional[str], Optional[str]]:
                 return cand_abs, None
 
     # Check cwd (only if it is not inside an agent plugin or system root directory)
-    cwd = os.getcwd()
+    cwd = safe_getcwd()
     if cwd:
         cwd_abs = os.path.abspath(cwd)
         if not is_plugin_or_system_dir(cwd_abs) and os.path.isdir(cwd_abs):
@@ -2025,6 +2109,76 @@ def _remember_rendered_windows(path: str, text: str) -> None:
         _remember_read_window(target, match.group(1), match.group(2))
 
 
+def _slice_coverage(path: str, start: Any, end: Any) -> Tuple[List[Tuple[int, int]], int]:
+    """Merged already-delivered ranges intersecting [start, end], and the size."""
+    try:
+        first, last = int(start), int(end)
+    except (TypeError, ValueError):
+        return [], 0
+    if first < 1 or last < first:
+        return [], 0
+    try:
+        key = os.path.realpath(path)
+    except OSError:
+        key = os.path.abspath(path)
+    with _LAST_READ_WINDOWS_LOCK:
+        windows = _sync_read_windows(key)
+    covered: List[Tuple[int, int]] = []
+    for window_start, window_end in windows:
+        lo, hi = max(first, window_start), min(last, window_end)
+        if lo <= hi:
+            covered.append((lo, hi))
+    covered.sort()
+    merged: List[Tuple[int, int]] = []
+    for lo, hi in covered:
+        if merged and lo <= merged[-1][1] + 1:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], hi))
+        else:
+            merged.append((lo, hi))
+    return merged, last - first + 1
+
+
+def _slice_dedup_response(path: str, start: Any, end: Any) -> Optional[str]:
+    """A pointer (or just the uncovered remainder) for an overlapping slice.
+
+    An agent can read one 1,700-line file as 17 overlapping windows; each one
+    looks like new work. Above 80% coverage the response names the delivered
+    ranges and returns only the gaps; an exact duplicate is a pure pointer.
+    `force_full=true` bypasses this, so recovering from compaction stays possible.
+    """
+    covered, requested = _slice_coverage(path, start, end)
+    if not covered or not requested:
+        return None
+    covered_lines = sum(hi - lo + 1 for lo, hi in covered)
+    if covered_lines < requested * 0.8:
+        return None
+    name = os.path.basename(path)
+    ranges = ", ".join(f"{lo}-{hi}" for lo, hi in covered)
+    first, last = int(start), int(end)
+    if covered_lines >= requested:
+        return (
+            f"// [TokenSafe: lines {ranges} of {name} were already delivered this "
+            f"session — reuse the earlier slice; pass force_full=true to read them again.]"
+        )
+    gaps: List[Tuple[int, int]] = []
+    cursor = first
+    for lo, hi in covered:
+        if cursor < lo:
+            gaps.append((cursor, lo - 1))
+        cursor = max(cursor, hi + 1)
+    if cursor <= last:
+        gaps.append((cursor, last))
+    parts = [
+        f"// [TokenSafe: lines {ranges} of {name} already delivered; returning only the uncovered lines]"
+    ]
+    for lo, hi in gaps:
+        chunk, err = _read_line_slice(path, lo, hi)
+        if err:
+            return None
+        parts.append(f"// --- L{lo}-L{hi}\n{(chunk or '').rstrip()}")
+    return "\n".join(parts)
+
+
 def _autoscope_edits(edits: Any, cwd: str) -> Tuple[Any, List[str]]:
     """Scopes unambiguous hunks to the window the agent last read.
 
@@ -2424,7 +2578,10 @@ def _render_endpoint_slice(
 ) -> Optional[str]:
     """Route → handler body in one response: path, line range, whole-file version."""
     verb, route = endpoint
-    root = os.path.abspath(_workspace_root() or os.getcwd())
+    root = _workspace_root() or safe_getcwd()
+    if not root:
+        return None
+    root = os.path.abspath(root)
     if prefer_path:
         # The caller named the file: its own project root is the honest scan root,
         # even when the MCP workspace points somewhere else.
@@ -2664,7 +2821,7 @@ def _observe_seed_read_cache(res, level, target, path_arg, workspace_dir) -> Non
         return
     if res.get("targetKind") != "file" or not res.get("targetResolved"):
         return
-    ws = workspace_dir or _oumv_default_workspace() or os.getcwd()
+    ws = workspace_dir or _oumv_default_workspace() or safe_getcwd()
     candidates = []
     for raw in (target, path_arg):
         raw = str(raw or "").strip()
@@ -2697,21 +2854,6 @@ def _observe_seed_read_cache(res, level, target, path_arg, workspace_dir) -> Non
         pass
 
 
-def _brief_seed_read_cache(res, workspace_dir) -> None:
-    """Seeds the read cache with the exact skeleton a later read returns.
-
-    ``oumv brief`` already delivered a skeleton. Seeding ``_default_read_text``
-    (the read path's own renderer) instead of brief's graph-guided variant keeps
-    a later pointer honest: it promises the same payload, not a similar one.
-    """
-    if not isinstance(res, dict) or not res.get("targetResolved"):
-        return
-    rel = str(res.get("target") or "").strip()
-    if not rel:
-        return
-    synthetic = {"targetKind": "file", "targetResolved": True, "file": {"path": rel}}
-    _observe_seed_read_cache(synthetic, "L1", rel, None, workspace_dir)
-
 
 def _project_memory_action(action: str, args: dict) -> dict:
     """`session_context(remember|recall|forget)` — project memory without a new tool.
@@ -2726,7 +2868,7 @@ def _project_memory_action(action: str, args: dict) -> dict:
         or args.get("cwd")
         or args.get("project_path")
         or _workspace_root()
-        or os.getcwd()
+        or safe_getcwd()
     )
     memory = ProjectMemory(root)
     if action == "remember":
@@ -2759,7 +2901,7 @@ def _transcript_recall_action(args: dict) -> dict:
         or args.get("cwd")
         or args.get("project_path")
         or _workspace_root()
-        or os.getcwd()
+        or safe_getcwd()
     )
     scope = str(args.get("scope") or "project").strip().lower()
     if scope not in ("this", "project", "all"):
@@ -2822,7 +2964,7 @@ def _run_compute_action(args: dict) -> dict:
         or args.get("cwd")
         or args.get("project_path")
         or _workspace_root()
-        or os.getcwd()
+        or safe_getcwd()
     )
     program = str(args.get("program") or args.get("code") or "")
     paths = args.get("paths") or args.get("path") or []
@@ -3294,7 +3436,7 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
         file_target: Optional[str] = None
         raw_path = str(args.get("path") or "").strip()
         if action in ("observe", "understand", "brief") and raw_path:
-            probe_base = str(args.get("workspace_dir") or "").strip() or _oumv_default_workspace() or os.getcwd()
+            probe_base = str(args.get("workspace_dir") or "").strip() or _oumv_default_workspace() or safe_getcwd()
             probe = raw_path if os.path.isabs(raw_path) else os.path.join(probe_base, raw_path)
             if os.path.isfile(probe):
                 file_target = os.path.abspath(probe)
@@ -3756,6 +3898,10 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
 
         # Explicit line range (handles single-bound start_line or end_line as well as both)
         if start_line is not None or end_line is not None:
+            if not force_full and not sym_clean:
+                deduped = _slice_dedup_response(path, start_line, end_line)
+                if deduped is not None:
+                    return {"content": [{"type": "text", "text": deduped}]}
             content, err = _read_line_slice(path, start_line, end_line)
             if err:
                 return _fallback_error("smart_read_file", err)
@@ -3768,7 +3914,18 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
             if not sym_clean or eff_dep_mode == "full":
                 prefetch_block, _ = DependencyPrefetcher.prefetch_for_file(path)
             slice_header = f"// [TOCP Raw Slice: lines {range_label} of {os.path.basename(path)}]\n"
-            delivered = (prefetch_block or "") + slice_header + (content or "")
+            slice_hint = ""
+            try:
+                with _LAST_READ_WINDOWS_LOCK:
+                    window_count = len(_LAST_READ_WINDOWS.get(os.path.realpath(path), []))
+                if window_count == 4:
+                    slice_hint = (
+                        f"\n// [TokenSafe: 4 line slices of {os.path.basename(path)} this "
+                        f"session — consider symbol=... or targets=[...] to cut round trips]"
+                    )
+            except OSError:
+                pass
+            delivered = (prefetch_block or "") + slice_header + (content or "") + slice_hint
             # A requested line range is a read, not an optimization: the caller already
             # knew what it wanted and any agent does the same with offset/limit. Charging
             # the whole file as the counterfactual credited 257k tokens to a 30-line read
@@ -4174,7 +4331,7 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
             i += 1
         root = str(
             args.get("cwd") or args.get("root") or args.get("path")
-            or flags.get("root") or os.getcwd()
+            or flags.get("root") or safe_getcwd()
         )
         messages_dir = _dict.resolve_messages_dir(root)
         if not messages_dir:
@@ -4903,7 +5060,7 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
             return _fallback_error("bundle_probe", f"bundle probe failed: {e}")
 
     elif name in ("review_gatekeeper", "review"):
-        ws = str(args.get("workspace_dir") or args.get("root") or _workspace_root() or os.getcwd())
+        ws = str(args.get("workspace_dir") or args.get("root") or _workspace_root() or safe_getcwd())
         try:
             from tokensafe import review_brief, review_gate
             run_critic = args.get("critic") if isinstance(args.get("critic"), bool) else None
@@ -5064,8 +5221,8 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
             ws, ws_err = _oumv_workspace_arg(args, allow_path=True)
             if ws_err:
                 return _fallback_error("oumv_status", ws_err)
-            ws = ws or _oumv_default_workspace() or os.getcwd()
-            res = OUMVGateway.status(workspace_dir=ws)
+            ws = ws or _oumv_default_workspace() or safe_getcwd()
+            res = OUMVGateway.status(workspace_dir=ws, verbose=bool(args.get("verbose")))
             return {"content": [{"type": "text", "text": json.dumps(res, indent=2, ensure_ascii=False)}]}
         except Exception as e:
             return _fallback_error("oumv_status", f"failed to check OUMV status: {e}")
@@ -5099,11 +5256,11 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
             ws, ws_err = _oumv_workspace_arg(args)
             if ws_err:
                 return _fallback_error("oumv_brief", ws_err)
-            res = OUMVGateway.brief(target=tgt, symbol=sym, workspace_dir=ws, path=raw_path)
-            try:
-                _brief_seed_read_cache(res, ws)
-            except Exception:
-                pass
+            res = OUMVGateway.brief(target=tgt, symbol=sym, workspace_dir=ws, path=raw_path,
+                                    verbose=bool(args.get("verbose")))
+            # Deliberately do NOT seed the read cache: brief returns signatures,
+            # while a later read may return the raw body for files <200 lines.
+            # A pointer would then claim the model already saw text it never got.
             return {"content": [{"type": "text", "text": json.dumps(res, indent=2, ensure_ascii=False)}]}
         except Exception as e:
             return _fallback_error("oumv_brief", f"failed to build brief: {e}")
@@ -5832,6 +5989,74 @@ def _focus_source_block(text: str, tool_args: Optional[Dict[str, Any]]) -> Optio
         return None
 
 
+_JSON_TOP_KEYS = (
+    "target", "targetResolved", "targetKind", "symbol", "file", "exports",
+    "publicProps", "moduleState", "skeleton", "callSites", "warnings",
+    "coverage", "evidence", "hint", "workspace", "query", "matches",
+    "totalMatches", "truncated", "provenance",
+)
+
+
+def _json_clip(value: Any, max_str: int) -> Any:
+    if isinstance(value, str) and len(value) > max_str:
+        return value[:max_str] + f"… ({len(value)} chars)"
+    if isinstance(value, dict):
+        return {str(key): _json_clip(item, max_str) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_json_clip(item, max_str) for item in value]
+    return value
+
+
+def _json_compact(value: Any, keep_items: int, max_str: int) -> Any:
+    if isinstance(value, dict):
+        return {str(key): _json_compact(item, keep_items, max_str) for key, item in value.items()}
+    if isinstance(value, list):
+        kept = [_json_compact(item, keep_items, max_str) for item in value[:keep_items]]
+        if len(value) > keep_items:
+            kept.append({"_omitted": len(value) - keep_items})
+        return kept
+    return _json_clip(value, max_str)
+
+
+def _fold_json_preview(text: str, limit_bytes: int) -> Optional[str]:
+    """A parseable JSON preview that fits the budget, never a head/tail slice.
+
+    The Zero-Spill line fold used to turn `oumv brief`/`index` into a string
+    that was not JSON and had lost `callSites`/`skeleton`/`coverage`. Keeping
+    the top-level shape (and labelling every truncated array with `_omitted`)
+    lets the caller decide whether one expand call is worth it.
+    """
+    try:
+        data = json.loads(text)
+    except Exception:
+        return None
+    if not isinstance(data, (dict, list)):
+        return None
+    for keep_items, max_str in ((20, 2000), (10, 1000), (5, 500), (3, 300), (1, 200)):
+        candidate = json.dumps(_json_compact(data, keep_items, max_str), ensure_ascii=False)
+        if _wire_bytes(candidate) <= limit_bytes:
+            return candidate
+    if isinstance(data, dict):
+        ordered = [key for key in _JSON_TOP_KEYS if key in data]
+        ordered += [key for key in data if key not in _JSON_TOP_KEYS]
+        summary: Dict[str, Any] = {}
+        for key in ordered:
+            value = data[key]
+            if isinstance(value, list):
+                summary[key] = {"_items": len(value), "_first": _json_clip(value[0] if value else None, 120)}
+            elif isinstance(value, dict):
+                keys = list(value)[:8]
+                summary[key] = {"_keys": keys, "_omitted": max(0, len(value) - len(keys))}
+            else:
+                summary[key] = _json_clip(value, 200)
+        for count in (len(ordered), 12, 8, 5, 3):
+            subset = {key: summary[key] for key in ordered[:count]}
+            candidate = json.dumps(subset, ensure_ascii=False)
+            if _wire_bytes(candidate) <= limit_bytes:
+                return candidate
+    return None
+
+
 def _fold_text_for_guard(
     text: str,
     limit_bytes: int,
@@ -5876,6 +6101,15 @@ def _fold_text_for_guard(
     budget = limit_bytes - _wire_bytes(footer)
     if budget <= 40:
         return _fit_prefix(marker, limit_bytes)
+
+    # JSON tool results (oumv brief/index/status, dependency queries) keep their
+    # structure: a head/tail line slice drops the keys the caller asked for.
+    if clean_text.lstrip()[:1] in ("{", "["):
+        json_preview = _fold_json_preview(clean_text, budget)
+        if json_preview:
+            candidate = json_preview + footer
+            if _wire_bytes(candidate) <= limit_bytes:
+                return candidate
 
     if tool_name in _SLICE_TOOLS:
         focus = _focus_source_block(clean_text, tool_args)
@@ -5975,11 +6209,18 @@ def _cap_mcp_output_size(
         total = total - sizes[i] + _wire_bytes(folded)
 
     if total > budget:
-        # Last resort: keep only the first block, folded to the full budget.
-        first = text_idx[0]
+        # Last resort: keep the block that carries a stash anchor (or the first),
+        # folded to the full budget. Blanking the marker block would leave the
+        # caller with no way to restore the payload we just dropped.
+        def _has_marker(idx: int) -> bool:
+            block = str(new_content[idx].get("text") or "")
+            return "[TokenSafe folded: #" in block or "Zero-Spill Guard" in block
+
+        first = next((i for i in text_idx if _has_marker(i)), text_idx[0])
         kept = _fold_text_for_guard(str(content[first].get("text") or ""), budget, tool_name, tool_args)
-        for i in text_idx[1:]:
-            new_content[i] = {**new_content[i], "text": ""}
+        for i in text_idx:
+            if i != first:
+                new_content[i] = {**new_content[i], "text": ""}
         # Final guarantee on the wire budget even if the fold overshot.
         if _wire_bytes(kept) > budget:
             kept = _fit_prefix(kept, budget)
@@ -6373,7 +6614,7 @@ def _lock_roots(tool_name: str, args: dict, mode: str) -> List[str]:
     base = str(
         args.get("workspace_dir") or args.get("root") or args.get("cwd") or args.get("project_path") or ""
     ).strip()
-    fallback = _workspace_root() or os.getcwd()
+    fallback = _workspace_root() or safe_getcwd()
     if base and not os.path.isabs(base):
         base = os.path.join(fallback, base)
     base = base or fallback
@@ -6606,7 +6847,16 @@ def _shape_result(tool_name: str, raw: Any, tool_args: Optional[Dict[str, Any]] 
         # it folds the same content again, so the caller is told to expand a result
         # that is already a fold marker: an endless loop instead of the payload.
         return redacted
-    return _cap_mcp_output_size(redacted, tool_name=tool_name, tool_args=tool_args)
+    shaped = _cap_mcp_output_size(redacted, tool_name=tool_name, tool_args=tool_args)
+    if tool_name == "smart_read_file":
+        text = "".join(
+            str(block.get("text") or "")
+            for block in (shaped.get("content") or [])
+            if isinstance(block, dict)
+        )
+        if "[TokenSafe folded: #" in text or "TokenSafe Zero-Spill Guard" in text:
+            _forget_delivered_for_read(tool_args)
+    return shaped
 
 
 def _supervise_call(call: _ToolCall) -> None:
@@ -7043,7 +7293,7 @@ def _initialize_result(params: dict) -> dict:
         # registered root or the brief's subject: another session's
         # hooks may have pointed it at an unrelated repo.
         from_marker = bool(default_ws) and default_ws == get_active_workspace() and not (
-            _plausible_project_root(os.getcwd()) or default_ws in client_roots()
+            _plausible_project_root(safe_getcwd()) or default_ws in client_roots()
         )
         if default_ws and not from_marker:
             register_roots([default_ws])

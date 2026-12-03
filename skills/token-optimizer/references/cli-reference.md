@@ -9,7 +9,7 @@ tokensafe --version           # Print version and exit (no metrics side effects)
 tokensafe stats               # View terminal report with tokens saved & USD ROI
 tokensafe html                # Launch interactive Apple-style HTML dashboard
 tokensafe benchmark           # Run the zero-context-loss benchmark suite (simulated SWE-bench harness; see BENCHMARK_REPORT.md)
-tokensafe tests [pytest]      # Run the unit test suite (compact failure report; --traceback for full stacks)
+tokensafe tests [cmd]        # Run the project's test suite (auto-detect; --traceback for full stacks)
 
 # Code Intelligence & Architecture
 tokensafe graph [path]        # Inspect God Nodes and centrality ranking

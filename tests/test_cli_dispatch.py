@@ -26,7 +26,7 @@ class TestCLIDispatch(unittest.TestCase):
         from tokensafe.oumv_gateway import OUMVGateway
         calls = []
 
-        def fake_status(workspace_dir=None, warm_graph=True):
+        def fake_status(workspace_dir=None, warm_graph=True, verbose=False):
             calls.append(workspace_dir)
             return {
                 "frontend": {"status": "OK", "name": "n/a"},

@@ -927,6 +927,16 @@ class CommandSanitizer:
         flags_str = (" " + " ".join(passthrough)) if passthrough else ""
         return f"tokensafe dev{flags_str}", 500, "Routed Vite+React dev server through zero-footprint `tokensafe dev` for live OUMV", None
 
+    _MIN_REWRITE_TOKENS = 120
+
+    @classmethod
+    def _min_rewrite_tokens(cls) -> int:
+        """Estimated savings below which a rewrite is cosmetic noise."""
+        try:
+            return max(0, int(os.environ.get("TOKENSAFE_MIN_COMMAND_SAVINGS", cls._MIN_REWRITE_TOKENS)))
+        except (TypeError, ValueError):
+            return cls._MIN_REWRITE_TOKENS
+
     @classmethod
     def sanitize(cls, command: str, cwd: Optional[str] = None) -> Tuple[Optional[str], int, str]:
         """
@@ -981,6 +991,11 @@ class CommandSanitizer:
                 cap_applied = True
 
         if not (string_changed or cap_applied):
+            return None, 0, ""
+        # A rewrite the host will announce as "arguments changed" must buy real
+        # savings; a 30-token cosmetic flag swap is not worth the confusion.
+        # The end-of-command cap is structural (bounded output) and always kept.
+        if not cap_applied and total_saved < cls._min_rewrite_tokens():
             return None, 0, ""
 
         return cls.join_stages(pairs), total_saved, "; ".join(reasons)

@@ -120,6 +120,48 @@ def is_plugin_or_system_dir(path: str) -> bool:
     return is_system_root(path) or is_plugin_dir(path)
 
 
+_INSTALLED_PACKAGE_SEGMENTS = frozenset({
+    "node_modules", "site-packages", "dist-packages",
+    ".venv", "venv", ".nvm", ".pyenv",
+})
+
+
+def safe_getcwd() -> str:
+    """`os.getcwd()` that survives a deleted working directory.
+
+    A host can replace the directory a long-lived MCP server was spawned in
+    (npm reinstall, package upgrade). On POSIX the process keeps the unlinked
+    inode, so every later `os.getcwd()` raises FileNotFoundError with no
+    filename — which used to surface as a bare ENOENT from unrelated tools.
+    Returning "" lets the caller fall back to a declared client root.
+    """
+    try:
+        cwd = os.getcwd()
+    except OSError:
+        return ""
+    return cwd if os.path.isdir(cwd) else ""
+
+
+def is_installed_package_dir(path: str) -> bool:
+    """True for an installed package/runtime directory, never a user workspace.
+
+    The npm launcher and the managed CPython live under `node_modules`,
+    `site-packages` or `~/.tokensafe/{venv,runtime}`. Those paths pass the
+    plugin/system filter, so a server spawned there treated the package as the
+    project root: relative paths resolved into the package and every real repo
+    looked foreign.
+    """
+    if not path:
+        return False
+    normalized = os.path.abspath(path).replace("\\", "/").lower()
+    parts = [part for part in normalized.split("/") if part]
+    if any(part in _INSTALLED_PACKAGE_SEGMENTS for part in parts):
+        return True
+    managed_home = os.environ.get("TOKENSAFE_HOME") or os.path.expanduser("~/.tokensafe")
+    managed = os.path.abspath(managed_home).replace("\\", "/").lower().rstrip("/")
+    return bool(managed) and (normalized == managed or normalized.startswith(managed + "/"))
+
+
 _TRANSIENT_ROOTS = ()
 
 

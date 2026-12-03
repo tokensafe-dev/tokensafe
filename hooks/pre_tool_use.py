@@ -516,7 +516,10 @@ def _handle(payload: dict) -> dict:
         if new_cmd and est_saved > 0:
             cmd_key = "command" if "command" in args and "CommandLine" not in args else "CommandLine"
             response["overwrite"] = {cmd_key: new_cmd}
-            response["reason"] = f"Token Optimizer: {reason} (Saved ~{est_saved} tokens)"
+            response["reason"] = (
+                f"Token Optimizer: {reason} (Saved ~{est_saved} tokens) "
+                f"[{cmd[:80]} → {new_cmd[:80]}]"
+            )
 
             tracker.record_event(
                 session_id=conversation_id,
