@@ -20,6 +20,23 @@ TokenSafe Cloud enforces strict zero-trust boundaries between the local client a
 | `POST` | `/api/team/seat/create` | **Bearer Auth** | `Authorization: Bearer <jwt\|key>`, JSON `{ owner_email, member_email }` | Generates a cryptographically signed seat license for a team member. |
 | `POST` | `/api/team/seat/revoke` | **Bearer Auth** | `Authorization: Bearer <jwt\|key>`, JSON `{ owner_email, license_key }` | Revokes an active team seat license key. |
 | `POST` | `/api/telemetry/sync` | **License Auth** | JSON `{ license_key, email, events: [...] }` | Syncs batch telemetry events (enforces max 50 events/batch). |
+| `POST` | `/api/distill` | **License Auth** | `Authorization: Bearer <key>` (or JSON `license_key`), JSON `{ prompt, mode }` | Prompt/history compression. `mode: "review"` runs the Review Gatekeeper's semantic critic (Gemini) and returns a JSON findings array in `distilled`; requires Solo+ and a provider key. |
+
+### `POST /api/distill` — review mode
+
+```http
+POST /api/distill
+Authorization: Bearer TS2....
+Content-Type: application/json
+
+{ "prompt": "<critic bundle>", "mode": "review" }
+```
+
+```json
+{ "success": true, "distilled": "[{\"file\":\"a.py\",\"symbol\":\"run\",\"line\":2,\"severity\":\"warning\",\"category\":\"edge_case\",\"fix_hint\":\"...\"}]", "cached": false }
+```
+
+Review mode is deliberately **not** cached in the shared team cache (each PR diff is unique) and returns `success: false` with a 4xx when the provider key is absent. Client-side callers treat a 200 whose `distilled` is not a JSON array as `*_unparsed`, never as "no findings".
 
 ## Remote MCP Endpoint
 

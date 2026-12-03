@@ -223,6 +223,20 @@ Why TokenSafe agents ship working code on the first pass without burning quotas 
 
 Deeper mechanics (language matrix, AST syntax trees, cache tiers, governor) live in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
+## Review Gatekeeper (Team)
+
+`tokensafe review` turns the same graph and guard layers into a pre-PR pipeline:
+a deterministic Risk Router classifies a diff into **Tier 0** (auto-merge
+eligible), **Tier 1** (fast-track) or **Tier 2** (deep review); a local gate runs
+the security/secret/syntax checks plus your test command; the pre-PR hook blocks
+`git push` / `gh pr create` with a compact fix list in enforce mode; and the
+GitHub App publishes one Check Run plus a sticky 1-screen brief per PR.
+
+Defaults are fail-safe: `dry_run` and `auto_merge_tier0: false`. Policy is read
+from the base branch, CI/infra and policy edits are never Tier 0, and deletions
+or renames of hubs escalate instead of disappearing from a post-change graph.
+Setup, config and threat model: [docs/REVIEW_GATEKEEPER.md](docs/REVIEW_GATEKEEPER.md).
+
 ## Reads, ingress, recovery, and host coverage
 
 Compaction is the most expensive event in a long session, and a full re-read after every edit is the most common one. TokenSafe now handles both explicitly.
