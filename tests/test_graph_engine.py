@@ -111,6 +111,18 @@ def run_service():
         reindexed_2 = graph.scan()
         self.assertEqual(reindexed_2, 0)
 
+    def test_invalidate_paths_reindexes_only_the_named_file(self):
+        graph = GraphEngine.get_instance(self.test_dir)
+        graph.scan()
+        self.assertIn("core.py", graph.file_symbols)
+        with open(self.file_a, "w", encoding="utf-8") as f:
+            f.write("def brand_new_symbol():\n    return 42\n")
+        GraphEngine.invalidate_paths(self.test_dir, ["core.py"])
+        warm = GraphEngine.get_instance(self.test_dir)
+        names = [s.split("::")[-1] for s in warm.file_symbols.get("core.py", [])]
+        self.assertIn("brand_new_symbol", names)
+        self.assertNotIn("execute_transaction", names)
+
     def test_topology_banner(self):
         graph = CodeGraph(self.test_dir)
         graph.scan()
