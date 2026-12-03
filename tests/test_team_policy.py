@@ -37,9 +37,11 @@ class _PolicyCase(unittest.TestCase):
             json.dump(data, handle)
         return path
 
-    def test_defaults_share_everything(self):
-        self.assertTrue(TeamPolicy.is_sync_allowed("SKELETON", self.repo))
-        self.assertTrue(TeamPolicy.is_sync_allowed("TEAM_MISTAKE", self.repo))
+    def test_defaults_deny_sync(self):
+        # Audit P0-4: strict opt-in — nothing leaves the machine without a
+        # team.json that explicitly allows it.
+        self.assertFalse(TeamPolicy.is_sync_allowed("SKELETON", self.repo))
+        self.assertFalse(TeamPolicy.is_sync_allowed("TEAM_MISTAKE", self.repo))
         ok, _ = TeamPolicy.mistake_trust({"summary": "x"}, self.repo)
         self.assertTrue(ok)
 
@@ -94,7 +96,7 @@ class _PolicyCase(unittest.TestCase):
         path = os.path.join(self.repo, ".tokensafe", "team.json")
         with open(path, "w", encoding="utf-8") as handle:
             handle.write("{not json")
-        self.assertTrue(TeamPolicy.is_sync_allowed("SKELETON", self.repo))
+        self.assertFalse(TeamPolicy.is_sync_allowed("SKELETON", self.repo))
 
     def test_put_honours_the_sync_allowlist(self):
         self._write_policy({"sync_types": ["PROMPT"]})

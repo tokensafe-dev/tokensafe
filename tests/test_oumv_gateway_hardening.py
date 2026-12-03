@@ -296,7 +296,8 @@ class TestOfflineMutateContract(_Base):
         self.write("graph_target.py", "value = 1\n")
         calls = []
         from tokensafe.graph_engine import GraphEngine
-        with patch.object(GraphEngine, "invalidate", classmethod(lambda cls, *a, **k: calls.append(a))):
+        with patch.object(GraphEngine, "invalidate_paths", classmethod(lambda cls, *a, **k: calls.append(a))), \
+             patch.object(GraphEngine, "invalidate", classmethod(lambda cls, *a, **k: calls.append(a))):
             with self.offline():
                 OUMVGateway.mutate(
                     path="graph_target.py",

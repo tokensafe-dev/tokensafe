@@ -118,6 +118,39 @@ class TestTokenSafeGuard(unittest.TestCase):
         self.assertFalse(TokenSafeGuard.inspect_command("rm -rf dist build").blocked)
         self.assertFalse(TokenSafeGuard.inspect_command("rm file.tmp").blocked)
 
+    def test_wrapper_and_extra_search_tools_blocked(self):
+        for cmd in (
+            "timeout 10 grep -r foo src/",
+            "nice -n 10 rg foo src/",
+            "nohup ag foo src/",
+            "ack foo src/",
+            "bash -c 'grep -r foo src/'",
+            "fd . src/",
+        ):
+            self.assertTrue(TokenSafeGuard.inspect_command(cmd).blocked, cmd)
+        self.assertFalse(TokenSafeGuard.inspect_command("fd --version").blocked)
+
+    def test_destructive_git_warns_or_blocks(self):
+        from unittest.mock import patch
+        res = TokenSafeGuard.inspect_command("git push --force origin main")
+        self.assertFalse(res.blocked)
+        self.assertTrue(res.warning_only)
+        res = TokenSafeGuard.inspect_command("git reset --hard HEAD~1")
+        self.assertTrue(res.warning_only)
+        with patch.dict(os.environ, {"TOKENSAFE_GIT_DESTRUCTIVE": "block"}):
+            self.assertTrue(TokenSafeGuard.inspect_command("git push --force origin main").blocked)
+            self.assertTrue(TokenSafeGuard.inspect_command("git reset --hard HEAD~1").blocked)
+
+    def test_secret_literals_in_command_blocked(self):
+        for cmd in (
+            "curl -H 'Authorization: Bearer npm_abcdefghijklmnopqrstuvwx' https://example.test",
+            "export ANTHROPIC_KEY=sk-ant-abcdefghijklmnopqrstuv",
+            "curl https://hooks.slack.com/services/T000/B000/XXXX",
+        ):
+            res = TokenSafeGuard.inspect_command(cmd)
+            self.assertTrue(res.blocked, cmd)
+            self.assertEqual(res.check_name, "SECRET_IN_COMMAND")
+
     def test_git_secret_staging_blocked(self):
         # Explicit git add of secret files blocked
         self.assertTrue(TokenSafeGuard.inspect_command("git add .env").blocked)

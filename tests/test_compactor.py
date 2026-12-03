@@ -29,6 +29,15 @@ class TestPromptCompactor(unittest.TestCase):
         self.assertEqual(res["compact_text"], "git status")
         self.assertEqual(res["saved_tokens"], 0)
 
+    def test_negated_destructive_verb_is_not_clean(self):
+        # "Do NOT delete" is a prohibition, not a CLEAN instruction: the old
+        # pattern match compiled it to CLEAN and dropped the actual request.
+        res = PromptCompactor.compact(
+            "Do NOT delete the old migration files yet — explain what they do and where they run",
+            enable_distill=False,
+        )
+        self.assertNotEqual(res["action"], "CLEAN")
+
     def test_threshold_below_100_uses_regex(self):
         # Prompts below 100 tokens must use local zero-cost REGEX even if enable_distill=True
         prompt = "Пожалуйста, исправь функцию authenticate в auth.ts, чтобы она проверяла jwt токен"

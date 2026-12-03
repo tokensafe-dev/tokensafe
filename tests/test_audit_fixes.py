@@ -944,6 +944,35 @@ class TestTeamCachePrewarm(unittest.TestCase):
         with patch.object(mcp_server.TeamCache, "put", side_effect=RuntimeError("boom")):
             mcp_server._team_skeleton_prewarm(self.py_file, "alpha", "def alpha: ...", 100)  # no raise
 
+    def test_prewarm_publishes_signature_only(self):
+        from unittest.mock import patch
+        from tokensafe import mcp_server
+        captured = {}
+        with patch.object(mcp_server.TeamCache, "put", side_effect=lambda *a, **k: captured.update({"value": a[2]})):
+            mcp_server._team_skeleton_prewarm(self.py_file, "alpha", "BODY_LEAK", 10)
+        self.assertIn("def alpha", captured["value"])
+        self.assertNotIn("y = x + 1", captured["value"])
+        self.assertNotIn("BODY_LEAK", captured["value"])
+
+    def test_lookup_bypasses_l3_for_full_dep_mode(self):
+        from unittest.mock import patch
+        from tokensafe import mcp_server
+        with patch.object(mcp_server.TeamCache, "_is_team_tier", return_value=(True, "TS2.x")), \
+             patch.object(mcp_server.TeamCache, "get") as fake_get:
+            self.assertIsNone(mcp_server._team_skeleton_lookup(self.py_file, "alpha", dep_mode="full"))
+            fake_get.assert_not_called()
+
+    def test_lookup_scrubs_legacy_body(self):
+        from unittest.mock import patch
+        from tokensafe import mcp_server
+        legacy = "def alpha(x):\n    y = x + 1\n    return y\n"
+        with patch.dict(os.environ, {"TOKENSAFE_L3_MIN_SKELETON_BYTES": "0"}), \
+             patch.object(mcp_server.TeamCache, "_is_team_tier", return_value=(True, "TS2.x")), \
+             patch.object(mcp_server.TeamCache, "get", return_value=legacy):
+            out = mcp_server._team_skeleton_lookup(self.py_file, "alpha")
+        self.assertIn("def alpha", out)
+        self.assertNotIn("y = x + 1", out)
+
 
 class TestPublicSurfaceHygiene(unittest.TestCase):
     """README ships to the PUBLIC tokensafe repo via bin/sync-public.sh;
