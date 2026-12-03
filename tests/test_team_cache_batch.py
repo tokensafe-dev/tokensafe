@@ -13,6 +13,13 @@ from tokensafe.team_cache import TeamCache
 
 
 class TeamCacheBatchTest(unittest.TestCase):
+    def setUp(self):
+        # The class-level `get` cooldown survives across test modules: an
+        # earlier test that trips it would otherwise make the cloud-answers
+        # test skip the batch path, so this suite is order-dependent.
+        TeamCache._cooldowns.clear()
+        TeamCache._cooldown_until = 0.0
+
     def test_lookups_run_in_parallel_under_one_budget(self):
         seen_timeouts = []
 

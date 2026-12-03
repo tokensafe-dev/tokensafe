@@ -30,10 +30,12 @@ class TestContextCoupling(unittest.TestCase):
         self.assertIn("compact", TOKENSAFE_DIRECTIVES)
 
     def test_rules_mention_hud_and_compact(self):
-        with open(os.path.join(PROJECT_ROOT, "rules", "AGENTS.md"), encoding="utf-8") as f:
-            rules = f.read()
-        self.assertIn("session_context", rules)
-        self.assertIn("compact", rules)
+        """The shipped rule constants (project/global surfaces) must carry the HUD
+        and compact guidance; the TOCP-era rules/AGENTS.md copy was removed."""
+        from tokensafe.installer import POINTER_RULE, UNIFIED_TOKENSAFE_RULE
+        for rules in (UNIFIED_TOKENSAFE_RULE, POINTER_RULE):
+            self.assertIn("session_context", rules)
+            self.assertIn("compact", rules)
 
     def test_measure_transcript_counts_content(self):
         from tokensafe.history_compactor import HistoryCompactor

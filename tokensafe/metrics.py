@@ -1398,6 +1398,17 @@ class MetricsTracker:
         except Exception:
             return 0
 
+    def count_events_by_action(self, session_id: str, event_type: str, action: str) -> int:
+        """Number of events of one type+action for a session (protocol enforcement)."""
+        try:
+            sql = ("SELECT COUNT(*) FROM events WHERE session_id = ? AND event_type = ? "
+                   "AND json_extract(details, '$.action') = ?")
+            with self._get_connection() as conn:
+                row = conn.execute(sql, (session_id, event_type, action)).fetchone()
+            return int(row[0]) if row else 0
+        except Exception:
+            return 0
+
     def get_first_event_timestamp(self, session_id: str) -> str:
         """ISO timestamp of the session's earliest event ("" when unknown)."""
         try:

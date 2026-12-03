@@ -237,6 +237,42 @@ class TestStrictVerdicts(_EnvTest):
             self.assertEqual(set(decisions), {"deny"})
             self.assertEqual(_count("s8", "MCP_ENFORCEMENT_DEGRADED"), 0)
 
+    def test_advise_events_do_not_fuel_degrade_ladder(self):
+        """A session that ran in advise mode must not degrade on the first
+        strict denial: only deny-action bypasses count toward the breaker."""
+        with tempfile.TemporaryDirectory() as tmp:
+            _fresh_env(tmp)
+            ws = os.path.join(tmp, "ws")
+            os.makedirs(ws)
+            big = _big_py(ws)
+            # advise mode records several bypasses with action=advise
+            for _ in range(4):
+                self.assertEqual(
+                    pe.read_verdict({"Path": big}, cwd=ws, workspace=ws,
+                                    session_id="s_advise")["decision"], "allow")
+            self.assertEqual(_count("s_advise", "MCP_BYPASS"), 4)
+            # switching to strict must start the deny ladder from zero
+            os.environ["TOKENSAFE_MCP_ENFORCEMENT"] = "deny"
+            first = pe.read_verdict({"Path": big}, cwd=ws, workspace=ws,
+                                    session_id="s_advise")
+            self.assertEqual(first["decision"], "deny")
+            self.assertEqual(_count("s_advise", "MCP_ENFORCEMENT_DEGRADED"), 0)
+
+    def test_config_bool_strings_parse_to_false(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _fresh_env(tmp)
+            cfg_dir = os.path.join(tmp, "data")
+            os.makedirs(cfg_dir, exist_ok=True)
+            os.environ["TOKENSAFE_DATA_DIR"] = cfg_dir
+            with open(os.path.join(cfg_dir, "config.json"), "w", encoding="utf-8") as f:
+                json.dump({"mcp_enforcement": {"deny_native_search": "false",
+                                               "deny_shell_read": "0",
+                                               "deny_multi_file_edit": False}}, f)
+            opts = pe._options()
+            self.assertFalse(opts["deny_native_search"])
+            self.assertFalse(opts["deny_shell_read"])
+            self.assertFalse(opts["deny_multi_file_edit"])
+
 
 class TestAntigravityHook(_EnvTest):
     def _payload(self, ws: str, tool: str, args: dict, session: str = "agy") -> dict:

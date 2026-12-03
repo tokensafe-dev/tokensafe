@@ -70,7 +70,7 @@ class OumvAdoptionTest(unittest.TestCase):
         self.assertNotIn("tokensafe:oumv", brief)
 
         matrix = format_oumv_workspace_brief(self.tmp, include_live=False)
-        self.assertIn("free: use the oumv tool", matrix)
+        self.assertIn("free of charge — use the oumv tool", matrix)
         self.assertIn("need Solo", matrix)
         self.assertNotIn("tokensafe:oumv", matrix)
 

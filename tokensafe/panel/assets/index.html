@@ -119,6 +119,38 @@
       <dl class="version-rows" id="version-rows"></dl>
       <p class="note dim" id="update-note">Update state comes from the local cache.</p>
     </article>
+
+    <article class="card settings" data-reveal>
+      <div class="card-top"><span class="eyebrow">Settings</span><span class="tag" id="settings-tag">data/config.json</span></div>
+      <form id="settings-form" autocomplete="off">
+        <div class="settings-grid">
+          <label class="field"><span>MCP enforcement</span>
+            <select id="cfg-enforcement">
+              <option value="">default (advise)</option>
+              <option value="off">off</option>
+              <option value="advise">advise</option>
+              <option value="deny">deny</option>
+            </select>
+          </label>
+          <label class="field"><span>Cloud distill</span>
+            <select id="cfg-cloud">
+              <option value="1">on</option>
+              <option value="0">off</option>
+            </select>
+          </label>
+          <label class="field"><span>Inline verify</span>
+            <select id="cfg-verify">
+              <option value="">default (auto)</option>
+              <option value="auto">auto</option>
+              <option value="off">off</option>
+            </select>
+          </label>
+        </div>
+        <button class="btn tiny" type="submit" id="settings-save">Save</button>
+      </form>
+      <div class="mini-rows" id="env-rows"></div>
+      <p class="note dim" id="settings-note">Values live in data/config.json. Environment variables win over these values.</p>
+    </article>
   </section>
 
   <section class="projects-block" aria-label="Projects">

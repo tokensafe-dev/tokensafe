@@ -339,6 +339,34 @@ class TestServer(PanelTestBase):
             self.assertTrue(payload.get("reason"))
         self.assertEqual(self.status("/api/team", token=False), 403)
 
+    def test_config_roundtrip_and_env_overrides(self):
+        snapshot = json.loads(self.request("/api/config").read().decode("utf-8"))
+        self.assertIn("config", snapshot)
+        self.assertIn("env_overrides", snapshot)
+        saved = self.request("/api/config", method="PUT", body={
+            "mcp_enforcement": "deny",
+            "cloud_distill": False,
+            "verify_default": "off",
+        })
+        payload = json.loads(saved.read().decode("utf-8"))
+        self.assertEqual(payload["config"]["mcp_enforcement"], "deny")
+        self.assertFalse(payload["config"]["cloud_distill"])
+        self.assertEqual(payload["config"]["verify_default"], "off")
+        with open(os.path.join(self.data_dir, "config.json"), "r", encoding="utf-8") as handle:
+            on_disk = json.load(handle)
+        self.assertEqual(on_disk["mcp_enforcement"], "deny")
+        # Invalid values are refused with a 400.
+        self.assertEqual(
+            self.status("/api/config", method="PUT", body={"mcp_enforcement": "ban"}), 400)
+        self.assertEqual(
+            self.status("/api/config", method="PUT", body={"cloud_distill": "yes"}), 400)
+        # Env overrides are listed and marked as winning.
+        with mock.patch.dict(os.environ, {"TOKENSAFE_VERIFY_DEFAULT": "off"}):
+            snapshot2 = json.loads(self.request("/api/config").read().decode("utf-8"))
+        row = next(r for r in snapshot2["env_overrides"] if r["var"] == "TOKENSAFE_VERIFY_DEFAULT")
+        self.assertTrue(row["wins"])
+        self.assertEqual(row["value"], "off")
+
 
 class TestTeamDashboardData(unittest.TestCase):
     def test_local_counters_are_exposed_in_the_team_payload(self):

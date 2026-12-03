@@ -41,8 +41,7 @@ _FRONTEND_LINES = {
     "angular": (
         "frontend angular/{framework}: OUMV live via `tokensafe dev --framework angular` "
         "on the Vite/Analog dev server (window.ng discovery, L0-L4, OCC edits; certified "
-        "L3 in a browser). " + _FIRST_CALL_HINT + ". "
-        "`ng serve` is supported through `tokensafe inject` (the `tokensafe-ui:dev-server` builder); the Vite/Analog path stays zero-footprint."
+        "L3 in a browser). " + _FIRST_CALL_HINT + "."
     ),
     "vue": (
         "frontend {provider}/{framework}: OUMV live via `tokensafe dev --framework vue` "

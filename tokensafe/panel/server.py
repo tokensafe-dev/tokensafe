@@ -231,6 +231,9 @@ class PanelHandler(BaseHTTPRequestHandler):
             if parts[1:] == ["commands"]:
                 self._send_json(200, {"commands": jobs.catalog()})
                 return
+            if parts[1:] == ["config"]:
+                self._send_json(200, data.config_snapshot())
+                return
             if len(parts) == 4 and parts[1] == "projects" and parts[3] == "oumv":
                 project = self._project(parts[2])
                 if project:
@@ -314,12 +317,64 @@ class PanelHandler(BaseHTTPRequestHandler):
 
                 result = VersionChecker.check_version(force_fetch=True, timeout=3.0)
                 data.invalidate()
+                raw_state = str(result.get("state") or "")
+                # A failed check is an error, never a smug "current".
+                state = "error" if raw_state in ("offline", "error") else (
+                    "available" if result.get("update_available") else "current")
                 self._send_json(200, {"update": {
-                    "state": "available" if result.get("update_available") else "current",
+                    "state": state,
                     "latest_version": result.get("latest_version"),
                     "message": result.get("message"),
                     "checked_at": result.get("checked_at"),
+                    "update_command": result.get("update_command"),
+                    "source": result.get("source"),
                 }, "versions": data.versions()})
+                return
+            self._error(404, "not found")
+        except ValueError as exc:
+            self._error(400, str(exc))
+        except Exception as exc:  # pragma: no cover - defensive
+            self._error(500, f"panel error: {exc}")
+
+    # --------------------------------------------------------------------- PUT
+
+    def do_PUT(self) -> None:  # noqa: N802
+        parsed = urllib.parse.urlsplit(self.path)
+        parts = [part for part in parsed.path.split("/") if part]
+        if not parts or parts[0] != "api":
+            self._error(404, "not found")
+            return
+        if not self._authorized(write=True):
+            return
+        body = self._body()
+        if body is None:
+            return
+
+        try:
+            if parts[1:] == ["config"]:
+                updates: Dict[str, Any] = {}
+                if "mcp_enforcement" in body:
+                    mode = str(body.get("mcp_enforcement") or "").strip().lower()
+                    if mode not in ("", "off", "advise", "deny"):
+                        self._error(400, "mcp_enforcement must be off|advise|deny (or empty)")
+                        return
+                    updates["mcp_enforcement"] = mode or None
+                if "cloud_distill" in body:
+                    value = body.get("cloud_distill")
+                    if not isinstance(value, bool):
+                        self._error(400, "cloud_distill must be a boolean")
+                        return
+                    updates["cloud_distill"] = value
+                if "verify_default" in body:
+                    value = str(body.get("verify_default") or "").strip().lower()
+                    if value not in ("", "auto", "off"):
+                        self._error(400, "verify_default must be 'auto'|'off' (or empty)")
+                        return
+                    updates["verify_default"] = value or None
+                if not updates:
+                    self._send_json(200, data.config_snapshot())
+                    return
+                self._send_json(200, data.write_config(updates))
                 return
             self._error(404, "not found")
         except ValueError as exc:
