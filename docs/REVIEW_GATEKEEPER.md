@@ -176,6 +176,62 @@ tokensafe review gitlab-post --project-id 42 --mr 7 --repo group/project
   the contract, and teams that want a queue can put GitHub's or Mergify's in
   front of the same check.
 
+### Cloud API (`tokensafe-api`)
+
+The hosted reviewer covers GitLab projects that cannot install a GitHub App. It
+reuses the same tier router, policy loader and decision store, but it is
+deliberately narrower than the GitHub App path.
+
+Supported:
+
+- `POST /webhook/gitlab` authenticates `X-Gitlab-Token` in constant time before
+  reading the body and fails closed when `GITLAB_WEBHOOK_SECRET` is unset.
+- `Merge Request Hook` actions `open`, `reopen` and `update` with a new commit
+  (`oldrev` present) are evaluated. `approved` runs the approval stage; other
+  events are acknowledged and ignored.
+- The verdict is one `tokensafe/review-gate` commit status per head SHA
+  (`pending`/`success`/`failed`, carrying the tier) plus one sticky MR note that
+  is updated in place instead of appended.
+- A clean Tier 0 in enforce mode arms GitLab's own *merge when pipeline
+  succeeds*, passing the evaluated `sha` so a branch that moved is rejected.
+- Dedupe is keyed on the revision identity — project id, MR iid, head sha and
+  action. `X-Gitlab-Event-UUID` is never used: GitLab re-mints it on every
+  delivery attempt, so it can neither suppress a crashed retry nor dedupe a
+  redelivery. The claim is written before side effects and released when a
+  delivery fails; a duplicate claim re-runs the idempotent side effects while
+  the decision store keeps exactly one row per revision.
+- The approval stage repeats the GitHub head-SHA guard: only a decision covering
+  the approval's exact head sha can arm the merge. A stale or racing approval is
+  audited as `stale_revision` and never merges a revision the evaluator did not
+  see.
+
+Configuration:
+
+```bash
+GITLAB_TOKEN=glpat-...             # service-account token (no fallback)
+GITLAB_WEBHOOK_SECRET=...          # X-Gitlab-Token; required, fail-closed
+GITLAB_API_URL=https://gitlab.com  # self-hosted: https://gitlab.example.com
+GITLAB_TEAM_ID=owner@example.com   # Team/Enterprise owner; required
+```
+
+An empty token (or team binding) disables the integration with a startup log
+line instead of silently failing every delivery.
+
+Not supported / not claimed:
+
+- There is no GitLab App install flow. One deployment-wide service-account token
+  serves the projects, bound to `GITLAB_TEAM_ID`; per-project token brokering and
+  an install/link UI are not provided.
+- GitLab *external status checks* are an Ultimate-only feature, so TokenSafe does
+  not publish them. The commit status is advisory unless the project marks
+  `tokensafe/review-gate` as required in its own pipeline rules. This is not
+  GitHub check-run parity.
+- `approved` accepts a human approver GitLab already authorises, or a CODEOWNERS
+  handle when the target branch has one. GitHub-App CODEOWNER semantics are
+  best-effort, not re-implemented.
+- Push, pipeline, merge and close events are ignored by the API, so outcome
+  calibration (`review_outcomes`) remains GitHub-only.
+
 ## Public benchmark
 
 Claims about saved review time must be reproducible. The protocol (fixed N,
