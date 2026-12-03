@@ -86,31 +86,12 @@ Quick reference:
 
 ---
 
-## Context Governor & History Compactor
+## Context Governor & Compaction
 
-For long-running autonomous sessions, TokenSafe actively manages context bloat:
-
-1. **Multi-Turn History Compaction & Post-Compaction Orientation Digest**:
-   - At conversation turn >= 3, automatically compiles past turns into a lean **Consolidated State Ledger** paired with a deterministic 3-line **Post-Compaction Orientation Digest** (`1. Active Goal: ...`, `2. Last State: ...`, `3. Next Focus: ...`).
-   - Preserves active file paths, modified symbols, and pending tasks while discarding transient tool output noise and preventing post-compaction amnesia.
-   - **Manual trigger**: call `tokensafe:session_context(action="compact", transcript_path=...)` with the session's `transcript_path` any time you need to shed context between subtasks — it returns the ledger JSON, orientation digest, and exact token counts.
-2. **Subagent Deduplication Firewall**:
-   - Caches file reads across subagents and sessions using SHA-256 content hashes. Interactive MCP clients receive self-healing pointer hits on unchanged repeat reads inside the same session; fresh subagents or post-compaction callers recover automatically with `force_full=true`.
-3. **Loop Guard**:
-   - Detects repeated identical tool calls and triggers `force_ask` to prevent runaway infinite agent loops.
-4. **Output Token Guard**:
-   - Intercepts wholesale `write_file` calls on existing files with >= 40 lines to prevent expensive output token burn.
-
----
-
-## LLM Prompt Cache Optimization
-
-TokenSafe actively maximizes provider KV-cache hit rates alongside token compression:
-
-1. **Append-Only Epoch Architecture**: In proxy mode, past messages (`messages[0..N-2]`) are never retroactively mutated within an epoch, preserving prefix cache hits. When cumulative context reaches **80% of the model's window**, an atomic Epoch Rollover consolidates deep history into a State Ledger.
-2. **Multi-Breakpoint Cache Control**: `PromptCacheNormalizer` sorts `tools` deterministically and places Anthropic `cache_control: {"type": "ephemeral"}` across tools, static system instructions, and the penultimate completed turn; OpenAI requests receive deterministic `prompt_cache_key`.
-3. **Deterministic Prefix Normalization**: Ephemeral timestamps, hit counters, and session IDs are stripped from static prefixes, and `AgentFirewall` headers remain byte-deterministic across hits.
-4. **Parametric Prompt Template Caching**: `DistillationCache` extracts file paths and symbols into positional slots (`<FILE_0>`, `<SYM_0>`) so structurally identical prompts hit L1/L2/L3 caches with 0 LLM roundtrips.
+- **Headroom first**: `tokensafe:session_context(action="budget", model=...)`; act only on `measurement: "measured"` — `estimated` is a cumulative floor and never justifies compaction.
+- **Fold history**: `tokensafe:session_context(action="compact", transcript_path=...)` returns the ledger JSON, a 3-line orientation digest and exact token counts. Use it between subtasks, and `action="prune"` for superseded reads.
+- Repeat reads of unchanged files return a pointer hit; a fresh subagent or a compacted context recovers with `force_full=true`.
+- Repeated identical tool calls trip a loop guard; a wholesale `write_file` over an existing ≥40-line file is intercepted — edit with `apply_edits` instead.
 
 ---
 
@@ -152,71 +133,9 @@ TokenSafe integrates the **OUMV protocol** to inspect, reason about, edit, and v
 
 ---
 
-## Greenfield Ecosystem Architecture & Component Generation
+## Greenfield: `tokensafe create` / `tokensafe init`
 
-When building greenfield applications with the TokenSafe ecosystem (`tokensafe create` or `tokensafe init`):
-
-### 1. Frontend: `tokensafe-ui`
-`tokensafe-ui` is a deterministic, token-efficient frontend framework designed for AI coding agents. It provides zero-bundle DOM parity, reactive state, and automatic OUMV introspection.
-
-**Component Anatomy (`src/App.tsx` / `src/components/`):**
-```typescript
-import { defineComponent, z, bind, h } from 'tokensafe-ui';
-
-export const UserCard = defineComponent({
-  id: 'user-card',
-  // Zod-enforced reactive state (introspectable via oumv_observe L2)
-  state: {
-    username: z.string().default('Alice'),
-    active: z.boolean().default(true),
-    score: z.number().default(100),
-  },
-  // Pure actions for deterministic simulation in oumv_verify
-  actions: {
-    toggleActive: (s) => ({ ...s, active: !s.active }),
-    addScore: (s, delta: number) => ({ ...s, score: s.score + delta }),
-    setName: (s, username: string) => ({ ...s, username }),
-  },
-  // HyperScript rendering with required data-agent-id attributes for deterministic targeting
-  render: ({ state, emit }) =>
-    h('div', { class: 'card', 'data-agent-id': 'user-card:container' },
-      h('h2', { 'data-agent-id': 'user-card:title' }, state.username),
-      h('p', { 'data-agent-id': 'user-card:status' }, state.active ? 'Online' : 'Offline'),
-      h('button', {
-        'data-agent-id': 'user-card:btn-toggle',
-        onClick: () => emit.toggleActive()
-      }, 'Toggle Status'),
-      h('input', {
-        'data-agent-id': 'user-card:input-name',
-        ...bind(emit.setName, state.username)
-      })
-    )
-});
-```
-
-### 2. Backend: `tokensafe-python` (FastAPI)
-`tokensafe-python` instruments FastAPI services with OUMV JSON-RPC 2.0 (`/__oumv/rpc`) and SQLAlchemy transactional sandboxes.
-
-```python
-from fastapi import FastAPI
-from pydantic import BaseModel, Field
-from tokensafe_python.adapters.fastapi import mount_tokensafe
-
-app = FastAPI(title="App API")
-
-class TaskCreate(BaseModel):
-    title: str = Field(..., example="Implement feature")
-    done: bool = False
-
-@app.post("/api/tasks", status_code=201)
-def create_task(task: TaskCreate):
-    return {"id": 1, **task.model_dump()}
-
-# 1-line OUMV mounting: registers /__oumv/rpc, /__oumv/health, and writes .tokensafe/runtime.json
-mount_tokensafe(app, port=8000)
-```
-
----
+Scaffolds a `tokensafe-ui` frontend (Zod state, `data-agent-id` targets, OUMV introspection) and a `tokensafe-python` FastAPI service where `mount_tokensafe(app)` registers `/__oumv/rpc` + `/__oumv/health` and writes `.tokensafe/runtime.json`. Component and state conventions live in the `tokensafe-ui` package README — read it there instead of restating it in a prompt.
 
 ## Proof-of-Savings Turn Footer (always in English)
 
