@@ -1,0 +1,12 @@
+{
+  "pack": "network",
+  "rules": [
+    {
+      "id": "network.new_outbound",
+      "tier": "tier_1",
+      "reason": "New outbound network call",
+      "path_suffixes": [".py", ".ts", ".tsx", ".js", ".jsx", ".go", ".rb", ".java", ".kt", ".cs", ".php"],
+      "added_regex": "(?i)(https?://|requests\\.(get|post|put|delete)|fetch\\(|axios\\.(get|post|put|delete)|urllib\\.request)"
+    }
+  ]
+}

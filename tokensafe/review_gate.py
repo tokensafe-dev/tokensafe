@@ -122,6 +122,7 @@ class ReviewReport:
     rules_fired: List[str] = field(default_factory=list)
     source: str = "cli"
     routing: Dict[str, Any] = field(default_factory=dict)
+    rules: List[Dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self, include_bundle: bool = False) -> Dict[str, Any]:
         payload: Dict[str, Any] = {
@@ -144,6 +145,7 @@ class ReviewReport:
             "evaluator": self.evaluator,
             "rules_fired": self.rules_fired,
             "routing": self.routing,
+            "rules": self.rules,
         }
         if self.access_error:
             payload["access_error"] = self.access_error
@@ -608,6 +610,8 @@ def _persist_decision(
         )
         if report.routing:
             record["routing"] = report.routing
+        if report.rules:
+            record["rules"] = report.rules
         chained = store.append_decision(record)
         report.decision_id = str(chained.get("decision_id") or report.decision_id)
         try:
@@ -735,6 +739,34 @@ def evaluate_review(
         assessment.tier = "tier_2"
         assessment.escalated_by.append("deterministic_gate_failed")
 
+    rules_cfg = cfg.get("rules") or {}
+    rule_hits: List[Dict[str, Any]] = []
+    if rules_cfg.get("packs"):
+        try:
+            from tokensafe.review_router import collect_git_diff
+            from tokensafe.review_rules import escalate_tier, evaluate_rules
+
+            diff_text = raw_diff
+            if diff_text is None:
+                diff_text, _, _ = collect_git_diff(ws, base, head, staged=staged, for_push=for_push)
+            rule_hits = evaluate_rules(
+                [getattr(changed, "path", str(changed)) for changed in assessment.files],
+                diff_text,
+                packs=rules_cfg.get("packs"),
+                overrides=rules_cfg.get("overrides"),
+                critical_patterns=cfg.get("critical_paths"),
+            )
+            escalated = escalate_tier(tier, rule_hits)
+            if escalated != tier:
+                tier = escalated
+                assessment.tier = escalated
+            for hit in rule_hits:
+                rule_id = f"rule:{hit['id']}"
+                if rule_id not in assessment.escalated_by:
+                    assessment.escalated_by.append(rule_id)
+        except Exception:
+            rule_hits = []
+
     rollout = cfg.get("rollout") or {}
     stage = str(rollout.get("stage") or "report")
     freeze = bool(rollout.get("freeze"))
@@ -821,6 +853,7 @@ def evaluate_review(
         rules_fired=list(assessment.escalated_by),
         source=source,
         routing=routing,
+        rules=rule_hits,
     )
     if record_telemetry and bool((cfg.get("audit") or {}).get("enabled", True)):
         _persist_decision(

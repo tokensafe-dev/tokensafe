@@ -2939,6 +2939,12 @@ def main(argv: Optional[List[str]] = None):
             print(f"  Signals: files, graph · diff {a.diff_hash}")
             if report.rules_fired:
                 print(f"  Rules fired: {', '.join(report.rules_fired)}")
+            for rule in report.rules[:10]:
+                evidence = (rule.get("evidence") or [{}])[0]
+                print(
+                    f"  rule {rule.get('id')} [{rule.get('tier')}] {rule.get('reason')} — "
+                    f"{evidence.get('file', '-')}:{evidence.get('line', 0)}"
+                )
             if a.critical_paths_hit:
                 print(f"  Critical paths: {', '.join(a.critical_paths_hit[:6])}")
             for cf in a.files[:20]:

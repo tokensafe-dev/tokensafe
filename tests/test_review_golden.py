@@ -23,6 +23,7 @@ from tokensafe.file_kinds import (
 )
 from tokensafe.review_contracts import STAGES, decision_action
 from tokensafe.review_policy import load_config_from_dict
+from tokensafe.review_rules import escalate_tier, evaluate_rule_patches
 
 FIXTURE = os.path.join(os.path.dirname(__file__), "fixtures", "review_golden", "contract.json")
 API_COPY = os.path.join(
@@ -94,6 +95,25 @@ class ReviewGoldenCorpus(unittest.TestCase):
                 f"critical: {case['path']} {case['patterns']}",
             )
 
+    def test_rule_packs(self) -> None:
+        for case in self.corpus.get("rules") or []:
+            hits = evaluate_rule_patches(
+                case["files"],
+                packs=case.get("packs"),
+                overrides=case.get("overrides"),
+            )
+            self.assertEqual(
+                sorted(hit["id"] for hit in hits),
+                sorted(case["expect"]),
+                case["name"],
+            )
+            if "expect_tier" in case:
+                self.assertEqual(
+                    escalate_tier("tier_0", hits),
+                    case["expect_tier"],
+                    case["name"],
+                )
+
     def test_api_copy_in_sync(self) -> None:
         if not os.path.isfile(API_COPY):
             self.skipTest("tokensafe-api checkout is not a sibling directory")
@@ -102,6 +122,19 @@ class ReviewGoldenCorpus(unittest.TestCase):
         with open(API_COPY, "r", encoding="utf-8") as fh:
             remote = fh.read()
         self.assertEqual(local, remote, "golden corpus drifted between engine and API repos")
+
+        rules_local = os.path.join(os.path.dirname(__file__), "..", "tokensafe", "rules")
+        rules_api = os.path.join(os.path.dirname(API_COPY), "rules")
+        if os.path.isdir(rules_api):
+            for name in sorted(os.listdir(rules_local)):
+                if not name.endswith(".json"):
+                    continue
+                with open(os.path.join(rules_local, name), "r", encoding="utf-8") as fh:
+                    engine_pack = fh.read()
+                api_path = os.path.join(rules_api, name)
+                self.assertTrue(os.path.isfile(api_path), f"rule pack {name} missing in API")
+                with open(api_path, "r", encoding="utf-8") as fh:
+                    self.assertEqual(engine_pack, fh.read(), f"rule pack {name} drifted")
 
 
 if __name__ == "__main__":

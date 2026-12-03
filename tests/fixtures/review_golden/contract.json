@@ -65,5 +65,61 @@
     {"path": "DB/Migrations/0001_init.sql", "patterns": ["migration"], "expect": true},
     {"path": "src/payments/stripe.ts", "patterns": ["stripe"], "expect": true},
     {"path": "src/readme-editor.ts", "patterns": ["secret"], "expect": false}
+  ],
+  "rules": [
+    {
+      "name": "migration_ddl_escalates",
+      "packs": ["migrations"],
+      "files": [{"path": "db/migrations/0001_init.sql", "patch": "+ALTER TABLE users ADD COLUMN plan TEXT;\n"}],
+      "expect": ["schema.migration_ddl", "schema.migration_file"]
+    },
+    {
+      "name": "manifest_without_lock",
+      "packs": ["dependencies"],
+      "files": [{"path": "package.json", "patch": "+  \"left-pad\": \"^1.3.0\",\n"}],
+      "expect": ["deps.manifest_without_lock", "deps.range_widened"]
+    },
+    {
+      "name": "manifest_with_lock_is_quiet",
+      "packs": ["dependencies"],
+      "files": [
+        {"path": "package.json", "patch": "+  \"left-pad\": \"1.3.0\",\n"},
+        {"path": "package-lock.json", "patch": "+{}\n"}
+      ],
+      "expect": []
+    },
+    {
+      "name": "openapi_key_removed",
+      "packs": ["openapi"],
+      "files": [{"path": "api/openapi.yaml", "patch": "-    get:\n+    post:\n"}],
+      "expect": ["api.contract_key_removed", "api.contract_changed"]
+    },
+    {
+      "name": "new_outbound_call",
+      "packs": ["network"],
+      "files": [{"path": "src/client.ts", "patch": "+const r = await fetch(\"https://api.example.com/x\");\n"}],
+      "expect": ["network.new_outbound"]
+    },
+    {
+      "name": "license_terms_changed",
+      "packs": ["license"],
+      "files": [{"path": "LICENSE", "patch": "-MIT License\n+Apache License\n"}],
+      "expect": ["license.terms_changed"]
+    },
+    {
+      "name": "override_disables_rule",
+      "packs": ["network"],
+      "overrides": {"network.new_outbound": "off"},
+      "files": [{"path": "src/client.ts", "patch": "+const r = await fetch(\"https://api.example.com/x\");\n"}],
+      "expect": []
+    },
+    {
+      "name": "override_raises_tier",
+      "packs": ["license"],
+      "overrides": {"license.terms_changed": "tier_2"},
+      "files": [{"path": "LICENSE", "patch": "-MIT License\n+Apache License\n"}],
+      "expect": ["license.terms_changed"],
+      "expect_tier": "tier_2"
+    }
   ]
 }
