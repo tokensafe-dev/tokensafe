@@ -1085,6 +1085,92 @@ class MetricsTracker:
             "breakdown": combined_breakdown
         }
 
+    def get_oumv_adoption(self, session_id: Optional[str] = None, days: int = 30) -> Dict[str, Any]:
+        """OUMV adoption from tool-call/edit events.
+
+        Counts `TOOL_CALL` rows (the MCP server always writes them, so the
+        figure does not depend on host hooks) and `BATCH_EDIT` rows. The
+        `oumv_backed`/`oumv_informed`/`oumv_supported` flags exist only on
+        5.5.0+ events; older rows are excluded from those denominators
+        instead of being guessed.
+        """
+        window = max(1, int(days or 30))
+        cutoff = (datetime.now() - timedelta(days=window)).isoformat()
+        tool_calls = 0
+        oumv_calls = 0
+        by_action: Dict[str, int] = {}
+        edit_sessions: set = set()
+        supported_edit_sessions: set = set()
+        informed_sessions: set = set()
+        supported_edits = 0
+        informed_edits = 0
+        backed_edits = 0
+        try:
+            with self._get_connection() as conn:
+                rows = conn.cursor().execute(
+                    "SELECT session_id, timestamp, event_type, details FROM events "
+                    "WHERE timestamp >= ? AND event_type IN ('TOOL_CALL', 'BATCH_EDIT') "
+                    "ORDER BY timestamp ASC",
+                    (cutoff,),
+                ).fetchall()
+        except Exception:
+            rows = []
+        for row in rows:
+            if session_id and str(row["session_id"]) != session_id:
+                continue
+            try:
+                details = json.loads(row["details"] or "{}")
+            except Exception:
+                details = {}
+            if not isinstance(details, dict):
+                details = {}
+            if row["event_type"] == "TOOL_CALL":
+                tool_calls += 1
+                tool = str(details.get("tool") or "")
+                if tool == "oumv" or tool.startswith("oumv_"):
+                    oumv_calls += 1
+                    action = str(
+                        details.get("action")
+                        or (tool[len("oumv_"):] if tool.startswith("oumv_") else "unknown")
+                    )
+                    by_action[action] = by_action.get(action, 0) + 1
+            else:
+                sid = str(row["session_id"])
+                edit_sessions.add(sid)
+                if details.get("oumv_supported") is True:
+                    supported_edits += 1
+                    supported_edit_sessions.add(sid)
+                    if details.get("oumv_informed") is True:
+                        informed_edits += 1
+                        informed_sessions.add(sid)
+                    if details.get("oumv_backed") is True:
+                        backed_edits += 1
+
+        def _share(num: int, den: int) -> Optional[float]:
+            return round(num / den, 4) if den else None
+
+        return {
+            "window_days": window,
+            "tool_calls": tool_calls,
+            "oumv_calls": oumv_calls,
+            "oumv_call_share": _share(oumv_calls, tool_calls),
+            "oumv_by_action": dict(sorted(by_action.items(), key=lambda kv: (-kv[1], kv[0]))),
+            "edit_sessions": len(edit_sessions),
+            "supported_edit_sessions": len(supported_edit_sessions),
+            "oumv_informed_edit_sessions": len(informed_sessions),
+            "oumv_followthrough": _share(len(informed_sessions), len(supported_edit_sessions)),
+            "supported_edits": supported_edits,
+            "oumv_informed_edits": informed_edits,
+            "oumv_backed_edits": backed_edits,
+            "oumv_backed_share": _share(backed_edits, supported_edits),
+            "basis": "event_details",
+            "note": (
+                "TOOL_CALL is written by the MCP server; edit flags exist only on "
+                "5.5.0+ events. Session ids are per MCP connection, not per chat; "
+                "details are kept for the retention window (30 days)."
+            ),
+        }
+
     def get_usage_session(self, session_id: str) -> Optional[Dict[str, Any]]:
         """Returns the stored transcript-usage row for one session, if any."""
         try:

@@ -96,6 +96,7 @@ class TestMetricsSeries(PanelTestBase):
         self.assertNotEqual(payload["stats"]["measured"], 1000)
         self.assertEqual(payload["versions"]["tokensafe"], CURRENT_VERSION)
         self.assertEqual(len(payload["stats"]["daily"]), 14)
+        self.assertIn("oumv_adoption", payload["stats"])
         environment = payload["quality"]["environment"]
         self.assertGreaterEqual(environment["total_static_tokens_per_turn"], 0)
         self.assertIn("rules_issues", environment)

@@ -633,6 +633,7 @@ tokensafe digest [--send]             Compile (and optionally dispatch) the week
 tokensafe integrate [--dry-run]       Detect project stack and scaffold OUMV Retrofit config
 tokensafe adapters                    Show catalog of frontend/backend OUMV adapters
 tokensafe oumv doctor                 Audit OUMV runtime connectivity and capabilities
+tokensafe oumv adoption --json        OUMV adoption: call share, followthrough, backed edits
 tokensafe mcp list|disable|enable     Manage configured MCP servers
 tokensafe proxy [port]                Local transparent AI proxy (127.0.0.1:8765/v1)
 tokensafe proxy on/off/status         Daemon + agent wiring with one-command rollback

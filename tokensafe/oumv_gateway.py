@@ -1174,9 +1174,24 @@ class OUMVGateway:
     # 1. Tool: oumv_status
     @classmethod
     def status(cls, workspace_dir: Optional[str] = None, warm_graph: bool = True,
-               verbose: bool = False) -> Dict[str, Any]:
-        cls.mark_oumv_used(workspace_dir)
+               verbose: bool = False, mark_used: bool = True) -> Dict[str, Any]:
+        # Session-start hooks call status() to render the live line; that is not
+        # a code read/edit, so it must not silence the one-shot read/edit
+        # advisory for the next 30 minutes (mark_used=False). An agent-initiated
+        # oumv status keeps marking.
+        if mark_used:
+            cls.mark_oumv_used(workspace_dir)
         ws = workspace_dir or get_active_workspace() or safe_getcwd()
+        # A container ("folder of repos") is not a project: warming its graph
+        # would crawl every child repo at once, and the first commit is never the
+        # container. Report the child verdicts instead (see `repos` below).
+        container = False
+        if ws:
+            try:
+                from tokensafe.paths import is_project_root
+                container = not is_project_root(ws)
+            except Exception:
+                container = False
         cls.scan(workspace_dir=ws)
         # A descriptor whose port is closed must not be reported as a live runtime.
         dropped = cls._drop_stale_descriptor_endpoints(ws)
@@ -1219,6 +1234,25 @@ class OUMVGateway:
             "detectedStack": compact_detected_stack(stack_info),
             "workspace": ws,
         }
+        # A folder of repositories is the common multi-root shape (hosts report
+        # one root). status() on it must answer "which repos are OUMV-ready?",
+        # not "no stack detected".
+        packages = [
+            p for p in (stack_info.get("packages") or [])
+            if isinstance(p, dict) and str(p.get("role") or "") in ("frontend", "backend")
+        ]
+        if container and len(packages) >= 2:
+            result["container"] = True
+            result["repos"] = [
+                {
+                    "name": os.path.basename(str(p.get("path") or "")) or str(p.get("path") or ""),
+                    "path": p.get("path"),
+                    "provider": p.get("provider"),
+                    "framework": p.get("framework"),
+                    "oumvSupported": bool(p.get("oumvSupported")),
+                }
+                for p in packages[:12]
+            ]
         if dropped:
             result["staleRuntimes"] = [
                 {
@@ -1237,7 +1271,7 @@ class OUMVGateway:
         # background, so the first repo_map/observe/mutate call finds it warm.
         # Short-lived hooks pass warm_graph=False: the interpreter waits for the
         # crawl thread at exit, so warming there costs the same seconds.
-        if warm_graph:
+        if warm_graph and not container:
             try:
                 from tokensafe.graph_engine import GraphEngine
                 GraphEngine.warm_async(ws)
@@ -1332,7 +1366,7 @@ class OUMVGateway:
                 state, health = "UNSUPPORTED", "unsupported"
                 detail = (
                     f"{f'{profile}/{provider}' if provider else profile} has no implemented OUMV runtime adapter yet. "
-                    "Do not use tokensafe:oumv for this profile — use repo_map, smart_read_file, and scoped_search instead."
+                    "Do not use the oumv tool for this profile — use repo_map, smart_read_file, and scoped_search instead."
                 )
             else:
                 state, health = "DISCOVER", "unavailable"
@@ -1377,11 +1411,11 @@ class OUMVGateway:
                     "guidance": (
                         f"OUMV runtime adapter for {be.get('framework', 'Node.js')} is not available yet (planned). "
                         "Static L1 still answers for one file: "
-                        "tokensafe:oumv(action='observe', level='L1', path='<file>') returns its symbols, "
+                        "the oumv tool (action='observe', level='L1', path='<file>') returns its symbols, "
                         "file.version (the OCC token) and mutation how-to. "
-                        "For source edits use tokensafe:apply_edits, or tokensafe:oumv(action='mutate') offline "
+                        "For source edits use tokensafe:apply_edits, or the oumv tool (action='mutate'; needs Solo) offline "
                         "with that expectedVersion (OCC + syntax guard + backup); "
-                        + ("keep using tokensafe:oumv(runtime='frontend') for UI." if supported else "use standard tests for verification.")
+                        + ("keep using the oumv tool (runtime='frontend') for UI." if supported else "use standard tests for verification.")
                     ),
                 }
         except Exception:

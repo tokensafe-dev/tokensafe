@@ -60,7 +60,7 @@ from tokensafe.session_context import current_root, current_session_id
 
 SERVER_INFO = {
     "name": "tokensafe-mcp",
-    "version": "5.4.3"
+    "version": "5.5.0"
 }
 
 # MCP client attribution: the initialize handshake carries clientInfo, which
@@ -374,6 +374,34 @@ def _recent_hook_workspace(exclude: str = "") -> str:
 # Roots already nudged in this server process: one note per foreign repo, so a
 # 50-file migration outside the session root does not repeat it 50 times.
 _FOREIGN_ROOT_NOTIFIED: set = set()
+
+# Sessions/repos where the oumv tool was called in this server process.
+# apply_edits reads it to record whether the edit was oumv-informed; the
+# metric is per MCP connection, not per chat.
+_OUMV_USED_SESSIONS: set = set()
+
+
+def _oumv_session_key(workspace: str = "") -> tuple:
+    try:
+        return (_mcp_session_id(), os.path.realpath(str(workspace or "")))
+    except Exception:
+        return (_mcp_session_id(), str(workspace or ""))
+
+
+def _note_oumv_used(workspace: str = "") -> None:
+    try:
+        if len(_OUMV_USED_SESSIONS) > 256:
+            _OUMV_USED_SESSIONS.clear()
+        _OUMV_USED_SESSIONS.add(_oumv_session_key(workspace))
+    except Exception:
+        pass
+
+
+def _oumv_used_in_session(workspace: str = "") -> bool:
+    try:
+        return _oumv_session_key(workspace) in _OUMV_USED_SESSIONS
+    except Exception:
+        return False
 
 
 def _foreign_root_note(cwd: str) -> str:
@@ -1466,6 +1494,12 @@ _tighten_apply_edits_schema()
 if not any(tool.get("name") == "session_context" for tool in FULL_TOOLS):
     FULL_TOOLS.append(next(tool for tool in TOOLS if tool.get("name") == "session_context"))
 
+# Full-profile hosts otherwise see only the six legacy oumv_* entries (no
+# brief/index/preview). The consolidated tool is the one the rules and the
+# routing brief actually name.
+if not any(tool.get("name") == "oumv" for tool in FULL_TOOLS):
+    FULL_TOOLS.append(next(tool for tool in TOOLS if tool.get("name") == "oumv"))
+
 def format_file_size(size_bytes: int) -> str:
     if size_bytes < 1024:
         return f"{size_bytes} B"
@@ -1773,6 +1807,8 @@ class _NoOpTracker:
         return None
     def get_monthly_saved_tokens(self, *args, **kwargs):
         return 0
+    def get_oumv_adoption(self, *args, **kwargs):
+        return {}
 
 
 class _SafeTrackerProxy:
@@ -1810,6 +1846,12 @@ class _SafeTrackerProxy:
             return self._inner.get_recent_events(*args, **kwargs)
         except Exception:
             return []
+
+    def get_oumv_adoption(self, *args, **kwargs):
+        try:
+            return self._inner.get_oumv_adoption(*args, **kwargs)
+        except Exception:
+            return {}
 
     def __getattr__(self, name):
         return getattr(self._inner, name)
@@ -3141,6 +3183,26 @@ def handle_tool_call(name: str, args: dict) -> dict:
                 try:
                     from tokensafe.adapter_core import get_oumv_read_edit_advisory
                     oumv_note = get_oumv_read_edit_advisory(active_ws or os.path.dirname(abs_path), abs_path, _mcp_session_id())
+                    if oumv_note:
+                        # Make the one-shot advisory concrete: the warm graph knows
+                        # how many importers/callers this file has, so the next
+                        # oumv call is an offer with a number, not a slogan.
+                        try:
+                            root = GraphEngine.find_project_root(abs_path)
+                            warm = GraphEngine.get_cached(root)
+                            if warm is not None:
+                                rel = os.path.relpath(abs_path, root)
+                                summary = warm.get_file_impact_summary(rel, limit=3)
+                                counts = summary.get("counts") or {}
+                                importers = int(counts.get("importers") or 0)
+                                callers = int(counts.get("callers") or 0)
+                                if importers or callers:
+                                    oumv_note += (
+                                        f" Static graph: {importers} importer(s), {callers} caller(s); "
+                                        f"call oumv(action='brief', target='{rel}') for the call-site list."
+                                    )
+                        except Exception:
+                            pass
                     if oumv_note and content_parts and isinstance(content_parts[-1], dict):
                         content_parts[-1]["text"] = f"{content_parts[-1].get('text', '')}\n\n{oumv_note}"
                 except Exception:
@@ -3347,6 +3409,7 @@ def _render_diff_read(
 def _dispatch_tool_call(name: str, args: dict) -> dict:
     global _EPOCH_GEN
     requested_name = name
+    oumv_call_meta: Dict[str, str] = {}
     # Route consolidated tools to canonical internal handlers (zero logic duplication).
     if name == "smart_read_file":
         if args.get("targets"):
@@ -3425,6 +3488,7 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
         action = str(args.get("action") or "status").strip().lower()
         if action not in _OUMV_ACTIONS:
             return _fallback_error("oumv", f"unknown action '{action}'")
+        oumv_call_meta["action"] = action
         # Target-repo routing: the MCP server inherits the host's cwd, so an agent
         # inspecting a second repo (workspace_dir, or `path` for the read actions)
         # used to get the bound workspace's stack back with no error — a silently
@@ -3459,6 +3523,8 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                 ws = ws or os.path.dirname(file_target)
         if ws:
             args = dict(args, workspace_dir=ws)
+            oumv_call_meta["workspace"] = os.path.basename(os.path.realpath(ws))
+            _note_oumv_used(ws)
         if file_target:
             args = dict(args, target=args.get("target") or file_target)
         mapped = _OUMV_ACTIONS[action]
@@ -3489,13 +3555,19 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
     except Exception:
         pass
     if requested_name != "session_context":
+        details: Dict[str, Any] = {"tool": requested_name}
+        if requested_name == "oumv":
+            details.update(oumv_call_meta)
+        elif requested_name.startswith("oumv_"):
+            details["action"] = requested_name[len("oumv_"):]
+            _note_oumv_used(str(args.get("workspace_dir") or ""))
         try:
             tracker.record_event(
                 session_id=_mcp_session_id(),
                 event_type="TOOL_CALL",
                 original_tokens=0,
                 optimized_tokens=0,
-                details={"tool": requested_name},
+                details=details,
             )
         except Exception:
             pass
@@ -5558,17 +5630,41 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                 elif v.get("error"):
                     lines.append(f"Error: {v['error']}")
 
-            # Static blast radius (warm graph only): one advisory line, no crawl
-            # and no mandatory follow-up call.
+            # Static blast radius (warm graph only): one advisory line, no crawl.
+            # Branded as oumv and pointing at the one call that returns the full
+            # dependent list; the agent already has the counts, so this costs no
+            # extra round trip.
+            impact_backed = False
+            oumv_supported = False
+            if res.get("edits_applied") and applied_files:
+                try:
+                    from tokensafe.retrofit import detect_project_stack_cached
+                    stack = detect_project_stack_cached(cwd)
+                    oumv_supported = bool(
+                        any((stack.get(kind) or {}).get("oumv_supported") for kind in ("frontend", "backend"))
+                        or any(
+                            p.get("oumvSupported")
+                            for p in (stack.get("packages") or [])
+                            if isinstance(p, dict)
+                        )
+                    )
+                except Exception:
+                    oumv_supported = False
             try:
                 if res.get("edits_applied") and applied_files:
                     warm = GraphEngine.get_cached(cwd)
+                    if warm is None and oumv_supported and cwd:
+                        # Warm in the background so the next edit sees impact;
+                        # never block this response on a cold crawl.
+                        try:
+                            GraphEngine.warm_async(cwd)
+                        except Exception:
+                            pass
                     if warm is not None:
                         session_id = _mcp_session_id()
                         total_importers = 0
                         total_callers = 0
                         examples = []
-                        unread = []
                         for item in applied_files[:5]:
                             rel_file = str(item.get("path") or "").strip()
                             if not rel_file:
@@ -5577,25 +5673,24 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                             counts = summary.get("counts") or {}
                             total_importers += int(counts.get("importers") or 0)
                             total_callers += int(counts.get("callers") or 0)
-                            for importer in summary.get("importers") or []:
-                                examples.append(importer)
-                                if not AgentFirewall.was_delivered(session_id, os.path.join(cwd, importer)):
-                                    unread.append(importer)
+                            examples.extend(summary.get("importers") or [])
                         if total_importers or total_callers:
                             parts = []
                             if total_importers:
                                 parts.append(f"{total_importers} importer(s)")
                             if total_callers:
                                 parts.append(f"{total_callers} static caller(s)")
-                            impact_line = f"  ↳ impact (static): {', '.join(parts)}"
+                            impact_line = f"  ↳ oumv impact (static): {', '.join(parts)}"
                             if examples:
                                 impact_line += f" — e.g. {', '.join(sorted(set(examples))[:3])}"
-                            if unread:
+                            target_file = str(applied_files[0].get("path") or "").strip()
+                            if target_file:
                                 impact_line += (
-                                    "; importers not read this session — "
-                                    "repo_map(view='importers', path=...)"
+                                    f"; full list: oumv(action='understand', query='impact', "
+                                    f"target='{target_file}')"
                                 )
                             lines.append(impact_line)
+                            impact_backed = True
                             tracker.record_event(
                                 session_id=session_id,
                                 event_type="IMPACT_HINT",
@@ -5605,6 +5700,8 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                                     "files": [str(i.get("path")) for i in applied_files[:5]],
                                     "importers": total_importers,
                                     "callers": total_callers,
+                                    "oumv_backed": True,
+                                    "oumv_supported": oumv_supported,
                                 },
                             )
             except Exception:
@@ -5634,6 +5731,9 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                         "hunks": sum(int(f.get("hunks") or 0) for f in applied_files),
                         "dry_run": dry_run,
                         "verify": bool(verify),
+                        "oumv_backed": impact_backed,
+                        "oumv_informed": _oumv_used_in_session(cwd),
+                        "oumv_supported": oumv_supported,
                     },
                 )
             if not res.get("success"):

@@ -41,6 +41,21 @@ class TestCLIDispatch(unittest.TestCase):
                     main(["oumv", "status", *argv])
         self.assertEqual(calls, [tmp, tmp])
 
+    def test_oumv_adoption_json(self):
+        import json
+        fake_out = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, {
+                "TOKENSAFE_DATA_DIR": tmp,
+                "TOKENSAFE_DB_PATH": os.path.join(tmp, "metrics.db"),
+                "TOKENSAFE_TELEMETRY_DISABLED": "1",
+            }), patch("sys.stdout", fake_out):
+                main(["oumv", "adoption", "--json"])
+        payload = json.loads(fake_out.getvalue())
+        self.assertEqual(payload["window_days"], 30)
+        self.assertIn("oumv_call_share", payload)
+        self.assertIn("oumv_backed_share", payload)
+
     def test_cli_expand_ref_found(self):
         from tokensafe.stash import stash_block
         _, marker = stash_block("SECRET_BLOCK_XYZ", source="cli_test")

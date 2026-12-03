@@ -776,7 +776,7 @@ class TokenSafeGuard:
                 if port in live_ports and not url_path.startswith(("/health", "/__oumv/", "/__tokensafe_ui/", "/__agent_dom/")):
                     return (
                         f"Live OUMV runtime is active on localhost:{port}. "
-                        f"Use tokensafe:oumv(action='observe'|'understand'|'verify') instead of raw '{cmd_tok}'."
+                        f"Use the oumv tool (action='observe'|'understand') instead of raw '{cmd_tok}'."
                     )
         return None
 

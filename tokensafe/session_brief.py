@@ -25,7 +25,7 @@ MAX_BRIEF_CHARS = 1200
 # SessionStart directives, this brief, the read advisory, MCP tool description):
 # `brief` for a named file/symbol, `status` when unsure about the root, and
 # `observe` L1+ only for live UI/runtime state.
-FIRST_CALL = "tokensafe:oumv(action='brief', target='<file|symbol>')"
+FIRST_CALL = "the oumv tool (action='brief', target='<file|symbol>')"
 _FIRST_CALL_HINT = f"Call {FIRST_CALL} before reading a file (observe L1+ for live UI state)"
 
 _FRONTEND_LINES = {
@@ -58,7 +58,7 @@ _FRONTEND_LINES = {
 _NODE_MOUNT_LINE = (
     "backend {provider}/{framework}: install `tokensafe-backend-node` and mount it "
     "(`mountTokensafe(app)` for Express, `registerTokensafe(app)` for Fastify); "
-    "then use tokensafe:oumv for endpoints/impact and oumv_verify for live checks."
+    "then use the oumv tool for endpoints/impact; verify (Solo+) for live checks."
 )
 
 # Keyed by FRAMEWORK, not provider: the provider says which package ships the
@@ -68,67 +68,67 @@ _BACKEND_LINES = {
     "fastapi": (
         "backend fastapi/fastapi: OUMV auto-mounts when the dev server runs through "
         "`tokensafe run-backend uvicorn <module:app> --reload` (RPC at /__oumv/rpc). "
-        "Prefer tokensafe:oumv over grep/curl: action='brief' for a file/symbol, 'understand'/'verify' for endpoints."
+        "Prefer the oumv tool over grep/curl: action='brief' for a file/symbol, 'understand'/'verify' for endpoints."
     ),
     "starlette": (
         "backend {provider}/{framework}: OUMV auto-mounts via `tokensafe run-backend uvicorn "
         "<module:app> --reload` (the same mount_tokensafe detects a plain-ASGI host; "
-        "mount_tokensafe_starlette is the explicit alias). Prefer tokensafe:oumv over grep/curl."
+        "mount_tokensafe_starlette is the explicit alias). Prefer the oumv tool over grep/curl."
     ),
     "flask": (
         "backend {provider}/{framework} (WSGI, manual): mount explicitly in the app factory — "
         "`from tokensafe_python.adapters.flask import mount_tokensafe; mount_tokensafe(app)` "
         "(wraps app.wsgi_app); `tokensafe inject` cannot patch a WSGI host. Then use "
-        "tokensafe:oumv for endpoints/impact and oumv_verify."
+        "the oumv tool for endpoints/impact (verify needs Solo+)."
     ),
     "django": (
         "backend {provider}/{framework} (WSGI, manual): mount explicitly in wsgi.py — "
         "`from tokensafe_python.adapters.django import mount_tokensafe; "
         "application = mount_tokensafe(application)`; `tokensafe inject` cannot patch a WSGI "
-        "host. Then use tokensafe:oumv for endpoints/impact and oumv_verify."
+        "host. Then use the oumv tool for endpoints/impact (verify needs Solo+)."
     ),
     "express": _NODE_MOUNT_LINE,
     "fastify": _NODE_MOUNT_LINE,
     "elysia": (
         "backend elysia/{framework} (Bun): install `tokensafe-backend-node` and add "
         "`app.use(require('tokensafe-backend-node/elysia').oumv())` before `app.listen()`; "
-        "then use tokensafe:oumv for endpoints/impact and oumv_verify for live checks."
+        "then use the oumv tool for endpoints/impact; verify (Solo+) for live checks."
     ),
     "gin": (
         "backend {provider}/{framework}: OUMV mounts with one AutoMount line "
-        "(`tokensafe inject`, reversible; discovery included). Use tokensafe:oumv for "
-        "endpoints/source/impact, oumv_verify for in-process checks."
+        "(`tokensafe inject`, reversible; discovery included). Use the oumv tool for "
+        "endpoints/source/impact; verify (Solo+) for in-process checks."
     ),
     "chi": (
         "backend {provider}/{framework}: OUMV mounts with one AutoMount line "
-        "(`tokensafe inject`, reversible; discovery included). Use tokensafe:oumv for "
-        "endpoints/source/impact, oumv_verify for in-process checks."
+        "(`tokensafe inject`, reversible; discovery included). Use the oumv tool for "
+        "endpoints/source/impact; verify (Solo+) for in-process checks."
     ),
     "net/http": (
         "backend {provider}/{framework} (manual): replace `http.NewServeMux()` with "
         "`rt := oumv.NewRuntime(...)` + `mux := oumvstdhttp.NewServeMux(rt)` + "
         "`mux.Mount(\"/__oumv/rpc\")`; `tokensafe inject --status` prints the exact recipe. "
-        "Then use tokensafe:oumv and oumv_verify."
+        "Then use the oumv tool (verify needs Solo+)."
     ),
     "spring": (
         "backend {provider}/{framework} (Java): `tokensafe inject` caches the single-file "
         "OumvSpring sidecar (nothing in the repo); run it via `tokensafe run-backend "
-        "--app-url <url>`; then use tokensafe:oumv and oumv_verify."
+        "--app-url <url>`; then use the oumv tool (verify needs Solo+)."
     ),
     "laravel": (
         "backend {provider}/{framework} (PHP): `tokensafe inject` caches the content-addressed "
         "`oumv-php` sidecar (nothing in the repo); run it via `tokensafe run-backend "
-        "--app-url <url>`; then use tokensafe:oumv and oumv_verify."
+        "--app-url <url>`; then use the oumv tool (verify needs Solo+)."
     ),
     "symfony": (
         "backend {provider}/{framework} (PHP): `tokensafe inject` caches the content-addressed "
         "`oumv-php` sidecar (nothing in the repo); run it via `tokensafe run-backend "
-        "--app-url <url>`; then use tokensafe:oumv and oumv_verify."
+        "--app-url <url>`; then use the oumv tool (verify needs Solo+)."
     ),
     "aspnetcore": (
         "backend {provider}/{framework}: `tokensafe inject` adds one reversible "
         "`AddTokensafe()`/`UseTokensafe()` pair plus the TokenSafe.Oumv.AspNetCore "
-        "PackageReference; then use tokensafe:oumv and oumv_verify."
+        "PackageReference; then use the oumv tool (verify needs Solo+)."
     ),
 }
 
@@ -272,8 +272,8 @@ def _extra_root_lines(roots: List[str], seen: set) -> List[str]:
         for kind, provider, framework, supported, adapter in _stack_labels(stack):
             if supported:
                 lines.append(
-                    f"- {path}: {kind} {provider}/{framework} — OUMV ready; "
-                    f"tokensafe:oumv(action='brief', target='<file|symbol>', workspace_dir='{path}')."
+                    f"- {path}: {kind} {provider}/{framework} — OUMV ready; call "
+                    f"the oumv tool (action='brief', target='<file|symbol>', workspace_dir='{path}')."
                 )
             else:
                 lines.append(
@@ -547,13 +547,13 @@ def build_workspace_brief(
         entries.append((
             2,
             "- scope: per-root verdicts below; for any unlisted repo call "
-            "tokensafe:oumv(action='status', workspace_dir='<repo>').",
+            "the oumv tool (action='status', workspace_dir='<repo>').",
         ))
     else:
         entries.append((
             2,
             "- scope: this verdict covers this root only; before editing another repo call "
-            "tokensafe:oumv(action='status', workspace_dir='<repo>').",
+            "the oumv tool (action='status', workspace_dir='<repo>').",
         ))
     for kind, entry in (("frontend", frontend), ("backend", backend)):
         if entry:
@@ -587,7 +587,7 @@ def build_workspace_brief(
     if include_live:
         try:
             from tokensafe.oumv_gateway import OUMVGateway
-            status = OUMVGateway.status(workspace_dir=workspace, warm_graph=False)
+            status = OUMVGateway.status(workspace_dir=workspace, warm_graph=False, mark_used=False)
             live = []
             for profile in ("frontend", "backend"):
                 item = status.get(profile) or {}

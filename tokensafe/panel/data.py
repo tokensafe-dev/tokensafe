@@ -184,6 +184,7 @@ def _stats(tracker: Any) -> Dict[str, Any]:
         "daily": daily,
         "by_agent": summary.get("by_agent") or {},
         "breakdown": summary.get("breakdown") or {},
+        "oumv_adoption": tracker.get_oumv_adoption(),
     }
 
 

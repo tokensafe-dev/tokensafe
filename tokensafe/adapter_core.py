@@ -861,12 +861,13 @@ def get_oumv_read_edit_advisory(workspace_dir: str, file_path: str, session_id: 
         if live_ports:
             return (
                 f"[TokenSafe OUMV]: Live {pkg.get('provider')}/{pkg.get('framework')} OUMV runtime is active (port {live_ports[0]}). "
-                f"Prefer tokensafe:oumv(action='observe'|'understand'|'verify') for live DOM/state/causality instead of manual file crawling."
+                f"Use the oumv tool (action='observe'|'understand') for live DOM/state/causality instead of manual file crawling."
             )
         vite_tip = "; run 'tokensafe dev' for zero-footprint live Vite RPC" if pkg.get("vite") else ""
         return (
             f"[TokenSafe OUMV]: '{os.path.basename(file_path)}' belongs to an OUMV-supported {pkg.get('provider')}/{pkg.get('framework')} stack. "
-            f"Use tokensafe:oumv(action='observe', level='L1') or oumv(action='understand', query='impact') first (works statically offline{vite_tip})."
+            f"Use the oumv tool (action='brief' for the skeleton + call sites; action='understand', query='impact' "
+            f"for who depends on it) before editing (works statically offline{vite_tip})."
         )
     except Exception:
         return None

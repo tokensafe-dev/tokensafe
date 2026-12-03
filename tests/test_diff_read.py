@@ -141,8 +141,9 @@ class TestBlastRadiusHint(unittest.TestCase):
             result = handle_tool_call("apply_edits", self._edit())
         text = result["content"][0]["text"]
         self.assertIn("Applied 1 file(s)", text)
-        self.assertIn("impact (static): 1 importer(s), 1 static caller(s)", text)
-        self.assertIn("repo_map(view='importers'", text)
+        self.assertIn("oumv impact (static): 1 importer(s), 1 static caller(s)", text)
+        self.assertIn("oumv(action='understand'", text)
+        self.assertNotIn("repo_map(view='importers'", text)
 
     def test_no_graph_means_no_impact_line(self):
         with mock.patch.object(GraphEngine, "get_cached", return_value=None):
