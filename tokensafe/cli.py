@@ -2575,8 +2575,21 @@ def main(argv: Optional[List[str]] = None):
         verbose = "--verbose" in args or "-v" in args
         full_tb = "--traceback" in args or "-tb" in args
         launcher = next((a for a in args[1:] if not a.startswith("-")), "unittest")
+        # The suite is ~2.6k tests whose time is spent inside subprocess and HTTP
+        # fixtures, so it parallelizes by module almost linearly (190 s -> 44 s on
+        # 8 cores). Set TOKENSAFE_TESTS_SERIAL=1 to force the serial order, e.g.
+        # when hunting an order-dependent failure.
+        parallel = os.path.join(PROJECT_ROOT, "scripts", "test_parallel.py")
+        use_parallel = (
+            launcher == "unittest"
+            and os.path.exists(parallel)
+            and os.environ.get("TOKENSAFE_TESTS_SERIAL", "") not in ("1", "true", "yes")
+        )
         if launcher == "unittest":
-            cmd = [sys.executable, "-m", "unittest", "discover", "tests"]
+            cmd = (
+                [sys.executable, parallel, "--workers", str(min(8, os.cpu_count() or 4))]
+                if use_parallel else [sys.executable, "-m", "unittest", "discover", "tests"]
+            )
         elif launcher == "pytest":
             # pytest is natively compact with quiet flags; the wrapper
             # guarantees them instead of trusting the caller.
@@ -2591,7 +2604,10 @@ def main(argv: Optional[List[str]] = None):
             print(f"Launcher '{launcher}' is not available — install it (e.g. pip install pytest) and retry.")
             sys.exit(1)
         raw = (proc.stdout or "") + (proc.stderr or "")
-        if verbose:
+        if verbose or (launcher == "unittest" and use_parallel):
+            # The parallel runner prints its own compact summary (one line, then
+            # the failing ids and tracebacks); the unittest summarizer expects the
+            # single-process layout.
             print(raw)
         elif launcher == "pytest":
             print(raw.rstrip() or "(no output)")

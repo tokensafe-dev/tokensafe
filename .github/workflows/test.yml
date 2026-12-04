@@ -28,9 +28,13 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
+      # Modules run across the runner's 4 vCPUs: the suite is 2.6k tests of wall
+      # time inside subprocess/HTTP fixtures, so this is ~4x faster than a serial
+      # discover. The serial order is still proven by the `hygiene` job below, and
+      # the coverage job stays serial because it measures one process.
       - name: Run Unit Tests
         run: |
-          python3 -m unittest discover tests
+          python3 scripts/test_parallel.py --workers 4
 
       # A test that writes into the checkout (an updater, an installer, a hook)
       # passes and then poisons every later run on the same machine.
