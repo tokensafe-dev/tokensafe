@@ -1,5 +1,14 @@
 # Changelog
 
+## 5.8.1
+
+### Fixed
+
+- **A range hunk reports the lines it replaced.** `apply_edits` with
+  `{start_line, end_line, replacement}` carries no target to echo back, so the success
+  report now names the replaced line range (`range_hunks` in the JSON result) instead of
+  leaving a blind replacement silent.
+
 ## 5.8.0
 
 ### Changed

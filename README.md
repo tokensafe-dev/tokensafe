@@ -620,7 +620,7 @@ Observation is free on every plan. The write tools (`oumv_mutate`, `oumv_preview
 <details>
 <summary><b>Editing with <code>apply_edits</code></b></summary>
 
-A hunk is `{target, replacement}` — or, without `target`, both `start_line` and `end_line` to replace exactly those lines (the cheapest edit: no old text to emit). When a target misses, the error carries the diff against the closest block and the exact lines to retry on; `match_whitespace: true` applies at the block that differs only in whitespace.
+A hunk is `{target, replacement}` — or, without `target`, both `start_line` and `end_line` to replace exactly those lines (the cheapest edit: no old text to emit; the report names the lines it replaced). When a target misses, the error carries the diff against the closest block and the exact lines to retry on; `match_whitespace: true` applies at the block that differs only in whitespace.
 
 </details>
 

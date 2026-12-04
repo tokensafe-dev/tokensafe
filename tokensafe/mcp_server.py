@@ -5955,6 +5955,13 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                             f"{entry.get('actual_line')} (declared "
                             f"{entry.get('declared_start')}..{entry.get('declared_end')}); applied there."
                         )
+                    for entry in f.get("range_hunks") or []:
+                        # A range hunk carries no target, so nothing else would say
+                        # what it replaced: name the lines (v5.8.x).
+                        lines.append(
+                            f"  ↳ hunk #{entry.get('hunk')}: replaced lines "
+                            f"{entry.get('start_line')}-{entry.get('end_line')} without a target."
+                        )
             for note in scope_notes:
                 lines.append(f"  ↳ {note}")
             for warning in res.get("warnings") or []:
