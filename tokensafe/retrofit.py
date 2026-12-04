@@ -1201,8 +1201,16 @@ def _project_interpreter(workspace_dir: str, pkg_dir: str) -> Optional[str]:
     return None
 
 
-def _interpreter_can_import(python: str, module: str, timeout: float = 3.0) -> Optional[bool]:
-    """True/False from a `find_spec` probe in `python`; None if the probe failed."""
+def _interpreter_can_import(python: str, module: str, timeout: float = 10.0) -> Optional[bool]:
+    """True/False from a `find_spec` probe in `python`; None if the probe failed.
+
+    10 s rather than 3: this spawns a real interpreter, and on a busy machine
+    (several agents, cold filesystem, a venv that must build `site` on first
+    run) the spawn alone can exceed a tight budget. A timeout was also
+    indistinguishable from "the adapter is missing" further down, which turned a
+    slow probe into a false "not installed" — and made the suite fail only when
+    the machine happened to be loaded.
+    """
     import subprocess
     code = (
         "import importlib.util, sys; "
@@ -1235,6 +1243,10 @@ def _python_presence(workspace_dir: str, pkg_dir: str) -> Dict[str, Any]:
     declared = _python_declared(workspace_dir, pkg_dir)
     if declared:
         return {"installed": True, "evidence": declared}
+    # Set when the project interpreter exists but the probe could not run: the
+    # fallback answers about TokenSafe's own interpreter, so the evidence must
+    # not imply it answered for the project's.
+    unprobed = ""
     python = _project_interpreter(workspace_dir, pkg_dir)
     if python:
         found = _interpreter_can_import(python, _PYTHON_ADAPTER_MODULE)
@@ -1247,15 +1259,16 @@ def _python_presence(workspace_dir: str, pkg_dir: str) -> Dict[str, Any]:
                 "evidence": f"{_PYTHON_ADAPTER_MODULE} not importable in the project interpreter {shown} "
                             f"and not declared (run: {_PYTHON_INSTALL_HINT})",
             }
+        unprobed = f"the project interpreter {shown} could not be probed (timed out); "
     if _tokensafe_interpreter_can_import(_PYTHON_ADAPTER_MODULE):
         return {
             "installed": True,
-            "evidence": f"{_PYTHON_ADAPTER_MODULE} importable in TokenSafe's own interpreter only "
+            "evidence": f"{unprobed}{_PYTHON_ADAPTER_MODULE} importable in TokenSafe's own interpreter only "
                         "(fallback: no project interpreter found; the app's may differ)",
         }
     return {
         "installed": False,
-        "evidence": f"{_PYTHON_ADAPTER_DIST} not declared and no project interpreter can import "
+        "evidence": f"{unprobed}{_PYTHON_ADAPTER_DIST} not declared and no project interpreter can import "
                     f"{_PYTHON_ADAPTER_MODULE} (run: {_PYTHON_INSTALL_HINT})",
     }
 

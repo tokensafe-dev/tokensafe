@@ -154,6 +154,25 @@ class PythonPresenceTest(_Base):
         self.assertFalse(item["installed"])
         self.assertIn("not importable in the project interpreter", item["evidence"])
 
+    def test_failed_probe_is_reported_as_unknown_not_as_missing(self):
+        # A probe that could not run (spawn failure, timeout on a loaded machine)
+        # says nothing about the adapter. Reporting it as "not importable"
+        # invented a verdict — and made the suite fail only on busy boxes.
+        self.write("requirements.txt", "fastapi\n")
+        self._fake_python(0)
+        with patch.object(retrofit, "_interpreter_can_import", return_value=None):
+            item = self.item()
+        self.assertIn("could not be probed", item["evidence"])
+        self.assertNotIn("not importable in the project interpreter", item["evidence"])
+
+    def test_probe_budget_survives_a_loaded_machine(self):
+        # Spawning an interpreter on a box running several agents can take
+        # seconds; a 3 s budget turned that into a false "not installed".
+        import inspect
+
+        default = inspect.signature(retrofit._interpreter_can_import).parameters["timeout"].default
+        self.assertGreaterEqual(default, 5.0)
+
     def test_tokensafe_interpreter_is_a_labelled_last_fallback(self):
         self.write("requirements.txt", "fastapi\n")
         with patch.object(retrofit, "_tokensafe_interpreter_can_import", return_value=True):
