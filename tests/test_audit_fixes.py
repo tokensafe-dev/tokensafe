@@ -518,9 +518,10 @@ class TestMacOsUpdaterDialog(unittest.TestCase):
         # login-shell wrapper resolves nvm/homebrew PATH profiles…
         self.assertIn("-lc", script)
         self.assertIn("${SHELL:-/bin/zsh}", script)
-        # …the update command and its log are preserved
+        # …the update command and its private user log path are preserved
         self.assertIn("tokensafe update", script)
-        self.assertIn("/tmp/tokensafe-update.log", script)
+        self.assertIn(".tokensafe/logs/update.log", script)
+        self.assertNotIn("/tmp/tokensafe-update.log", script)
         # …and the command is safely single-quoted for the login shell
         self.assertIn("'nohup tokensafe update", script)
 
