@@ -744,14 +744,15 @@ def guard_file_content(file_path: str, content: str, agent: str = "", session_id
 
 
 def guard_write(file_path: str, content: str, append: bool = False, agent: str = "", session_id: str = "", transcript_path: str = "") -> Dict[str, Any]:
-    """Pre-write egress guard (v3.0.0): full-file Write over an existing file
-    burns expensive OUTPUT tokens. Policy:
-    - new file / append / no content -> allow
-    - wholesale overwrite of a >=40-line file -> deny (parity with the
-      Antigravity Output Guard, hooks/pre_tool_use.py)
-    - small delta vs the current file (<25% of lines AND <80 lines) -> ask,
-      steering the model to a surgical Edit instead (quality untouched).
-    Recorded as OUTPUT_GUARD with honest estimated output-token savings."""
+    """Meters a full-file Write over an existing file (v3.0.0 guard, v5.8.0 policy).
+
+    The content is already generated when this hook runs, so by default the
+    write is allowed and recorded as OUTPUT_GUARD with zero savings;
+    `details.overspend_tokens` is the output a surgical edit of the same
+    change would have left out. TOKENSAFE_OUTPUT_GUARD=enforce restores the v3
+    steering: small delta vs the current file (<25% of lines AND <80 lines)
+    -> ask, wholesale overwrite of a >=40-line file -> deny. Saved tokens are
+    0 in every mode: the write was billed before the hook ran."""
     result = {"decision": "allow", "reason": "", "saved_tokens": 0}
     if not file_path or append or not isinstance(content, str) or not content:
         return result
@@ -767,14 +768,14 @@ def guard_write(file_path: str, content: str, append: bool = False, agent: str =
     if len(existing_lines) < 40:
         return result
 
-    new_lines = content.splitlines()
-    import difflib
-    delta_lines = sum(
-        1 for ln in difflib.unified_diff(existing_lines, new_lines, lineterm="", n=0)
-        if ln[:1] in ("+", "-") and ln[:3] not in ("+++", "---")
-    )
     content_tokens = max(1, count_tokens(content))
-    edit_tokens = max(1, count_tokens("\n".join(new_lines[:80])) // 3)
+    delta_lines, surgical_edit_tokens = _changed_lines_tokens(existing_text, content)
+    # Output a surgical edit of the same change would have left out. A genuine
+    # rewrite (most lines change) meters ~0: an edit would have cost more.
+    overspend_tokens = max(0, content_tokens - surgical_edit_tokens)
+    mode = output_guard_mode()
+    if mode == "off":
+        return result
     tracker = _get_tracker()
 
     def _emit(decision: str, reason: str) -> Dict[str, Any]:
@@ -784,26 +785,32 @@ def guard_write(file_path: str, content: str, append: bool = False, agent: str =
                     session_id=session_id or f"hook_{agent}",
                     event_type="OUTPUT_GUARD",
                     original_tokens=content_tokens,
-                    optimized_tokens=edit_tokens if decision == "ask" else 80,
+                    # Generated before this hook ran: saved 0, the cost is in `details`.
+                    optimized_tokens=content_tokens,
                     details={
                         "agent": agent,
                         "target_file": os.path.basename(path),
                         "existing_lines": len(existing_lines),
                         "delta_lines": delta_lines,
+                        "surgical_edit_tokens": surgical_edit_tokens,
+                        "overspend_tokens": overspend_tokens,
                         "decision": decision,
+                        "mode": mode,
                         "model": resolve_event_model(transcript_path, session_id),
                     },
                 )
             except Exception:
                 pass
-        return {"decision": decision, "reason": reason, "saved_tokens": max(0, content_tokens - edit_tokens)}
+        return {"decision": decision, "reason": reason, "saved_tokens": 0}
 
+    if mode != "enforce":
+        return _emit("allow", "")
     if delta_lines < max(1, int(len(existing_lines) * 0.25)) and delta_lines < 80:
         return _emit(
             "ask",
             f"TokenSafe Output Guard: '{os.path.basename(path)}' already exists ({len(existing_lines)} lines) "
             f"and your Write is only a ~{delta_lines}-line delta. Use 'edit_file'/Edit with the exact old block "
-            f"instead — wholesale rewrite burns expensive output tokens (~{content_tokens} vs ~{edit_tokens}).",
+            f"instead — wholesale rewrite burns expensive output tokens (~{content_tokens} vs ~{surgical_edit_tokens}).",
         )
     return _emit(
         "deny",
@@ -811,6 +818,32 @@ def guard_write(file_path: str, content: str, append: bool = False, agent: str =
         f"Wholesale rewriting via write_file burns expensive output tokens. "
         f"Please use 'edit_file' (surgical Edit) with Target and Replacement blocks instead.",
     )
+
+
+def output_guard_mode() -> str:
+    """TOKENSAFE_OUTPUT_GUARD policy (v5.8.0).
+
+    A PreToolUse hook runs after the content was generated and billed, so
+    blocking a write cannot save those output tokens; it only buys a retry.
+    - measure (default): every write goes through and OUTPUT_GUARD meters what
+      a surgical edit of the same change would have left out.
+    - enforce: the v3 policy (small delta asks, wholesale overwrite denies).
+    - off: neither blocks nor meters.
+    """
+    mode = (os.environ.get("TOKENSAFE_OUTPUT_GUARD") or "measure").strip().lower()
+    if mode in ("0", "false", "no", "off"):
+        return "off"
+    return mode if mode in ("measure", "enforce") else "measure"
+
+
+def _changed_lines_tokens(old_text: str, new_text: str) -> Tuple[int, int]:
+    """(changed line count, tokens of the changed lines) between two texts."""
+    import difflib
+    changed: List[str] = []
+    for ln in difflib.unified_diff(old_text.splitlines(), new_text.splitlines(), lineterm="", n=0):
+        if ln[:1] in ("+", "-") and ln[:3] not in ("+++", "---"):
+            changed.append(ln[1:])
+    return len(changed), (count_tokens("\n".join(changed)) if changed else 0)
 
 
 def _env_int(name: str, default: int) -> int:
@@ -823,7 +856,8 @@ def _env_int(name: str, default: int) -> int:
 def _edit_replacements(tool_input: Dict[str, Any]) -> List[str]:
     """Collects the replacement text of Edit-like payloads (Edit/MultiEdit/
     apply_edits/apply_patch-normalized shapes)."""
-    keys = ("new_string", "new_text", "replacement", "new_content", "content", "Content")
+    # `Replacement` is Antigravity's edit_file key; without it its edits were never metered.
+    keys = ("new_string", "new_text", "replacement", "new_content", "content", "Content", "Replacement")
     reps: List[str] = []
 
     def _take(obj: Dict[str, Any]) -> None:
@@ -842,6 +876,27 @@ def _edit_replacements(tool_input: Dict[str, Any]) -> List[str]:
     return reps
 
 
+def _edit_originals(tool_input: Dict[str, Any]) -> List[str]:
+    """Collects the old text of Edit-like payloads, in `_edit_replacements` order."""
+    keys = ("old_string", "old_text", "target", "Target", "original", "OldString")
+    olds: List[str] = []
+
+    def _take(obj: Dict[str, Any]) -> None:
+        for key in keys:
+            val = obj.get(key)
+            if isinstance(val, str) and val:
+                olds.append(val)
+                return
+
+    _take(tool_input)
+    items = tool_input.get("edits")
+    if isinstance(items, list):
+        for item in items:
+            if isinstance(item, dict):
+                _take(item)
+    return olds
+
+
 def guard_edit_rewrite(
     file_path: str,
     tool_input: Dict[str, Any],
@@ -850,8 +905,10 @@ def guard_edit_rewrite(
     transcript_path: str = "",
 ) -> Dict[str, Any]:
     """Edit-path twin of guard_write: an Edit that re-emits most of an existing
-    file costs the same output tokens as a wholesale Write, so it earns the same
-    ask. Only asks; never denies. Kill switch: TOKENSAFE_EDIT_REWRITE_GUARD=0."""
+    file cost the same output tokens as a wholesale Write — before this hook
+    ran. Under the default TOKENSAFE_OUTPUT_GUARD=measure it is allowed and the
+    re-emitted mass is metered as overspend; `enforce` asks instead.
+    Kill switch: TOKENSAFE_EDIT_REWRITE_GUARD=0."""
     result = {"decision": "allow", "reason": "", "saved_tokens": 0}
     if os.environ.get("TOKENSAFE_EDIT_REWRITE_GUARD", "1").strip().lower() in ("0", "false", "no"):
         return result
@@ -876,34 +933,52 @@ def guard_edit_rewrite(
     if ratio < float(os.environ.get("TOKENSAFE_EDIT_REWRITE_RATIO", "0.6")):
         return result
 
+    mode = output_guard_mode()
+    if mode == "off":
+        return result
+    # What hunks carrying only the changed lines would have cost to emit. The
+    # old text is not always in the payload; then the overspend is unknown.
+    overspend_tokens: Optional[int] = None
+    originals = _edit_originals(tool_input)
+    if len(originals) == len(replacements):
+        surgical_edit_tokens = sum(
+            _changed_lines_tokens(old, new)[1] for old, new in zip(originals, replacements)
+        )
+        overspend_tokens = max(0, replacement_tokens - surgical_edit_tokens)
     tracker = _get_tracker()
-    if tracker:
-        try:
-            tracker.record_event(
-                session_id=session_id or f"hook_{agent}",
-                event_type="OUTPUT_GUARD",
-                original_tokens=replacement_tokens,
-                optimized_tokens=max(1, replacement_tokens // 4),
-                details={
-                    "agent": agent,
-                    "target_file": os.path.basename(file_path),
-                    "existing_lines": len(existing_lines),
-                    "ratio": round(ratio, 2),
-                    "decision": "ask_edit_rewrite",
-                    "model": resolve_event_model(transcript_path, session_id),
-                },
-            )
-        except Exception:
-            pass
-    return {
-        "decision": "ask",
-        "reason": (
-            f"TokenSafe Output Guard: this Edit re-emits ~{ratio:.0%} of '{os.path.basename(file_path)}' "
-            f"({replacement_tokens} vs {file_tokens} tokens). Prefer apply_edits with narrow hunks "
-            f"(target + replacement); use a true rewrite only when the file really changes wholesale."
-        ),
-        "saved_tokens": max(0, replacement_tokens - max(1, replacement_tokens // 4)),
-    }
+
+    def _emit(decision: str, reason: str) -> Dict[str, Any]:
+        if tracker:
+            try:
+                tracker.record_event(
+                    session_id=session_id or f"hook_{agent}",
+                    event_type="OUTPUT_GUARD",
+                    # Generated before this hook ran: saved 0, the cost is in `details`.
+                    original_tokens=replacement_tokens,
+                    optimized_tokens=replacement_tokens,
+                    details={
+                        "agent": agent,
+                        "target_file": os.path.basename(file_path),
+                        "existing_lines": len(existing_lines),
+                        "ratio": round(ratio, 2),
+                        "overspend_tokens": overspend_tokens,
+                        "decision": "ask_edit_rewrite" if decision == "ask" else decision,
+                        "mode": mode,
+                        "model": resolve_event_model(transcript_path, session_id),
+                    },
+                )
+            except Exception:
+                pass
+        return {"decision": decision, "reason": reason, "saved_tokens": 0}
+
+    if mode != "enforce":
+        return _emit("allow", "")
+    return _emit(
+        "ask",
+        f"TokenSafe Output Guard: this Edit re-emits ~{ratio:.0%} of '{os.path.basename(file_path)}' "
+        f"({replacement_tokens} vs {file_tokens} tokens). Prefer apply_edits with narrow hunks "
+        f"(target + replacement); use a true rewrite only when the file really changes wholesale.",
+    )
 
 
 def guard_batch_payload(

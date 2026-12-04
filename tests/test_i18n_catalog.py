@@ -383,6 +383,59 @@ class TestCoverageAndSurfaces(CatalogRepoMixin, unittest.TestCase):
         self.assertEqual(restored["content"][0]["text"], BASE_TS)
 
 
+    def test_ranged_read_of_a_catalog_returns_raw_lines_not_the_digest(self):
+        from tokensafe.mcp_server import handle_tool_call
+        path = self.write("ru", "landing.ts", BASE_TS)
+        result = handle_tool_call("smart_read_file", {"path": path, "start_line": 1, "end_line": 5})
+        text = result["content"][0]["text"]
+        self.assertIn("TOCP Raw Slice: lines 1-", text)
+        self.assertNotIn("Catalog Digest", text)
+
+    def test_digest_advises_the_real_show_syntax(self):
+        from tokensafe.mcp_server import handle_tool_call
+        path = self.write("ru", "landing.ts", BASE_TS)
+        text = handle_tool_call("smart_read_file", {"path": path})["content"][0]["text"]
+        self.assertIn("show --locale <locale> --keys", text)
+        self.assertNotIn("show <locale> <path>", text)
+
+    def test_mcp_dict_action_advertises_root_in_its_schema(self):
+        from tokensafe.mcp_server import TOOLS
+        tool = next(t for t in TOOLS if t["name"] == "run_helper")
+        self.assertIn("root", tool["inputSchema"]["properties"])
+        self.assertIn("cwd", tool["inputSchema"]["properties"])
+
+    def test_mcp_dict_action_accepts_root(self):
+        from tokensafe.mcp_server import handle_tool_call
+        self.write("en", "landing.ts", BASE_TS)
+        self.write("ru", "landing.ts", BASE_TS)
+        result = handle_tool_call(
+            "run_helper",
+            {"action": "dict", "command": "lint --locale ru --json", "root": os.path.join(self._tmp, "proj")},
+        )
+        self.assertNotIn("isError", result, result)
+
+    def test_mcp_dict_without_a_named_root_retries_the_live_turn_repo(self):
+        from unittest.mock import patch
+        from tokensafe import mcp_server
+        from tokensafe.mcp_server import handle_tool_call
+        self.write("en", "landing.ts", BASE_TS)
+        self.write("ru", "landing.ts", BASE_TS)
+        live = os.path.join(self._tmp, "proj")
+        with patch.object(mcp_server, "_recent_hook_workspace", return_value=live):
+            result = handle_tool_call("run_helper", {"action": "dict", "command": "coverage"})
+        self.assertNotIn("isError", result, result)
+
+    def test_mcp_dict_error_does_not_point_at_a_raw_read(self):
+        from tokensafe.mcp_server import handle_tool_call
+        result = handle_tool_call(
+            "run_helper", {"action": "dict", "command": "coverage", "cwd": os.path.join(self._tmp, "empty")}
+        )
+        text = result["content"][0]["text"]
+        self.assertIn("no message catalog", text)
+        self.assertIn("root='<project>'", text)
+        self.assertNotIn("read_file", text)
+
+
 class TestProxyCatalogFold(CatalogRepoMixin, unittest.TestCase):
     """The proxy reaches native host reads, so the fold is age-blind."""
 

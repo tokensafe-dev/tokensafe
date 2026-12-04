@@ -1,4 +1,6 @@
 import os
+import shutil
+import subprocess
 import tempfile
 import unittest
 from tokensafe.guard import TokenSafeGuard, GuardResult
@@ -174,6 +176,45 @@ class TestTokenSafeGuard(unittest.TestCase):
 
             res_ignored = TokenSafeGuard.inspect_command("git add .", cwd=tmpdir)
             self.assertFalse(res_ignored.blocked)
+
+    def test_blanket_add_follows_cd_into_the_repo_not_the_shell_cwd(self):
+        # 2026-12-04: `cd site && git add -A` was blocked over the engine
+        # repo's gitignored .env two folders away — the guard's cwd was a
+        # folder of repos and the walk entered every neighbour.
+        if shutil.which("git") is None:
+            self.skipTest("git not available")
+        with tempfile.TemporaryDirectory() as workspace:
+            site = os.path.join(workspace, "site")
+            engine = os.path.join(workspace, "engine")
+            for repo in (site, engine):
+                os.makedirs(repo)
+                subprocess.run(["git", "init", "-q"], cwd=repo, check=True, capture_output=True)
+            with open(os.path.join(engine, ".env"), "w") as f:
+                f.write("K=V\n")
+            with open(os.path.join(engine, ".gitignore"), "w") as f:
+                f.write(".env\n")
+
+            self.assertFalse(TokenSafeGuard.inspect_command("cd site && git add -A", cwd=workspace).blocked)
+            self.assertFalse(TokenSafeGuard.inspect_command("git -C site add -A", cwd=workspace).blocked)
+            # The workspace itself is not a repository: its nested repos are not judged.
+            self.assertFalse(TokenSafeGuard.inspect_command("git add -A", cwd=workspace).blocked)
+
+            # A real risk in the repo the command runs in is still stopped,
+            # and the reason names that repository.
+            with open(os.path.join(site, ".env"), "w") as f:
+                f.write("K=V\n")
+            res = TokenSafeGuard.inspect_command("cd site && git add -A", cwd=workspace)
+            self.assertTrue(res.blocked)
+            self.assertEqual(res.check_name, "GIT_SECRET_STAGING")
+            self.assertIn(f"working tree of '{os.path.realpath(site)}'", res.reason)
+
+    def test_stage_cwds_follow_plain_cd_and_pushd(self):
+        base = "/work"
+        stages = ["cd site", "git add -A", "cd ../api", "git status", "pushd /tmp/x", "git log", "cd -", "git diff", "cd", "git fetch"]
+        self.assertEqual(
+            TokenSafeGuard._stage_cwds(stages, base),
+            ["/work/site"] * 2 + ["/work/api"] * 2 + ["/tmp/x"] * 4 + [os.path.expanduser("~")] * 2,
+        )
 
     def test_partial_commit_and_stash_blocked(self):
         # Partial commit pathspecs (git commit <path>, --only, --include)

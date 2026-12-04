@@ -74,14 +74,16 @@ class ReadSliceDedupeTest(unittest.TestCase):
         self.assertIn("line_0001", full)
         self.assertNotIn("already delivered", full)
 
-    def test_fourth_slice_adds_a_symbol_hint(self):
+    def test_the_fourth_slice_carries_no_symbol_hint(self):
+        # The "consider symbol=... or targets=[...]" line fired 39 times in the
+        # 2026-12-04 transcripts and converted nothing (v5.8.0 removed it).
         self._read(1, 10)
         self._read(11, 20)
         self._read(21, 30)
         fourth = self._read(31, 40)
-        self.assertIn("4 line slices", fourth)
-        self.assertIn("symbol=", fourth)
-        self.assertIn("targets=[...]", fourth)
+        self.assertNotIn("consider symbol=", fourth)
+        self.assertNotIn("targets=[...]", fourth)
+        self.assertIn("line_0031 = 31", fourth)
 
 class HostReadExactRepeatDedupeTest(unittest.TestCase):
     def setUp(self):

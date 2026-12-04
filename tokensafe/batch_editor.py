@@ -358,70 +358,233 @@ def _count_lines(text: str) -> int:
     return text.count("\n") + (0 if text.endswith("\n") else 1)
 
 
-def _find_closest_line_hint(target: str, content: str, max_lines_preview: int = 7) -> str:
-    """Suggest the closest block when an exact target misses.
+def _ws_normalized(lines: List[str]) -> List[str]:
+    """Whitespace-insensitive view of a block: runs of whitespace collapsed to
+    one space, ends stripped, blank lines dropped."""
+    return [" ".join(part.split()) for part in lines if part.strip()]
 
-    A single-line hint cannot describe a drifted multi-line edit, so the matcher
-    slides a window of the target's length (plus/minus one line) across the file
-    and scores whole blocks with difflib. This is advisory only: the caller must
-    retry with the named range; nothing is applied automatically.
+
+def _ws_equivalent_spans(region_text: str, target: str) -> List[Tuple[int, int]]:
+    """Every block of `region_text` equal to `target` modulo whitespace, as
+    0-based half-open line ranges."""
+    wanted = _ws_normalized(target.split("\n"))
+    anchors = [(idx, " ".join(part.split())) for idx, part in enumerate(region_text.split("\n")) if part.strip()]
+    size = len(wanted)
+    if not size:
+        return []
+    return [
+        (anchors[offset][0], anchors[offset + size - 1][0] + 1)
+        for offset in range(len(anchors) - size + 1)
+        if all(anchors[offset + k][1] == wanted[k] for k in range(size))
+    ]
+
+
+def _locate_whitespace_equivalent(
+    region_text: str, target: str, base: int = 0
+) -> Tuple[Optional[Tuple[int, int]], str]:
+    """Finds the block of `region_text` equal to `target` modulo whitespace.
+
+    Trailing space, indentation, inner spacing and blank lines are ignored, so
+    a target that lost a blank line still finds its block. Returns
+    ``((start, end), "")`` for exactly one match (0-based, half-open line range
+    of `region_text`), ``(None, "")`` for none and ``(None, reason)`` when
+    several blocks match. `base` is the line offset of `region_text` inside
+    the file, for messages.
     """
-    target_lines = [line.rstrip() for line in target.split("\n")]
-    if not target_lines:
+    spans = _ws_equivalent_spans(region_text, target)
+    if not spans:
+        return None, ""
+    if len(spans) == 1:
+        return spans[0], ""
+    near = ", ".join(str(base + a + 1) for a, _b in spans[:5])
+    return None, f"in {len(spans)} places (near lines {near}): add start_line/end_line to pick one"
+
+
+def _replace_line_span(
+    content: str, lines: List[str], start_idx: int, end_idx: int, replacement: str, newline: str
+) -> str:
+    """Replaces whole lines ``[start_idx, end_idx)`` (0-based), EOL-preserving."""
+    start_char = sum(len(part) + 1 for part in lines[:start_idx])
+    end_char = start_char + sum(len(part) + 1 for part in lines[start_idx:end_idx])
+    if end_idx >= len(lines):
+        end_char -= 1  # the final physical line has no trailing newline
+    tail = ""
+    if replacement and not replacement.endswith(("\n", "\r")) and end_idx < len(lines):
+        # Text-like semantics: the block's own line break stays after it, so a
+        # replacement written without one still lands on its own line.
+        tail = newline
+    return content[:start_char] + _normalize_eol(replacement, newline) + tail + content[end_char:]
+
+
+def _diff_label(ln: str) -> str:
+    """One unified-diff line for a diagnosis: capped, blank lines spelled out."""
+    if len(ln) > 200:
+        return ln[:200] + "…"
+    return ln[0] + "<blank line>" if not ln[1:].strip() else ln
+
+
+# Consecutive matched lines may drift this far apart (inserted or deleted lines)
+# and still belong to one block.
+_LOCATE_DRIFT = 25
+
+
+def _locate_closest_block(target_lines: List[str], file_lines: List[str]) -> Optional[Dict[str, Any]]:
+    """Finds the file block a missed target was meant for, by line alignment.
+
+    Stripped lines are aligned with difflib and the block is anchored on the
+    lines that do match: a blank line the target lost shifts only the lines
+    after it, so the start comes from the first match and the end from the
+    last. ``confident`` is False when under half of the target lined up, i.e.
+    the block is only a guess. Returns 0-based, half-open ``[start, end)``.
+    """
+    matcher = difflib.SequenceMatcher(
+        None, [part.strip() for part in file_lines], [part.strip() for part in target_lines], autojunk=False
+    )
+    blocks = [block for block in matcher.get_matching_blocks() if block.size]
+    if not blocks:
+        return None
+    clusters: List[List[Any]] = [[]]
+    for block in blocks:
+        previous = clusters[-1]
+        if previous and abs((block.a - block.b) - (previous[-1].a - previous[-1].b)) > _LOCATE_DRIFT:
+            clusters.append([block])
+        else:
+            previous.append(block)
+    cluster = max(clusters, key=lambda items: sum(item.size for item in items))
+    matched = sum(item.size for item in cluster)
+    first, last = cluster[0], cluster[-1]
+    start = max(0, first.a - first.b)
+    end = min(len(file_lines), last.a + last.size + len(target_lines) - (last.b + last.size))
+    if end <= start:
+        return None
+    # A range hunk replaces whatever sits on those lines, so it is offered only
+    # when at least two substantive lines lined up: braces and blank lines
+    # match all over a file and prove nothing.
+    meaningful = sum(
+        1 for item in cluster for index in range(item.a, item.a + item.size)
+        if len(file_lines[index].strip()) >= 4
+    )
+    confident = meaningful >= 2 and matched * 2 >= len(target_lines)
+    return {"start": start, "end": end, "matched": matched, "confident": confident}
+
+
+def _locate_similar_block(target_lines: List[str], file_lines: List[str]) -> Optional[Dict[str, Any]]:
+    """Fallback for a target no line of which matches: the window of the target's
+    length (plus/minus one line) whose lines are on average most similar.
+
+    Scored line by line: one long string runs into difflib's autojunk, which
+    declared the common characters of a block junk and found nothing.
+    """
+    first = target_lines[0].strip()
+    if not first:
+        return None
+    span = len(target_lines)
+    matcher = difflib.SequenceMatcher(None)
+    candidates = []
+    for idx, line in enumerate(file_lines):
+        matcher.set_seq2(first)
+        matcher.set_seq1(line.strip())
+        if matcher.ratio() < 0.45:
+            continue
+        for size in (span, max(1, span - 1), span + 1):
+            if idx + size > len(file_lines):
+                continue
+            total = 0.0
+            for want, have in zip(target_lines, file_lines[idx:idx + size]):
+                matcher.set_seq2(want.strip())
+                matcher.set_seq1(have.strip())
+                total += matcher.ratio()
+            candidates.append((total / max(len(target_lines), size), idx, size))
+        if len(candidates) > 900:
+            break
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: (item[0], -item[1]), reverse=True)
+    ratio, idx, size = candidates[0]
+    if ratio < 0.55:
+        return None
+    rival = next(
+        (item for item in candidates[1:] if item[0] >= ratio - 0.03 and abs(item[1] - idx) >= size),
+        None,
+    )
+    # A near-identical, unopposed window is as good as a lined-up one.
+    confident = ratio >= 0.8 and rival is None
+    return {
+        "start": idx,
+        "end": idx + size,
+        "matched": round(ratio * len(target_lines)) if confident else 0,
+        "confident": confident,
+        "rival": (rival[1] + 1) if rival else 0,
+    }
+
+
+def _find_closest_line_hint(target: str, content: str) -> str:
+    """Diagnoses a missed target against the closest block in the file.
+
+    Advisory only: nothing is applied automatically. The block itself is not
+    echoed (the caller has its own version and it can run to thousands of
+    chars): only the lines that differ are, plus the exits that finish the
+    edit in one retry.
+    """
+    target_lines = [line.rstrip() for line in target.rstrip("\n").split("\n")]
+    if not target_lines or not target.strip():
         return "Target string is empty."
     file_lines = content.split("\n")
     if not file_lines:
         return "Target string not found anywhere in file."
 
-    target_block = "\n".join(target_lines)
-    span = len(target_lines)
-    first = target_lines[0].strip()
-    candidates = []
-    for idx, line in enumerate(file_lines):
-        if first:
-            first_ratio = difflib.SequenceMatcher(None, first, line.strip()).ratio()
-            if first_ratio < 0.45:
-                continue
-        for size in (span, max(1, span - 1), span + 1):
-            if idx + size > len(file_lines):
-                continue
-            block = "\n".join(part.rstrip() for part in file_lines[idx:idx + size])
-            ratio = difflib.SequenceMatcher(None, target_block, block).ratio()
-            candidates.append((ratio, idx, size))
-        if len(candidates) > 900:
-            break
-
-    if not candidates:
+    located = _locate_closest_block(target_lines, file_lines) or _locate_similar_block(target_lines, file_lines)
+    if not located:
         return "Target string not found anywhere in file."
-    candidates.sort(key=lambda item: (item[0], -item[1]), reverse=True)
-    best_ratio, best_idx, best_size = candidates[0]
-    if best_ratio < 0.55:
-        return "Target string not found anywhere in file."
+    start = located["start"] + 1
+    end = located["end"]
+    block_lines = [part.rstrip() for part in file_lines[located["start"]:located["end"]]]
+    same_modulo_ws = _ws_normalized(target_lines) == _ws_normalized(block_lines)
+    kind = "whitespace_only" if same_modulo_ws else "content_differs"
+    diff = [
+        _diff_label(ln)
+        for ln in difflib.unified_diff(target_lines, block_lines, lineterm="", n=1)
+        if ln[:1] in ("+", "-") and ln[:3] not in ("+++", "---")
+    ]
 
-    start = best_idx + 1
-    end = best_idx + best_size
-    rival = next(
-        (
-            item for item in candidates[1:]
-            if item[0] >= best_ratio - 0.03 and abs(item[1] - best_idx) >= best_size
-        ),
-        None,
-    )
     ambiguity = ""
-    if rival and best_ratio < 0.97:
-        ambiguity = f" (a second candidate is at line {rival[1] + 1}, similarity {rival[0]:.0%})"
+    if same_modulo_ws:
+        spans = _ws_equivalent_spans(content, target)
+        if len(spans) > 1:
+            ambiguity = f" (a second candidate is at line {spans[1][0] + 1})"
+    elif located.get("rival"):
+        ambiguity = f" (a second candidate is at line {located['rival']})"
 
-    preview_start = max(0, best_idx - 1)
-    preview_end = min(len(file_lines), best_idx + best_size + 1)
-    preview = []
-    for index in range(preview_start, preview_end):
-        marker = ">> " if best_idx <= index < best_idx + best_size else "   "
-        preview.append(f"{marker}L{index + 1}: {file_lines[index]}")
-    return (
-        f"Closest block at lines {start}-{end} (similarity {best_ratio:.0%}){ambiguity}:\n"
-        + "\n".join(preview)
-        + f"\nRetry with start_line={start}, end_line={end}."
+    # The range hunk is offered only for a block that is certainly the one
+    # meant: it replaces whatever sits on those lines.
+    exits = []
+    if located["confident"] and not ambiguity:
+        exits.append(
+            f"the same hunk without 'target', start_line={start}, end_line={end} — replaces exactly those lines"
+        )
+    if same_modulo_ws:
+        scoped = " and start_line/end_line naming one of them" if ambiguity else ""
+        exits.append(f"the same hunk with match_whitespace: true{scoped} (only whitespace differs)")
+    exits.append("correct 'target' from the diff below")
+
+    if located["confident"]:
+        coverage = ""
+    elif located["matched"]:
+        coverage = f"; only {located['matched']} of {len(target_lines)} target lines match"
+    else:
+        coverage = "; no target line matches exactly"
+    hint = (
+        f"closest block is lines {start}-{end}{ambiguity} ({kind}, {len(diff)} line(s) differ{coverage}). Next: "
+        + "; ".join(f"({i}) {text}" for i, text in enumerate(exits, 1))
+        + "."
     )
+    if diff:
+        more = len(diff) - 20
+        hint += (
+            "\nDiff (target -> file):\n" + "\n".join(diff[:20])
+            + (f"\n... {more} more differing line(s)" if more > 0 else "")
+        )
+    return hint
 
 
 def _dominant_newline(text: str) -> str:
@@ -429,6 +592,17 @@ def _dominant_newline(text: str) -> str:
     crlf = text.count("\r\n")
     lf = text.count("\n") - crlf
     return "\r\n" if crlf > lf else "\n"
+
+
+def _create_overwrite_guard_enabled() -> bool:
+    """The create+overwrite guard follows the Output Guard policy (v5.8.0): it
+    fails a rewrite only under TOKENSAFE_OUTPUT_GUARD=enforce, because the
+    payload was generated before the check runs. TOKENSAFE_CREATE_OVERWRITE_GUARD=0
+    stays as the direct kill switch."""
+    if (os.environ.get("TOKENSAFE_CREATE_OVERWRITE_GUARD") or "1").strip().lower() in ("0", "false", "no"):
+        return False
+    from tokensafe.adapter_core import output_guard_mode
+    return output_guard_mode() == "enforce"
 
 
 def _normalize_eol(text: str, newline: str) -> str:
@@ -451,7 +625,8 @@ def _apply_hunk_to_text(
     replacement: str,
     start_line: Optional[int] = None,
     end_line: Optional[int] = None,
-    replace_all: bool = False
+    replace_all: bool = False,
+    match_whitespace: bool = False,
 ) -> Tuple[Optional[str], Optional[str], Optional[Dict[str, int]]]:
     """Applies a single hunk to text in-memory, preserving the region's line endings.
 
@@ -463,8 +638,16 @@ def _apply_hunk_to_text(
     ``start_line``/``end_line`` an agent took from a read result address the same
     bytes here even when the file contains ``\\x0c``/``\\x85``/U+2028.
     """
-    if not target:
-        return None, "Target string cannot be empty.", None
+    # A target-less hunk replaces exactly start_line..end_line: nothing is
+    # matched, so it cannot miss (an empty replacement deletes the lines; one
+    # that does not end in a newline keeps the line break after the block).
+    # `match_whitespace` is the caller's explicit
+    # opt-in to apply at the block that differs from `target` in whitespace only.
+    if not target and (start_line is None or end_line is None):
+        return None, (
+            "Target string cannot be empty. A hunk without 'target' replaces exactly "+
+            "start_line..end_line, so both bounds are required."
+        ), None
 
     if start_line is not None and start_line < 1:
         return None, f"start_line must be a positive integer (got {start_line}).", None
@@ -500,8 +683,16 @@ def _apply_hunk_to_text(
         end_char = start_char + sum(len(part) + 1 for part in lines[s_idx:e_idx])
         if e_idx >= len(lines):
             end_char -= 1  # the final physical line has no trailing newline
+        if not target:
+            return _replace_line_span(content, lines, s_idx, e_idx, replacement, _dominant_newline(content)), None, None
         sub_text = content[start_char:end_char]
         match_target, nl = _prepare_match(sub_text)
+        if match_whitespace and match_target not in sub_text:
+            located, ambiguity = _locate_whitespace_equivalent(sub_text, target, base=s_idx)
+            if ambiguity:
+                return None, f"Target matches modulo whitespace {ambiguity}", None
+            if located is not None:
+                return _replace_line_span(content, lines, s_idx + located[0], s_idx + located[1], replacement, nl), None, None
         if match_target not in sub_text:
             # start_line/end_line disambiguate *where* a snippet lives; they are not a
             # hard constraint on its span. A window one line short of a multi-line
@@ -553,6 +744,12 @@ def _apply_hunk_to_text(
         return content[:start_char] + new_sub + content[end_char:], None, None
 
     match_target, nl = _prepare_match(content)
+    if match_whitespace and match_target not in content:
+        located, ambiguity = _locate_whitespace_equivalent(content, target)
+        if ambiguity:
+            return None, f"Target matches modulo whitespace {ambiguity}", None
+        if located is not None:
+            return _replace_line_span(content, lines, located[0], located[1], replacement, nl), None, None
     if match_target not in content:
         hint = _find_closest_line_hint(target, content)
         return None, f"Target not found: {hint}", None
@@ -1095,6 +1292,7 @@ def _execute_batch_edits_impl(
     prepared_files: Dict[str, Dict[str, Any]] = {}
     failed_files: List[Dict[str, Any]] = []
     warnings: List[Dict[str, str]] = []
+    wide_rewrite_count = 0
     total_payload_chars = 0
 
     for item in edits:
@@ -1193,7 +1391,7 @@ def _execute_batch_edits_impl(
                 failed_files.append({"path": rel_path, "error": f"File '{rel_path}' already exists. Set 'overwrite: true' to overwrite."})
                 continue
 
-            if os.path.exists(abs_path) and overwrite and os.environ.get("TOKENSAFE_CREATE_OVERWRITE_GUARD", "1").strip().lower() not in ("0", "false", "no"):
+            if os.path.exists(abs_path) and overwrite and _create_overwrite_guard_enabled():
                 try:
                     with open(abs_path, "rb") as bf:
                         existing_text = bf.read().decode("utf-8")
@@ -1339,9 +1537,12 @@ def _execute_batch_edits_impl(
             start_line = hunk.get("start_line")
             end_line = hunk.get("end_line")
             replace_all = bool(hunk.get("replace_all"))
+            match_whitespace = bool(hunk.get("match_whitespace"))
 
-            if target is None or replacement is None:
-                failed_files.append({"path": rel_path, "error": f"Hunk #{hunk_idx+1} missing 'target' or 'replacement'."})
+            # A target-less hunk replaces exactly start_line..end_line: the cheapest
+            # edit (no old text to emit) and the exit a mismatch diagnosis names.
+            if replacement is None or (target is None and (start_line is None or end_line is None)):
+                failed_files.append({"path": rel_path, "error": f"Hunk #{hunk_idx+1} needs 'replacement' and either 'target' or both 'start_line' and 'end_line'."})
                 file_failed = True
                 break
 
@@ -1381,11 +1582,12 @@ def _execute_batch_edits_impl(
 
             new_text, err, relocation = _apply_hunk_to_text(
                 current_text,
-                target=str(target),
+                target=str(target) if target is not None else "",
                 replacement=str(replacement),
                 start_line=s_val,
                 end_line=e_val,
-                replace_all=replace_all
+                replace_all=replace_all,
+                match_whitespace=match_whitespace,
             )
 
             if err is not None:
@@ -1400,7 +1602,7 @@ def _execute_batch_edits_impl(
             # The hunk -> lines map: where each hunk actually landed and how
             # far it moved the rest of the file. A plain (unranged) hunk still
             # reports its line: the target's position in the current text.
-            span = max(1, _count_lines(str(target)))
+            span = (e_val - s_val + 1) if target is None else max(1, _count_lines(str(target)))
             effective_start = None
             if s_val is not None:
                 effective_start = int(relocation["actual_line"]) if relocation else s_val - shift
@@ -1431,14 +1633,11 @@ def _execute_batch_edits_impl(
 
         if not file_failed:
             replacement_chars = sum(len(str(h.get("replacement") or "")) for h in hunks if isinstance(h, dict))
-            if original_lines >= 40 and replacement_chars and replacement_chars / max(1, original_chars) >= 0.6:
-                warnings.append({
-                    "path": rel_path,
-                    "message": (
-                        f"replacement re-emits ~{replacement_chars / original_chars:.0%} of a "
-                        f"{original_lines}-line file; hunks this wide cost like a rewrite."
-                    ),
-                })
+            if original_lines >= 40 and replacement_chars / max(1, original_chars) >= 0.6:
+                # Metered, never warned (v5.8.0): the payload was generated before
+                # this ran, so a warning saves nothing — and it used to push wide
+                # hunks away right after the write guard denied the rewrite.
+                wide_rewrite_count += 1
             prepared_files[abs_path] = {
                 "rel_path": rel_path,
                 "new_content": current_text,
@@ -1626,6 +1825,7 @@ def _execute_batch_edits_impl(
         "failed_count": len(failed_files),
         "failed_files": failed_files,
         "warnings": warnings,
+        "wide_rewrites": wide_rewrite_count,
         "dry_run": dry_run,
         "rolled_back": rolled_back,
     }

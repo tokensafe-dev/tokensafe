@@ -47,8 +47,10 @@ EVENT_NAMES = {
     "GRAPH_SKELETON": "Graph-Guided Slicer (Call-Graph)",
     "GRAPH_TOPOLOGY": "Architecture Graph (God Nodes)",
     "COMMAND_FILTER": "Command Sanitizer (CLI)",
-    "OUTPUT_GUARD": "Output Token Guard (write_file)",
+    "OUTPUT_GUARD": "Output Guard (full-file writes metered)",
     "LOOP_GUARD": "Anti-Stuck Loop Guard",
+    "ANTI_STUCK": "Repeated identical failure (metered)",
+    "APPLY_EDIT_MISS": "apply_edits target misses (metered)",
     "HISTORY_FOLD": "Multi-turn History Fold",
     "COMMAND_OUTPUT": "Terminal Log Sanitizer",
     "TOOL_OUTPUT_COMPACT": "PostToolUse Stdout Compact",
@@ -200,7 +202,7 @@ class Dashboard:
         if og.get("count") or tl.get("count") or tp.get("count"):
             out.append(f"{BOLD}── Egress Economy (output ≈4× input price) ──────────────────────────{RESET}")
             if og.get("count"):
-                out.append(f"  • {BOLD}{'Full-file writes steered to Edit':<34}{RESET} : {GREEN}{og['saved']:,} output tokens{RESET} ({og['count']} events)")
+                out.append(f"  • {BOLD}{'Output re-emitted by rewrites':<34}{RESET} : {YELLOW}{int(summary.get('output_overspend_tokens') or 0):,} output tokens{RESET} over a surgical edit ({og['count']} metered writes)")
             if tl.get("count"):
                 out.append(f"  • {BOLD}{'Aged tool results folded (proxy)':<34}{RESET} : {GREEN}{tl['saved']:,} input tokens{RESET} ({tl['count']} events)")
             if tp.get("count"):

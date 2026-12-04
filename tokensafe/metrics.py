@@ -1029,6 +1029,21 @@ class MetricsTracker:
                 combined_breakdown[ev_type]["saved"] += r["saved"]
                 combined_breakdown[ev_type]["estimated_saved"] += r["estimated_saved"]
 
+            # 4. Output Guard meter (v5.8.0): output tokens a rewrite re-emitted
+            # where a surgical edit would have carried the change. A cost, never
+            # a saving; active events only, pruning drops the per-event detail.
+            cursor.execute("SELECT details FROM events WHERE event_type = 'OUTPUT_GUARD'")
+            overspend_tokens = 0
+            overspend_events = 0
+            for r in cursor.fetchall():
+                try:
+                    value = json.loads(r["details"] or "{}").get("overspend_tokens")
+                except (TypeError, ValueError):
+                    value = None
+                if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
+                    overspend_tokens += int(value)
+                    overspend_events += 1
+
         total_events = life_events + (ev_row["active_events"] if ev_row else 0)
         total_orig = life_orig + (ev_row["active_orig"] if ev_row else 0)
         total_opt = life_opt + (ev_row["active_opt"] if ev_row else 0)
@@ -1072,6 +1087,8 @@ class MetricsTracker:
             "total_saved_tokens_estimated": saved_estimated,
             "total_saved_tokens_legacy": saved_legacy,
             "total_saved_tokens_basis": savings_basis,
+            "output_overspend_tokens": overspend_tokens,
+            "output_overspend_events": overspend_events,
             "total_original_tokens_measured": orig_measured,
             "total_original_tokens_legacy": orig_legacy,
             "measured_reduction_pct": round(measured_reduction, 1),

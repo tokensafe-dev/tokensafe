@@ -30,7 +30,7 @@ Both labels appear in every surface that aggregates savings:
 | `DIR_LIST` | estimated | Verbose `ls -la`-style listing vs. the pruned tree (the verbose listing never ran) |
 | `CONTEXT_GOVERNOR` | measured | Unmanaged context mass vs. governor-trimmed mass actually submitted (tail-only in epoch mode; cascading in explicit-ceiling mode) |
 | `EPOCH_ROLLOVER` | measured | Context mass before vs. after atomic epoch consolidation at 80% of model window |
-| `OUTPUT_GUARD` | estimated | Write content the model would have committed wholesale vs. the steered Edit; the alternative is a counterfactual |
+| `OUTPUT_GUARD` | estimated | Meter of a full-file write or a wide Edit. `saved_tokens` is always 0: the content was generated before the hook ran. `details.overspend_tokens` (what a surgical edit would have left out) is summed into `output_overspend_tokens` |
 | `STALE_EDIT_ASK` | estimated | Re-read mass of a file changed on disk, `bytes/4` of the file (the re-read never ran) |
 | `GUARD_*`, `SECRET_GUARD` | estimated | Blocked commands/reads never run, so their "would-have-entered-context" mass is a heuristic, not metered I/O. `GUARD_JUNK_READ` uses `bytes/4` of the blocked file capped at 25k tokens (one host Read), else a 4,000-token floor; command guards use `max(50, len(cmd)/4)`. `details.estimate_basis` names which. |
 | `LOOP_GUARD` | estimated | Identical repeat call is paused; its duplicate output mass is a fixed 5,000-token estimate |

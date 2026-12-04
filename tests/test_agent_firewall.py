@@ -35,7 +35,9 @@ class TestAgentFirewall(unittest.TestCase):
         # Subsequent check -> HIT!
         hit2, content2, saved2 = AgentFirewall.check_cache(session, file_path, tracker=self.tracker)
         self.assertTrue(hit2)
-        self.assertIn("Subagent Firewall: Reused session read", content2)
+        # v5.8.0: re-delivered content is not labelled as a subagent-only event.
+        self.assertIn("[TokenSafe: Reused session read", content2)
+        self.assertNotIn("Subagent Firewall", content2)
         self.assertIn("return 42", content2)
 
     def test_mtime_only_change_still_hits(self):
@@ -114,6 +116,20 @@ class TestAgentFirewall(unittest.TestCase):
         hit_recreated, out, _ = AgentFirewall.check_cache(session, file_path, symbol="fn_a", tracker=self.tracker)
         self.assertTrue(hit_recreated)
         self.assertIn("return 1", out)
+
+class TestCacheHitHeader(unittest.TestCase):
+    def test_pointer_and_redelivered_prefixes_are_recognised(self):
+        from tokensafe.agent_firewall import AgentFirewall
+        for text in (
+            "// [TokenSafe Subagent Firewall: Pointer Hit for 'a.py' (unchanged)]",
+            "// [TokenSafe: Reused session read for 'a.py' (sha256:ab12)",
+            "// [TokenSafe: Persistent cache for 'a.py' (sha256:ab12)",
+            "// [TokenSafe: Cached read (same file, unchanged on disk) for 'a.py']",
+        ):
+            self.assertTrue(AgentFirewall.is_cache_hit_header(text), text)
+        for text in ("// [TOCP Raw Slice: lines 1-5 of a.py]\nx = 1", "", None):
+            self.assertFalse(AgentFirewall.is_cache_hit_header(text), text)
+
 
 if __name__ == "__main__":
     unittest.main()

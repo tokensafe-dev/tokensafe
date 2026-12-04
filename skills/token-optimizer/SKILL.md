@@ -34,7 +34,7 @@ folds multi-turn conversation history, guards against secret leaks, and standard
 
 4. **SURGICAL FILE EDITS (`apply_edits` / `edit_file`) & STREAM GUARD (`sed -i` BLOCKED)**:
    - Use `tokensafe:apply_edits(edits=[...], verify="npm test")` for >=2 hunks/files or edit + verify loops.
-   - On existing files with >= 40 lines, wholesale rewrites via `write_file` are blocked by **Output Guard**. Use `edit_file` or `apply_edits`.
+   - On existing files with >= 40 lines, prefer `edit_file`/`apply_edits` over a wholesale `write_file`: the **Output Guard** meters the re-emitted output and only blocks under `TOKENSAFE_OUTPUT_GUARD=enforce`.
    - NEVER run `sed -i`, `perl -i`, `awk -i` on source code or suppress errors (`2>/dev/null`).
 
 5. **SECRET LEAK PREVENTION (ZERO HARDCODED FALLBACKS)**:
@@ -50,7 +50,7 @@ folds multi-turn conversation history, guards against secret leaks, and standard
    - `action="metrics"`: cumulative savings analytics.
 
 7. **UTILITIES (`run_helper`)**:
-   - `action="expand"` (`hash`): restore full original text of a folded `#hash` block.
+   - `action="expand"` (`hash`): restore the original text of a folded `#hash` block; a large block comes back paged — follow the `offset` in its footer.
    - `action="web"` (`url`): fetch docs/pages as clean Markdown (L1/L2/L3 cached).
    - `action="deps"` (`package_name`, `lockfile_path`): point lockfile lookup in <50 tokens.
    - `action="sanitize"` (`command`, `cwd`): rewrite noisy shell/test commands.
@@ -67,7 +67,7 @@ folds multi-turn conversation history, guards against secret leaks, and standard
    - NEVER read a whole `messages/<locale>/*.ts` (or `locales/*.json`) catalog to review or edit translations: it is 100% payload, and one subagent per locale that each re-reads the English oracle is the single most expensive workflow we know.
    - Get only the suspect keys: `tokensafe dict lint --locale <l> --base en --json` (MCP: `run_helper(action="dict", command="lint --locale <l>")`). Reasons: `identical`, `missing`, `orphan`, `placeholder_mismatch`, `contains_english`, `glossary:<term>`, `length_ratio`, `duplicate`, `calque`.
    - Write back with `tokensafe dict apply --locale <l> --patch patch.json --dry-run`, then without `--dry-run`. Edits are byte-preserving: formatting, comments and key order stay untouched.
-   - `smart_read_file` on a catalog returns a digest on purpose; `tokensafe dict show --locale <l> --keys a.b,c.d` returns exact values, and `expand_ref` restores the raw file.
+   - `smart_read_file` on a catalog returns a digest on purpose; `tokensafe dict show --locale <l> --keys a.b,c.d` returns exact values, and `expand_ref` restores the raw file. Pass `root="<project>"` to `run_helper` when the server cwd is not the project.
 
 ---
 
@@ -93,7 +93,7 @@ Quick reference:
 - **Headroom first**: `tokensafe:session_context(action="budget", model=...)`; act only on `measurement: "measured"` — `estimated` is a cumulative floor and never justifies compaction.
 - **Fold history**: `tokensafe:session_context(action="compact", transcript_path=...)` returns the ledger JSON, a 3-line orientation digest and exact token counts. Use it between subtasks, and `action="prune"` for superseded reads.
 - Repeat reads of unchanged files return a pointer hit; a fresh subagent or a compacted context recovers with `force_full=true`.
-- Repeated identical tool calls trip a loop guard; a wholesale `write_file` over an existing ≥40-line file is intercepted — edit with `apply_edits` instead.
+- Repeated identical tool calls trip a loop guard; a wholesale `write_file` over an existing ≥40-line file is metered as re-emitted output — edit with `apply_edits` instead.
 
 ---
 
