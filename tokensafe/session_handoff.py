@@ -96,23 +96,31 @@ def _read_git_head(root: str) -> str:
     return ""
 
 
-def _resolve_root(cwd: str, transcript_path: str) -> str:
-    candidate = str(cwd or "").strip()
-    if not candidate and transcript_path:
-        try:
-            from tokensafe.transcript_recall import _transcript_cwd
-            candidate = _transcript_cwd(transcript_path)
-        except Exception:
-            candidate = ""
-    if not candidate:
+def _transcript_root(transcript_path: str) -> str:
+    if not transcript_path:
         return ""
-    real = os.path.realpath(os.path.abspath(candidate))
-    return real if os.path.isdir(real) else ""
+    try:
+        from tokensafe.transcript_recall import _transcript_cwd
+
+        return _transcript_cwd(transcript_path)
+    except Exception:
+        return ""
+
+
+def _resolve_root(cwd: str, transcript_path: str) -> str:
+    """The session transcript's own root wins over the hook argument."""
+    for candidate in (_transcript_root(transcript_path), str(cwd or "").strip()):
+        if not candidate:
+            continue
+        real = os.path.realpath(os.path.abspath(candidate))
+        if os.path.isdir(real):
+            return real
+    return ""
 
 
 def _collect_edited_files(records: Sequence[Dict[str, Any]], root: str) -> List[Dict[str, Any]]:
     try:
-        from tokensafe.history_compactor import _EDIT_TOOLS, _PATH_KEYS, _arg_value, _extract_step_tool_calls
+        from tokensafe.history_compactor import _EDIT_TOOLS, _extract_step_tool_calls, tool_edit_paths
     except Exception:
         return []
 
@@ -128,28 +136,59 @@ def _collect_edited_files(records: Sequence[Dict[str, Any]], root: str) -> List[
         for name, args in calls:
             if name not in _EDIT_TOOLS:
                 continue
-            raw_path = _arg_value(args, _PATH_KEYS)
-            if not raw_path:
-                continue
-            abs_path = raw_path if os.path.isabs(raw_path) else os.path.join(root_real, raw_path)
-            real_path = os.path.realpath(abs_path)
-            if real_path.startswith(root_real + os.sep):
-                rel_path = os.path.relpath(real_path, root_real)
-            else:
-                rel_path = raw_path
-            rel_path = _redact(rel_path)[:200]
-            mtime = 0.0
-            try:
-                mtime = os.path.getmtime(real_path)
-            except OSError:
-                mtime = 0.0
-            seen[rel_path] = {"path": rel_path, "mtime": mtime}
+            for raw_path in tool_edit_paths(args):
+                abs_path = raw_path if os.path.isabs(raw_path) else os.path.join(root_real, raw_path)
+                real_path = os.path.realpath(abs_path)
+                if not os.path.isfile(real_path):
+                    continue
+                if real_path.startswith(root_real + os.sep):
+                    rel_path = os.path.relpath(real_path, root_real)
+                else:
+                    rel_path = raw_path
+                rel_path = _redact(rel_path)[:200]
+                try:
+                    mtime = os.path.getmtime(real_path)
+                except OSError:
+                    continue
+                seen[rel_path] = {"path": rel_path, "mtime": mtime}
 
     items = list(seen.values())
     return items[-MAX_FILES_EDITED:]
 
 
+_META_NOISE_PREFIXES = ("created at:", "completed at:", "step_index", "[{")
+
+
+def _is_metadata_noise(text: str) -> bool:
+    """True for tool-result metadata blobs (Created At / Completed At headers)."""
+    head = str(text or "").lstrip()[:40].lower()
+    return head.startswith(_META_NOISE_PREFIXES)
+
+
+def _snippet_around(text: str, start: int, end: int, limit: int) -> str:
+    """Window around a regex hit, not the head of a multi-KB tool blob."""
+    window = 70
+    left = max(0, start - window)
+    right = min(len(text), end + window)
+    piece = " ".join(text[left:right].split())
+    if left > 0:
+        piece = "..." + piece
+    return _clip(piece, limit)
+
+
+def _memory_worthy(text: str) -> bool:
+    """A stored decision must read like a sentence, not metadata or code."""
+    clean = " ".join(str(text or "").split()).strip("... ")
+    if len(clean.split()) < 5:
+        return False
+    if _is_metadata_noise(clean) or clean[:1] in "{<[":
+        return False
+    return True
+
+
 def _extract_highlights(turns: Sequence[Any]) -> Tuple[List[Dict[str, str]], List[Dict[str, str]], List[Dict[str, str]]]:
+    from tokensafe.transcript_recall import _DECISION_RE, _ERROR_RE, _TODO_RE
+
     decisions: List[Dict[str, str]] = []
     todos: List[Dict[str, str]] = []
     resolved_errors: List[Dict[str, str]] = []
@@ -157,32 +196,44 @@ def _extract_highlights(turns: Sequence[Any]) -> Tuple[List[Dict[str, str]], Lis
     seen_text: set = set()
     last_non_error_idx = -1
     for idx, turn in enumerate(turns):
-        if not getattr(turn, "is_error", False) and (getattr(turn, "text", "") or getattr(turn, "tool_text", "")):
+        head = str(getattr(turn, "text", "") or "").strip()
+        if head and _is_metadata_noise(head):
+            continue
+        if not getattr(turn, "is_error", False) and (head or getattr(turn, "tool_text", "")):
             last_non_error_idx = idx
 
     for idx, turn in enumerate(turns):
         text = str(getattr(turn, "text", "") or "").strip()
         tool_text = str(getattr(turn, "tool_text", "") or "").strip()
         key = str(getattr(turn, "key", "") or "")
+        role = str(getattr(turn, "role", "") or "")
+        prose = bool(text) and not _is_metadata_noise(text)
 
-        if getattr(turn, "is_decision", False) and len(text) >= 20:
-            snippet = _clip(text, 140)
-            norm = snippet.lower()
-            if norm not in seen_text:
-                seen_text.add(norm)
-                decisions.append({"text": snippet, "id": key})
+        # Decisions and TODOs are only trusted from assistant prose: tool results
+        # and read file bodies match the same keywords (code says "chosen",
+        # "Exception", "TODO") without stating anything about the session.
+        if role == "assistant" and prose:
+            if getattr(turn, "is_decision", False) and len(text) >= 20:
+                hit = _DECISION_RE.search(text)
+                snippet = _snippet_around(text, hit.start(), hit.end(), 140) if hit else _clip(text, 140)
+                norm = snippet.lower()
+                if norm not in seen_text:
+                    seen_text.add(norm)
+                    decisions.append({"text": snippet, "id": key})
 
-        if getattr(turn, "is_todo", False) and len(text) >= 12:
-            snippet = _clip(text, 140)
-            norm = snippet.lower()
-            if norm not in seen_text:
-                seen_text.add(norm)
-                todos.append({"text": snippet, "id": key})
+            if getattr(turn, "is_todo", False) and len(text) >= 12:
+                hit = _TODO_RE.search(text)
+                snippet = _snippet_around(text, hit.start(), hit.end(), 140) if hit else _clip(text, 140)
+                norm = snippet.lower()
+                if norm not in seen_text:
+                    seen_text.add(norm)
+                    todos.append({"text": snippet, "id": key})
 
         if getattr(turn, "is_error", False) and idx < last_non_error_idx:
-            raw_err = text or tool_text
-            if raw_err:
-                snippet = _clip(raw_err, 120)
+            raw_err = text if prose else tool_text
+            if raw_err and not _is_metadata_noise(raw_err):
+                hit = _ERROR_RE.search(raw_err)
+                snippet = _snippet_around(raw_err, hit.start(), hit.end(), 120) if hit else _clip(raw_err, 120)
                 norm = snippet.lower()
                 if norm not in seen_text:
                     seen_text.add(norm)
@@ -279,18 +330,22 @@ def extract_and_save(
     _save(store_path, data)
 
     if decisions:
-        try:
-            mem = ProjectMemory(root)
-            file_list = [str(item.get("path") or "") for item in files_edited[:5] if item.get("path")]
-            for dec in decisions[:2]:
-                mem.remember(
-                    "decision",
-                    dec["text"],
-                    files=file_list,
-                    source="auto_stop",
-                )
-        except Exception:
-            pass
+        # Only sentence-like, non-metadata decisions reach project memory; the
+        # handoff itself still keeps the raw shortlist for the brief.
+        worthy = [item for item in decisions if _memory_worthy(item["text"])][:1]
+        if worthy:
+            try:
+                mem = ProjectMemory(root)
+                file_list = [str(item.get("path") or "") for item in files_edited[:5] if item.get("path")]
+                for dec in worthy:
+                    mem.remember(
+                        "decision",
+                        dec["text"],
+                        files=file_list,
+                        source="auto_stop",
+                    )
+            except Exception:
+                pass
 
     return handoff
 
