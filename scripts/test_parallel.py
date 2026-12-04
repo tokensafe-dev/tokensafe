@@ -25,6 +25,13 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _test_discovery import PROJECT_ROOT, grouped_by_module  # noqa: E402
 
+# Modules that must not share the runner with anything: they drive a stateful
+# in-process proxy (cold-cache arming is decided on one request and consumed by
+# the next) and were measured failing only when several modules share a machine,
+# one Python version per CI run. They run after the pool, serially, so the run
+# still covers them.
+SERIAL_MODULES = {"tests.test_proxy_catalog_live"}
+
 
 _BASELINE_ENV: dict | None = None
 _WORKER_DIR: str | None = None
@@ -130,7 +137,9 @@ def main() -> int:
         return 0
 
     # fork keeps the already-imported modules warm and avoids re-running the
-    # discovery import in every child (macOS default is spawn).
+    # discovery import in every child (macOS default is spawn). The parent runs
+    # the SERIAL_MODULES afterwards, so it needs a scratch home of its own too.
+    _init_worker()
     ctx = multiprocessing.get_context("fork" if sys.platform != "win32" else "spawn")
     started = time.monotonic()
     suite_failures, suite_errors, skipped, ran = [], [], 0, 0
@@ -150,10 +159,19 @@ def main() -> int:
         return False
 
     with ctx.Pool(processes=args.workers, initializer=_init_worker) as pool:
-        for summary in pool.imap_unordered(_run_module, [name for _c, name in plan]):
+        for summary in pool.imap_unordered(
+            _run_module, [name for _c, name in plan if name not in SERIAL_MODULES]
+        ):
             if record(summary) and args.fail_fast:
                 pool.terminate()
                 break
+
+    # The stateful modules run alone, in this process, after the pool.
+    for count, name in plan:
+        if name in SERIAL_MODULES:
+            summary = _run_module(name)
+            summary["tests"] = count
+            record(summary)
 
     elapsed = time.monotonic() - started
     slowest.sort(reverse=True)
