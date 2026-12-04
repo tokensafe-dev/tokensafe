@@ -50,6 +50,24 @@ class IsolationInvariantsTest(unittest.TestCase):
         # disappeared, anyone debugging a home-dependent issue would be stuck.
         self.assertTrue(isolation.__doc__ and "TOKENSAFE_TESTS_REAL_HOME" in isolation.__doc__)
 
+    def test_no_test_module_binds_the_ledger_path_at_import(self):
+        # A module-level assignment runs during discovery, before any test, and
+        # then points every MetricsTracker/telemetry ledger in the run at that
+        # file — the sibling of the leak that made two delivery suites read
+        # another test's database.
+        import glob
+        import re
+
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        pattern = re.compile(r"^os\.environ(?:\[|\.setdefault\()['\"]TOKENSAFE_(?:DB_PATH|LICENSE_KEY)")
+        offenders = []
+        for path in sorted(glob.glob(os.path.join(root, "tests", "test_*.py"))):
+            with open(path, encoding="utf-8", errors="replace") as handle:
+                for number, line in enumerate(handle, 1):
+                    if pattern.match(line):
+                        offenders.append(f"{os.path.basename(path)}:{number}")
+        self.assertEqual(offenders, [], "module-scope env binding leaks into every later test")
+
 
 if __name__ == "__main__":
     unittest.main()

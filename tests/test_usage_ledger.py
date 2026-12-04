@@ -53,6 +53,16 @@ def _claude_line(output=50, input_tokens=10, cache=100, text="", thinking="", to
 class TestUsageLedger(unittest.TestCase):
     def setUp(self):
         self.data_dir = tempfile.mkdtemp(prefix="tokensafe_usage_")
+        # MetricsTracker prefers TOKENSAFE_DB_PATH over the data dir; a sibling
+        # test that set it and has not cleaned up yet pointed this ledger at
+        # another test's database (5 sessions instead of 1 under a shuffled
+        # module order).
+        self._prev_db_path = os.environ.pop("TOKENSAFE_DB_PATH", None)
+        self.addCleanup(
+            lambda: os.environ.__setitem__("TOKENSAFE_DB_PATH", self._prev_db_path)
+            if self._prev_db_path is not None
+            else None
+        )
         self.env = patch.dict(os.environ, {"TOKENSAFE_DATA_DIR": self.data_dir})
         self.env.start()
         self.path = os.path.join(self.data_dir, "transcript.jsonl")
