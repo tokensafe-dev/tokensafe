@@ -138,39 +138,58 @@ class EofDrainTest(_ServerCase):
         return _call(msg_id, "apply_edits", args)
 
     def test_eof_awaits_a_slow_write_and_drops_a_slow_read(self):
+        """EOF waits for a started write, and drops an in-flight read.
+
+        Gated by events instead of sleeps: the old version raced its own
+        `TOKENSAFE_MCP_DRAIN_SEC` budget, so a write that took longer than the
+        budget under load lost its response (`[] != [(1, 'written')]`, one CI
+        failure per run on a different Python version). The test now holds the
+        write open for as long as it likes and asserts the server is *still
+        running*, instead of measuring wall-clock seconds.
+        """
         payload = "".join(f"line {i}\n" for i in range(20000))
-        write_entered, ran = threading.Event(), []
+        write_entered, write_gate = threading.Event(), threading.Event()
+        read_entered, read_gate = threading.Event(), threading.Event()
+        ran = []
 
         def handler(name, args):
-            ran.append(args.get("tag") or name)
+            tag = args.get("tag") or name
+            ran.append(tag)
             if name == "apply_edits":
-                write_entered.set()
-                time.sleep(0.8)  # slow: validating / preparing a large multi-file edit
-                write_text_atomic(self.target, payload)
-                call_context.mark_write_phase_done()
+                if tag == "w1":
+                    write_entered.set()
+                    self.assertTrue(write_gate.wait(30), "the test never released the write")
+                    write_text_atomic(self.target, payload)
+                    call_context.mark_write_phase_done()
                 return {"content": [{"type": "text", "text": "written"}]}
-            time.sleep(2.0)
+            read_entered.set()
+            read_gate.wait(30)
             return {"content": [{"type": "text", "text": "late read"}]}
 
         stdin, out, thread = self.serve(handler, env={"TOKENSAFE_MCP_DRAIN_SEC": "0.2"})
         stdin.send(self._edit(1, tag="w1"))
-        self.assertTrue(write_entered.wait(5))
+        self.assertTrue(write_entered.wait(10), "the write never started")
+
+        # A read that stays in flight forever: EOF must not wait for it.
         stdin.send(_call(2, "scoped_search", {"tag": "read"}))
-        stdin.send(self._edit(3, tag="w2"))  # queued behind w1: cancelled, never runs
-        time.sleep(0.05)
-        started = time.monotonic()
+        self.assertTrue(read_entered.wait(10), "the read never started")
+        stdin.send(self._edit(3, tag="w2"))  # queued behind w1, cancelled at EOF
+
         stdin.close()
-        thread.join(10)
-        elapsed = time.monotonic() - started
-        self.assertFalse(thread.is_alive())
-        self.assertGreaterEqual(elapsed, 0.6, "EOF must wait for the started write")
-        self.assertLess(elapsed, 1.9, "EOF must not wait for the slow read")
+        thread.join(0.5)
+        self.assertTrue(thread.is_alive(), "EOF returned while a write was still running")
+
+        write_gate.set()
+        thread.join(15)
+        self.assertFalse(thread.is_alive(), "the server did not exit after the write finished")
+        self.assertEqual([(m["id"], _text(m)) for m in out.messages()], [(1, "written")])
+        self.assertNotIn("w2", ran)
         with open(self.target, encoding="utf-8") as fh:
             self.assertEqual(fh.read(), payload)
-        time.sleep(1.6)  # the read finishes now; its result must stay dropped
-        messages = out.messages()
-        self.assertEqual([(m["id"], _text(m)) for m in messages], [(1, "written")])
-        self.assertNotIn("w2", ran)
+
+        # The read finishes only now, with the server gone: its result is dropped.
+        read_gate.set()
+        self.assertEqual([(m["id"], _text(m)) for m in out.messages()], [(1, "written")])
 
     def test_eof_stops_waiting_once_the_write_phase_is_done(self):
         entered = threading.Event()
