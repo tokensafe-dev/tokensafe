@@ -1206,7 +1206,7 @@ def evaluate_cc_pre_tool_use(payload: Dict[str, Any], agent: str) -> Dict[str, A
                         pass
                 return _cc_decision(
                     "deny",
-                    f"[TokenSafe Command Repair] {rep_reason}. Retry with: use: {fixed_cmd}",
+                    f"[TokenSafe Command Repair] {rep_reason}. Retry with: {fixed_cmd}",
                 )
         except Exception:
             pass

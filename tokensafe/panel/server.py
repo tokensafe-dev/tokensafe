@@ -40,6 +40,10 @@ class PortInUseError(OSError):
         if cause is not None:
             self.__cause__ = cause
 
+    def __str__(self) -> str:
+        # `OSError.__str__` prefixes "[Errno 48]"; the panel prints this line to a person.
+        return str(self.args[1]) if len(self.args) > 1 else super().__str__()
+
 def _find_port_owner_pid(port: int) -> Optional[int]:
     try:
         from . import live_state, state_path, _pid_of

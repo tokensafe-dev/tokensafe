@@ -126,14 +126,14 @@ class CommandRepairHookIntegrationTest(unittest.TestCase):
                 agent="zcode",
             )
             self.assertEqual(res1["hookSpecificOutput"]["permissionDecision"], "deny")
-            self.assertIn("use:", res1["hookSpecificOutput"]["permissionDecisionReason"])
+            self.assertIn("Retry with:", res1["hookSpecificOutput"]["permissionDecisionReason"])
 
         res2 = evaluate_cc_pre_tool_use(
             {"tool_name": "Bash", "tool_input": {"command": 'pkill -f "foo(bar"'}, "cwd": self.tmp},
             agent="zcode",
         )
         self.assertEqual(res2["hookSpecificOutput"]["permissionDecision"], "deny")
-        self.assertIn("use:", res2["hookSpecificOutput"]["permissionDecisionReason"])
+        self.assertIn("Retry with:", res2["hookSpecificOutput"]["permissionDecisionReason"])
 
         res3 = evaluate_cc_pre_tool_use(
             {"tool_name": "Bash", "tool_input": {"command": "pytest tests/ | tail -5"}, "cwd": self.tmp},
