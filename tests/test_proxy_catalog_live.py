@@ -32,10 +32,17 @@ def _catalog(keys=60):
     return "\n".join(lines)
 
 
-def _free_port():
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
+def _serve(handler):
+    """Binds a server on an OS-assigned port and serves it in a daemon thread.
+
+    Asking for a free port and then binding it in a second step races: between
+    the two calls another process (a sibling test module in the parallel runner)
+    can take the port, which is how this module failed on one Python version and
+    not the others. Binding port 0 and reading the assigned port back cannot race.
+    """
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, server.server_address[1]
 
 
 class _Upstream(BaseHTTPRequestHandler):
@@ -92,16 +99,12 @@ class TestCatalogFoldOverHttp(unittest.TestCase):
 
         _Upstream.captures = []
         _Upstream.streaming = False
-        cls.upstream_port = _free_port()
-        cls.upstream = ThreadingHTTPServer(("127.0.0.1", cls.upstream_port), _Upstream)
-        threading.Thread(target=cls.upstream.serve_forever, daemon=True).start()
+        cls.upstream, cls.upstream_port = _serve(_Upstream)
 
         os.environ["TOKENSAFE_UPSTREAM_URL"] = f"http://127.0.0.1:{cls.upstream_port}/v1"
 
         from tokensafe.proxy import TokenSafeProxyHandler
-        cls.proxy_port = _free_port()
-        cls.proxy = ThreadingHTTPServer(("127.0.0.1", cls.proxy_port), TokenSafeProxyHandler)
-        threading.Thread(target=cls.proxy.serve_forever, daemon=True).start()
+        cls.proxy, cls.proxy_port = _serve(TokenSafeProxyHandler)
 
         deadline = time.time() + 10
         while time.time() < deadline:
