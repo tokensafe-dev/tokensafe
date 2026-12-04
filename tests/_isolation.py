@@ -102,7 +102,24 @@ def isolate() -> None:
     os.environ["TOKENSAFE_TEST_HOME"] = test_home
     os.environ["TOKENSAFE_REAL_HOME"] = real_home
     os.environ["HOME"] = test_home
-    os.environ.setdefault("TOKENSAFE_DATA_DIR", os.path.join(test_home, ".tokensafe", "data"))
+
+    # Ambient overrides from the developer's shell must never decide what the
+    # suite reads. An exported TOKENSAFE_DATA_DIR (a hook, an IDE, a previous
+    # experiment) pointed every test at that directory, and a real
+    # TOKENSAFE_LICENSE_KEY changed the tier the quota code sees — the same
+    # suite then passed locally and failed in CI, or wrote into the user's
+    # savings ledger. These are cleared, not defaulted, and the data dir is
+    # forced into the per-run home (see TOKENSAFE_TESTS_REAL_HOME to opt out).
+    for leaked in ("TOKENSAFE_DB_PATH", "TOKENSAFE_LICENSE_KEY", "TOKENSAFE_HOME",
+                   "TOKENSAFE_CONFIG", "TOKENSAFE_VERSION_URL"):
+        os.environ.pop(leaked, None)
+    os.environ["TOKENSAFE_DATA_DIR"] = os.path.join(test_home, ".tokensafe", "data")
+    # A suite run must never POST to the production cloud.
+    os.environ["TOKENSAFE_TELEMETRY_DISABLED"] = "1"
+    # Product code can tell it is running under test (used to skip network and
+    # wall-clock dependent paths instead of relying on machine state).
+    os.environ["TOKENSAFE_TESTS"] = "1"
+
     for key, value in (
         ("GIT_AUTHOR_NAME", "tokensafe-tests"),
         ("GIT_AUTHOR_EMAIL", "tests@tokensafe.invalid"),
