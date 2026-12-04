@@ -169,5 +169,28 @@ class ApplyEditsShorthandTest(unittest.TestCase):
         self.assertIn("did you mean", text)
         self.assertIn(f"re-send with cwd='{os.path.realpath(self.tmp)}'", text)
 
+    def test_missing_file_hints_a_single_nested_match_under_the_base(self):
+        # The session case: `path` omitted a repo prefix, so the file sat one level
+        # down. known_roots() alone never saw it; the base_dir subtree does.
+        base = tempfile.mkdtemp(prefix="tokensafe_nested_")
+        self.addCleanup(shutil.rmtree, base, ignore_errors=True)
+        os.makedirs(os.path.join(base, "pkg"), exist_ok=True)
+        with open(os.path.join(base, "pkg", "app.py"), "w", encoding="utf-8") as handle:
+            handle.write(SOURCE)
+        from tokensafe.workspace_roots import reset_roots
+        self.addCleanup(reset_roots, [])
+        reset_roots([])
+        result = handle_tool_call(
+            "apply_edits",
+            {
+                "cwd": base,
+                "edits": [{"path": "app.py", "hunks": [{"target": "return 1", "replacement": "return 3"}]}],
+            },
+        )
+        text = result["content"][0]["text"]
+        self.assertTrue(result.get("isError"), text)
+        self.assertIn("did you mean", text)
+        self.assertIn("pkg/app.py", text)
+
 if __name__ == "__main__":
     unittest.main()

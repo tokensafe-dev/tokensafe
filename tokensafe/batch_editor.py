@@ -46,6 +46,42 @@ MAX_REPLACEMENT_CHARS = int(os.environ.get("TOKENSAFE_MAX_REPLACEMENT_CHARS", "2
 MAX_HUNKS_PER_FILE = int(os.environ.get("TOKENSAFE_MAX_HUNKS_PER_FILE", "200") or 200)
 MAX_BATCH_CHARS = int(os.environ.get("TOKENSAFE_MAX_BATCH_CHARS", "600000") or 600000)
 
+_ENGINE_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def _verify_env() -> Dict[str, str]:
+    """Environment for an inline verify subprocess.
+
+    The npm launcher exports PYTHONPATH=<engine root> for the agent process, and
+    children inherit it. An entry there shadows a project's own top-level
+    packages: inside a workspace with `tests/`, `python -m unittest
+    tests/test_x.py` imported the ENGINE's `tests` package and failed with
+    `No module named 'tests.test_x'`. Drop only entries that point at the engine
+    root; every user entry stays.
+    """
+    env = dict(os.environ)
+    raw = env.get("PYTHONPATH")
+    if not raw:
+        return env
+    engine = os.path.realpath(_ENGINE_ROOT)
+    kept: List[str] = []
+    for entry in raw.split(os.pathsep):
+        if not entry.strip():
+            continue
+        try:
+            resolved = os.path.realpath(os.path.abspath(os.path.expanduser(entry)))
+        except OSError:
+            kept.append(entry)
+            continue
+        if resolved == engine:
+            continue
+        kept.append(entry)
+    if kept:
+        env["PYTHONPATH"] = os.pathsep.join(kept)
+    else:
+        env.pop("PYTHONPATH", None)
+    return env
+
 _VERIFY_SIMPLE_RUNNERS = frozenset({
     "pytest", "py.test", "ruff", "mypy", "pyright", "flake8", "tox", "nox",
     "vitest", "jest", "mocha", "ava", "tsc", "eslint", "prettier", "biome",
@@ -1208,14 +1244,49 @@ def _execute_batch_edits_impl(
                 hint = ""
                 if not os.path.isabs(rel_path):
                     try:
+                        import glob as _glob
+
                         from tokensafe.workspace_roots import known_roots
-                        matches = [
-                            root for root in known_roots()
-                            if os.path.exists(os.path.join(root, rel_path))
-                        ]
-                        if len(matches) == 1:
-                            root_match = matches[0]
-                            hint = f" did you mean '{root_match}/{rel_path}'? re-send with cwd='{root_match}'"
+
+                        roots = []
+                        for root in [base_dir, *known_roots()]:
+                            if root and root not in roots:
+                                roots.append(root)
+                        candidates = []
+                        for root in roots:
+                            direct = os.path.join(root, rel_path)
+                            if os.path.isfile(direct):
+                                candidates.append((root, rel_path))
+                                continue
+                            # The session case: `path` omitted a repo prefix, so the file sits
+                            # one or two levels down. A unique suffix match names it.
+                            for depth in (1, 2):
+                                pattern = os.path.join(root, *(["*"] * depth), rel_path)
+                                for match in _glob.glob(pattern):
+                                    if os.path.isfile(match):
+                                        rel_match = os.path.relpath(match, root).replace(os.sep, "/")
+                                        candidates.append((root, rel_match))
+                        if not candidates:
+                            # A typo'd directory (`tsafe/cli.py`): the basename still resolves.
+                            wanted = os.path.basename(rel_path)
+                            if wanted and wanted not in (".", ".."):
+                                for root in roots:
+                                    for depth in (1, 2, 3):
+                                        pattern = os.path.join(root, *(["*"] * depth), wanted)
+                                        for match in _glob.glob(pattern):
+                                            if os.path.isfile(match):
+                                                rel_match = os.path.relpath(match, root).replace(os.sep, "/")
+                                                candidates.append((root, rel_match))
+                        unique = []
+                        for pair in candidates:
+                            if pair not in unique:
+                                unique.append(pair)
+                        if len(unique) == 1:
+                            root_match, rel_match = unique[0]
+                            hint = (
+                                f" did you mean '{os.path.join(root_match, rel_match)}'? "
+                                f"re-send with cwd='{root_match}' and path='{rel_match}'"
+                            )
                     except Exception:
                         pass
                 failed_files.append({
@@ -1596,6 +1667,7 @@ def _execute_batch_edits_impl(
             proc = run_cancellable(
                 verified_argv,
                 cwd=real_base,
+                env=_verify_env(),
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,

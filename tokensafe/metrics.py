@@ -1218,8 +1218,11 @@ class MetricsTracker:
                 if details.get("raw_search"):
                     raw_search += 1
         denom = max(tool_calls, shapes)
-        defects = input_errors + masked_exit + raw_search
-        accuracy = round(max(0.0, 1.0 - (defects / denom)), 4) if denom else None
+        # Accuracy is about outcomes (a call that failed on bad input), while the
+        # shape flags are hygiene signals: a piped test run is noisy, not wrong.
+        # Mixing both into one number reported 0% for a session of green piped runs.
+        accuracy = round(max(0.0, 1.0 - (input_errors / denom)), 4) if denom else None
+        hygiene = round(max(0.0, 1.0 - ((masked_exit + raw_search) / denom)), 4) if denom else None
         return {
             "window_days": window,
             "tool_calls": tool_calls,
@@ -1230,6 +1233,7 @@ class MetricsTracker:
             "masked_exit": masked_exit,
             "raw_search": raw_search,
             "accuracy": accuracy,
+            "hygiene": hygiene,
         }
 
     def get_usage_session(self, session_id: str) -> Optional[Dict[str, Any]]:

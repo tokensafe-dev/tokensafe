@@ -31,16 +31,16 @@ class CommandRepairTableTest(unittest.TestCase):
                 lambda fixed: fixed.startswith("gtimeout 10 pytest -q"),
             ),
             (
-                'pkill -f "tokensafe panel --port 7799"',
+                'pkill -f "panel --port 7799(("',
                 "darwin",
                 None,
                 lambda fixed: "lsof -ti tcp:7799" in fixed and "xargs -r" not in fixed and "kill $pids" in fixed,
             ),
             (
-                'pkill -f "python(foo|bar)+.py"',
+                'pkill -f "python(foo|bar"',
                 "darwin",
                 None,
-                lambda fixed: r"\(" in fixed and r"\|" in fixed and r"\+" in fixed and r"\." in fixed,
+                lambda fixed: r"\(" in fixed and r"\|" in fixed,
             ),
             (
                 "python3 -m unittest discover tests | tail -20",
@@ -70,9 +70,35 @@ class CommandRepairTableTest(unittest.TestCase):
                 self.assertTrue(reason)
                 self.assertTrue(check(fixed), f"unexpected fix for {cmd!r}: {fixed!r}")
 
+    def test_valid_pkill_patterns_are_left_alone(self):
+        # A pattern that compiles is a deliberate regex; escaping it would change
+        # what pkill matches. The session's `pkill -f "tokensafe.cli panel --port 7799"`
+        # worked and was being denied once per restart.
+        for pattern in ("tokensafe.cli panel --port 7799", "python(foo|bar)+.py"):
+            with self.subTest(pattern=pattern):
+                fixed, reason = CommandSanitizer.repair(f'pkill -f "{pattern}"', platform="darwin")
+                self.assertIsNone(fixed)
+                self.assertEqual(reason, "")
+
+    def test_timeout_repair_preserves_shell_semantics(self):
+        def _which(name):
+            return None if name in ("timeout", "gtimeout") else shutil.which(name)
+
+        cases = {
+            "timeout 5 cat x 2>&1": "cat x 2>&1",
+            "timeout 5 ls *.py": "ls *.py",
+            'timeout 30 curl -s "$URL/api" -H "X-Tok: $TOK"': 'curl -s "$URL/api" -H "X-Tok: $TOK"',
+            "FOO=1 timeout 5 python3 -c 'print(1)'": "FOO=1 python3 -c 'print(1)'",
+        }
+        with patch("tokensafe.command_sanitizer.shutil.which", side_effect=_which):
+            for cmd, expected in cases.items():
+                with self.subTest(cmd=cmd):
+                    fixed, _reason = CommandSanitizer.repair(cmd, platform="darwin")
+                    self.assertEqual(fixed, expected)
+
     def test_kill_switch_disables_repair(self):
         with patch.dict(os.environ, {"TOKENSAFE_COMMAND_REPAIR": "0"}):
-            fixed, reason = CommandSanitizer.repair('pkill -f "a(b)"', platform="darwin")
+            fixed, reason = CommandSanitizer.repair('pkill -f "a(b"', platform="darwin")
         self.assertIsNone(fixed)
         self.assertEqual(reason, "")
 
@@ -103,7 +129,7 @@ class CommandRepairHookIntegrationTest(unittest.TestCase):
             self.assertIn("use:", res1["hookSpecificOutput"]["permissionDecisionReason"])
 
         res2 = evaluate_cc_pre_tool_use(
-            {"tool_name": "Bash", "tool_input": {"command": 'pkill -f "foo(bar)"'}, "cwd": self.tmp},
+            {"tool_name": "Bash", "tool_input": {"command": 'pkill -f "foo(bar"'}, "cwd": self.tmp},
             agent="zcode",
         )
         self.assertEqual(res2["hookSpecificOutput"]["permissionDecision"], "deny")
@@ -127,7 +153,7 @@ class CommandRepairHookIntegrationTest(unittest.TestCase):
         payload = {
             "toolCall": {
                 "name": "run_command",
-                "args": {"CommandLine": 'pkill -f "foo(bar)"'},
+                "args": {"CommandLine": 'pkill -f "foo(bar"'},
             },
             "cwd": self.tmp,
             "conversationId": "conv_repair_test",
@@ -135,7 +161,7 @@ class CommandRepairHookIntegrationTest(unittest.TestCase):
         res = agy_hook._handle(payload)
         self.assertEqual(res.get("decision"), "allow")
         self.assertIn("overwrite", res)
-        self.assertIn(r"foo\(bar\)", res["overwrite"]["CommandLine"])
+        self.assertIn(r"foo\(bar", res["overwrite"]["CommandLine"])
 
     def test_kill_switch_bypasses_hook_repair(self):
         with patch.dict(os.environ, {"TOKENSAFE_COMMAND_REPAIR": "0"}):

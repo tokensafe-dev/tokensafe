@@ -138,7 +138,12 @@ live *Test* against the platform API, and a **Next steps** block suggests at mos
 three concrete moves from what the panel can actually measure. The
 **What the numbers mean** legend (or `?`) defines every figure — measured vs
 estimated, context tax, headroom, team-cache hit rate, Sextant adoption.
-`--no-open` prints the URL; `--port 0` picks a free port.
+`--no-open` prints the URL; `--port 0` picks a free port. `--strict-port` (the
+default) exits with code 3 and names the owning pid when the port is taken,
+instead of silently moving to the next one; `--port-fallback` restores probing.
+`--status [--json]` prints the running instance (URL, pid, assets dir) and
+`--stop` shuts it down. Edited assets are re-read on mtime, so a panel restart is
+no longer needed after a CSS/JS tweak.
 
 ```bash
 # Audit your environment: MCP tool overhead, skills tax, risky settings
@@ -523,6 +528,24 @@ TokenSafe labels every savings event as one of:
 - **`estimated`**: the model received a compact artifact and saved tokens are counted against a reasonable baseline (architecture graph vs. a full repo crawl; folded history digest injected while raw history stays in context).
 
 Totals always display the split (`X metered · Y est.`). When a live metric is missing, the UI shows `—` rather than a placeholder number. USD figures are derived approximations (`tokens × $1.5 / 1M`), not provider invoices. Full contract: **[METRICS.md](METRICS.md)**.
+
+### Command accuracy (`tokensafe transcripts --accuracy`)
+
+`tokensafe transcripts --accuracy [--json] [--session ID] [--path FILE]` scores how an
+agent actually used its tools in a rollout: failed tool results, invalid `apply_edits`
+payloads, repeated identical calls, exit codes masked by `cmd | tail`, raw `grep`/`find`
+searches, `smart_read_file` share of reads, and panel restart loops. `--accuracy` is an
+**outcome** number (a call that failed on bad input); shell-shape flags are reported
+separately as `hygiene` in the metrics payload, because a piped test run is noisy, not
+wrong. `--path` reads one file or directory and errors (exit 2) when it does not exist.
+
+Shell-shape repairs run in PreToolUse: GNU `timeout` on macOS, `pkill -f` patterns that do
+not compile, `runner | tail` pipelines that lose the exit code, and manual
+`python -m unittest`. Hosts that can rewrite a command (Antigravity) get the corrected
+line in place; hosts that can only deny (Claude Code, ZCode, Kimi) receive it in the deny
+reason. `TOKENSAFE_COMMAND_REPAIR=0` disables the rules. Exact-slice repeat reads of an
+unchanged file are answered with an `expand_ref` pointer instead of the bytes;
+`TOKENSAFE_READ_DEDUPE=0` disables that.
 
 ## Pricing and 7-Day Team Trial
 

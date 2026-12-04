@@ -45,12 +45,50 @@ class CommandAccuracyTest(unittest.TestCase):
         s2 = classify_command("grep -rn foo src/", platform="darwin")
         self.assertTrue(s2["raw_search"])
 
-        s3 = classify_command('pkill -f "foo(bar)"', platform="darwin")
+        s3 = classify_command('pkill -f "foo(bar"', platform="darwin")
         self.assertTrue(s3["unescaped_pkill"])
+        # A pattern that compiles is intentional and is not a defect.
+        self.assertFalse(classify_command('pkill -f "foo(bar)"', platform="darwin")["unescaped_pkill"])
+        self.assertFalse(
+            classify_command('pkill -f "tokensafe.cli panel --port 7799"', platform="darwin")["unescaped_pkill"]
+        )
 
         with patch("tokensafe.command_sanitizer.shutil.which", return_value=None):
             s4 = classify_command("timeout 5 echo hi", platform="darwin")
         self.assertTrue(s4["timeout_darwin"])
+
+    def test_zcode_string_booleans_are_not_failures(self):
+        # ZCode serializes isError as the string "False"; bool("False") is True and
+        # used to mark every result as a failure (accuracy 0.0 on real rollouts).
+        lines = [
+            {"type": "model_io", "request": {"body": {"messages": []}},
+             "response": {"toolCalls": [
+                 {"id": "c1", "name": "Bash", "input": {"command": "git status --short"}}]}},
+            {"type": "model_io", "request": {"body": {"messages": [
+                {"role": "tool", "content": "clean", "toolCallId": "c1", "toolName": "Bash", "isError": "False"}]}},
+             "response": {"toolCalls": [
+                 {"id": "c2", "name": "Bash", "input": {"command": "git log --oneline"}}]}},
+            {"type": "model_io", "request": {"body": {"messages": [
+                {"role": "tool", "content": "boom", "toolCallId": "c2", "toolName": "Bash", "isError": "True"}]}},
+             "response": {"toolCalls": []}},
+        ]
+        path = os.path.join(self.tmp, "zcode_rollout.jsonl")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(json.dumps(line) for line in lines))
+        report = analyze_rollout(path)
+        self.assertNotIn("error", report)
+        self.assertEqual(report["total_calls"], 2)
+        self.assertEqual(report["isError"], 1)
+        self.assertAlmostEqual(report["accuracy"], 0.5, delta=0.01)
+
+    def test_cli_accuracy_missing_path_is_an_error(self):
+        missing = os.path.join(self.tmp, "nope.jsonl")
+        buf = io.StringIO()
+        with patch("sys.stdout", buf):
+            with self.assertRaises(SystemExit) as cm:
+                cli_main(["transcripts", "--accuracy", "--json", "--path", missing])
+        self.assertEqual(cm.exception.code, 2)
+        self.assertIn("path not found", buf.getvalue())
 
     def test_rollout_fixture_matches_baseline_audit_counts(self):
         fixture = os.path.join(PROJECT_ROOT, "tests", "fixtures", "rollout_command_accuracy.jsonl")
@@ -90,6 +128,10 @@ class CommandAccuracyTest(unittest.TestCase):
         self.assertEqual(acc["read_dedupes"], 1)
         self.assertEqual(acc["input_errors"], 1)
         self.assertIsNotNone(acc["accuracy"])
+        # Outcomes and shell hygiene are separate numbers: one bad input among one call
+        # is 0% accuracy, while nothing was masked so hygiene stays at 100%.
+        self.assertEqual(acc["accuracy"], 0.0)
+        self.assertEqual(acc["hygiene"], 1.0)
 
     def test_cli_transcripts_accuracy_json(self):
         fixture = os.path.join(PROJECT_ROOT, "tests", "fixtures", "rollout_command_accuracy.jsonl")

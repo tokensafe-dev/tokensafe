@@ -1687,6 +1687,16 @@ def main(argv: Optional[List[str]] = None):
             elif a in ("--session", "-s") and i + 1 < len(args):
                 session_filter = args[i + 1]
 
+        if explicit_path and not os.path.exists(explicit_path):
+            # Discovery silently falls back to every transcript when the path is
+            # missing, so `--accuracy --path X` could report another session's numbers.
+            message = f"path not found: {explicit_path}"
+            if want_json:
+                print(json.dumps({"results": [], "error": message}))
+            else:
+                print(f"Error: {message}")
+            sys.exit(2)
+
         disc_limit = max(limit, 50) if session_filter else limit
         found = discover_transcript_paths(agent=agent_type, explicit_path=explicit_path, limit=disc_limit)
         if session_filter:
