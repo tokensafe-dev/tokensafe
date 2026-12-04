@@ -2,6 +2,7 @@ import unittest
 import sys
 import os
 import io
+import json
 import tempfile
 from unittest.mock import patch
 
@@ -238,6 +239,33 @@ class TestCLIDev(unittest.TestCase):
         self.assertEqual(cm.exception.code, 2)
         self.assertIn("does not match", fake_out.getvalue())
 
+    def test_tests_json_and_one_line_verdict_preserve_returncode(self):
+        from types import SimpleNamespace
+        fake_proc = SimpleNamespace(returncode=1, stdout="", stderr="Ran 12 tests in 0.45s\n\nFAILED (failures=1)\n")
+        fake_out = io.StringIO()
+        with patch("tokensafe.cli.subprocess.run", return_value=fake_proc):
+            with patch("sys.stdout", fake_out):
+                with self.assertRaises(SystemExit) as cm:
+                    main(["tests", "--json"])
+        self.assertEqual(cm.exception.code, 1)
+        payload = json.loads(fake_out.getvalue())
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["ran"], 12)
+        self.assertEqual(payload["rc"], 1)
+        self.assertEqual(payload["verdict"], "Ran 12 · FAIL · 0.5s · rc=1")
+
+    def test_run_wrapped_command_propagates_nonzero_rc(self):
+        from types import SimpleNamespace
+        from tokensafe.cli import _run_wrapped_command
+        fake_proc = SimpleNamespace(returncode=2, stdout="Ran 4 tests in 0.1s\nOK\n", stderr="")
+        fake_out = io.StringIO()
+        with patch("tokensafe.cli.subprocess.run", return_value=fake_proc):
+            with patch("sys.stdout", fake_out):
+                rc = _run_wrapped_command("pytest -q", emit_json=True)
+        self.assertEqual(rc, 2)
+        payload = json.loads(fake_out.getvalue())
+        self.assertEqual(payload["rc"], 2)
+        self.assertEqual(payload["verdict"], "Ran 4 · FAIL · 0.1s · rc=2")
 
 if __name__ == "__main__":
     unittest.main()

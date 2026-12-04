@@ -47,7 +47,7 @@ TOKENSAFE_DIRECTIVES = (
     "• Zero-Fluff Egress: Omit conversational filler, courtesy preambles, and wrap-ups. Format responses in dense, technical prose.\n"
     "• Surgical Code Diffs: Never reprint full unmodified files or lengthy boilerplate; cite line ranges and provide targeted diffs (use apply_edits for multi-file edits and run_helper for sanitize/guard/deps/web/expand/image).\n"
     "• apply_edits already runs the project's own test command and returns the verdict in the same call; do not re-read the edited file or run the suite again unless strict_verify=true was used.\n"
-    "• Compact Test Execution: Run tests via 'tokensafe wrap \"<cmd>\"' or 'tokensafe tests [cmd]' (auto-detects the project runner inside a project) so passing suites emit a 1-line summary.\n"
+    "• Compact Test Execution: Run tests via 'tokensafe tests [cmd]' or 'tokensafe wrap \"<cmd>\"' (auto-detects the project runner; emits a 1-line verdict with rc preserved).\n"
     "• Architecture Graph & God Nodes: for unfamiliar repos or broad refactors call 'tokensafe:repo_map(view=\"graph\", project_path=...)' first (pass the target project's absolute path in multi-repo setups); skip the map when the task already names the endpoint, symbol or file — go straight to scoped_search + smart_read_file.\n"
     "• To inspect all exported types/interfaces or directory trees: call 'tokensafe:repo_map(view=\"api\"|\"tree\", project_path=...)'.\n"
     "• Before large multi-step tasks: call 'tokensafe:session_context(action=\"budget\", model=...)' to check context headroom and Quality Score (Grade S-F).\n"
@@ -451,10 +451,149 @@ def _junk_read_counterfactual(file_path: str, cwd: str = "") -> Tuple[int, str]:
     return _JUNK_READ_FALLBACK_TOKENS, "constant_floor"
 
 
-def guard_read(file_path: str, agent: str, session_id: str = "", transcript_path: str = "", cwd: str = "") -> Dict[str, Any]:
-    """Pre-read guard: denies lockfiles/bundles/dist junk that would burn the
-    context window. Blocked reads are recorded as ESTIMATED savings (the read
-    never ran): the blocked file's size when known, else a constant floor."""
+_READ_DEDUPE_MAX_ENTRIES = 256
+_READ_DEDUPE_TTL_S = 24 * 3600
+_READ_DEDUPE_MIN_BYTES = 300
+_READ_DEDUPE_MAX_BYTES = 2_000_000
+
+def _read_dedupe_enabled() -> bool:
+    return os.environ.get("TOKENSAFE_READ_DEDUPE", "1").strip().lower() not in ("0", "false", "no", "off")
+
+def _read_dedupe_state_path() -> str:
+    from tokensafe.paths import resolve_data_dir
+    return os.path.join(resolve_data_dir(), "read_dedupe.json")
+
+def _load_read_dedupe_state() -> Dict[str, Any]:
+    try:
+        with open(_read_dedupe_state_path(), "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+def _save_read_dedupe_state(state: Dict[str, Any]) -> None:
+    try:
+        import tempfile
+        now = time.time()
+        live = {
+            k: v for k, v in state.items()
+            if isinstance(v, dict) and (now - float(v.get("ts") or 0)) < _READ_DEDUPE_TTL_S
+        }
+        if len(live) > _READ_DEDUPE_MAX_ENTRIES:
+            ordered = sorted(live.items(), key=lambda kv: float(kv[1].get("ts") or 0), reverse=True)[:_READ_DEDUPE_MAX_ENTRIES]
+            live = dict(ordered)
+        target = _read_dedupe_state_path()
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=".read_dedupe_", dir=os.path.dirname(target))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(live, fh)
+            os.replace(tmp, target)
+        except Exception:
+            try:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
+            except OSError:
+                pass
+    except Exception:
+        pass
+
+def _normalize_read_range(tool_input: Optional[Dict[str, Any]], offset: Any = None, limit: Any = None) -> Tuple[str, Optional[int], Optional[int], str]:
+    ti = tool_input if isinstance(tool_input, dict) else {}
+    raw_off = offset if offset is not None else ti.get("offset")
+    raw_lim = limit if limit is not None else ti.get("limit")
+    if raw_off is not None or raw_lim is not None:
+        try:
+            off_v = int(raw_off) if raw_off is not None else None
+        except (TypeError, ValueError):
+            off_v = None
+        try:
+            lim_v = int(raw_lim) if raw_lim is not None else None
+        except (TypeError, ValueError):
+            lim_v = None
+        return f"O:{off_v}:{lim_v}", off_v, lim_v, f"offset={off_v}, limit={lim_v}"
+    s_line = ti.get("start_line") if ti.get("start_line") is not None else ti.get("StartLine")
+    e_line = ti.get("end_line") if ti.get("end_line") is not None else ti.get("EndLine")
+    if s_line is not None or e_line is not None:
+        try:
+            s_v = int(s_line) if s_line is not None else None
+        except (TypeError, ValueError):
+            s_v = None
+        try:
+            e_v = int(e_line) if e_line is not None else None
+        except (TypeError, ValueError):
+            e_v = None
+        return f"L:{s_v}:{e_v}", s_v, e_v, f"lines {s_v or 1}-{e_v or 'EOF'}"
+    return "full", None, None, "full file"
+
+def _slice_text_for_range(real_path: str, range_key: str, bound_a: Optional[int], bound_b: Optional[int]) -> str:
+    try:
+        with open(real_path, "r", encoding="utf-8", errors="replace") as fh:
+            raw = fh.read(_READ_DEDUPE_MAX_BYTES)
+    except OSError:
+        return ""
+    if range_key == "full":
+        return raw
+    lines = raw.splitlines(keepends=True)
+    if range_key.startswith("O:"):
+        start_idx = max(0, (bound_a - 1) if bound_a and bound_a > 0 else 0)
+        end_idx = (start_idx + bound_b) if (bound_b is not None and bound_b >= 0) else len(lines)
+        return "".join(lines[start_idx:end_idx])
+    start_idx = max(0, (bound_a - 1) if bound_a and bound_a > 0 else 0)
+    end_idx = bound_b if (bound_b is not None and bound_b >= 0) else len(lines)
+    return "".join(lines[start_idx:end_idx])
+
+def record_read_seen(
+    file_path: str,
+    agent: str = "zcode",
+    session_id: str = "",
+    cwd: str = "",
+    tool_input: Optional[Dict[str, Any]] = None,
+) -> Optional[str]:
+    """Persist an exact-range read snapshot so repeat Reads can point to expand_ref."""
+    if not file_path or not _read_dedupe_enabled():
+        return None
+    try:
+        abs_path = os.path.abspath(os.path.join(cwd, file_path) if (cwd and not os.path.isabs(file_path)) else file_path)
+        if not os.path.isfile(abs_path):
+            return None
+        real_path = os.path.realpath(abs_path)
+        st = os.stat(real_path)
+        if st.st_size < _READ_DEDUPE_MIN_BYTES or st.st_size > _READ_DEDUPE_MAX_BYTES:
+            return None
+        range_key, bound_a, bound_b, _label = _normalize_read_range(tool_input)
+        slice_text = _slice_text_for_range(real_path, range_key, bound_a, bound_b)
+        if not slice_text:
+            return None
+        from tokensafe.stash import stash_block
+        hash8, _marker = stash_block(slice_text, source="read_dedupe")
+        if not hash8:
+            return None
+        sess = session_id or f"hook_{agent}"
+        dedupe_key = f"{sess}::{real_path}::{range_key}"
+        state = _load_read_dedupe_state()
+        state[dedupe_key] = {
+            "sig": [int(st.st_mtime_ns), int(st.st_size)],
+            "hash": hash8,
+            "tokens": max(1, count_tokens(slice_text)),
+            "ts": time.time(),
+        }
+        _save_read_dedupe_state(state)
+        return hash8
+    except Exception:
+        return None
+
+def guard_read(
+    file_path: str,
+    agent: str,
+    session_id: str = "",
+    transcript_path: str = "",
+    cwd: str = "",
+    offset: Any = None,
+    limit: Any = None,
+    tool_input: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Pre-read guard: denies lockfiles/bundles/dist junk and exact repeat Reads."""
     result = {"decision": "allow", "reason": "", "saved_tokens": 0}
     if not file_path:
         return result
@@ -485,6 +624,61 @@ def guard_read(file_path: str, agent: str, session_id: str = "", transcript_path
                 "saved_tokens": est,
             })
             return result
+    if _read_dedupe_enabled():
+        try:
+            abs_path = os.path.abspath(os.path.join(cwd, file_path) if (cwd and not os.path.isabs(file_path)) else file_path)
+            if os.path.isfile(abs_path):
+                real_path = os.path.realpath(abs_path)
+                st = os.stat(real_path)
+                if _READ_DEDUPE_MIN_BYTES <= st.st_size <= _READ_DEDUPE_MAX_BYTES:
+                    range_key, bound_a, bound_b, range_label = _normalize_read_range(tool_input, offset, limit)
+                    sess = session_id or f"hook_{agent}"
+                    dedupe_key = f"{sess}::{real_path}::{range_key}"
+                    state = _load_read_dedupe_state()
+                    prev = state.get(dedupe_key)
+                    sig = [int(st.st_mtime_ns), int(st.st_size)]
+                    if isinstance(prev, dict) and prev.get("sig") == sig and prev.get("hash"):
+                        est = max(50, int(prev.get("tokens") or 200))
+                        hash8 = str(prev["hash"])
+                        tracker = _get_tracker()
+                        if tracker:
+                            try:
+                                tracker.record_event(
+                                    session_id=sess,
+                                    event_type="READ_DEDUPE",
+                                    original_tokens=est,
+                                    optimized_tokens=0,
+                                    details={
+                                        "agent": agent,
+                                        "file": os.path.basename(real_path),
+                                        "range": range_key,
+                                        "hash": hash8,
+                                        "model": resolve_event_model(transcript_path, session_id),
+                                    },
+                                    measurement="estimated",
+                                )
+                            except Exception:
+                                pass
+                        result.update({
+                            "decision": "deny",
+                            "reason": (
+                                f"TokenSafe: exact repeat read of '{os.path.basename(real_path)}' "
+                                f"({range_label}, ~{est:,} tokens) unchanged on disk — reuse prior context "
+                                f"or restore via expand_ref #{hash8} "
+                                f"(run_helper(action='expand', hash='{hash8}'))."
+                            ),
+                            "saved_tokens": est,
+                            "hash": hash8,
+                        })
+                        return result
+                    ti_eff = dict(tool_input) if isinstance(tool_input, dict) else {}
+                    if offset is not None and "offset" not in ti_eff:
+                        ti_eff["offset"] = offset
+                    if limit is not None and "limit" not in ti_eff:
+                        ti_eff["limit"] = limit
+                    record_read_seen(real_path, agent=agent, session_id=sess, cwd=cwd, tool_input=ti_eff)
+        except Exception:
+            pass
     return result
 
 
@@ -976,6 +1170,46 @@ def evaluate_cc_pre_tool_use(payload: Dict[str, Any], agent: str) -> Dict[str, A
         shell = shell_read_verdict(command, cwd=cwd, workspace=cwd, session_id=session_id)
         if shell["decision"] == "deny":
             return _cc_decision("deny", shell["reason"])
+        try:
+            from tokensafe.command_accuracy import classify_command
+            shape = classify_command(command)
+            if any(shape.values()):
+                tracker = _get_tracker()
+                if tracker:
+                    try:
+                        tracker.record_event(
+                            session_id=session_id,
+                            event_type="COMMAND_SHAPE",
+                            original_tokens=0,
+                            optimized_tokens=0,
+                            details={"agent": agent, **shape},
+                        )
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        try:
+            from tokensafe.command_sanitizer import CommandSanitizer
+            fixed_cmd, rep_reason, rep_class = CommandSanitizer.classify_repair(command, cwd=cwd)
+            if fixed_cmd and rep_class in (1, 2, 3):
+                tracker = _get_tracker()
+                if tracker:
+                    try:
+                        tracker.record_event(
+                            session_id=session_id,
+                            event_type="COMMAND_REPAIR",
+                            original_tokens=0,
+                            optimized_tokens=0,
+                            details={"agent": agent, "rule_class": rep_class, "reason": rep_reason},
+                        )
+                    except Exception:
+                        pass
+                return _cc_decision(
+                    "deny",
+                    f"[TokenSafe Command Repair] {rep_reason}. Retry with: use: {fixed_cmd}",
+                )
+        except Exception:
+            pass
         return {}
 
     if canon == "write":
@@ -1064,7 +1298,7 @@ def evaluate_cc_pre_tool_use(payload: Dict[str, Any], agent: str) -> Dict[str, A
 
     if canon == "read":
         file_path = _extract_path(tool_input)
-        verdict = guard_read(file_path, agent, session_id, transcript_path=tp, cwd=cwd)
+        verdict = guard_read(file_path, agent, session_id, transcript_path=tp, cwd=cwd, tool_input=tool_input)
         if verdict["decision"] == "deny":
             return _cc_decision("deny", verdict["reason"])
         enforcement = read_verdict(

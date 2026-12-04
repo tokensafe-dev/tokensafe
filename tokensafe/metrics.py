@@ -1171,6 +1171,67 @@ class MetricsTracker:
             ),
         }
 
+    def get_command_accuracy(self, session_id: Optional[str] = None, days: int = 30) -> Dict[str, Any]:
+        """Aggregates command-shape, repair, input-error, and read-dedupe events."""
+        window = max(1, int(days or 30))
+        cutoff = (datetime.now() - timedelta(days=window)).isoformat()
+        shapes = 0
+        repairs = 0
+        read_dedupes = 0
+        input_errors = 0
+        masked_exit = 0
+        raw_search = 0
+        tool_calls = 0
+        try:
+            with self._get_connection() as conn:
+                rows = conn.cursor().execute(
+                    "SELECT session_id, event_type, details FROM events "
+                    "WHERE timestamp >= ? AND event_type IN "
+                    "('COMMAND_SHAPE', 'COMMAND_REPAIR', 'READ_DEDUPE', 'TOOL_CALL') "
+                    "ORDER BY timestamp ASC",
+                    (cutoff,),
+                ).fetchall()
+        except Exception:
+            rows = []
+        for row in rows:
+            if session_id and str(row["session_id"]) != session_id:
+                continue
+            etype = str(row["event_type"] or "")
+            try:
+                details = json.loads(row["details"] or "{}")
+            except Exception:
+                details = {}
+            if not isinstance(details, dict):
+                details = {}
+            if etype == "TOOL_CALL":
+                tool_calls += 1
+            elif etype == "COMMAND_REPAIR":
+                repairs += 1
+            elif etype == "READ_DEDUPE":
+                read_dedupes += 1
+            elif etype == "COMMAND_SHAPE":
+                shapes += 1
+                if details.get("error_class") == "invalid_input" or details.get("invalid_input"):
+                    input_errors += 1
+                if details.get("masked_exit"):
+                    masked_exit += 1
+                if details.get("raw_search"):
+                    raw_search += 1
+        denom = max(tool_calls, shapes)
+        defects = input_errors + masked_exit + raw_search
+        accuracy = round(max(0.0, 1.0 - (defects / denom)), 4) if denom else None
+        return {
+            "window_days": window,
+            "tool_calls": tool_calls,
+            "shape_events": shapes,
+            "repairs": repairs,
+            "read_dedupes": read_dedupes,
+            "input_errors": input_errors,
+            "masked_exit": masked_exit,
+            "raw_search": raw_search,
+            "accuracy": accuracy,
+        }
+
     def get_usage_session(self, session_id: str) -> Optional[Dict[str, Any]]:
         """Returns the stored transcript-usage row for one session, if any."""
         try:

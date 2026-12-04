@@ -209,6 +209,7 @@ function renderOverview() {
   renderSteps(stats);
   renderLicense(license, health);
   renderOumvAdoption(stats.oumv_adoption);
+  renderCommandAccuracy(data.command_accuracy || stats.command_accuracy);
   renderVersions(versions, health);
 
   if (health.data_dir) $("#foot-data").textContent = shortPath(health.data_dir);
@@ -496,6 +497,17 @@ function renderOumvAdoption(adoption) {
   $("#oumv-follow").textContent = data.supported_edit_sessions ? pct(data.oumv_followthrough) : "—";
   $("#oumv-backed").textContent = data.supported_edits ? `${fmtInt(data.oumv_backed_edits)} / ${fmtInt(data.supported_edits)}` : "—";
   $("#oumv-note").textContent = data.note || "Edits with static graph impact.";
+}
+
+function renderCommandAccuracy(acc) {
+  const data = acc || {};
+  const score = $("#acc-score");
+  if (!score) return;
+  score.textContent = data.accuracy == null ? "—" : `${(data.accuracy * 100).toFixed(1)}%`;
+  $("#acc-tag").textContent = data.tool_calls ? `${fmtInt(data.tool_calls)} calls` : "no data";
+  $("#acc-repairs").textContent = fmtInt(data.repairs || 0);
+  $("#acc-input-err").textContent = fmtInt(data.input_errors || 0);
+  $("#acc-dedupes").textContent = fmtInt(data.read_dedupes || 0);
 }
 
 function renderTeam() {

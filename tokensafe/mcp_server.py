@@ -1788,6 +1788,31 @@ _GRAPH_TOOLS = {
 }
 
 
+def _input_error(
+    tool_name: str,
+    reason: str,
+    *,
+    fix: str,
+    example: Optional[Dict[str, Any]] = None,
+) -> dict:
+    """Actionable error for caller-fixable bad arguments; never suggests abandoning the tool."""
+    clean_reason = (reason or "invalid input").strip()
+    clean_fix = (fix or "check the tool parameters and retry").strip()
+    lines = [f"✖ {tool_name}: {clean_reason}", f"Fix: {clean_fix}"]
+    if example is not None:
+        lines.append(f"Retry with: {json.dumps(example, ensure_ascii=False)}")
+    try:
+        _get_safe_tracker().record_event(
+            session_id=_mcp_session_id(),
+            event_type="COMMAND_SHAPE",
+            original_tokens=0,
+            optimized_tokens=0,
+            details={"tool": tool_name, "error_class": "invalid_input", "invalid_input": True},
+        )
+    except Exception:
+        pass
+    return {"isError": True, "content": [{"type": "text", "text": "\n".join(lines)}]}
+
 def _fallback_error(tool_name: str, reason: str, hint: str = "") -> dict:
     """Returns a non-blocking, actionable error telling the AI model to try another approach."""
     clean_reason = (reason or "unknown error").strip()
@@ -2927,7 +2952,12 @@ def _project_memory_action(action: str, args: dict) -> dict:
     if action == "remember":
         text = str(args.get("text") or args.get("content") or "").strip()
         if not text:
-            return _fallback_error("session_context", "remember needs `text`")
+            return _input_error(
+                "session_context",
+                "remember needs `text`",
+                fix="pass non-empty `text` (e.g. a decision or preference note)",
+                example={"action": "remember", "kind": "decision", "text": "Use UTC timestamps"},
+            )
         try:
             entry = memory.remember(
                 str(args.get("kind") or "decision"),
@@ -2935,7 +2965,12 @@ def _project_memory_action(action: str, args: dict) -> dict:
                 files=args.get("files") if isinstance(args.get("files"), list) else None,
             )
         except ValueError as exc:
-            return _fallback_error("session_context", str(exc))
+            return _input_error(
+                "session_context",
+                str(exc),
+                fix="use kind='decision'|'note'|'preference' (preferences require 'key=value')",
+                example={"action": "remember", "kind": "decision", "text": text},
+            )
         payload = {"ok": True, "action": "remember", "entry": entry, "stored_at": memory.path}
     elif action == "recall":
         payload = memory.recall(str(args.get("query") or ""), limit=int(args.get("limit") or 10))
@@ -3475,14 +3510,24 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
     elif name == "repo_map":
         view = str(args.get("view") or "graph").strip().lower()
         if view not in _REPO_MAP_ACTIONS:
-            return _fallback_error("repo_map", f"unknown view '{view}' (expected graph|api|tree|importers)")
+            return _input_error(
+                "repo_map",
+                f"unknown view '{view}' (expected graph|api|tree|importers)",
+                fix="pass view='graph'|'api'|'tree'|'importers'",
+                example={"view": "graph", "project_path": args.get("project_path") or "."},
+            )
         mapped = _REPO_MAP_ACTIONS[view]
         if view == "tree" and not args.get("path"):
             args = dict(args, path=args.get("project_path") or ".")
         elif view in ("graph", "api") and not args.get("project_path") and args.get("path"):
             args = dict(args, project_path=args.get("path"))
         elif view == "importers" and not args.get("path"):
-            return _fallback_error("repo_map", "importers needs `path` (the file to inspect)")
+            return _input_error(
+                "repo_map",
+                "importers needs `path` (the file to inspect)",
+                fix="pass `path` pointing to a repository file",
+                example={"view": "importers", "path": "src/index.ts"},
+            )
         name = mapped
     elif name == "session_context":
         action = str(args.get("action") or "budget").strip().lower()
@@ -3493,12 +3538,22 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
         if action in ("ingress_show", "ingress_stats"):
             return _ingress_action(args)
         if action not in _SESSION_CONTEXT_ACTIONS:
-            return _fallback_error("session_context", f"unknown action '{action}'")
+            return _input_error(
+                "session_context",
+                f"unknown action '{action}'",
+                fix="pass a valid action: budget|compact|prune|mistakes|metrics|turn|remember|recall|forget|recall_transcript|ingress_show|ingress_stats",
+                example={"action": "budget"},
+            )
         name = _SESSION_CONTEXT_ACTIONS[action]
     elif name == "oumv":
         action = str(args.get("action") or "status").strip().lower()
         if action not in _OUMV_ACTIONS:
-            return _fallback_error("oumv", f"unknown action '{action}'")
+            return _input_error(
+                "oumv",
+                f"unknown action '{action}'",
+                fix="pass a valid action: status|observe|brief|understand|verify|mutate|graph|index|preview|build|cancel",
+                example={"action": "status"},
+            )
         oumv_call_meta["action"] = action
         # Target-repo routing: the MCP server inherits the host's cwd, so an agent
         # inspecting a second repo (workspace_dir, or `path` for the read actions)
@@ -3523,7 +3578,12 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
             ),
         )
         if ws_err:
-            return _fallback_error("oumv", ws_err)
+            return _input_error(
+                "oumv",
+                ws_err,
+                fix="pass workspace_dir pointing to the target project root",
+                example={"action": action, "workspace_dir": "/abs/path/to/repo"},
+            )
         if file_target:
             # NB: no local `from ... import GraphEngine` here — a function-local import
             # shadows the module-level name for the WHOLE of _dispatch_tool_call, and
@@ -3547,7 +3607,12 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
         if action == "compute":
             return _run_compute_action(args)
         if action not in _HELPER_ACTIONS:
-            return _fallback_error("run_helper", f"unknown action '{action}'")
+            return _input_error(
+                "run_helper",
+                f"unknown action '{action}'",
+                fix="pass a valid action: sanitize|guard|diff|deps|web|expand|image|compress|dict|bundle-probe|compute|review",
+                example={"action": "guard", "command": "ls -la"},
+            )
         name = _HELPER_ACTIONS[action]
 
     tracker = _get_safe_tracker()
@@ -3608,10 +3673,20 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
             elif isinstance(end_line, bool):
                 raise TypeError("end_line cannot be bool")
         except (TypeError, ValueError):
-            return _fallback_error("smart_read_file", "start_line/end_line must be integers")
+            return _input_error(
+                "smart_read_file",
+                "start_line/end_line must be integers",
+                fix="pass integer line numbers for start_line and end_line",
+                example={"path": str(args.get("path") or "src/app.py"), "start_line": 1, "end_line": 80},
+            )
 
         if end_line is not None and end_line < 1:
-            return _fallback_error("smart_read_file", "end_line must be >= 1")
+            return _input_error(
+                "smart_read_file",
+                "end_line must be >= 1",
+                fix="pass a positive 1-based end_line (>= 1)",
+                example={"path": str(args.get("path") or "src/app.py"), "start_line": 1, "end_line": 80},
+            )
         if start_line is not None:
             start_line = max(1, start_line)
 
@@ -3637,17 +3712,36 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                 must_exist=True,
             )
             if resolve_err:
-                return {"isError": True, "content": [{"type": "text", "text": f"File not found: {path}. {resolve_err}"}]}
+                return _input_error(
+                    "smart_read_file",
+                    f"File not found: {path}. {resolve_err}",
+                    fix="pass a valid repository-relative path with root='/abs/repo' or an existing absolute path",
+                    example={"path": path, "root": active_ws or "/abs/repo"},
+                )
             path = resolved
 
         if not path or not os.path.exists(path):
-            return {"isError": True, "content": [{"type": "text", "text": f"File not found: {path}"}]}
+            return _input_error(
+                "smart_read_file",
+                f"File not found: {path or '<empty>'}",
+                fix="pass `path` (or `endpoint` / `targets` / `package_name`+`symbol`) pointing to an existing file",
+                example={"path": "src/app.py", "symbol": "main"},
+            )
         if is_plugin_or_system_dir(path):
-            return _fallback_error("smart_read_file", f"refusing to read from system root or plugin dir '{path}'")
+            return _input_error(
+                "smart_read_file",
+                f"refusing to read from system root or plugin dir '{path}'",
+                fix="pass a file inside your project workspace instead of a system or plugin directory",
+            )
         try:
             st = os.stat(path)
             if not stat.S_ISREG(st.st_mode):
-                return _fallback_error("smart_read_file", f"path is not a regular file: {path}")
+                return _input_error(
+                    "smart_read_file",
+                    f"path is not a regular file: {path}",
+                    fix="pass a file path (use repo_map(view='tree', path=...) to inspect directories)",
+                    example={"path": f"{path}/<filename>"},
+                )
         except OSError as e:
             return _fallback_error("smart_read_file", f"cannot stat path: {e}")
 
@@ -3762,9 +3856,11 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
 
         if os.path.splitext(path)[1].lower() in _IMAGE_EXTENSIONS:
             if not args.get("include_image"):
-                return _fallback_error(
+                return _input_error(
                     "smart_read_file",
                     f"'{os.path.basename(path)}' is an image; pass include_image=true to attach a downscaled preview",
+                    fix="set include_image=true to inspect an image file",
+                    example={"path": path, "include_image": True},
                 )
             return _render_image_peek(path, args, tracker)
 
@@ -3987,7 +4083,12 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                     return {"content": [{"type": "text", "text": deduped}]}
             content, err = _read_line_slice(path, start_line, end_line)
             if err:
-                return _fallback_error("smart_read_file", err)
+                return _input_error(
+                    "smart_read_file",
+                    err,
+                    fix="adjust start_line/end_line to valid 1-based bounds within the file (start_line <= end_line)",
+                    example={"path": path, "start_line": 1, "end_line": 80},
+                )
             slice_lines = (content or "").splitlines()
             slice_first = start_line if start_line is not None else 1
             slice_last = slice_first + len(slice_lines) - 1 if slice_lines else max(1, slice_first - 1)
@@ -4147,9 +4248,18 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
     elif name == "smart_bundle":
         targets = args.get("targets")
         if not isinstance(targets, list) or not targets:
-            return _fallback_error("smart_bundle", "missing required 'targets' array of {path, symbol} objects")
+            return _input_error(
+                "smart_read_file",
+                "missing required 'targets' array of {path, symbol} objects",
+                fix="pass a non-empty `targets` list of {path, symbol} objects",
+                example={"targets": [{"path": "src/a.py", "symbol": "Foo"}]},
+            )
         if len(targets) > 8:
-            return _fallback_error("smart_bundle", "too many targets (max 8)")
+            return _input_error(
+                "smart_read_file",
+                "too many targets (max 8)",
+                fix="split `targets` into batches of at most 8 items",
+            )
         if is_quota_exceeded:
             LicenseManager.should_emit_quota_banner(tracker, session_id=_mcp_session_id(), every_n_turns=5)
             tier_msg = _tier_quota_limit_msg(quota)
@@ -4168,7 +4278,12 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
         unresolved: List[str] = []
         for t in targets:
             if not isinstance(t, dict) or not str(t.get("path") or "").strip():
-                return _fallback_error("smart_bundle", "each target must be {path: str, symbol?: str}")
+                return _input_error(
+                    "smart_read_file",
+                    "each target must be {path: str, symbol?: str}",
+                    fix="ensure every item in `targets` is an object with a non-empty `path`",
+                    example={"targets": [{"path": "src/a.py", "symbol": "Foo"}]},
+                )
             raw_p = str(t["path"]).strip()
             if os.path.isabs(raw_p):
                 target_p = os.path.abspath(raw_p)
@@ -4181,7 +4296,11 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                     continue
                 target_p = resolved_p
             if is_plugin_or_system_dir(target_p):
-                return _fallback_error("smart_bundle", f"refusing to read from system root or plugin dir '{raw_p}'")
+                return _input_error(
+                    "smart_read_file",
+                    f"refusing to read from system root or plugin dir '{raw_p}'",
+                    fix="pass project file paths inside your workspace",
+                )
             by_file.setdefault(target_p, []).append(str(t.get("symbol") or "").strip())
 
         missing = unresolved + [p for p in by_file if not os.path.isfile(p)]
@@ -4660,7 +4779,12 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
             }
         target_file = str(args.get("path") or args.get("file_path") or "").strip()
         if not target_file:
-            return _fallback_error("repo_map", "importers needs `path` (the file to inspect)")
+            return _input_error(
+                "repo_map",
+                "importers needs `path` (the file to inspect)",
+                fix="pass `path` pointing to a repository file",
+                example={"view": "importers", "path": "src/index.ts"},
+            )
         graph = GraphEngine.get_instance(target_abs)
         limit = args.get("limit")
         try:
@@ -4807,7 +4931,12 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
             args.get("root") or args.get("project_path") or args.get("root_dir")
         )
         if not path and not explicit_root:
-            return _fallback_error("list_dir", "missing required 'path' argument")
+            return _input_error(
+                "list_dir",
+                "missing required 'path' argument",
+                fix="pass `path` (or `project_path`/`root`) pointing to a directory",
+                example={"path": "."},
+            )
 
         # An explicit project_path is the base for a relative path. Before this,
         # `path` shadowed it and joined to the session workspace, so repo_map
@@ -4826,7 +4955,12 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
 
         base_dir = _abs_candidate(str(explicit_root)) if explicit_root else None
         if base_dir and not os.path.isdir(base_dir):
-            return _fallback_error("list_dir", f"project_path not found or not a directory: '{explicit_root}'")
+            return _input_error(
+                "list_dir",
+                f"project_path not found or not a directory: '{explicit_root}'",
+                fix="pass an existing directory path in `project_path` or `root`",
+                example={"path": ".", "project_path": "/abs/path/to/repo"},
+            )
 
         if not path:
             abs_path = base_dir
@@ -4839,9 +4973,18 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
 
         if not os.path.isdir(abs_path):
             where = f" (resolved from '{path}' under '{base_dir}')" if base_dir and not os.path.isabs(path) else ""
-            return _fallback_error("list_dir", f"directory not found: {abs_path}{where}")
+            return _input_error(
+                "list_dir",
+                f"directory not found: {abs_path}{where}",
+                fix="pass an existing directory in `path` (with `root` if relative to another repo)",
+                example={"path": ".", "root": str(base_dir or active_ws or "/abs/repo")},
+            )
         if is_plugin_or_system_dir(abs_path):
-            return _fallback_error("list_dir", f"refusing to inspect system root or plugin dir '{path}'")
+            return _input_error(
+                "list_dir",
+                f"refusing to inspect system root or plugin dir '{path}'",
+                fix="pass a directory inside your project workspace",
+            )
         system_roots = {"/", "/Users", "/home", "/root", os.path.expanduser("~")}
         depth = _safe_int(args.get("depth"), 2, lo=1, hi=4)
         if abs_path in system_roots:
@@ -4865,7 +5008,12 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
     elif name == "scoped_search":
         query = args.get("query") or args.get("q") or args.get("pattern") or args.get("text") or ""
         if not query:
-            return _fallback_error("scoped_search", "missing required 'query' argument")
+            return _input_error(
+                "scoped_search",
+                "missing required 'query' argument",
+                fix="pass a non-empty `query` string (or `queries=[...]` for batch search)",
+                example={"query": "MySymbol", "scope": "code"},
+            )
 
         raw_scope = str(args.get("scope") or "all").strip()
         raw_path = args.get("project_path") or args.get("path") or args.get("root_dir") or args.get("directory")
@@ -4882,7 +5030,12 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
             else:
                 base_dir = os.path.abspath(str(raw_cwd))
             if not os.path.isdir(base_dir):
-                return _fallback_error("scoped_search", f"invalid 'cwd': '{raw_cwd}' is not a directory")
+                return _input_error(
+                    "scoped_search",
+                    f"invalid 'cwd': '{raw_cwd}' is not a directory",
+                    fix="pass an existing repository root directory in `root`/`cwd`",
+                    example={"query": query, "root": active_ws or "/abs/repo"},
+                )
         else:
             base_dir = active_ws
 
@@ -4904,11 +5057,12 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                         None,
                     )
                     tried = os.path.abspath(os.path.join(scope_root, raw_path)) if scope_root else raw_path
-                    return _fallback_error(
+                    return _input_error(
                         "scoped_search",
                         f"path '{raw_path}' does not exist (resolved to '{tried}' from '{scope_root or 'no root'}'). "
-                        f"Pass the repo root as 'cwd' plus a repo-relative path, or an absolute path."
-                        + (f" {_resolve_err}" if _resolve_err and "ambiguous" in _resolve_err else ""),
+                        + (f"{_resolve_err}" if _resolve_err and "ambiguous" in _resolve_err else ""),
+                        fix="pass the repo root as 'root'/'cwd' plus a repo-relative 'path', or an absolute path",
+                        example={"query": query, "path": ".", "root": scope_root or "/abs/repo"},
                     )
                 target_path = resolved
             else:
@@ -4926,18 +5080,31 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                     inside_base = False
                 target_path = os.path.abspath(str(base_dir)) if inside_base else os.path.dirname(single_file)
             if is_plugin_or_system_dir(target_path):
-                return _fallback_error("scoped_search", f"refusing to search system root or plugin dir '{raw_path}'")
+                return _input_error(
+                    "scoped_search",
+                    f"refusing to search system root or plugin dir '{raw_path}'",
+                    fix="pass a file or directory inside your project workspace",
+                )
         elif raw_cwd and base_dir:
             # An explicit cwd/root is the search root. `_resolve_project_root`
             # never reads `cwd`, so `scoped_search(cwd=X, query=...)` searched
             # the session root (possibly another repo) instead of X.
             target_path = base_dir
             if is_plugin_or_system_dir(target_path):
-                return _fallback_error("scoped_search", f"refusing to search system root or plugin dir '{raw_cwd}'")
+                return _input_error(
+                    "scoped_search",
+                    f"refusing to search system root or plugin dir '{raw_cwd}'",
+                    fix="pass a project root directory in `root`/`cwd`",
+                )
         else:
             resolved_path, err = _resolve_project_root(args)
             if err or not resolved_path:
-                return _fallback_error("scoped_search", err or "unspecified project_path")
+                return _input_error(
+                    "scoped_search",
+                    err or "unspecified project_path",
+                    fix="pass `root` or `project_path` pointing to the repository directory",
+                    example={"query": query, "root": "/abs/path/to/repo"},
+                )
             target_path = resolved_path
 
         # 2. Smart scope routing: handle agents passing subdirectories or extensions in `scope`
@@ -4951,13 +5118,23 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                 within_base = False
             if os.path.isdir(candidate_subdir):
                 if not within_base or is_plugin_or_system_dir(candidate_subdir):
-                    return _fallback_error("scoped_search", f"refusing to search outside target directory via scope '{raw_scope}'")
+                    return _input_error(
+                        "scoped_search",
+                        f"refusing to search outside target directory via scope '{raw_scope}'",
+                        fix="use scope='code'|'config'|'all' or a relative subdirectory inside the repo root",
+                        example={"query": query, "scope": "code"},
+                    )
                 target_path = candidate_subdir
                 scope = "all"
             elif "/" in raw_scope or "\\" in raw_scope:
                 if os.path.exists(candidate_subdir):
                     if not within_base or is_plugin_or_system_dir(candidate_subdir):
-                        return _fallback_error("scoped_search", f"refusing to search outside target directory via scope '{raw_scope}'")
+                        return _input_error(
+                            "scoped_search",
+                            f"refusing to search outside target directory via scope '{raw_scope}'",
+                            fix="use scope='code'|'config'|'all' or a relative path inside the repo root",
+                            example={"query": query, "scope": "code"},
+                        )
                     target_path = candidate_subdir
                     if os.path.isfile(target_path):
                         single_file = target_path
@@ -5491,7 +5668,12 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
             from tokensafe.batch_editor import execute_batch_edits
             edits = args.get("edits")
             if not edits:
-                return _fallback_error("apply_edits", "missing required 'edits' list")
+                return _input_error(
+                    "apply_edits",
+                    "missing required 'edits' list",
+                    fix="pass a non-empty `edits` array of {path, hunks:[{target, replacement}]} objects",
+                    example={"edits": [{"path": "src/app.py", "hunks": [{"target": "old", "replacement": "new"}]}]},
+                )
             # Single-file shorthand: a top-level `path` fills every edit that omits one.
             # ZCode validates tool input against this schema before dispatch, so rejecting
             # {path, edits:[{hunks}]} costs a whole round trip and the model re-emits the
@@ -5501,12 +5683,34 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                 for edit in edits:
                     if isinstance(edit, dict) and not edit.get("path"):
                         edit["path"] = shorthand_path
+            elif (
+                isinstance(edits, list)
+                and len(edits) == 1
+                and isinstance(edits[0], dict)
+                and not str(edits[0].get("path") or "").strip()
+                and (args.get("cwd") or args.get("root"))
+            ):
+                alias_vals = []
+                for alias_key in ("file", "filename", "target_file"):
+                    for container in (args, edits[0]):
+                        val = container.get(alias_key)
+                        if isinstance(val, str) and val.strip() and val.strip() not in alias_vals:
+                            alias_vals.append(val.strip())
+                if len(alias_vals) == 1:
+                    edits[0]["path"] = alias_vals[0]
             if isinstance(edits, list):
                 for index, edit in enumerate(edits):
                     if not (isinstance(edit, dict) and str(edit.get("path") or "").strip()):
-                        return _fallback_error(
+                        suggested_root = args.get("root") or args.get("cwd") or _workspace_root() or "/abs/repo"
+                        return _input_error(
                             "apply_edits",
                             f"edits[{index}].path is required (or pass a top-level path)",
+                            fix=f"either set `edits[{index}].path` or pass a top-level `path` shorthand (alongside `cwd`/`root`)",
+                            example={
+                                "root": suggested_root,
+                                "path": "src/app.py",
+                                "edits": [{"path": "src/app.py", "hunks": [{"target": "old", "replacement": "new"}]}],
+                            },
                         )
             best_effort = bool(args.get("best_effort", False))
             dry_run = bool(args.get("dry_run", False))
@@ -5538,7 +5742,12 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
             # the resolver rebases them to repo-relative values and names the root.
             edits, abs_base, abs_err = rebase_edits(edits, cwd=raw_cwd)
             if abs_err:
-                return _fallback_error("apply_edits", abs_err)
+                return _input_error(
+                    "apply_edits",
+                    abs_err,
+                    fix="pass `root`/`cwd` pointing to one repository root with repo-relative paths inside it",
+                    example={"root": active_ws or "/abs/repo", "edits": [{"path": "src/app.py", "hunks": [{"target": "old", "replacement": "new"}]}]},
+                )
             if abs_base:
                 cwd = abs_base
             elif raw_cwd:
@@ -5546,9 +5755,18 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
             else:
                 cwd, err = _resolve_project_root(args)
                 if err or not cwd:
-                    return _fallback_error("apply_edits", err or "unspecified project workspace cwd")
+                    return _input_error(
+                        "apply_edits",
+                        err or "unspecified project workspace cwd",
+                        fix="pass `root` or `cwd` pointing to the repository root directory",
+                        example={"root": "/abs/path/to/repo", "edits": edits},
+                    )
             if is_plugin_or_system_dir(cwd):
-                return _fallback_error("apply_edits", f"refusing to run apply_edits in system root or plugin dir '{cwd}'")
+                return _input_error(
+                    "apply_edits",
+                    f"refusing to run apply_edits in system root or plugin dir '{cwd}'",
+                    fix="pass `root`/`cwd` pointing to your project repository",
+                )
             foreign_note = _foreign_root_note(cwd)
 
             # Deterministic recovery for a repeated hunk target: if the session just
@@ -5573,7 +5791,12 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                     optimized_tokens=0,
                     details={"cmd": str(verify or "")[:100], "reason": str(res.get("error") or "")}
                 )
-                return _fallback_error("apply_edits", str(res.get("error") or "verify command blocked"))
+                return _input_error(
+                    "apply_edits",
+                    str(res.get("error") or "verify command blocked"),
+                    fix="pass a safe project test command in `verify` or set verify='off'",
+                    example={"root": cwd, "edits": edits, "verify": "off"},
+                )
             applied_files = res.get("applied_files") or []
             lines = []
             verify_red = isinstance(res.get("verify"), dict) and res["verify"].get("passed") is False
@@ -5591,9 +5814,15 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
             elif verify_red and not edit_errors and res.get("rolled_back"):
                 lines.append("✖ Inline verify failed — edits rolled back (strict_verify).")
             else:
-                lines.append(f"✖ Batch edits failed ({edit_errors} error(s)).")
-                for f in res.get("failed_files", []):
-                    lines.append(f"  - `{f.get('path')}`: {f.get('error')}")
+                top_err = str(res.get("error") or "").strip()
+                if top_err and not edit_errors:
+                    lines.append(f"✖ Batch edits failed: {top_err}")
+                else:
+                    lines.append(f"✖ Batch edits failed ({edit_errors} error(s)).")
+                    if top_err:
+                        lines.append(f"  {top_err}")
+                    for f in res.get("failed_files", []):
+                        lines.append(f"  - `{f.get('path')}`: {f.get('error')}")
 
             if res.get("applied_files"):
                 if not res.get("success") and edit_errors:
@@ -5780,7 +6009,12 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                     q_spec["type"] = "regex" if q_spec.pop("use_regex") else "text"
                 queries = [q_spec]
             if not queries:
-                return _fallback_error("batch_search", "missing required 'queries' list")
+                return _input_error(
+                    "batch_search",
+                    "missing required 'queries' list",
+                    fix="pass a non-empty `queries` list of {pattern, type?, path?, glob?} objects",
+                    example={"queries": [{"pattern": "MySymbol", "type": "text"}]},
+                )
 
             raw_cwd = args.get("root") or args.get("cwd") or args.get("project_path") or args.get("path")
             active_ws = _workspace_root()
@@ -5789,14 +6023,28 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                     raw_cwd, base=active_ws, mode="read", must_exist=True
                 )
                 if resolve_err:
-                    return _fallback_error("batch_search", resolve_err)
+                    return _input_error(
+                        "batch_search",
+                        resolve_err,
+                        fix="pass a valid repository root directory in `root`/`cwd`",
+                        example={"queries": queries, "root": active_ws or "/abs/repo"},
+                    )
                 cwd = os.path.dirname(resolved) if os.path.isfile(resolved) else resolved
             else:
                 cwd, err = _resolve_project_root(args)
                 if err or not cwd:
-                    return _fallback_error("batch_search", err or "unspecified project_path")
+                    return _input_error(
+                        "batch_search",
+                        err or "unspecified project_path",
+                        fix="pass `root` or `project_path` pointing to the repository root",
+                        example={"queries": queries, "root": "/abs/repo"},
+                    )
             if is_plugin_or_system_dir(cwd):
-                return _fallback_error("batch_search", f"refusing to search system root or plugin dir '{cwd}'")
+                return _input_error(
+                    "batch_search",
+                    f"refusing to search system root or plugin dir '{cwd}'",
+                    fix="pass `root`/`cwd` pointing to your project workspace",
+                )
 
             safe_queries: List[Dict[str, Any]] = []
             real_cwd = os.path.realpath(cwd)
@@ -5815,10 +6063,10 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                 if sub_p:
                     sub_abs = os.path.realpath(os.path.normpath(os.path.join(cwd, str(sub_p))))
                     if is_plugin_or_system_dir(sub_abs):
-                        return _fallback_error(
+                        return _input_error(
                             "batch_search",
-                            f"refusing subquery path in a system/plugin dir '{sub_abs}' "
-                            f"(project root '{real_cwd}')",
+                            f"refusing subquery path in a system/plugin dir '{sub_abs}' (project root '{real_cwd}')",
+                            fix="pass subquery paths inside your project root",
                         )
                     try:
                         inside = os.path.commonpath([real_cwd, sub_abs]) == real_cwd
@@ -5826,11 +6074,11 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                         inside = False
                     if not inside:
                         if not os.path.isabs(str(sub_p)):
-                            return _fallback_error(
+                            return _input_error(
                                 "batch_search",
-                                f"subquery path '{sub_p}' resolves to '{sub_abs}', outside project root "
-                                f"'{real_cwd}'. One call searches one root: pass that repo as cwd/project_path "
-                                f"with repo-relative paths, and split queries for other repos into separate calls.",
+                                f"subquery path '{sub_p}' resolves to '{sub_abs}', outside project root '{real_cwd}'.",
+                                fix="pass that repo as `root`/`cwd` with repo-relative subquery paths, and split other repos into separate calls",
+                                example={"root": real_cwd, "queries": [{"pattern": "foo", "path": "."}]},
                             )
                         outside.append(sub_abs)
                     path_abs[len(q_copies)] = sub_abs
@@ -5845,11 +6093,11 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                         if len(outside) != len(path_abs)
                         else "they share no single enclosing project directory"
                     )
-                    return _fallback_error(
+                    return _input_error(
                         "batch_search",
-                        f"subquery paths resolve outside project root '{real_cwd}' and {detail}. "
-                        f"One call searches one root: pass that repo as cwd/project_path with "
-                        f"repo-relative paths, and split queries for other repos into separate calls.",
+                        f"subquery paths resolve outside project root '{real_cwd}' and {detail}.",
+                        fix="pass that repo as `root`/`cwd` with repo-relative paths, and split queries for other repos into separate calls",
+                        example={"root": real_cwd, "queries": [{"pattern": "foo", "path": "."}]},
                     )
                 rebased_from = cwd
                 cwd = shared_root

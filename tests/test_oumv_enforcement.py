@@ -313,6 +313,12 @@ class TestOumvEnforcementAndMonorepo(unittest.TestCase):
         self.assertIn("String Catalogs", UNIFIED_TOKENSAFE_RULE)
         self.assertIn("dict lint", UNIFIED_TOKENSAFE_RULE)
         self.assertIn("String Catalogs", TOKENSAFE_DIRECTIVES)
+        expected_test_line = "Run tests via 'tokensafe tests [cmd]' or 'tokensafe wrap \"<cmd>\"'"
+        self.assertIn(expected_test_line, TOKENSAFE_DIRECTIVES)
+        self.assertIn(expected_test_line, UNIFIED_TOKENSAFE_RULE)
+        agent_setup = (os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "docs", "AGENT_SETUP.md"))
+        with open(agent_setup, "r", encoding="utf-8") as fh:
+            self.assertIn(expected_test_line, fh.read())
 
 
 class TestFastApiDevRewrite(unittest.TestCase):

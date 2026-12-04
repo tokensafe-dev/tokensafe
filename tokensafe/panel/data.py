@@ -192,6 +192,7 @@ def _stats(tracker: Any) -> Dict[str, Any]:
         "by_agent": summary.get("by_agent") or {},
         "breakdown": summary.get("breakdown") or {},
         "oumv_adoption": tracker.get_oumv_adoption(),
+        "command_accuracy": tracker.get_command_accuracy(),
     }
 
 
@@ -288,6 +289,7 @@ def overview() -> Dict[str, Any]:
             "quality": quality,
             "license": _cached("license", 30.0, lambda: _safe(lambda: _license(tracker), {})),
             "health": _cached("health", 30.0, lambda: _safe(lambda: _health(tracker), {})),
+            "command_accuracy": stats.get("command_accuracy") or {},
         }
 
     return _cached("overview", 1.5, build)

@@ -1205,7 +1205,26 @@ def _execute_batch_edits_impl(
             relocated_hunks: List[Dict[str, Any]] = list(prior_prepared.get("relocated") or [])
         else:
             if not os.path.exists(abs_path):
-                failed_files.append({"path": rel_path, "error": f"File '{rel_path}' does not exist on disk."})
+                hint = ""
+                if not os.path.isabs(rel_path):
+                    try:
+                        from tokensafe.workspace_roots import known_roots
+                        matches = [
+                            root for root in known_roots()
+                            if os.path.exists(os.path.join(root, rel_path))
+                        ]
+                        if len(matches) == 1:
+                            root_match = matches[0]
+                            hint = f" did you mean '{root_match}/{rel_path}'? re-send with cwd='{root_match}'"
+                    except Exception:
+                        pass
+                failed_files.append({
+                    "path": rel_path,
+                    "error": (
+                        f"File '{rel_path}' does not exist on disk "
+                        f"(base_dir='{base_dir}', real_base='{real_base}').{hint}"
+                    ),
+                })
                 continue
 
             try:

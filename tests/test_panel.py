@@ -7,6 +7,8 @@ machine state. The server tests use a real loopback socket on an ephemeral port.
 
 import json
 import os
+import shutil
+import socket
 import tempfile
 import threading
 import time
@@ -402,6 +404,74 @@ class TestTeamDashboardData(unittest.TestCase):
         self.assertEqual(local["bytes"], 2048)
         data.invalidate("team")
 
+
+class TestPanelHardening(PanelTestBase):
+    def test_strict_port_fails_when_busy_and_port_fallback_opts_in(self):
+        holder = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        holder.bind(("127.0.0.1", 0))
+        holder.listen(1)
+        self.addCleanup(holder.close)
+        busy_port = holder.getsockname()[1]
+
+        with mock.patch("tokensafe.panel.server._find_port_owner_pid", return_value=42424):
+            with self.assertRaises(panel_server.PortInUseError) as ctx:
+                panel_server.create_server("127.0.0.1", busy_port)
+        self.assertIn(f"port {busy_port} is in use", str(ctx.exception))
+        self.assertIn("pid 42424", str(ctx.exception))
+        self.assertEqual(panel.run(port=busy_port, host="127.0.0.1", open_browser=False), 3)
+
+        srv, actual_port = panel_server.create_server("127.0.0.1", busy_port, port_fallback=True)
+        try:
+            self.assertGreater(actual_port, busy_port)
+        finally:
+            srv.server_close()
+
+    def test_text_asset_reloads_on_mtime_change_without_restart(self):
+        assets_copy = os.path.join(self.root, "assets_copy")
+        shutil.copytree(panel_server.ASSETS_DIR, assets_copy)
+        with mock.patch.object(panel_server, "ASSETS_DIR", assets_copy):
+            srv, port = panel_server.create_server("127.0.0.1", 0)
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/assets/app.css", timeout=5) as r1:
+                    before = r1.read().decode("utf-8")
+                css_path = os.path.join(assets_copy, "app.css")
+                updated = before + "\n/* live-reload-marker */\n"
+                with open(css_path, "w", encoding="utf-8") as handle:
+                    handle.write(updated)
+                st = os.stat(css_path)
+                os.utime(css_path, ns=(st.st_atime_ns, st.st_mtime_ns + 2_000_000_000))
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/assets/app.css", timeout=5) as r2:
+                    after = r2.read().decode("utf-8")
+                self.assertIn("live-reload-marker", after)
+                with self.assertRaises(urllib.error.HTTPError) as missing_err:
+                    urllib.request.urlopen(f"http://127.0.0.1:{port}/assets/nope.css", timeout=5)
+                self.assertEqual(missing_err.exception.code, 404)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                t.join(timeout=5)
+
+    def test_panel_status_prints_state_and_cli_rejects_unknown_flag(self):
+        srv, port = panel_server.create_server("127.0.0.1", 0)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            state_file = os.path.join(self.data_dir, "panel_state.json")
+            panel._write_state(state_file, "127.0.0.1", port, self.root)
+            st = panel.status(state_file)
+            self.assertTrue(st["running"])
+            self.assertEqual(st["pid"], os.getpid())
+            self.assertEqual(st["assets_dir"], os.path.abspath(panel_server.ASSETS_DIR))
+            from tokensafe.cli import main as cli_main
+            with self.assertRaises(SystemExit) as cm:
+                cli_main(["panel", "--bogus-flag"])
+            self.assertEqual(cm.exception.code, 2)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=5)
 
 if __name__ == "__main__":
     unittest.main()

@@ -17,7 +17,7 @@ import sys
 import time
 
 from . import discovery
-from .server import create_server
+from .server import ASSETS_DIR, PortInUseError, create_server
 
 _REMOTE_ENV = "TOKENSAFE_PANEL_ALLOW_REMOTE"
 _STATE_ENV = "TOKENSAFE_PANEL_STATE"
@@ -92,6 +92,7 @@ def _write_state(path: str, host: str, port: int, project: str) -> None:
     record = {
         "schema": 1, "kind": _STATE_KIND, "pid": os.getpid(),
         "host": host, "port": int(port), "url": f"http://{host}:{int(port)}/",
+        "assets_dir": os.path.abspath(ASSETS_DIR),
         "project": project, "started_at": round(time.time(), 3),
         "version": __version__,
     }
@@ -116,6 +117,7 @@ def status(state_file: str = "") -> dict:
         "running": bool(live),
         "url": live.get("url") or record.get("url") or "",
         "pid": _pid_of(live or record),
+        "assets_dir": live.get("assets_dir") or record.get("assets_dir") or "",
         "project": live.get("project") or record.get("project") or "",
         "version": live.get("version") or record.get("version") or "",
     }
@@ -179,7 +181,7 @@ def _open_browser(url: str) -> None:
 
 def run(port: int = 7788, host: str = "127.0.0.1", open_browser: bool = True,
         project: str = "", verbose: bool = False, state_file: str = "",
-        print_port: bool = False) -> int:
+        print_port: bool = False, port_fallback: bool = False) -> int:
     host = (host or "127.0.0.1").strip()
     if not _is_loopback(host) and os.environ.get(_REMOTE_ENV, "").strip().lower() not in ("1", "true", "yes", "on"):
         print(f"\n  \033[31m✗ panel binds to {host}, which is not loopback.\033[0m")
@@ -203,7 +205,10 @@ def run(port: int = 7788, host: str = "127.0.0.1", open_browser: bool = True,
             return 2
 
     try:
-        server, actual_port = create_server(host, int(port), verbose=verbose)
+        server, actual_port = create_server(host, int(port), verbose=verbose, port_fallback=port_fallback)
+    except PortInUseError as exc:
+        print(f"\n  \033[31m✗ {exc}\033[0m\n")
+        return 3
     except OSError as exc:
         print(f"\n  \033[31m✗ could not start the panel server: {exc}\033[0m\n")
         return 1
@@ -213,6 +218,7 @@ def run(port: int = 7788, host: str = "127.0.0.1", open_browser: bool = True,
     _write_state(path, host, actual_port, session_root or "")
     print("\n  \033[1m\033[36m⚡ TOKENSAFE CONTROL PANEL\033[0m")
     print(f"  Panel:   \033[36m{url}\033[0m")
+    print(f"  Assets:  serving {os.path.abspath(ASSETS_DIR)} (pid {os.getpid()})")
     print(f"  Project: {session_root or '(none - open one from the panel, or run from a project)'}")
     print("  \033[2mCtrl+C stops the panel. Loopback only.\033[0m\n", flush=True)
     if print_port:

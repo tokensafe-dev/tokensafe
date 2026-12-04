@@ -115,5 +115,59 @@ class ApplyEditsShorthandTest(unittest.TestCase):
         self.assertEqual(props["edits"]["items"]["properties"]["hunks"]["items"]["required"], ["target", "replacement"])
 
 
+    def test_single_edit_alias_with_cwd_fills_path(self):
+        for key in ("file", "filename", "target_file"):
+            with self.subTest(alias=key):
+                with open(self.path, "w", encoding="utf-8") as handle:
+                    handle.write(SOURCE)
+                result = handle_tool_call(
+                    "apply_edits",
+                    {
+                        "cwd": self.tmp,
+                        key: "app.py",
+                        "edits": [{"hunks": [{"target": "def a():\n    return 1", "replacement": "def a():\n    return 7"}]}],
+                    },
+                )
+                text = result["content"][0]["text"]
+                self.assertNotIn("isError", result, text)
+                self.assertIn("return 7", self.read())
+
+    def test_ambiguous_alias_names_both_fixes_and_retry_payload(self):
+        result = handle_tool_call(
+            "apply_edits",
+            {
+                "cwd": self.tmp,
+                "file": "app.py",
+                "filename": "other.py",
+                "edits": [{"hunks": [{"target": "def a():\n    return 1", "replacement": "def a():\n    return 8"}]}],
+            },
+        )
+        self.assertTrue(result.get("isError"))
+        text = result["content"][0]["text"]
+        self.assertIn("edits[0].path", text)
+        self.assertIn("top-level `path`", text)
+        self.assertIn("Retry with:", text)
+
+    def test_missing_file_reports_base_dir_and_known_root_hint(self):
+        from tokensafe.workspace_roots import known_roots, reset_roots
+        prev = known_roots()
+        self.addCleanup(reset_roots, prev)
+        other_root = tempfile.mkdtemp(prefix="tokensafe_wrong_cwd_")
+        self.addCleanup(shutil.rmtree, other_root, ignore_errors=True)
+        reset_roots([self.tmp])
+        result = handle_tool_call(
+            "apply_edits",
+            {
+                "cwd": other_root,
+                "edits": [{"path": "app.py", "hunks": [{"target": "return 1", "replacement": "return 9"}]}],
+            },
+        )
+        self.assertTrue(result.get("isError"))
+        text = result["content"][0]["text"]
+        self.assertIn("base_dir=", text)
+        self.assertIn("real_base=", text)
+        self.assertIn("did you mean", text)
+        self.assertIn(f"re-send with cwd='{os.path.realpath(self.tmp)}'", text)
+
 if __name__ == "__main__":
     unittest.main()
