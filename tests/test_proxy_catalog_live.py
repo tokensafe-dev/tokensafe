@@ -194,8 +194,17 @@ class TestCatalogFoldOverHttp(unittest.TestCase):
                            "prompt_tokens_details": {"cached_tokens": 0}}
         _Upstream.captures = []
         self._post(self._request(_catalog()))
-        with proxy_module._CACHE_STATE_LOCK:
-            armed = bool(proxy_module._COLD_CACHE_PENDING)
+        # Arming happens while the proxy drains the upstream response, so the
+        # client can return first. Polling instead of a bare assert: under coverage
+        # instrumentation the gap widens and the immediate check failed on CI.
+        deadline = time.monotonic() + 5.0
+        armed = False
+        while time.monotonic() < deadline:
+            with proxy_module._CACHE_STATE_LOCK:
+                if proxy_module._COLD_CACHE_PENDING:
+                    armed = True
+                    break
+            time.sleep(0.02)
         self.assertTrue(armed, "a 60k prompt with 0 cached tokens must arm force_fold")
 
     def test_warm_prompt_does_not_arm_it(self):
