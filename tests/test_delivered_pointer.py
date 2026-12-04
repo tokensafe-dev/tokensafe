@@ -35,6 +35,8 @@ class TestDeliveredPointerPersistence(unittest.TestCase):
         mcp._IN_PROCESS_DELIVERED.clear()
         mcp._DELIVERED_SESSION = ""
         mcp._EPOCH_GEN = 0
+        mcp._delivered_last_write = 0.0
+        mcp._delivered_timer = None
 
     def tearDown(self):
         self._reset_state()
