@@ -199,6 +199,10 @@ class PanelHandler(BaseHTTPRequestHandler):
         if path == "/favicon.ico":
             self._send_bytes(204, b"", "image/x-icon")
             return
+        if path == "/healthz":
+            # Unauthenticated on purpose: a desktop shell needs liveness, not data.
+            self._send_json(200, {"ok": True, "kind": "tokensafe-panel", "pid": os.getpid()})
+            return
         if parts and parts[0] == "assets":
             key = "/".join(parts[1:])
             entry = self._server.assets.get(key)

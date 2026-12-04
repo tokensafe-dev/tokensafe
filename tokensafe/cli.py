@@ -728,6 +728,14 @@ def main(argv: Optional[List[str]] = None):
             print(f"\n\033[32m✔ Synchronized {res['synced_count']} installed/configured agent environment(s).\033[0m\n")
         else:
             AgentInstaller.run_interactive()
+        if "--open-panel" in args:
+            # The install already printed what changed; the panel is where the
+            # numbers land, so open it instead of asking for another command.
+            # Never automatic: CI and headless shells run `--all`.
+            from tokensafe import panel as _panel
+            sys.exit(_panel.run(open_browser=True))
+        print(f"\n  Control panel: \033[36mtokensafe panel\033[0m"
+              f"   desktop app: \033[36mtokensafe desktop\033[0m\n")
 
     elif command in ("uninstall", "remove", "unlink-all"):
         from tokensafe.installer import AgentInstaller
@@ -2786,6 +2794,7 @@ def main(argv: Optional[List[str]] = None):
             print("Reset cancelled.")
 
     elif command in ("panel", "gui"):
+        import json as _json
         from tokensafe import panel as _panel
 
         port_val = 7788
@@ -2793,6 +2802,10 @@ def main(argv: Optional[List[str]] = None):
         open_browser = True
         project_val = ""
         verbose = False
+        state_file_val = ""
+        print_port = False
+        want_status = False
+        want_stop = False
         i = 1
         while i < len(args):
             arg = args[i]
@@ -2820,6 +2833,17 @@ def main(argv: Optional[List[str]] = None):
             elif arg == "--project" and nxt is not None:
                 project_val = nxt
                 i += 1
+            elif arg.startswith("--state-file="):
+                state_file_val = arg.split("=", 1)[1]
+            elif arg == "--state-file" and nxt is not None:
+                state_file_val = nxt
+                i += 1
+            elif arg == "--print-port":
+                print_port = True
+            elif arg == "--status":
+                want_status = True
+            elif arg == "--stop":
+                want_stop = True
             elif arg in ("--no-open", "--headless"):
                 open_browser = False
             elif arg in ("--verbose", "-v"):
@@ -2827,14 +2851,61 @@ def main(argv: Optional[List[str]] = None):
             elif arg in ("--help", "-h"):
                 print(
                     "\n  tokensafe panel [--port N|0] [--host H] [--no-open] [--project PATH] [--verbose]\n"
+                    "                   [--state-file PATH] [--print-port] [--status [--json] | --stop]\n"
                     "\n  Starts a local GUI control panel (loopback only by default): measured savings,\n"
                     "  engine/OUMV versions, per-project OUMV wiring + permissions, curated commands.\n"
                     "  --port 0 picks a free port; --no-open prints the URL without a browser.\n"
+                    "  --state-file advertises the port for a desktop shell (default ~/.tokensafe/data/panel.json).\n"
+                    "  --print-port also prints TOKENSAFE_PANEL_PORT=<n>; --status/--stop act on that file.\n"
                 )
                 return
             i += 1
+        if want_status or want_stop:
+            report = _panel.status(state_file_val)
+            if want_stop:
+                stopped, message = _panel.stop(state_file_val)
+                report.update(stopped=stopped, message=message)
+                report["running"] = _panel.status(state_file_val)["running"]
+            if "--json" in args:
+                print(_json.dumps(report, indent=2))
+            elif report.get("stopped"):
+                print(f"\n  Panel stopped ({report['url']})\n")
+            elif report["running"]:
+                print(f"\n  Panel:   {report['url']}  (pid {report['pid']})")
+                print(f"  Project: {report['project']}\n")
+            else:
+                detail = f" {report['message']}" if report.get("message") else ""
+                print(f"\n  Panel is not running.{detail}\n")
+            sys.exit(0 if report["running"] or report.get("stopped") else 1)
         sys.exit(_panel.run(port=port_val, host=host_val, open_browser=open_browser,
-                            project=project_val, verbose=verbose))
+                            project=project_val, verbose=verbose,
+                            state_file=state_file_val, print_port=print_port))
+
+    elif command == "desktop":
+        from tokensafe import desktop as _desktop
+
+        app_val = ""
+        i = 1
+        while i < len(args):
+            arg = args[i]
+            nxt = args[i + 1] if i + 1 < len(args) else None
+            if arg.startswith("--app="):
+                app_val = arg.split("=", 1)[1]
+            elif arg == "--app" and nxt is not None:
+                app_val = nxt
+                i += 1
+            elif arg == "--where":
+                print(_desktop.find() or "not installed")
+                return
+            i += 1
+        started, message = _desktop.launch(app_val)
+        if started:
+            print(f"\n  TokenSafe desktop started: {message}\n")
+            return
+        print(f"\n  {message}\n")
+        print("  The same control panel opens in your browser without it:",
+              "\n    tokensafe panel\n")
+        sys.exit(1)
 
     elif command in ("review", "gatekeeper"):
         import json as _json
