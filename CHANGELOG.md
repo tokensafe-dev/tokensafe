@@ -1,5 +1,45 @@
 # Changelog
 
+## 5.8.0
+
+### Changed
+
+- **Output Guard measures instead of blocking.** The PreToolUse hook runs after the content
+  was generated, so a deny never saved those output tokens — in one session it started a
+  104K-token retry cascade. Writes, wide Edits and `create`+`overwrite` now go through;
+  `OUTPUT_GUARD` records 0 savings and `details.overspend_tokens` (summed into
+  `output_overspend_tokens`). `TOKENSAFE_OUTPUT_GUARD=enforce` restores the old policy.
+- **A requested line range is paged from the top.** `smart_read_file(start_line, end_line)`
+  fills the response with the leading lines and cuts at the end, naming the exact
+  continuation; the old head+tail fold left a hole in the middle of 51 reads. The read
+  window counts delivered lines only.
+- **`expand` is paged.** A block larger than one response comes back in pages
+  (`TOKENSAFE_EXPAND_MAX_BYTES`, default 8600) instead of being cut in the middle by the
+  host; a block that fits is still restored byte-exact.
+- **String catalogs: a ranged read returns the lines.** The digest applies to an unranged
+  read only, its advice carries the real `dict show --locale <l> --keys a.b` syntax, and
+  `run_helper` accepts `root` (the dict root fell back to the installed package dir).
+
+### Added
+
+- **Target-less range hunks in `apply_edits`.** `{start_line, end_line, replacement}`
+  replaces exactly those lines — the cheapest edit, no old text to emit.
+- **Mismatch diagnosis.** A missed target gets a diff against the closest block and the
+  exits that finish the edit in one retry; `match_whitespace: true` applies at a block
+  that differs only in whitespace.
+- **Anti-stuck on a repeated identical failure.** The second identical failing call gets a
+  first line saying the repeat cannot succeed, and a row in the mistakes ledger.
+
+### Fixed
+
+- **`git add -A` in a sibling repository.** The guard follows `cd <repo> &&` and asks git
+  for the repository; a folder of repositories no longer reports a neighbour's
+  gitignored `.env`.
+- `smart_read_file` with `start_line > end_line` suggests the caller's own bounds in order
+  instead of a fixed `1–80`.
+- Re-delivered cache hits are no longer headed `TokenSafe Subagent Firewall` on the main
+  thread; the `consider symbol=… or targets=[…]` hint (39 showings, no conversions) is gone.
+
 ## 5.7.2 (unreleased)
 
 ### Fixed

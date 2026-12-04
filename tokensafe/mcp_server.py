@@ -1254,9 +1254,9 @@ TOOLS = [{'name': 'smart_read_file',
                                                                                                        'items': {'type': 'string'}},
                                                                                                        'start_line': {'type': 'integer'},
                                                                                                        'end_line': {'type': 'integer'},
-                                                                                                       'replace_all': {'type': 'boolean'}},
-                                                                                        'required': ['target',
-                                                                                                     'replacement']}}},
+                                                                                                       'replace_all': {'type': 'boolean'},
+                                                                                                       'match_whitespace': {'type': 'boolean'}},
+                                                                                        'required': ['replacement']}}},
                                                      }},
                                  'path': {'type': 'string',
                                           'description': 'Single-file shorthand: fills the path of every edit '
@@ -1460,7 +1460,7 @@ TOOLS = [{'name': 'smart_read_file',
                                             'description': 'expand: 0-based line offset for paging a large restore'},
                                  'limit': {'type': 'integer',
                                            'minimum': 1,
-                                           'description': 'expand: maximum lines to return (omit for the rest)'},
+                                           'description': 'expand: max lines per page (omit: as many as fit one response)'},
                                  'image_path': {'type': 'string'},
                                  'max_edge': {'type': 'integer'},
                                  'prompt': {'type': 'string'},
@@ -1490,21 +1490,53 @@ def _tighten_apply_edits_schema() -> None:
             continue
         hunks = tool["inputSchema"]["properties"]["edits"]["items"]["properties"]["hunks"]
         hunks["description"] = (
-            "Replacement hunks. Each item is an object with `target`/`replacement` "
-            "(+ optional `start_line`/`end_line`/`replace_all`); never place a bare "
+            "Replacement hunks. Each item is an object with `replacement` and either "
+            "`target` (exact text) or both `start_line`+`end_line` (replaces exactly those "
+            "lines: the cheapest edit, no old text to emit); never place a bare "
             "`{end_line: N}` object in this array. Copy start_line/end_line from the read "
             "slice header (`// --- Lx-Ly`): a target that occurs more than once is rejected "
             "with the occurrence lines and a scoped retry, and a ranged hunk is never "
-            "ambiguous. The tool auto-scopes when the last read window contains exactly "
-            "one occurrence."
+            "ambiguous. A target that misses gets a diff and the exact lines to retry on. "
+            "The tool auto-scopes when the last read window contains exactly one occurrence."
+        )
+        hunks["items"]["properties"]["target"]["description"] = (
+            "Exact text to replace. Omit it and give both start_line and end_line to "
+            "replace exactly those lines"
         )
         hunks["items"]["properties"]["start_line"]["description"] = (
             "1-based first line to search; take it from the slice header (// --- Lx-Ly)"
         )
-        hunks["items"]["properties"]["end_line"]["description"] = "1-based last line to search"
+        hunks["items"]["properties"]["end_line"]["description"] = (
+            "1-based last line to search, or of the lines to replace when target is omitted"
+        )
+        hunks["items"]["properties"]["match_whitespace"]["description"] = (
+            "Apply at the block equal to target modulo whitespace (blank lines, indentation, "
+            "trailing space) instead of failing; only when exactly one block matches"
+        )
 
 
 _tighten_apply_edits_schema()
+
+
+def _tighten_run_helper_schema() -> None:
+    """`root` names the project for the helpers that resolve one (dict above all).
+
+    The dict root fell back to the server cwd — the installed package dir — and
+    the schema offered no way to name the project, so two dict calls in the
+    2026-12-04 transcripts dead-ended there and the catalogs were read raw.
+    """
+    for tool in TOOLS:
+        if tool.get("name") != "run_helper":
+            continue
+        props = tool["inputSchema"]["properties"]
+        props["root"] = {
+            "type": "string",
+            "description": "Project root for dict/deps/diff/compute when the server cwd is not the project",
+        }
+        props["cwd"] = {"type": "string", "description": "Alias of root"}
+
+
+_tighten_run_helper_schema()
 
 # The full profile is the legacy-compatible surface; it must still expose the
 # turn-footer tool, or a host that reconnects with TOKENSAFE_MCP_PROFILE=full
@@ -1819,6 +1851,32 @@ def _input_error(
     except Exception:
         pass
     return {"isError": True, "content": [{"type": "text", "text": "\n".join(lines)}]}
+
+def _apply_edit_miss_kind(error: str) -> str:
+    """Class of one failed apply_edits hunk, for the meter."""
+    if "whitespace_only" in error:
+        return "whitespace_only"
+    if "content_differs" in error:
+        return "content_differs"
+    if "occurs" in error or "places" in error:
+        return "ambiguous"
+    if "not found" in error:
+        return "not_found"
+    return "other"
+
+
+def _dict_error(message: str) -> dict:
+    """An error of run_helper(action='dict') that does not point at a raw read.
+
+    `_fallback_error` advises "fall back to standard read_file"; for a string
+    catalog that is the most expensive way to get a value, and the digest trap
+    of the 2026-12-04 transcripts ended exactly there.
+    """
+    return {
+        "isError": True,
+        "content": [{"type": "text", "text": f"⚠️ TokenSafe run_helper(action='dict'): {message}"}],
+    }
+
 
 def _fallback_error(tool_name: str, reason: str, hint: str = "") -> dict:
     """Returns a non-blocking, actionable error telling the AI model to try another approach."""
@@ -3203,7 +3261,7 @@ def handle_tool_call(name: str, args: dict) -> dict:
                 if not is_ts_payload:
                     _remember_delivered(abs_path, symbol, eff_dep_mode, cur_hash)
                     # Never overwrite cached skeleton with a firewall header or pointer hit
-                    if not text_out.startswith("// [TokenSafe Subagent Firewall:"):
+                    if not AgentFirewall.is_cache_hit_header(text_out):
                         try:
                             AgentFirewall.record_cache(
                                 session_id=_mcp_session_id(),
@@ -3928,9 +3986,11 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                 pass
 
         # String catalogs (i18n messages): 100% payload, AST folding cannot help.
-        # A digest + reversible anchor replaces the whole file.
+        # A digest + reversible anchor replaces the whole file — unless the caller
+        # named a line range: that is a read (v5.8.0; the digest used to come back
+        # for it too, while advising exactly that ranged read).
         from tokensafe.format_parsers.i18n_strings import StringCatalogReducer
-        if StringCatalogReducer.is_string_catalog(path):
+        if StringCatalogReducer.is_string_catalog(path) and start_line is None and end_line is None:
             try:
                 with open(path, "r", encoding="utf-8", errors="replace") as f:
                     raw_cat_text = f.read()
@@ -4090,33 +4150,43 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                     return {"content": [{"type": "text", "text": deduped}]}
             content, err = _read_line_slice(path, start_line, end_line)
             if err:
+                example = {"path": path, "start_line": 1, "end_line": 80}
+                if (
+                    isinstance(start_line, int) and isinstance(end_line, int)
+                    and end_line > 0 and start_line > end_line
+                ):
+                    # The caller's own bounds, in order (v5.8.0): "lines 1-80" sent a
+                    # start=200/end=100 request nowhere near what it asked for.
+                    example = {"path": path, "start_line": end_line, "end_line": start_line}
                 return _input_error(
                     "smart_read_file",
                     err,
                     fix="adjust start_line/end_line to valid 1-based bounds within the file (start_line <= end_line)",
-                    example={"path": path, "start_line": 1, "end_line": 80},
+                    example=example,
                 )
-            slice_lines = (content or "").splitlines()
+            requested_lines = (content or "").splitlines()
             slice_first = start_line if start_line is not None else 1
-            slice_last = slice_first + len(slice_lines) - 1 if slice_lines else max(1, slice_first - 1)
-            _remember_read_window(path, slice_first, slice_last)
-            range_label = f"{slice_first}-{slice_last}" if slice_lines else str(slice_first)
+            requested_last = slice_first + len(requested_lines) - 1 if requested_lines else max(1, slice_first - 1)
             prefetch_block = ""
             if not sym_clean or eff_dep_mode == "full":
                 prefetch_block, _ = DependencyPrefetcher.prefetch_for_file(path)
-            slice_header = f"// [TOCP Raw Slice: lines {range_label} of {os.path.basename(path)}]\n"
-            slice_hint = ""
-            try:
-                with _LAST_READ_WINDOWS_LOCK:
-                    window_count = len(_LAST_READ_WINDOWS.get(os.path.realpath(path), []))
-                if window_count == 4:
-                    slice_hint = (
-                        f"\n// [TokenSafe: 4 line slices of {os.path.basename(path)} this "
-                        f"session — consider symbol=... or targets=[...] to cut round trips]"
-                    )
-            except OSError:
-                pass
-            delivered = (prefetch_block or "") + slice_header + (content or "") + slice_hint
+            # One response, filled from the top and cut at the end (v5.8.0): 51
+            # ranged reads in the 2026-12-04 transcripts came back as 20 head +
+            # 15 tail lines with a hole in the middle. The prelude goes first.
+            prefetch_block, page_text, cut = _page_range_slice(
+                prefetch_block, os.path.basename(path), slice_first, content or ""
+            )
+            slice_last = cut - 1 if cut else requested_last
+            # Only the delivered lines count as read: hunk auto-scoping and the
+            # slice dedup must not trust a line the caller never saw.
+            _remember_read_window(path, slice_first, slice_last)
+            range_label = f"{slice_first}-{slice_last}" if requested_lines else str(slice_first)
+            delivered = (
+                (prefetch_block or "")
+                + f"// [TOCP Raw Slice: lines {range_label} of {os.path.basename(path)}]\n"
+                + page_text
+                + (_slice_continuation(cut, requested_last) if cut else "")
+            )
             # A requested line range is a read, not an optimization: the caller already
             # knew what it wanted and any agent does the same with offset/limit. Charging
             # the whole file as the counterfactual credited 257k tokens to a 30-line read
@@ -4128,7 +4198,8 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                 original_tokens=delivered_tokens,
                 optimized_tokens=delivered_tokens,
                 details={"file": os.path.basename(path), "lines": range_label,
-                         "symbol": sym_clean[:120], "counterfactual": "same_range"}
+                         "symbol": sym_clean[:120], "counterfactual": "same_range",
+                         "paged": bool(cut)}
             )
             return {"content": [{"type": "text", "text": delivered}]}
 
@@ -4538,22 +4609,29 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                     val = "1"
                 flags[key.replace("-", "_")] = val
             i += 1
-        root = str(
-            args.get("cwd") or args.get("root") or args.get("path")
-            or flags.get("root") or safe_getcwd()
-        )
+        explicit_root = args.get("root") or args.get("cwd") or args.get("path") or flags.get("root")
+        root = str(explicit_root or safe_getcwd())
         messages_dir = _dict.resolve_messages_dir(root)
+        tried = [root]
+        if not messages_dir and not explicit_root:
+            # The server cwd is often the installed package, not the project.
+            # Retry once in the repo of the current turn (as a 0-match search does).
+            fallback = _recent_hook_workspace(exclude=root)
+            if fallback:
+                tried.append(fallback)
+                messages_dir = _dict.resolve_messages_dir(fallback)
+                root = fallback
         if not messages_dir:
-            return _fallback_error(
-                "run_helper",
-                f"dict: no message catalog found under {root} (pass cwd or --root)",
+            return _dict_error(
+                f"no message catalog found under: {', '.join(tried)}. "
+                "Pass the project: run_helper(action='dict', command='lint --locale <l>', root='<project>')"
             )
         try:
             text, payload = _dict.run_command(messages_dir, sub, flags)
         except ValueError as exc:
-            return _fallback_error("run_helper", f"dict: {exc}")
+            return _dict_error(str(exc))
         except Exception as exc:
-            return _fallback_error("run_helper", f"dict failed: {type(exc).__name__}: {exc}")
+            return _dict_error(f"failed: {type(exc).__name__}: {exc}")
 
         # Measured: the catalog bytes the agent did not have to read.
         locale = flags.get("locale", "")
@@ -5244,7 +5322,7 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
         if not raw_hash:
             return _fallback_error("expand_ref", "missing required 'hash' argument")
         try:
-            from tokensafe.stash import retrieve_block_page
+            from tokensafe.stash import get_stash_dir, retrieve_block, retrieve_block_page
             try:
                 offset = max(0, int(args.get("offset") or 0))
             except (TypeError, ValueError):
@@ -5256,13 +5334,29 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                     limit = max(1, int(raw_limit))
                 except (TypeError, ValueError):
                     limit = None
-            content, total_lines, _total_chars = retrieve_block_page(
-                str(raw_hash), offset=offset, limit=limit)
-            if content is None:
+            full = retrieve_block(str(raw_hash))
+            if full is None:
                 return {
                     "isError": True,
                     "content": [{"type": "text", "text": f"Error: Stashed reference '{raw_hash}' not found or expired (retention is 7 days)."}]
                 }
+            # One page per response (v5.8.0): an uncapped restore was cut in
+            # the middle by the host above ~10K chars — 15 of 28 expands in the
+            # 2026-12-04 transcripts. A block that fits still comes back exact.
+            if offset == 0 and limit is None and _wire_bytes(full) <= _expand_page_bytes():
+                return {"content": [{"type": "text", "text": full}]}
+            fits = _expand_page_lines(full, offset, _expand_page_bytes())
+            if limit is None or limit > fits:
+                limit = fits
+            content, total_lines, _total_chars = retrieve_block_page(
+                str(raw_hash), offset=offset, limit=limit)
+            if content and _wire_bytes(content) > _expand_page_bytes():
+                # One line longer than a page: show its start and name the stash.
+                content = (
+                    _fit_prefix(content, _expand_page_bytes() - 400)
+                    + f"\n[TokenSafe: line {offset + 1} is longer than one page; the full line is in "
+                    f"{get_stash_dir()}/ — read it from there in parts]"
+                )
             if offset or limit is not None:
                 start_line = offset + 1 if total_lines else 0
                 end_line = min(total_lines, offset + (total_lines - offset if limit is None else limit))
@@ -5808,6 +5902,20 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
             lines = []
             verify_red = isinstance(res.get("verify"), dict) and res["verify"].get("passed") is False
             edit_errors = int(res.get("failed_count") or 0)
+            if edit_errors:
+                # Why the hunks missed (v5.8.0 meter): a later review reads the classes
+                # instead of reconstructing them from the transcripts.
+                kinds = set()
+                for failed in res.get("failed_files") or []:
+                    error = str(failed.get("error") or "")
+                    kinds.add(_apply_edit_miss_kind(error))
+                tracker.record_event(
+                    session_id=_mcp_session_id(),
+                    event_type="APPLY_EDIT_MISS",
+                    original_tokens=0,
+                    optimized_tokens=0,
+                    details={"files": edit_errors, "kinds": sorted(kinds)},
+                )
             if res.get("success"):
                 action_desc = "Validated" if dry_run else "Applied"
                 lines.append(f"✔ {action_desc} {res.get('applied_count', 0)} file(s) successfully.")
@@ -6499,6 +6607,24 @@ def _fold_text_for_guard(
                 if _wire_bytes(folded) <= limit_bytes:
                     return folded
 
+    # A raw line slice keeps its order: fill the budget from the top and cut
+    # at the end. Head+tail once answered 51 ranged reads with a hole in the
+    # middle (v5.8.0).
+    if tool_name in _SLICE_TOOLS and clean_text.startswith("// [TOCP Raw Slice: lines "):
+        head_line, _, body = clean_text.partition("\n")
+        note = "\n... [lines folded by TokenSafe Zero-Spill Guard; the rest is in the stash below] ...\n"
+        room = budget - _wire_bytes(head_line + "\n" + note + footer)
+        kept: List[str] = []
+        used = 0
+        for line in body.splitlines():
+            need = _wire_bytes(line + "\n")
+            if used + need > room:
+                break
+            kept.append(line)
+            used += need
+        if kept:
+            return head_line + "\n" + "\n".join(kept) + "\n" + note + footer
+
     lines = clean_text.splitlines()
     if len(lines) > 35:
         head = lines[:20]
@@ -6595,6 +6721,79 @@ def _cap_mcp_output_size(
     new_res = dict(result)
     new_res["content"] = new_content
     return new_res
+
+
+# One response carries this many wire bytes of text: the cap minus the envelope
+# headroom `_cap_mcp_output_size` reserves.
+_RESPONSE_BUDGET_BYTES = 8800 - _ENVELOPE_HEADROOM_BYTES
+
+
+def _slice_continuation(next_line: int, last_line: int) -> str:
+    """Tells the caller exactly where a paged line range continues."""
+    return (
+        f"// [TokenSafe: lines {next_line}-{last_line} of the requested range are not delivered "
+        f"(response budget) — re-read with start_line={next_line}, end_line={last_line}]\n"
+    )
+
+
+def _page_range_slice(
+    prefetch_block: str, name: str, first: int, content: str
+) -> Tuple[str, str, Optional[int]]:
+    """Cuts a requested line range to the leading lines that fit one response.
+
+    The page is filled from the top and cut at the end, never through the
+    middle, and the dependency prelude is dropped before any requested line.
+    Returns ``(prefetch, page_text, cut)``: `page_text` is the exact content
+    when everything fits, otherwise its first lines, and `cut` is the first
+    line that was left out (None when nothing was).
+    """
+    lines = content.splitlines()
+    whole = f"// [TOCP Raw Slice: lines {first}-{first + len(lines) - 1} of {name}]\n" + content
+    if _wire_bytes(prefetch_block + whole) <= _RESPONSE_BUDGET_BYTES:
+        return prefetch_block, content, None
+    if _wire_bytes(whole) <= _RESPONSE_BUDGET_BYTES:
+        return "", content, None
+
+    def _fits(count: int) -> bool:
+        last = first + count - 1
+        text = "".join(line + "\n" for line in lines[:count])
+        tail = _slice_continuation(first + count, first + len(lines) - 1)
+        return _wire_bytes(f"// [TOCP Raw Slice: lines {first}-{last} of {name}]\n" + text + tail) <= _RESPONSE_BUDGET_BYTES
+
+    low, high = 0, len(lines)  # an empty page fits, the whole range does not
+    while high - low > 1:
+        middle = (low + high) // 2
+        if _fits(middle):
+            low = middle
+        else:
+            high = middle
+    count = max(1, low)
+    return "", "".join(line + "\n" for line in lines[:count]), first + count
+
+
+def _expand_page_bytes() -> int:
+    """Wire bytes one expand page may carry (TOKENSAFE_EXPAND_MAX_BYTES, default
+    8600). Antigravity cuts any tool output above ~10K chars in the middle; a
+    page under this budget is never cut."""
+    try:
+        value = int(os.environ.get("TOKENSAFE_EXPAND_MAX_BYTES") or _RESPONSE_BUDGET_BYTES)
+    except (TypeError, ValueError):
+        value = _RESPONSE_BUDGET_BYTES
+    return max(512, value)
+
+
+def _expand_page_lines(text: str, offset: int, budget: int) -> int:
+    """How many lines of `text` from `offset` fit one page, footer included."""
+    room = budget - 160  # the "[TokenSafe: lines A-B of T — call expand_ref with offset=N …]" line
+    count = 0
+    used = 0
+    for line in text.splitlines()[offset:]:
+        need = _wire_bytes(line + "\n")
+        if count and used + need > room:
+            break
+        count += 1
+        used += need
+    return max(1, count)
 
 
 def _verify_default_enabled() -> bool:
@@ -7238,6 +7437,100 @@ def _shape_result(tool_name: str, raw: Any, tool_args: Optional[Dict[str, Any]] 
     return shaped
 
 
+# Anti-stuck for a repeated identical failure (v5.8.0). Three transcripts showed the
+# same failing apply_edits sent three times in a row: the error's retry advice (a line
+# range) could not fix a wrong target text. The second identical failure now says so
+# at the top of the result, before the error itself.
+_FAILED_CALLS: "OrderedDict[str, Tuple[int, str, float]]" = OrderedDict()
+_FAILED_CALLS_LOCK = threading.Lock()
+_FAILED_CALLS_MAX = 256
+_ANTI_STUCK_WINDOW_S = 1800.0
+_ANTI_STUCK_ERROR_CHARS = 2000
+
+
+def _call_fingerprint(tool_name: str, tool_args: Any) -> str:
+    try:
+        payload = json.dumps([tool_name, tool_args], sort_keys=True, default=str, ensure_ascii=False)
+    except Exception:
+        payload = f"{tool_name}:{tool_args!r}"
+    return hashlib.sha1(payload.encode("utf-8", "replace")).hexdigest()[:16]
+
+
+def _result_error_text(result: Any) -> str:
+    if not isinstance(result, dict) or not result.get("isError"):
+        return ""
+    parts = [str(b.get("text") or "") for b in (result.get("content") or []) if isinstance(b, dict)]
+    # An error with no text is still the same error on the repeat.
+    return "\n".join(parts).strip()[:_ANTI_STUCK_ERROR_CHARS] or "(no message)"
+
+
+def _anti_stuck_mark(tool_name: str, tool_args: Any, result: Any) -> Any:
+    """Prefixes the second identical failing call with an Anti-Stuck line.
+
+    An identical call that just failed with the same error cannot succeed when
+    repeated, so the second failure gets a first line that says so and a row in
+    the project mistakes ledger (source `mcp_repeat`). A success or a different
+    error resets the counter. The counter lives in this MCP process.
+    """
+    error_text = _result_error_text(result)
+    key = _call_fingerprint(tool_name, tool_args)
+    with _FAILED_CALLS_LOCK:
+        if not error_text:
+            _FAILED_CALLS.pop(key, None)
+            return result
+        now = time.monotonic()
+        prev = _FAILED_CALLS.get(key)
+        same = bool(prev and now - prev[2] <= _ANTI_STUCK_WINDOW_S and prev[1] == error_text)
+        repeat = (prev[0] + 1) if same else 1
+        _FAILED_CALLS[key] = (repeat, error_text, now)
+        _FAILED_CALLS.move_to_end(key)
+        while len(_FAILED_CALLS) > _FAILED_CALLS_MAX:
+            _FAILED_CALLS.popitem(last=False)
+    if repeat < 2:
+        return result
+    note = (
+        f"[TokenSafe Anti-Stuck] This exact {tool_name} call has now failed {repeat}x in a row "
+        "with the same result: repeating it cannot succeed. Change the call — follow the "
+        "'Next:' step in the error when there is one."
+    )
+    marked = dict(result) if isinstance(result, dict) else {"isError": True}
+    content = [dict(b) if isinstance(b, dict) else b for b in (marked.get("content") or [])]
+    if content and isinstance(content[0], dict):
+        content[0]["text"] = note + "\n" + str(content[0].get("text") or "")
+    else:
+        content = [{"type": "text", "text": note}]
+    marked["content"] = content
+    _record_anti_stuck_event(tool_name, repeat)
+    try:
+        args = tool_args if isinstance(tool_args, dict) else {}
+        target = next((str(args[k]) for k in ("path", "file_path", "command") if args.get(k)), tool_name)
+        from tokensafe.mistakes import MistakesLedger
+        MistakesLedger.record_failure(
+            summary=f"{tool_name} failed {repeat}x in a row with the same arguments",
+            file_path=target,
+            source="mcp_repeat",
+            details=error_text[:500],
+            project_root=_workspace_root(),
+        )
+    except Exception:
+        pass
+    return marked
+
+
+def _record_anti_stuck_event(tool_name: str, repeat: int) -> None:
+    try:
+        from tokensafe.metrics import MetricsTracker
+        MetricsTracker().record_event(
+            session_id=_mcp_session_id(),
+            event_type="ANTI_STUCK",
+            original_tokens=0,
+            optimized_tokens=0,
+            details={"tool": tool_name, "repeat": repeat},
+        )
+    except Exception:
+        pass
+
+
 def _supervise_call(call: _ToolCall) -> None:
     """Supervisor thread: waits for the runner, enforces timeout and cancellation."""
     tool_name = call.tool_name
@@ -7310,7 +7603,9 @@ def _supervise_call(call: _ToolCall) -> None:
         elif call.result is None:
             result = _shape_result(tool_name, _fallback_error(tool_name, "empty result returned"), call.args)
         else:
-            result = _shape_result(tool_name, call.result, call.args)
+            # Before shaping: the note stays inside the wire budget, and the failure
+            # text is compared before any fold marker is added.
+            result = _shape_result(tool_name, _anti_stuck_mark(tool_name, call.args, call.result), call.args)
     except Exception as exc:
         fallback = _fallback_error(tool_name, f"{type(exc).__name__}: {str(exc)}")
         try:

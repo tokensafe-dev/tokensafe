@@ -63,7 +63,10 @@ class TestFuzzyBlockHint(unittest.TestCase):
         self.assertIn("lines 4-6", hint)
         self.assertIn("start_line=4", hint)
         self.assertIn("end_line=6", hint)
-        self.assertIn("L4", hint)
+        # Only the differing lines are echoed (v5.8.0), never the whole block.
+        self.assertIn("-    value = compute2()", hint)
+        self.assertIn("+    value = compute()", hint)
+        self.assertNotIn("def beta", hint)
 
     def test_unrelated_target_reports_no_match(self):
         hint = _find_closest_line_hint("completely unrelated text", "alpha\nbeta\ngamma")

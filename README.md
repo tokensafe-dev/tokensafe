@@ -592,10 +592,10 @@ All hook adapters fail open: an internal error never stalls your agent. Failures
 |---|---|
 | `get_architecture_graph` | Architectural hotspots, dependency topology, and God Nodes detection before multi-file reading (persisted in SQLite cache) |
 | `get_api_surface` | Compact markdown map of all exported interfaces, classes, and types |
-| `smart_read_file` | AST-skeletonized file read preserving a target symbol and 1-hop dependencies; `endpoint="POST /api/x"` resolves route → handler body + path + line range + whole-file version in one call; OpenAPI/Prisma/GraphQL/SQL auto-slice; lockfiles/CSV/TSV/SQL dump auto-reduction with reversible stash |
+| `smart_read_file` | AST-skeletonized file read preserving a target symbol and 1-hop dependencies; `endpoint="POST /api/x"` resolves route → handler body + path + line range + whole-file version in one call; OpenAPI/Prisma/GraphQL/SQL auto-slice; lockfiles/CSV/TSV/SQL dump auto-reduction with reversible stash; a requested line range is paged from the top and cut at the end, naming the exact continuation |
 | `smart_bundle` | 3–8 related symbols across files in one call: merged skeletons, deduplicated shared imports, unified 1-hop signatures |
 | `scoped_search` | Sub-millisecond keyword and symbol search powered by native SQLite FTS5 trigram index with BM25 relevance ranking (<1ms) |
-| `expand_ref` | Reversible stash expansion: recovers original un-truncated content by its 8-char hex hash anchor (`#a1b2c3d4`) without re-running tools |
+| `expand_ref` | Reversible stash expansion: recovers original un-truncated content by its 8-char hex hash anchor (`#a1b2c3d4`) without re-running tools; a large block comes back as pages (`offset`/`limit`) that no host truncates |
 | `read_web_page` | Web reader & HTML-to-Markdown compactor: strips scripts, styles, navbars, and cookie banners (-80% to -95% tokens) |
 | `optimize_image` | Downscales oversized visual assets (>1024px) via Pillow or macOS `sips`, saving 50–75% vision tokens |
 | `prune_superseded` | Prunes obsolete intermediate tool reads that were superseded by subsequent edits or re-reads in long agent transcripts (-30-40% context) |
@@ -615,6 +615,13 @@ All hook adapters fail open: an internal error never stalls your agent. Failures
 | `oumv_verify` | Transactional verification and state invariant assertions |
 
 Observation is free on every plan. The write tools (`oumv_mutate`, `oumv_preview`, `oumv_verify`, `oumv_build`) need Solo or higher: guest and free run OUMV's read-only profile, where those methods are absent and answer `-32601`.
+</details>
+
+<details>
+<summary><b>Editing with <code>apply_edits</code></b></summary>
+
+A hunk is `{target, replacement}` — or, without `target`, both `start_line` and `end_line` to replace exactly those lines (the cheapest edit: no old text to emit). When a target misses, the error carries the diff against the closest block and the exact lines to retry on; `match_whitespace: true` applies at the block that differs only in whitespace.
+
 </details>
 
 <details>
@@ -687,7 +694,7 @@ The daemon keeps the proxy alive on `127.0.0.1:8765`, `on` rewires agents only a
 What runs where:
 
 - **Proxy-only (A/B/D)**: Tool Result Ledger (folds aged tool results in-flight, `TOKENSAFE_TOOL_LEDGER=0` to disable), session-stable cold-tool pruning (opt-in: `TOKENSAFE_TOOL_PRUNING=1`, `TOKENSAFE_TOOL_PRUNE_KEEP`, `TOKENSAFE_TOOL_PRUNE_ALLOWLIST`), managed-cloud history distillation (paid, opt-in: `TOKENSAFE_HISTORY_DISTILL=1`).
-- **Hooks (all agents)**: PostToolUse stdout compaction, PreToolUse shell/secret guards, Output Guard steering full-file writes to surgical edits, prompt compaction, history folding.
+- **Hooks (all agents)**: PostToolUse stdout compaction, PreToolUse shell/secret guards, Output Guard metering full-file rewrites (it runs after generation, so it never blocks for token reasons; `TOKENSAFE_OUTPUT_GUARD=enforce` restores deny/ask), prompt compaction, history folding.
 - Folded originals are archived under `~/.tokensafe/data/tool_ledger/` and every fold carries a deterministic re-hydration anchor — nothing is destroyed, and already-folded results are never re-processed (KV-cache stable).
 
 ### OUMV Retrofit: Universal Agent Runtime & Progressive Adoption

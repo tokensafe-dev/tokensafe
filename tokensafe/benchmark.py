@@ -503,7 +503,8 @@ class BenchmarkSuite:
                     out_base_tokens = task.get("baseline_output_tokens", 500)
                     if task.get("is_edit"):
                         # Baseline rewrites whole file (1600-2200 output tokens)
-                        # Optimized Output Guard enforces edit_file (80-120 diff tokens)
+                        # Optimized run edits (80-120 diff tokens) by the protocol; the
+                        # Output Guard only meters rewrites (v5.8.0)
                         out_opt_tokens = 95
                         opt_modeled_tokens += out_opt_tokens
                     elif "opt_output_tokens" in task:

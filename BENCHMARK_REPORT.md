@@ -59,4 +59,4 @@
 
 5. **Parametric Distillation Slot Cache**: `DistillationCache` caches normalized `<FILE_N>/<SYM_N>` S-expression templates (`0` external LLM tokens on structural repeats).
 
-6. **Command Sanitizer & Output Guard**: Intercepts `git diff` lockfiles, `git grep` leaks, unconstrained tests, and `write_file` whole-file rewrites.
+6. **Command Sanitizer & Output Guard**: Intercepts `git diff` lockfiles, `git grep` leaks and unconstrained tests; meters `write_file` whole-file rewrites (blocking is opt-in).

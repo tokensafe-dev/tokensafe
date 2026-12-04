@@ -391,8 +391,8 @@ def render_digest(
         lines.append("# arrays: " + "; ".join(arrays[:8]))
 
     lines.append(
-        '# values: run_helper(action=\'dict\', command="show <locale> <path>") '
-        "or smart_read_file(start_line=..., end_line=...)"
+        '# values: run_helper(action=\'dict\', command="show --locale <locale> --keys a.b[,c.d]", '
+        "root='<project>') or smart_read_file(start_line=..., end_line=...)"
     )
     return "\n".join(lines)
 

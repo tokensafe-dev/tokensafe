@@ -422,6 +422,7 @@ class TokenSafeGuard:
 
         cmd = command.strip()
         stages = [st for _, st in CommandSanitizer.split_stages(cmd) if st]
+        stage_cwds = cls._stage_cwds(stages, cwd or os.getcwd())
 
         # Credentials in command arguments (audit 2026-12-03): `curl -H
         # 'Authorization: ...'`, `export TOKEN=...` and `echo ...` used to reach
@@ -524,11 +525,11 @@ class TokenSafeGuard:
                     )
 
         # 2. Git Staging Protection for Sensitive Files (.env, private keys)
-        for stage in stages:
+        for stage, stage_cwd in zip(stages, stage_cwds):
             cmd_tok, cmd_args = cls._stage_cmd_tokens(stage)
             if cmd_tok != "git":
                 continue
-            git_dir = cwd or os.getcwd()
+            git_dir = stage_cwd
             sub_idx = 0
             while sub_idx < len(cmd_args):
                 a = cmd_args[sub_idx]
@@ -589,14 +590,19 @@ class TokenSafeGuard:
                             )
                         )
                 if blanket:
-                    sensitive = cls._find_unignored_sensitive_file(git_dir)
+                    # The repository decides what is ignored (v5.8.0). `cd site &&
+                    # git add -A` used to be judged by the shell's cwd — a folder
+                    # of repos — and walked into a neighbour's gitignored .env.
+                    repo_root = cls._git_toplevel(git_dir)
+                    sensitive = cls._find_unignored_sensitive_file(repo_root or git_dir)
                     if sensitive:
+                        where = f"working tree of '{repo_root}'" if repo_root else f"'{git_dir}'"
                         return GuardResult(
                             blocked=True,
                             check_name="GIT_SECRET_STAGING",
                             reason=(
                                 f"Blocked blanket git staging: '{cmd}'. "
-                                f"Unignored sensitive file '{sensitive}' detected in working tree. "
+                                f"Unignored sensitive file '{sensitive}' detected in the {where}. "
                                 f"Add '{sensitive}' to .gitignore or stage files explicitly to prevent credential leaks into git."
                             )
                         )
@@ -929,6 +935,51 @@ class TokenSafeGuard:
             f"• To inspect project exports & types: call 'tokensafe:repo_map(view=\"api\", project_path=...)'"
         )
 
+    @staticmethod
+    def _stage_cwds(stages: List[str], base_cwd: str) -> List[str]:
+        """Working directory in effect for every stage of a compound command.
+
+        `cd <repo> && git add -A` runs git in the repo, not in the shell's cwd:
+        the guard used to inspect its own cwd (often a folder of repos, or not a
+        repo at all) and walk the neighbours. Only `cd`/`pushd` with a plain,
+        resolvable path move it; anything else keeps the previous directory.
+        """
+        out: List[str] = []
+        current = base_cwd
+        for stage in stages:
+            cmd_tok, cmd_args = TokenSafeGuard._stage_cmd_tokens(stage)
+            target = None
+            if cmd_tok in ("cd", "pushd") and cmd_args:
+                candidate = os.path.expanduser(cmd_args[0])
+                plain = candidate and not candidate.startswith(("-", "$")) and not any(ch in candidate for ch in "`$(")
+                if plain:
+                    target = candidate if os.path.isabs(candidate) else os.path.join(current, candidate)
+            elif cmd_tok == "cd" and not cmd_args:
+                target = os.path.expanduser("~")
+            if target:
+                current = os.path.normpath(target)
+            out.append(current)
+        return out
+
+    @staticmethod
+    def _git_toplevel(git_dir: str) -> Optional[str]:
+        """Top-level directory of the repository `git_dir` belongs to, or None.
+
+        None means the directory is outside any repository, or git itself could
+        not answer. The caller then judges the folder's own files only, never a
+        nested repository (whose ignore rules it does not know).
+        """
+        try:
+            res = subprocess.run(
+                ["git", "-C", git_dir, "rev-parse", "--show-toplevel"],
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5
+            )
+        except Exception:
+            return None
+        if res.returncode == 0 and res.stdout.strip():
+            return os.path.realpath(res.stdout.strip())
+        return None
+
     @classmethod
     def _find_unignored_sensitive_file(cls, target_dir: str) -> Optional[str]:
         """
@@ -987,7 +1038,13 @@ class TokenSafeGuard:
         # 2. Fallback: bounded manual walk with cached .gitignore patterns
         ignore_patterns = cls._load_gitignore_patterns(target_dir)
         for root, dirs, files in os.walk(target_dir):
-            dirs[:] = [d for d in dirs if d not in (".git", "node_modules", ".venv", "venv", "__pycache__", "dist", "build", ".next", ".turbo")]
+            # A nested repository has its own ignore rules: this walk only knows
+            # `target_dir/.gitignore`, so it must never judge a repo's files.
+            dirs[:] = [
+                d for d in dirs
+                if d not in (".git", "node_modules", ".venv", "venv", "__pycache__", "dist", "build", ".next", ".turbo")
+                and not os.path.exists(os.path.join(root, d, ".git"))
+            ]
             for f in files:
                 if _is_sensitive_name(f):
                     full = os.path.join(root, f)

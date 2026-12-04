@@ -1,0 +1,204 @@
+"""A requested line range is paged from the top, never folded in the middle, and
+a large expand comes back as pages (v5.8.0).
+
+In the 2026-12-04 Antigravity transcripts 51 ranged reads came back as 20 head
++ 15 tail lines, and 15 of 28 expands were cut in the middle by the host.
+"""
+import os
+import re
+import shutil
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, PROJECT_ROOT)
+
+import tokensafe.mcp_server as mcp
+from tokensafe.stash import stash_block
+
+
+def _line(index):
+    return f"func handler{index:03d}(w http.ResponseWriter, r *http.Request) {{ serve(w, {index}) }}"
+
+
+class RangePageTest(unittest.TestCase):
+    def setUp(self):
+        # The quota verdict comes from the machine's cloud ledger; these cases are
+        # about paging, so the verdict is stubbed (see test_read_slice_dedupe).
+        quota_ok = {"tier": "team", "max_tokens_monthly": 10_000_000, "is_quota_exceeded": False}
+        for patcher in (
+            patch.object(mcp.LicenseManager, "check_quota", return_value=quota_ok),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+        self.ws = tempfile.mkdtemp(prefix="tokensafe_page_")
+        self.addCleanup(shutil.rmtree, self.ws, ignore_errors=True)
+        self.path = os.path.join(self.ws, "routes.go")
+        with open(self.path, "w", encoding="utf-8") as handle:
+            for index in range(1, 601):
+                handle.write(_line(index) + "\n")
+        patcher = patch.object(mcp, "_workspace_root", return_value=self.ws)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.stash = os.path.join(self.ws, "stash")
+        os.makedirs(self.stash)
+        patcher = patch("tokensafe.stash.get_stash_dir", return_value=self.stash)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        mcp._LAST_READ_WINDOWS.clear()
+        mcp._READ_SNAPSHOTS.clear()
+        self.addCleanup(mcp._LAST_READ_WINDOWS.clear)
+        self.addCleanup(mcp._READ_SNAPSHOTS.clear)
+
+    def _read(self, start, end):
+        res = mcp.handle_tool_call(
+            "smart_read_file", {"path": self.path, "start_line": start, "end_line": end}
+        )
+        self.assertNotIn("isError", res, res)
+        return res["content"][0]["text"]
+
+    @staticmethod
+    def _numbers(text):
+        return [
+            int(line.split("func handler")[1][:3])
+            for line in text.splitlines()
+            if line.startswith("func handler")
+        ]
+
+    @staticmethod
+    def _last_line_of(text):
+        return int(text.split("\n", 1)[0].split(" lines ")[1].split(" ")[0].split("-")[1])
+
+    def test_a_wide_range_is_filled_from_the_top_and_cut_at_the_end(self):
+        text = self._read(1, 600)
+        self.assertLessEqual(mcp._wire_bytes(text), mcp._RESPONSE_BUDGET_BYTES)
+        last = self._last_line_of(text)
+        # The budget holds ~110 of these 73-char lines; the old fold delivered 35.
+        self.assertGreaterEqual(last, 90)
+        numbers = self._numbers(text)
+        self.assertEqual(numbers, list(range(1, last + 1)))
+        self.assertIn(f"re-read with start_line={last + 1}, end_line=600", text)
+
+    def test_following_the_continuation_reads_the_rest_in_order(self):
+        first = self._read(1, 600)
+        last = self._last_line_of(first)
+        numbers = self._numbers(first)
+        for _ in range(10):
+            if "not delivered" not in first:
+                break
+            first = self._read(last + 1, 600)
+            self.assertTrue(first.startswith(f"// [TOCP Raw Slice: lines {last + 1}-"), first[:80])
+            last = self._last_line_of(first)
+            numbers.extend(self._numbers(first))
+        self.assertNotIn("not delivered", first)
+        self.assertEqual(numbers, list(range(1, 601)))
+
+    def test_only_the_delivered_lines_count_as_read(self):
+        last = self._last_line_of(self._read(1, 600))
+        windows = mcp._LAST_READ_WINDOWS[os.path.realpath(self.path)]
+        self.assertEqual([tuple(window) for window in windows], [(1, last)])
+
+    def test_a_range_that_fits_is_returned_untouched(self):
+        text = self._read(10, 40)
+        self.assertTrue(text.startswith("// [TOCP Raw Slice: lines 10-40 of routes.go]\n"))
+        self.assertNotIn("response budget", text)
+        self.assertEqual(self._numbers(text), list(range(10, 41)))
+
+    def test_an_inverted_range_suggests_the_callers_own_bounds_in_order(self):
+        res = mcp.handle_tool_call("smart_read_file", {"path": self.path, "start_line": 200, "end_line": 100})
+        self.assertTrue(res.get("isError"))
+        text = res["content"][0]["text"]
+        self.assertIn("cannot be greater than end_line", text)
+        # v5.8.0: the example used to be a fixed "lines 1-80", nowhere near.
+        self.assertIn("100", text)
+        self.assertIn("200", text)
+        self.assertLess(text.rindex("100"), text.rindex("200"))
+
+    def test_a_range_from_the_middle_pages_forward(self):
+        text = self._read(250, 900)  # end beyond EOF is clamped by the reader
+        first = 250
+        last = self._last_line_of(text)
+        self.assertEqual(self._numbers(text), list(range(first, last + 1)))
+        self.assertIn(f"re-read with start_line={last + 1}, end_line=600", text)
+
+    def test_the_fold_keeps_the_order_of_a_raw_slice(self):
+        # Safety net for a slice that still reaches the fold oversized.
+        big = "// [TOCP Raw Slice: lines 1-600 of routes.go]\n" + "".join(_line(i) + "\n" for i in range(1, 601))
+        folded = mcp._fold_text_for_guard(big, mcp._RESPONSE_BUDGET_BYTES, "smart_read_file", {})
+        self.assertLessEqual(mcp._wire_bytes(folded), mcp._RESPONSE_BUDGET_BYTES)
+        self.assertTrue(folded.startswith("// [TOCP Raw Slice: lines 1-600 of routes.go]\n"))
+        numbers = self._numbers(folded)
+        self.assertGreater(len(numbers), 35)
+        self.assertEqual(numbers, list(range(1, len(numbers) + 1)))
+        self.assertIn("lines folded by TokenSafe Zero-Spill Guard", folded)
+
+
+class ExpandPageTest(unittest.TestCase):
+    BLOCK = "".join(f"line {i:05d} " + "x" * 60 + "\n" for i in range(600))
+
+    def setUp(self):
+        self.stash = tempfile.mkdtemp(prefix="tokensafe_expand_")
+        self.addCleanup(shutil.rmtree, self.stash, ignore_errors=True)
+        patcher = patch("tokensafe.stash.get_stash_dir", return_value=self.stash)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.hash8, _marker = stash_block(self.BLOCK, source="test")
+
+    def _expand(self, **args):
+        res = mcp.handle_tool_call("expand_ref", {"hash": self.hash8, **args})
+        self.assertNotIn("isError", res, res)
+        return res["content"][0]["text"]
+
+    def test_a_large_expand_is_paged_and_never_exceeds_the_budget(self):
+        text = self._expand()
+        self.assertLessEqual(mcp._wire_bytes(text), mcp._expand_page_bytes())
+        match = re.search(r"\[TokenSafe: lines 1-(\d+) of 600 — call expand_ref with offset=(\d+) for the rest\]$", text)
+        self.assertIsNotNone(match, text[-120:])
+        self.assertEqual(match.group(1), match.group(2))
+        self.assertLess(int(match.group(1)), 600)
+
+    def test_following_the_offsets_restores_the_block(self):
+        parts = []
+        offset = 0
+        for _ in range(50):
+            text = self._expand(offset=offset)
+            body, _, footer = text.rpartition("\n[TokenSafe: lines ")
+            parts.append(body)
+            if "for the rest]" not in footer:
+                break
+            offset = int(re.search(r"offset=(\d+)", footer).group(1))
+        self.assertEqual("".join(parts), self.BLOCK)
+        self.assertTrue(footer.endswith("of 600]"), footer)
+
+    def test_a_block_that_fits_is_restored_byte_exact(self):
+        for block in ("alpha\nbeta\n", "alpha\nbeta", "\n", "a\n\n"):
+            with self.subTest(block=block):
+                hash8, _marker = stash_block(block, source="test")
+                self.assertEqual(mcp.handle_tool_call("expand_ref", {"hash": hash8})["content"][0]["text"], block)
+
+    def test_an_explicit_limit_above_the_page_is_reduced(self):
+        text = self._expand(limit=5000)
+        self.assertLessEqual(mcp._wire_bytes(text), mcp._expand_page_bytes())
+        self.assertIn("for the rest]", text)
+
+    def test_a_small_explicit_limit_is_honoured_as_before(self):
+        text = self._expand(limit=5)
+        self.assertTrue(text.endswith("[TokenSafe: lines 1-5 of 600 — call expand_ref with offset=5 for the rest]"))
+        self.assertEqual(text.count("\n"), 5 + 1)
+
+    def test_run_helper_expand_pages_the_same_way(self):
+        res = mcp.handle_tool_call("run_helper", {"action": "expand", "hash": self.hash8})
+        self.assertLessEqual(mcp._wire_bytes(res["content"][0]["text"]), mcp._expand_page_bytes())
+        self.assertIn("call expand_ref with offset=", res["content"][0]["text"])
+
+    def test_a_missing_reference_is_still_an_error(self):
+        res = mcp.handle_tool_call("expand_ref", {"hash": "deadbeef"})
+        self.assertTrue(res.get("isError"))
+        self.assertIn("not found or expired", res["content"][0]["text"])
+
+
+if __name__ == "__main__":
+    unittest.main()

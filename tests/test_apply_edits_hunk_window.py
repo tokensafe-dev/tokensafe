@@ -127,8 +127,11 @@ class ApplyEditsHunkWindowTest(unittest.TestCase):
         text = result["content"][0]["text"]
         self.assertTrue(result.get("isError"), text)
         self.assertIn("nor anywhere in the file", text)
-        # The closest line is reported from the file, so its number is usable.
-        self.assertIn("L10", text)
+        # The closest line is reported from the file with its number, and the
+        # other occurrence is named, so the range hunk is not offered blind.
+        self.assertIn("closest block is lines 10-10", text)
+        self.assertIn("a second candidate is at line 14", text)
+        self.assertNotIn("without 'target'", text)
 
 
 if __name__ == "__main__":

@@ -19,11 +19,20 @@ class TestBatchLimits(unittest.TestCase):
         with open(self.path, "w", encoding="utf-8") as f:
             f.write(self.content)
 
-    def test_create_overwrite_similar_file_rejected(self):
+    def test_create_overwrite_similar_file_allowed_by_default(self):
+        # The payload was generated before the check runs: metered, not rejected.
         result = execute_batch_edits(
             [{"path": "app.py", "create": self.content + "\n# note\n", "overwrite": True}],
             cwd=self.tmp,
         )
+        self.assertTrue(result["success"], result)
+
+    def test_create_overwrite_similar_file_rejected_under_enforce(self):
+        with patch.dict(os.environ, {"TOKENSAFE_OUTPUT_GUARD": "enforce"}):
+            result = execute_batch_edits(
+                [{"path": "app.py", "create": self.content + "\n# note\n", "overwrite": True}],
+                cwd=self.tmp,
+            )
         self.assertFalse(result["success"])
         self.assertIn("Output Guard", result["failed_files"][0]["error"])
 
@@ -78,15 +87,17 @@ class TestBatchLimits(unittest.TestCase):
         mode = os.stat(os.path.join(self.tmp, "created.py")).st_mode & 0o777
         self.assertEqual(mode, 0o644)
 
-    def test_wide_hunk_warns_but_succeeds(self):
+    def test_wide_hunk_is_metered_not_warned(self):
         replacement = "\n".join(f"def fn_{i}():\n    return {i + 100}" for i in range(40))
         result = execute_batch_edits(
             [{"path": "app.py", "hunks": [{"target": "def fn_0():\n    return 0", "replacement": replacement}]}],
             cwd=self.tmp,
         )
         self.assertTrue(result["success"])
-        self.assertTrue(result["warnings"])
-        self.assertIn("re-emits", result["warnings"][0]["message"])
+        # Metered, never warned: the old warning pushed wide hunks away right
+        # after the write guard denied the same rewrite.
+        self.assertEqual(result["warnings"], [])
+        self.assertEqual(result["wide_rewrites"], 1)
 
 
 if __name__ == "__main__":

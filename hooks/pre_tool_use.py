@@ -247,8 +247,8 @@ def _handle(payload: dict) -> dict:
         except Exception:
             pass
 
-    # 3. Output Guard (shared guard_write, v3.0.0): deny wholesale overwrite of
-    #    large existing files to enforce edit_file; ask on small-delta writes.
+    # 3. Output Guard (shared guard_write, v5.8.0 policy): meter a wholesale
+    #    overwrite and let it through; deny/ask only under TOKENSAFE_OUTPUT_GUARD=enforce.
     if canon_tool == "write":
         raw_path = str(args.get("Path") or args.get("path") or args.get("file_path") or "")
         path = _resolve_hook_path(raw_path, hook_cwd)

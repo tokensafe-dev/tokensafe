@@ -112,7 +112,9 @@ class ApplyEditsShorthandTest(unittest.TestCase):
         # The host must accept an edit object without `path` (the shorthand fills it);
         # a truly missing path is rejected by the handler with a named error.
         self.assertNotIn("required", props["edits"]["items"])
-        self.assertEqual(props["edits"]["items"]["properties"]["hunks"]["items"]["required"], ["target", "replacement"])
+        # `target` is optional (v5.8.0): a hunk may name start_line+end_line instead.
+        self.assertEqual(props["edits"]["items"]["properties"]["hunks"]["items"]["required"], ["replacement"])
+        self.assertIn("match_whitespace", props["edits"]["items"]["properties"]["hunks"]["items"]["properties"])
 
 
     def test_single_edit_alias_with_cwd_fills_path(self):

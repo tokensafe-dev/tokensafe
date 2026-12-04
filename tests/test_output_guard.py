@@ -5,7 +5,7 @@ import subprocess
 import os
 
 class TestOutputGuard(unittest.TestCase):
-    def test_write_file_on_existing_large_file_blocked(self):
+    def test_write_file_rewrite_denied_only_under_enforce(self):
         # Create a file with 60 lines
         with tempfile.NamedTemporaryFile("w+", delete=False, suffix=".ts") as f:
             for i in range(1, 65):
@@ -27,12 +27,25 @@ class TestOutputGuard(unittest.TestCase):
             ["python3", "hooks/pre_tool_use.py"],
             input=json.dumps(payload),
             text=True,
-            capture_output=True
+            capture_output=True,
+            env={**os.environ, "TOKENSAFE_OUTPUT_GUARD": "enforce"},
         )
         res = json.loads(proc.stdout)
         self.assertEqual(res["decision"], "deny")
         self.assertIn("Output Guard", res["reason"])
         self.assertIn("edit_file", res["reason"])
+
+        # Shipped default (TOKENSAFE_OUTPUT_GUARD=measure): the content was
+        # generated before the hook ran, so the same rewrite goes through.
+        proc = subprocess.run(
+            ["python3", "hooks/pre_tool_use.py"],
+            input=json.dumps({**payload, "conversationId": "test_output_guard_measure"}),
+            text=True,
+            capture_output=True,
+            env={k: v for k, v in os.environ.items() if k != "TOKENSAFE_OUTPUT_GUARD"},
+        )
+        res = json.loads(proc.stdout)
+        self.assertEqual(res["decision"], "allow")
 
         if os.path.exists(path):
             os.remove(path)

@@ -3,7 +3,7 @@ TokenSafe Reversible Hash Stash (v3.3.0).
 
 Stores raw tool, command, MCP, and file content folded or truncated by TokenSafe.
 Each folded block is tagged with an 8-character deterministic hex hash:
-    [TokenSafe folded: #a1b2c3d4 (184 lines omitted) — call run_helper(action="expand", hash="a1b2c3d4") to restore raw content]
+    [TokenSafe folded: #a1b2c3d4 (184 lines omitted) — call run_helper(action="expand", hash="a1b2c3d4") to restore raw content; a large block comes back paged — pass offset/limit]
 
 Any agent or developer can immediately restore the exact original bytes via:
 - MCP tool: run_helper(action="expand", hash="a1b2c3d4")
@@ -55,7 +55,7 @@ def stash_block(content: str, source: str = "tool") -> Tuple[str, str]:
 
     marker = (
         f"[TokenSafe folded: #{hash8} ({lines_count} lines / {chars_count} chars omitted) "
-        f"— call run_helper(action=\"expand\", hash=\"{hash8}\") to restore raw content]"
+        f"— call run_helper(action=\"expand\", hash=\"{hash8}\") to restore raw content; a large block comes back paged — pass offset/limit]"
     )
 
     if chars_count > MAX_STASH_CHARS:
@@ -100,7 +100,7 @@ def stash_block(content: str, source: str = "tool") -> Tuple[str, str]:
         if hash_key != hash8:
             marker = (
                 f"[TokenSafe folded: #{hash_key} ({lines_count} lines / {chars_count} chars omitted) "
-                f"— call run_helper(action=\"expand\", hash=\"{hash_key}\") to restore raw content]"
+                f"— call run_helper(action=\"expand\", hash=\"{hash_key}\") to restore raw content; a large block comes back paged — pass offset/limit]"
             )
 
         # Trigger passive cleanup once per hour

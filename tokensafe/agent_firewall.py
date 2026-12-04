@@ -95,6 +95,21 @@ class AgentFirewall:
         """
         return os.path.abspath(str(file_path or ""))
 
+    # First lines of a cache-hit payload: a pointer, or content re-delivered
+    # under a `[TokenSafe: …]` header (v5.8.0; it used to say "Subagent
+    # Firewall" on main-thread reads too).
+    _HIT_HEADER_PREFIXES = (
+        "// [TokenSafe Subagent Firewall:",
+        "// [TokenSafe: Reused session read",
+        "// [TokenSafe: Persistent cache",
+        "// [TokenSafe: Cached read",
+    )
+
+    @staticmethod
+    def is_cache_hit_header(text: str) -> bool:
+        """True when `text` opens with a cache-hit header."""
+        return str(text or "").startswith(AgentFirewall._HIT_HEADER_PREFIXES)
+
     @staticmethod
     def _file_content_hash(file_path: str) -> str:
         """sha256 of the file's RAW bytes — streamed in 64KB chunks.
@@ -261,9 +276,11 @@ class AgentFirewall:
                     scope_label = "Cached read (same file, unchanged on disk)"
                 cls._EMITTED_IN_PROCESS.add(emitted_key)
                 sym_label = f"::{symbol_key}" if symbol_key else ""
-                # Static deterministic header (no changing hit counters that bust LLM prefix KV-cache)
+                # Static deterministic header (no changing hit counters that bust
+                # LLM prefix KV-cache). Not a "Subagent Firewall" line (v5.8.0):
+                # the main thread reads this too, and the full content follows.
                 header = (
-                    f"// [TokenSafe Subagent Firewall: {scope_label} for "
+                    f"// [TokenSafe: {scope_label} for "
                     f"'{os.path.basename(abs_path)}{sym_label}' (sha256:{short_hash})]\n"
                 )
                 payload = header + content
