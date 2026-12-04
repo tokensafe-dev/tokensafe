@@ -83,6 +83,72 @@ class ReadSliceDedupeTest(unittest.TestCase):
         self.assertIn("symbol=", fourth)
         self.assertIn("targets=[...]", fourth)
 
+class HostReadExactRepeatDedupeTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="tokensafe_host_dedupe_")
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.data_dir = os.path.join(self.tmp, "data")
+        os.makedirs(self.data_dir, exist_ok=True)
+        self.env = patch.dict(
+            os.environ,
+            {
+                "TOKENSAFE_DATA_DIR": self.data_dir,
+                "TOKENSAFE_DB_PATH": os.path.join(self.data_dir, "metrics.db"),
+                "TOKENSAFE_HOME": os.path.join(self.tmp, "home"),
+            },
+        )
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        self.path = os.path.join(self.tmp, "big.py")
+        with open(self.path, "w", encoding="utf-8") as handle:
+            for idx in range(1, 150):
+                handle.write(f"line_{idx:04d} = {idx}\n")
+
+    def test_exact_repeat_read_denied_with_hash_and_metric(self):
+        from tokensafe.adapter_core import evaluate_cc_pre_tool_use
+        from tokensafe.metrics import MetricsTracker
+        from tokensafe.stash import retrieve_block
+        payload = {
+            "tool_name": "Read",
+            "tool_input": {"file_path": self.path, "offset": 10, "limit": 40},
+            "session_id": "s_dedupe_1",
+            "cwd": self.tmp,
+        }
+        first = evaluate_cc_pre_tool_use(payload, agent="zcode")
+        self.assertNotIn("permissionDecision", first.get("hookSpecificOutput") or {})
+
+        second = evaluate_cc_pre_tool_use(payload, agent="zcode")
+        out = second.get("hookSpecificOutput") or {}
+        self.assertEqual(out.get("permissionDecision"), "deny")
+        reason = out.get("permissionDecisionReason", "")
+        self.assertIn("expand_ref #", reason)
+        import re as _re
+        m = _re.search(r"#([0-9a-f]{8})", reason)
+        self.assertIsNotNone(m)
+        restored = retrieve_block(m.group(1))
+        self.assertIsNotNone(restored)
+        self.assertIn("line_0010", restored)
+        self.assertIn("line_0049", restored)
+        self.assertNotIn("line_0050", restored)
+        ev = MetricsTracker().get_last_event("s_dedupe_1", "READ_DEDUPE")
+        self.assertIsNotNone(ev)
+
+    def test_different_range_modified_file_and_kill_switch_allow(self):
+        from tokensafe.adapter_core import evaluate_cc_pre_tool_use
+        base = {"tool_name": "Read", "tool_input": {"file_path": self.path, "offset": 10, "limit": 40}, "session_id": "s_dedupe_2", "cwd": self.tmp}
+        evaluate_cc_pre_tool_use(base, agent="zcode")
+        diff_range = {"tool_name": "Read", "tool_input": {"file_path": self.path, "offset": 50, "limit": 40}, "session_id": "s_dedupe_2", "cwd": self.tmp}
+        res_diff = evaluate_cc_pre_tool_use(diff_range, agent="zcode")
+        self.assertNotEqual((res_diff.get("hookSpecificOutput") or {}).get("permissionDecision"), "deny")
+        with open(self.path, "a", encoding="utf-8") as handle:
+            handle.write("line_0150 = 150\n")
+        st = os.stat(self.path)
+        os.utime(self.path, ns=(st.st_atime_ns, st.st_mtime_ns + 2_000_000_000))
+        res_changed = evaluate_cc_pre_tool_use(base, agent="zcode")
+        self.assertNotEqual((res_changed.get("hookSpecificOutput") or {}).get("permissionDecision"), "deny")
+        with patch.dict(os.environ, {"TOKENSAFE_READ_DEDUPE": "0"}):
+            res_off = evaluate_cc_pre_tool_use(base, agent="zcode")
+        self.assertNotEqual((res_off.get("hookSpecificOutput") or {}).get("permissionDecision"), "deny")
 
 if __name__ == "__main__":
     unittest.main()

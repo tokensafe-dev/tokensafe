@@ -87,10 +87,11 @@ COMMANDS: Tuple[Command, ...] = (
     _c("status", "One-screen health check: hooks, savings, tier, cloud sync.",
        _GS, "tokensafe status", aliases=("health",)),
     _c("panel", "Open the local control panel (measurements, projects, commands).",
-       _GS, "tokensafe panel [--port N|0] [--host H] [--no-open] [--project PATH] [--status|--stop]",
+       _GS, "tokensafe panel [--port N|0] [--host H] [--no-open] [--status|--stop] [--strict-port|--port-fallback]",
        aliases=("gui",),
        details="Loopback-only web UI served by the engine itself. --port 0 picks a free "
-               "port; --no-open prints the URL without launching a browser. The panel "
+               "port; --strict-port (default) exits 3 when busy; --port-fallback probes +1..+20; "
+               "--no-open prints the URL without launching a browser. The panel "
                "advertises itself in ~/.tokensafe/data/panel.json, which --status/--stop "
                "and the desktop app read."),
     _c("desktop", "Open the panel in the TokenSafe desktop app (tray, login start).",
@@ -130,8 +131,10 @@ COMMANDS: Tuple[Command, ...] = (
        _ED, "tokensafe compact <transcript.jsonl>", aliases=("fold",),
        details="Requires at least four steps and ~1k tokens of history."),
     _c("transcripts", "Analyze or A/B-compare agent transcripts.",
-       _ED, "tokensafe transcripts [--recent N] [--agent NAME] [--compare A.jsonl B.jsonl]",
-       aliases=("transcript",)),
+       _ED, "tokensafe transcripts [--recent N] [--accuracy] [--json] [--compare A B]",
+       aliases=("transcript",),
+       details="Pass --agent NAME, --path FILE, or --session ID to filter; --accuracy "
+               "computes command-layer accuracy (invalid_input, masked_exit, smart_read)."),
     _c("burn", "Live multi-agent burn monitor and quota warnings.",
        _ED, "tokensafe burn [--agent auto|zcode|claude_code|antigravity]",
        aliases=("burn-monitor",)),
@@ -150,9 +153,9 @@ COMMANDS: Tuple[Command, ...] = (
        details="One green line on success, failures with root cause. The folded tail is "
                "retrievable with `tokensafe expand-ref <hash>`."),
     _c("tests", "Run the project's test suite (auto-detected) with compact output.",
-       _ED, "tokensafe tests [command] [--traceback]", aliases=("testsuite", "unittest"),
+       _ED, "tokensafe tests [command] [--traceback] [--json]", aliases=("testsuite", "unittest"),
        details="Inside a project, the project's runner (package.json scripts.test, go test, "
-               "pytest) is detected. Add a command to override it."),
+               "pytest) is detected and emits a 1-line verdict with rc preserved. Add a command to override it."),
     _c("test", "Preview prompt compaction for a single prompt.",
        _ED, "tokensafe test \"<prompt>\""),
     _c("expand-ref", "Restore a folded result by its hash (optionally paged).",

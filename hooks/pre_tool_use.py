@@ -506,24 +506,36 @@ def _handle(payload: dict) -> dict:
         diff_cmd, diff_saved, diff_reason = DiffSlicer.optimize_git_diff_command(cmd)
         if diff_cmd:
             cmd = diff_cmd
-        new_cmd, san_saved, san_reason = CommandSanitizer.sanitize(cmd, cwd=hook_cwd)
+        repaired = False
+        repaired_cmd, repaired_reason, rep_class = CommandSanitizer.classify_repair(cmd, cwd=hook_cwd or "")
+        base_cmd = repaired_cmd if (repaired_cmd and rep_class in (1, 2, 3)) else cmd
+        if repaired_cmd and rep_class in (1, 2, 3):
+            repaired = True
+        new_cmd, san_saved, san_reason = CommandSanitizer.sanitize(base_cmd, cwd=hook_cwd)
         if new_cmd:
             est_saved = san_saved + (diff_saved if diff_cmd else 0)
-            reason = (f"{diff_reason}; {san_reason}" if diff_cmd else san_reason)
+            parts_r = [p for p in (diff_reason if diff_cmd else "", repaired_reason if repaired else "", san_reason) if p]
+            reason = "; ".join(parts_r)
+        elif repaired:
+            new_cmd, est_saved, reason = base_cmd, diff_saved if diff_cmd else 0, (f"{diff_reason}; {repaired_reason}" if diff_cmd else repaired_reason)
         elif diff_cmd:
             new_cmd, est_saved, reason = diff_cmd, diff_saved, diff_reason
+        else:
+            if repaired_cmd and rep_class == 4:
+                new_cmd, est_saved, reason, repaired = repaired_cmd, 0, repaired_reason, True
 
-        if new_cmd and est_saved > 0:
+        if new_cmd and (est_saved > 0 or repaired):
             cmd_key = "command" if "command" in args and "CommandLine" not in args else "CommandLine"
             response["overwrite"] = {cmd_key: new_cmd}
+            savings_note = f" (Saved ~{est_saved} tokens)" if est_saved > 0 else ""
             response["reason"] = (
-                f"Token Optimizer: {reason} (Saved ~{est_saved} tokens) "
+                f"Token Optimizer: {reason}{savings_note} "
                 f"[{cmd[:80]} → {new_cmd[:80]}]"
             )
 
             tracker.record_event(
                 session_id=conversation_id,
-                event_type="COMMAND_FILTER",
+                event_type="COMMAND_REPAIR" if repaired else "COMMAND_FILTER",
                 original_tokens=est_saved + 50,
                 optimized_tokens=50,
                 details={

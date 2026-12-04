@@ -414,6 +414,15 @@ def handle(event: str, payload: dict, agent: str = AGENT) -> dict:
                     if track_fp:
                         from tokensafe.file_state import FileState
                         FileState.record_seen(track_fp)
+                        if tool in ("Read", "view_file", "read_file"):
+                            from tokensafe.adapter_core import record_read_seen
+                            record_read_seen(
+                                track_fp,
+                                agent=agent,
+                                session_id=session_id,
+                                cwd=str(payload.get("cwd") or ""),
+                                tool_input=ti,
+                            )
         except Exception:
             pass
         # A delegated task returned: fold the child's rollout into a digest for the

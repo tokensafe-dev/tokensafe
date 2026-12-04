@@ -13,6 +13,8 @@ import json
 import os
 import re
 import shlex
+import shutil
+import sys
 from typing import Tuple, Dict, Any, List, Optional
 
 class CommandSanitizer:
@@ -999,6 +1001,199 @@ class CommandSanitizer:
             return None, 0, ""
 
         return cls.join_stages(pairs), total_saved, "; ".join(reasons)
+
+    _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_]\w*=")
+    _PIPE_RUNNER_RE = re.compile(
+        r"^(?:[A-Za-z_]\w*=\S*\s+)*(?:sudo\s+)?"
+        r"(?:"
+        r"python(?:\d+(?:\.\d+)*)?\s+-m\s+(?:unittest|pytest)\b|"
+        r"pytest\b|vitest\b|jest\b|tokensafe\s+tests?\b|make\b|tsc\b|"
+        r"(?:npm|yarn|pnpm|bun)\s+(?:run\s+)?(?:test|build|lint|typecheck|check)\b|"
+        r"(?:go|cargo)\s+(?:test|build|check|vet)\b"
+        r")"
+    )
+    _PIPE_MASK_RE = re.compile(r"^(?:tail|head|grep|rg)\b")
+    _PKILL_PORT_RE = re.compile(r"(?:--port[= ]|:|localhost.*|127\.0\.0\.1.*|tcp.*)(\d{2,5})\b")
+    _TIMEOUT_ARG_OPTS = {"-k", "--kill-after", "-s", "--signal"}
+    _TIMEOUT_FLAG_OPTS = {"--preserve-status", "--foreground", "-v", "--verbose"}
+
+    @classmethod
+    def _repair_timeout_stage(cls, stage: str, platform: str) -> Optional[str]:
+        if platform != "darwin" or shutil.which("timeout"):
+            return None
+        try:
+            tokens = shlex.split(stage, posix=True)
+        except ValueError:
+            return None
+        idx = 0
+        prefix: List[str] = []
+        while idx < len(tokens) and cls._ENV_ASSIGN_RE.match(tokens[idx]):
+            prefix.append(tokens[idx])
+            idx += 1
+        if idx < len(tokens) and tokens[idx] == "sudo":
+            prefix.append(tokens[idx])
+            idx += 1
+        if idx >= len(tokens) or tokens[idx] != "timeout":
+            return None
+        idx += 1
+        opts: List[str] = []
+        while idx < len(tokens):
+            tok = tokens[idx]
+            if tok == "--":
+                idx += 1
+                break
+            if tok in cls._TIMEOUT_ARG_OPTS:
+                opts.extend(tokens[idx : idx + 2])
+                idx += 2
+                continue
+            if any(tok.startswith(o + "=") for o in cls._TIMEOUT_ARG_OPTS) or tok in cls._TIMEOUT_FLAG_OPTS:
+                opts.append(tok)
+                idx += 1
+                continue
+            if tok.startswith("-"):
+                opts.append(tok)
+                idx += 1
+                continue
+            break
+        if idx >= len(tokens) - 1:
+            return None
+        duration = tokens[idx]
+        rest = tokens[idx + 1 :]
+        if shutil.which("gtimeout"):
+            rebuilt = prefix + ["gtimeout"] + opts + [duration] + rest
+        else:
+            rebuilt = prefix + rest
+        return " ".join(shlex.quote(t) if i >= len(prefix) else t for i, t in enumerate(rebuilt))
+
+    @classmethod
+    def _repair_pkill_stage(cls, stage: str) -> Optional[str]:
+        try:
+            tokens = shlex.split(stage, posix=True)
+        except ValueError:
+            return None
+        idx = 0
+        prefix: List[str] = []
+        while idx < len(tokens) and cls._ENV_ASSIGN_RE.match(tokens[idx]):
+            prefix.append(tokens[idx])
+            idx += 1
+        if idx < len(tokens) and tokens[idx] == "sudo":
+            prefix.append(tokens[idx])
+            idx += 1
+        if idx >= len(tokens) or tokens[idx] != "pkill":
+            return None
+        has_f = False
+        pat_idx: Optional[int] = None
+        for j in range(idx + 1, len(tokens)):
+            tok = tokens[j]
+            if tok.startswith("-") and tok != "-":
+                if "f" in tok[1:]:
+                    has_f = True
+            elif pat_idx is None:
+                pat_idx = j
+        if not has_f or pat_idx is None:
+            return None
+        pattern = tokens[pat_idx]
+        ports = cls._PKILL_PORT_RE.findall(pattern)
+        if len(ports) == 1:
+            port = ports[0]
+            return f'pids=$(lsof -ti tcp:{port}) && [ -n "$pids" ] && kill $pids'
+        if not re.search(r"(?<!\\)[()|+.]", pattern):
+            return None
+        escaped = re.sub(r"(?<!\\)([()|+.])", r"\\\1", pattern)
+        if escaped == pattern:
+            return None
+        rebuilt = list(tokens)
+        rebuilt[pat_idx] = escaped
+        return " ".join(shlex.quote(t) if i >= len(prefix) else t for i, t in enumerate(rebuilt))
+
+    @classmethod
+    def _repair_python_test_stage(cls, stage: str) -> Optional[str]:
+        if cls._TOKENSAFE_TESTS_RE.search(stage) or cls._TOKENSAFE_WRAP_RE.search(stage):
+            return None
+        cmd_tok, cmd_args = cls._primary_cmd_and_args(stage)
+        if not cmd_tok:
+            return None
+        if cmd_tok.startswith("python") and cls._python_module(cmd_args) == "unittest":
+            if "discover" in cmd_args:
+                return "tokensafe tests"
+            return f"tokensafe wrap {shlex.quote(stage)}"
+        if cmd_tok == "pytest" or (cmd_tok.startswith("python") and cls._python_module(cmd_args) == "pytest"):
+            rest = [a for a in cmd_args[2:] if not a.startswith("-")] if cmd_tok.startswith("python") else [a for a in cmd_args if not a.startswith("-")]
+            if not rest or rest == ["tests"] or rest == ["tests/"]:
+                return "tokensafe tests pytest"
+            return f"tokensafe wrap {shlex.quote(stage)}"
+        return None
+
+    @classmethod
+    def classify_repair(
+        cls, command: str, cwd: str = "", platform: Optional[str] = None
+    ) -> Tuple[Optional[str], str, int]:
+        """Deterministic repair for 4 broken/noisy shell classes.
+
+        Returns (fixed_command, reason, rule_class) where rule_class in {1,2,3,4} or (None, "", 0).
+        Kill switch: TOKENSAFE_COMMAND_REPAIR=0.
+        """
+        if os.environ.get("TOKENSAFE_COMMAND_REPAIR", "1").strip().lower() in ("0", "false", "no", "off"):
+            return None, "", 0
+        if not command or not command.strip():
+            return None, "", 0
+        plat = platform or sys.platform
+        stripped = command.strip()
+        pairs = cls.split_stages(stripped)
+        if not pairs:
+            return None, "", 0
+
+        # Class 1: `timeout` on macOS without GNU coreutils
+        new_pairs = list(pairs)
+        changed_1 = False
+        for idx, (op, stage) in enumerate(new_pairs):
+            fixed_stage = cls._repair_timeout_stage(stage, plat)
+            if fixed_stage:
+                new_pairs[idx] = (op, fixed_stage)
+                changed_1 = True
+        if changed_1:
+            return cls.join_stages(new_pairs), "Removed/replaced GNU `timeout` unavailable on macOS", 1
+
+        # Class 2: `pkill -f` with unescaped regex metacharacters
+        new_pairs = list(pairs)
+        changed_2 = False
+        for idx, (op, stage) in enumerate(new_pairs):
+            fixed_stage = cls._repair_pkill_stage(stage)
+            if fixed_stage:
+                new_pairs[idx] = (op, fixed_stage)
+                changed_2 = True
+        if changed_2:
+            return cls.join_stages(new_pairs), "Escaped/replaced `pkill -f` regex metacharacters or port lookup", 2
+
+        # Class 3: test/build runner piped to tail|head|grep without pipefail
+        if "pipefail" not in stripped:
+            for idx in range(len(pairs) - 1):
+                _op_l, stage_l = pairs[idx]
+                op_r, stage_r = pairs[idx + 1]
+                if op_r == "|" and cls._PIPE_RUNNER_RE.match(stage_l.strip()) and cls._PIPE_MASK_RE.match(stage_r.strip()):
+                    fixed = f"set -o pipefail; {stripped}"
+                    if '__rc=$?' not in stripped:
+                        fixed = f'{fixed}; echo "__rc=$?"'
+                    return fixed, "Added `set -o pipefail` so pipeline preserves runner exit code", 3
+
+        # Class 4: manual python unittest/pytest -> tokensafe tests / tokensafe wrap
+        new_pairs = list(pairs)
+        changed_4 = False
+        for idx, (op, stage) in enumerate(new_pairs):
+            fixed_stage = cls._repair_python_test_stage(stage)
+            if fixed_stage:
+                new_pairs[idx] = (op, fixed_stage)
+                changed_4 = True
+        if changed_4:
+            return cls.join_stages(new_pairs), "Routed test runner through `tokensafe tests` / `tokensafe wrap`", 4
+
+        return None, "", 0
+
+    @classmethod
+    def repair(cls, command: str, cwd: str = "", platform: Optional[str] = None) -> Tuple[Optional[str], str]:
+        """Returns (fixed_command, reason) or (None, '') for repairable shell patterns."""
+        fixed, reason, _rule_class = cls.classify_repair(command, cwd=cwd, platform=platform)
+        return fixed, reason
 
     _DOTS_PROGRESS_RE = re.compile(r'^\s*\.[\s.]*(?:\[\s*\d+%\s*\])?\s*$')
     _VERBOSE_PASSED_RE = re.compile(r'\bPASSED\b')

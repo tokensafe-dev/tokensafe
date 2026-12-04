@@ -52,6 +52,8 @@ Host delivery is automatic and host-independent:
 | HTTP proxy `fold_catalog_results` | any host routed through `tokensafe proxy` (catches native `read_file`) |
 | `tokensafe mcp wrap` | any MCP host whose config is wrapped |
 
+Default test-runner directive: `Run tests via 'tokensafe tests [cmd]' or 'tokensafe wrap "<cmd>"' (auto-detects the project runner; emits a 1-line verdict with rc preserved).`
+
 ## 1. One-Command Install
 
 ```bash

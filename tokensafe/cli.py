@@ -9,11 +9,13 @@ Used by:
 
 import sys
 import os
+import re
 import json
 import shutil
 import shlex
 import subprocess
-from typing import Optional, List, Dict, Any
+import time
+from typing import Optional, List, Dict, Any, Tuple
 
 SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
 PROJECT_ROOT = os.path.dirname(SCRIPT_DIR)
@@ -99,19 +101,59 @@ def summarize_unittest_output(raw: str, full_traceback: bool = False) -> str:
     return "\n".join(out)
 
 
-def _run_wrapped_command(sub_cmd: str) -> int:
+def _parse_test_verdict(raw: str, returncode: int, duration_s: float) -> Tuple[Optional[int], float, str]:
+    ran_n: Optional[int] = None
+    dur_s = duration_s
+    m = re.search(r"\b[Rr]an\s+(\d+)\s+tests?\s+in\s+([\d.]+)s\b", raw or "")
+    if m:
+        ran_n = int(m.group(1))
+        try:
+            dur_s = float(m.group(2))
+        except ValueError:
+            pass
+    else:
+        pm = re.search(r"\b(\d+)\s+passed\b", raw or "")
+        if pm:
+            ran_n = int(pm.group(1))
+        dm = re.search(r"\bin\s+([\d.]+)s\b", raw or "")
+        if dm:
+            try:
+                dur_s = float(dm.group(1))
+            except ValueError:
+                pass
+    status_word = "OK" if returncode == 0 else "FAIL"
+    count_str = str(ran_n) if ran_n is not None else "?"
+    verdict = f"Ran {count_str} · {status_word} · {dur_s:.1f}s · rc={returncode}"
+    return ran_n, dur_s, verdict
+
+def _run_wrapped_command(sub_cmd: str, emit_json: bool = False) -> int:
     """Runs a shell command and prints its compacted output.
 
     Shared by `tokensafe wrap` and the installed-package path of `tokensafe
     tests`; returns the child's exit code instead of exiting so the caller can
     choose how to surface it.
     """
+    started = time.monotonic()
     try:
         proc = subprocess.run(sub_cmd, shell=True, capture_output=True, text=True)
         raw = (proc.stdout or "") + (proc.stderr or "")
     except Exception as e:
-        print(f"Error running command: {e}")
+        if emit_json:
+            print(json.dumps({"ok": False, "rc": 1, "error": str(e)}))
+        else:
+            print(f"Error running command: {e}")
         return 1
+    elapsed = time.monotonic() - started
+    ran_n, dur_s, verdict = _parse_test_verdict(raw, proc.returncode, elapsed)
+    if emit_json:
+        print(json.dumps({
+            "ok": proc.returncode == 0,
+            "ran": ran_n,
+            "duration_seconds": round(dur_s, 3),
+            "rc": proc.returncode,
+            "verdict": verdict,
+        }))
+        return proc.returncode
 
     from tokensafe.format_parsers.ansi import strip_ansi
     from tokensafe.test_parsers import TestOutputParser
@@ -730,8 +772,8 @@ def main(argv: Optional[List[str]] = None):
             AgentInstaller.run_interactive()
         if "--open-panel" in args:
             # The install already printed what changed; the panel is where the
-            # numbers land, so open it instead of asking for another command.
-            # Never automatic: CI and headless shells run `--all`.
+            # numbers land, so open it instead of asking the user to type another
+            # command. Never automatic: CI and headless shells run `--all`.
             from tokensafe import panel as _panel
             sys.exit(_panel.run(open_browser=True))
         print(f"\n  Control panel: \033[36mtokensafe panel\033[0m"
@@ -1623,6 +1665,9 @@ def main(argv: Optional[List[str]] = None):
         agent_type = "auto"
         explicit_path = None
         limit = 10
+        want_accuracy = "--accuracy" in args
+        want_json = "--json" in args
+        session_filter = None
         for i, a in enumerate(args):
             if a in ("--recent", "-n") and i + 1 < len(args):
                 try:
@@ -1637,17 +1682,39 @@ def main(argv: Optional[List[str]] = None):
                 explicit_path = a.split("=", 1)[1]
             elif a in ("--path", "-p") and i + 1 < len(args):
                 explicit_path = args[i + 1]
+            elif a.startswith("--session="):
+                session_filter = a.split("=", 1)[1]
+            elif a in ("--session", "-s") and i + 1 < len(args):
+                session_filter = args[i + 1]
 
-        found = discover_transcript_paths(agent=agent_type, explicit_path=explicit_path, limit=limit)
+        disc_limit = max(limit, 50) if session_filter else limit
+        found = discover_transcript_paths(agent=agent_type, explicit_path=explicit_path, limit=disc_limit)
+        if session_filter:
+            found = [item for item in found if session_filter in item[1]]
         if not found:
-            print("No transcripts found. Specify path via --path <path_or_dir> or --agent <antigravity|claude|codex>.")
+            if want_json:
+                print(json.dumps({"results": [], "error": "No transcripts found."}))
+            else:
+                print("No transcripts found. Specify path via --path <path_or_dir> or --agent <antigravity|claude|codex>.")
+            sys.exit(0)
+
+        if want_accuracy:
+            from tokensafe.command_accuracy import analyze_rollout, render_accuracy_report
+            acc_results = [analyze_rollout(fp) for _ag, fp, _mt in found[:limit]]
+            if want_json:
+                print(json.dumps({"results": acc_results}, indent=2, ensure_ascii=False))
+            else:
+                print(render_accuracy_report(acc_results))
             sys.exit(0)
 
         analyzed = []
-        for ag_type, fp, _ in found:
+        for ag_type, fp, _ in found[:limit]:
             analyzed.append(analyze_transcript(fp, agent_type=ag_type))
 
-        print(render_transcripts_report(analyzed))
+        if want_json:
+            print(json.dumps({"results": analyzed}, indent=2, ensure_ascii=False))
+        else:
+            print(render_transcripts_report(analyzed))
         sys.exit(0)
 
     elif command == "proxy":
@@ -2155,7 +2222,6 @@ def main(argv: Optional[List[str]] = None):
 
     elif command in ("login", "auth", "connect"):
         from tokensafe.license_manager import LicenseManager
-        import time
         import urllib.request
         import webbrowser
         import platform
@@ -2563,23 +2629,28 @@ def main(argv: Optional[List[str]] = None):
         sys.exit(_run_wrapped_command(" ".join(args[1:])))
 
     elif command in ("tests", "testsuite", "unittest"):
+        want_json = "--json" in args
         tests_dir = os.path.join(PROJECT_ROOT, "tests")
         if not os.path.isdir(tests_dir):
             # Installed package: `tests` is documented as `tokensafe tests [cmd]`,
             # so run the project's own suite instead of refusing (the engine
             # checkout path below still runs THIS repo's unittest suite).
-            raw_args = args[1:]
+            raw_args = [a for a in args[1:] if a != "--json"]
             explicit = " ".join(raw_args).strip() if raw_args and not raw_args[0].startswith("-") else ""
             if not explicit:
                 from tokensafe.batch_editor import detect_verify_command
                 detected = detect_verify_command(os.getcwd())
                 if not detected:
-                    print("No project test runner detected — pass a command, e.g. "
-                          "tokensafe tests \"bun test\" (or tokensafe wrap \"<cmd>\").")
+                    msg = "No project test runner detected — pass a command, e.g. tokensafe tests \"bun test\" (or tokensafe wrap \"<cmd>\")."
+                    if want_json:
+                        print(json.dumps({"ok": False, "rc": 1, "error": msg}))
+                    else:
+                        print(msg)
                     sys.exit(1)
                 explicit = shlex.join(detected)
-                print(f"⚡ Detected project test command: {explicit}")
-            sys.exit(_run_wrapped_command(explicit))
+                if not want_json:
+                    print(f"⚡ Detected project test command: {explicit}")
+            sys.exit(_run_wrapped_command(explicit, emit_json=True) if want_json else _run_wrapped_command(explicit))
         verbose = "--verbose" in args or "-v" in args
         full_tb = "--traceback" in args or "-tb" in args
         launcher = next((a for a in args[1:] if not a.startswith("-")), "unittest")
@@ -2603,24 +2674,50 @@ def main(argv: Optional[List[str]] = None):
             # guarantees them instead of trusting the caller.
             cmd = [sys.executable, "-m", "pytest", "-q", "--tb=short"]
         else:
-            print(f"Unknown test launcher '{launcher}' — supported: unittest (default), pytest.")
+            msg = f"Unknown test launcher '{launcher}' — supported: unittest (default), pytest."
+            if want_json:
+                print(json.dumps({"ok": False, "rc": 1, "error": msg}))
+            else:
+                print(msg)
             sys.exit(1)
-        print(f"\n⚡ Running the unit test suite ({launcher})...")
+        if not want_json:
+            print(f"\n⚡ Running the unit test suite ({launcher})...")
+        started = time.monotonic()
         try:
             proc = subprocess.run(cmd, cwd=PROJECT_ROOT, capture_output=True, text=True)
         except FileNotFoundError:
-            print(f"Launcher '{launcher}' is not available — install it (e.g. pip install pytest) and retry.")
+            msg = f"Launcher '{launcher}' is not available — install it (e.g. pip install pytest) and retry."
+            if want_json:
+                print(json.dumps({"ok": False, "rc": 1, "error": msg}))
+            else:
+                print(msg)
             sys.exit(1)
+        elapsed = time.monotonic() - started
         raw = (proc.stdout or "") + (proc.stderr or "")
-        if verbose or (launcher == "unittest" and use_parallel):
+        ran_n, dur_s, verdict_line = _parse_test_verdict(raw, proc.returncode, elapsed)
+        if want_json:
+            payload: Dict[str, Any] = {
+                "ok": proc.returncode == 0,
+                "ran": ran_n,
+                "duration_seconds": round(dur_s, 3),
+                "rc": proc.returncode,
+                "verdict": verdict_line,
+            }
+            if proc.returncode != 0:
+                payload["output"] = raw[-4000:]
+            print(json.dumps(payload))
+        elif verbose or (launcher == "unittest" and use_parallel):
             # The parallel runner prints its own compact summary (one line, then
             # the failing ids and tracebacks); the unittest summarizer expects the
             # single-process layout.
             print(raw)
+            print(verdict_line)
         elif launcher == "pytest":
             print(raw.rstrip() or "(no output)")
+            print(verdict_line)
         else:
             print(summarize_unittest_output(raw, full_traceback=full_tb))
+            print(verdict_line)
         sys.exit(proc.returncode)
 
     elif command in ("prune", "cleanup"):
@@ -2806,6 +2903,8 @@ def main(argv: Optional[List[str]] = None):
         print_port = False
         want_status = False
         want_stop = False
+        port_fallback = False
+        want_json = False
         i = 1
         while i < len(args):
             arg = args[i]
@@ -2844,6 +2943,12 @@ def main(argv: Optional[List[str]] = None):
                 want_status = True
             elif arg == "--stop":
                 want_stop = True
+            elif arg == "--port-fallback":
+                port_fallback = True
+            elif arg == "--strict-port":
+                port_fallback = False
+            elif arg == "--json":
+                want_json = True
             elif arg in ("--no-open", "--headless"):
                 open_browser = False
             elif arg in ("--verbose", "-v"):
@@ -2851,14 +2956,19 @@ def main(argv: Optional[List[str]] = None):
             elif arg in ("--help", "-h"):
                 print(
                     "\n  tokensafe panel [--port N|0] [--host H] [--no-open] [--project PATH] [--verbose]\n"
-                    "                   [--state-file PATH] [--print-port] [--status [--json] | --stop]\n"
+                    "                   [--strict-port | --port-fallback] [--state-file PATH] [--print-port]\n"
+                    "                   [--status [--json] | --stop [--json]]\n"
                     "\n  Starts a local GUI control panel (loopback only by default): measured savings,\n"
                     "  engine/OUMV versions, per-project OUMV wiring + permissions, curated commands.\n"
                     "  --port 0 picks a free port; --no-open prints the URL without a browser.\n"
+                    "  --strict-port (default) exits 3 when the port is busy; --port-fallback probes +1..+20.\n"
                     "  --state-file advertises the port for a desktop shell (default ~/.tokensafe/data/panel.json).\n"
                     "  --print-port also prints TOKENSAFE_PANEL_PORT=<n>; --status/--stop act on that file.\n"
                 )
                 return
+            else:
+                print(f"unknown panel option: {arg}")
+                sys.exit(2)
             i += 1
         if want_status or want_stop:
             report = _panel.status(state_file_val)
@@ -2866,12 +2976,14 @@ def main(argv: Optional[List[str]] = None):
                 stopped, message = _panel.stop(state_file_val)
                 report.update(stopped=stopped, message=message)
                 report["running"] = _panel.status(state_file_val)["running"]
-            if "--json" in args:
+            if want_json:
                 print(_json.dumps(report, indent=2))
             elif report.get("stopped"):
                 print(f"\n  Panel stopped ({report['url']})\n")
             elif report["running"]:
                 print(f"\n  Panel:   {report['url']}  (pid {report['pid']})")
+                if report.get("assets_dir"):
+                    print(f"  Assets:  {report['assets_dir']}")
                 print(f"  Project: {report['project']}\n")
             else:
                 detail = f" {report['message']}" if report.get("message") else ""
@@ -2879,7 +2991,8 @@ def main(argv: Optional[List[str]] = None):
             sys.exit(0 if report["running"] or report.get("stopped") else 1)
         sys.exit(_panel.run(port=port_val, host=host_val, open_browser=open_browser,
                             project=project_val, verbose=verbose,
-                            state_file=state_file_val, print_port=print_port))
+                            state_file=state_file_val, print_port=print_port,
+                            port_fallback=port_fallback))
 
     elif command == "desktop":
         from tokensafe import desktop as _desktop

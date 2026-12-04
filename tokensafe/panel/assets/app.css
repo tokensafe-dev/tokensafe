@@ -258,6 +258,7 @@ kbd {
 .week { grid-column: span 4; }
 .team { grid-column: span 4; }
 .oumv { grid-column: span 4; }
+.accuracy { grid-column: span 4; }
 .hero-number {
   margin: 2px 0 0; display: flex; align-items: baseline; gap: 10px;
   font-size: clamp(40px, 5.2vw, 64px); font-weight: 400; letter-spacing: -0.035em; line-height: 1;
@@ -675,11 +676,11 @@ kbd {
   .hero { grid-column: span 12; grid-row: auto; }
   .week { grid-column: span 6; }
   .versions { grid-column: span 6; }
-  .grade, .steps, .license, .oumv { grid-column: span 4; }
+  .grade, .steps, .license, .oumv, .accuracy { grid-column: span 4; }
   .top-actions .chips { display: none; }
 }
 @media (max-width: 820px) {
-  .grade, .steps, .license, .oumv, .week, .versions { grid-column: span 12; }
+  .grade, .steps, .license, .oumv, .accuracy, .week, .versions { grid-column: span 12; }
   .hero-legend { gap: 18px; flex-wrap: wrap; }
   .topbar { top: 10px; margin: 10px 10px 0; padding: 9px 10px 9px 14px; border-radius: 22px; }
   .brand-copy .eyebrow { display: none; }

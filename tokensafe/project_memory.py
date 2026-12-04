@@ -171,7 +171,14 @@ class ProjectMemory:
         self._save(data)
         return entry
 
-    def record_command(self, cmd: str, cwd: str = "", exit_code: int = 0) -> Optional[Dict[str, Any]]:
+    def record_command(
+        self,
+        cmd: str,
+        cwd: str = "",
+        exit_code: int = 0,
+        error_class: str = "",
+        blocked: bool = False,
+    ) -> Optional[Dict[str, Any]]:
         cleaned = _redact(" ".join(str(cmd or "").split()))[:MAX_COMMAND_CHARS]
         if not cleaned:
             return None
@@ -180,16 +187,21 @@ class ProjectMemory:
             # Known-good commands are the point; ls/cd/git noise is not.
             return None
         data = self.load()
-        success = int(exit_code) == 0
+        success = int(exit_code) == 0 and not blocked
+        err_cls = str(error_class or "").strip()[:64]
         for entry in data["commands"]:
             if entry.get("cmd") == cleaned:
                 entry["ok" if success else "fail"] = int(entry.get("ok" if success else "fail", 0)) + 1
                 entry["last_ts"] = time.time()
                 if cwd:
                     entry["cwd"] = cwd[:400]
+                if err_cls:
+                    entry["error_class"] = err_cls
+                if blocked:
+                    entry["blocked"] = True
                 self._save(data)
                 return entry
-        entry = {
+        entry: Dict[str, Any] = {
             "cmd": cleaned,
             "kind": kind,
             "cwd": str(cwd or "")[:400],
@@ -197,6 +209,10 @@ class ProjectMemory:
             "fail": 0 if success else 1,
             "last_ts": time.time(),
         }
+        if err_cls:
+            entry["error_class"] = err_cls
+        if blocked:
+            entry["blocked"] = True
         data["commands"].insert(0, entry)
         data["commands"].sort(key=lambda item: (item.get("ok", 0), item.get("last_ts", 0)), reverse=True)
         del data["commands"][MAX_COMMANDS:]
