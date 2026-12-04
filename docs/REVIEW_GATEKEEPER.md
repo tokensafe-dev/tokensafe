@@ -106,6 +106,27 @@ incident; freeze keeps evaluating and commenting but never arms a merge. When a
 repository has no CODEOWNERS entry for the changed files, `approval` accepts any
 non-author approval and records `approval_source: "any_approver"` in the decision.
 
+### The repository must allow auto-merge
+
+Arming a merge is GitHub's own feature, and GitHub refuses it outright when the
+repository does not allow it: `enablePullRequestAutoMerge` answers *"Auto merge is
+not allowed for this repository"* until **Settings → General → Pull requests →
+Allow auto-merge** is on (an organization policy can switch the checkbox off for
+every repository it owns). TokenSafe cannot bypass that, and it is not a symptom
+of a missed approval.
+
+The review audit row carries the reason instead of a raw GraphQL sentence:
+
+```
+github.pr.approved  auto_merge=false
+  auto_merge_blocked: repository_auto_merge_disabled
+  auto_merge_error:   Auto merge is not allowed for this repository
+```
+
+Other codes: `pull_request_not_mergeable` (conflicts, or the branch is already
+clean), `branch_protected` (protection rules refuse the merge). An empty code with
+an error means an upstream/transport failure rather than a policy refusal.
+
 ## Calibration and measured ROI
 
 `tokensafe review stats` answers the only question that matters before trusting
