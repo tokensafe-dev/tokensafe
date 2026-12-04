@@ -1018,6 +1018,47 @@ class CommandSanitizer:
     _TIMEOUT_FLAG_OPTS = {"--preserve-status", "--foreground", "-v", "--verbose"}
 
     @classmethod
+    def _token_spans(cls, text: str, start: int = 0) -> List[Tuple[int, int]]:
+        """Whitespace tokens of ``text`` with their raw spans, quote/escape aware.
+
+        Repairs splice the original text with these spans instead of re-joining
+        shlex tokens: `shlex.quote` turns `2>&1` into `'2>&1'` and `*.py` into
+        `'*.py'`, which silences a redirection or a glob while looking harmless.
+        """
+        spans: List[Tuple[int, int]] = []
+        i = start
+        n = len(text)
+        while i < n:
+            while i < n and text[i].isspace():
+                i += 1
+            if i >= n:
+                break
+            begin = i
+            quote = ""
+            while i < n:
+                ch = text[i]
+                if quote:
+                    if ch == "\\" and quote == '"' and i + 1 < n:
+                        i += 2
+                        continue
+                    if ch == quote:
+                        quote = ""
+                    i += 1
+                    continue
+                if ch in ("'", '"'):
+                    quote = ch
+                    i += 1
+                    continue
+                if ch == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if ch.isspace():
+                    break
+                i += 1
+            spans.append((begin, i))
+        return spans
+
+    @classmethod
     def _repair_timeout_stage(cls, stage: str, platform: str) -> Optional[str]:
         if platform != "darwin" or shutil.which("timeout"):
             return None
@@ -1026,44 +1067,64 @@ class CommandSanitizer:
         except ValueError:
             return None
         idx = 0
-        prefix: List[str] = []
         while idx < len(tokens) and cls._ENV_ASSIGN_RE.match(tokens[idx]):
-            prefix.append(tokens[idx])
             idx += 1
         if idx < len(tokens) and tokens[idx] == "sudo":
-            prefix.append(tokens[idx])
             idx += 1
         if idx >= len(tokens) or tokens[idx] != "timeout":
             return None
+        timeout_index = idx
         idx += 1
-        opts: List[str] = []
+        consumed = 1  # the `timeout` word itself
         while idx < len(tokens):
             tok = tokens[idx]
             if tok == "--":
                 idx += 1
+                consumed += 1
                 break
             if tok in cls._TIMEOUT_ARG_OPTS:
-                opts.extend(tokens[idx : idx + 2])
                 idx += 2
+                consumed += 2
                 continue
             if any(tok.startswith(o + "=") for o in cls._TIMEOUT_ARG_OPTS) or tok in cls._TIMEOUT_FLAG_OPTS:
-                opts.append(tok)
                 idx += 1
+                consumed += 1
                 continue
             if tok.startswith("-"):
-                opts.append(tok)
                 idx += 1
+                consumed += 1
                 continue
             break
         if idx >= len(tokens) - 1:
             return None
-        duration = tokens[idx]
-        rest = tokens[idx + 1 :]
-        if shutil.which("gtimeout"):
-            rebuilt = prefix + ["gtimeout"] + opts + [duration] + rest
+        consumed += 1  # the duration token
+        spans = cls._token_spans(stage)
+        if len(spans) < len(tokens):
+            return None
+        begin = spans[timeout_index][0]
+        end = spans[timeout_index + consumed - 1][1]
+        if not stage[begin:end].startswith("timeout"):
+            return None
+        rest_raw = stage[end:].lstrip()
+        if not rest_raw:
+            return None
+        head = stage[:begin]
+        if not head or head[-1].isspace():
+            joiner = ""
         else:
-            rebuilt = prefix + rest
-        return " ".join(shlex.quote(t) if i >= len(prefix) else t for i, t in enumerate(rebuilt))
+            joiner = " "
+        if shutil.which("gtimeout"):
+            kept = re.sub(r"^timeout\b", "gtimeout", stage[begin:end], count=1)
+            return f"{head}{joiner}{kept} {rest_raw}"
+        return f"{head}{joiner}{rest_raw}"
+
+    @classmethod
+    def _pkill_pattern_compiles(cls, pattern: str) -> bool:
+        try:
+            re.compile(pattern)
+        except re.error:
+            return False
+        return True
 
     @classmethod
     def _repair_pkill_stage(cls, stage: str) -> Optional[str]:
@@ -1072,12 +1133,9 @@ class CommandSanitizer:
         except ValueError:
             return None
         idx = 0
-        prefix: List[str] = []
         while idx < len(tokens) and cls._ENV_ASSIGN_RE.match(tokens[idx]):
-            prefix.append(tokens[idx])
             idx += 1
         if idx < len(tokens) and tokens[idx] == "sudo":
-            prefix.append(tokens[idx])
             idx += 1
         if idx >= len(tokens) or tokens[idx] != "pkill":
             return None
@@ -1093,18 +1151,26 @@ class CommandSanitizer:
         if not has_f or pat_idx is None:
             return None
         pattern = tokens[pat_idx]
+        # A pattern that compiles is a deliberate regex (`foo(bar)`, `a.b`):
+        # escaping it would change what pkill matches, so leave it alone.
+        if cls._pkill_pattern_compiles(pattern):
+            return None
         ports = cls._PKILL_PORT_RE.findall(pattern)
         if len(ports) == 1:
             port = ports[0]
             return f'pids=$(lsof -ti tcp:{port}) && [ -n "$pids" ] && kill $pids'
-        if not re.search(r"(?<!\\)[()|+.]", pattern):
+        escaped = re.sub(r"(?<!\\)([()|+\[\]{}])", r"\\\1", pattern)
+        if escaped == pattern or not cls._pkill_pattern_compiles(escaped):
             return None
-        escaped = re.sub(r"(?<!\\)([()|+.])", r"\\\1", pattern)
-        if escaped == pattern:
+        spans = cls._token_spans(stage)
+        if len(spans) != len(tokens):
             return None
-        rebuilt = list(tokens)
-        rebuilt[pat_idx] = escaped
-        return " ".join(shlex.quote(t) if i >= len(prefix) else t for i, t in enumerate(rebuilt))
+        begin, end = spans[pat_idx]
+        raw = stage[begin:end]
+        if len(raw) >= 2 and raw[0] in ("'", '"') and raw[-1] == raw[0]:
+            # Keep the caller's quoting: a pattern with spaces must stay one token.
+            escaped = f"{raw[0]}{escaped}{raw[0]}"
+        return stage[:begin] + escaped + stage[end:]
 
     @classmethod
     def _repair_python_test_stage(cls, stage: str) -> Optional[str]:

@@ -69,6 +69,13 @@ def _reset_env() -> None:
     if _BASELINE_ENV is not None:
         os.environ.clear()
         os.environ.update(_BASELINE_ENV)
+        # The runner is often started by the npm launcher, which exports
+        # PYTHONPATH=<engine root>. Children inherit it, so a verify subprocess run
+        # inside a temp project imported the ENGINE's `tests` package and failed with
+        # `No module named 'tests.test_mod'` (only under `tokensafe tests`).
+        # Workers import the engine through the forked sys.path, not the environment.
+        for var in ("PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP"):
+            os.environ.pop(var, None)
 
 
 def _isolate_module(module_name: str) -> str:

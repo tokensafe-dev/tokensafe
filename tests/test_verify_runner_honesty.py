@@ -93,6 +93,18 @@ class TestAutoVerifyRunnerChoice(_Workspace):
         self.assertTrue(res["verify"]["passed"])
         self.assertTrue(res["edits_applied"])
 
+    def test_inherited_engine_pythonpath_does_not_shadow_the_project(self):
+        # The npm launcher exports PYTHONPATH=<engine root>. The verify subprocess
+        # inherited it and imported the ENGINE's `tests` package, so a good edit was
+        # reported as a failed verify (`No module named 'tests.test_mod'`).
+        _write(os.path.join(self.ws, "tests", "test_mod.py"), UNITTEST_CASE)
+        engine_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with patch("tokensafe.batch_editor._python_module_available", return_value=False), \
+                patch.dict(os.environ, {"PYTHONPATH": engine_root}):
+            res = execute_batch_edits(edits=self._edit(), verify="auto", cwd=self.ws)
+        self.assertTrue(res["success"], res.get("verify"))
+        self.assertTrue(res["verify"]["passed"])
+
 
 class TestMissingRunnerIsUnverified(_Workspace):
     def test_no_module_named_runner(self):

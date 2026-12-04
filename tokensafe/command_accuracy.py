@@ -144,6 +144,47 @@ def _parse_args_dict(args: Any) -> Dict[str, Any]:
     return {}
 
 
+_FALSE_STRINGS = frozenset({"", "0", "false", "no", "n", "none", "null", "off", "undefined"})
+
+
+def _truthy(*values: Any) -> bool:
+    """Any-of truthiness that survives JSON booleans serialized as strings.
+
+    ZCode writes tool results as ``{"isError": "False"}``; a plain ``bool()``
+    reads every such result as a failure and drags the accuracy score to 0.
+    """
+    for value in values:
+        if isinstance(value, bool):
+            if value:
+                return True
+            continue
+        if value is None:
+            continue
+        if isinstance(value, (int, float)):
+            if value != 0:
+                return True
+            continue
+        if isinstance(value, str):
+            if value.strip().lower() not in _FALSE_STRINGS:
+                return True
+            continue
+        if value:
+            return True
+    return False
+
+
+def _as_int(value: Any) -> Optional[int]:
+    """Exit codes arrive as int, "0", or True/False depending on the host."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return 1 if value else 0
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+
+
 def analyze_rollout(path: str) -> Dict[str, Any]:
     """Analyze a rollout/transcript JSONL file for command-layer accuracy."""
     if not os.path.isfile(path):
@@ -208,13 +249,15 @@ def analyze_rollout(path: str) -> Dict[str, Any]:
                     )
                     res_obj = step.get("result") if isinstance(step.get("result"), dict) else step
                     res_text = _extract_text(res_obj.get("content") or res_obj.get("text") or res_obj.get("output") or "")
-                    is_err = bool(
-                        step.get("isError")
-                        or step.get("is_error")
-                        or res_obj.get("isError")
-                        or res_obj.get("is_error")
+                    is_err = _truthy(
+                        step.get("isError"),
+                        step.get("is_error"),
+                        res_obj.get("isError"),
+                        res_obj.get("is_error"),
                     )
-                    rc = step.get("exit_code") if step.get("exit_code") is not None else res_obj.get("exit_code")
+                    rc = _as_int(
+                        step.get("exit_code") if step.get("exit_code") is not None else res_obj.get("exit_code")
+                    )
                     _attach_result(c["id"], is_err, res_text, rc)
                     continue
 
@@ -228,16 +271,18 @@ def analyze_rollout(path: str) -> Dict[str, Any]:
                             if msg.get("role") == "tool":
                                 _attach_result(
                                     str(msg.get("toolCallId") or msg.get("tool_call_id") or ""),
-                                    bool(msg.get("isError") or msg.get("is_error")),
+                                    _truthy(msg.get("isError"), msg.get("is_error")),
                                     _extract_text(msg.get("content")),
-                                    msg.get("exitCode") if msg.get("exitCode") is not None else msg.get("exit_code"),
+                                    _as_int(
+                                        msg.get("exitCode") if msg.get("exitCode") is not None else msg.get("exit_code")
+                                    ),
                                 )
                             elif isinstance(msg.get("content"), list):
                                 for blk in msg["content"]:
                                     if isinstance(blk, dict) and blk.get("type") == "tool_result":
                                         _attach_result(
                                             str(blk.get("tool_use_id") or blk.get("toolCallId") or ""),
-                                            bool(blk.get("is_error") or blk.get("isError")),
+                                            _truthy(blk.get("is_error"), blk.get("isError")),
                                             _extract_text(blk.get("content")),
                                         )
                     resp = step.get("response") or {}
@@ -252,9 +297,11 @@ def analyze_rollout(path: str) -> Dict[str, Any]:
                         if isinstance(tr, dict):
                             _attach_result(
                                 str(tr.get("toolCallId") or tr.get("tool_use_id") or tr.get("id") or ""),
-                                bool(tr.get("isError") or tr.get("is_error")),
+                                _truthy(tr.get("isError"), tr.get("is_error")),
                                 _extract_text(tr.get("content") or tr.get("output")),
-                                tr.get("exitCode") if tr.get("exitCode") is not None else tr.get("exit_code"),
+                                _as_int(
+                                    tr.get("exitCode") if tr.get("exitCode") is not None else tr.get("exit_code")
+                                ),
                             )
                     continue
 
@@ -274,7 +321,7 @@ def analyze_rollout(path: str) -> Dict[str, Any]:
                         elif btype == "tool_result":
                             _attach_result(
                                 str(blk.get("tool_use_id") or ""),
-                                bool(blk.get("is_error") or blk.get("isError")),
+                                _truthy(blk.get("is_error"), blk.get("isError")),
                                 _extract_text(blk.get("content")),
                             )
                     continue
@@ -289,7 +336,7 @@ def analyze_rollout(path: str) -> Dict[str, Any]:
                                 str(tc.get("name") or tc.get("tool") or "unknown"),
                                 tc.get("args") or tc.get("arguments") or tc.get("input"),
                             )
-                            if tc.get("isError") or tc.get("is_error"):
+                            if _truthy(tc.get("isError"), tc.get("is_error")):
                                 _attach_result(c["id"], True, _extract_text(tc.get("result") or tc.get("output")))
     except Exception as exc:
         return {"error": f"Failed to parse rollout: {exc}"}
@@ -375,7 +422,8 @@ def analyze_rollout(path: str) -> Dict[str, Any]:
         elif tail not in _HOST_READ_TOOLS and tail not in _SMART_READ_TOOLS:
             consecutive_restarts = 0
 
-        nonzero_rc = rc is not None and int(rc) != 0
+        rc_int = _as_int(rc)
+        nonzero_rc = rc_int is not None and rc_int != 0
         if is_err or nonzero_rc or cmd_defect or is_retry:
             failed_calls += 1
 
