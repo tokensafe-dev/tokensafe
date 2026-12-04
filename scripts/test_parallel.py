@@ -30,7 +30,13 @@ from _test_discovery import PROJECT_ROOT, grouped_by_module  # noqa: E402
 # the next) and were measured failing only when several modules share a machine,
 # one Python version per CI run. They run after the pool, serially, so the run
 # still covers them.
-SERIAL_MODULES = {"tests.test_proxy_catalog_live"}
+SERIAL_MODULES = {
+    "tests.test_proxy_catalog_live",
+    # Starts the real CLI panel, polls for its state file and then stops it over
+    # HTTP: three timing windows in one test, and under a busy worker pool the
+    # startup or the stop probe misses its deadline.
+    "tests.test_panel_state",
+}
 
 
 _BASELINE_ENV: dict | None = None

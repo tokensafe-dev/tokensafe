@@ -163,9 +163,16 @@ def _flush_delivered_snapshot() -> None:
     """Writes pending deliveries, if any (timer, exit, tests)."""
     global _delivered_timer
     with _DELIVERED_LOCK:
+        timer = _delivered_timer
         _delivered_timer = None
         if _delivered_dirty:
             _save_delivered_snapshot()
+    if timer is not None:
+        # A manual/exit flush supersedes the scheduled one. Left running, that
+        # stale timer fires early and writes in the middle of the next batch,
+        # which both defeats the debounce window and made the coalescing test
+        # order-dependent under load.
+        timer.cancel()
 
 
 def _schedule_delivered_save() -> None:
