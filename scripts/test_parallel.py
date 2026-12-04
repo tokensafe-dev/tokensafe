@@ -27,6 +27,7 @@ from _test_discovery import PROJECT_ROOT, grouped_by_module  # noqa: E402
 
 
 _BASELINE_ENV: dict | None = None
+_WORKER_DIR: str | None = None
 
 
 def _init_worker() -> None:
@@ -39,12 +40,12 @@ def _init_worker() -> None:
     workers would share one ledger: quota tests read each other's guest_state
     floor and fail in parallel while passing serially.
     """
-    global _BASELINE_ENV
+    global _BASELINE_ENV, _WORKER_DIR
     import tempfile
 
     base = os.environ.get("TOKENSAFE_DATA_DIR") or tempfile.gettempdir()
-    worker_dir = os.path.join(base, f"worker-{os.getpid()}")
-    home = os.path.join(worker_dir, "home")
+    _WORKER_DIR = os.path.join(base, f"worker-{os.getpid()}")
+    home = os.path.join(_WORKER_DIR, "home")
     data = os.path.join(home, ".tokensafe", "data")
     os.makedirs(data, exist_ok=True)
     # Keep the isolation contract intact: HOME and TOKENSAFE_TEST_HOME agree, and
@@ -63,6 +64,25 @@ def _reset_env() -> None:
         os.environ.update(_BASELINE_ENV)
 
 
+def _isolate_module(module_name: str) -> str:
+    """Points this module at its own fresh home. Returns the directory to drop.
+
+    Environment reset is not enough: a module can leave files behind in the
+    worker's data dir (config.json, fold markers, proxy state) that change a later
+    module's behaviour — the catalog-fold test read a config a sibling had
+    written and failed only under the parallel runner.
+    """
+    base = (_WORKER_DIR or ".")
+    home = os.path.join(base, "modules", module_name.replace(".", "_"))
+    data = os.path.join(home, ".tokensafe", "data")
+    os.makedirs(data, exist_ok=True)
+    os.environ["HOME"] = home
+    os.environ["TOKENSAFE_TEST_HOME"] = home
+    os.environ["TOKENSAFE_DATA_DIR"] = data
+    os.environ.pop("TOKENSAFE_DB_PATH", None)
+    return home
+
+
 def _run_module(module_name: str) -> dict:
     """Runs every test in one module. Returns a picklable summary.
 
@@ -73,10 +93,15 @@ def _run_module(module_name: str) -> dict:
     workers) and stayed green across repeated runs.
     """
     _reset_env()
+    home = _isolate_module(module_name)
     suite = unittest.TestLoader().loadTestsFromName(module_name)
     stream = io.StringIO()
     started = time.monotonic()
-    result = unittest.TextTestRunner(stream=stream, verbosity=0).run(suite)
+    try:
+        result = unittest.TextTestRunner(stream=stream, verbosity=0).run(suite)
+    finally:
+        import shutil
+        shutil.rmtree(home, ignore_errors=True)
     return {
         "module": module_name,
         "tests": result.testsRun,
