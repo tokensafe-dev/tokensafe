@@ -111,9 +111,22 @@ non-author approval and records `approval_source: "any_approver"` in the decisio
 Arming a merge is GitHub's own feature, and GitHub refuses it outright when the
 repository does not allow it: `enablePullRequestAutoMerge` answers *"Auto merge is
 not allowed for this repository"* until **Settings → General → Pull requests →
-Allow auto-merge** is on (an organization policy can switch the checkbox off for
-every repository it owns). TokenSafe cannot bypass that, and it is not a symptom
-of a missed approval.
+Allow auto-merge** is on. TokenSafe cannot bypass that, and it is not a symptom of
+a missed approval.
+
+Two GitHub conditions switch that checkbox off for everyone, and both are outside
+our control:
+
+- **A private repository needs a paid GitHub plan.** Auto-merge is available for
+  public repositories on every plan; for private ones it requires Pro, Team or
+  Enterprise. An organization on the Free plan with a private repository gets a
+  greyed checkbox and no API value at all — `PATCH allow_auto_merge=true` is
+  accepted with `admin: true` and silently ignored.
+- **An organization policy can disable it** for every repository it owns.
+
+So the honest product line is: auto-merge needs a public repository or a paid
+GitHub plan. Everything else (tiers, comments, commit status, the approval gate)
+works on the Free plan.
 
 The review audit row carries the reason instead of a raw GraphQL sentence:
 
