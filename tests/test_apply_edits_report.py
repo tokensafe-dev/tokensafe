@@ -69,6 +69,18 @@ class ApplyEditsReportTest(unittest.TestCase):
         # (line 6 in the original file, line 7 once hunk 1 added a line).
         self.assertEqual(shifts[1]["start"], 7)
 
+    def test_a_target_less_range_hunk_reports_the_lines_it_replaced(self):
+        # A range hunk cannot name its block back: the report carries the
+        # lines it actually replaced, so the edit is never silent.
+        payload = self._apply([{
+            "path": "app.py",
+            "hunks": [{"start_line": 2, "end_line": 3, "replacement": "    return 7"}],
+        }])
+        self.assertTrue(payload.get("success"), payload)
+        applied = payload["applied_files"][0]
+        self.assertEqual(applied.get("range_hunks"), [{"hunk": 1, "start_line": 2, "end_line": 3}])
+        self.assertEqual(self._read().split("\n")[1:3], ["    return 7", ""])
+
     def test_a_relocated_hunk_is_reported_with_its_number(self):
         payload = self._apply([{
             "path": "app.py",

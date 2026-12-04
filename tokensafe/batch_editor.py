@@ -1437,6 +1437,7 @@ def _execute_batch_edits_impl(
             original_lines = prior_prepared.get("original_lines", _count_lines(current_text))
             line_shifts: List[Dict[str, Any]] = list(prior_prepared.get("line_shifts") or [])
             relocated_hunks: List[Dict[str, Any]] = list(prior_prepared.get("relocated") or [])
+            range_hunks: List[Dict[str, Any]] = list(prior_prepared.get("range_hunks") or [])
         else:
             if not os.path.exists(abs_path):
                 hint = ""
@@ -1517,6 +1518,7 @@ def _execute_batch_edits_impl(
             original_lines = _count_lines(current_text)
             line_shifts = []
             relocated_hunks = []
+            range_hunks = []
         # What was on disk when this call read the file: the write re-checks it.
         original_text = prior_prepared.get("original_text") if prior_prepared is not None else current_text
 
@@ -1627,6 +1629,15 @@ def _execute_batch_edits_impl(
 
             current_text = new_text
             applied_hunk_count += 1
+            if target is None and line_shifts:
+                # A range hunk has no target to echo back: the report names the
+                # lines it actually replaced, so a blind replacement is never
+                # silent and the agent can confirm it hit the intended block.
+                range_hunks.append({
+                    "hunk": hunk_idx + 1,
+                    "start_line": line_shifts[-1]["start"],
+                    "end_line": line_shifts[-1]["end"],
+                })
             if hunk_clamped:
                 clamped_hunk_count += 1
                 hunk_clamped = False
@@ -1650,6 +1661,7 @@ def _execute_batch_edits_impl(
                 "original_text": original_text,
                 "line_shifts": line_shifts,
                 "relocated": relocated_hunks,
+                "range_hunks": range_hunks,
             }
 
     if total_payload_chars > MAX_BATCH_CHARS:
@@ -1770,6 +1782,8 @@ def _execute_batch_edits_impl(
                     written_info["line_shifts"] = p_info["line_shifts"]
                 if p_info.get("relocated"):
                     written_info["relocated"] = p_info["relocated"]
+                if p_info.get("range_hunks"):
+                    written_info["range_hunks"] = p_info["range_hunks"]
                 applied_files_info.append(written_info)
             except Exception as e:
                 failed_files.append({"path": p_info["rel_path"], "error": f"Disk write failed: {e}"})
@@ -1795,6 +1809,8 @@ def _execute_batch_edits_impl(
                 dry_info["line_shifts"] = p_info["line_shifts"]
             if p_info.get("relocated"):
                 dry_info["relocated"] = p_info["relocated"]
+            if p_info.get("range_hunks"):
+                dry_info["range_hunks"] = p_info["range_hunks"]
             applied_files_info.append(dry_info)
 
     # Writes are done: the verify command must not hold other writers off.
