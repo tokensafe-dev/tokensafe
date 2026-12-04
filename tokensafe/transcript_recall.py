@@ -563,3 +563,143 @@ def drill_down(
                     "path": path,
                 }
     return {"ok": False, "reason": f"turn {raw} not found in discovered transcripts"}
+
+
+def _turn_is_older(ts: str, max_age_days: int = 14) -> bool:
+    if not ts:
+        return False
+    try:
+        from datetime import datetime, timezone
+
+        dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        age_sec = (datetime.now(timezone.utc) - dt).total_seconds()
+        return age_sec > max_age_days * 86400
+    except Exception:
+        return False
+
+def match_for_prompt(
+    query: str,
+    cwd: str = "",
+    session_id: str = "",
+    exclude_transcript: str = "",
+    max_files: int = 8,
+    time_budget_ms: int = 120,
+    min_score: float = 1.5,
+    limit: int = 2,
+    max_chars: int = 450,
+) -> Optional[str]:
+    """Return a compact prior-session pointer block for a first user prompt.
+
+    Enforces strict project scoping (never falls back to unrelated workspaces),
+    excludes the active session/transcript, and respects ``time_budget_ms``.
+    """
+    if len(tokenize(query)) < 3:
+        return None
+    cwd_real = os.path.realpath(str(cwd or "")) if cwd else ""
+    if not cwd_real or cwd_real == os.path.sep:
+        return None
+
+    try:
+        from tokensafe.transcript_analyzer import discover_transcript_paths
+
+        entries = discover_transcript_paths(limit=max(MAX_FILES, max_files * 3))
+    except Exception:
+        return None
+
+    excl_real = os.path.realpath(exclude_transcript) if exclude_transcript else ""
+    sid_clean = str(session_id or "").strip()
+    deadline = time.monotonic() + max(0.01, time_budget_ms / 1000.0)
+
+    candidate_paths: List[Tuple[str, str]] = []
+    for agent, path, _mtime in entries:
+        if excl_real and os.path.realpath(path) == excl_real:
+            continue
+        if sid_clean and os.path.splitext(os.path.basename(path))[0] == sid_clean:
+            continue
+        if not _matches_project(path, cwd_real):
+            continue
+        candidate_paths.append((agent, path))
+        if len(candidate_paths) >= max_files:
+            break
+        if time.monotonic() > deadline:
+            break
+    if not candidate_paths:
+        return None
+
+    turns: List[Turn] = []
+    seen: set = set()
+    for agent, path in candidate_paths:
+        if time.monotonic() > deadline and turns:
+            break
+        for turn in iter_turns(path, agent, max_turns=400):
+            digest = hashlib.sha1(turn.searchable().encode("utf-8", "replace")).hexdigest()
+            if digest in seen:
+                continue
+            seen.add(digest)
+            turns.append(turn)
+    if not turns:
+        return None
+
+    ranked = rank_turns(query, turns, limit=max(1, limit * 2))
+    hits = [(score, turn) for score, turn in ranked if score >= min_score][:limit]
+    if not hits:
+        return None
+
+    lines: List[str] = ["[TokenSafe Prior Session Match]"]
+    for _score, turn in hits:
+        age_tag = ", older" if _turn_is_older(turn.ts) else ""
+        snip = _snippet(turn.text or turn.tool_text, limit=130)
+        line = (
+            f"- [{turn.session}#{turn.index} {turn.role}{age_tag}] {snip} "
+            f"(expand: session_context(action='recall_transcript', id='{turn.key}'))"
+        )
+        if sum(len(part) + 1 for part in lines) + len(line) > max_chars:
+            if len(lines) == 1:
+                budget = max(40, max_chars - len(lines[0]) - 2)
+                lines.append(line[: budget - 1] + "…")
+            break
+        lines.append(line)
+    return "\n".join(lines) if len(lines) > 1 else None
+
+
+def maybe_match_first_prompt(
+    tracker: Any,
+    session_id: str,
+    prompt: str,
+    cwd: str,
+    transcript_path: str = "",
+    already_checked: Optional[bool] = None,
+) -> Optional[str]:
+    """One-shot per-session prior-session match for UserPromptSubmit / PreInvocation."""
+    if already_checked:
+        return None
+    sid = str(session_id or "").strip()
+    if not sid or not str(prompt or "").strip() or len(tokenize(prompt)) < 3:
+        return None
+    try:
+        if tracker is None:
+            from tokensafe.metrics import MetricsTracker
+            tracker = MetricsTracker()
+        if already_checked is None and tracker.get_last_event(sid, "PRIOR_CONTEXT_INJECTED"):
+            return None
+    except Exception:
+        return None
+    hit = match_for_prompt(
+        query=prompt,
+        cwd=cwd,
+        session_id=sid,
+        exclude_transcript=transcript_path,
+    )
+    try:
+        tracker.record_event(
+            session_id=sid,
+            event_type="PRIOR_CONTEXT_INJECTED",
+            original_tokens=0,
+            optimized_tokens=0,
+            details={"matched": bool(hit)},
+        )
+    except Exception:
+        pass
+    return hit

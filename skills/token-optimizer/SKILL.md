@@ -45,6 +45,8 @@ folds multi-turn conversation history, guards against secret leaks, and standard
    - `action="compact"` (`transcript_path=...`): fold past turns into a Consolidated State Ledger with a 3-line Post-Compaction Orientation Digest.
    - `action="prune"` (`transcript_path=...`): drop superseded intermediate file reads.
    - `action="mistakes"` (`project_root=...`): query anti-stuck memory of prior dead-ends and reverts.
+   - `action="recall_transcript"` (`query=...` or `id="<session>:<index>"`, `scope="project"`): BM25F search or turn drill-down over prior sessions.
+   - `action="remember"` / `"recall"` / `"forget"` (`kind="decision"|"note"|"preference"`, `text=...`, `files=[...]`): machine-local project memory across sessions.
    - `action="metrics"`: cumulative savings analytics.
 
 7. **UTILITIES (`run_helper`)**:
@@ -80,7 +82,7 @@ Quick reference:
 - `tokensafe:scoped_search(query, path=".", scope="code")` / `(queries=[...])`
 - `tokensafe:apply_edits(edits=[...], verify="...")`
 - `tokensafe:repo_map(view="graph"|"api"|"tree", project_path=".")`
-- `tokensafe:session_context(action="budget"|"compact"|"prune"|"mistakes"|"metrics"|"turn", ...)`
+- `tokensafe:session_context(action="budget"|"compact"|"prune"|"mistakes"|"remember"|"recall"|"forget"|"recall_transcript"|"metrics"|"turn", ...)`
 - `tokensafe:oumv(action="status"|"brief"|"observe"|"understand"|"index"|"graph"|"mutate"|"preview"|"verify"|"build"|"cancel", ...)` (full protocol: the `oumv-protocol` skill)
 - `tokensafe:run_helper(action="sanitize"|"guard"|"diff"|"deps"|"web"|"expand"|"image"|"compress"|"dict", ...)`
 

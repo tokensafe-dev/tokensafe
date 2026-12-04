@@ -1,0 +1,393 @@
+"""Automatic local cross-session handoff extraction and staleness-aware summary.
+
+Extracts a bounded, secret-redacted handoff (goal, edited files with mtime
+fingerprints, decisions, open TODOs, resolved errors) from a finished or
+pre-compaction session transcript using pure Python stdlib heuristics.
+
+Storage: ``~/.tokensafe/data/projects/<sha256(realpath(root))[:16]>/handoffs.json``
+Nothing is ever written inside the workspace repository.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+from tokensafe.atomic_io import write_text_atomic
+from tokensafe.paths import resolve_data_dir
+from tokensafe.project_memory import ProjectMemory, _redact, project_key
+
+HANDOFF_SCHEMA_VERSION = 1
+MAX_HANDOFFS = 15
+MAX_FILES_EDITED = 10
+MAX_DECISIONS_PER_HANDOFF = 3
+MAX_TODOS_PER_HANDOFF = 3
+MAX_ERRORS_PER_HANDOFF = 2
+DEFAULT_STALE_DAYS = 7
+
+
+def handoffs_path(root: str) -> str:
+    return os.path.join(resolve_data_dir(), "projects", project_key(root), "handoffs.json")
+
+
+def _empty() -> Dict[str, Any]:
+    return {
+        "version": HANDOFF_SCHEMA_VERSION,
+        "updated_at": 0.0,
+        "handoffs": [],
+    }
+
+
+def _load(path: str) -> Dict[str, Any]:
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+        if not isinstance(data, dict):
+            return _empty()
+    except (OSError, ValueError):
+        return _empty()
+    base = _empty()
+    base["version"] = data.get("version", HANDOFF_SCHEMA_VERSION)
+    base["updated_at"] = float(data.get("updated_at") or 0.0)
+    handoffs = data.get("handoffs")
+    base["handoffs"] = handoffs if isinstance(handoffs, list) else []
+    return base
+
+
+def _save(path: str, data: Dict[str, Any]) -> None:
+    data["version"] = HANDOFF_SCHEMA_VERSION
+    data["updated_at"] = time.time()
+    write_text_atomic(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+
+
+def _clip(text: str, limit: int) -> str:
+    clean = _redact(" ".join(str(text or "").split()))
+    if len(clean) > limit:
+        return clean[: max(1, limit - 1)] + "…"
+    return clean
+
+
+def _read_git_head(root: str) -> str:
+    """Best-effort short git HEAD SHA via .git files only (zero subprocesses)."""
+    cur = os.path.realpath(os.path.abspath(root))
+    for _ in range(5):
+        git_dir = os.path.join(cur, ".git")
+        head_file = os.path.join(git_dir, "HEAD")
+        if os.path.isfile(head_file):
+            try:
+                with open(head_file, "r", encoding="utf-8", errors="replace") as fh:
+                    head = fh.readline().strip()
+                if head.startswith("ref:"):
+                    ref = head.split(":", 1)[1].strip()
+                    ref_file = os.path.join(git_dir, *ref.split("/"))
+                    if os.path.isfile(ref_file):
+                        with open(ref_file, "r", encoding="utf-8", errors="replace") as rfh:
+                            return rfh.readline().strip()[:12]
+                    return ref.split("/")[-1][:32]
+                return head[:12]
+            except OSError:
+                return ""
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    return ""
+
+
+def _resolve_root(cwd: str, transcript_path: str) -> str:
+    candidate = str(cwd or "").strip()
+    if not candidate and transcript_path:
+        try:
+            from tokensafe.transcript_recall import _transcript_cwd
+            candidate = _transcript_cwd(transcript_path)
+        except Exception:
+            candidate = ""
+    if not candidate:
+        return ""
+    real = os.path.realpath(os.path.abspath(candidate))
+    return real if os.path.isdir(real) else ""
+
+
+def _collect_edited_files(records: Sequence[Dict[str, Any]], root: str) -> List[Dict[str, Any]]:
+    try:
+        from tokensafe.history_compactor import _EDIT_TOOLS, _PATH_KEYS, _arg_value, _extract_step_tool_calls
+    except Exception:
+        return []
+
+    seen: Dict[str, Dict[str, Any]] = {}
+    root_real = os.path.realpath(root)
+    for rec in records:
+        if not isinstance(rec, dict):
+            continue
+        try:
+            calls = _extract_step_tool_calls(rec)
+        except Exception:
+            continue
+        for name, args in calls:
+            if name not in _EDIT_TOOLS:
+                continue
+            raw_path = _arg_value(args, _PATH_KEYS)
+            if not raw_path:
+                continue
+            abs_path = raw_path if os.path.isabs(raw_path) else os.path.join(root_real, raw_path)
+            real_path = os.path.realpath(abs_path)
+            if real_path.startswith(root_real + os.sep):
+                rel_path = os.path.relpath(real_path, root_real)
+            else:
+                rel_path = raw_path
+            rel_path = _redact(rel_path)[:200]
+            mtime = 0.0
+            try:
+                mtime = os.path.getmtime(real_path)
+            except OSError:
+                mtime = 0.0
+            seen[rel_path] = {"path": rel_path, "mtime": mtime}
+
+    items = list(seen.values())
+    return items[-MAX_FILES_EDITED:]
+
+
+def _extract_highlights(turns: Sequence[Any]) -> Tuple[List[Dict[str, str]], List[Dict[str, str]], List[Dict[str, str]]]:
+    decisions: List[Dict[str, str]] = []
+    todos: List[Dict[str, str]] = []
+    resolved_errors: List[Dict[str, str]] = []
+
+    seen_text: set = set()
+    last_non_error_idx = -1
+    for idx, turn in enumerate(turns):
+        if not getattr(turn, "is_error", False) and (getattr(turn, "text", "") or getattr(turn, "tool_text", "")):
+            last_non_error_idx = idx
+
+    for idx, turn in enumerate(turns):
+        text = str(getattr(turn, "text", "") or "").strip()
+        tool_text = str(getattr(turn, "tool_text", "") or "").strip()
+        key = str(getattr(turn, "key", "") or "")
+
+        if getattr(turn, "is_decision", False) and len(text) >= 20:
+            snippet = _clip(text, 140)
+            norm = snippet.lower()
+            if norm not in seen_text:
+                seen_text.add(norm)
+                decisions.append({"text": snippet, "id": key})
+
+        if getattr(turn, "is_todo", False) and len(text) >= 12:
+            snippet = _clip(text, 140)
+            norm = snippet.lower()
+            if norm not in seen_text:
+                seen_text.add(norm)
+                todos.append({"text": snippet, "id": key})
+
+        if getattr(turn, "is_error", False) and idx < last_non_error_idx:
+            raw_err = text or tool_text
+            if raw_err:
+                snippet = _clip(raw_err, 120)
+                norm = snippet.lower()
+                if norm not in seen_text:
+                    seen_text.add(norm)
+                    resolved_errors.append({"text": snippet, "id": key})
+
+    return (
+        decisions[-MAX_DECISIONS_PER_HANDOFF:],
+        todos[-MAX_TODOS_PER_HANDOFF:],
+        resolved_errors[-MAX_ERRORS_PER_HANDOFF:],
+    )
+
+
+def extract_and_save(
+    session_id: str,
+    transcript_path: str,
+    agent: str = "",
+    cwd: str = "",
+) -> Optional[Dict[str, Any]]:
+    """Extract a compact session handoff from ``transcript_path`` and store it locally.
+
+    Incremental by file size/mtime + record count so repeated Stop hooks skip
+    unchanged transcripts in sub-millisecond time. Fail-open on I/O errors.
+    """
+    sid = str(session_id or "").strip()
+    tp = str(transcript_path or "").strip()
+    if not sid or not tp or not os.path.isfile(tp):
+        return None
+
+    root = _resolve_root(cwd, tp)
+    if not root:
+        return None
+
+    try:
+        st = os.stat(tp)
+    except OSError:
+        return None
+
+    store_path = handoffs_path(root)
+    data = _load(store_path)
+    existing = next((h for h in data["handoffs"] if str(h.get("session_id") or "") == sid), None)
+    if existing and (
+        existing.get("source_mtime") == st.st_mtime
+        and existing.get("source_size") == st.st_size
+    ):
+        return existing
+
+    from tokensafe.compaction_recovery import _orientation
+    from tokensafe.transcript_recall import read_records, turns_from_records
+
+    records = read_records(tp)
+    if not records:
+        return None
+    if existing and int(existing.get("record_count") or 0) == len(records):
+        return existing
+
+    turns = list(turns_from_records(records, tp, agent))
+    if not turns:
+        return None
+
+    orientation = _orientation(records)
+    first_user = next((t.text for t in turns if t.role == "user" and t.text), "")
+    goal = _clip(orientation.get("active_goal") or first_user, 140)
+    last_state = _clip(orientation.get("last_state") or "", 140)
+    next_focus = _clip(orientation.get("next_focus") or "", 140)
+    files_edited = _collect_edited_files(records, root)
+    decisions, open_todos, resolved_errors = _extract_highlights(turns)
+
+    if not any((goal, files_edited, decisions, open_todos, next_focus)):
+        return None
+
+    handoff: Dict[str, Any] = {
+        "session_id": sid,
+        "agent": str(agent or "")[:32],
+        "ts": time.time(),
+        "cwd": root,
+        "git_head": _read_git_head(root),
+        "record_count": len(records),
+        "turn_count": len(turns),
+        "source_mtime": st.st_mtime,
+        "source_size": st.st_size,
+        "goal": goal,
+        "last_state": last_state,
+        "next_focus": next_focus,
+        "files_edited": files_edited,
+        "decisions": decisions,
+        "open_todos": open_todos,
+        "resolved_errors": resolved_errors,
+    }
+
+    kept = [h for h in data["handoffs"] if str(h.get("session_id") or "") != sid]
+    kept.insert(0, handoff)
+    del kept[MAX_HANDOFFS:]
+    data["handoffs"] = kept
+    _save(store_path, data)
+
+    if decisions:
+        try:
+            mem = ProjectMemory(root)
+            file_list = [str(item.get("path") or "") for item in files_edited[:5] if item.get("path")]
+            for dec in decisions[:2]:
+                mem.remember(
+                    "decision",
+                    dec["text"],
+                    files=file_list,
+                    source="auto_stop",
+                )
+        except Exception:
+            pass
+
+    return handoff
+
+
+def is_handoff_stale(
+    handoff: Dict[str, Any],
+    root: str,
+    max_age_days: int = DEFAULT_STALE_DAYS,
+    now: Optional[float] = None,
+) -> Tuple[bool, str]:
+    """Return ``(is_stale, reason)`` when tracked files changed or handoff aged out."""
+    ts = float(handoff.get("ts") or 0.0)
+    current = time.time() if now is None else now
+    if ts and (current - ts) > max_age_days * 86400:
+        return True, "older"
+    root_real = os.path.realpath(os.path.abspath(root or "."))
+    for item in handoff.get("files_edited") or []:
+        if not isinstance(item, dict):
+            continue
+        rel = str(item.get("path") or "")
+        recorded_mtime = float(item.get("mtime") or 0.0)
+        if not rel or recorded_mtime <= 0.0:
+            continue
+        full = rel if os.path.isabs(rel) else os.path.join(root_real, rel)
+        try:
+            if os.path.getmtime(full) > recorded_mtime + 1.0:
+                return True, "files modified"
+        except OSError:
+            continue
+    return False, ""
+
+
+def latest_handoff(root: str, exclude_session: str = "") -> Optional[Dict[str, Any]]:
+    path = handoffs_path(root)
+    if not os.path.isfile(path):
+        return None
+    data = _load(path)
+    for item in data["handoffs"]:
+        if not isinstance(item, dict):
+            continue
+        if exclude_session and str(item.get("session_id") or "") == exclude_session:
+            continue
+        return item
+    return None
+
+
+def _format_age(ts: float, now: Optional[float] = None) -> str:
+    if not ts:
+        return "recent"
+    delta = max(0.0, (time.time() if now is None else now) - ts)
+    if delta < 3600:
+        mins = max(1, int(delta // 60))
+        return f"{mins}m ago"
+    if delta < 86400:
+        return f"{int(delta // 3600)}h ago"
+    return f"{int(delta // 86400)}d ago"
+
+
+def handoff_summary(
+    root: str,
+    max_chars: int = 350,
+    exclude_session: str = "",
+) -> str:
+    """Cheap read for SessionStart/session_brief; never creates handoffs.json."""
+    try:
+        handoff = latest_handoff(root, exclude_session=exclude_session)
+    except Exception:
+        return ""
+    if not handoff:
+        return ""
+
+    stale, reason = is_handoff_stale(handoff, root)
+    age = _format_age(float(handoff.get("ts") or 0.0))
+    tag = f"{age}, {reason}" if stale else age
+
+    parts: List[str] = []
+    goal = str(handoff.get("goal") or "").strip()
+    if goal:
+        parts.append(f"goal: {goal[:100]}")
+    files = [
+        os.path.basename(str(item.get("path") or ""))
+        for item in (handoff.get("files_edited") or [])[:4]
+        if isinstance(item, dict) and item.get("path")
+    ]
+    if files:
+        parts.append("files: " + ", ".join(files))
+    todos = handoff.get("open_todos") or []
+    if todos and isinstance(todos[-1], dict):
+        todo = todos[-1]
+        tid = f" (id {todo['id']})" if todo.get("id") else ""
+        parts.append(f"open TODO: {str(todo.get('text') or '')[:90]}{tid}")
+    elif handoff.get("next_focus"):
+        parts.append(f"focus: {str(handoff['next_focus'])[:90]}")
+
+    if not parts:
+        return ""
+    line = f"Last session ({tag}): " + "; ".join(parts)
+    if len(line) > max_chars:
+        return line[: max(1, max_chars - 1)] + "…"
+    return line

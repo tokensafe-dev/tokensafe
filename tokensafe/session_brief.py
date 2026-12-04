@@ -15,7 +15,7 @@ from __future__ import annotations
 import json
 import os
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
 from tokensafe.backend_release import BACKEND_NPM_VERSION, BACKEND_RELEASE_TAG
 
@@ -467,6 +467,39 @@ def _child_verdict(container: str, child: str, deadline: float) -> tuple:
     return (2 if ready else 4, f"- {name}: {parts} → {tail}")
 
 
+def _memory_and_handoff_lines(primary: str, roots: Sequence[str]) -> List[str]:
+    """Compact memory + latest handoff lines without creating files on disk."""
+    lines: List[str] = []
+    seen_mem: set = set()
+    for root in roots:
+        if not root or root in seen_mem:
+            continue
+        seen_mem.add(root)
+        try:
+            from tokensafe.project_memory import memory_summary
+            mem_line = memory_summary(root, max_chars=240)
+            if mem_line:
+                prefix = "" if root == primary else f"[{os.path.basename(root)}] "
+                lines.append(f"- {prefix}{mem_line}")
+                break
+        except Exception:
+            pass
+    seen_ho: set = set()
+    for root in roots:
+        if not root or root in seen_ho:
+            continue
+        seen_ho.add(root)
+        try:
+            from tokensafe.session_handoff import handoff_summary
+            ho_line = handoff_summary(root, max_chars=280)
+            if ho_line:
+                prefix = "" if root == primary else f"[{os.path.basename(root)}] "
+                lines.append(f"- {prefix}{ho_line}")
+                break
+        except Exception:
+            pass
+    return lines
+
 def _container_brief(
     container: str,
     children: List[str],
@@ -494,6 +527,8 @@ def _container_brief(
     if extra_lines:
         entries.append((5, "- other workspace roots:"))
         entries.extend((6, line) for line in extra_lines)
+    for line in _memory_and_handoff_lines(base, [base] + shown):
+        entries.append((4, line))
     return _truncate_by_rank(entries, max_chars)
 
 
@@ -572,16 +607,10 @@ def build_workspace_brief(
                if mutate else "disabled by .tokensafe/oumv.json (permissions.mutate=false)"),
         ))
 
-    # Machine-local project memory: decisions, known-good commands, notes.
-    # One line, capped, and only when memory actually exists.
-    try:
-        from tokensafe.project_memory import memory_summary
-
-        memory_line = memory_summary(workspace, max_chars=300)
-        if memory_line:
-            entries.append((5, "- " + memory_line))
-    except Exception:
-        pass
+    # Machine-local project memory + last session handoff.
+    # Capped, non-creating, and only emitted when memory/handoffs exist.
+    for line in _memory_and_handoff_lines(workspace, [workspace]):
+        entries.append((5, line))
 
     if include_live:
         try:

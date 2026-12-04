@@ -121,6 +121,7 @@ def _handle(payload: dict) -> dict:
             "PROTOCOL_REMINDER",
             "BUDGET_WARNING",
             "NOTIFICATION_TURN",
+            "PRIOR_CONTEXT_INJECTED",
         ))
     except Exception:
         recent_events = {}
@@ -435,10 +436,9 @@ def _handle(payload: dict) -> dict:
         except Exception:
             pass
 
-    # 6.5 Compaction survival: no PreCompact event on this host, so the marker
-    #     comes from the usage-ledger fallback on the previous Stop.
+    # 6.5 Compaction survival + one-shot first-prompt prior-session match.
     try:
-        from tokensafe.transcript_recall import remember_session
+        from tokensafe.transcript_recall import maybe_match_first_prompt, remember_session
         from tokensafe.compaction_recovery import consume_digest
         remember_session(conversation_id, transcript_path, agent="antigravity", cwd=hook_cwd)
         _digest = consume_digest(conversation_id, transcript_path, "antigravity")
@@ -451,6 +451,24 @@ def _handle(payload: dict) -> dict:
                     },
                 }
             })
+        if last_user_input:
+            _prior = maybe_match_first_prompt(
+                tracker=tracker,
+                session_id=conversation_id,
+                prompt=last_user_input,
+                cwd=hook_cwd,
+                transcript_path=transcript_path,
+                already_checked=bool(recent_events.get("PRIOR_CONTEXT_INJECTED")),
+            )
+            if _prior:
+                inject_steps.append({
+                    "systemMessage": {
+                        "systemMessage": _prior,
+                        "metadata": {
+                            "user_markdown": "🧠 **TokenSafe Memory**: surfaced relevant prior-session pointers."
+                        },
+                    }
+                })
     except Exception:
         pass
 
