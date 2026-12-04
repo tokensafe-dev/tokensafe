@@ -32,6 +32,38 @@ jobs:
         run: |
           python3 -m unittest discover tests
 
+      # A test that writes into the checkout (an updater, an installer, a hook)
+      # passes and then poisons every later run on the same machine.
+      - name: Fail if the suite dirtied the tree
+        run: |
+          if [ -n "$(git status --porcelain)" ]; then
+            echo "::error::tests left changes in the working tree:"
+            git status --porcelain
+            git diff --stat
+            exit 1
+          fi
+
+  # Order-dependent state (env vars, module caches, cwd, patched functions) is
+  # invisible to an in-order run: three flakes in this suite were green here and
+  # red for a developer, or the reverse. One shuffled run per push is enough to
+  # catch a new leak.
+  hygiene:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+      - name: Shuffled module order
+        run: |
+          python3 scripts/test_hygiene.py --runs 1 --shuffle --seed 20261204
+
   # The engine is installed on Windows too. The full suite still carries POSIX
   # assumptions (file modes, shell fixtures, unlink-while-open); this job runs the
   # portable core plus the UTF-8 paths, so a Windows-only break in the tokenizer,
