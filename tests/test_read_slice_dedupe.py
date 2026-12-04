@@ -19,6 +19,18 @@ import tokensafe.mcp_server as mcp
 
 class ReadSliceDedupeTest(unittest.TestCase):
     def setUp(self):
+        # The quota verdict comes from the cloud ledger of this machine, and the
+        # read path soft-degrades to raw chunks (no pointer dedupe) once it is
+        # over the plan limit. Any interpreter where the stored licence does not
+        # verify (a system python without cryptography>=42 reports tier "guest")
+        # therefore fails these tests inside the full suite while they pass under
+        # the managed venv — the assertion target was the quota, not the slicer.
+        # These four cases are about slicing, so the verdict is stubbed.
+        quota_ok = {"tier": "team", "max_tokens_monthly": 10_000_000, "is_quota_exceeded": False}
+        patcher = patch.object(mcp.LicenseManager, "check_quota", return_value=quota_ok)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
         self.ws = tempfile.mkdtemp(prefix="tokensafe_slices_")
         self.addCleanup(shutil.rmtree, self.ws, ignore_errors=True)
         self.path = os.path.join(self.ws, "big.py")
