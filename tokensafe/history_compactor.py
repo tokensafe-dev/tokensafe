@@ -205,10 +205,36 @@ _READ_TOOLS = {
     "read_file", "view_file", "Read", "smart_read_file",
     "scoped_search", "list_dir", "get_architecture_graph", "get_api_surface",
 }
-_EDIT_TOOLS = {"edit_file", "write_file", "Edit", "Write", "MultiEdit", "NotebookEdit", "replace_file_content"}
+_EDIT_TOOLS = {
+    "edit_file", "write_file", "Edit", "Write", "MultiEdit", "NotebookEdit",
+    "replace_file_content", "apply_edits", "apply_patch",
+}
+_EDIT_LIST_KEYS = ("edits", "targets")
 _COMMAND_TOOLS = {"run_command", "Bash", "sanitize_command"}
 _PATH_KEYS = ("Path", "path", "FilePath", "file_path", "notebook_path", "project_path")
 _COMMAND_KEYS = ("CommandLine", "command")
+
+
+def _normalize_arg_value(value: str) -> str:
+    """Undo double JSON encoding in tool args (quoted path -> plain path).
+
+    Some hosts (Antigravity ``write_file``, nested MCP wrappers) store argument
+    values as JSON-encoded strings, so a naive read yields a path wrapped in
+    literal quotes that no ``os.path`` call can resolve.
+    """
+    if not isinstance(value, str) or not value:
+        return ""
+    text = value.strip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in ('"', "'"):
+        if text[0] == '"':
+            try:
+                decoded = json.loads(text)
+            except Exception:
+                decoded = None
+            if isinstance(decoded, str) and decoded:
+                return decoded
+        return text[1:-1]
+    return value
 
 
 def _arg_value(args: dict, keys) -> str:
@@ -217,8 +243,28 @@ def _arg_value(args: dict, keys) -> str:
     for key in keys:
         value = args.get(key)
         if isinstance(value, str) and value:
-            return value
+            return _normalize_arg_value(value)
     return ""
+
+
+def tool_edit_paths(args: dict) -> List[str]:
+    """Every edited file path in a tool-call payload (top-level or ``edits[]``)."""
+    if not isinstance(args, dict):
+        return []
+    paths: List[str] = []
+    direct = _arg_value(args, _PATH_KEYS)
+    if direct:
+        paths.append(direct)
+    for list_key in _EDIT_LIST_KEYS:
+        items = args.get(list_key)
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            if isinstance(item, dict):
+                value = _arg_value(item, _PATH_KEYS)
+                if value:
+                    paths.append(value)
+    return paths
 
 
 def _extract_step_tool_calls(step: dict) -> List[Tuple[str, dict]]:
@@ -233,6 +279,12 @@ def _extract_step_tool_calls(step: dict) -> List[Tuple[str, dict]]:
         for tc in tc_list:
             if isinstance(tc, dict):
                 args = tc.get("args")
+                if isinstance(args, str) and args.strip():
+                    try:
+                        parsed = json.loads(args)
+                    except Exception:
+                        parsed = None
+                    args = parsed
                 calls.append((str(tc.get("name", "")), args if isinstance(args, dict) else {}))
     response = step.get("response")
     if isinstance(response, dict):

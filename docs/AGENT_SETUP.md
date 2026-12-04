@@ -7,7 +7,7 @@ Every advertised tool is re-sent in **every** request, so an unused tool is a pe
 
 | Profile | Tools | Use |
 | :--- | :--- | :--- |
-| *(default)* | 8 consolidated | mixed work: also `session_context` (budget/compact/prune) and `run_helper` (sanitize/guard/web/…) |
+| *(default)* | 8 consolidated | mixed work: also `session_context` (budget/compact/prune/remember/recall/recall_transcript) and `run_helper` (sanitize/guard/web/…) |
 | `lean` | `smart_read_file`, `scoped_search`, `apply_edits`, `repo_map`, `oumv` | a coding session that only reads, searches and edits — recommended default for bug-fix work |
 | `full` | 31 legacy names | debugging an older integration; not for everyday use |
 

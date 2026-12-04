@@ -42,6 +42,9 @@ _ERROR_RE = re.compile(r"\b(traceback|assertionerror|exception|error|failed|fail
 _DECISION_RE = re.compile(r"\b(decided|decision|chose|chosen|opted|instead of|approach|trade.?off|root cause)\b", re.IGNORECASE)
 _TODO_RE = re.compile(r"\b(todo|next step|pending|remaining|follow.?up|left to do|unresolved)\b", re.IGNORECASE)
 _NOISE_RE = re.compile(r"(system-reminder|task-notification|local-command-caveat|protocolVersion)", re.IGNORECASE)
+_META_NOISE_RE = re.compile(r"^\s*(created at:|completed at:|step_index|[\[{])", re.IGNORECASE)
+_USER_ROLES = ("user", "human", "user_input", "user_explicit", "user_request")
+_ASSISTANT_ROLES = ("assistant", "ai", "model", "planner_response", "model_response")
 _TOKEN_RE = re.compile(r"[a-z0-9][a-z0-9._/+#-]*")
 
 
@@ -209,14 +212,16 @@ def _timestamp(rec: Dict[str, Any]) -> str:
 
 def _role(rec: Dict[str, Any]) -> str:
     msg = rec.get("message") if isinstance(rec.get("message"), dict) else rec
-    role = str(msg.get("role") or rec.get("role") or rec.get("source") or "").strip().lower()
-    if role in ("user", "human"):
+    role = str(
+        msg.get("role") or rec.get("role") or rec.get("source") or rec.get("type") or ""
+    ).strip().lower()
+    if role in _USER_ROLES:
         return "user"
-    if role in ("assistant", "ai", "model"):
+    if role in _ASSISTANT_ROLES:
         return "assistant"
     payload = rec.get("payload") if isinstance(rec.get("payload"), dict) else {}
     prole = str(payload.get("role") or payload.get("type") or "").strip().lower()
-    if prole in ("user", "human", "user_input"):
+    if prole in _USER_ROLES:
         return "user"
     return "assistant"
 
@@ -260,7 +265,11 @@ def turns_from_records(
     for rec in records:
         text, calls, prompt = _record_text(rec)
         if rec.get("type") == "model_io" and prompt:
-            role = "user"
+            # A model_io record is one provider call: the prompt leads the text
+            # but the assistant answer in the same record is the produced prose.
+            response = rec.get("response") if isinstance(rec.get("response"), dict) else {}
+            answer = response.get("text")
+            role = "assistant" if isinstance(answer, str) and answer.strip() else "user"
         else:
             role = _role(rec)
         text = (text or "").strip()
@@ -274,6 +283,10 @@ def turns_from_records(
         blob = f"{text}\n{tool_text}"
         msg = rec.get("message") if isinstance(rec.get("message"), dict) else {}
         uuid = str(rec.get("uuid") or msg.get("id") or "").strip()
+        # Decision/TODO keywords only count in assistant prose: tool results and
+        # read file bodies match the same words without saying anything.
+        prose = bool(text) and not _META_NOISE_RE.match(text[:48])
+        assistant = role == "assistant"
         turn = Turn(
             key=f"{session}:{produced}",
             session=session,
@@ -286,8 +299,8 @@ def turns_from_records(
             path=path,
             record_index=int(rec.get("_record_index") or 0),
             is_error=bool(_ERROR_RE.search(blob)),
-            is_decision=bool(_DECISION_RE.search(blob)),
-            is_todo=bool(_TODO_RE.search(blob)),
+            is_decision=bool(assistant and prose and _DECISION_RE.search(text)),
+            is_todo=bool(assistant and prose and _TODO_RE.search(text)),
             uuid=uuid,
         )
         produced += 1
@@ -365,7 +378,30 @@ def _project_slug(cwd: str) -> str:
     return str(cwd or "").rstrip("/").replace("/", "-").replace("\\", "-")
 
 
-def _transcript_cwd(path: str) -> str:
+def _session_cwd_map() -> Dict[str, str]:
+    """realpath(transcript) -> cwd as recorded by ``remember_session``."""
+    mapping: Dict[str, str] = {}
+    try:
+        state = _load_state()
+    except Exception:
+        return mapping
+    for info in state.values():
+        if not isinstance(info, dict):
+            continue
+        path = str(info.get("path") or "")
+        cwd = str(info.get("cwd") or "")
+        if path and cwd:
+            mapping[os.path.realpath(path)] = cwd
+    return mapping
+
+
+def _transcript_cwd(path: str, state: Optional[Dict[str, Any]] = None) -> str:
+    """Project cwd recorded in the transcript, or mapped from its session id.
+
+    ZCode rollouts carry no ``cwd`` field at all; they do carry ``sessionId``,
+    and the hooks already persist session -> cwd in ``session_paths.json``.
+    """
+    state = _load_state() if state is None else state
     for rec in read_records(path, max_bytes=256 * 1024)[:120]:
         value = rec.get("cwd") or rec.get("workspace") or rec.get("project_path")
         if isinstance(value, str) and value.strip():
@@ -374,16 +410,28 @@ def _transcript_cwd(path: str) -> str:
         value = payload.get("cwd")
         if isinstance(value, str) and value.strip():
             return value.strip()
+        sid = rec.get("sessionId") or rec.get("session_id")
+        if isinstance(sid, str) and sid.strip():
+            info = state.get(sid.strip())
+            if isinstance(info, dict) and str(info.get("cwd") or "").strip():
+                return str(info["cwd"]).strip()
     return ""
 
 
-def _matches_project(path: str, cwd: str) -> bool:
+def _matches_project(
+    path: str,
+    cwd: str,
+    cwd_map: Optional[Dict[str, str]] = None,
+) -> bool:
     cwd = os.path.realpath(str(cwd or ""))
     if not cwd or cwd == os.path.sep:
         return True
     recorded = _transcript_cwd(path)
     if recorded:
         return os.path.realpath(recorded) == cwd
+    mapped = (cwd_map or {}).get(os.path.realpath(path))
+    if mapped:
+        return os.path.realpath(mapped) == cwd
     slug = _project_slug(cwd)
     return bool(slug) and slug in os.path.realpath(path).replace(os.path.sep, "-")
 
@@ -403,9 +451,10 @@ def discover(scope: str, cwd: str, session_id: str, transcript_path: str) -> Lis
     from tokensafe.transcript_analyzer import discover_transcript_paths
 
     entries = discover_transcript_paths(limit=MAX_FILES)
+    cwd_map = _session_cwd_map()
     if scope == "all":
         return [(agent, path) for agent, path, _mtime in entries[:MAX_FILES]]
-    matched = [(agent, path) for agent, path, _mtime in entries if _matches_project(path, cwd)]
+    matched = [(agent, path) for agent, path, _mtime in entries if _matches_project(path, cwd, cwd_map)]
     if not matched and scope == "project":
         # A project with no recorded cwd still gets the newest transcripts.
         matched = [(agent, path) for agent, path, _mtime in entries[: min(6, len(entries))]]
@@ -579,6 +628,7 @@ def _turn_is_older(ts: str, max_age_days: int = 14) -> bool:
     except Exception:
         return False
 
+
 def match_for_prompt(
     query: str,
     cwd: str = "",
@@ -611,6 +661,7 @@ def match_for_prompt(
     excl_real = os.path.realpath(exclude_transcript) if exclude_transcript else ""
     sid_clean = str(session_id or "").strip()
     deadline = time.monotonic() + max(0.01, time_budget_ms / 1000.0)
+    cwd_map = _session_cwd_map()
 
     candidate_paths: List[Tuple[str, str]] = []
     for agent, path, _mtime in entries:
@@ -618,7 +669,7 @@ def match_for_prompt(
             continue
         if sid_clean and os.path.splitext(os.path.basename(path))[0] == sid_clean:
             continue
-        if not _matches_project(path, cwd_real):
+        if not _matches_project(path, cwd_real, cwd_map):
             continue
         candidate_paths.append((agent, path))
         if len(candidate_paths) >= max_files:
@@ -649,8 +700,10 @@ def match_for_prompt(
 
     lines: List[str] = ["[TokenSafe Prior Session Match]"]
     for _score, turn in hits:
-        age_tag = ", older" if _turn_is_older(turn.ts) else ""
         snip = _snippet(turn.text or turn.tool_text, limit=130)
+        if not snip.strip():
+            continue
+        age_tag = ", older" if _turn_is_older(turn.ts) else ""
         line = (
             f"- [{turn.session}#{turn.index} {turn.role}{age_tag}] {snip} "
             f"(expand: session_context(action='recall_transcript', id='{turn.key}'))"

@@ -8,12 +8,15 @@ Honest capability matrix (per official Cursor hooks docs):
   beforeReadFile       -> allow/deny: blocks lockfile/bundle/dist dumps
                           that would burn ~50k context tokens.
   beforeSubmitPrompt   -> allow/deny ONLY (no injection in Cursor yet):
-                          records nothing, always allows. Kept as a no-op
-                          so the hook wiring is future-proof.
+                          records the session -> transcript mapping so later
+                          cross-session recall can scope this project, but
+                          injects no context.
   beforeEditFile       -> allow/deny: secret/TLS/SQL gate on edit payloads,
                           wired opportunistically (inert where the host
                           never fires this event).
-  stop / afterFileEdit -> observational no-ops.
+  stop / afterFileEdit -> observational no-ops (stop also writes the
+                          cross-session handoff; Cursor has no injection
+                          channel, so push-recall stays off here).
 
 IMPORTANT: Cursor BLOCKS the action when a hook prints invalid JSON.
 Fail-open here means printing a valid per-event ALLOW response from the
@@ -111,6 +114,16 @@ def handle(event: str, payload: dict) -> dict:
             record_turn_start(MetricsTracker(), session_id, root=turn_root, agent=AGENT)
         except Exception:
             pass
+        try:
+            from tokensafe.transcript_recall import remember_session
+            remember_session(
+                session_id,
+                str(payload.get("transcript_path") or ""),
+                agent=AGENT,
+                cwd=cwd,
+            )
+        except Exception:
+            pass
         return {"continue": True}
 
     if event in ("afterFileEdit", "postToolUse"):
@@ -128,6 +141,22 @@ def handle(event: str, payload: dict) -> dict:
         return _allow(event)
 
     if event == "stop":
+        # Cross-session memory: persist the mapping and extract a handoff.
+        # Fail-open — Cursor blocks on invalid JSON, so nothing here may raise.
+        stop_tp = str(payload.get("transcript_path") or "")
+        try:
+            from tokensafe.transcript_recall import remember_session
+            from tokensafe.session_handoff import extract_and_save
+            remember_session(session_id, stop_tp, agent=AGENT, cwd=cwd)
+            if stop_tp:
+                extract_and_save(
+                    session_id=session_id,
+                    transcript_path=stop_tp,
+                    agent=AGENT,
+                    cwd=cwd,
+                )
+        except Exception:
+            pass
         return {}
 
     return _allow(event)

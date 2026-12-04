@@ -325,5 +325,170 @@ class FirstPromptRecallTest(unittest.TestCase):
         self.assertIsNotNone(ho)
         self.assertEqual(ho["session_id"], "ag-sess-stop")
 
+def _antigravity_records(ws):
+    """Real Antigravity shapes: JSON-encoded tool args, tool-result metadata, USER_EXPLICIT."""
+    target = os.path.join(ws, "auth_service.py")
+    second = os.path.join(ws, "second.py")
+    return [
+        {
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "created_at": "2026-12-04T11:02:50Z",
+            "content": "We decided to add cross-session memory to the engine today.",
+        },
+        {
+            "step_index": 1,
+            "source": "MODEL",
+            "type": "TOOL_RESPONSE",
+            "status": "DONE",
+            "created_at": "2026-12-04T11:03:01Z",
+            "content": (
+                "Created At: 2026-12-04T11:03:01+02:00 Completed At: 2026-12-04T11:03:03+02:00 OK\n"
+                "if chosen: raise Exception('boom')  # approach: retry instead of fail"
+            ),
+        },
+        {
+            "step_index": 2,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": "2026-12-04T11:03:05Z",
+            "content": "I decided to serialize refresh rotation with a per-user lock instead of optimistic retries.",
+            "tool_calls": [
+                {"name": "write_file", "args": {"Path": json.dumps(target), "Content": "x"}},
+                {"name": "apply_edits", "args": {"edits": [{"path": second, "hunks": []}]}},
+            ],
+        },
+    ]
+
+
+class RealTranscriptHeuristicsTest(unittest.TestCase):
+    """Regressions found by running on real host transcripts, not clean fixtures."""
+
+    def setUp(self):
+        self.ws = tempfile.mkdtemp(prefix="tokensafe_real_ws_")
+        self.addCleanup(shutil.rmtree, self.ws, ignore_errors=True)
+        self.other_ws = tempfile.mkdtemp(prefix="tokensafe_real_other_")
+        self.addCleanup(shutil.rmtree, self.other_ws, ignore_errors=True)
+        self.data = tempfile.mkdtemp(prefix="tokensafe_real_data_")
+        self.addCleanup(shutil.rmtree, self.data, ignore_errors=True)
+        self.env = mock.patch.dict(os.environ, {"TOKENSAFE_DATA_DIR": self.data})
+        self.env.start()
+        self.addCleanup(self.env.stop)
+
+        self.auth_file = os.path.join(self.ws, "auth_service.py")
+        with open(self.auth_file, "w", encoding="utf-8") as fh:
+            fh.write("def refresh():\n    return True\n")
+        with open(os.path.join(self.ws, "second.py"), "w", encoding="utf-8") as fh:
+            fh.write("VALUE = 2\n")
+
+    def _handoff(self, records, cwd=None):
+        tp = os.path.join(self.data, "ag-session.jsonl")
+        _write_jsonl(tp, records)
+        return tp, extract_and_save("ag-session", tp, agent="antigravity", cwd=cwd or self.ws)
+
+    def test_quoted_tool_paths_are_normalized_and_staleness_lives(self):
+        _tp, handoff = self._handoff(_antigravity_records(self.ws))
+        self.assertIsNotNone(handoff)
+        paths = [item["path"] for item in handoff["files_edited"]]
+        self.assertIn("auth_service.py", paths)
+        self.assertIn("second.py", paths)  # apply_edits edits[].path
+        self.assertFalse([p for p in paths if '"' in p])
+        self.assertTrue([item for item in handoff["files_edited"] if item["mtime"] > 0])
+        self.assertTrue(all(item["mtime"] > 0 for item in handoff["files_edited"]))
+
+        future = time.time() + 10.0
+        os.utime(self.auth_file, (future, future))
+        stale, reason = is_handoff_stale(handoff, self.ws)
+        self.assertTrue(stale)
+        self.assertEqual(reason, "files modified")
+        self.assertIn("files modified", handoff_summary(self.ws, max_chars=350))
+
+    def test_metadata_and_user_turns_do_not_become_decisions_or_memory(self):
+        _tp, handoff = self._handoff(_antigravity_records(self.ws))
+        texts = [item["text"] for item in handoff["decisions"]]
+        self.assertTrue(any("per-user lock" in text for text in texts))
+        self.assertFalse(any("Created At" in text for text in texts))
+        self.assertFalse(any("cross-session memory to the engine" in text for text in texts))
+        self.assertEqual(handoff["resolved_errors"], [])
+
+        mem = ProjectMemory(self.ws)
+        self.assertFalse(any("Created At" in d["text"] for d in mem.load()["decisions"]))
+        recalled = mem.recall()
+        self.assertEqual(len(recalled["decisions"]), 1)
+        self.assertEqual(recalled["decisions"][0]["source"], "auto_stop")
+        self.assertNotIn("Created At", mem.summary(max_chars=260))
+
+    def test_transcript_project_wins_over_hook_cwd(self):
+        with open(os.path.join(self.other_ws, "svc.py"), "w", encoding="utf-8") as fh:
+            fh.write("x = 1\n")
+        tp = os.path.join(self.data, "foreign.jsonl")
+        _write_jsonl(tp, _sample_records(self.other_ws))
+        handoff = extract_and_save("foreign", tp, agent="claude_code", cwd=self.ws)
+        self.assertIsNotNone(handoff)
+        self.assertEqual(os.path.realpath(handoff["cwd"]), os.path.realpath(self.other_ws))
+        self.assertIsNone(latest_handoff(self.ws))
+
+    def test_zcode_recall_scopes_through_session_paths(self):
+        from tokensafe.transcript_recall import remember_session
+
+        tp = os.path.join(self.data, "model-io-sess-z1.jsonl")
+        _write_jsonl(tp, [{
+            "type": "model_io",
+            "sessionId": "sess-z1",
+            "request": {"messagesKind": "full", "messages": [
+                {"role": "user", "content": "How should we handle JWT refresh token rotation lock?"}]},
+            "response": {"text": "I decided to serialize rotation with a per-user lock instead of retries."},
+        }])
+        remember_session("sess-z1", tp, agent="zcode", cwd=self.ws)
+
+        entries = [("zcode", tp, time.time())]
+        with mock.patch("tokensafe.transcript_analyzer.discover_transcript_paths", return_value=entries):
+            hit = match_for_prompt(
+                "How should we handle JWT refresh token rotation lock?",
+                cwd=self.ws,
+                session_id="new-session",
+                min_score=0.5,
+            )
+            self.assertIsNotNone(hit)
+            self.assertIn("Prior Session Match", hit)
+            self.assertIsNone(
+                match_for_prompt(
+                    "JWT refresh token rotation lock strategy please",
+                    cwd=self.other_ws,
+                    session_id="new-session",
+                    min_score=0.5,
+                )
+            )
+
+        handoff = extract_and_save("sess-z1", tp, agent="zcode", cwd=self.ws)
+        self.assertIsNotNone(handoff)
+        self.assertTrue(any("per-user lock" in d["text"] for d in handoff["decisions"]))
+
+    def test_cursor_stop_writes_handoff_without_injection(self):
+        from hooks.cursor_hook import handle as cursor_handle
+
+        tp = os.path.join(self.data, "cursor-sess.jsonl")
+        _write_jsonl(tp, _sample_records(self.ws))
+        out = cursor_handle("stop", {
+            "hook_event_name": "stop",
+            "conversation_id": "cur-1",
+            "cwd": self.ws,
+            "transcript_path": tp,
+        })
+        self.assertEqual(out, {})
+        self.assertEqual(latest_handoff(self.ws)["session_id"], "cur-1")
+
+        prompt_out = cursor_handle("beforeSubmitPrompt", {
+            "hook_event_name": "beforeSubmitPrompt",
+            "conversation_id": "cur-2",
+            "cwd": self.ws,
+        })
+        self.assertTrue(prompt_out.get("continue"))
+        self.assertNotIn("additionalContext", json.dumps(prompt_out))
+
+
 if __name__ == "__main__":
     unittest.main()
