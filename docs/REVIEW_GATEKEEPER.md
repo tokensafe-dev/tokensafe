@@ -179,13 +179,49 @@ tokensafe review gitlab-post --project-id 42 --mr 7 --repo group/project
 ### Cloud API (`tokensafe-api`)
 
 The hosted reviewer covers GitLab projects that cannot install a GitHub App. It
-reuses the same tier router, policy loader and decision store, but it is
-deliberately narrower than the GitHub App path.
+reuses the same tier router, policy loader and decision store.
 
-Supported:
+### Connecting a team (self-service, recommended)
 
-- `POST /webhook/gitlab` authenticates `X-Gitlab-Token` in constant time before
-  reading the body and fails closed when `GITLAB_WEBHOOK_SECRET` is unset.
+GitLab has no App model, so the dashboard does the install work:
+
+1. Create a bot account (or service account) with the `api` scope and
+   **Maintainer** on the projects to review — the token has to create webhooks,
+   post commit statuses and notes, and arm merge-when-pipeline-succeeds.
+2. Dashboard → Review Gatekeeper → GitLab → paste the instance URL and the token.
+   It is validated against `/api/v4/user` and stored sealed (AES-256-GCM, key
+   derived from `JWT_SECRET`). No endpoint returns it, not even the sealed form.
+3. Tick the projects. We create each webhook ourselves (`POST
+   /projects/:id/hooks`, merge-request events only, SSL verification on) with a
+   fresh 32-hex secret per project, so a leaked secret is scoped to one project.
+   If the database row cannot be written after GitLab accepted the hook, the hook
+   is deleted again — a retry can never stack duplicates.
+4. Choose the mode and stage per project in the same card: `report` labels only,
+   `approval` waits for a CODEOWNER approval, `full` arms *merge when pipeline
+   succeeds* for a clean Tier 0. Freeze and the semantic critic apply per project
+   too. Removing a project deletes the hook and the row.
+
+### Legacy single-tenant configuration (self-hosted installs)
+
+A deployment that serves exactly one team can skip the dashboard:
+
+```bash
+GITLAB_TOKEN=glpat-...             # service-account token (no fallback)
+GITLAB_WEBHOOK_SECRET=...          # X-Gitlab-Token for unregistered projects
+GITLAB_API_URL=https://gitlab.com  # self-hosted: https://gitlab.example.com
+GITLAB_TEAM_ID=owner@example.com   # Team/Enterprise owner; required
+```
+
+Deliveries for a project registered through the dashboard always use that
+project's row (instance, token, secret, policy); the env pair only covers
+projects that were never registered.
+
+What every delivery does:
+
+- `POST /webhook/gitlab` requires `X-Gitlab-Token` and refuses a tokenless
+  delivery before the 2 MiB body is read (the route is rate-limit exempt).
+  A registered project's token is compared in constant time against its own row;
+  an unregistered project falls back to `GITLAB_WEBHOOK_SECRET`.
 - `Merge Request Hook` actions `open`, `reopen` and `update` with a new commit
   (`oldrev` present) are evaluated. `approved` runs the approval stage; other
   events are acknowledged and ignored.
@@ -194,6 +230,8 @@ Supported:
   is updated in place instead of appended.
 - A clean Tier 0 in enforce mode arms GitLab's own *merge when pipeline
   succeeds*, passing the evaluated `sha` so a branch that moved is rejected.
+- Policy: the target branch's `.tokensafe/review.json` wins when present;
+  otherwise the project row's mode/stage/auto-merge/freeze settings apply.
 - Dedupe is keyed on the revision identity — project id, MR iid, head sha and
   action. `X-Gitlab-Event-UUID` is never used: GitLab re-mints it on every
   delivery attempt, so it can neither suppress a crashed retry nor dedupe a
@@ -205,23 +243,8 @@ Supported:
   audited as `stale_revision` and never merges a revision the evaluator did not
   see.
 
-Configuration:
-
-```bash
-GITLAB_TOKEN=glpat-...             # service-account token (no fallback)
-GITLAB_WEBHOOK_SECRET=...          # X-Gitlab-Token; required, fail-closed
-GITLAB_API_URL=https://gitlab.com  # self-hosted: https://gitlab.example.com
-GITLAB_TEAM_ID=owner@example.com   # Team/Enterprise owner; required
-```
-
-An empty token (or team binding) disables the integration with a startup log
-line instead of silently failing every delivery.
-
 Not supported / not claimed:
 
-- There is no GitLab App install flow. One deployment-wide service-account token
-  serves the projects, bound to `GITLAB_TEAM_ID`; per-project token brokering and
-  an install/link UI are not provided.
 - GitLab *external status checks* are an Ultimate-only feature, so TokenSafe does
   not publish them. The commit status is advisory unless the project marks
   `tokensafe/review-gate` as required in its own pipeline rules. This is not
@@ -231,6 +254,8 @@ Not supported / not claimed:
   best-effort, not re-implemented.
 - Push, pipeline, merge and close events are ignored by the API, so outcome
   calibration (`review_outcomes`) remains GitHub-only.
+- A bot token sees every project it was granted; TokenSafe scopes its own actions
+  per project, but it cannot narrow the token itself.
 
 ## Public benchmark
 
