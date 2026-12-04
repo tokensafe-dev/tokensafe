@@ -424,7 +424,10 @@ class VersionChecker:
                 # profile-managed PATH entries (nvm, homebrew, volta, ~/.local/bin…)
                 # resolve the `tokensafe` executable; a bare non-interactive shell
                 # would not see them and log "command not found".
-                inner_cmd = f"nohup {update_command} > /tmp/tokensafe-update.log 2>&1 &"
+                log_dir = os.path.join(os.path.expanduser("~"), ".tokensafe", "logs")
+                os.makedirs(log_dir, mode=0o700, exist_ok=True)
+                log_path = os.path.join(log_dir, "update.log")
+                inner_cmd = f"nohup {update_command} > {cls._posix_single_quote(log_path)} 2>&1 &"
                 shell_cmd = (
                     'SHELL_BIN=${SHELL:-/bin/zsh}; [ -x "$SHELL_BIN" ] || SHELL_BIN=/bin/zsh; '
                     f'nohup "$SHELL_BIN" -lc {cls._posix_single_quote(inner_cmd)} >/dev/null 2>&1 &'

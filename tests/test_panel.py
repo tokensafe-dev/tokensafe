@@ -473,5 +473,22 @@ class TestPanelHardening(PanelTestBase):
             srv.server_close()
             t.join(timeout=5)
 
+    def test_dns_rebinding_host_header_rejected(self):
+        srv, port = panel_server.create_server("127.0.0.1", 0)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/",
+                headers={"Host": f"evil.example:{port}"},
+            )
+            with self.assertRaises(urllib.error.HTTPError) as err:
+                urllib.request.urlopen(req, timeout=5)
+            self.assertEqual(err.exception.code, 403)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=5)
+
 if __name__ == "__main__":
     unittest.main()

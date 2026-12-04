@@ -174,6 +174,22 @@ class PanelHandler(BaseHTTPRequestHandler):
         hosts = {str(host), "127.0.0.1", "localhost", "[::1]"}
         return [f"http://{name}:{port}" for name in hosts]
 
+    def _valid_host(self) -> bool:
+        """Reject DNS-rebinding Host headers (anything other than loopback/bound host)."""
+        raw_host = (self.headers.get("Host") or "").strip().lower()
+        if not raw_host:
+            return True
+        host, port = self._server.server_address[:2]
+        allowed_hosts = {str(host).lower(), "127.0.0.1", "localhost", "[::1]", "::1"}
+        allowed = set()
+        for h in allowed_hosts:
+            allowed.add(h)
+            allowed.add(f"{h}:{port}")
+        if raw_host not in allowed:
+            self._error(403, "host header refused")
+            return False
+        return True
+
     def _common_headers(self) -> None:
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
@@ -269,6 +285,8 @@ class PanelHandler(BaseHTTPRequestHandler):
     # -------------------------------------------------------------------- GET
 
     def do_GET(self) -> None:  # noqa: N802
+        if not self._valid_host():
+            return
         parsed = urllib.parse.urlsplit(self.path)
         path = parsed.path
         query = urllib.parse.parse_qs(parsed.query)
@@ -348,6 +366,8 @@ class PanelHandler(BaseHTTPRequestHandler):
     # -------------------------------------------------------------------- POST
 
     def do_POST(self) -> None:  # noqa: N802
+        if not self._valid_host():
+            return
         parsed = urllib.parse.urlsplit(self.path)
         parts = [part for part in parsed.path.split("/") if part]
         if not parts or parts[0] != "api":
@@ -424,6 +444,8 @@ class PanelHandler(BaseHTTPRequestHandler):
     # --------------------------------------------------------------------- PUT
 
     def do_PUT(self) -> None:  # noqa: N802
+        if not self._valid_host():
+            return
         parsed = urllib.parse.urlsplit(self.path)
         parts = [part for part in parsed.path.split("/") if part]
         if not parts or parts[0] != "api":
@@ -470,6 +492,8 @@ class PanelHandler(BaseHTTPRequestHandler):
     # ------------------------------------------------------------------ DELETE
 
     def do_DELETE(self) -> None:  # noqa: N802
+        if not self._valid_host():
+            return
         parsed = urllib.parse.urlsplit(self.path)
         parts = [part for part in parsed.path.split("/") if part]
         if len(parts) != 3 or parts[0] != "api" or parts[1] != "projects":
