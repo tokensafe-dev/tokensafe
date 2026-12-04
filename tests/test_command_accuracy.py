@@ -98,8 +98,16 @@ class CommandAccuracyTest(unittest.TestCase):
         self.assertEqual(report["isError"], 12)
         self.assertEqual(report["apply_edits"]["failures"], 6)
         self.assertGreaterEqual(report["masked_exit"], 50)
+        self.assertGreaterEqual(report["raw_search"], 30)
         self.assertEqual(report["read_vs_smart_read"]["smart_read_file"], 0)
-        self.assertAlmostEqual(report["accuracy"], 0.9037, delta=0.02)
+        # A valid `pkill -f` pattern is not a defect: the fixture's harmless
+        # `pkill -f "tokensafe.cli …"` commands stopped counting when the rule was
+        # narrowed to patterns that do not compile.
+        self.assertEqual(report["unescaped_pkill"], 0)
+        # `timeout_darwin` depends on the host (GNU timeout exists on Linux), so
+        # accuracy is a band, not an equality: 0.917 on macOS, 0.936 on CI.
+        self.assertGreaterEqual(report["accuracy"], 0.90)
+        self.assertLessEqual(report["accuracy"], 0.95)
 
     def test_project_memory_record_command_stores_error_class_and_blocked(self):
         mem = ProjectMemory(self.tmp)
