@@ -23,6 +23,10 @@ const state = {
   pending: new Set(),
   projectsHash: "",
   connected: null,
+  nextHidden: "",
+  nextSignature: "",
+  nextRendered: "",
+  platformForm: { projectId: null, platform: "github" },
 };
 
 /* --------------------------------------------------------------------- utils */
@@ -208,6 +212,164 @@ function renderOverview() {
   renderVersions(versions, health);
 
   if (health.data_dir) $("#foot-data").textContent = shortPath(health.data_dir);
+  renderNextSteps();
+}
+
+/* Advice, not decoration: at most three concrete next moves, derived only from
+   what the panel can actually measure. Rows disappear as soon as they stop
+   being true, so the block never turns into a permanent nag. */
+function nextSteps() {
+  const data = state.overview || {};
+  const stats = data.stats || {};
+  const license = data.license || {};
+  const versions = data.versions || {};
+  const env = (data.quality || {}).environment || {};
+  const quota = license.quota || {};
+  const steps = [];
+  const firstRun = !(Number(stats.events) > 0);
+
+  if (firstRun) {
+    steps.push({
+      title: "Wire your agents",
+      body: "Hooks, rules and the MCP server are what turn savings on; nothing is wired yet.",
+      cmd: "tokensafe install --all",
+    });
+    steps.push({
+      title: "Run one agent session",
+      body: "Send a normal task in your host. The first recorded turn fills this panel with measured data.",
+      cmd: "tokensafe status",
+    });
+  }
+  const update = versions.update || {};
+  if (update.state === "available") {
+    steps.push({
+      title: `Update to ${update.latest_version || "the latest build"}`,
+      body: "A newer engine is published; updating also re-syncs the agent configs.",
+      cmd: update.update_command || "tokensafe update",
+    });
+  }
+  const limit = Number(quota.monthly_limit) || 0;
+  const saved = Number(quota.monthly_saved) || 0;
+  if (limit && saved / limit >= 0.8) {
+    steps.push({
+      title: "Raise the monthly quota",
+      body: `${Math.round((saved / limit) * 100)}% of this month's plan is used; optimizers pause at 100%.`,
+      cmd: "tokensafe login",
+    });
+  }
+  const tax = Number(env.total_static_tokens_per_turn) || 0;
+  if (tax >= 6000) {
+    steps.push({
+      title: "Cut the context tax",
+      body: `~${fmtInt(tax)} tokens are paid on every turn before your prompt. Disabling unused MCP servers and skills is free.`,
+      cmd: "tokensafe doctor",
+    });
+  }
+  // Only projects the panel has measured as blocked: an unknown stack or a
+  // simply unwired repo must not turn into advice.
+  const notReady = state.projects.filter((project) => {
+    const payload = state.doctor[project.id];
+    const doc = payload && payload.doctor;
+    if (!doc || doc.ready_for_agent) return false;
+    return Object.values(doc.adapter_readiness || {}).some((item) => item.supported);
+  });
+  if (notReady.length) {
+    steps.push({
+      title: `Finish wiring ${notReady[0].name}`,
+      body: "The project is registered but not ready for the agent yet — open it to see what is missing.",
+      project: notReady[0],
+    });
+  } else if (!state.projects.length && !firstRun) {
+    steps.push({
+      title: "Add a project",
+      body: "Projects unlock runtime actions: dev server, permissions and Review Gatekeeper.",
+      cmd: "tokensafe panel --project <dir>",
+    });
+  }
+  return steps.slice(0, 3);
+}
+
+function renderNextSteps() {
+  const block = $("#next");
+  const list = $("#next-list");
+  if (!block || !list) return;
+  const steps = nextSteps();
+  const signature = steps.map((step) => step.title).join("|");
+  if (!steps.length || state.nextHidden === signature) {
+    block.hidden = true;
+    list.innerHTML = "";
+    state.nextRendered = "";
+    return;
+  }
+  if (signature === state.nextRendered) return;  // same advice: keep the DOM (and focus)
+  state.nextRendered = signature;
+  state.nextSignature = signature;
+  block.hidden = false;
+  list.innerHTML = steps.map((step) => {
+    const copy = step.cmd
+      ? `<code class="next-cmd">${esc(step.cmd)}</code>`
+      : `<code class="next-cmd dim">${esc(step.project ? shortPath(step.project.path) : "")}</code>`;
+    const actions = [
+      step.cmd ? `<button class="btn tiny" type="button" data-copy="${esc(step.cmd)}">Copy</button>` : "",
+      step.project ? `<button class="btn tiny ghost" type="button" data-open-project="${esc(step.project.id)}">Open</button>` : "",
+    ].join("");
+    return `<li class="next-item">
+      <div class="next-copy"><b>${esc(step.title)}</b><p>${esc(step.body)}</p>${copy}</div>
+      <div class="next-actions">${actions}</div>
+    </li>`;
+  }).join("");
+}
+
+async function copyText(text) {
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text);
+    } else {
+      // Non-secure contexts (and some embedded webviews) reject the async
+      // clipboard API; the textarea fallback still works there.
+      const area = document.createElement("textarea");
+      area.value = text;
+      area.setAttribute("readonly", "");
+      area.style.position = "fixed";
+      area.style.opacity = "0";
+      document.body.appendChild(area);
+      area.select();
+      const ok = document.execCommand("copy");
+      document.body.removeChild(area);
+      if (!ok) throw new Error("copy rejected");
+    }
+    toast(`Copied: ${text}`, "ok");
+  } catch {
+    toast(`Copy failed — run it yourself: ${text}`, "bad");
+  }
+}
+
+function initSectionNav() {
+  const links = $$("#sectionnav [data-nav]");
+  const sections = links.map((link) => document.getElementById(link.dataset.nav)).filter(Boolean);
+  if (!sections.length) return;
+  // Position-based, not IntersectionObserver: a midpoint band reported the
+  // wrong section after an anchor jump landed exactly on a boundary.
+  const update = () => {
+    const line = window.scrollY + 140;
+    let current = sections[0].id;
+    sections.forEach((section) => {
+      const top = section.getBoundingClientRect().top + window.scrollY;
+      if (top <= line) current = section.id;
+    });
+    links.forEach((link) => {
+      const on = link.dataset.nav === current;
+      link.classList.toggle("active", on);
+      if (on) link.setAttribute("aria-current", "true");
+      else link.removeAttribute("aria-current");
+    });
+  };
+  // Capture on document: the page scrolls on <body> (overflow-y), and a plain
+  // window listener misses events there in some webviews.
+  document.addEventListener("scroll", update, { passive: true, capture: true });
+  document.body.addEventListener("scroll", update, { passive: true });
+  window.addEventListener("resize", update);
+  update();
 }
 
 function renderVersionChips(versions) {
@@ -692,6 +854,103 @@ async function loadDoctor(projectId, force = false) {
   }
 }
 
+function renderRepoBind(platforms) {
+  const data = platforms || {};
+  const remote = data.remote || {};
+  const gh = data.github || {};
+  const gl = data.gitlab || {};
+  const ghRow = `<div class="repo-row">
+    <div class="repo-head"><span class="repo-kind">GitHub</span><span class="tag ${gh.repo ? "ok" : ""}">${gh.repo ? "connected" : "not connected"}</span></div>
+    <div class="repo-name">${esc(gh.repo || "no repository bound")}</div>
+    <div class="repo-hint">${esc(gh.repo
+      ? (gh.token_present ? `token from ${gh.token_env}` : `no ${gh.token_env} in this environment — public repos only until it is set`)
+      : "PR checks, sticky brief and Tier-0 merge gating")}</div>
+    <div class="drawer-actions">
+      <button class="btn tiny quiet" type="button" data-repo-action="connect" data-platform="github">${gh.repo ? "Change" : "Connect"}</button>
+      ${gh.repo ? `<button class="btn tiny quiet" type="button" data-repo-action="test" data-platform="github">Test</button>
+        <button class="btn tiny quiet" type="button" data-repo-action="clear" data-platform="github">Clear</button>` : ""}
+    </div>
+  </div>`;
+  const glBound = Boolean(gl.project || gl.project_id);
+  const glRow = `<div class="repo-row">
+    <div class="repo-head"><span class="repo-kind">GitLab</span><span class="tag ${glBound ? "ok" : ""}">${glBound ? "connected" : "not connected"}</span></div>
+    <div class="repo-name">${esc(gl.project || (gl.project_id ? `id ${gl.project_id}` : "no project bound"))}</div>
+    <div class="repo-hint">${esc(glBound
+      ? `${gl.base_url} · ${gl.token_present ? `token from ${gl.token_env}` : `no ${gl.token_env} in this environment — public projects only`}`
+      : "commit statuses, MR notes and reviewer routing")}</div>
+    <div class="drawer-actions">
+      <button class="btn tiny quiet" type="button" data-repo-action="connect" data-platform="gitlab">${glBound ? "Change" : "Connect"}</button>
+      ${glBound ? `<button class="btn tiny quiet" type="button" data-repo-action="test" data-platform="gitlab">Test</button>
+        <button class="btn tiny quiet" type="button" data-repo-action="clear" data-platform="gitlab">Clear</button>` : ""}
+    </div>
+  </div>`;
+  const hint = remote.project
+    ? `<div class="repo-detected"><span>Detected <b>${esc(remote.host || "")}</b> · ${esc(remote.project)}</span><button class="btn tiny" type="button" data-repo-action="use-remote">Use</button></div>`
+    : `<div class="repo-detected"><span>No git <span class="mono">origin</span> remote — bind manually.</span></div>`;
+  return `<div class="repo-bind">
+    <h4>Repositories</h4>
+    ${hint}
+    ${ghRow}
+    ${glRow}
+    <p class="note dim">GitHub App installations still need <span class="mono">tokensafe review link --installation-id N</span> to receive webhooks from TokenSafe Cloud. GitLab publishing reads the base URL and token variable from this binding; tokens themselves stay in the environment.</p>
+  </div>`;
+}
+
+function openPlatformModal(project, platforms, platform) {
+  const data = platforms || {};
+  const remote = data.remote || {};
+  const gh = data.github || {};
+  const gl = data.gitlab || {};
+  state.platformForm = { projectId: project.id, platform: platform || "github" };
+  $("#pf-gh-repo").value = gh.repo || (remote.platform === "github" ? remote.project : "") || "";
+  $("#pf-gh-install").value = gh.installation_id || "";
+  $("#pf-gh-env").value = gh.token_env && gh.token_env !== "GITHUB_TOKEN" ? gh.token_env : "";
+  $("#pf-gl-base").value = gl.base_url || "https://gitlab.com";
+  $("#pf-gl-project").value = gl.project || (remote.platform === "gitlab" ? remote.project : "") || "";
+  $("#pf-gl-id").value = gl.project_id || "";
+  $("#pf-gl-env").value = gl.token_env && gl.token_env !== "GITLAB_TOKEN" ? gl.token_env : "";
+  setPlatformTab(state.platformForm.platform);
+  showOverlay("#platform-layer");
+}
+
+function setPlatformTab(platform) {
+  state.platformForm.platform = platform;
+  $$(".platform-tab").forEach((tab) => tab.classList.toggle("active", tab.dataset.platform === platform));
+  $("#pf-fields-github").hidden = platform !== "github";
+  $("#pf-fields-gitlab").hidden = platform !== "gitlab";
+}
+
+async function submitPlatform() {
+  const form = state.platformForm;
+  if (!form.projectId) return;
+  const values = form.platform === "github"
+    ? {
+      repo: $("#pf-gh-repo").value.trim(),
+      installation_id: $("#pf-gh-install").value.trim(),
+      token_env: $("#pf-gh-env").value.trim(),
+    }
+    : {
+      base_url: $("#pf-gl-base").value.trim(),
+      project: $("#pf-gl-project").value.trim(),
+      project_id: $("#pf-gl-id").value.trim(),
+      token_env: $("#pf-gl-env").value.trim(),
+    };
+  hideOverlay("#platform-layer");
+  await runAction(form.projectId, "review_platform_set", { platform: form.platform, ...values });
+}
+
+async function handleRepoAction(action, platform) {
+  const projectId = state.drawerId;
+  if (!projectId) return;
+  const payload = state.doctor[projectId] || {};
+  const platforms = (payload.review && payload.review.platforms) || {};
+  const project = projectById(projectId) || payload.project;
+  if (action === "connect") { openPlatformModal(project, platforms, platform); return; }
+  if (action === "use-remote") { openPlatformModal(project, platforms, (platforms.remote && platforms.remote.platform) || "github"); return; }
+  if (action === "clear") { await runAction(projectId, "review_platform_clear", { platform }); return; }
+  if (action === "test") { await runAction(projectId, "review_platform_test", { platform }); }
+}
+
 function renderDrawer(payload) {
   if (!payload) return;
   const doctor = payload.doctor || {};
@@ -797,7 +1056,8 @@ function renderDrawer(payload) {
       <div class="drawer-actions" style="margin-top:12px">
         <button class="btn tiny quiet" data-drawer-action="review_stage_cycle">Cycle stage</button>
         <button class="btn tiny ${review.freeze ? "danger" : "quiet"}" data-drawer-action="review_freeze_toggle">${review.freeze ? "Unfreeze" : "Freeze"}</button>
-      </div>`
+      </div>
+      ${renderRepoBind(review.platforms)}`
         : `<p class="note dim">Review Gatekeeper requires a Team or Enterprise license.</p>`}
     </section>
 
@@ -834,7 +1094,9 @@ async function runAction(projectId, action, params = {}) {
       method: "POST",
       body: { action, params },
     });
-    toast(resultMessage(action, payload.result), "ok");
+    const message = resultMessage(action, payload.result);
+    const failed = action === "review_platform_test" && payload.result && payload.result.ok === false;
+    toast(message, failed ? "bad" : "ok");
     state.doctor[projectId] = null;
     await refreshAll();
     if (state.drawerId === projectId) loadDoctor(projectId, true);
@@ -862,6 +1124,9 @@ function resultMessage(action, result) {
   if (action === "review_stage_cycle") return `Rollout stage: ${result.stage}.`;
   if (action === "review_freeze_toggle") return result.freeze ? "Auto-merge frozen." : "Auto-merge unfrozen.";
   if (action === "review_waive_revoke") return result.ok ? "Waiver revoked." : "Waiver not found.";
+  if (action === "review_platform_set") return result.ok ? "Repository binding saved." : "Binding not saved.";
+  if (action === "review_platform_clear") return "Repository binding removed.";
+  if (action === "review_platform_test") return result.ok ? `Reachable: ${result.message}` : `Test failed: ${result.message}`;
   return "Done.";
 }
 
@@ -1189,6 +1454,7 @@ async function refreshAll(force = false) {
     const projects = await projectsPromise;
     state.projects = projects.projects || [];
     renderProjects();
+    renderNextSteps();
     setConnected(true);
   } catch {
     setConnected(false);
@@ -1273,6 +1539,22 @@ function bindEvents() {
   });
 
   $("#palette-open").addEventListener("click", openPalette);
+  $("#glossary-open").addEventListener("click", () => showOverlay("#glossary-layer"));
+  $("#next-dismiss").addEventListener("click", () => {
+    // Hide until the set of suggestions changes; a dismissed tip must not
+    // reappear on the next 5-second poll.
+    state.nextHidden = state.nextSignature || "";
+    renderNextSteps();
+  });
+  $("#next-list").addEventListener("click", (event) => {
+    const copy = event.target.closest("[data-copy]");
+    if (copy) { copyText(copy.dataset.copy); return; }
+    const open = event.target.closest("[data-open-project]");
+    if (open) {
+      const project = projectById(open.dataset.openProject);
+      if (project) openDrawer(project);
+    }
+  });
   $("#add-project").addEventListener("click", openAddProject);
   $("#add-submit").addEventListener("click", submitAddProject);
   $("#add-path").addEventListener("keydown", (event) => {
@@ -1280,6 +1562,8 @@ function bindEvents() {
   });
   $("#check-update").addEventListener("click", checkUpdate);
   $("#settings-form").addEventListener("submit", saveSettings);
+  $("#pf-save").addEventListener("click", submitPlatform);
+  $$(".platform-tab").forEach((tab) => tab.addEventListener("click", () => setPlatformTab(tab.dataset.platform)));
 
   $("#palette-input").addEventListener("input", (event) => {
     if (state.palette.param) return;
@@ -1347,9 +1631,11 @@ function bindEvents() {
     }
     const perm = event.target.closest('[data-action="perm"]');
     if (perm && state.drawerId) togglePermission(state.drawerId, perm.dataset.perm);
+    const repoBtn = event.target.closest("[data-repo-action]");
+    if (repoBtn) handleRepoAction(repoBtn.dataset.repoAction, repoBtn.dataset.platform);
   });
 
-  ["#add-layer", "#drawer-layer", "#palette-layer"].forEach((selector) => {
+  ["#add-layer", "#drawer-layer", "#palette-layer", "#glossary-layer", "#platform-layer"].forEach((selector) => {
     const layer = $(selector);
     layer.addEventListener("click", (event) => {
       if (event.target === layer) hideOverlay(selector);
@@ -1374,8 +1660,19 @@ function bindEvents() {
       state.palette.open ? closePalette() : openPalette();
       return;
     }
+    // `?` opens the legend from anywhere except a text field.
+    if (event.key === "?" && !meta) {
+      const tag = (event.target.tagName || "").toLowerCase();
+      if (tag === "input" || tag === "textarea" || tag === "select" || event.target.isContentEditable) return;
+      if (state.palette.open) return;
+      event.preventDefault();
+      showOverlay("#glossary-layer");
+      return;
+    }
     if (event.key === "Escape") {
       if (state.palette.open) { closePalette(); return; }
+      if (!$("#glossary-layer").hidden) { hideOverlay("#glossary-layer"); return; }
+      if (!$("#platform-layer").hidden) { hideOverlay("#platform-layer"); return; }
       if (!$("#add-layer").hidden) { hideOverlay("#add-layer"); return; }
       if (!$("#drawer-layer").hidden) { hideOverlay("#drawer-layer"); return; }
       if (!$("#console").hidden) { hideConsole(); }
@@ -1391,6 +1688,7 @@ function bindEvents() {
 
 async function boot() {
   initReveal();
+  initSectionNav();
   bindEvents();
   await Promise.allSettled([loadCommands(), refreshAll()]);
   setInterval(() => { if (!document.hidden) refreshAll(); }, 5000);

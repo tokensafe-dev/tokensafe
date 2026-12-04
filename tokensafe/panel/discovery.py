@@ -143,6 +143,10 @@ def _auto_candidates() -> Dict[str, str]:
         clean = _clean_path(path)
         if not clean or not os.path.isdir(clean) or clean in found:
             return
+        if f"{os.sep}node_modules{os.sep}" in clean:
+            # A session whose cwd was the installed package is not a project;
+            # showing it in the panel only adds noise.
+            return
         try:
             from tokensafe.paths import is_plugin_or_system_dir, is_transient_dir
             if is_transient_dir(clean) or is_plugin_or_system_dir(clean):

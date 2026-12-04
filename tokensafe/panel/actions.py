@@ -16,8 +16,13 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import subprocess
 import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from typing import Any, Dict, Optional
 
 from tokensafe import oumv_home
@@ -207,6 +212,7 @@ def _review_facts(path: str) -> Dict[str, Any]:
             "chain_head": chain_head,
             "waivers": waivers,
             "roi": roi,
+            "platforms": _platform_facts(path, cfg),
         }
     except Exception:
         return {"allowed": False, "tier": "guest", "mode": "dry_run", "stage": "report", "auto_merge_tier0": False, "roi": {}}
@@ -422,6 +428,218 @@ def prune_stale(path: str) -> Dict[str, Any]:
     return {"ok": True, "removed": removed}
 
 
+# ---------------------------------------------------------- review repositories
+
+# A project is gated through exactly one repository. The binding lives in
+# .tokensafe/review.json under "platforms" — the same block review_gitlab reads
+# for its base URL and token variable, so the panel writes real configuration
+# instead of a second, decorative copy.
+_GITHUB_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_REMOTE_URL_RE = re.compile(
+    r"^(?P<scheme>https?|ssh)://(?:[^@/]+@)?(?P<host>[^/:]+)(?::\d+)?/(?P<path>.+)$"
+)
+_SCP_REMOTE_RE = re.compile(r"^(?:[^@]+@)?(?P<host>[^:]+):(?P<path>.+)$")
+_REMOTE_CACHE: Dict[str, tuple] = {}
+_REMOTE_TTL = 60.0
+
+
+def _parse_git_remote(url: str) -> Dict[str, Any]:
+    """Turn a git remote URL into {host, platform, project}; never raises."""
+    raw = (url or "").strip()
+    if not raw:
+        return {}
+    match = _REMOTE_URL_RE.match(raw) or _SCP_REMOTE_RE.match(raw)
+    if not match:
+        return {"url": raw}
+    host = match.group("host").lower()
+    project = re.sub(r"\.git$", "", match.group("path").strip("/"))
+    if host == "github.com":
+        platform = "github"
+    elif "gitlab" in host:
+        platform = "gitlab"
+    else:
+        platform = ""
+    return {"url": raw, "host": host, "platform": platform, "project": project}
+
+
+def _git_remote(path: str) -> Dict[str, Any]:
+    # Card facts must stay subprocess-free on every poll: one `git remote` per
+    # project per minute is enough, the binding rarely changes.
+    now = time.time()
+    cached = _REMOTE_CACHE.get(path)
+    if cached and now - cached[0] < _REMOTE_TTL:
+        return cached[1]
+    try:
+        proc = subprocess.run(
+            ["git", "-C", path, "remote", "get-url", "origin"],
+            capture_output=True, text=True, timeout=4,
+        )
+    except (OSError, subprocess.SubprocessError):
+        _REMOTE_CACHE[path] = (now, {})
+        return {}
+    if proc.returncode != 0:
+        _REMOTE_CACHE[path] = (now, {})
+        return {}
+    result = _parse_git_remote(proc.stdout)
+    _REMOTE_CACHE[path] = (now, result)
+    return result
+
+
+def _env_present(name: str) -> bool:
+    return bool(os.environ.get(name or "", "").strip())
+
+
+def _platform_facts(path: str, cfg: Dict[str, Any]) -> Dict[str, Any]:
+    platforms = cfg.get("platforms") or {}
+    github = platforms.get("github") or {}
+    gitlab = platforms.get("gitlab") or {}
+    gh_env = str(github.get("token_env") or "GITHUB_TOKEN").strip() or "GITHUB_TOKEN"
+    gl_env = str(gitlab.get("token_env") or "GITLAB_TOKEN").strip() or "GITLAB_TOKEN"
+    return {
+        "remote": _git_remote(path),
+        "github": {
+            "repo": str(github.get("repo") or ""),
+            "installation_id": str(github.get("installation_id") or ""),
+            "token_env": gh_env,
+            "token_present": _env_present(gh_env),
+        },
+        "gitlab": {
+            "base_url": str(gitlab.get("base_url") or "https://gitlab.com").rstrip("/"),
+            "project": str(gitlab.get("project") or ""),
+            "project_id": str(gitlab.get("project_id") or ""),
+            "token_env": gl_env,
+            "token_present": _env_present(gl_env),
+        },
+    }
+
+
+def _require_review_access() -> None:
+    from tokensafe import review_policy
+
+    access = review_policy.check_access()
+    if not access.get("allowed"):
+        raise ValueError(str(access.get("reason") or "Team or Enterprise license required."))
+
+
+def set_platform(path: str, platform: str, values: Dict[str, Any]) -> Dict[str, Any]:
+    from tokensafe import review_policy
+
+    _require_review_access()
+    cfg = review_policy.load_config(path)
+    platforms = dict(cfg.get("platforms") or {})
+    env = str(values.get("token_env") or "").strip()
+    if platform == "github":
+        repo = str(values.get("repo") or "").strip()
+        if not _GITHUB_REPO_RE.match(repo):
+            raise ValueError("GitHub repository must look like owner/name")
+        entry: Dict[str, Any] = {"repo": repo}
+        install = str(values.get("installation_id") or "").strip()
+        if install:
+            if not install.isdigit():
+                raise ValueError("installation id must be numeric")
+            entry["installation_id"] = int(install)
+        if env:
+            entry["token_env"] = env
+        platforms["github"] = entry
+    elif platform == "gitlab":
+        base = str(values.get("base_url") or "https://gitlab.com").strip().rstrip("/")
+        if not re.match(r"^https?://[^/]+", base):
+            raise ValueError("GitLab base URL must start with http:// or https://")
+        project = str(values.get("project") or "").strip().strip("/")
+        project_id = str(values.get("project_id") or "").strip()
+        if not project and not project_id:
+            raise ValueError("Give the GitLab project path (group/project) or its numeric id")
+        if project_id and not project_id.isdigit():
+            raise ValueError("GitLab project id must be numeric")
+        entry = {"base_url": base}
+        if project:
+            entry["project"] = project
+        if project_id:
+            entry["project_id"] = int(project_id)
+        if env:
+            entry["token_env"] = env
+        platforms["gitlab"] = entry
+    else:
+        raise ValueError("platform must be github or gitlab")
+    cfg["platforms"] = platforms
+    review_policy.save_config(path, cfg)
+    invalidate(path)
+    _REMOTE_CACHE.pop(path, None)
+    return {"ok": True, "platforms": _platform_facts(path, review_policy.load_config(path))}
+
+
+def clear_platform(path: str, platform: str) -> Dict[str, Any]:
+    from tokensafe import review_policy
+
+    _require_review_access()
+    if platform not in ("github", "gitlab"):
+        raise ValueError("platform must be github or gitlab")
+    cfg = review_policy.load_config(path)
+    platforms = dict(cfg.get("platforms") or {})
+    platforms.pop(platform, None)
+    cfg["platforms"] = platforms
+    review_policy.save_config(path, cfg)
+    invalidate(path)
+    _REMOTE_CACHE.pop(path, None)
+    return {"ok": True, "platforms": _platform_facts(path, review_policy.load_config(path))}
+
+
+def test_platform(path: str, platform: str) -> Dict[str, Any]:
+    """Read-only reachability check with the configured token (never logged)."""
+    from tokensafe import review_policy
+
+    cfg = review_policy.load_config(path)
+    facts = _platform_facts(path, cfg)
+    remote = facts.get("remote") or {}
+    headers = {"User-Agent": "TokenSafe-Panel", "Accept": "application/json"}
+    if platform == "github":
+        repo = facts["github"]["repo"] or (
+            remote.get("project") if remote.get("platform") == "github" else "")
+        if not repo:
+            return {"ok": False, "status": 0, "message": "No GitHub repository configured or detected."}
+        token = os.environ.get(facts["github"]["token_env"], "").strip()
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        url = f"https://api.github.com/repos/{repo}"
+    elif platform == "gitlab":
+        base = facts["gitlab"]["base_url"]
+        project = (
+            facts["gitlab"]["project"]
+            or facts["gitlab"]["project_id"]
+            or (remote.get("project") if remote.get("platform") == "gitlab" else "")
+        )
+        if not project:
+            return {"ok": False, "status": 0, "message": "No GitLab project configured or detected."}
+        token = os.environ.get(facts["gitlab"]["token_env"], "").strip()
+        if token:
+            headers["PRIVATE-TOKEN"] = token
+        url = f"{base}/api/v4/projects/{urllib.parse.quote(str(project), safe='')}"
+    else:
+        raise ValueError("platform must be github or gitlab")
+    request = urllib.request.Request(url, headers=headers, method="GET")
+    try:
+        with urllib.request.urlopen(request, timeout=6) as response:
+            body = json.loads(response.read().decode("utf-8") or "{}")
+        return {"ok": True, "status": 200, "message": _describe_platform(platform, body)}
+    except urllib.error.HTTPError as exc:
+        detail = ""
+        try:
+            detail = str((json.loads(exc.read().decode("utf-8") or "{}") or {}).get("message") or "")
+        except Exception:
+            detail = ""
+        return {"ok": False, "status": exc.code, "message": detail or f"HTTP {exc.code}"}
+    except Exception as exc:
+        return {"ok": False, "status": 0, "message": str(exc)}
+
+
+def _describe_platform(platform: str, body: Dict[str, Any]) -> str:
+    if platform == "github":
+        visibility = "private" if body.get("private") else "public"
+        branch = body.get("default_branch") or "?"
+        return f"{body.get('full_name') or '?'} · {visibility} · default {branch}"
+    return f"{body.get('path_with_namespace') or '?'} · id {body.get('id') or '?'}"
+
+
 def run(path: str, action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     params = params or {}
     if action == "permissions_set":
@@ -471,4 +689,11 @@ def run(path: str, action: str, params: Optional[Dict[str, Any]] = None) -> Dict
         ok = review_waivers.revoke_waiver(path, waiver_id) if waiver_id else False
         invalidate(path)
         return {"ok": ok, "id": waiver_id}
+    if action in ("review_platform_set", "review_platform_clear", "review_platform_test"):
+        platform = str(params.get("platform") or "").strip().lower()
+        if action == "review_platform_set":
+            return set_platform(path, platform, params)
+        if action == "review_platform_clear":
+            return clear_platform(path, platform)
+        return test_platform(path, platform)
     raise ValueError(f"unknown action: {action}")

@@ -311,14 +311,30 @@ def _normalize_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
     platforms = cfg.get("platforms") if isinstance(cfg.get("platforms"), dict) else {}
     github = platforms.get("github") if isinstance(platforms.get("github"), dict) else {}
     gitlab = platforms.get("gitlab") if isinstance(platforms.get("gitlab"), dict) else {}
-    cfg["platforms"] = {
-        "github": {"enabled": bool(github.get("enabled", True))},
-        "gitlab": {
-            "enabled": bool(gitlab.get("enabled", False)),
-            "base_url": str(gitlab.get("base_url") or "").strip().rstrip("/"),
-            "token_env": str(gitlab.get("token_env") or "GITLAB_TOKEN").strip(),
-        },
+    # Repository identity is optional: a config without a binding keeps exactly
+    # the old shape, so policy hashes of existing repos do not move.
+    github_entry: Dict[str, Any] = {"enabled": bool(github.get("enabled", True))}
+    repo_slug = str(github.get("repo") or "").strip()
+    if repo_slug:
+        github_entry["repo"] = repo_slug
+    installation = _coerce_int(github.get("installation_id", 0), 0, 0)
+    if installation:
+        github_entry["installation_id"] = installation
+    github_token_env = str(github.get("token_env") or "").strip()
+    if github_token_env:
+        github_entry["token_env"] = github_token_env
+    gitlab_entry: Dict[str, Any] = {
+        "enabled": bool(gitlab.get("enabled", False)),
+        "base_url": str(gitlab.get("base_url") or "").strip().rstrip("/"),
+        "token_env": str(gitlab.get("token_env") or "GITLAB_TOKEN").strip(),
     }
+    gitlab_project = str(gitlab.get("project") or "").strip().strip("/")
+    if gitlab_project:
+        gitlab_entry["project"] = gitlab_project
+    gitlab_project_id = _coerce_int(gitlab.get("project_id", 0), 0, 0)
+    if gitlab_project_id:
+        gitlab_entry["project_id"] = gitlab_project_id
+    cfg["platforms"] = {"github": github_entry, "gitlab": gitlab_entry}
 
     critic = cfg.get("semantic_critic")
     if not isinstance(critic, dict):

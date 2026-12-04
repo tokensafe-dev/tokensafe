@@ -17,16 +17,14 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from tokensafe import command_registry
+
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 LAUNCHER = PROJECT_ROOT / "bin" / "tokensafe.js"
-# Spot-check one runtime command family plus the measured benchmark: the four
-# the stale list was missing.
-RUNTIME_COMMANDS = (
-    "dev [dir]",
-    "inject [status|apply|revert]",
-    "adapters [list]",
-    "bench-oumv",
-)
+# Spot-check the command families the stale list was missing; the expected
+# text comes from the registry, so this test cannot pin a spelling that has
+# since moved.
+RUNTIME_COMMANDS = ("dev", "inject", "adapters", "bench-oumv")
 
 
 class LauncherHelpTest(unittest.TestCase):
@@ -43,7 +41,8 @@ class LauncherHelpTest(unittest.TestCase):
         with contextlib.redirect_stdout(buf):
             _print_help()
         text = buf.getvalue()
-        for needle in RUNTIME_COMMANDS:
+        for name in RUNTIME_COMMANDS:
+            needle = command_registry.lookup(name).usage_line
             with self.subTest(needle=needle):
                 self.assertIn(needle, text)
 
@@ -68,7 +67,8 @@ class LauncherHelpTest(unittest.TestCase):
         try:
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertIn("tokensafe <command>", proc.stdout)
-            for needle in RUNTIME_COMMANDS:
+            for name in RUNTIME_COMMANDS:
+                needle = command_registry.lookup(name).usage_line
                 with self.subTest(needle=needle):
                     self.assertIn(needle, proc.stdout)
             self.assertNotIn("is not available yet", proc.stdout)

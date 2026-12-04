@@ -29,8 +29,25 @@
   </div>
 </header>
 
+<nav class="sectionnav" id="sectionnav" aria-label="Sections">
+  <a href="#overview" class="nav-link active" data-nav="overview">Overview</a>
+  <a href="#projects" class="nav-link" data-nav="projects">Projects</a>
+  <span class="nav-gap"></span>
+  <button class="nav-link nav-help" id="glossary-open" type="button" title="Every figure in this panel, in plain words">
+    <span class="nav-q" aria-hidden="true">?</span> What the numbers mean
+  </button>
+</nav>
+
 <main>
-  <section class="bento" aria-label="Overview">
+  <!-- Only rendered when there is something worth doing; see renderNextSteps(). -->
+  <section class="next-block" id="next" hidden aria-label="Next steps">
+    <div class="next-head">
+      <span class="eyebrow">Next steps</span>
+      <button class="btn quiet tiny" id="next-dismiss" type="button" title="Hide until something changes">Hide</button>
+    </div>
+    <ul class="next-list" id="next-list"></ul>
+  </section>
+  <section class="bento" id="overview" aria-label="Overview">
     <article class="card hero" data-reveal>
       <div class="card-top">
         <span class="eyebrow">Measured · last 30 days</span>
@@ -153,7 +170,7 @@
     </article>
   </section>
 
-  <section class="projects-block" aria-label="Projects">
+  <section class="projects-block" id="projects" aria-label="Projects">
     <div class="section-head" data-reveal>
       <div>
         <span class="eyebrow">OUMV</span>
@@ -165,7 +182,7 @@
       </button>
     </div>
     <div class="project-grid" id="project-grid"></div>
-    <p class="empty" id="projects-empty" hidden>No projects discovered. Add one, or launch the panel from a project directory.</p>
+    <p class="empty" id="projects-empty" hidden>No projects yet. Add one above, or start the panel from a project directory: <span class="mono">tokensafe panel --project .</span></p>
   </section>
 </main>
 
@@ -222,6 +239,71 @@
     </div>
     <div class="palette-list" id="palette-list" role="listbox"></div>
     <div class="palette-foot"><span><kbd>↑</kbd><kbd>↓</kbd> navigate</span><span><kbd>↵</kbd> run</span><span><kbd>esc</kbd> close</span></div>
+  </div>
+</div>
+
+<div class="overlay" id="glossary-layer" hidden>
+  <div class="modal glossary" role="dialog" aria-modal="true" aria-labelledby="glossary-title">
+    <span class="eyebrow">Legend</span>
+    <h3 id="glossary-title">What the numbers mean</h3>
+    <p class="note dim">Every figure below is computed locally from TokenSafe's own ledger. None of it is an industry average or a marketing estimate.</p>
+    <dl class="glossary-list">
+      <div><dt>Measured</dt><dd>Counted from events the engine recorded during real turns. This is the number to quote.</dd></div>
+      <div><dt>Estimated</dt><dd>Modelled from file sizes or historical ratios when an exact count was impossible. Directional, not exact.</dd></div>
+      <div><dt>Legacy</dt><dd>Events recorded before the measured/estimated split existed. Kept for history and never added to <em>measured</em>.</dd></div>
+      <div><dt>Context tax</dt><dd>Tokens every API turn pays before your prompt even starts: tool schemas, skill descriptions, rule files. It is charged whether or not the agent uses them.</dd></div>
+      <div><dt>Headroom · Grade</dt><dd>Headroom is the share of the context window still free at the measured prompt size. The S–F grade combines headroom, static tax and config health.</dd></div>
+      <div><dt>Team cache</dt><dd>Distillation and read results shared across your team. Hit rate = lookups answered from the cache instead of recomputed.</dd></div>
+      <div><dt>Sextant (OUMV)</dt><dd>The runtime adapter that lets the agent inspect, change and verify the running app. <em>Call share</em> is oumv calls divided by all tool calls.</dd></div>
+      <div><dt>Followthrough</dt><dd>Edit sessions where an oumv read happened just before the edit — the adapter informed the change instead of being ignored.</dd></div>
+      <div><dt>Backed edits</dt><dd>Edits made after a static-graph impact read of the changed file. Zero means edits are still flying blind.</dd></div>
+      <div><dt>Quota</dt><dd>Measured tokens counted against your monthly plan. Optimizers pause when it is exhausted; nothing is deleted.</dd></div>
+    </dl>
+    <div class="modal-actions">
+      <button class="btn primary" data-close>Got it</button>
+    </div>
+  </div>
+</div>
+
+<div class="overlay" id="platform-layer" hidden>
+  <div class="modal platform" role="dialog" aria-modal="true" aria-labelledby="platform-title">
+    <span class="eyebrow">Review Gatekeeper</span>
+    <h3 id="platform-title">Gated repository</h3>
+    <p class="note dim">One repository per project. The binding lives in <span class="mono">.tokensafe/review.json</span> and is what statuses and reviews are published to.</p>
+    <div class="platform-tabs" role="tablist">
+      <button class="platform-tab active" id="pf-tab-github" type="button" role="tab" data-platform="github">GitHub</button>
+      <button class="platform-tab" id="pf-tab-gitlab" type="button" role="tab" data-platform="gitlab">GitLab</button>
+    </div>
+    <div class="platform-fields" id="pf-fields-github">
+      <label class="field"><span>Repository (owner/name)</span>
+        <input id="pf-gh-repo" placeholder="tokensafe-dev/tokensafe" spellcheck="false" autocomplete="off">
+      </label>
+      <label class="field"><span>App installation id <em class="dim">— optional</em></span>
+        <input id="pf-gh-install" placeholder="12345678" inputmode="numeric" autocomplete="off">
+      </label>
+      <label class="field"><span>Token variable</span>
+        <input id="pf-gh-env" placeholder="GITHUB_TOKEN" spellcheck="false" autocomplete="off">
+      </label>
+    </div>
+    <div class="platform-fields" id="pf-fields-gitlab" hidden>
+      <label class="field"><span>Base URL</span>
+        <input id="pf-gl-base" placeholder="https://gitlab.com" spellcheck="false" autocomplete="off">
+      </label>
+      <label class="field"><span>Project path</span>
+        <input id="pf-gl-project" placeholder="group/project" spellcheck="false" autocomplete="off">
+      </label>
+      <label class="field"><span>Project id <em class="dim">— optional if the path is set</em></span>
+        <input id="pf-gl-id" placeholder="1234" inputmode="numeric" autocomplete="off">
+      </label>
+      <label class="field"><span>Token variable</span>
+        <input id="pf-gl-env" placeholder="GITLAB_TOKEN" spellcheck="false" autocomplete="off">
+      </label>
+    </div>
+    <p class="note dim">Tokens are read from the environment of the panel process; they are never written to the config or sent anywhere except the platform's own API when you press Test.</p>
+    <div class="modal-actions">
+      <button class="btn ghost" data-close>Cancel</button>
+      <button class="btn primary" id="pf-save" type="button">Save binding</button>
+    </div>
   </div>
 </div>
 

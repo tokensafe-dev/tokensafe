@@ -132,7 +132,13 @@ The panel is served from `127.0.0.1` only, needs no extra dependencies, and show
 the measured savings figure (estimated/legacy mass is reported separately), the
 engine + OUMV wire versions, and one card per discovered project with adapter
 readiness, live runtimes, `observe`/`mutate` permissions, reversible wiring, and
-a curated command runner. `--no-open` prints the URL; `--port 0` picks a free port.
+a curated command runner. The drawer's **Repositories** block binds the project to
+one GitHub or GitLab repository (`platforms` in `.tokensafe/review.json`) with a
+live *Test* against the platform API, and a **Next steps** block suggests at most
+three concrete moves from what the panel can actually measure. The
+**What the numbers mean** legend (or `?`) defines every figure — measured vs
+estimated, context tax, headroom, team-cache hit rate, Sextant adoption.
+`--no-open` prints the URL; `--port 0` picks a free port.
 
 ```bash
 # Audit your environment: MCP tool overhead, skills tax, risky settings
@@ -166,7 +172,7 @@ tokensafe oumv doctor        # Verify live dev-server & static AST capabilities
 tokensafe activate TS2.eyJlbWFpbCI6...
 ```
 
-The full command reference (48 commands) is in [Reference](#reference).
+The full command reference lives in `tokensafe help` (generated from the registry); [Reference](#reference) shows the task-level map.
 
 ## Why TokenSafe
 
@@ -608,47 +614,26 @@ Endpoint: `https://api.tokensafe.dev/mcp`, auth `Authorization: Bearer <TS1./TS2
 </details>
 
 <details>
-<summary><b>Full CLI reference (48 commands)</b></summary>
+<summary><b>Full CLI reference</b></summary>
+
+`tokensafe help` is generated from the command registry (`tokensafe/command_registry.py`),
+so it is always the current list. `tokensafe help <command>` and
+`tokensafe <command> --help` print usage, aliases and examples for one command —
+this README no longer carries a second copy that can drift.
 
 ```text
-tokensafe stats / markdown           Savings analytics (terminal report / .md export)
-tokensafe panel [--port N] [--no-open]  Local GUI: savings, versions, OUMV projects, commands
-tokensafe search <query> [--path <p>] Fast SQLite FTS5 BM25 code search (<1ms)
-tokensafe index [dir] [--clear]       Index repository into SQLite FTS5 trigram database
-tokensafe expand-ref <hash8>          Restore folded tool/command/file result by its 8-char hash
-tokensafe optimize-image <path>       Downscale image >1024px via Pillow or macOS sips
-tokensafe prune-superseded <path>     Prune obsolete intermediate tool reads from transcript
-tokensafe mistakes [list|record|clear] Anti-stuck dead-ends ledger & prompt guard
-tokensafe web <url>                   Fetch web page/docs and print clean compact Markdown
-tokensafe wrap <command>              Run command with compact output folding & ANSI stripping
-tokensafe doctor [--cleanup]          Audit MCP tool overhead, ghost tokens & conflicts
-tokensafe benchmark                   Zero-context-loss benchmark suite (simulated harness)
-tokensafe bench --real                Measured benchmark on real repos (zero-loss gates)
-tokensafe graph / map / skeleton      Architecture graph / API surface / AST skeleton of a file
-tokensafe test "<prompt>"             Preview prompt compaction on custom input
-tokensafe guard "<command>"           Pre-flight safety check for a shell command
-tokensafe guard audit [path]          Recursive source audit for secrets & vulnerabilities
-tokensafe digest [--send]             Compile (and optionally dispatch) the weekly team digest
-tokensafe integrate [--dry-run]       Detect project stack and scaffold OUMV Retrofit config
-tokensafe adapters                    Show catalog of frontend/backend OUMV adapters
-tokensafe oumv doctor                 Audit OUMV runtime connectivity and capabilities
-tokensafe oumv adoption --json        OUMV adoption: call share, followthrough, backed edits
-tokensafe mcp list|disable|enable     Manage configured MCP servers
-tokensafe proxy [port]                Local transparent AI proxy (127.0.0.1:8765/v1)
-tokensafe proxy on/off/status         Daemon + agent wiring with one-command rollback
-tokensafe install / setup [--all]     Configure detected agent environments
-tokensafe update / check-update       Self-update / check for a newer version
-tokensafe activate <KEY>              Activate a Team or Solo license key
-tokensafe login / logout              Authorize or unlink this device via browser
-tokensafe license                     Show active tier and trial state
-tokensafe providers                   List distillation providers and active mode
-tokensafe sync                        Sync local telemetry with the cloud dashboard
-tokensafe prune [--days N]            Compact metrics database (roll old events)
-tokensafe vacuum                      Reclaim SQLite disk space
-tokensafe tests [cmd]                 Run the project's test suite (auto-detect; compact failure report)
-tokensafe reset                       Reset all local token metrics
-tokensafe --version                   Print version and exit
+tokensafe help                 every command, grouped by task
+tokensafe help review          one command in detail
 ```
+
+| Task | Commands |
+|---|---|
+| Savings & health | `stats`, `savings --json`, `status`, `budget`, `usage --session ID` |
+| Context work | `wrap "<cmd>"`, `tests`, `expand-ref <hash>`, `doctor`, `skills`, `prune` |
+| Code intelligence | `search`, `index`, `graph`, `map`, `skeleton`, `guard` |
+| Sextant runtime | `dev`, `inject`, `integrate`, `adapters`, `oumv doctor`, `run-backend` |
+| Review Gatekeeper | `review`, `review status --json`, `review waive`, `review rollout` |
+| Account | `login`, `license`, `activate`, `booster`, `sync`, `update` |
 </details>
 
 ### Proxy mode & agent coverage (v5.5)

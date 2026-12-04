@@ -9,6 +9,7 @@ Used by:
 
 import sys
 import os
+import json
 import shutil
 import shlex
 import subprocess
@@ -24,6 +25,7 @@ from tokensafe.dashboard import Dashboard, render_bar
 from tokensafe.compactor import PromptCompactor
 from tokensafe.tokenizer import count_tokens
 from tokensafe import oumv_policy
+from tokensafe import command_registry
 
 def summarize_unittest_output(raw: str, full_traceback: bool = False) -> str:
     """Compacts `python3 -m unittest discover` output to what a developer
@@ -162,61 +164,14 @@ def _run_wrapped_command(sub_cmd: str) -> int:
 
 
 def _print_help():
-    print("TokenSafe CLI — usage: tokensafe <command> [args]\n")
-    print("Commands:")
-    print("  dev [dir] [--port N] [--host H] [--open]  Start Vite+React DevServer with OUMV (zero repo footprint)")
-    print("  integrate [--dry-run]          Retrofit OUMV into existing project (React, Vue, FastAPI, Go)")
-    print("  inject [status|apply|revert]   Auto-wire adapters with zero repo footprint (add --dry-run)")
-    print("  adapters [list]                Catalog of frontend/backend OUMV runtime adapters")
-    print("  oumv doctor / status           Diagnose OUMV configuration, ports, and permissions")
-    print("  oumv doctor --prune            Remove descriptors with no live OUMV runtime")
-    print("  oumv adoption [--days N] [--json]  OUMV call share, followthrough, backed edits")
-    print("  create <name> [--template ...] Greenfield project scaffolder (tokensafe-ui + tokensafe-backend)")
-    print("  init [--template ...]          Initialize TokenSafe stack in current directory")
-    print("  stats / markdown               Savings analytics (terminal report / .md export)")
-    print("  panel [--port N] [--no-open]   Local GUI control panel: stats, versions, OUMV projects, commands")
-    print("  review [run|init|mode|status|github-app-serve|github-app-post]  Review Gatekeeper (Team): Risk Router, brief, GitHub App")
-    print("  savings [--json]               Canonical totals + last event (cite these numbers, never guess)")
-    print("  usage [--json] [--session ID]  Per-session context report: peak, host compactions, cache-miss events")
-    print("  recall <query> [--sessions this|project|all] [--json] [--id S:N]  BM25 search over prior session transcripts")
-    print("  ingress show <hash> [--section N|--query TEXT]  Read an exact section of a staged long prompt")
-    print("  ingress stats                  Ingress staging/fetch counters and fetch rate")
-    print("  statusline                     Zero-token savings line for the host status bar")
-    print("  bench-oumv [--target go|react] [--tasks all] [--arms baseline,oumv] [--runs N] [--budget USD]   Measured agent benchmark")
-    print("  dict lint|coverage|show|apply String catalogs: suspect keys only, byte-preserving write-back")
-    print("  status                         One-screen health check: hooks, weekly savings, tier, sync")
-    print("  budget [--transcript=...]      Context Window Budget HUD & Context Quality Score (Grade S-F)")
-    print("  compact <transcript.jsonl>     Fold conversation transcript into Consolidated State Ledger")
-    print("  transcripts [--recent N]       Analyze agent transcripts (Antigravity/Claude/Codex)")
-    print("              [--compare A B]    A/B comparison of two session transcripts")
-    print("  benchmark                      Zero-context-loss benchmark suite (simulated SWE-bench harness)")
-    print("  bench --real [--repo=key|--here]  Measured benchmark on real repos (zero-loss gates)")
-    print("  graph / map / skeleton         Architecture graph / API surface / AST skeleton of a file")
-    print("  test <prompt>                  Preview TOCP S-expression prompt compaction")
-    print("  guard <command>                Pre-flight safety check for a shell command")
-    print("  expand-ref <hash> [--offset N --limit M]  Restore a folded result (optionally paged by line)")
-    print("  consent [status|grant|revoke]  Explicit opt-in for cloud features (prompt-booster)")
-    print("  wrap <command>                 Run command with compact output folding (e.g. tests/logs)")
-    print("  web <url>                      Fetch web page/docs and print clean compact Markdown")
-    print("  doctor [--fix | --cleanup]     Audit MCP/skill overhead, repair configs & consolidate ghost rules")
-    print("  skills [list|disable|enable]   Inspect and toggle active skills to cut turn context tax")
-    print("  tests [cmd] [--traceback]      Run the project's test suite (auto-detect) or the engine suite in its checkout")
-    print("  prune [--days N | --max N]     Compact metrics database (roll old events)")
-    print("  vacuum                         Reclaim SQLite disk space")
-    print("  reset                          Reset all local token metrics")
-    print("  install | setup [--all]        Configure detected agent environments")
-    print("  uninstall [--all | --project]  Remove TokenSafe from agent environments & unwire proxy")
-    print("  update | upgrade               Self-update npm/PyPI package and re-sync agents")
-    print("  check-update                   Check for a newer published version")
-    print("  activate / license             License activation and status")
-    print("  booster on|off|status          Cloud Prompt Booster control (paid tiers)")
-    print("  login / auth                   Authorize this device via browser login")
-    print("  logout / unlink                Unlink this device and remove local license")
-    print("  sync                           Sync telemetry with the cloud backend")
-    print("  providers / proxy / mcp        Providers info / proxy server / MCP stdio server")
-    print("  agent [--model M] [-C dir] <prompt>   One agent turn in this workspace (streaming tool use)")
-    print("  acp                            ACP agent server over stdio (Zed, JetBrains, Neovim, Emacs)")
-    print("  --version                      Print version and exit")
+    """Render the command list from the registry (single source of truth)."""
+    version = ""
+    try:
+        from tokensafe.version_checker import CURRENT_VERSION
+        version = f"v{CURRENT_VERSION}"
+    except Exception:
+        pass
+    print(command_registry.render_help(version))
 
 
 def _booster_consent_prompt() -> None:
@@ -259,13 +214,43 @@ def _booster_consent_prompt() -> None:
         pass
 
 
+_COMMANDS_WITH_OWN_HELP = {"review"}  # renders a richer, subcommand-aware matrix
+
+
+def _first_path_arg(args: List[str]) -> str:
+    """First positional after the command: flags must never become a path."""
+    for arg in args[1:]:
+        if not arg.startswith("-"):
+            return arg
+    return ""
+
+
+def _command_help(name: str) -> bool:
+    """Print one command's help from the registry; False when it is unknown."""
+    entry = command_registry.lookup(name)
+    if not entry:
+        return False
+    print(command_registry.render_command_help(entry))
+    return True
+
+
 def main(argv: Optional[List[str]] = None):
     args = sys.argv[1:] if argv is None else list(argv)
     command = args[0] if args else "stats"
 
     if command in ("--help", "-h", "help"):
+        if len(args) > 1 and _command_help(args[1]):
+            return
         _print_help()
         return
+
+    # `tokensafe <command> --help` is answered from the same table before any
+    # command runs. Without this the flag was ignored (or worse: `mcp`, `acp`
+    # and `agent` started a server / spent a model call on "--help").
+    if len(args) > 1 and args[1] in ("--help", "-h") \
+            and command not in _COMMANDS_WITH_OWN_HELP:
+        if _command_help(command):
+            return
 
     # Fast path: version queries must not construct MetricsTracker (which creates
     # the data dir and SQLite database). `tokensafe --version` may run in read-only
@@ -662,6 +647,11 @@ def main(argv: Optional[List[str]] = None):
                 print()
 
     elif command in ("stats", "dashboard"):
+        if "--json" in args:
+            # Same canonical numbers as `savings --json`; agents cite one shape.
+            from tokensafe.savings import build_savings_report
+            print(json.dumps(build_savings_report(), indent=2, ensure_ascii=False))
+            return
         tracker = MetricsTracker()
         dashboard = Dashboard(tracker)
         try:
@@ -739,7 +729,7 @@ def main(argv: Optional[List[str]] = None):
         else:
             AgentInstaller.run_interactive()
 
-    elif command in ("uninstall", "unistall", "remove", "unlink-all"):
+    elif command in ("uninstall", "remove", "unlink-all"):
         from tokensafe.installer import AgentInstaller
         purge = "--purge" in args
         if "--all" in args or "-a" in args or "-y" in args or "--auto" in args:
@@ -968,7 +958,7 @@ def main(argv: Optional[List[str]] = None):
         if not project_name:
             print("\n❌ Error: Project name is required.")
             print("Usage: tokensafe create <project-name> [--template fullstack|ui|backend]\n")
-            return
+            sys.exit(2)
 
         target_dir = os.path.abspath(project_name)
         try:
@@ -994,6 +984,7 @@ def main(argv: Optional[List[str]] = None):
             print("\n  OUMV runtime and agent directives are pre-configured out-of-the-box.\n")
         except Exception as e:
             print(f"\n❌ Scaffolding failed: {e}\n")
+            sys.exit(1)
 
     elif command == "init":
         from tokensafe.scaffold import ProjectScaffolder
@@ -1038,9 +1029,9 @@ def main(argv: Optional[List[str]] = None):
             print(f"  ✔ Files created:  {len(res['created_files'])}\n")
         except Exception as e:
             print(f"\n❌ Initialization failed: {e}\n")
+            sys.exit(1)
 
     elif command in ("integrate", "retrofit"):
-        import json
         from tokensafe.retrofit import detect_project_stack, generate_config
         dry_run = "--dry-run" in args
         force = "--force" in args or "-f" in args
@@ -1090,12 +1081,12 @@ def main(argv: Optional[List[str]] = None):
                 "  tokensafe run-backend java OumvSpring.java --root . --port 7331\n"
                 "  tokensafe run-backend php -S 127.0.0.1:7332 oumv-php --root ."
             )
-            return
+            sys.exit(2)
         tool = argv_rest[0]
         resolved = shutil.which(tool)
         if not resolved:
             print(f"tokensafe run-backend: `{tool}` not found on PATH")
-            return
+            sys.exit(127)
         # Every runtime TokenSafe launches is token-protected: a fresh token (or
         # the user's own) goes to the adapter and to the gateway's token file.
         token_roots = [os.getcwd()]
@@ -1689,15 +1680,23 @@ def main(argv: Optional[List[str]] = None):
             hb = st.get("heartbeat_age_seconds")
             print(f"  Last traffic: {f'{hb}s ago' if hb is not None else 'no heartbeat yet'}\n")
             return
+        port_arg = None
+        for pi, parg in enumerate(args[1:], start=1):
+            if parg == "--port" and pi + 1 < len(args):
+                port_arg = args[pi + 1]
+            elif parg.startswith("--port="):
+                port_arg = parg.split("=", 1)[1]
+            elif not parg.startswith("-"):
+                port_arg = parg
         port = 8765
-        if len(args) > 1:
+        if port_arg is not None:
             try:
-                port = int(args[1])
+                port = int(port_arg)
                 if not (1 <= port <= 65535):
                     raise ValueError("port out of range")
             except ValueError:
-                print(f"Invalid port '{args[1]}'. Expected integer 1..65535 (default: 8765).")
-                sys.exit(1)
+                print(f"Invalid port '{port_arg}'. Expected integer 1..65535 (default: 8765).")
+                sys.exit(2)
         run_proxy(port)
 
     elif command == "mcp":
@@ -1758,6 +1757,18 @@ def main(argv: Optional[List[str]] = None):
             from tokensafe.environment_auditor import EnvironmentAuditor
             print(EnvironmentAuditor.format_cli_report())
         else:
+            if len(args) > 1:
+                print(f"Unknown `tokensafe mcp` subcommand: {subcmd}")
+                print("  tokensafe mcp list | disable NAME | enable NAME | wrap [NAME|--all] | unwrap [NAME|--all]")
+                print("  (no subcommand starts the MCP stdio server for an agent host)")
+                sys.exit(2)
+            # A terminal `tokensafe mcp` would block on stdin with no output;
+            # agent hosts always launch it with piped stdio.
+            if sys.stdin.isatty():
+                print("tokensafe mcp — MCP stdio server (started by an agent host, not by hand).\n"
+                      "\n  tokensafe mcp list | disable NAME | enable NAME | wrap [NAME|--all]"
+                      "\n  tokensafe mcp --help   full usage")
+                return
             from tokensafe.mcp_server import run_mcp_server
             run_mcp_server()
 
@@ -1770,6 +1781,16 @@ def main(argv: Optional[List[str]] = None):
             print(f'{node} "{shim}"')
             _sys.exit(0)
         from tokensafe.acp.server import run_acp_server
+        extra = [a for a in args[1:] if a not in ("--print-command", "--print_command")]
+        if extra:
+            print(f"Unknown `tokensafe acp` argument(s): {' '.join(extra)}")
+            print("  tokensafe acp --print-command   print the command to paste into the editor")
+            sys.exit(2)
+        if len(args) == 1 and sys.stdin.isatty():
+            print("tokensafe acp — ACP agent server over stdio (editors start it, not a terminal).\n"
+                  "\n  tokensafe acp --print-command   print the command to paste into the editor"
+                  "\n  tokensafe acp --help           full usage")
+            return
         run_acp_server()
 
     elif command in ("agent", "run-agent", "run_agent"):
@@ -1802,6 +1823,11 @@ def main(argv: Optional[List[str]] = None):
                 except ValueError:
                     pass
                 index += 2
+            elif arg.startswith("-"):
+                # A typo like --modle must not become prompt text (and a model call).
+                print(f"Unknown option for `tokensafe agent`: {arg}")
+                print("Run `tokensafe agent --help` for the supported flags.")
+                sys.exit(2)
             else:
                 prompt_parts.append(arg)
                 index += 1
@@ -2005,27 +2031,49 @@ def main(argv: Optional[List[str]] = None):
         print(md)
 
     elif command in ("search", "find", "fts"):
-        if len(args) < 2:
-            print("Usage: tokensafe search <query> [--limit 25] [--path <dir>]")
-            sys.exit(1)
-        query = args[1]
+        # Flags are never the query: the old parser took args[1] verbatim, so
+        # `search --limit=5 needle` searched for the literal "--limit=5".
+        query_parts: List[str] = []
         limit = 25
         target_dir = os.getcwd()
-        if "--limit" in args:
-            idx = args.index("--limit")
-            if idx + 1 < len(args):
+        refresh = True
+        si = 1
+        while si < len(args):
+            sarg = args[si]
+            snxt = args[si + 1] if si + 1 < len(args) else None
+            if sarg == "--no-index":
+                refresh = False
+            elif sarg.startswith("--limit="):
                 try:
-                    limit = int(args[idx + 1])
+                    limit = int(sarg.split("=", 1)[1])
                 except ValueError:
                     pass
-        if "--path" in args:
-            idx = args.index("--path")
-            if idx + 1 < len(args):
-                target_dir = os.path.abspath(args[idx + 1])
+            elif sarg == "--limit" and snxt is not None:
+                try:
+                    limit = int(snxt)
+                except ValueError:
+                    pass
+                si += 1
+            elif sarg.startswith("--path="):
+                target_dir = os.path.abspath(sarg.split("=", 1)[1])
+            elif sarg == "--path" and snxt is not None:
+                target_dir = os.path.abspath(snxt)
+                si += 1
+            elif not sarg.startswith("-"):
+                query_parts.append(sarg)
+            si += 1
+        query = " ".join(query_parts).strip()
+        if not query:
+            print("Usage: tokensafe search <query> [--limit 25] [--path DIR] [--no-index]")
+            sys.exit(2)
+        if not os.path.isdir(target_dir):
+            print(f"\033[31m✖ Directory not found: {target_dir}\033[0m")
+            sys.exit(1)
 
         from tokensafe.fts_index import CodeFTSIndex
         idx_engine = CodeFTSIndex(target_dir)
-        idx_engine.index_files()
+        if refresh:
+            idx_engine.index_files()
         results = idx_engine.search(query, limit=limit)
         if not results:
             print(f"No matches found for '{query}'.")
@@ -2036,9 +2084,10 @@ def main(argv: Optional[List[str]] = None):
             print()
 
     elif command in ("index", "fts-index"):
-        target_dir = os.getcwd()
-        if len(args) > 1 and not args[1].startswith("-"):
-            target_dir = os.path.abspath(args[1])
+        target_dir = os.path.abspath(_first_path_arg(args) or os.getcwd())
+        if not os.path.isdir(target_dir):
+            print(f"\033[31m✖ Directory not found: {target_dir}\033[0m")
+            sys.exit(1)
         from tokensafe.fts_index import CodeFTSIndex
         idx_engine = CodeFTSIndex(target_dir)
         if "--clear" in args or "--reset" in args:
@@ -2055,7 +2104,10 @@ def main(argv: Optional[List[str]] = None):
 
     elif command in ("graph", "nodes"):
         from tokensafe.graph_engine import GraphEngine
-        target_dir = args[1] if len(args) > 1 else os.getcwd()
+        target_dir = _first_path_arg(args) or os.getcwd()
+        if not os.path.isdir(target_dir):
+            print(f"\n\033[31m✖ Directory not found: {target_dir}\033[0m\n")
+            sys.exit(1)
         graph = GraphEngine.get_instance(target_dir)
         print(f"\n🔍 TokenSafe Graph Engine — Knowledge Graph & Centrality Analysis")
         print(f"   Indexed: {len(graph.file_symbols)} code files, {len(graph.symbols)} symbols\n")
@@ -2068,7 +2120,7 @@ def main(argv: Optional[List[str]] = None):
 
     elif command in ("map", "surface"):
         from tokensafe.graph_engine import GraphEngine
-        target_dir = args[1] if len(args) > 1 else os.getcwd()
+        target_dir = _first_path_arg(args) or os.getcwd()
         if not os.path.isdir(target_dir):
             print(f"\n\033[31m✖ Directory not found: {target_dir}\033[0m\n")
             sys.exit(1)
@@ -2083,18 +2135,18 @@ def main(argv: Optional[List[str]] = None):
 
     elif command == "skeleton":
         from tokensafe.graph_engine import GraphEngine
-        if len(args) < 2:
+        positional = [a for a in args[1:] if not a.startswith("-")]
+        if not positional:
             print("Usage: tokensafe skeleton <file_path> [target_symbol]")
-            sys.exit(1)
-        file_path = os.path.abspath(args[1])
-        target_symbol = args[2] if len(args) > 2 else None
+            sys.exit(2)
+        file_path = os.path.abspath(positional[0])
+        target_symbol = positional[1] if len(positional) > 1 else None
         graph, _ = GraphEngine.for_file(file_path)
         res = graph.graph_guided_skeletonize(file_path, target_symbol)
         print(res)
 
     elif command in ("login", "auth", "connect"):
         from tokensafe.license_manager import LicenseManager
-        import json
         import time
         import urllib.request
         import webbrowser
@@ -2248,7 +2300,6 @@ def main(argv: Optional[List[str]] = None):
 
     elif command in ("logout", "unlink", "disconnect"):
         from tokensafe.license_manager import LicenseManager, LICENSE_FILE, GLOBAL_LICENSE_FILE
-        import json
         import urllib.request
 
         from tokensafe.cloud_url import cloud_base_url
@@ -2551,29 +2602,30 @@ def main(argv: Optional[List[str]] = None):
     elif command in ("prune", "cleanup"):
         days = None
         max_events = None
-        i = 1
-        while i < len(args):
-            if args[i] == "--days" and i + 1 < len(args):
+        pr = 1
+        while pr < len(args):
+            if args[pr] == "--days" and pr + 1 < len(args):
                 try:
-                    days = int(args[i + 1])
+                    days = int(args[pr + 1])
                 except ValueError:
                     pass
-                i += 2
-            elif args[i] in ("--max", "--max-events") and i + 1 < len(args):
+                pr += 2
+            elif args[pr] in ("--max", "--max-events") and pr + 1 < len(args):
                 try:
-                    max_events = int(args[i + 1])
+                    max_events = int(args[pr + 1])
                 except ValueError:
                     pass
-                i += 2
+                pr += 2
             else:
-                i += 1
+                pr += 1
 
         if days is None and max_events is None:
             days = 30
             max_events = 5000
 
         print(f"\n\033[1m\033[36m⚡ DATA RETENTION PRUNE ⚡\033[0m")
-        print(f"Policy: retain events < {days or 'any'} days old, max {max_events or 'unlimited'} entries.")
+        kept = f"events newer than {days} days" if days is not None else "every event"
+        print(f"Policy: keep {kept}, at most {max_events or 'unlimited'} granular rows.")
         res = MetricsTracker().prune(days=days, max_events=max_events, vacuum=True)
         b_before = res.get("db_size_before", 0) / 1024.0
         b_after = res.get("db_size_after", 0) / 1024.0
@@ -2699,7 +2751,18 @@ def main(argv: Optional[List[str]] = None):
                     print(f"\n\033[33mActive prompt guard:\033[0m\n{guard}\n")
 
     elif command == "reset":
-        confirm = input("Are you sure you want to reset all token metrics? [y/N]: ").strip().lower()
+        assume_yes = any(a in ("--yes", "-y", "--force", "-f") for a in args[1:])
+        if assume_yes:
+            confirm = "y"
+        elif not sys.stdin.isatty():
+            print("\n\033[33m○ Refusing to delete every local metric without confirmation in a non-interactive shell.\033[0m")
+            print("  Re-run with: tokensafe reset --yes\n")
+            sys.exit(2)
+        else:
+            try:
+                confirm = input("Are you sure you want to reset all token metrics? [y/N]: ").strip().lower()
+            except (EOFError, KeyboardInterrupt):
+                confirm = ""
         if confirm == "y":
             MetricsTracker().reset()
             print("Metrics database reset successfully.")
@@ -3312,8 +3375,7 @@ def main(argv: Optional[List[str]] = None):
         return
 
     else:
-        print(f"Unknown command: {command}")
-        print("Available commands: init, login, logout, stats, status, sync, panel, review, test, tests, expand-ref, consent, wrap, web, doctor, skills, providers, mcp, benchmark, proxy, graph, map, skeleton, guard, mistakes, vacuum, prune, digest, activate, license, markdown, install, uninstall, setup, update, check-update, reset. Run 'tokensafe help' for details.")
+        print(command_registry.render_unknown(command))
         sys.exit(1)
 
 if __name__ == "__main__":
