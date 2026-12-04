@@ -136,9 +136,14 @@ github.pr.approved  auto_merge=false
   auto_merge_error:   Auto merge is not allowed for this repository
 ```
 
-Other codes: `pull_request_not_mergeable` (conflicts, or the branch is already
-clean), `branch_protected` (protection rules refuse the merge). An empty code with
-an error means an upstream/transport failure rather than a policy refusal.
+Other codes: `pull_request_not_mergeable` (conflicts), `branch_protected`
+(protection rules refuse the merge). An empty code with an error means an
+upstream/transport failure rather than a policy refusal.
+
+`already_mergeable` is not a blocker: GitHub only arms auto-merge while a pull
+request is still blocked, so a repository that requires no checks gets *"Pull
+request is in clean status"* back. TokenSafe merges that pull request immediately
+(squash) instead of arming, which is what the operator asked for anyway.
 
 ## Calibration and measured ROI
 
