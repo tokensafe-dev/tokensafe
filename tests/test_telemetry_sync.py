@@ -209,6 +209,10 @@ class TestTelemetrySync(unittest.TestCase):
             env["TOKENSAFE_DATA_DIR"] = self.tmp_dir.name
             env["TOKENSAFE_CLOUD_URL"] = f"http://127.0.0.1:{port}"
             env.pop("TOKENSAFE_TELEMETRY_DISABLED", None)
+            # The worker resolves its ledger as TOKENSAFE_DB_PATH first; a sibling
+            # test that set it and has not cleaned up yet would otherwise point
+            # the child at another test's database (5 events instead of 2).
+            env.pop("TOKENSAFE_DB_PATH", None)
 
             claim_token = "testtoken1234"
             with open(ts_mod.SYNC_LOCK_PATH, "w", encoding="utf-8") as f:
