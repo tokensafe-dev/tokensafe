@@ -1,0 +1,329 @@
+"""Tests for automatic cross-session handoff extraction, push-recall, and memory priority."""
+
+import json
+import os
+import shutil
+import tempfile
+import time
+import unittest
+from unittest import mock
+
+from tokensafe.metrics import MetricsTracker
+from tokensafe.project_memory import MAX_AUTO_DECISIONS, ProjectMemory
+from tokensafe.session_brief import build_workspace_brief
+from tokensafe.session_handoff import (
+    MAX_HANDOFFS,
+    extract_and_save,
+    handoff_summary,
+    handoffs_path,
+    is_handoff_stale,
+    latest_handoff,
+)
+from tokensafe.transcript_recall import match_for_prompt, maybe_match_first_prompt
+
+
+def _write_jsonl(path, records):
+    with open(path, "w", encoding="utf-8") as fh:
+        for rec in records:
+            fh.write(json.dumps(rec) + "\n")
+
+
+def _sample_records(cwd, secret=""):
+    extra = f" key {secret}" if secret else ""
+    return [
+        {
+            "type": "user",
+            "uuid": "u1",
+            "timestamp": "2026-12-03T10:00:00Z",
+            "cwd": cwd,
+            "message": {"role": "user", "content": [{"type": "text", "text": "Fix JWT refresh race in auth_service.py"}]},
+        },
+        {
+            "type": "assistant",
+            "uuid": "a1",
+            "timestamp": "2026-12-03T10:01:00Z",
+            "message": {
+                "role": "assistant",
+                "content": [
+                    {"type": "text", "text": f"Traceback: KeyError refresh_token in auth_service.py{extra}"},
+                ],
+            },
+        },
+        {
+            "type": "assistant",
+            "uuid": "a2",
+            "timestamp": "2026-12-03T10:02:00Z",
+            "message": {
+                "role": "assistant",
+                "content": [
+                    {"type": "tool_use", "name": "Edit", "input": {"file_path": os.path.join(cwd, "auth_service.py")}},
+                    {"type": "text", "text": "I decided to serialize refresh token rotation with a per-user lock instead of optimistic retries."},
+                ],
+            },
+        },
+        {
+            "type": "assistant",
+            "uuid": "a3",
+            "timestamp": "2026-12-03T10:03:00Z",
+            "message": {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "Remaining follow-up: add an integration test for concurrent refresh requests."}],
+            },
+        },
+    ]
+
+
+class SessionHandoffTest(unittest.TestCase):
+    def setUp(self):
+        self.ws = tempfile.mkdtemp(prefix="tokensafe_handoff_ws_")
+        self.addCleanup(shutil.rmtree, self.ws, ignore_errors=True)
+        self.data = tempfile.mkdtemp(prefix="tokensafe_handoff_data_")
+        self.addCleanup(shutil.rmtree, self.data, ignore_errors=True)
+        self.env = mock.patch.dict(os.environ, {"TOKENSAFE_DATA_DIR": self.data})
+        self.env.start()
+        self.addCleanup(self.env.stop)
+
+        self.auth_file = os.path.join(self.ws, "auth_service.py")
+        with open(self.auth_file, "w", encoding="utf-8") as fh:
+            fh.write("def refresh():\n    return True\n")
+        with open(os.path.join(self.ws, "package.json"), "w", encoding="utf-8") as fh:
+            fh.write('{"dependencies": {"react": "^18.0.0", "vite": "^5.0.0"}}')
+
+    def test_extract_and_save_persists_handoff_redacts_secrets_and_syncs_auto_decision(self):
+        tp = os.path.join(self.data, "session-one.jsonl")
+        secret = "AKIA" + "1" * 16
+        _write_jsonl(tp, _sample_records(self.ws, secret=secret))
+
+        handoff = extract_and_save("session-one", tp, agent="claude_code", cwd=self.ws)
+        self.assertIsNotNone(handoff)
+        self.assertIn("JWT refresh", handoff["goal"])
+        self.assertEqual([f["path"] for f in handoff["files_edited"]], ["auth_service.py"])
+        self.assertTrue(any("per-user lock" in d["text"] for d in handoff["decisions"]))
+        self.assertTrue(any("concurrent refresh" in t["text"] for t in handoff["open_todos"]))
+        self.assertTrue(handoff["resolved_errors"])
+
+        with open(handoffs_path(self.ws), "r", encoding="utf-8") as fh:
+            raw = fh.read()
+        self.assertNotIn(secret, raw)
+
+        recalled = ProjectMemory(self.ws).recall("per-user lock")
+        self.assertEqual(len(recalled["decisions"]), 1)
+        self.assertEqual(recalled["decisions"][0]["source"], "auto_stop")
+
+        # Unchanged transcript short-circuits cleanly.
+        again = extract_and_save("session-one", tp, agent="claude_code", cwd=self.ws)
+        self.assertEqual(again["ts"], handoff["ts"])
+
+    def test_handoff_ring_buffer_and_staleness_detection(self):
+        for idx in range(MAX_HANDOFFS + 4):
+            tp = os.path.join(self.data, f"sess-{idx}.jsonl")
+            _write_jsonl(tp, _sample_records(self.ws))
+            extract_and_save(f"sess-{idx}", tp, agent="claude_code", cwd=self.ws)
+
+        with open(handoffs_path(self.ws), "r", encoding="utf-8") as fh:
+            stored = json.load(fh)
+        self.assertEqual(len(stored["handoffs"]), MAX_HANDOFFS)
+        self.assertEqual(stored["handoffs"][0]["session_id"], f"sess-{MAX_HANDOFFS + 3}")
+
+        latest = latest_handoff(self.ws)
+        self.assertFalse(is_handoff_stale(latest, self.ws)[0])
+
+        # Advance mtime of tracked edited file.
+        future = time.time() + 10.0
+        os.utime(self.auth_file, (future, future))
+        stale, reason = is_handoff_stale(latest, self.ws)
+        self.assertTrue(stale)
+        self.assertEqual(reason, "files modified")
+        summary = handoff_summary(self.ws, max_chars=350)
+        self.assertIn("files modified", summary)
+        self.assertIn("auth_service.py", summary)
+
+    def test_manual_decisions_survive_auto_stop_cap_and_rank_higher(self):
+        mem = ProjectMemory(self.ws)
+        manual = mem.remember("decision", "Keep SQLite WAL mode for metrics lock-free reads", files=["auth_service.py"])
+        for i in range(MAX_AUTO_DECISIONS + 8):
+            mem.remember("decision", f"Auto decision {i} for rotation lock", source="auto_stop")
+
+        loaded = mem.load()["decisions"]
+        self.assertTrue(any(d["id"] == manual["id"] for d in loaded))
+        auto_count = sum(1 for d in loaded if d.get("source") == "auto_stop")
+        self.assertLessEqual(auto_count, MAX_AUTO_DECISIONS)
+
+        summary = mem.summary(max_chars=260)
+        self.assertIn("SQLite WAL", summary)
+
+    def test_session_brief_carries_handoff_for_single_and_container_workspaces(self):
+        tp = os.path.join(self.data, "sess-brief.jsonl")
+        _write_jsonl(tp, _sample_records(self.ws))
+        extract_and_save("sess-brief", tp, agent="claude_code", cwd=self.ws)
+
+        single_brief = build_workspace_brief(self.ws)
+        self.assertIn("Last session", single_brief)
+        self.assertIn("Project memory", single_brief)
+
+        # Container folder holding self.ws as a child repo.
+        container = tempfile.mkdtemp(prefix="tokensafe_container_")
+        self.addCleanup(shutil.rmtree, container, ignore_errors=True)
+        child = os.path.join(container, "app-repo")
+        os.makedirs(child)
+        with open(os.path.join(child, "package.json"), "w", encoding="utf-8") as fh:
+            fh.write('{"dependencies": {"react": "^18.0.0", "vite": "^5.0.0"}}')
+        child_tp = os.path.join(self.data, "sess-child.jsonl")
+        _write_jsonl(child_tp, _sample_records(child))
+        extract_and_save("sess-child", child_tp, agent="claude_code", cwd=child)
+
+        container_brief = build_workspace_brief(container)
+        self.assertIn("[app-repo] Last session", container_brief)
+        self.assertIn("[app-repo] Project memory", container_brief)
+
+
+class FirstPromptRecallTest(unittest.TestCase):
+    def setUp(self):
+        self.ws = tempfile.mkdtemp(prefix="tokensafe_prompt_ws_")
+        self.addCleanup(shutil.rmtree, self.ws, ignore_errors=True)
+        self.other_ws = tempfile.mkdtemp(prefix="tokensafe_other_ws_")
+        self.addCleanup(shutil.rmtree, self.other_ws, ignore_errors=True)
+        self.data = tempfile.mkdtemp(prefix="tokensafe_prompt_data_")
+        self.addCleanup(shutil.rmtree, self.data, ignore_errors=True)
+        self.env = mock.patch.dict(os.environ, {"TOKENSAFE_DATA_DIR": self.data})
+        self.env.start()
+        self.addCleanup(self.env.stop)
+
+        self.prior_tp = os.path.join(self.data, "prior-session-1.jsonl")
+        _write_jsonl(self.prior_tp, _sample_records(self.ws))
+        self.other_tp = os.path.join(self.data, "other-session-1.jsonl")
+        _write_jsonl(self.other_tp, _sample_records(self.other_ws))
+
+    def test_match_for_prompt_respects_project_scope_active_session_and_short_queries(self):
+        entries = [
+            ("claude_code", self.prior_tp, time.time()),
+            ("claude_code", self.other_tp, time.time()),
+        ]
+        with mock.patch("tokensafe.transcript_analyzer.discover_transcript_paths", return_value=entries):
+            # Too short -> skipped
+            self.assertIsNone(match_for_prompt("fix bug", cwd=self.ws))
+            # Active session excluded -> no self-match
+            self.assertIsNone(
+                match_for_prompt(
+                    "JWT refresh token rotation lock",
+                    cwd=self.ws,
+                    session_id="prior-session-1",
+                )
+            )
+            # Matches project transcript cleanly
+            hit = match_for_prompt(
+                "How should we handle JWT refresh token rotation lock?",
+                cwd=self.ws,
+                session_id="new-session-2",
+                min_score=0.5,
+            )
+            self.assertIsNotNone(hit)
+            self.assertIn("Prior Session Match", hit)
+            self.assertIn("recall_transcript", hit)
+            self.assertNotIn("other-session-1", hit)
+
+    def test_maybe_match_first_prompt_is_one_shot_per_session(self):
+        tracker = MetricsTracker(db_path=os.path.join(self.data, "metrics.db"))
+        entries = [("claude_code", self.prior_tp, time.time())]
+        with mock.patch("tokensafe.transcript_analyzer.discover_transcript_paths", return_value=entries):
+            with mock.patch("tokensafe.transcript_recall.match_for_prompt", return_value="[TokenSafe Prior Session Match]\n- hit") as m:
+                first = maybe_match_first_prompt(
+                    tracker=tracker,
+                    session_id="sess-fresh",
+                    prompt="Investigate JWT refresh token rotation race",
+                    cwd=self.ws,
+                )
+                second = maybe_match_first_prompt(
+                    tracker=tracker,
+                    session_id="sess-fresh",
+                    prompt="Investigate JWT refresh token rotation race",
+                    cwd=self.ws,
+                )
+                self.assertIsNotNone(first)
+                self.assertIsNone(second)
+                self.assertEqual(m.call_count, 1)
+
+    def test_claude_code_hook_stop_and_first_prompt_integration(self):
+        from hooks.claude_code_hook import handle
+
+        entries = [("claude_code", self.prior_tp, time.time())]
+        with mock.patch("tokensafe.transcript_analyzer.discover_transcript_paths", return_value=entries):
+            with mock.patch("tokensafe.transcript_recall.match_for_prompt", return_value="[TokenSafe Prior Session Match]\n- [prior-session-1#2 assistant] lock"):
+                res1 = handle(
+                    "UserPromptSubmit",
+                    {
+                        "session_id": "cc-sess-1",
+                        "cwd": self.ws,
+                        "prompt": "Investigate JWT refresh token rotation race",
+                    },
+                )
+                ctx1 = res1.get("hookSpecificOutput", {}).get("additionalContext", "")
+                self.assertIn("Prior Session Match", ctx1)
+
+                res2 = handle(
+                    "UserPromptSubmit",
+                    {
+                        "session_id": "cc-sess-1",
+                        "cwd": self.ws,
+                        "prompt": "Now check another unrelated thing in orders",
+                    },
+                )
+                ctx2 = res2.get("hookSpecificOutput", {}).get("additionalContext", "")
+                self.assertNotIn("Prior Session Match", ctx2)
+
+        # Stop extracts handoff for the session
+        stop_tp = os.path.join(self.data, "cc-sess-stop.jsonl")
+        _write_jsonl(stop_tp, _sample_records(self.ws))
+        handle(
+            "Stop",
+            {
+                "session_id": "cc-sess-stop",
+                "cwd": self.ws,
+                "transcript_path": stop_tp,
+            },
+        )
+        ho = latest_handoff(self.ws)
+        self.assertIsNotNone(ho)
+        self.assertEqual(ho["session_id"], "cc-sess-stop")
+
+    def test_antigravity_pre_invocation_and_stop_hook_integration(self):
+        from hooks import pre_invocation, stop_hook
+
+        entries = [("antigravity", self.prior_tp, time.time())]
+        with mock.patch("tokensafe.transcript_analyzer.discover_transcript_paths", return_value=entries):
+            with mock.patch("tokensafe.transcript_recall.match_for_prompt", return_value="[TokenSafe Prior Session Match]\n- [prior-session-1#2 assistant] lock"):
+                out1 = pre_invocation._handle({
+                    "conversationId": "ag-sess-1",
+                    "invocationNum": 1,
+                    "workspacePaths": [self.ws],
+                    "lastUserInput": "Investigate JWT refresh token rotation race",
+                })
+                msgs1 = [s["systemMessage"]["systemMessage"] for s in out1.get("injectSteps", [])]
+                self.assertTrue(any("Prior Session Match" in m for m in msgs1))
+
+                out2 = pre_invocation._handle({
+                    "conversationId": "ag-sess-1",
+                    "invocationNum": 2,
+                    "workspacePaths": [self.ws],
+                    "lastUserInput": "Another prompt in same session",
+                })
+                msgs2 = [s["systemMessage"]["systemMessage"] for s in out2.get("injectSteps", [])]
+                self.assertFalse(any("Prior Session Match" in m for m in msgs2))
+
+        stop_tp = os.path.join(self.data, "ag-sess-stop.jsonl")
+        _write_jsonl(stop_tp, _sample_records(self.ws))
+        payload = json.dumps({
+            "conversationId": "ag-sess-stop",
+            "workspacePaths": [self.ws],
+            "transcriptPath": stop_tp,
+            "fullyIdle": True,
+        })
+        with mock.patch("tokensafe.stdio_io.read_stdin_text", return_value=payload):
+            with mock.patch("builtins.print"):
+                stop_hook.main()
+        ho = latest_handoff(self.ws)
+        self.assertIsNotNone(ho)
+        self.assertEqual(ho["session_id"], "ag-sess-stop")
+
+if __name__ == "__main__":
+    unittest.main()

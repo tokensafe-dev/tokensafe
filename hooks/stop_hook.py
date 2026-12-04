@@ -84,6 +84,20 @@ def main():
         except Exception:
             pass
 
+        # 1c. Cross-session handoff extraction on idle/turn end.
+        try:
+            stop_tp = str(payload.get("transcriptPath") or payload.get("transcript_path") or "")
+            if stop_tp and (fully_idle or termination_reason):
+                from tokensafe.session_handoff import extract_and_save
+                extract_and_save(
+                    session_id=conversation_id,
+                    transcript_path=stop_tp,
+                    agent="antigravity",
+                    cwd=workspace,
+                )
+        except Exception:
+            pass
+
         # 2. One-shot continuation nudge on token-budget exhaustion.
         if termination_reason == "MAX_TOKEN_BUDGET_EXCEEDED":
             already = tracker.get_last_event(conversation_id, BUDGET_NUDGE_EVENT)

@@ -192,13 +192,23 @@ def handle(event: str, payload: dict) -> dict:
             pass
 
         try:
-            from tokensafe.transcript_recall import remember_session
+            from tokensafe.transcript_recall import maybe_match_first_prompt, remember_session
             from tokensafe.compaction_recovery import consume_digest
             _tp = str(payload.get("transcript_path") or "")
-            remember_session(session_id, _tp, agent=AGENT, cwd=str(payload.get("cwd") or ""))
+            _cwd = str(payload.get("cwd") or "")
+            remember_session(session_id, _tp, agent=AGENT, cwd=_cwd)
             digest = consume_digest(session_id, _tp, AGENT)
             if digest:
                 parts.append(digest)
+            prior_match = maybe_match_first_prompt(
+                tracker=tracker,
+                session_id=session_id,
+                prompt=prompt,
+                cwd=_cwd,
+                transcript_path=_tp,
+            )
+            if prior_match:
+                parts.append(prior_match)
         except Exception:
             pass
 

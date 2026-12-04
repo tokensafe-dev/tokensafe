@@ -14,6 +14,11 @@ from tokensafe.metrics import MetricsTracker
 
 class TestTelemetrySync(unittest.TestCase):
     def setUp(self):
+        # The suite runs offline by default (tests/_isolation.py sets
+        # TOKENSAFE_TELEMETRY_DISABLED=1 so no test can POST to production).
+        # These cases drive the sync path itself with urlopen mocked, so the
+        # switch is cleared for their duration and restored afterwards.
+        self._prev_telemetry_disabled = os.environ.pop("TOKENSAFE_TELEMETRY_DISABLED", None)
         self.tmp_dir = tempfile.TemporaryDirectory()
         self.orig_data_dir = ts_mod.DATA_DIR
         self.orig_state_path = ts_mod.SYNC_STATE_PATH
@@ -31,6 +36,8 @@ class TestTelemetrySync(unittest.TestCase):
         ts_mod.SYNC_LOCK_PATH = self.orig_lock_path
         ts_mod.METRICS_DB_PATH = self.orig_db_path
         self.tmp_dir.cleanup()
+        if self._prev_telemetry_disabled is not None:
+            os.environ["TOKENSAFE_TELEMETRY_DISABLED"] = self._prev_telemetry_disabled
 
     def test_get_and_save_state(self):
         st = TelemetrySync.get_state()
@@ -202,6 +209,10 @@ class TestTelemetrySync(unittest.TestCase):
             env["TOKENSAFE_DATA_DIR"] = self.tmp_dir.name
             env["TOKENSAFE_CLOUD_URL"] = f"http://127.0.0.1:{port}"
             env.pop("TOKENSAFE_TELEMETRY_DISABLED", None)
+            # The worker resolves its ledger as TOKENSAFE_DB_PATH first; a sibling
+            # test that set it and has not cleaned up yet would otherwise point
+            # the child at another test's database (5 events instead of 2).
+            env.pop("TOKENSAFE_DB_PATH", None)
 
             claim_token = "testtoken1234"
             with open(ts_mod.SYNC_LOCK_PATH, "w", encoding="utf-8") as f:

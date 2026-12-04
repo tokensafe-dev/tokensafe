@@ -25,12 +25,14 @@ from tokensafe.paths import resolve_data_dir
 
 MEMORY_SCHEMA_VERSION = 1
 MAX_DECISIONS = 100
+MAX_AUTO_DECISIONS = 30
 MAX_NOTES = 100
 MAX_COMMANDS = 50
 MAX_TEXT_CHARS = 2000
 MAX_COMMAND_CHARS = 200
 
 _KINDS = ("decision", "note", "preference")
+_SOURCES = ("manual", "auto_stop")
 
 
 def project_key(root: str) -> str:
@@ -112,10 +114,19 @@ class ProjectMemory:
         write_text_atomic(self.path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
 
     # -------------------------------------------------------------- writes
-    def remember(self, kind: str, text: str, files: Optional[List[str]] = None) -> Dict[str, Any]:
+    def remember(
+        self,
+        kind: str,
+        text: str,
+        files: Optional[List[str]] = None,
+        source: str = "manual",
+    ) -> Dict[str, Any]:
         kind = (kind or "decision").strip().lower()
         if kind not in _KINDS:
             kind = "note"
+        src = (source or "manual").strip().lower()
+        if src not in _SOURCES:
+            src = "manual"
         cleaned = _redact(str(text or "").strip())[:MAX_TEXT_CHARS]
         if not cleaned:
             raise ValueError("memory text is empty")
@@ -134,18 +145,29 @@ class ProjectMemory:
         for entry in data[bucket]:
             if " ".join(str(entry.get("text", "")).split()).lower() == normalized:
                 entry["ts"] = now
+                if src == "manual" or not entry.get("source"):
+                    entry["source"] = src
+                if files and not entry.get("files"):
+                    entry["files"] = [str(f) for f in files][:20]
                 self._save(data)
                 return entry
         entry = {
             "id": uuid.uuid4().hex[:12],
             "kind": kind,
+            "source": src,
             "text": cleaned,
             "files": [str(f) for f in (files or [])][:20],
             "ts": now,
         }
         data[bucket].insert(0, entry)
-        cap = MAX_DECISIONS if kind == "decision" else MAX_NOTES
-        del data[bucket][cap:]
+        if kind == "decision":
+            manual_entries = [e for e in data[bucket] if e.get("source", "manual") != "auto_stop"][:MAX_DECISIONS]
+            auto_entries = [e for e in data[bucket] if e.get("source", "manual") == "auto_stop"][:MAX_AUTO_DECISIONS]
+            combined = manual_entries + auto_entries
+            combined.sort(key=lambda e: float(e.get("ts") or 0.0), reverse=True)
+            data[bucket] = combined
+        else:
+            del data[bucket][MAX_NOTES:]
         self._save(data)
         return entry
 
@@ -198,22 +220,45 @@ class ProjectMemory:
         return removed
 
     # --------------------------------------------------------------- reads
+    def is_stale(self, entry: Dict[str, Any], max_age_days: int = 30) -> bool:
+        """True if referenced files were modified after the entry or entry aged out."""
+        ts = float(entry.get("ts") or 0.0)
+        if ts and (time.time() - ts) > max_age_days * 86400:
+            return True
+        for raw_path in entry.get("files") or []:
+            rel = str(raw_path or "").strip()
+            if not rel:
+                continue
+            full = rel if os.path.isabs(rel) else os.path.join(self.root, rel)
+            try:
+                if ts and os.path.getmtime(full) > ts + 1.0:
+                    return True
+            except OSError:
+                continue
+        return False
+
     def recall(self, query: str = "", limit: int = 10) -> Dict[str, Any]:
         data = self.load()
         limit = max(1, min(int(limit or 10), 50))
         tokens = [token for token in str(query or "").lower().split() if token]
 
-        def _score(entry: Dict[str, Any]) -> int:
+        def _score(entry: Dict[str, Any]) -> tuple:
+            manual_rank = 1 if entry.get("source", "manual") != "auto_stop" else 0
+            fresh_rank = 0 if self.is_stale(entry) else 1
             if not tokens:
-                return 0
+                return (manual_rank, fresh_rank, float(entry.get("ts") or 0.0))
             haystack = (str(entry.get("text", "")) + " " + " ".join(entry.get("files") or [])).lower()
-            return sum(1 for token in tokens if token in haystack)
+            hits = sum(1 for token in tokens if token in haystack)
+            return (hits, manual_rank, fresh_rank, float(entry.get("ts") or 0.0))
 
-        decisions = sorted(data["decisions"], key=lambda e: (_score(e), e.get("ts", 0)), reverse=True)
-        notes = sorted(data["notes"], key=lambda e: (_score(e), e.get("ts", 0)), reverse=True)
+        decisions = sorted(data["decisions"], key=_score, reverse=True)
+        notes = sorted(data["notes"], key=_score, reverse=True)
         if tokens:
-            decisions = [entry for entry in decisions if _score(entry) > 0]
-            notes = [entry for entry in notes if _score(entry) > 0]
+            decisions = [entry for entry in decisions if _score(entry)[0] > 0]
+            notes = [entry for entry in notes if _score(entry)[0] > 0]
+        for entry in decisions[:limit]:
+            if self.is_stale(entry):
+                entry["stale"] = True
         return {
             "root": self.root,
             "path": self.path,
@@ -251,7 +296,12 @@ class ProjectMemory:
         if build_cmd:
             parts.append(f"build: {build_cmd}")
         if data["decisions"]:
-            parts.append(f"latest: {str(data['decisions'][0].get('text', ''))[:80]}")
+            ordered = sorted(
+                data["decisions"],
+                key=lambda e: (1 if e.get("source", "manual") != "auto_stop" else 0, float(e.get("ts") or 0.0)),
+                reverse=True,
+            )
+            parts.append(f"latest: {str(ordered[0].get('text', ''))[:80]}")
         text = "Project memory: " + "; ".join(parts)
         return text[:max_chars]
 

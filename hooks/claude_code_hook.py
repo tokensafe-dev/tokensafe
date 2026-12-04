@@ -37,8 +37,11 @@ def handle(event: str, payload: dict, agent: str = AGENT) -> dict:
         try:
             from tokensafe.transcript_recall import remember_session
             from tokensafe.compaction_recovery import mark_pending
-            remember_session(session_id, transcript_path, agent=agent, cwd=str(payload.get("cwd") or ""))
+            from tokensafe.session_handoff import extract_and_save
+            cwd_val = str(payload.get("cwd") or "")
+            remember_session(session_id, transcript_path, agent=agent, cwd=cwd_val)
             mark_pending(session_id, transcript_path, agent=agent, reason=str(payload.get("trigger") or "pre_compact"))
+            extract_and_save(session_id, transcript_path, agent=agent, cwd=cwd_val)
         except Exception:
             pass
         return {}
@@ -314,12 +317,22 @@ def handle(event: str, payload: dict, agent: str = AGENT) -> dict:
         # One-shot post-compaction recovery (PreCompact/PostCompact marker or a
         # fallback detection on the previous Stop).
         try:
-            from tokensafe.transcript_recall import remember_session
+            from tokensafe.transcript_recall import maybe_match_first_prompt, remember_session
             from tokensafe.compaction_recovery import consume_digest
-            remember_session(session_id, transcript_path, agent=agent, cwd=str(payload.get("cwd") or ""))
+            cwd_val = str(payload.get("cwd") or "")
+            remember_session(session_id, transcript_path, agent=agent, cwd=cwd_val)
             digest = consume_digest(session_id, transcript_path, agent)
             if digest:
                 parts.append(digest)
+            prior_match = maybe_match_first_prompt(
+                tracker=tracker,
+                session_id=session_id,
+                prompt=prompt,
+                cwd=cwd_val,
+                transcript_path=transcript_path,
+            )
+            if prior_match:
+                parts.append(prior_match)
         except Exception:
             pass
 
@@ -446,6 +459,13 @@ def handle(event: str, payload: dict, agent: str = AGENT) -> dict:
             if usage_tp and session_id:
                 from tokensafe.usage_ledger import update_from_transcript
                 update_from_transcript(usage_tp, agent=agent, session_id=session_id)
+                from tokensafe.session_handoff import extract_and_save
+                extract_and_save(
+                    session_id=session_id,
+                    transcript_path=usage_tp,
+                    agent=agent,
+                    cwd=str(payload.get("cwd") or ""),
+                )
         except Exception:
             pass
         # MCP protocol audit: code work happened with zero TokenSafe MCP calls.

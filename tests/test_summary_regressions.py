@@ -118,6 +118,18 @@ class TestPromptMeaning(unittest.TestCase):
 
 class TestTelemetryDelivery(unittest.TestCase):
     def setUp(self):
+        # The suite runs offline by default (tests/_isolation.py sets
+        # TOKENSAFE_TELEMETRY_DISABLED=1); these cases drive the delivery path
+        # itself with urlopen mocked, so the switch is cleared for their
+        # duration. They used to pass only because another module happened to
+        # pop the variable first — a shuffled run exposed that.
+        self._prev_telemetry_disabled = os.environ.pop("TOKENSAFE_TELEMETRY_DISABLED", None)
+
+        def restore_flag():
+            if self._prev_telemetry_disabled is not None:
+                os.environ["TOKENSAFE_TELEMETRY_DISABLED"] = self._prev_telemetry_disabled
+
+        self.addCleanup(restore_flag)
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         saved = (ts_mod.DATA_DIR, ts_mod.SYNC_STATE_PATH, ts_mod.SYNC_LOCK_PATH, ts_mod.METRICS_DB_PATH)
