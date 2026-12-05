@@ -39,13 +39,15 @@ jobs:
           $prev = $tags[1].TrimStart('v')
           Write-Host "current=$version previous=$prev"
           npm install -g "tokensafe@$prev"
+          # The previous release's updater installs `tokensafe@latest`, so wait
+          # for the dist-tag, not just the version document.
           $ready = $false
           for ($i = 0; $i -lt 60; $i++) {
-            npm view "tokensafe@$version" version *> $null
-            if ($LASTEXITCODE -eq 0) { $ready = $true; break }
+            $latest = npm view tokensafe dist-tags.latest 2>$null
+            if ($latest -eq $version) { $ready = $true; break }
             Start-Sleep -Seconds 15
           }
-          if (-not $ready) { throw "npm tokensafe@$version not published after 15 minutes" }
+          if (-not $ready) { throw "npm latest did not move to $version after 15 minutes" }
           $env:TOKENSAFE_HOME = Join-Path $env:RUNNER_TEMP 'ts-home-npm'
           $env:TOKENSAFE_DATA_DIR = Join-Path $env:RUNNER_TEMP 'ts-data-npm'
           $env:TOKENSAFE_TELEMETRY_DISABLED = '1'
@@ -144,13 +146,16 @@ jobs:
           $before = & $cmd version
           Write-Host "before update: $before"
           if ($before -notmatch "v$prev") { throw "previous install is '$before', expected v$prev" }
+          # The previous .exe updater resolves the version through the API and
+          # then downloads the versioned Setup, so both must be current.
           $ready = $false
           for ($i = 0; $i -lt 60; $i++) {
+            $health = Invoke-RestMethod -Uri 'https://api.tokensafe.dev/health' -TimeoutSec 10
             $assets = gh release view "v$version" --json assets --jq '[.assets[].name]|join(",")' 2>$null
-            if ($assets -match "TokenSafe-Setup-$version.exe") { $ready = $true; break }
+            if ($health.version -eq $version -and $assets -match "TokenSafe-Setup-$version.exe") { $ready = $true; break }
             Start-Sleep -Seconds 15
           }
-          if (-not $ready) { throw "Windows installer $version not attached after 15 minutes" }
+          if (-not $ready) { throw "API/installer for $version not ready after 15 minutes" }
           $env:TOKENSAFE_HOME = Join-Path $env:RUNNER_TEMP 'ts-home-exe'
           $env:TOKENSAFE_DATA_DIR = Join-Path $env:RUNNER_TEMP 'ts-data-exe'
           $env:TOKENSAFE_TELEMETRY_DISABLED = '1'
