@@ -810,10 +810,21 @@ def main(argv: Optional[List[str]] = None):
     elif command in ("repair", "fix-wiring"):
         from tokensafe.installer import AgentInstaller
         import json as _json
+        hygiene = {}
+        if os.name == "nt":
+            from tokensafe import install_hygiene
+            canonical = install_hygiene.canonical_bin_dir()
+            if canonical:
+                hygiene["path"] = install_hygiene.prepend_user_path(canonical)
+            if "--dedupe" in args:
+                keep = "exe" if canonical else "other"
+                hygiene["dedupe"] = install_hygiene.dedupe(keep, yes="--yes" in args)
+            hygiene["installs"] = install_hygiene.find_installs()
         res = AgentInstaller.repair_all(
             restart_mcp="--restart-mcp" in args,
             include_project="--project" in args or "--all" in args,
         )
+        res["hygiene"] = hygiene
         if "--json" in args:
             print(_json.dumps(res, indent=2))
         else:
@@ -829,6 +840,20 @@ def main(argv: Optional[List[str]] = None):
                 print(f"  \033[31m✖\033[0m {path}: {err}")
             if res.get("restarted_mcp"):
                 print(f"  \033[32m✔\033[0m stopped {res['restarted_mcp']} stale MCP server(s)")
+            path_result = hygiene.get("path") or {}
+            if path_result.get("changed"):
+                print("  \033[32m✔\033[0m PATH: the running install was moved to the front (new terminals only)")
+            installs = hygiene.get("installs") or []
+            if installs:
+                print("  \033[2mDetected launchers:\033[0m")
+                for item in installs:
+                    print(f"    {item['version'] or '?':<8} {item['channel']:<6} {item['path']}")
+            if hygiene.get("dedupe"):
+                dedupe = hygiene["dedupe"]
+                for item in dedupe.get("removed", []):
+                    print(f"  \033[32m✔\033[0m removed {item['channel']} copy: {item['path']}")
+                for item in dedupe.get("skipped", []):
+                    print(f"  \033[33m–\033[0m kept (pass --yes to remove): {item['channel']} {item['path']}")
             if res.get("failures"):
                 print("\n\033[33m⚠ Repair finished with failures — fix them and rerun `tokensafe repair`.\033[0m\n")
             else:

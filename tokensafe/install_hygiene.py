@@ -1,0 +1,277 @@
+"""Windows install hygiene: find every `tokensafe` on PATH, keep one canonical.
+
+The .exe installer appends its ``bin`` directory to the per-user PATH. An older
+npm or pip copy earlier in PATH then keeps winning, so ``tokensafe version``
+still answers the old engine. This module detects those copies, moves the
+canonical ``bin`` to the front of the user PATH (removing exact duplicates,
+never other tools' directories) and can uninstall the redundant npm/pip/git
+copies when the caller explicitly asks for it.
+"""
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from typing import Any, Dict, List, Optional
+
+_NAMES = ("tokensafe.cmd", "tokensafe.exe", "tokensafe.bat", "tokensafe")
+
+
+def _norm(path: str) -> str:
+    try:
+        return os.path.normcase(os.path.abspath(os.path.expandvars(path)))
+    except (OSError, ValueError):
+        return os.path.normcase(path)
+
+
+def _known_dirs() -> List[str]:
+    if os.name != "nt":
+        return []
+    dirs = []
+    local = os.environ.get("LOCALAPPDATA") or ""
+    roaming = os.environ.get("APPDATA") or ""
+    profile = os.path.expanduser("~")
+    if local:
+        dirs.append(os.path.join(local, "Programs", "TokenSafe", "bin"))
+    if roaming:
+        dirs.append(os.path.join(roaming, "npm"))
+    dirs.append(os.path.join(profile, ".local", "bin"))
+    return dirs
+
+
+def _path_dirs() -> List[str]:
+    seen, dirs = set(), []
+    for raw in (os.environ.get("PATH") or "").split(os.pathsep):
+        if not raw.strip():
+            continue
+        key = _norm(raw)
+        if key in seen:
+            continue
+        seen.add(key)
+        dirs.append(raw)
+    return dirs
+
+
+def _probe_version(path: str) -> str:
+    try:
+        if path.lower().endswith((".cmd", ".bat")):
+            cmd = [os.environ.get("COMSPEC") or "cmd.exe", "/c", path, "version"]
+        else:
+            cmd = [path, "version"]
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
+        match = re.search(r"(\d+\.\d+\.\d+)", (result.stdout or "") + (result.stderr or ""))
+        return match.group(1) if match else ""
+    except Exception:
+        return ""
+
+
+def _channel(path: str) -> str:
+    lowered = path.replace("\\", "/").lower()
+    if "/programs/tokensafe/bin/" in lowered:
+        return "exe"
+    if "/appdata/roaming/npm/" in lowered or "/node_modules/tokensafe/" in lowered:
+        return "npm"
+    if "/scripts/tokensafe.exe" in lowered:
+        return "pip"
+    if "/.local/bin/" in lowered:
+        return "git"
+    return "other"
+
+
+def find_installs() -> List[Dict[str, Any]]:
+    """Every tokensafe launcher visible on PATH plus known install dirs."""
+    found: List[Dict[str, Any]] = []
+    seen = set()
+    dirs = _path_dirs() + [d for d in _known_dirs() if d]
+    for dir_path in dirs:
+        for name in _NAMES:
+            candidate = os.path.join(dir_path, name)
+            if not os.path.isfile(candidate):
+                continue
+            key = _norm(candidate)
+            if key in seen:
+                continue
+            seen.add(key)
+            found.append({
+                "path": candidate,
+                "channel": _channel(candidate),
+                "version": _probe_version(candidate),
+            })
+    return found
+
+
+def canonical_bin_dir() -> str:
+    """``{app}\\bin`` when running from the Inno tree, else an empty string."""
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if os.name != "nt":
+        return ""
+    if not os.path.isfile(os.path.join(root, "installer", "bootstrap.ps1")):
+        return ""
+    bin_dir = os.path.join(root, "bin")
+    return bin_dir if os.path.isdir(bin_dir) else ""
+
+
+def _broadcast_environment_change() -> None:
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        hwnd_broadcast = 0xFFFF
+        wm_settingchange = 0x001A
+        smto_abortifhung = 0x0002
+        result = wintypes.DWORD()
+        ctypes.windll.user32.SendMessageTimeoutW(
+            hwnd_broadcast, wm_settingchange, 0, "Environment",
+            smto_abortifhung, 5000, ctypes.byref(result),
+        )
+    except Exception:
+        pass
+
+
+def _read_user_path() -> Optional[str]:
+    try:
+        import winreg
+
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Environment") as key:
+            value, _kind = winreg.QueryValueEx(key, "Path")
+            return str(value)
+    except OSError:
+        return None
+
+
+def _write_user_path(value: str) -> bool:
+    try:
+        import winreg
+
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Environment", 0, winreg.KEY_SET_VALUE) as key:
+            winreg.SetValueEx(key, "Path", 0, winreg.REG_EXPAND_SZ, value)
+        _broadcast_environment_change()
+        return True
+    except OSError:
+        return False
+
+
+def _backup_path(value: str) -> None:
+    try:
+        from tokensafe.paths import resolve_data_dir
+
+        data_dir = resolve_data_dir()
+        os.makedirs(data_dir, exist_ok=True)
+        path = os.path.join(data_dir, "windows_path_backup.json")
+        history = []
+        if os.path.isfile(path):
+            try:
+                with open(path, "r", encoding="utf-8") as handle:
+                    history = json.load(handle)
+            except (OSError, ValueError):
+                history = []
+        history.append({"at": int(time.time()), "path": value})
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(history[-10:], handle, indent=2)
+    except OSError:
+        pass
+
+
+def merge_path(current: str, bin_dir: str) -> str:
+    """Returns ``bin_dir`` first, then the existing entries minus exact copies."""
+    wanted = _norm(bin_dir)
+    kept = []
+    for part in (current or "").split(";"):
+        if not part.strip():
+            continue
+        if _norm(part) == wanted:
+            continue
+        kept.append(part)
+    return ";".join([bin_dir] + kept)
+
+
+def prepend_user_path(bin_dir: str) -> Dict[str, Any]:
+    """Puts ``bin_dir`` first in HKCU\\Environment\\Path, deduping exact copies."""
+    result: Dict[str, Any] = {"changed": False, "bin_dir": bin_dir, "error": ""}
+    if os.name != "nt" or not bin_dir:
+        return result
+    current = _read_user_path()
+    if current is None:
+        result["error"] = "HKCU Environment Path is unreadable"
+        return result
+    new_value = merge_path(current, bin_dir)
+    result["previous"] = current
+    result["value"] = new_value
+    if new_value == current:
+        return result
+    _backup_path(current)
+    result["changed"] = _write_user_path(new_value)
+    return result
+
+
+def _remove_git_shim() -> Optional[str]:
+    profile = os.path.expanduser("~")
+    for name in ("tokensafe", "tokensafe.cmd"):
+        shim = os.path.join(profile, ".local", "bin", name)
+        if not os.path.isfile(shim):
+            continue
+        try:
+            with open(shim, "r", encoding="utf-8", errors="replace") as handle:
+                text = handle.read()
+        except OSError:
+            continue
+        if ".tokensafe" in text.replace("\\", "/"):
+            try:
+                os.unlink(shim)
+                return shim
+            except OSError:
+                continue
+    return None
+
+
+def dedupe(keep_channel: str, yes: bool = False) -> Dict[str, Any]:
+    """Uninstalls redundant npm/pip/git copies; never touches the .exe install."""
+    report: Dict[str, Any] = {"removed": [], "kept": [], "skipped": []}
+    installs = find_installs()
+    for item in installs:
+        channel = item["channel"]
+        if channel == keep_channel or channel == "exe":
+            report["kept"].append(item)
+            continue
+        if not yes:
+            report["skipped"].append(item)
+            continue
+        if channel == "npm":
+            npm = shutil.which("npm") or shutil.which("npm.cmd")
+            if not npm:
+                report["skipped"].append(item)
+                continue
+            try:
+                result = subprocess.run(
+                    [npm, "uninstall", "-g", "tokensafe"],
+                    capture_output=True, text=True, timeout=120,
+                )
+                (report["removed"] if result.returncode == 0 else report["skipped"]).append(item)
+            except Exception:
+                report["skipped"].append(item)
+        elif channel == "pip":
+            if _running_from_pip():
+                report["skipped"].append(item)
+                continue
+            try:
+                result = subprocess.run(
+                    [sys.executable, "-m", "pip", "uninstall", "-y", "tokensafe"],
+                    capture_output=True, text=True, timeout=120,
+                )
+                (report["removed"] if result.returncode == 0 else report["skipped"]).append(item)
+            except Exception:
+                report["skipped"].append(item)
+        elif channel == "git":
+            removed = _remove_git_shim()
+            (report["removed"] if removed else report["skipped"]).append(item)
+        else:
+            report["skipped"].append(item)
+    return report
+
+
+def _running_from_pip() -> bool:
+    module = os.path.abspath(__file__)
+    return "site-packages" in module.lower() or "dist-packages" in module.lower()

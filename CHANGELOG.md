@@ -1,5 +1,22 @@
 # Changelog
 
+## 5.9.2
+
+### Fixed
+
+- **Windows: one active `tokensafe`.** `repair` now enumerates every
+  launcher on PATH and in the known .exe/npm/pip/Git-Bash directories, reports
+  each version/channel, and moves the running .exe `bin` to the **front** of
+  `HKCU\Environment\Path` (exact duplicates removed, old value backed up to
+  `~/.tokensafe/data/windows_path_backup.json`). New terminals then resolve
+  the upgraded engine instead of an older npm/pip copy.
+- `tokensafe repair --dedupe [--yes]` uninstalls redundant npm/pip copies and
+  removes a stale Git-Bash shim; the .exe installation is never removed
+  automatically. `doctor` reports `DUPLICATE_TOKENSAFE_INSTALLS`.
+- `.exe` Provision runs `repair --windows-path`; the Finish page runs
+  `setup --all` followed by `repair --restart-mcp`, so an upgrade leaves one
+  current install and no stale MCP process.
+
 ## 5.9.1
 
 ### Fixed

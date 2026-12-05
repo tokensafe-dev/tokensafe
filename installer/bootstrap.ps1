@@ -256,6 +256,9 @@ try {
         $ErrorActionPreference = 'Continue'
         try {
             & $Script:Python (Join-Path $AppDir 'bin\tokensafe') install --self-heal
+            # An older npm/pip launcher earlier in PATH keeps winning after an
+            # upgrade; move this install's bin to the front of the user PATH.
+            & $Script:Python (Join-Path $AppDir 'bin\tokensafe') repair --windows-path
         } finally {
             $ErrorActionPreference = $previous
         }
