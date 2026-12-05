@@ -1,5 +1,16 @@
 # Changelog
 
+## 5.9.6
+
+### Fixed
+
+- **Windows redirected stdout no longer aborts `tokensafe update`.** A pipe,
+  log redirect or CI shell uses the ANSI code page (cp1252); printing the
+  update banner's box glyphs raised `UnicodeEncodeError` before the upgrade
+  started, leaving the old version installed. The CLI now reconfigures stdout/
+  stderr with `errors="replace"`; the npm/pip update paths work with
+  redirected output. Found by the new Windows install/update E2E job.
+
 ## 5.9.5
 
 ### Added
