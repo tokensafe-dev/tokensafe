@@ -861,7 +861,7 @@ def main(argv: Optional[List[str]] = None):
 
     elif command in ("update", "upgrade"):
         from tokensafe.installer import AgentInstaller
-        AgentInstaller.self_update()
+        AgentInstaller.self_update(yes="--yes" in args or "--force" in args)
 
     elif command in ("check-update", "check_update"):
         from tokensafe.version_checker import CURRENT_VERSION, VersionChecker
