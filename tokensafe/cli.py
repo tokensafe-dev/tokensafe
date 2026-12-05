@@ -2638,6 +2638,8 @@ def main(argv: Optional[List[str]] = None):
             res = TelemetrySync.sync(force=False, timeout=timeout, batch_size=batch_size, verbose=True)
         if res.get("success"):
             print(f"  \033[32m✔ {res.get('message', 'Synchronized successfully.')}\033[0m")
+            if "records_saved" in res:
+                print(f"  New rows accepted:     {res.get('records_saved', 0):,} (duplicates: {res.get('duplicates', 0):,})")
             status_after = TelemetrySync.get_sync_status()
             print(f"  Total synced events:   {status_after['total_synced_events']:,}\n")
         else:

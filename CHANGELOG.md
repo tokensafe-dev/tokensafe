@@ -1,5 +1,15 @@
 # Changelog
 
+## 5.9.14
+
+### Fixed
+
+- **`tokensafe sync` reports inserted rows, not just acknowledgements.** The
+  server's positional `processed` counted re-sent (already stored) events as
+  "sent", so a client could drain its queue while the dashboard stayed flat.
+  Sync now sums `records_saved`/`duplicates` and prints
+  `New rows accepted: N (duplicates: M)`.
+
 ## 5.9.13
 
 ### Fixed

@@ -340,6 +340,11 @@ class TelemetrySync:
             machine_fp = "" if os.environ.get("TOKENSAFE_TELEMETRY_DISABLED") in ("1", "true", "yes") else LicenseManager.get_machine_fingerprint()
 
             total_sent = 0
+            # Rows the server actually inserted (vs positional acks). A sync that
+            # re-sends already-stored events reports many "sent" and zero new
+            # rows; the dashboard does not move for those.
+            total_new_rows = 0
+            total_duplicates = 0
             cumulative_synced = state.get("total_synced_events", 0)
             rollup_synced = bool(state.get("lifetime_rollup_synced", False))
             has_rollup_watermark = "last_synced_rollup_tokens" in state
@@ -562,16 +567,22 @@ class TelemetrySync:
                         with urllib.request.urlopen(req, timeout=timeout, context=shared_ssl_context()) as resp:
                             if resp.status == 200:
                                 processed_n = len(chunk)
+                                new_n = 0
+                                dup_n = 0
                                 try:
                                     resp_body = json.loads(resp.read().decode("utf-8") or "{}")
                                     if "processed" in resp_body and resp_body["processed"] is not None:
                                         processed_n = max(0, min(len(chunk), int(resp_body["processed"])))
+                                    new_n = max(0, int(resp_body.get("records_saved") or 0))
+                                    dup_n = max(0, int(resp_body.get("duplicates") or 0))
                                     srv_measured = int(resp_body.get("server_monthly_measured_saved") or 0)
                                     if srv_measured > 0:
                                         from tokensafe.metrics import MetricsTracker
                                         MetricsTracker(db_path=db_path).record_server_quota_floor(srv_measured)
                                 except Exception:
                                     pass
+                                total_new_rows += new_n
+                                total_duplicates += dup_n
                                 acked_count = processed_n if chunk else 0
                                 total_sent += acked_count
                                 committed_items = batch_items[:processed_n] if chunk else batch_items
@@ -638,6 +649,8 @@ class TelemetrySync:
             return {
                 "success": True,
                 "synced_events": total_sent,
+                "records_saved": total_new_rows,
+                "duplicates": total_duplicates,
                 "total_synced": cumulative_synced,
                 "message": f"Successfully synchronized {total_sent:,} events to TokenSafe Cloud."
             }

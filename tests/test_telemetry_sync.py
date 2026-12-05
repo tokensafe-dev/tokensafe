@@ -72,6 +72,9 @@ class TestTelemetrySync(unittest.TestCase):
         )
         self.assertTrue(res["success"])
         self.assertEqual(res["synced_events"], 2)
+        # Positional acks are not rows: the panel only moves for inserted rows.
+        self.assertEqual(res["records_saved"], 2)
+        self.assertEqual(res["duplicates"], 0)
         st = TelemetrySync.get_state()
         self.assertEqual(st["last_synced_event_id"], 2)
         self.assertGreater(st["last_synced_at"], 0)
