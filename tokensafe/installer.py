@@ -158,7 +158,7 @@ AGENTS_REGISTRY = {
         "detect_path": os.path.join(HOME, ".copilot")
     },
     "zcode": {
-        "name": "Z.ai Code",
+        "name": "ZCode (Z.ai Code)",
         "type": "zcode_json",
         "config_path": os.path.join(HOME, ".zcode", "cli", "config.json"),
         "skills_path": os.path.join(HOME, ".zcode", "skills", "token-optimizer"),
@@ -483,6 +483,10 @@ class AgentInstaller:
                 os.path.exists(os.path.join(HOME, "Applications", "ZCode.app")),
                 os.path.exists(os.path.join(HOME, ".zcode", "v2")),
                 os.path.exists(os.path.join(HOME, ".zcode", "workspace")),
+                # A Windows install may only have the CLI config, without v2/.
+                os.path.exists(os.path.join(HOME, ".zcode", "cli", "config.json")),
+                os.path.isdir(os.path.join(HOME, ".zcode", "cli")),
+                os.path.exists(_app_data_dir("ZCode")),
                 shutil.which("zcode") is not None,
             ))
         if key == "kimi":
