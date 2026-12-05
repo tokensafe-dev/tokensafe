@@ -158,6 +158,17 @@ class WindowsPluginTest(unittest.TestCase):
         self.assertTrue(os.path.isfile(os.path.join(target, "mcp_config.json")))
         self.assertFalse(os.path.exists(os.path.join(target, "docs")))
 
+    def test_payload_can_exclude_antigravity_mcp_config(self):
+        with open(os.path.join(self.repo, "kimi.plugin.json"), "w", encoding="utf-8") as handle:
+            json.dump({"mcpServers": {"tokensafe": {"command": "python3", "args": ["x"]}}}, handle)
+        target = os.path.join(self.tmp, "plugin-no-mcp")
+        ok = installer.AgentInstaller._copy_plugin_payload(
+            self.repo, target, include_mcp_config=False,
+        )
+        self.assertTrue(ok)
+        self.assertFalse(os.path.exists(os.path.join(target, "mcp_config.json")))
+        self.assertTrue(os.path.exists(os.path.join(target, "kimi.plugin.json")))
+
     def test_antigravity_hooks_do_not_write_cursor_config(self):
         entry = {
             "name": "Google Antigravity",

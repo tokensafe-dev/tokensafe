@@ -254,9 +254,13 @@ class InstallerHostMatrixTest(unittest.TestCase):
             ok, _ = installer.AgentInstaller.install_mcp_config("zcode")
         self.assertTrue(ok)
         self.assertFalse(os.path.islink(plugin_path), "Windows ZCode plugin must copy instead of symlinking")
-        with open(os.path.join(plugin_path, "mcp_config.json"), "r", encoding="utf-8") as f:
-            mcp_data = json.load(f)
-        self.assertEqual(mcp_data["mcpServers"]["tokensafe"]["command"], installer.PYTHON_BIN)
+        # mcp_config.json is Antigravity's manifest; a ZCode plugin copy that
+        # includes it registers a second server (tokensafe_tokensafe) and MCP
+        # flaps between the two. Only the user-level entry may remain.
+        self.assertFalse(os.path.exists(os.path.join(plugin_path, "mcp_config.json")))
+        with open(os.path.join(zcode_dir, "cli", "config.json"), "r", encoding="utf-8") as f:
+            zcode_cfg = json.load(f)
+        self.assertEqual(zcode_cfg["mcp"]["servers"]["tokensafe"]["command"], installer.PYTHON_BIN)
         with open(os.path.join(plugin_path, "hooks.json"), "r", encoding="utf-8") as f:
             hooks_data = json.load(f)
         hook_cmd = hooks_data["token-optimizer"]["SessionStart"][0]["command"]
