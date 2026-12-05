@@ -158,13 +158,17 @@ jobs:
           $before = & $cmd version
           Write-Host "before update: $before"
           if ($before -notmatch "v$prev") { throw "previous install is '$before', expected v$prev" }
-          # The previous .exe updater resolves the version through the API and
-          # then downloads the versioned Setup, so both must be current.
+          # The previous .exe updater resolves the version through
+          # /api/version/check, then downloads the versioned Setup. /health can
+          # answer from a NEW instance while a rolling deploy still routes the
+          # check to an old one (5.9.12 E2E: health said 5.9.12, the check said
+          # 5.9.11, and the updater answered "already current"). Wait for the
+          # same endpoint the updater reads.
           $ready = $false
           for ($i = 0; $i -lt 60; $i++) {
-            $health = Invoke-RestMethod -Uri 'https://api.tokensafe.dev/health' -TimeoutSec 10
+            $check = Invoke-RestMethod -Uri "https://api.tokensafe.dev/api/version/check?client_version=$prev&platform=windows-amd64" -TimeoutSec 10
             $assets = gh release view "v$version" --json assets --jq '[.assets[].name]|join(",")' 2>$null
-            if ($health.version -eq $version -and $assets -match "TokenSafe-Setup-$version.exe") { $ready = $true; break }
+            if ($check.latest_version -eq $version -and $assets -match "TokenSafe-Setup-$version.exe") { $ready = $true; break }
             Start-Sleep -Seconds 15
           }
           if (-not $ready) { throw "API/installer for $version not ready after 15 minutes" }
