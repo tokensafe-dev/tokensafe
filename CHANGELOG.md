@@ -1,5 +1,21 @@
 # Changelog
 
+## 5.9.11
+
+### Fixed
+
+- **pip self-update could silently no-op right after a release.** pip caches
+  PyPI's simple index for ~10 minutes, so `pip install --upgrade tokensafe`
+  answered "already satisfied" from the stale page and the engine stayed on
+  the previous version (caught by Windows E2E: `tokensafe update --yes` left
+  v5.9.9 right after 5.9.10 was published). The updater now passes
+  `--no-cache-dir`, reads the version that actually landed, and warns instead
+  of claiming success when the index has not caught up yet.
+- **`tokensafe sync` looked hung on a large backlog.** It printed nothing
+  until every batch had been sent, so `--force` with a 1,300-event queue sat
+  silent for minutes (a client "opened the .bat and nothing happened"). The
+  CLI now prints the batch size and a progress line per acknowledged batch.
+
 ## 5.9.10
 
 ### Fixed

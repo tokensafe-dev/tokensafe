@@ -4096,10 +4096,31 @@ WantedBy=default.target
             try:
                 res = subprocess.run([*pip_base, "list"], capture_output=True, text=True, timeout=15)
                 if "tokensafe" in (res.stdout or ""):
-                    print(f"  {CYAN}→{RESET} Updating Python package ({' '.join(pip_base)} install --upgrade tokensafe)...")
-                    up_res = subprocess.run([*pip_base, "install", "--upgrade", "tokensafe"], capture_output=True, text=True, timeout=120)
+                    # pip caches PyPI's simple index for ~10 minutes: right after
+                    # a release `--upgrade` can answer "already satisfied" from the
+                    # stale page and silently keep the old version. Bypass the cache
+                    # and report the version that actually landed on disk.
+                    print(f"  {CYAN}→{RESET} Updating Python package ({' '.join(pip_base)} install --upgrade --no-cache-dir tokensafe)...")
+                    up_res = subprocess.run(
+                        [*pip_base, "install", "--upgrade", "--no-cache-dir", "tokensafe"],
+                        capture_output=True, text=True, timeout=180,
+                    )
                     if up_res.returncode == 0:
-                        print(f"  {GREEN}✔{RESET} Python package upgraded successfully.")
+                        installed = ""
+                        try:
+                            from importlib.metadata import version as _dist_version
+                            installed = _dist_version("tokensafe")
+                        except Exception:
+                            installed = ""
+                        from tokensafe.version_checker import CURRENT_VERSION as _running_version
+                        if installed and installed == _running_version:
+                            print(
+                                f"  {YELLOW}⚠{RESET} pip kept tokensafe {installed}: the PyPI index "
+                                "has no newer release yet — retry in a few minutes."
+                            )
+                        else:
+                            print(f"  {GREEN}✔{RESET} Python package upgraded successfully"
+                                  + (f" (v{installed})." if installed else "."))
                         upgraded_pip = True
                     else:
                         detail = (up_res.stderr or up_res.stdout or "").strip()[:200]

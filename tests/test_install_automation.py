@@ -74,5 +74,29 @@ class BareCliTest(unittest.TestCase):
         update.assert_called_once_with(yes=False, restart_mcp=False)
 
 
+class PipSelfUpdateTest(unittest.TestCase):
+    def test_pip_upgrade_bypasses_the_index_cache(self):
+        from unittest.mock import MagicMock
+        from tokensafe import installer
+
+        calls = []
+
+        def fake_run(cmd, *args, **kwargs):
+            calls.append(list(cmd))
+            if list(cmd)[-1] == "list":
+                return MagicMock(returncode=0, stdout="tokensafe 5.9.10", stderr="")
+            return MagicMock(returncode=0, stdout="", stderr="")
+
+        with patch.object(installer.AgentInstaller, "_find_npm", return_value=None), \
+             patch("tokensafe.installer.shutil.which", return_value=None), \
+             patch.object(installer.AgentInstaller, "detect_available_agents", return_value={}), \
+             patch.object(installer.AgentInstaller, "restart_mcp_daemons", return_value=0), \
+             patch("tokensafe.installer.subprocess.run", side_effect=fake_run):
+            installer.AgentInstaller.self_update()
+        installs = [cmd for cmd in calls if "install" in cmd]
+        self.assertTrue(installs, "pip upgrade was never attempted")
+        self.assertIn("--no-cache-dir", installs[0])
+
+
 if __name__ == "__main__":
     unittest.main()
