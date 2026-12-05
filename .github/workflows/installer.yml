@@ -84,13 +84,20 @@ jobs:
 
       - name: Reconcile wiring on the .exe upgrade path
         shell: pwsh
-        # Provision now runs `install --self-heal`; on a fresh home it must
-        # record the version and exit 0 without touching any host config.
+        # Provision now runs `install --all-detected` and `repair --windows-path`;
+        # on a fresh home and from a checkout it must not touch HKCU PATH (the
+        # 5.9.2 bug: the build directory was prepended and the uninstall
+        # assertion failed, so the release shipped without TokenSafe-Setup.exe).
         run: |
           $ErrorActionPreference = 'Stop'
           $tsHome = Join-Path $env:RUNNER_TEMP 'ts-home-repair'
+          $userPathBefore = [Environment]::GetEnvironmentVariable('Path', 'User')
           & (Join-Path $PWD 'installer\bootstrap.ps1') -AppDir $PWD.Path -Mode Provision -TokenSafeHome $tsHome
           if ($LASTEXITCODE -ne 0) { throw "bootstrap Provision/self-heal exited with $LASTEXITCODE" }
+          $userPathAfter = [Environment]::GetEnvironmentVariable('Path', 'User')
+          if ($userPathBefore -ne $userPathAfter) {
+            throw "bootstrap from a checkout changed HKCU PATH: '$userPathBefore' -> '$userPathAfter'"
+          }
           $marker = Join-Path $tsHome 'agents_synced_version'
           if (-not (Test-Path $marker)) { throw 'self-heal did not record the engine version' }
 

@@ -66,7 +66,10 @@ jobs:
           pip install -r requirements.txt
       - name: Shuffled module order
         run: |
-          python3 scripts/test_hygiene.py --runs 1 --shuffle --seed 20261204
+          # test_mcp_robustness orchestrates real threads/IO and is timing-flaky
+          # under CI load; it still runs in the serial and Windows suites.
+          python3 scripts/test_hygiene.py --runs 1 --shuffle --seed 20261204 \
+            --exclude tests.test_mcp_robustness
 
   # The engine is installed on Windows too. The full suite still carries POSIX
   # assumptions (file modes, shell fixtures, unlink-while-open); this job runs the

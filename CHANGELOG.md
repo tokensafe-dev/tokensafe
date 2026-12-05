@@ -1,5 +1,24 @@
 # Changelog
 
+## 5.9.5
+
+### Added
+
+- **Release guard before packaging.** `release.py` now aborts if the working
+  tree contains changes the release does not own. `build_packages()` packages
+  the working tree, so an edit made while Phase 1 ran could ship in the
+  artifacts but not in the tag (5.9.2 built with uncommitted updater code).
+- **Release verification covers the Windows installer and the site card.**
+  Phase 9 reports a missing `TokenSafe-Setup-<ver>.exe` or a stale
+  `tokensafe.dev/.well-known/mcp/server-card.json` as pending instead of
+  declaring the release done.
+- **Windows CI regression check**: the installer workflow records HKCU PATH
+  before and after running the bootstrapper from a checkout and fails if it
+  changed (the bug that made 5.9.2 ship without an .exe).
+- **`test_hygiene.py --exclude`** and the CI shuffle excludes
+  `tests.test_mcp_robustness`: its real-thread timing tests are flaky under
+  runner load; the module still runs in the serial and Windows suites.
+
 ## 5.9.4
 
 ### Changed
