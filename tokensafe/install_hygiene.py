@@ -104,12 +104,29 @@ def find_installs() -> List[Dict[str, Any]]:
     return found
 
 
-def canonical_bin_dir() -> str:
-    """``{app}\\bin`` when running from the Inno tree, else an empty string."""
-    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+def _exe_root() -> str:
+    """The installed {app} directory, or an empty string for a checkout."""
     if os.name != "nt":
         return ""
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     if not os.path.isfile(os.path.join(root, "installer", "bootstrap.ps1")):
+        return ""
+    norm = os.path.normcase(os.path.abspath(root))
+    local = os.environ.get("LOCALAPPDATA") or ""
+    if local:
+        expected = os.path.normcase(os.path.abspath(os.path.join(local, "Programs", "TokenSafe")))
+        if norm == expected or norm.startswith(expected + os.sep):
+            return root
+    # A real install carries the Inno uninstaller; a checkout does not.
+    if os.path.isfile(os.path.join(root, "unins000.exe")):
+        return root
+    return ""
+
+
+def canonical_bin_dir() -> str:
+    """``{app}\\bin`` when running from an installed Inno tree, else ""."""
+    root = _exe_root()
+    if not root:
         return ""
     bin_dir = os.path.join(root, "bin")
     return bin_dir if os.path.isdir(bin_dir) else ""

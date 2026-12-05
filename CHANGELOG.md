@@ -1,5 +1,17 @@
 # Changelog
 
+## 5.9.3
+
+### Fixed
+
+- **Windows install hygiene no longer treats a checkout as an .exe install.**
+  `repair --windows-path` now requires the tree to live under
+  `%LOCALAPPDATA%\Programs\TokenSafe` (or carry `unins000.exe`). The 5.9.2
+  CI smoke test ran the bootstrapper from `D:\a\tokensafe\tokensafe`, so it
+  prepended that build directory to the runner PATH and the post-uninstall
+  assertion failed; the release consequently shipped without a
+  `TokenSafe-Setup.exe`. Checkouts and npm/pip trees never touch PATH now.
+
 ## 5.9.2
 
 ### Fixed
