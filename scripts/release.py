@@ -28,6 +28,42 @@ from typing import Tuple, List, Optional, Dict
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
+# Files the bumper owns. Anything else dirty before packaging is a
+# concurrent edit and must never be shipped in this release's artifacts.
+VERSION_FILES = [
+    "package.json", "pyproject.toml", "plugin.json",
+    ".codex-plugin/plugin.json", "kimi.plugin.json",
+    ".claude-plugin/plugin.json", ".claude-plugin/marketplace.json",
+    "tokensafe/version_checker.py", "tokensafe/mcp_server.py",
+    "tokensafe/telemetry_sync.py", "server.json",
+    "tokensafe/cloud/config.py", "tokensafe/cloud/services.py",
+    "tokensafe/cloud/stripe.py", "tests/test_cloud_backend.py",
+]
+
+
+def _unexpected_dirty(status_text: str, allowed: List[str]) -> List[str]:
+    """Dirty paths the release does not own (build/data outputs excepted)."""
+    allowed_set = {os.path.normpath(path) for path in allowed}
+    unexpected: List[str] = []
+    for line in (status_text or "").splitlines():
+        if not line.strip():
+            continue
+        path = line[3:].strip()
+        if " -> " in path:
+            path = path.split(" -> ", 1)[1]
+        normalized = os.path.normpath(path)
+        if line.startswith("??") and (
+            normalized.startswith("data")
+            or normalized.startswith("dist")
+            or normalized.startswith("build")
+            or normalized.startswith("tokensafe.egg-info")
+        ):
+            continue
+        if normalized in allowed_set or normalized.startswith("tokensafe.egg-info"):
+            continue
+        unexpected.append(line)
+    return unexpected
+
 
 def get_current_version() -> str:
     """Reads canonical version from package.json."""
@@ -620,6 +656,29 @@ def registry_version_published(version: str) -> bool:
         return False
 
 
+def windows_installer_published(version: str) -> bool:
+    code, out = _sh(["gh", "release", "view", f"v{version}", "--json", "assets"], timeout=30)
+    if code != 0:
+        return False
+    try:
+        assets = json.loads(out).get("assets", [])
+    except Exception:
+        return False
+    return any(a.get("name") == f"TokenSafe-Setup-{version}.exe" for a in assets)
+
+
+def site_server_card_version() -> str:
+    path = os.path.join(
+        os.path.dirname(PROJECT_ROOT), "tokensafe-site", "public",
+        ".well-known", "mcp", "server-card.json",
+    )
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            return str(json.load(handle).get("version") or "")
+    except Exception:
+        return ""
+
+
 def mcp_registry_login() -> Tuple[bool, str]:
     """Re-authenticates with the MCP Registry via the DNS method.
     The Ed25519 private key never leaves this process unprinted."""
@@ -766,6 +825,20 @@ def run_release(target: str, otp: Optional[str] = None, no_bump: bool = False, s
         sys.exit(1)
     print(f"  ✔ tests green, v{next_v} consistent across all files\n")
 
+    # Phase 1b: only version-owned files may be dirty. build_packages()
+    # packages the WORKING TREE, so an edit made while Phase 1 ran would ship
+    # in the artifacts but not in the tag (observed 2026-12-05: 5.9.2 built
+    # with uncommitted updater code and shipped without its .exe).
+    dirty = subprocess.run(["git", "status", "--porcelain"], cwd=PROJECT_ROOT,
+                           capture_output=True, text=True).stdout
+    unexpected = _unexpected_dirty(dirty, VERSION_FILES)
+    if unexpected:
+        print("❌ Working tree has changes the release does not own; refusing to package them:")
+        for line in unexpected[:10]:
+            print(f"   {line}")
+        print("   Commit or stash them, then re-run.")
+        sys.exit(1)
+
     # Phase 2: build -------------------------------------------------------
     print("── Phase 2: build packages")
     if not build_packages():
@@ -779,17 +852,8 @@ def run_release(target: str, otp: Optional[str] = None, no_bump: bool = False, s
         # Stage only the files the bumper owns. A bare `git add -A`/`-u` sweeps
         # a concurrent session's untracked or in-flight edits into the release
         # commit (observed 2026-12-01: `.claude-flow/` and two unrelated modules).
-        version_files = [
-            "package.json", "pyproject.toml", "plugin.json",
-            ".codex-plugin/plugin.json", "kimi.plugin.json",
-            ".claude-plugin/plugin.json", ".claude-plugin/marketplace.json",
-            "tokensafe/version_checker.py", "tokensafe/mcp_server.py",
-            "tokensafe/telemetry_sync.py", "server.json",
-            "tokensafe/cloud/config.py", "tokensafe/cloud/services.py",
-            "tokensafe/cloud/stripe.py", "tests/test_cloud_backend.py",
-        ]
         staged_paths = [
-            path for path in version_files
+            path for path in VERSION_FILES
             if os.path.exists(os.path.join(PROJECT_ROOT, path))
         ]
         subprocess.run(["git", "add", "--", *staged_paths], cwd=PROJECT_ROOT, check=True)
@@ -979,6 +1043,15 @@ def run_release(target: str, otp: Optional[str] = None, no_bump: bool = False, s
     print(f"  {'✔' if pypi_version_published(next_v) else '⚠'} PyPI {next_v}")
     print(f"  {'✔' if npm_version_published(next_v) else '⚠'} npm {next_v}")
     print(f"  {'✔' if registry_version_published(next_v) else '⚠'} MCP Registry {next_v} active")
+    installer_ok = windows_installer_published(next_v)
+    print(f"  {'✔' if installer_ok else '⚠'} Windows installer {next_v}")
+    if not installer_ok:
+        pending.append(f"Windows installer {next_v} missing from the GitHub release")
+    site_version = site_server_card_version()
+    if site_version:
+        print(f"  {'✔' if site_version == next_v else '⚠'} site server card {site_version}")
+        if site_version != next_v:
+            pending.append(f"site server card is {site_version} (expected {next_v}); commit + bun run deploy")
 
     def _watch_ci(repo_slug: str, sha: str, workflow: str) -> Tuple[bool, str]:
         concl_res = "pending"

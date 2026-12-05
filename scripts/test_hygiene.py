@@ -71,9 +71,14 @@ def main():
     parser.add_argument("--shuffle", action="store_true", help="shuffle module order per run")
     parser.add_argument("--seed", type=int, default=None)
     parser.add_argument("--fail-fast", action="store_true")
+    parser.add_argument("--exclude", action="append", default=[],
+                        help="module to skip from the shuffled run (repeatable)")
     args = parser.parse_args()
 
     groups = _grouped_by_module()
+    if args.exclude:
+        excluded = set(args.exclude)
+        groups = [(name, tests) for name, tests in groups if name not in excluded]
     total = sum(len(tests) for _m, tests in groups)
     print(f"modules: {len(groups)} · tests: {total} · runs: {args.runs}"
           f"{' · shuffled' if args.shuffle else ''}")
