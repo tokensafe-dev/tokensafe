@@ -2596,10 +2596,26 @@ def main(argv: Optional[List[str]] = None):
         from tokensafe.telemetry_sync import TelemetrySync
         print("\n\033[1m\033[36m⚡ SYNCHRONIZING TOKEN METRICS WITH DASHBOARD ⚡\033[0m\n")
         force_sync = "--force" in args or "-f" in args
+        timeout = 30.0
+        batch_size = 100
+        if "--timeout" in args:
+            idx = args.index("--timeout")
+            if idx + 1 < len(args):
+                try:
+                    timeout = float(args[idx + 1])
+                except ValueError:
+                    pass
+        if "--batch-size" in args:
+            idx = args.index("--batch-size")
+            if idx + 1 < len(args):
+                try:
+                    batch_size = int(args[idx + 1])
+                except ValueError:
+                    pass
         status_before = TelemetrySync.get_sync_status()
         print(f"  Local recorded events: {status_before['total_local_events']:,}")
         print(f"  Pending sync:          {status_before['pending_events']:,}\n")
-        res = TelemetrySync.sync(force=force_sync, verbose=True)
+        res = TelemetrySync.sync(force=force_sync, timeout=timeout, batch_size=batch_size, verbose=True)
         if res.get("success"):
             print(f"  \033[32m✔ {res.get('message', 'Synchronized successfully.')}\033[0m")
             status_after = TelemetrySync.get_sync_status()

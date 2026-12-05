@@ -239,8 +239,8 @@ class TelemetrySync:
         license_key: Optional[str] = None,
         email: Optional[str] = None,
         force: bool = False,
-        batch_size: int = 200,
-        timeout: float = 10.0,
+        batch_size: int = 100,
+        timeout: float = 30.0,
         verbose: bool = False
     ) -> Dict[str, Any]:
         """

@@ -1,5 +1,15 @@
 # Changelog
 
+## 5.9.10
+
+### Fixed
+
+- **Telemetry backlog no longer stalls on a 10 s read timeout.** A client
+  with 1,304 pending events failed `tokensafe sync --force` with "The read
+  operation timed out" and the dashboard stayed at its old total. Explicit
+  sync now defaults to a 30 s timeout and 100-event batches, and accepts
+  `--timeout` / `--batch-size` for slow links (`--batch-size 50 --timeout 60`).
+
 ## 5.9.9
 
 ### Fixed
