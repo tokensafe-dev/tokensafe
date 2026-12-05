@@ -19,6 +19,20 @@ class InstallAutomationTest(unittest.TestCase):
         self.assertEqual(result["project_rules"], [])
 
 
+class ProxyStartupWaitTest(unittest.TestCase):
+    def test_wait_proxy_health_retries_until_ready(self):
+        with patch.object(installer.AgentInstaller, "proxy_health", side_effect=[False, False, True]) as health, \
+             patch("tokensafe.installer.time.sleep"):
+            self.assertTrue(installer.AgentInstaller._wait_proxy_health(5.0))
+        self.assertEqual(health.call_count, 3)
+
+    def test_wait_proxy_health_gives_up(self):
+        with patch.object(installer.AgentInstaller, "proxy_health", return_value=False), \
+             patch("tokensafe.installer.time.sleep"), \
+             patch("tokensafe.installer.time.time", side_effect=[0, 0, 1, 2, 6]):
+            self.assertFalse(installer.AgentInstaller._wait_proxy_health(5.0))
+
+
 class TolerantStdioTest(unittest.TestCase):
     def test_ascii_stream_replaces_unencodable_glyphs(self):
         import io
