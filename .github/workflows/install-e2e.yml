@@ -103,6 +103,17 @@ jobs:
             Start-Sleep -Seconds 15
           }
           if (-not $ready) { throw "PyPI $version wheel not on the simple index after 15 minutes" }
+          # ...and wait until PIP's own edge serves it: v5.9.13 uploaded at
+          # 21:52:50, the page above already listed it, yet pip 25 s later still
+          # resolved 5.9.12 from a lagging CDN edge. This is the same client pip
+          # will use, so gate on it.
+          $pipReady = $false
+          for ($i = 0; $i -lt 60; $i++) {
+            $seen = python -m pip index versions tokensafe 2>$null
+            if ($seen -match "\b$([regex]::Escape($version))\b") { $pipReady = $true; break }
+            Start-Sleep -Seconds 15
+          }
+          if (-not $pipReady) { throw "pip still does not see $version after 15 minutes" }
           $env:TOKENSAFE_HOME = Join-Path $env:RUNNER_TEMP 'ts-home-pip'
           $env:TOKENSAFE_DATA_DIR = Join-Path $env:RUNNER_TEMP 'ts-data-pip'
           $env:TOKENSAFE_TELEMETRY_DISABLED = '1'
