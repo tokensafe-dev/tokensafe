@@ -1,5 +1,19 @@
 # Changelog
 
+## 5.9.7
+
+### Fixed
+
+- **ZCode is recognizable in the installer.** The target was labelled only
+  "Z.ai Code", so a ZCode user did not identify it as their host. It is now
+  "ZCode (Z.ai Code)" (matching the host-capabilities matrix), and Windows
+  installs are detected through `~/.zcode/cli/config.json`, the `cli`
+  directory, or `%APPDATA%\ZCode`.
+- **Install/update E2E no longer races the release.** The tag-triggered run
+  waits for what the *previous* updater reads: npm `dist-tags.latest`, the
+  API `/health` version together with the versioned Setup asset, and the PyPI
+  release.
+
 ## 5.9.6
 
 ### Fixed
