@@ -43,6 +43,10 @@ jobs:
           $env:TOKENSAFE_DATA_DIR = Join-Path $env:RUNNER_TEMP 'ts-data-npm'
           $env:TOKENSAFE_TELEMETRY_DISABLED = '1'
           $env:TOKENSAFE_PROXY_DISABLED = '1'
+          # The previous release (installed above) may predate the 5.9.6
+          # tolerant-stdio fix; a real console is UTF-8, a redirected one is
+          # cp1252. Force UTF-8 for the bootstrap update.
+          $env:PYTHONUTF8 = '1'
           $before = tokensafe version
           Write-Host "before update: $before"
           tokensafe update --yes
@@ -78,6 +82,10 @@ jobs:
           $env:TOKENSAFE_DATA_DIR = Join-Path $env:RUNNER_TEMP 'ts-data-pip'
           $env:TOKENSAFE_TELEMETRY_DISABLED = '1'
           $env:TOKENSAFE_PROXY_DISABLED = '1'
+          # The previous release (installed above) may predate the 5.9.6
+          # tolerant-stdio fix; a real console is UTF-8, a redirected one is
+          # cp1252. Force UTF-8 for the bootstrap update.
+          $env:PYTHONUTF8 = '1'
           $before = tokensafe version
           Write-Host "before update: $before"
           tokensafe update --yes

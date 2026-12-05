@@ -279,7 +279,21 @@ def _command_help(name: str) -> bool:
     return True
 
 
+def _make_stdio_tolerant() -> None:
+    """Never abort a command because a redirected Windows console is cp1252.
+
+    PEP 528 gives a real console UTF-8, but a pipe/file (`tokensafe update >
+    log`, CI, an agent shell) uses the ANSI code page. Printing the banner's
+    box glyphs then raised UnicodeEncodeError before the update started."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="replace")
+        except Exception:
+            pass
+
+
 def main(argv: Optional[List[str]] = None):
+    _make_stdio_tolerant()
     args = sys.argv[1:] if argv is None else list(argv)
     if not args:
         # Bare `tokensafe` from a pip console script (no JS launcher): wire

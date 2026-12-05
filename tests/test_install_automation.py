@@ -19,6 +19,22 @@ class InstallAutomationTest(unittest.TestCase):
         self.assertEqual(result["project_rules"], [])
 
 
+class TolerantStdioTest(unittest.TestCase):
+    def test_ascii_stream_replaces_unencodable_glyphs(self):
+        import io
+        import sys
+
+        from tokensafe import cli
+
+        raw = io.BytesIO()
+        stream = io.TextIOWrapper(raw, encoding="ascii", errors="strict")
+        with patch.object(sys, "stdout", stream), patch.object(sys, "stderr", stream):
+            cli._make_stdio_tolerant()
+            stream.write("\u26a1")
+            stream.flush()
+        self.assertIn(b"?", raw.getvalue())
+
+
 class BareCliTest(unittest.TestCase):
     def test_bare_tokensafe_on_a_fresh_install_configures_detected_agents(self):
         from tokensafe import cli
