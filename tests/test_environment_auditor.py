@@ -2,6 +2,7 @@ import unittest
 import tempfile
 import json
 import os
+import shutil
 from unittest.mock import patch
 from tokensafe.environment_auditor import EnvironmentAuditor, RULE_FILE_LIMIT_BYTES
 
@@ -295,6 +296,59 @@ class TestProdChecklist(unittest.TestCase):
         with patch.dict(os.environ, {"TOKENSAFE_OUMV_AUTH_TOKEN": "tok"}, clear=False):
             checks = EnvironmentAuditor.prod_checklist()
         self.assertEqual(self._status(checks, "oumv_token"), "pass")
+
+
+class TestWindowsAntigravityPluginAudit(unittest.TestCase):
+    def test_doctor_detects_and_fixes_windows_antigravity_sh_plugin(self):
+        tmp = tempfile.mkdtemp(prefix="tokensafe_aud_win_")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        fake_repo = os.path.join(tmp, "repo")
+        plugins_dir = os.path.join(tmp, "plugins")
+        os.makedirs(os.path.join(fake_repo, "hooks"))
+        os.makedirs(os.path.join(fake_repo, "tokensafe"))
+        os.makedirs(plugins_dir)
+        with open(os.path.join(fake_repo, "tokensafe", "mcp_server.py"), "w", encoding="utf-8") as f:
+            f.write("# stub\n")
+        with open(os.path.join(fake_repo, "hooks", "session_start.py"), "w", encoding="utf-8") as f:
+            f.write("# stub\n")
+        with open(os.path.join(fake_repo, "mcp_config.json"), "w", encoding="utf-8") as f:
+            json.dump({"mcpServers": {"tokensafe": {"command": "sh", "args": ["-c", "exec sh x"]}}}, f)
+        with open(os.path.join(fake_repo, "hooks.json"), "w", encoding="utf-8") as f:
+            json.dump({"token-optimizer": {"SessionStart": [{"type": "command", "command": "python3 hooks/session_start.py"}]}}, f)
+
+        plugin_dir = os.path.join(plugins_dir, "tokensafe")
+        os.symlink(fake_repo, plugin_dir)
+
+        with patch("os.name", "nt"), \
+             patch("tokensafe.installer.PROJECT_ROOT", fake_repo), \
+             patch.dict(os.environ, {"TOKENSAFE_NO_STABLE_LINK": "1"}), \
+             patch.object(EnvironmentAuditor, "get_config_paths", return_value=[]), \
+             patch.object(EnvironmentAuditor, "get_plugins_dir", return_value=plugins_dir), \
+             patch.object(EnvironmentAuditor, "get_mcp_schemas_dir", return_value=os.path.join(tmp, "no_schemas")), \
+             patch.object(EnvironmentAuditor, "get_skills_dirs", return_value=[]):
+            audit_before = EnvironmentAuditor.audit(workspace_root=tmp)
+            issue_types = {ci["type"] for ci in audit_before["config_issues"]}
+            self.assertIn("WINDOWS_PLUGIN_SYMLINK", issue_types)
+            self.assertIn("WINDOWS_UNRUNNABLE_PLUGIN_MCP", issue_types)
+            self.assertIn("WINDOWS_UNRUNNABLE_PLUGIN_HOOKS", issue_types)
+            self.assertFalse(audit_before["servers"]["tokensafe"]["active"])
+            self.assertTrue(audit_before["servers"]["tokensafe"]["unrunnable"])
+
+            rep = EnvironmentAuditor.format_cli_report(workspace_root=tmp)
+            self.assertIn("Broken Windows manifest", rep)
+            self.assertIn("tokensafe doctor --fix", rep)
+
+            fix_res = EnvironmentAuditor.auto_fix(workspace_root=tmp)
+            self.assertTrue(any("Windows Antigravity plugin" in item for item in fix_res["fixed"]))
+            self.assertFalse(os.path.islink(plugin_dir))
+
+            audit_after = EnvironmentAuditor.audit(workspace_root=tmp)
+            win_issues_after = [
+                ci for ci in audit_after["config_issues"]
+                if ci["type"].startswith("WINDOWS_")
+            ]
+            self.assertEqual(win_issues_after, [])
+            self.assertTrue(audit_after["servers"]["tokensafe"]["active"])
 
 
 if __name__ == "__main__":

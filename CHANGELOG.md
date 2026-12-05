@@ -1,5 +1,23 @@
 # Changelog
 
+## 5.8.2
+
+### Fixed
+
+- **Windows Antigravity plugin install & manifest rewrite.** On Windows (`os.name == "nt"`),
+  `tokensafe install` now copies the Antigravity plugin instead of creating a symlink whose
+  POSIX `sh` / `python3` manifests could not execute under `cmd.exe`, resolves relative
+  `hooks/*.py` commands to absolute plugin paths, refreshes stale manifest paths, and writes
+  a user-level `~/.gemini/antigravity/mcp_config.json` fallback whenever the plugin copy
+  cannot be rewritten.
+- **Antigravity plugin diagnostics in `tokensafe doctor`.** `EnvironmentAuditor` detects
+  symlinked or unrunnable Windows plugin manifests (`WINDOWS_PLUGIN_SYMLINK`,
+  `WINDOWS_UNRUNNABLE_PLUGIN_MCP`, `WINDOWS_UNRUNNABLE_PLUGIN_HOOKS`) and disabled plugin
+  mismatch, stops reporting broken Windows manifests as active, and repairs them via
+  `tokensafe doctor --fix`.
+- **Unattached-MCP footer rule.** `UNIFIED_TOKENSAFE_RULE` now forbids carrying over or
+  estimating past `Total` / dollar figures when `session_context` is not attached.
+
 ## 5.8.1
 
 ### Fixed

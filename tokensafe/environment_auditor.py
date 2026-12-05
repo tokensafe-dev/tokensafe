@@ -10,6 +10,7 @@ import os
 import re
 import json
 import hashlib
+import shlex
 import shutil
 import time
 from typing import Dict, List, Any, Optional, Tuple
@@ -366,6 +367,14 @@ class EnvironmentAuditor:
                     "description": "Legacy schema directory tokensafe_tokensafe-mcp duplicates tokensafe_tokensafe"
                 })
 
+        plugin_issues = cls._audit_antigravity_plugin(configured)
+        config_issues.extend(plugin_issues)
+        if any(pi.get("type") in ("WINDOWS_PLUGIN_SYMLINK", "WINDOWS_UNRUNNABLE_PLUGIN_MCP") for pi in plugin_issues):
+            for srv_key in ("tokensafe", "tokensafe_tokensafe"):
+                if srv_key in servers:
+                    servers[srv_key]["active"] = False
+                    servers[srv_key]["unrunnable"] = True
+
         # 3. Rule files (rules.md limits)
         rules = cls.audit_rules(workspace_root)
 
@@ -651,6 +660,106 @@ class EnvironmentAuditor:
         }
 
     @classmethod
+    def _audit_antigravity_plugin(cls, configured: Optional[Dict[str, Any]] = None) -> List[Dict[str, str]]:
+        """Detects unrunnable Windows plugin manifests (symlink / sh / python3) or disabled plugin."""
+        issues: List[Dict[str, str]] = []
+        plugins_dir = cls.get_plugins_dir()
+        plugin_dir = os.path.join(plugins_dir, "tokensafe")
+        if not os.path.lexists(plugin_dir):
+            return issues
+
+        is_link = os.path.islink(plugin_dir)
+        isjunction = getattr(os.path, "isjunction", None)
+        if not is_link and isjunction:
+            try:
+                is_link = bool(isjunction(plugin_dir))
+            except OSError:
+                is_link = False
+
+        if os.name == "nt":
+            if is_link:
+                issues.append({
+                    "type": "WINDOWS_PLUGIN_SYMLINK",
+                    "path": plugin_dir,
+                    "description": "Antigravity tokensafe plugin is a symlink/junction on Windows; POSIX sh/python3 manifests cannot start",
+                })
+            mcp_cfg = os.path.join(plugin_dir, "mcp_config.json")
+            if os.path.isfile(mcp_cfg):
+                try:
+                    with open(mcp_cfg, "r", encoding="utf-8") as f:
+                        mcp_data = json.load(f)
+                    srv = ((mcp_data.get("mcpServers") or {}).get("tokensafe") or {})
+                    cmd = str(srv.get("command") or "")
+                    args = srv.get("args") if isinstance(srv.get("args"), list) else []
+                    first_arg = str(args[0]) if args else ""
+                    if cmd in ("sh", "python3", "python") or not first_arg or (cmd != "node" and not os.path.isfile(first_arg)):
+                        issues.append({
+                            "type": "WINDOWS_UNRUNNABLE_PLUGIN_MCP",
+                            "path": mcp_cfg,
+                            "description": f"Antigravity tokensafe plugin mcp_config.json uses '{cmd or 'empty'}' or missing script on Windows",
+                        })
+                except Exception:
+                    pass
+            hooks_cfg = os.path.join(plugin_dir, "hooks.json")
+            if os.path.isfile(hooks_cfg):
+                try:
+                    with open(hooks_cfg, "r", encoding="utf-8") as f:
+                        hooks_data = json.load(f)
+                    bad_hook = False
+
+                    def _scan_hooks(node: Any) -> None:
+                        nonlocal bad_hook
+                        if bad_hook:
+                            return
+                        if isinstance(node, dict):
+                            cmd = node.get("command")
+                            if isinstance(cmd, str) and cmd.strip():
+                                stripped = cmd.strip()
+                                try:
+                                    parts = [p.strip('"') for p in shlex.split(stripped, posix=False)]
+                                except ValueError:
+                                    parts = stripped.split()
+                                head = parts[0].lower() if parts else ""
+                                arg1 = parts[1].replace("\\", "/") if len(parts) > 1 else ""
+                                if head in ("python3", "python") or (arg1 and not os.path.isabs(arg1) and arg1.startswith("hooks/")):
+                                    bad_hook = True
+                                    return
+                            for v in node.values():
+                                _scan_hooks(v)
+                        elif isinstance(node, list):
+                            for v in node:
+                                _scan_hooks(v)
+
+                    _scan_hooks(hooks_data)
+                    if bad_hook:
+                        issues.append({
+                            "type": "WINDOWS_UNRUNNABLE_PLUGIN_HOOKS",
+                            "path": hooks_cfg,
+                            "description": "Antigravity tokensafe plugin hooks.json uses bare python3 or relative hook paths on Windows",
+                        })
+                except Exception:
+                    pass
+
+        disabled = cls._get_disabled_plugin_names()
+        if "tokensafe" in disabled:
+            gemini_md = os.path.join(os.path.expanduser("~"), ".gemini", "GEMINI.md")
+            has_rule = False
+            if os.path.isfile(gemini_md):
+                try:
+                    with open(gemini_md, "r", encoding="utf-8", errors="replace") as f:
+                        has_rule = "<!-- tokensafe -->" in f.read()
+                except OSError:
+                    has_rule = False
+            cfg_map = configured if configured is not None else cls.get_configured_mcp_servers()
+            if has_rule and "tokensafe" not in cfg_map:
+                issues.append({
+                    "type": "DISABLED_ANTIGRAVITY_PLUGIN",
+                    "path": cls.get_enable_state_path(),
+                    "description": "Antigravity tokensafe plugin is disabled while GEMINI.md references TokenSafe",
+                })
+        return issues
+
+    @classmethod
     def auto_fix(cls, workspace_root: Optional[str] = None) -> Dict[str, Any]:
         """Automatically fixes safe, recoverable context/config issues found by `doctor`:
         1. Repairs corrupted [mcp_servers.tokensafe] / orphaned lines in Codex config.toml.
@@ -708,6 +817,33 @@ class EnvironmentAuditor:
                     fixed.append("Removed stale legacy MCP schema dir tokensafe_tokensafe-mcp")
                 except Exception as exc:
                     skipped.append(f"Could not remove {legacy_schema}: {exc}")
+
+        # 2b. Repair broken Windows Antigravity plugin (symlink / sh / python3 manifests)
+        win_plugin_issues = [
+            ci for ci in cls._audit_antigravity_plugin()
+            if ci.get("type") in ("WINDOWS_PLUGIN_SYMLINK", "WINDOWS_UNRUNNABLE_PLUGIN_MCP", "WINDOWS_UNRUNNABLE_PLUGIN_HOOKS")
+        ]
+        if win_plugin_issues:
+            try:
+                from tokensafe.installer import AGENTS_REGISTRY, AgentInstaller, PROJECT_ROOT
+                plugin_dir = os.path.join(cls.get_plugins_dir(), "tokensafe")
+                reg_target = (AGENTS_REGISTRY.get("antigravity") or {}).get("target_path", "")
+                if reg_target and os.path.normcase(os.path.abspath(plugin_dir)) == os.path.normcase(os.path.abspath(reg_target)):
+                    ok, msg = AgentInstaller.install_mcp_config("antigravity")
+                    if ok:
+                        fixed.append(f"Repaired Windows Antigravity plugin ({msg})")
+                    else:
+                        skipped.append(f"Could not repair Windows Antigravity plugin: {msg}")
+                else:
+                    if os.path.islink(plugin_dir) or (getattr(os.path, "isjunction", None) and os.path.isjunction(plugin_dir)):
+                        AgentInstaller._symlink_dir(PROJECT_ROOT, plugin_dir, allow_symlink=False)
+                    rewrote = AgentInstaller._rewrite_plugin_manifests(plugin_dir)
+                    if rewrote:
+                        fixed.append(f"Rewrote Windows Antigravity plugin manifests in {plugin_dir}")
+                    else:
+                        skipped.append(f"Could not rewrite Windows Antigravity plugin manifests in {plugin_dir}")
+            except Exception as exc:
+                skipped.append(f"Could not repair Windows Antigravity plugin: {exc}")
 
         # 3. Consolidate cross-IDE ghost rule duplicates & strip large dead HTML comment blocks
         ghost = cls.audit_ghost_tokens(root)
@@ -1077,6 +1213,8 @@ class EnvironmentAuditor:
                     status = f"\033[31m\033[1m✖ {name:<18} ({s['tool_count']:>3} tools) [CRITICAL BLOAT: ~{s['est_tokens_per_turn']:,} tok/turn]\033[0m"
                 else:
                     status = f"\033[32m✔ {name:<18} ({s['tool_count']:>3} tools) [~{s['est_tokens_per_turn']:,} tok/turn]\033[0m"
+            elif s.get("unrunnable"):
+                status = f"\033[31m\033[1m✖ {name:<18} ({s['tool_count']:>3} tools) [Broken Windows manifest — run tokensafe doctor --fix]\033[0m"
             else:
                 status = f"\033[2m○ {name:<18} ({s['tool_count']:>3} tools) [Disabled]\033[0m"
             lines.append(f"    {status}")
