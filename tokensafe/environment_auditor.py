@@ -823,6 +823,23 @@ class EnvironmentAuditor:
                 issues.append({"type": "BROKEN_WIRING", "path": str(key), "description": str(message)})
         except Exception:
             pass
+        if os.name == "nt":
+            try:
+                from tokensafe import install_hygiene
+                installs = install_hygiene.find_installs()
+                versions = {item.get("version") for item in installs if item.get("version")}
+                if len(installs) > 1 and len(versions) > 1:
+                    issues.append({
+                        "type": "DUPLICATE_TOKENSAFE_INSTALLS",
+                        "path": "; ".join(item["path"] for item in installs),
+                        "description": (
+                            "multiple tokensafe launchers with different versions; run "
+                            "`tokensafe repair` from the .exe (it moves that bin to the front "
+                            "of PATH) or `tokensafe repair --dedupe --yes` to remove the others"
+                        ),
+                    })
+            except Exception:
+                pass
         return issues
 
     @classmethod

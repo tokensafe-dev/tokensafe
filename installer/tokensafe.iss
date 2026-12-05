@@ -67,7 +67,7 @@ Root: HKCU; Subkey: "Environment"; ValueType: expandsz; ValueName: "Path"; \
 ; companion and open a browser), so they run from the Finish page in a visible
 ; console. A hidden, unattended `setup --all` can block forever on a prompt -
 ; that is exactly what a silent install must never do.
-Filename: "{cmd}"; Parameters: "/c ""{app}\bin\tokensafe.cmd"" setup --all & echo. & pause"; \
+Filename: "{cmd}"; Parameters: "/c ""{app}\bin\tokensafe.cmd"" setup --all & ""{app}\bin\tokensafe.cmd"" repair --restart-mcp & echo. & pause"; \
     WorkingDir: "{app}"; \
     Description: "Configure the AI agents found on this machine"; \
     Flags: postinstall skipifsilent
