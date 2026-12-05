@@ -245,19 +245,92 @@ def _remove_git_shim() -> Optional[str]:
     return None
 
 
+def _exe_root_of(launcher: str) -> str:
+    parent = os.path.dirname(os.path.abspath(launcher))
+    if os.path.basename(parent).lower() == "bin":
+        parent = os.path.dirname(parent)
+    return parent
+
+
+def _older_exe_installs() -> List[Dict[str, Any]]:
+    """Other .exe trees older than this engine (they can still win on PATH).
+
+    dedupe() keeps exactly one .exe install, but an old second Inno tree (for
+    example %ProgramFiles%\\TokenSafe next to %LOCALAPPDATA%\\Programs\\TokenSafe)
+    kept resurrecting an old version in new shells. Only trees whose version is
+    strictly older and that ship their own uninstaller are offered.
+    """
+    try:
+        from tokensafe.version_checker import CURRENT_VERSION, VersionChecker
+    except Exception:
+        return []
+    bin_dir = canonical_bin_dir()
+    keep = _norm(os.path.dirname(bin_dir)) if bin_dir else ""
+    current = str(CURRENT_VERSION or "")
+    found: List[Dict[str, Any]] = []
+    for item in find_installs():
+        if item.get("channel") != "exe":
+            continue
+        root = _exe_root_of(item["path"])
+        if not root or (keep and _norm(root) == keep):
+            continue
+        version = str(item.get("version") or "")
+        if not version or not VersionChecker.is_newer_version(current, version):
+            continue
+        uninstaller = os.path.join(root, "unins000.exe")
+        if not os.path.isfile(uninstaller):
+            continue
+        found.append({
+            "path": item["path"],
+            "root": root,
+            "channel": "exe",
+            "version": version,
+            "uninstaller": uninstaller,
+        })
+    return found
+
+
 def dedupe(keep_channel: str, yes: bool = False) -> Dict[str, Any]:
-    """Uninstalls redundant npm/pip/git copies; never touches the .exe install."""
+    """Uninstalls redundant copies, keeping the canonical .exe install.
+
+    Removes npm/pip/git copies and any *older* .exe tree. Without `yes` an
+    interactive terminal is asked once; a non-interactive shell skips
+    everything (the caller may pass --yes to accept)."""
     report: Dict[str, Any] = {"removed": [], "kept": [], "skipped": []}
     installs = find_installs()
-    for item in installs:
+    older_exe = _older_exe_installs()
+    removable = [
+        item for item in installs
+        if item["channel"] not in (keep_channel, "exe")
+    ] + older_exe
+    if removable and not yes:
+        if not sys.stdin.isatty():
+            report["skipped"].extend(removable)
+            report["kept"].extend(item for item in installs if item not in removable)
+            return report
+        print("  Redundant TokenSafe installs found:")
+        for item in removable:
+            if item.get("uninstaller"):
+                print(f"    - old .exe v{item['version']} at {item['root']}")
+            else:
+                print(f"    - {item['channel']} at {item['path']} (v{item.get('version') or '?'})")
+        answer = input("  Remove them and keep the .exe install? [y/N]: ").strip().lower()
+        yes = answer in ("y", "yes")
+    for item in removable:
         channel = item["channel"]
-        if channel == keep_channel or channel == "exe":
-            report["kept"].append(item)
-            continue
         if not yes:
             report["skipped"].append(item)
             continue
-        if channel == "npm":
+        if item.get("uninstaller"):
+            try:
+                result = subprocess.run(
+                    [item["uninstaller"], "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"],
+                    capture_output=True, text=True, timeout=600,
+                )
+                (report["removed"] if result.returncode == 0 else report["skipped"]).append(item)
+            except Exception:
+                report["skipped"].append(item)
+        elif channel == "npm":
             npm = shutil.which("npm") or shutil.which("npm.cmd")
             if not npm:
                 report["skipped"].append(item)
@@ -287,6 +360,7 @@ def dedupe(keep_channel: str, yes: bool = False) -> Dict[str, Any]:
             (report["removed"] if removed else report["skipped"]).append(item)
         else:
             report["skipped"].append(item)
+    report["kept"].extend(item for item in installs if item not in removable)
     return report
 
 

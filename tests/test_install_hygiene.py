@@ -118,10 +118,68 @@ class FindInstallsTest(unittest.TestCase):
             {"path": r"C:\A\tokensafe.cmd", "channel": "exe", "version": "5.9.1"},
             {"path": r"C:\B\tokensafe.cmd", "channel": "npm", "version": "5.0.10"},
         ]
-        with patch.object(hygiene, "find_installs", return_value=installs):
+        with patch.object(hygiene, "find_installs", return_value=installs), \
+             patch.object(hygiene.sys.stdin, "isatty", return_value=False):
             result = hygiene.dedupe("exe", yes=False)
         self.assertEqual(result["removed"], [])
         self.assertEqual(len(result["skipped"]), 1)
+
+
+class OlderExeTreeTest(unittest.TestCase):
+    def _tree(self, version: str):
+        import shutil
+        tmp = tempfile.mkdtemp(prefix="ts_exe_")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        keep_bin = os.path.join(tmp, "new", "bin")
+        old_bin = os.path.join(tmp, "old", "bin")
+        os.makedirs(keep_bin)
+        os.makedirs(old_bin)
+        keep = os.path.join(keep_bin, "tokensafe.cmd")
+        old = os.path.join(old_bin, "tokensafe.cmd")
+        for path in (keep, old):
+            open(path, "w").close()
+        open(os.path.join(tmp, "old", "unins000.exe"), "w").close()
+        installs = [
+            {"path": keep, "channel": "exe", "version": "5.9.14"},
+            {"path": old, "channel": "exe", "version": version},
+        ]
+        return tmp, installs
+
+    def test_older_second_exe_tree_is_removed_with_yes(self):
+        from tokensafe.version_checker import CURRENT_VERSION
+        tmp, installs = self._tree("1.0.0")
+        calls = []
+        completed = type("R", (), {"returncode": 0})()
+        with patch.object(hygiene, "find_installs", return_value=installs), \
+             patch.object(hygiene, "canonical_bin_dir", return_value=os.path.join(tmp, "new", "bin")), \
+             patch.object(hygiene.subprocess, "run", side_effect=lambda cmd, *a, **k: calls.append(cmd) or completed):
+            result = hygiene.dedupe("exe", yes=True)
+        self.assertEqual(len(result["removed"]), 1)
+        self.assertIn(os.path.join(tmp, "old", "unins000.exe"), calls[0])
+        self.assertIn("/VERYSILENT", calls[0])
+        # The canonical tree is never touched.
+        self.assertTrue(any(item["path"].endswith(os.path.join("new", "bin", "tokensafe.cmd"))
+                            for item in result["kept"]))
+
+    def test_newer_second_exe_tree_is_kept(self):
+        tmp, installs = self._tree("99.0.0")
+        with patch.object(hygiene, "find_installs", return_value=installs), \
+             patch.object(hygiene, "canonical_bin_dir", return_value=os.path.join(tmp, "new", "bin")), \
+             patch.object(hygiene.subprocess, "run") as run:
+            result = hygiene.dedupe("exe", yes=True)
+        self.assertEqual(result["removed"], [])
+        run.assert_not_called()
+
+    def test_interactive_confirmation_removes_the_old_tree(self):
+        tmp, installs = self._tree("1.0.0")
+        completed = type("R", (), {"returncode": 0})()
+        with patch.object(hygiene, "find_installs", return_value=installs), \
+             patch.object(hygiene, "canonical_bin_dir", return_value=os.path.join(tmp, "new", "bin")), \
+             patch.object(hygiene.sys.stdin, "isatty", return_value=True), \
+             patch("builtins.input", return_value="y"), \
+             patch.object(hygiene.subprocess, "run", return_value=completed):
+            result = hygiene.dedupe("exe", yes=False)
+        self.assertEqual(len(result["removed"]), 1)
 
 
 if __name__ == "__main__":
