@@ -1071,7 +1071,12 @@ def run_release(target: str, otp: Optional[str] = None, no_bump: bool = False, s
             time.sleep(20)
         return False, concl_res
 
-    head_sha = _sh(["git", "rev-parse", "HEAD"])[1].strip()
+    # Watch the bump commit, not whatever HEAD is at verification time: a
+    # follow-up merge pushed to main while npm's validation queue ran (5.9.11
+    # took ~30 min) made this check watch an unrelated SHA and report "pending".
+    head_sha = _sh(["git", "rev-parse", tag])[1].strip()
+    if not head_sha:
+        head_sha = _sh(["git", "rev-parse", "HEAD"])[1].strip()
     public_ci_ok, concl = _watch_ci("tokensafe-dev/tokensafe", head_sha, "Tests & Lint")
     print(f"  {'✔' if public_ci_ok else '⚠'} public repo CI ({head_sha[:7]}): {concl}")
     if concl in ("failure", "cancelled"):
