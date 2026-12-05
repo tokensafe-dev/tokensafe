@@ -39,6 +39,13 @@ jobs:
           $prev = $tags[1].TrimStart('v')
           Write-Host "current=$version previous=$prev"
           npm install -g "tokensafe@$prev"
+          $ready = $false
+          for ($i = 0; $i -lt 60; $i++) {
+            npm view "tokensafe@$version" version *> $null
+            if ($LASTEXITCODE -eq 0) { $ready = $true; break }
+            Start-Sleep -Seconds 15
+          }
+          if (-not $ready) { throw "npm tokensafe@$version not published after 15 minutes" }
           $env:TOKENSAFE_HOME = Join-Path $env:RUNNER_TEMP 'ts-home-npm'
           $env:TOKENSAFE_DATA_DIR = Join-Path $env:RUNNER_TEMP 'ts-data-npm'
           $env:TOKENSAFE_TELEMETRY_DISABLED = '1'
@@ -78,6 +85,13 @@ jobs:
           $prev = $tags[1].TrimStart('v')
           Write-Host "current=$version previous=$prev"
           python -m pip install --quiet "tokensafe==$prev"
+          $ready = $false
+          for ($i = 0; $i -lt 60; $i++) {
+            python -c "import json,urllib.request,sys; d=json.load(urllib.request.urlopen('https://pypi.org/pypi/tokensafe/json')); sys.exit(0 if '$version' in d['releases'] else 1)"
+            if ($LASTEXITCODE -eq 0) { $ready = $true; break }
+            Start-Sleep -Seconds 15
+          }
+          if (-not $ready) { throw "PyPI $version not published after 15 minutes" }
           $env:TOKENSAFE_HOME = Join-Path $env:RUNNER_TEMP 'ts-home-pip'
           $env:TOKENSAFE_DATA_DIR = Join-Path $env:RUNNER_TEMP 'ts-data-pip'
           $env:TOKENSAFE_TELEMETRY_DISABLED = '1'
@@ -130,6 +144,13 @@ jobs:
           $before = & $cmd version
           Write-Host "before update: $before"
           if ($before -notmatch "v$prev") { throw "previous install is '$before', expected v$prev" }
+          $ready = $false
+          for ($i = 0; $i -lt 60; $i++) {
+            $assets = gh release view "v$version" --json assets --jq '[.assets[].name]|join(",")' 2>$null
+            if ($assets -match "TokenSafe-Setup-$version.exe") { $ready = $true; break }
+            Start-Sleep -Seconds 15
+          }
+          if (-not $ready) { throw "Windows installer $version not attached after 15 minutes" }
           $env:TOKENSAFE_HOME = Join-Path $env:RUNNER_TEMP 'ts-home-exe'
           $env:TOKENSAFE_DATA_DIR = Join-Path $env:RUNNER_TEMP 'ts-data-exe'
           $env:TOKENSAFE_TELEMETRY_DISABLED = '1'
