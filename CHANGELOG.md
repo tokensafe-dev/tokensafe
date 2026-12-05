@@ -18,6 +18,9 @@
 - **`test_hygiene.py --exclude`** and the CI shuffle excludes
   `tests.test_mcp_robustness`: its real-thread timing tests are flaky under
   runner load; the module still runs in the serial and Windows suites.
+- **Device login completes without a manual click.** The CLI now prints a third
+  step ("Sign in and click Confirm"); the site auto-confirms the code from
+  `/activate?code=…` once Clerk resolves and the terminal poll succeeds.
 
 ## 5.9.4
 
