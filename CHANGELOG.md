@@ -1,5 +1,22 @@
 # Changelog
 
+## 5.9.1
+
+### Fixed
+
+- **macOS / CPython 3.13 SIGSEGV on exit.** `urllib.request.HTTPSHandler`
+  built its default `SSLContext` in whichever thread created the handler;
+  a short-lived hook/CLI exiting while a background thread was still in
+  `set_default_verify_paths` raced `OPENSSL_cleanup` and crashed (crash
+  report 2026-12-05, `libcrypto.3.dylib`). `tokensafe.ssl_context` now
+  installs the pre-created main-thread context as the default https factory,
+  and `cli`/`mcp_server` import it before any lazy module can build one.
+- **Test isolation.** `test_hook_contracts` restores `TOKENSAFE_DATA_DIR` /
+  `TOKENSAFE_DB_PATH` after the module (several tests set them inside a
+  `TemporaryDirectory` without a per-test restore); the shuffled suite then
+  pointed savings tests at a deleted ledger. The POSIX mode-bit assertion is
+  skipped on Windows, where ACLs do not expose `0o600`.
+
 ## 5.9.0
 
 ### Upgrade repair (the fix for a client still seeing the old money footer)

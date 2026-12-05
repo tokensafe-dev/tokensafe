@@ -37,6 +37,19 @@ def _restore_env(prev: dict):
     metrics_mod._INITIALIZED_METRICS_DBS.clear()
 
 
+_ENV_KEYS = ("TOKENSAFE_DATA_DIR", "TOKENSAFE_DB_PATH", "TOKENSAFE_TELEMETRY_DISABLED")
+_MODULE_ENV = {key: os.environ.get(key) for key in _ENV_KEYS}
+
+
+def tearDownModule():
+    """Never leak _fresh_env() into the next module.
+
+    Many tests here set it inside a TemporaryDirectory without a per-test
+    restore; in the shuffled suite the next module then read a deleted DB
+    (test_savings_report saw another directory's ledger)."""
+    _restore_env(_MODULE_ENV)
+
+
 def _event_details(raw) -> dict:
     if isinstance(raw, dict):
         return raw
@@ -107,18 +120,26 @@ class TestPreInvocationLeanTurn(unittest.TestCase):
         """Quota/bloat banners and full directives live in session_start.py now;
         PreInvocation turn 1 must stay lean."""
         from hooks import pre_invocation
+        prev = {k: os.environ.get(k) for k in ("TOKENSAFE_DATA_DIR", "TOKENSAFE_DB_PATH", "TOKENSAFE_TELEMETRY_DISABLED")}
         with tempfile.TemporaryDirectory() as tmp:
             _fresh_env(tmp)
-            payload = {"lastUserInput": "x", "conversationId": "lean_sess", "invocationNum": 1}
-            with patch("tokensafe.license_manager.LicenseManager.check_quota",
-                       return_value={"is_quota_exceeded": False, "warning": "QUOTA_BANNER", "tier": "free"}), \
-                 patch("tokensafe.environment_auditor.EnvironmentAuditor.get_bloat_warning",
-                       return_value="BLOAT_BANNER"), \
-                 patch("sys.stdin", io.StringIO(json.dumps(payload))), \
-                 patch("sys.stdout", new_callable=io.StringIO) as out:
-                pre_invocation.main()
-            output = out.getvalue()
-            self.assertNotIn("QUOTA_BANNER", output)
+            try:
+                payload = {"lastUserInput": "x", "conversationId": "lean_sess", "invocationNum": 1}
+                with patch("tokensafe.license_manager.LicenseManager.check_quota",
+                           return_value={"is_quota_exceeded": False, "warning": "QUOTA_BANNER", "tier": "free"}), \
+                     patch("tokensafe.environment_auditor.EnvironmentAuditor.get_bloat_warning",
+                           return_value="BLOAT_BANNER"), \
+                     patch("sys.stdin", io.StringIO(json.dumps(payload))), \
+                     patch("sys.stdout", new_callable=io.StringIO) as out:
+                    pre_invocation.main()
+                output = out.getvalue()
+                self.assertNotIn("QUOTA_BANNER", output)
+                self.assertNotIn("BLOAT_BANNER", output)
+                self.assertNotIn("Mandatory Directives", output)
+            finally:
+                # _fresh_env writes the process env; without this restore the
+                # shuffled suite leaks a deleted DB path into later tests.
+                _restore_env(prev)
             self.assertNotIn("BLOAT_BANNER", output)
             self.assertNotIn("Mandatory Directives", output)
 

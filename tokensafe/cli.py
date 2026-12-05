@@ -28,6 +28,9 @@ from tokensafe.compactor import PromptCompactor
 from tokensafe.tokenizer import count_tokens
 from tokensafe import oumv_policy
 from tokensafe import command_registry
+# Warm the process-wide SSL context on the main thread before any lazily
+# imported module can build one inside a worker (OpenSSL teardown race).
+from tokensafe import ssl_context as _ssl_context  # noqa: F401
 
 def summarize_unittest_output(raw: str, full_traceback: bool = False) -> str:
     """Compacts `python3 -m unittest discover` output to what a developer
