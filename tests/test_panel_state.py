@@ -81,6 +81,11 @@ class LivePanelTest(unittest.TestCase):
     def test_panel_advertises_itself_and_stops_on_request(self):
         self.assertTrue(_wait_for(lambda: os.path.exists(self.state)),
                         "the panel never wrote its state file")
+        # The state file appears before the HTTP listener answers, and the probe
+        # budget is 0.4 s: under a loaded full suite the first check raced the
+        # bind and failed three releases in a row.
+        self.assertTrue(_wait_for(lambda: panel.status(self.state).get("running")),
+                        "the panel never answered /healthz")
         record = panel.read_state(self.state)
         self.assertEqual(record["kind"], "tokensafe-panel")
         self.assertEqual(record["pid"], self.proc.pid)

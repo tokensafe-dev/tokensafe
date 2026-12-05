@@ -173,13 +173,17 @@ jobs:
           # /api/version/check, then downloads the versioned Setup. /health can
           # answer from a NEW instance while a rolling deploy still routes the
           # check to an old one (5.9.12 E2E: health said 5.9.12, the check said
-          # 5.9.11, and the updater answered "already current"). Wait for the
-          # same endpoint the updater reads.
+          # 5.9.11, and the updater answered "already current"). The API caches
+          # npm's dist-tag per instance, so right after a release the check
+          # flaps between versions: require three consecutive answers before
+          # running the updater.
+          $agree = 0
           $ready = $false
           for ($i = 0; $i -lt 60; $i++) {
             $check = Invoke-RestMethod -Uri "https://api.tokensafe.dev/api/version/check?client_version=$prev&platform=windows-amd64" -TimeoutSec 10
+            if ($check.latest_version -eq $version) { $agree++ } else { $agree = 0 }
             $assets = gh release view "v$version" --json assets --jq '[.assets[].name]|join(",")' 2>$null
-            if ($check.latest_version -eq $version -and $assets -match "TokenSafe-Setup-$version.exe") { $ready = $true; break }
+            if ($agree -ge 3 -and $assets -match "TokenSafe-Setup-$version.exe") { $ready = $true; break }
             Start-Sleep -Seconds 15
           }
           if (-not $ready) { throw "API/installer for $version not ready after 15 minutes" }
