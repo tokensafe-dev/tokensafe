@@ -1,5 +1,16 @@
 # Changelog
 
+## 5.9.15
+
+### Fixed
+
+- **Duplicate installs are cleaned up, not just reported.** The .exe Finish
+  step now runs `repair --restart-mcp --dedupe` (a single visible prompt) and
+  `doctor --fix` collapses duplicates. `dedupe` also removes a second, *older*
+  .exe tree through its own `unins000.exe`; before it never touched .exe
+  copies, so an old `%ProgramFiles%\TokenSafe` kept winning PATH in new shells
+  and brought v5.0.10 back after an upgrade.
+
 ## 5.9.14
 
 ### Fixed

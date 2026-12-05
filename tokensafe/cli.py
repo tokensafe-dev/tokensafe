@@ -895,9 +895,11 @@ def main(argv: Optional[List[str]] = None):
             if hygiene.get("dedupe"):
                 dedupe = hygiene["dedupe"]
                 for item in dedupe.get("removed", []):
-                    print(f"  \033[32m✔\033[0m removed {item['channel']} copy: {item['path']}")
+                    where = item.get("root") or item.get("path")
+                    print(f"  \033[32m✔\033[0m removed {item['channel']} copy: {where}")
                 for item in dedupe.get("skipped", []):
-                    print(f"  \033[33m–\033[0m kept (pass --yes to remove): {item['channel']} {item['path']}")
+                    where = item.get("root") or item.get("path")
+                    print(f"  \033[33m–\033[0m kept (pass --yes to remove): {item['channel']} {where}")
             if res.get("failures"):
                 print("\n\033[33m⚠ Repair finished with failures — fix them and rerun `tokensafe repair`.\033[0m\n")
             else:
@@ -2079,6 +2081,18 @@ def main(argv: Optional[List[str]] = None):
 
         if "--fix" in args:
             print("\n\033[1m\033[36m🔧 TOKENSAFE ENVIRONMENT AUTO-FIX 🔧\033[0m\n")
+            if os.name == "nt":
+                # `doctor --fix` is explicit: collapse duplicate installs (an old
+                # npm/pip shim or a second, older .exe tree) onto the canonical
+                # .exe copy. Without this the old one kept winning new shells.
+                try:
+                    from tokensafe import install_hygiene
+                    dedupe_res = install_hygiene.dedupe("exe", yes=True)
+                    for item in dedupe_res.get("removed", []):
+                        where = item.get("root") or item.get("path")
+                        print(f"  \033[32m✔\033[0m removed duplicate {item['channel']} copy: {where}")
+                except Exception as exc:
+                    print(f"  \033[33m⚠\033[0m duplicate cleanup failed: {exc}")
             fix_res = EnvironmentAuditor.auto_fix()
             for item in fix_res.get("fixed", []):
                 print(f"  \033[32m✔\033[0m {item}")
