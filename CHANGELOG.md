@@ -1,5 +1,17 @@
 # Changelog
 
+## 5.8.3
+
+### Fixed
+
+- **Windows Kimi Code & Z.ai Code plugin manifests.** On Windows (`os.name == "nt"`),
+  `kimi_plugin` (`~/.kimi-code/plugins/managed/tokensafe`) and `zcode_json`
+  (`~/.zcode/cli/plugins/tokensafe`) now copy plugin files instead of creating symlinks
+  and run `_rewrite_plugin_manifests()`. `_rewrite_plugin_manifests()` also rewrites
+  `kimi.plugin.json` `mcpServers.tokensafe` entries (`python3` + relative
+  `tokensafe/mcp_server.py`) to `PYTHON_BIN` + `cls._mcp_server_path()`, and
+  `_remove_path_safely()` cleanly unlinks directory junctions.
+
 ## 5.8.2
 
 ### Fixed

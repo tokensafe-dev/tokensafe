@@ -2105,7 +2105,9 @@ WantedBy=default.target
                 cls._symlink_skill(info["skills_path"])
 
             if "plugin_path" in info:
-                cls._symlink_dir(PROJECT_ROOT, info["plugin_path"])
+                cls._symlink_dir(PROJECT_ROOT, info["plugin_path"], allow_symlink=(os.name != "nt"))
+                if os.name == "nt":
+                    cls._rewrite_plugin_manifests(info["plugin_path"])
 
             if "agents_md_path" in info:
                 cls._inject_global_rule(info["agents_md_path"], UNIFIED_TOKENSAFE_RULE)
@@ -2130,7 +2132,9 @@ WantedBy=default.target
 
             managed_plugin_path = info.get("managed_plugin_path")
             if managed_plugin_path:
-                cls._symlink_dir(PROJECT_ROOT, managed_plugin_path)
+                cls._symlink_dir(PROJECT_ROOT, managed_plugin_path, allow_symlink=(os.name != "nt"))
+                if os.name == "nt":
+                    cls._rewrite_plugin_manifests(managed_plugin_path)
 
             installed_json = info.get("installed_json_path")
             if installed_json:
@@ -2182,9 +2186,15 @@ WantedBy=default.target
 
     @staticmethod
     def _remove_path_safely(target_path: Optional[str]) -> bool:
-        """Safely removes a file, symlink, or directory. Returns True if removed."""
+        """Safely removes a file, symlink, junction, or directory. Returns True if removed."""
         if not target_path:
             return False
+        if _is_dir_link(target_path):
+            try:
+                _remove_dir_link(target_path)
+                return True
+            except Exception:
+                return False
         if os.path.islink(target_path) or os.path.isfile(target_path):
             try:
                 os.unlink(target_path)
@@ -2462,29 +2472,38 @@ WantedBy=default.target
         """
         if os.name != "nt" or _is_dir_link(plugin_dir):
             return False
+
+        def _rewrite_mcp_servers(manifest_data: Dict[str, Any]) -> Tuple[bool, bool]:
+            """Rewrites mcpServers.tokensafe to PYTHON_BIN + _mcp_server_path(). Returns (changed, runnable)."""
+            servers = manifest_data.get("mcpServers") if isinstance(manifest_data, dict) else None
+            server = servers.get("tokensafe") if isinstance(servers, dict) else None
+            if not isinstance(server, dict):
+                return False, False
+            cmd = str(server.get("command") or "")
+            args = server.get("args") if isinstance(server.get("args"), list) else []
+            first_arg = str(args[0]) if args else ""
+            needs_rewrite = (
+                cmd in ("sh", "python3", "python")
+                or not first_arg
+                or not os.path.isabs(first_arg)
+                or not os.path.isfile(first_arg)
+                or (cmd != PYTHON_BIN and not os.path.isfile(cmd) and shutil.which(cmd) is None)
+            )
+            if needs_rewrite:
+                server["command"] = PYTHON_BIN
+                server["args"] = [cls._mcp_server_path()]
+                return True, True
+            return False, os.path.isfile(first_arg)
+
         rewrote_mcp = False
         mcp_path = os.path.join(plugin_dir, "mcp_config.json")
         try:
             with open(mcp_path, "r", encoding="utf-8") as handle:
                 mcp_data = json.load(handle)
-            server = ((mcp_data.get("mcpServers") or {}).get("tokensafe") or {})
-            if isinstance(server, dict):
-                cmd = str(server.get("command") or "")
-                args = server.get("args") if isinstance(server.get("args"), list) else []
-                first_arg = str(args[0]) if args else ""
-                needs_rewrite = (
-                    cmd in ("sh", "python3", "python")
-                    or not first_arg
-                    or not os.path.isfile(first_arg)
-                    or (cmd != PYTHON_BIN and not os.path.isfile(cmd) and shutil.which(cmd) is None)
-                )
-                if needs_rewrite:
-                    server["command"] = PYTHON_BIN
-                    server["args"] = [cls._mcp_server_path()]
-                    cls._write_file_safely(mcp_path, json.dumps(mcp_data, indent=2) + "\n")
-                    rewrote_mcp = True
-                elif os.path.isfile(first_arg):
-                    rewrote_mcp = True
+            changed, runnable = _rewrite_mcp_servers(mcp_data)
+            if changed:
+                cls._write_file_safely(mcp_path, json.dumps(mcp_data, indent=2) + "\n")
+            rewrote_mcp = runnable
         except Exception:
             rewrote_mcp = False
 
@@ -2531,6 +2550,8 @@ WantedBy=default.target
             try:
                 with open(path, "r", encoding="utf-8") as handle:
                     manifest = json.load(handle)
+                if name == "kimi.plugin.json":
+                    _rewrite_mcp_servers(manifest)
                 _fix_commands(manifest)
                 cls._write_file_safely(path, json.dumps(manifest, indent=2) + "\n")
             except Exception:

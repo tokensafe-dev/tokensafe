@@ -170,6 +170,98 @@ class InstallerHostMatrixTest(unittest.TestCase):
         self.assertEqual(data["mcpServers"]["tokensafe"]["command"], installer.PYTHON_BIN)
         self.assertTrue(os.path.isfile(data["mcpServers"]["tokensafe"]["args"][0]))
 
+    def test_windows_kimi_install_copies_and_rewrites_kimi_plugin_json(self):
+        tmp = tempfile.mkdtemp(prefix="tokensafe_win_kimi_")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        fake_repo = os.path.join(tmp, "repo")
+        fake_home = os.path.join(tmp, "home")
+        os.makedirs(os.path.join(fake_repo, "hooks"))
+        os.makedirs(os.path.join(fake_repo, "tokensafe"))
+        os.makedirs(os.path.join(fake_repo, "skills", "token-optimizer"))
+        with open(os.path.join(fake_repo, "tokensafe", "mcp_server.py"), "w", encoding="utf-8") as f:
+            f.write("# stub\n")
+        with open(os.path.join(fake_repo, "hooks", "kimi_hook.py"), "w", encoding="utf-8") as f:
+            f.write("# stub\n")
+        with open(os.path.join(fake_repo, "kimi.plugin.json"), "w", encoding="utf-8") as f:
+            json.dump({
+                "name": "tokensafe",
+                "mcpServers": {"tokensafe": {"command": "python3", "args": ["tokensafe/mcp_server.py"]}},
+                "hooks": [{"event": "SessionStart", "command": "python3 hooks/kimi_hook.py", "timeout": 10}],
+            }, f)
+
+        kimi_dir = os.path.join(fake_home, ".kimi-code")
+        managed = os.path.join(kimi_dir, "plugins", "managed", "tokensafe")
+        custom_entry = {
+            "name": "Kimi Code",
+            "type": "kimi_plugin",
+            "config_path": os.path.join(kimi_dir, "mcp.json"),
+            "installed_json_path": os.path.join(kimi_dir, "plugins", "installed.json"),
+            "managed_plugin_path": managed,
+            "skills_path": os.path.join(kimi_dir, "skills", "token-optimizer"),
+            "agents_md_path": os.path.join(kimi_dir, "AGENTS.md"),
+            "detect_path": kimi_dir,
+        }
+        with patch.object(wp.os, "name", "nt"), \
+             patch.dict(installer.AGENTS_REGISTRY, {"kimi": custom_entry}), \
+             patch("tokensafe.installer.HOME", fake_home), \
+             patch("tokensafe.installer.PROJECT_ROOT", fake_repo), \
+             patch.dict(os.environ, {"TOKENSAFE_NO_STABLE_LINK": "1"}):
+            ok, _ = installer.AgentInstaller.install_mcp_config("kimi")
+        self.assertTrue(ok)
+        self.assertFalse(os.path.islink(managed), "Windows Kimi plugin must copy instead of symlinking")
+        with open(os.path.join(managed, "kimi.plugin.json"), "r", encoding="utf-8") as f:
+            kimi_data = json.load(f)
+        srv = kimi_data["mcpServers"]["tokensafe"]
+        self.assertEqual(srv["command"], installer.PYTHON_BIN)
+        self.assertTrue(os.path.isabs(srv["args"][0]))
+        self.assertTrue(srv["args"][0].endswith("mcp_server.py"))
+        hook_cmd = kimi_data["hooks"][0]["command"]
+        self.assertFalse(hook_cmd.startswith("python3 "))
+        self.assertIn(os.path.abspath(os.path.join(managed, "hooks", "kimi_hook.py")), hook_cmd)
+
+    def test_windows_zcode_install_copies_and_rewrites_plugin_manifests(self):
+        tmp = tempfile.mkdtemp(prefix="tokensafe_win_zcode_")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        fake_repo = os.path.join(tmp, "repo")
+        fake_home = os.path.join(tmp, "home")
+        os.makedirs(os.path.join(fake_repo, "hooks"))
+        os.makedirs(os.path.join(fake_repo, "tokensafe"))
+        with open(os.path.join(fake_repo, "tokensafe", "mcp_server.py"), "w", encoding="utf-8") as f:
+            f.write("# stub\n")
+        with open(os.path.join(fake_repo, "hooks", "session_start.py"), "w", encoding="utf-8") as f:
+            f.write("# stub\n")
+        with open(os.path.join(fake_repo, "mcp_config.json"), "w", encoding="utf-8") as f:
+            json.dump({"mcpServers": {"tokensafe": {"command": "sh", "args": ["-c", "exec sh x"]}}}, f)
+        with open(os.path.join(fake_repo, "hooks.json"), "w", encoding="utf-8") as f:
+            json.dump({"token-optimizer": {"SessionStart": [{"type": "command", "command": "python3 hooks/session_start.py"}]}}, f)
+
+        zcode_dir = os.path.join(fake_home, ".zcode")
+        plugin_path = os.path.join(zcode_dir, "cli", "plugins", "tokensafe")
+        custom_entry = {
+            "name": "Z.ai Code",
+            "type": "zcode_json",
+            "config_path": os.path.join(zcode_dir, "cli", "config.json"),
+            "skills_path": os.path.join(zcode_dir, "skills", "token-optimizer"),
+            "plugin_path": plugin_path,
+            "agents_md_path": os.path.join(zcode_dir, "AGENTS.md"),
+            "detect_path": zcode_dir,
+        }
+        with patch.object(wp.os, "name", "nt"), \
+             patch.dict(installer.AGENTS_REGISTRY, {"zcode": custom_entry}), \
+             patch("tokensafe.installer.HOME", fake_home), \
+             patch("tokensafe.installer.PROJECT_ROOT", fake_repo), \
+             patch.dict(os.environ, {"TOKENSAFE_NO_STABLE_LINK": "1"}):
+            ok, _ = installer.AgentInstaller.install_mcp_config("zcode")
+        self.assertTrue(ok)
+        self.assertFalse(os.path.islink(plugin_path), "Windows ZCode plugin must copy instead of symlinking")
+        with open(os.path.join(plugin_path, "mcp_config.json"), "r", encoding="utf-8") as f:
+            mcp_data = json.load(f)
+        self.assertEqual(mcp_data["mcpServers"]["tokensafe"]["command"], installer.PYTHON_BIN)
+        with open(os.path.join(plugin_path, "hooks.json"), "r", encoding="utf-8") as f:
+            hooks_data = json.load(f)
+        hook_cmd = hooks_data["token-optimizer"]["SessionStart"][0]["command"]
+        self.assertIn(os.path.abspath(os.path.join(plugin_path, "hooks", "session_start.py")), hook_cmd)
+
 
 if __name__ == "__main__":
     unittest.main()
