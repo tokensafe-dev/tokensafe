@@ -1,0 +1,134 @@
+name: Install & update E2E
+
+# Proves the channels end to end on a clean Windows runner:
+#   npm  : install the previous release, `tokensafe update --yes`, expect HEAD's version
+#   pip  : same through the wheel
+#   exe  : install the previous Setup silently, `tokensafe update --yes`, expect HEAD
+# The installer workflow already covers a fresh .exe install/uninstall; this one
+# covers the upgrade path (including the self-update added in 5.9.3).
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  npm-update:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install previous npm release then update
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $tags = @(git tag --sort=-v:refname | Where-Object { $_ -match '^v\d+\.\d+\.\d+$' })
+          if ($tags.Count -lt 2) { throw 'need a previous release tag' }
+          $prev = $tags[1].TrimStart('v')
+          Write-Host "current=$version previous=$prev"
+          npm install -g "tokensafe@$prev"
+          $env:TOKENSAFE_HOME = Join-Path $env:RUNNER_TEMP 'ts-home-npm'
+          $env:TOKENSAFE_DATA_DIR = Join-Path $env:RUNNER_TEMP 'ts-data-npm'
+          $env:TOKENSAFE_TELEMETRY_DISABLED = '1'
+          $env:TOKENSAFE_PROXY_DISABLED = '1'
+          $before = tokensafe version
+          Write-Host "before update: $before"
+          tokensafe update --yes
+          $after = tokensafe version
+          Write-Host "after update: $after"
+          if ($after -notmatch "v$version") { throw "npm update left '$after', expected v$version" }
+          tokensafe install --all-detected
+          tokensafe repair --windows-path
+          tokensafe doctor | Out-Host
+          npm uninstall -g tokensafe
+
+  pip-update:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install previous PyPI release then update
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $tags = @(git tag --sort=-v:refname | Where-Object { $_ -match '^v\d+\.\d+\.\d+$' })
+          if ($tags.Count -lt 2) { throw 'need a previous release tag' }
+          $prev = $tags[1].TrimStart('v')
+          Write-Host "current=$version previous=$prev"
+          python -m pip install --quiet "tokensafe==$prev"
+          $env:TOKENSAFE_HOME = Join-Path $env:RUNNER_TEMP 'ts-home-pip'
+          $env:TOKENSAFE_DATA_DIR = Join-Path $env:RUNNER_TEMP 'ts-data-pip'
+          $env:TOKENSAFE_TELEMETRY_DISABLED = '1'
+          $env:TOKENSAFE_PROXY_DISABLED = '1'
+          $before = tokensafe version
+          Write-Host "before update: $before"
+          tokensafe update --yes
+          $after = tokensafe version
+          Write-Host "after update: $after"
+          if ($after -notmatch "v$version") { throw "pip update left '$after', expected v$version" }
+          tokensafe install --all-detected
+          python -m pip uninstall -y tokensafe
+
+  exe-upgrade:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install previous .exe then run the built-in updater
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $tags = @(git tag --sort=-v:refname | Where-Object { $_ -match '^v\d+\.\d+\.\d+$' })
+          if ($tags.Count -lt 2) { throw 'need a previous release tag' }
+          $prev = $tags[1].TrimStart('v')
+          Write-Host "current=$version previous=$prev"
+          $dir = Join-Path $env:RUNNER_TEMP "ts-prev-$prev"
+          New-Item -ItemType Directory -Path $dir -Force | Out-Null
+          gh release download "v$prev" --pattern "TokenSafe-Setup-$prev.exe" --dir $dir
+          $setup = Join-Path $dir "TokenSafe-Setup-$prev.exe"
+          $proc = Start-Process -FilePath $setup -PassThru -ArgumentList @(
+            '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'
+          )
+          if (-not $proc.WaitForExit(600000)) { Stop-Process -Id $proc.Id -Force; throw 'previous installer hung' }
+          if ($proc.ExitCode -ne 0) { throw "previous installer exited $($proc.ExitCode)" }
+          $cmd = Join-Path $env:LOCALAPPDATA 'Programs\TokenSafe\bin\tokensafe.cmd'
+          if (-not (Test-Path $cmd)) { throw "no shim at $cmd" }
+          $before = & $cmd version
+          Write-Host "before update: $before"
+          if ($before -notmatch "v$prev") { throw "previous install is '$before', expected v$prev" }
+          $env:TOKENSAFE_HOME = Join-Path $env:RUNNER_TEMP 'ts-home-exe'
+          $env:TOKENSAFE_DATA_DIR = Join-Path $env:RUNNER_TEMP 'ts-data-exe'
+          $env:TOKENSAFE_TELEMETRY_DISABLED = '1'
+          $env:TOKENSAFE_PROXY_DISABLED = '1'
+          & $cmd update --yes
+          $after = & $cmd version
+          Write-Host "after update: $after"
+          if ($after -notmatch "v$version") { throw ".exe update left '$after', expected v$version" }
+          $uninstall = Join-Path $env:LOCALAPPDATA 'Programs\TokenSafe\unins000.exe'
+          if (Test-Path $uninstall) { & $uninstall /VERYSILENT /SUPPRESSMSGBOXES /NORESTART | Out-Null }
