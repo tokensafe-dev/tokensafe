@@ -3,7 +3,7 @@
   "name": "dev.tokensafe/tokensafe",
   "title": "TokenSafe",
   "description": "Context, runtime and review for AI coding agents. One local install.",
-  "version": "5.9.12",
+  "version": "5.9.13",
   "websiteUrl": "https://tokensafe.dev",
   "repository": {
     "url": "https://github.com/tokensafe-dev/tokensafe",
@@ -23,7 +23,7 @@
       "registryType": "npm",
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "tokensafe",
-      "version": "5.9.12",
+      "version": "5.9.13",
       "runtimeHint": "npx",
       "transport": {
         "type": "stdio"
@@ -39,7 +39,7 @@
       "registryType": "pypi",
       "registryBaseUrl": "https://pypi.org",
       "identifier": "tokensafe",
-      "version": "5.9.12",
+      "version": "5.9.13",
       "runtimeHint": "uvx",
       "transport": {
         "type": "stdio"
