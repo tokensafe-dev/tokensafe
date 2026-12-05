@@ -278,6 +278,7 @@ class TestProdChecklist(unittest.TestCase):
             checks = EnvironmentAuditor.prod_checklist()
         self.assertEqual(self._status(checks, "cloud_url"), "pass")
 
+    @unittest.skipIf(os.name == "nt", "Windows ACLs do not expose POSIX mode bits")
     def test_world_readable_license_fails_then_the_fix_tightens_it(self):
         from tokensafe.license_manager import LicenseManager
         tmpdir = tempfile.mkdtemp()
