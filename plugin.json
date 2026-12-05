@@ -1,7 +1,7 @@
 {
   "name": "tokensafe",
   "displayName": "TokenSafe",
-  "version": "5.9.4",
+  "version": "5.9.5",
   "license": "Apache-2.0",
   "description": "TokenSafe cuts what your agent reads, Sextant checks the running app, Review Gatekeeper gates the merge. One local install.",
   "logo": "assets/logo.png",
