@@ -23,6 +23,9 @@ BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, BASE_DIR)
 
 from tokensafe import call_context as _call_context
+# Warm the process-wide SSL context on the main thread before any lazily
+# imported module can build one inside a worker (OpenSSL teardown race).
+from tokensafe import ssl_context as _ssl_context  # noqa: F401
 from tokensafe.compactor import PromptCompactor
 from tokensafe.skeletonizer import Skeletonizer
 from tokensafe.slicer import ToolSlicer
