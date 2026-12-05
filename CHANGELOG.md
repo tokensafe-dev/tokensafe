@@ -1,5 +1,18 @@
 # Changelog
 
+## 5.9.9
+
+### Fixed
+
+- **ZCode no longer registers the MCP server twice.** The ZCode plugin copy
+  included `mcp_config.json` (Antigravity's manifest), so ZCode loaded the
+  user-level `tokensafe` entry **and** a plugin-provided `tokensafe_tokensafe`
+  entry: 16 duplicate tool schemas and two competing MCP processes (observed
+  as MCP disconnecting/flapping). The ZCode and Kimi plugin payloads now
+  exclude `mcp_config.json`; the user-level entry is the single source.
+  `tokensafe doctor` reports `DUPLICATE_ZCODE_MCP` and `doctor --fix` disables
+  a stale plugin manifest (`mcp_config.json.disabled`).
+
 ## 5.9.8
 
 ### Fixed

@@ -2255,7 +2255,10 @@ WantedBy=default.target
                 cls._symlink_skill(info["skills_path"])
 
             if "plugin_path" in info:
-                cls._install_plugin_dir(info["plugin_path"])
+                # mcp_config.json is Antigravity's plugin manifest. ZCode loads
+                # it too and would register a second server (tokensafe_tokensafe)
+                # next to the user-level entry, which makes MCP flap.
+                cls._install_plugin_dir(info["plugin_path"], include_mcp_config=False)
                 if os.name == "nt":
                     cls._rewrite_plugin_manifests(info["plugin_path"])
 
@@ -2283,7 +2286,7 @@ WantedBy=default.target
             managed_plugin_path = info.get("managed_plugin_path")
             plugin_ready = False
             if managed_plugin_path:
-                copied = cls._install_plugin_dir(managed_plugin_path)
+                copied = cls._install_plugin_dir(managed_plugin_path, include_mcp_config=False)
                 if os.name == "nt":
                     plugin_ready = cls._rewrite_plugin_manifests(managed_plugin_path)
                 else:
@@ -2666,6 +2669,7 @@ WantedBy=default.target
             return False, cls._server_runnable(server)
 
         rewrote_mcp = False
+        kimi_ready = False
         mcp_path = os.path.join(plugin_dir, "mcp_config.json")
         try:
             with open(mcp_path, "r", encoding="utf-8") as handle:
@@ -2721,12 +2725,12 @@ WantedBy=default.target
                 with open(path, "r", encoding="utf-8") as handle:
                     manifest = json.load(handle)
                 if name == "kimi.plugin.json":
-                    _rewrite_mcp_servers(manifest)
+                    _kimi_changed, kimi_ready = _rewrite_mcp_servers(manifest)
                 _fix_commands(manifest)
                 cls._write_file_safely(path, json.dumps(manifest, indent=2) + "\n")
             except Exception:
                 continue
-        return rewrote_mcp
+        return rewrote_mcp or kimi_ready
 
     _PLUGIN_PAYLOAD = (
         "hooks", "skills", "bin", "mcp_config.json", "hooks.json",
@@ -2735,14 +2739,15 @@ WantedBy=default.target
     _PLUGIN_COPY_IGNORE = shutil.ignore_patterns(".git", "__pycache__", "node_modules", "*.pyc")
 
     @classmethod
-    def _install_plugin_dir(cls, target: str) -> bool:
-        """Windows copies the payload a host loads; POSIX keeps the symlink."""
-        if os.name != "nt":
+    def _install_plugin_dir(cls, target: str, include_mcp_config: bool = True) -> bool:
+        """Copies the payload a host loads; POSIX symlinks only when no host-
+        specific manifest exclusion is needed (a symlink exposes the repo root)."""
+        if os.name != "nt" and include_mcp_config:
             return cls._symlink_dir(PROJECT_ROOT, target)
-        return cls._copy_plugin_payload(_asset_root(), target)
+        return cls._copy_plugin_payload(_asset_root(), target, include_mcp_config=include_mcp_config)
 
     @classmethod
-    def _copy_plugin_payload(cls, asset_root: str, target: str) -> bool:
+    def _copy_plugin_payload(cls, asset_root: str, target: str, include_mcp_config: bool = True) -> bool:
         """Copies only the files an agent plugin loads (not the whole repo)."""
         if os.path.isdir(target) and not _is_dir_link(target):
             shutil.rmtree(_win_long(target), ignore_errors=True)
@@ -2759,7 +2764,11 @@ WantedBy=default.target
         if not os.path.isdir(engine_src):
             engine_src = os.path.join(PROJECT_ROOT, "tokensafe")
         entries: List[Tuple[str, str]] = [("tokensafe", engine_src)]
-        entries.extend((rel, os.path.join(asset_root, rel)) for rel in cls._PLUGIN_PAYLOAD)
+        entries.extend(
+            (rel, os.path.join(asset_root, rel))
+            for rel in cls._PLUGIN_PAYLOAD
+            if include_mcp_config or rel != "mcp_config.json"
+        )
         copied = False
         for rel, src in entries:
             if not os.path.exists(src):

@@ -840,6 +840,25 @@ class EnvironmentAuditor:
                     })
             except Exception:
                 pass
+        try:
+            home = os.path.expanduser("~")
+            zcode_cfg = os.path.join(home, ".zcode", "cli", "config.json")
+            zcode_plugin = os.path.join(home, ".zcode", "cli", "plugins", "tokensafe", "mcp_config.json")
+            if os.path.isfile(zcode_cfg) and os.path.isfile(zcode_plugin):
+                with open(zcode_cfg, "r", encoding="utf-8") as handle:
+                    data = json.load(handle)
+                servers = ((data.get("mcp") or {}).get("servers") or {})
+                if isinstance(servers, dict) and "tokensafe" in servers:
+                    issues.append({
+                        "type": "DUPLICATE_ZCODE_MCP",
+                        "path": zcode_plugin,
+                        "description": (
+                            "ZCode loads the user-level tokensafe server and a second one from "
+                            "the plugin mcp_config.json; disable the plugin manifest and restart ZCode"
+                        ),
+                    })
+        except Exception:
+            pass
         return issues
 
     @classmethod
@@ -994,6 +1013,20 @@ class EnvironmentAuditor:
                         skipped.append(f"Could not rewrite Windows Antigravity plugin manifests in {plugin_dir}")
             except Exception as exc:
                 skipped.append(f"Could not repair Windows Antigravity plugin: {exc}")
+
+        # 2c. ZCode must not declare the same server twice (user-level + plugin).
+        zcode_plugin = os.path.join(os.path.expanduser("~"), ".zcode", "cli", "plugins", "tokensafe", "mcp_config.json")
+        zcode_cfg = os.path.join(os.path.expanduser("~"), ".zcode", "cli", "config.json")
+        if os.path.isfile(zcode_plugin) and os.path.isfile(zcode_cfg):
+            try:
+                with open(zcode_cfg, "r", encoding="utf-8") as handle:
+                    zcode_data = json.load(handle)
+                zcode_servers = ((zcode_data.get("mcp") or {}).get("servers") or {})
+                if isinstance(zcode_servers, dict) and "tokensafe" in zcode_servers:
+                    os.replace(zcode_plugin, zcode_plugin + ".disabled")
+                    fixed.append(f"Disabled duplicate ZCode plugin MCP manifest ({zcode_plugin}.disabled); restart ZCode")
+            except Exception as exc:
+                skipped.append(f"Could not disable duplicate ZCode plugin manifest: {exc}")
 
         # 3. Consolidate cross-IDE ghost rule duplicates & strip large dead HTML comment blocks
         ghost = cls.audit_ghost_tokens(root)
