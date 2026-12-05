@@ -1,5 +1,15 @@
 # Changelog
 
+## 5.9.8
+
+### Fixed
+
+- **No false "TokenSafe proxy did not answer" after install/update.** The
+  daemon was probed once after ~4.8 s; on slower machines launchd was still
+  importing the engine and the command warned even though the proxy came up
+  seconds later. `proxy_on` now waits up to 15 s and the install/update
+  health assertion up to 10 s.
+
 ## 5.9.7
 
 ### Fixed
