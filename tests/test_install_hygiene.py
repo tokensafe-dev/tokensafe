@@ -31,6 +31,56 @@ class ChannelTest(unittest.TestCase):
         self.assertEqual(hygiene._channel(r"C:\Users\a\.local\bin\tokensafe"), "git")
 
 
+class ExeUpdateTest(unittest.TestCase):
+    def test_up_to_date_does_not_download(self):
+        from tokensafe.version_checker import CURRENT_VERSION
+        with patch.object(hygiene, "is_exe_install", return_value=True), \
+             patch.object(hygiene, "_latest_version", return_value=CURRENT_VERSION), \
+             patch.object(hygiene, "_download") as download:
+            result = hygiene.update_exe(yes=True)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["action"], "up-to-date")
+        download.assert_not_called()
+
+    def test_non_interactive_requires_yes(self):
+        with patch.object(hygiene, "is_exe_install", return_value=True), \
+             patch.object(hygiene, "_latest_version", return_value="99.0.0"), \
+             patch.object(hygiene.sys.stdin, "isatty", return_value=False):
+            result = hygiene.update_exe(yes=False)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["action"], "confirmation-required")
+
+    def test_download_and_silent_install(self):
+        def fake_download(_url, dest):
+            with open(dest, "wb") as handle:
+                handle.write(b"MZ" + b"\0" * 1_100_000)
+
+        completed = type("R", (), {"returncode": 0})()
+        with patch.object(hygiene, "is_exe_install", return_value=True), \
+             patch.object(hygiene, "_latest_version", return_value="99.0.0"), \
+             patch.object(hygiene, "_download", side_effect=fake_download), \
+             patch.object(hygiene.subprocess, "run", return_value=completed) as run:
+            result = hygiene.update_exe(yes=True)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["action"], "installed")
+        self.assertEqual(result["version"], "99.0.0")
+        flags = run.call_args[0][0]
+        self.assertIn("/VERYSILENT", flags)
+        self.assertIn("/SUPPRESSMSGBOXES", flags)
+
+    def test_rejects_a_non_pe_download(self):
+        def fake_download(_url, dest):
+            with open(dest, "wb") as handle:
+                handle.write(b"<html>" + b"\0" * 1_100_000)
+
+        with patch.object(hygiene, "is_exe_install", return_value=True), \
+             patch.object(hygiene, "_latest_version", return_value="99.0.0"), \
+             patch.object(hygiene, "_download", side_effect=fake_download):
+            result = hygiene.update_exe(yes=True)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["action"], "invalid-download")
+
+
 class FindInstallsTest(unittest.TestCase):
     def test_finds_each_launcher_on_path(self):
         tmp = tempfile.mkdtemp(prefix="ts_hygiene_")

@@ -3951,10 +3951,10 @@ WantedBy=default.target
         return candidates[0] if candidates else None
 
     @classmethod
-    def self_update(cls):
+    def self_update(cls, yes: bool = False):
         """
         One-click self update for TokenSafe:
-        1. Detects package installation source (git, npm, pip).
+        1. Detects package installation source (git, npm, pip, .exe).
         2. Upgrades TokenSafe engine to latest release.
         3. Re-synchronizes MCP configs and rules for all active agents.
         4. Refreshes local version cache and restarts running MCP daemons.
@@ -3962,6 +3962,29 @@ WantedBy=default.target
         print(f"\n{BOLD}{CYAN}╔════════════════════════════════════════════════════════════════════╗{RESET}")
         print(f"{BOLD}{CYAN}║             ⚡ TOKENSAFE ONE-CLICK SELF-UPDATE ⚡                 ║{RESET}")
         print(f"{BOLD}{CYAN}╚════════════════════════════════════════════════════════════════════╝{RESET}\n")
+
+        # 0. Inno Setup installs cannot be replaced through npm/pip: download
+        # the pinned Setup and run it silently, then exit (the on-disk engine
+        # was replaced under this process).
+        if os.name == "nt":
+            from tokensafe import install_hygiene
+            if install_hygiene.is_exe_install():
+                result = install_hygiene.update_exe(yes=yes)
+                action = result.get("action")
+                if result.get("ok") and action == "up-to-date":
+                    print(f"  {GREEN}✔{RESET} TokenSafe v{result.get('version')} is already current.")
+                elif result.get("ok") and action == "installed":
+                    print(f"  {GREEN}✔{RESET} TokenSafe v{result.get('version')} installed.")
+                    print(f"  {CYAN}→{RESET} Restart your agent host to load the new engine.")
+                    sys.exit(0)
+                elif action == "declined":
+                    print(f"  {YELLOW}⚠{RESET} Update cancelled.")
+                elif action == "confirmation-required":
+                    print(f"  {YELLOW}⚠{RESET} Non-interactive shell: rerun with `tokensafe update --yes`.")
+                else:
+                    print(f"  {RED}✖{RESET} .exe update failed: {result.get('error') or action}")
+                    print(f"  Manual installer: {result.get('url') or 'https://github.com/tokensafe-dev/tokensafe/releases/latest/download/TokenSafe-Setup.exe'}")
+                return
 
         # 1. Check if git clone installation (e.g. ~/.tokensafe)
         is_git_clone = os.path.isdir(os.path.join(PROJECT_ROOT, ".git"))

@@ -14,6 +14,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from typing import Any, Dict, List, Optional
 
@@ -275,3 +276,90 @@ def dedupe(keep_channel: str, yes: bool = False) -> Dict[str, Any]:
 def _running_from_pip() -> bool:
     module = os.path.abspath(__file__)
     return "site-packages" in module.lower() or "dist-packages" in module.lower()
+
+
+def is_exe_install() -> bool:
+    """True when this process runs from the Inno Setup tree."""
+    canonical = canonical_bin_dir()
+    return bool(canonical and os.path.isfile(os.path.join(canonical, "tokensafe.cmd")))
+
+
+def _latest_version() -> str:
+    try:
+        from tokensafe.version_checker import VersionChecker
+        info = VersionChecker.check_version(force_fetch=True)
+        return str(info.get("latest_version") or "")
+    except Exception:
+        return ""
+
+
+def _download(url: str, dest: str) -> None:
+    import urllib.request
+
+    from tokensafe.ssl_context import shared_ssl_context
+    request = urllib.request.Request(url, headers={"User-Agent": "TokenSafe-Update"})
+    with urllib.request.urlopen(request, timeout=120, context=shared_ssl_context()) as response:
+        with open(dest, "wb") as handle:
+            while True:
+                chunk = response.read(1 << 20)
+                if not chunk:
+                    break
+                handle.write(chunk)
+
+
+def update_exe(yes: bool = False) -> Dict[str, Any]:
+    """Downloads and runs the pinned Setup for the current .exe install.
+
+    Returns a report; the caller exits after a successful install because the
+    on-disk engine was replaced under the running process."""
+    result: Dict[str, Any] = {"ok": False, "action": "", "version": "", "log": ""}
+    if not is_exe_install():
+        result["action"] = "not-exe"
+        return result
+    try:
+        from tokensafe.version_checker import CURRENT_VERSION
+    except Exception:
+        CURRENT_VERSION = ""
+    latest = _latest_version()
+    result["latest"] = latest
+    if not latest or (CURRENT_VERSION and latest == CURRENT_VERSION):
+        result.update(ok=True, action="up-to-date", version=CURRENT_VERSION)
+        return result
+    if not yes:
+        if not sys.stdin.isatty():
+            result["action"] = "confirmation-required"
+            return result
+        answer = input(f"Install TokenSafe {latest} now? [Y/n]: ").strip().lower()
+        if answer not in ("", "y", "yes"):
+            result["action"] = "declined"
+            return result
+    url = (
+        f"https://github.com/tokensafe-dev/tokensafe/releases/download/"
+        f"v{latest}/TokenSafe-Setup-{latest}.exe"
+    )
+    temp_dir = tempfile.mkdtemp(prefix="tokensafe-update-")
+    setup = os.path.join(temp_dir, f"TokenSafe-Setup-{latest}.exe")
+    log = os.path.join(temp_dir, "setup.log")
+    try:
+        _download(url, setup)
+        size = os.path.getsize(setup)
+        with open(setup, "rb") as handle:
+            magic = handle.read(2)
+        if magic != b"MZ" or size < 1_000_000:
+            result.update(action="invalid-download", error=f"unexpected installer ({size} bytes)")
+            return result
+        print(f"  Running TokenSafe-Setup-{latest}.exe /VERYSILENT ...")
+        completed = subprocess.run(
+            [setup, "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART",
+             "/CLOSEAPPLICATIONS", f"/LOG={log}"],
+            timeout=900,
+        )
+        result["log"] = log
+        if completed.returncode == 0:
+            result.update(ok=True, action="installed", version=latest)
+        else:
+            result.update(action="installer-failed", error=f"exit {completed.returncode}")
+        return result
+    except Exception as exc:
+        result.update(action="error", error=str(exc), url=url)
+        return result

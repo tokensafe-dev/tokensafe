@@ -16,6 +16,13 @@
 - `.exe` Provision runs `repair --windows-path`; the Finish page runs
   `setup --all` followed by `repair --restart-mcp`, so an upgrade leaves one
   current install and no stale MCP process.
+- **`tokensafe update` works for .exe installs.** It resolves the latest
+  release, downloads the versioned `TokenSafe-Setup-<ver>.exe` from GitHub,
+  validates the PE header/size, runs it with `/VERYSILENT /SUPPRESSMSGBOXES
+  /NORESTART /CLOSEAPPLICATIONS`, and exits so the replaced engine loads on
+  the next start. Interactive shells get a Y/n prompt; `--yes` is required
+  from a non-interactive shell. A failed download/install prints the manual
+  installer URL.
 
 ## 5.9.1
 
