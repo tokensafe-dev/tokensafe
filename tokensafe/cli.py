@@ -333,9 +333,16 @@ def main(argv: Optional[List[str]] = None):
         from tokensafe.version_checker import CURRENT_VERSION, VersionChecker
         print(f"TokenSafe v{CURRENT_VERSION}")
         if "--check" in args or "-c" in args:
-            banner = VersionChecker.get_banner()
+            # A manual check may wait: the hot-path 1.5 s budget turned every
+            # slow link into a false "up to date" (a client on a VPN was told
+            # 5.9.6 was current while the API advertised 5.9.11).
+            info = VersionChecker.check_version(force_fetch=True, timeout=10.0)
+            banner = VersionChecker.get_banner(cache_only=True) if info.get("update_available") else None
             if banner:
                 print(banner)
+            elif info.get("state") == "offline":
+                latest = info.get("latest_version") or "unknown"
+                print(f"\033[33m⚠ Could not reach api.tokensafe.dev — update status unconfirmed (last known latest: {latest}).\033[0m")
             else:
                 print("\033[32m✔ TokenSafe is up to date.\033[0m")
             if "--notify" in args or "--prompt" in args:

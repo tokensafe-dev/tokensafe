@@ -113,11 +113,9 @@ jobs:
           $env:PYTHONUTF8 = '1'
           $before = tokensafe version
           Write-Host "before update: $before"
-          # The previous release's updater may predate the --no-cache-dir fix
-          # (5.9.11): a stale simple-index page would answer "already satisfied"
-          # and hide the rest of the upgrade chain behind it. Purge pip's cache
-          # so this run proves the update path rather than the cache TTL.
-          python -m pip cache purge
+          # From 5.9.11 on, the updater passes --no-cache-dir and verifies the
+          # version that landed, so this hop tests the product path (the purge
+          # that guarded the older updater's stale index is gone).
           tokensafe update --yes
           $after = tokensafe version
           Write-Host "after update: $after"

@@ -302,9 +302,14 @@ def is_exe_install() -> bool:
 
 
 def _latest_version() -> str:
+    # "" means "could not confirm", not "up to date": check_version falls back
+    # to the cached payload when the network fails (state == "offline"), and
+    # that stale latest turned every offline update into a false "current".
     try:
         from tokensafe.version_checker import VersionChecker
-        info = VersionChecker.check_version(force_fetch=True)
+        info = VersionChecker.check_version(force_fetch=True, timeout=10.0)
+        if str(info.get("state") or "") == "offline":
+            return ""
         return str(info.get("latest_version") or "")
     except Exception:
         return ""
@@ -337,9 +342,15 @@ def update_exe(yes: bool = False) -> Dict[str, Any]:
         from tokensafe.version_checker import CURRENT_VERSION
     except Exception:
         CURRENT_VERSION = ""
+    # An unreachable API is not "already current": the previous cache made the
+    # updater claim up-to-date while GitHub had a newer Setup (a client on a
+    # slow link could never update through the engine).
     latest = _latest_version()
     result["latest"] = latest
-    if not latest or (CURRENT_VERSION and latest == CURRENT_VERSION):
+    if not latest:
+        result.update(action="check-failed", error="api.tokensafe.dev unreachable")
+        return result
+    if CURRENT_VERSION and latest == CURRENT_VERSION:
         result.update(ok=True, action="up-to-date", version=CURRENT_VERSION)
         return result
     if not yes:

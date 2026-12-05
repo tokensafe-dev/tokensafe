@@ -4020,6 +4020,10 @@ WantedBy=default.target
                     print(f"  {YELLOW}⚠{RESET} Update cancelled.")
                 elif action == "confirmation-required":
                     print(f"  {YELLOW}⚠{RESET} Non-interactive shell: rerun with `tokensafe update --yes`.")
+                elif action == "check-failed":
+                    print(f"  {YELLOW}⚠{RESET} Could not check for updates: {result.get('error')}")
+                    print("  Download the latest Setup directly:")
+                    print("  https://github.com/tokensafe-dev/tokensafe/releases/latest/download/TokenSafe-Setup.exe")
                 else:
                     print(f"  {RED}✖{RESET} .exe update failed: {result.get('error') or action}")
                     print(f"  Manual installer: {result.get('url') or 'https://github.com/tokensafe-dev/tokensafe/releases/latest/download/TokenSafe-Setup.exe'}")
