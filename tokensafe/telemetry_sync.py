@@ -545,7 +545,16 @@ class TelemetrySync:
                         "platform": _PLATFORM_TAG,
                     }))
 
+                _first_batch = True
                 for i in range(0, len(formatted_items), batch_size):
+                    if not _first_batch:
+                        # Bunny's edge closes bursts without a response ("remote
+                        # end closed connection without response") — a client
+                        # draining 500 events at 20/batch tripped it after ~4
+                        # requests. 3 req/s is plenty for a backlog and safe for
+                        # the edge.
+                        time.sleep(0.35)
+                    _first_batch = False
                     batch_items = formatted_items[i:i + batch_size]
                     chunk = [item[1] for item in batch_items if item[1] is not None]
                     body_dict = {

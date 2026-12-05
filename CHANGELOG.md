@@ -9,6 +9,10 @@
   "sent", so a client could drain its queue while the dashboard stayed flat.
   Sync now sums `records_saved`/`duplicates` and prints
   `New rows accepted: N (duplicates: M)`.
+- **Backlog sync no longer trips the edge.** Draining ~500 events at 20/batch
+  sent ~4 requests per second; Bunny's edge closed the next one without a
+  response ("remote end closed connection without response"). Batches are now
+  spaced (3 req/s), which is invisible for a normal 1–2 batch sync.
 
 ## 5.9.13
 
