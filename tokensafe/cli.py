@@ -2384,7 +2384,8 @@ def main(argv: Optional[List[str]] = None):
 
         print("  To authorize this device and connect your account:")
         print(f"    1. Confirm code:  \033[1m\033[33m{user_code}\033[0m")
-        print(f"    2. In browser at: {verif_url}\n")
+        print(f"    2. In browser at: {verif_url}")
+        print("    3. Sign in and click Confirm to authorize this device.\n")
 
         # Attempt to open browser automatically
         try:
