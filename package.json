@@ -1,7 +1,7 @@
 {
   "name": "tokensafe",
   "mcpName": "dev.tokensafe/tokensafe",
-  "version": "5.8.0",
+  "version": "5.8.1",
   "description": "TokenSafe cuts what your agent reads, Sextant checks the running app, Review Gatekeeper gates the merge. One local install.",
   "main": "bin/tokensafe.js",
   "bin": {
