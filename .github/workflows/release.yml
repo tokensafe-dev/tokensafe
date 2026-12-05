@@ -21,8 +21,10 @@ jobs:
     # or touch an existing GitHub release.
     if: github.event_name == 'push' || inputs.publish_ref == ''
     runs-on: ubuntu-latest
-    # A wedged step must fail on a budget, never run for hours.
-    timeout-minutes: 40
+    # A wedged step must fail on a budget, never run for hours. The npm
+    # tarball verify alone polls for up to 65 minutes (5.9.8 took ~60), so a
+    # 40-minute job budget cancelled the run before its own verify finished.
+    timeout-minutes: 90
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
