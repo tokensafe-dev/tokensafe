@@ -60,7 +60,7 @@ from tokensafe.session_context import current_root, current_session_id
 
 SERVER_INFO = {
     "name": "tokensafe-mcp",
-    "version": "5.8.3"
+    "version": "5.9.0"
 }
 
 # MCP client attribution: the initialize handshake carries clientInfo, which
@@ -3693,6 +3693,11 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
     try:
         from tokensafe.protocol_enforcement import mark_mcp_server_alive
         mark_mcp_server_alive(_workspace_root() or "")
+    except Exception:
+        pass
+    try:
+        from tokensafe.mcp_status import touch
+        touch()
     except Exception:
         pass
     if requested_name != "session_context":
@@ -8031,6 +8036,22 @@ def run_mcp_server():
     _LAST_ACTIVITY = time.time()
     _RELOAD_PENDING = False
     _SERVER_ACTIVE = True
+    # Every launch path (tokensafe-mcp, `tokensafe mcp`) reaches run_mcp_server;
+    # self-heal belongs here so an upgrade cannot be bypassed.
+    try:
+        if "unittest" not in sys.modules and "pytest" not in sys.modules:
+            from tokensafe.installer import AgentInstaller
+            AgentInstaller.spawn_self_heal_background()
+    except Exception:
+        pass
+    # Versioned liveness record: doctor can compare the engine a host is
+    # actually running with the one installed (see tokensafe.mcp_status).
+    try:
+        from tokensafe.mcp_status import register
+        from tokensafe.version_checker import CURRENT_VERSION as _server_version
+        register(_server_version, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+    except Exception:
+        pass
     # Cross-process liveness for strict hook enforcement: the PreToolUse hook
     # treats a fresh marker as proof the MCP tools are reachable and keeps
     # denying raw reads instead of degrading to advise.
@@ -8123,16 +8144,17 @@ def run_mcp_server():
             if auto_reload and _get_watched_mtimes() != initial_mtimes:
                 _RELOAD_PENDING = True
     finally:
+        try:
+            from tokensafe.mcp_status import unregister
+            unregister()
+        except Exception:
+            pass
         _drain_calls(_drain_seconds())
         _SERVER_ACTIVE = False
 
 def main():
-    if "unittest" not in sys.modules and "pytest" not in sys.modules:
-        try:
-            from tokensafe.installer import AgentInstaller
-            AgentInstaller.spawn_self_heal_background()
-        except Exception:
-            pass
+    # Self-heal is spawned by run_mcp_server itself so `tokensafe mcp` (which
+    # calls it directly) cannot bypass the post-upgrade repair.
     run_mcp_server()
 
 if __name__ == "__main__":

@@ -804,6 +804,33 @@ def main(argv: Optional[List[str]] = None):
         else:
             AgentInstaller.run_interactive_uninstall()
 
+    elif command in ("repair", "fix-wiring"):
+        from tokensafe.installer import AgentInstaller
+        import json as _json
+        res = AgentInstaller.repair_all(
+            restart_mcp="--restart-mcp" in args,
+            include_project="--project" in args or "--all" in args,
+        )
+        if "--json" in args:
+            print(_json.dumps(res, indent=2))
+        else:
+            print("\n\033[1m\033[36m🔧 TOKENSAFE WIRING REPAIR 🔧\033[0m\n")
+            for key, item in res["agents"].items():
+                status = "\033[32m✔\033[0m" if item["success"] else "\033[31m✖\033[0m"
+                print(f"  {status} \033[1m{item['name']:<28}\033[0m: {item['message']}")
+            for path in res["rules"].get("changed", []):
+                print(f"  \033[32m✔\033[0m rules refreshed: {path}")
+            for path in res.get("project_rules", []):
+                print(f"  \033[32m✔\033[0m project rules refreshed: {path}")
+            for path, err in res.get("failures", {}).items():
+                print(f"  \033[31m✖\033[0m {path}: {err}")
+            if res.get("restarted_mcp"):
+                print(f"  \033[32m✔\033[0m stopped {res['restarted_mcp']} stale MCP server(s)")
+            if res.get("failures"):
+                print("\n\033[33m⚠ Repair finished with failures — fix them and rerun `tokensafe repair`.\033[0m\n")
+            else:
+                print("\n\033[32m✔ Wiring, rules and MCP entries are current. Restart your agent host to load them.\033[0m\n")
+
     elif command in ("update", "upgrade"):
         from tokensafe.installer import AgentInstaller
         AgentInstaller.self_update()
@@ -1984,6 +2011,20 @@ def main(argv: Optional[List[str]] = None):
                 print(f"  \033[33m⚠\033[0m {item}")
             if not fix_res.get("fixed") and not fix_res.get("skipped"):
                 print("  \033[32m✔\033[0m No auto-fixable config or ghost-token issues found.")
+            # --fix also reconciles wiring and rules: the old auto_fix only
+            # cleaned configs and never rewrote a stale instruction block.
+            try:
+                from tokensafe.installer import AgentInstaller
+                repair_res = AgentInstaller.repair_all(include_project=True)
+                for key, item in repair_res["agents"].items():
+                    status = "\033[32m✔\033[0m" if item["success"] else "\033[31m✖\033[0m"
+                    print(f"  {status} {item['name']}: {item['message']}")
+                for path in repair_res["rules"].get("changed", []):
+                    print(f"  \033[32m✔\033[0m rules refreshed: {path}")
+                for path, err in repair_res.get("failures", {}).items():
+                    print(f"  \033[31m✖\033[0m {path}: {err}")
+            except Exception as exc:
+                print(f"  \033[33m⚠\033[0m wiring repair failed: {exc}")
             print()
 
         print(EnvironmentAuditor.format_cli_report())

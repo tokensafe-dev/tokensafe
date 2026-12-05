@@ -95,9 +95,13 @@ class WindowsInstallerAssetsTest(unittest.TestCase):
 
     def test_runtime_manifest_is_what_the_bootstrapper_reads(self):
         source = BOOTSTRAP_PATH.read_text(encoding="utf-8")
-        self.assertRegex(source, r"targets\.'win32-x64'")
+        # The bootstrapper maps PROCESSOR_ARCHITECTURE to a manifest key.
+        self.assertRegex(source, r"targets\.\$arch")
+        self.assertIn("'win32-x64'", source)
+        self.assertIn("'win32-arm64'", source)
         manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
         self.assertIn("win32-x64", manifest["targets"])
+        self.assertIn("win32-arm64", manifest["targets"])
 
 
 if __name__ == "__main__":

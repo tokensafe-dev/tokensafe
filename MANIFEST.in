@@ -1,5 +1,13 @@
 include README.md
 include LICENSE
+include hooks.json
+include mcp_config.json
+include plugin.json
+include kimi.plugin.json
+recursive-include hooks *
+recursive-include skills *
+recursive-include bin *
+recursive-include assets logo.png
 include tokensafe/panel/assets/*.html
 include tokensafe/panel/assets/*.png
 recursive-include tokensafe/panel/assets/fonts *

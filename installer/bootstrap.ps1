@@ -32,6 +32,9 @@ if (-not $TokenSafeHome) {
 }
 $Script:LogPath = Join-Path $TokenSafeHome 'install.log'
 $Script:Python = ''
+# Child CLI calls (install --self-heal, setup) must share this home;
+# otherwise a CI/install smoke test writes the marker to the real profile.
+$env:TOKENSAFE_HOME = $TokenSafeHome
 
 function Write-Step {
     param([string]$Message)
@@ -152,11 +155,16 @@ function Get-ManagedPython {
     if (-not (Test-Path $manifestPath)) { throw "Missing runtime manifest: $manifestPath" }
     $manifest = Get-Content -Path $manifestPath -Raw | ConvertFrom-Json
 
-    if ($env:PROCESSOR_ARCHITECTURE -ne 'AMD64') {
+    $arch = switch ($env:PROCESSOR_ARCHITECTURE) {
+        'AMD64' { 'win32-x64' }
+        'ARM64' { 'win32-arm64' }
+        default { $null }
+    }
+    if (-not $arch) {
         throw "No pinned CPython build for $($env:PROCESSOR_ARCHITECTURE); install Python 3.10+ from python.org."
     }
-    $target = $manifest.targets.'win32-x64'
-    if (-not $target) { throw 'The runtime manifest has no win32-x64 target.' }
+    $target = $manifest.targets.$arch
+    if (-not $target) { throw "The runtime manifest has no $arch target." }
 
     $runtimeDir = Join-Path $TokenSafeHome ("runtime\{0}-{1}" -f $manifest.python, $manifest.release)
     $marker = Join-Path $runtimeDir '.complete'
@@ -239,6 +247,19 @@ try {
     }
 
     New-CliShims -Python $Script:Python
+
+    if ($Mode -eq 'Provision') {
+        # Silent .exe upgrades never reach the Finish page: reconcile the
+        # agent wiring here so an upgrade repairs rules/manifests by itself.
+        Write-Step 'Reconciling agent wiring (install --self-heal)'
+        $previous = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            & $Script:Python (Join-Path $AppDir 'bin\tokensafe') install --self-heal
+        } finally {
+            $ErrorActionPreference = $previous
+        }
+    }
 
     if ($Mode -eq 'Setup') {
         Write-Step 'Configuring detected agents (tokensafe setup --all)'

@@ -82,6 +82,18 @@ jobs:
           Remove-Item -Path (Join-Path $PWD 'bin\tokensafe.cmd') -Force
           Remove-Item -Path (Join-Path $PWD 'bin\agy-tokens.cmd') -Force -ErrorAction SilentlyContinue
 
+      - name: Reconcile wiring on the .exe upgrade path
+        shell: pwsh
+        # Provision now runs `install --self-heal`; on a fresh home it must
+        # record the version and exit 0 without touching any host config.
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tsHome = Join-Path $env:RUNNER_TEMP 'ts-home-repair'
+          & (Join-Path $PWD 'installer\bootstrap.ps1') -AppDir $PWD.Path -Mode Provision -TokenSafeHome $tsHome
+          if ($LASTEXITCODE -ne 0) { throw "bootstrap Provision/self-heal exited with $LASTEXITCODE" }
+          $marker = Join-Path $tsHome 'agents_synced_version'
+          if (-not (Test-Path $marker)) { throw 'self-heal did not record the engine version' }
+
       - name: Build the installer
         shell: pwsh
         run: |
