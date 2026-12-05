@@ -2615,7 +2615,20 @@ def main(argv: Optional[List[str]] = None):
         status_before = TelemetrySync.get_sync_status()
         print(f"  Local recorded events: {status_before['total_local_events']:,}")
         print(f"  Pending sync:          {status_before['pending_events']:,}\n")
+        # A single stalled request used to end the run with a backlog already
+        # partially sent (a client needed a dozen manual retries). Every batch
+        # commits its cursor, so resume from it: retries make real progress
+        # instead of re-sending the queue or giving up.
         res = TelemetrySync.sync(force=force_sync, timeout=timeout, batch_size=batch_size, verbose=True)
+        for _attempt in range(5):
+            if res.get("success"):
+                break
+            error = str(res.get("error") or "")
+            if "Cloud API error" in error or not res.get("synced_events"):
+                break  # auth/quota/HTTP failures do not heal on retry
+            print(f"  \033[33m⚠ {error}\033[0m")
+            print("  \033[36m↻ kept the acknowledged events, resuming from the last synced one…\033[0m")
+            res = TelemetrySync.sync(force=False, timeout=timeout, batch_size=batch_size, verbose=True)
         if res.get("success"):
             print(f"  \033[32m✔ {res.get('message', 'Synchronized successfully.')}\033[0m")
             status_after = TelemetrySync.get_sync_status()

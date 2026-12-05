@@ -98,5 +98,40 @@ class PipSelfUpdateTest(unittest.TestCase):
         self.assertIn("--no-cache-dir", installs[0])
 
 
+class SyncResumeTest(unittest.TestCase):
+    def _run(self, results):
+        from tokensafe import cli
+        from tokensafe.telemetry_sync import TelemetrySync
+
+        calls = []
+        outcomes = list(results)
+
+        def fake_sync(**kwargs):
+            calls.append(kwargs)
+            return outcomes.pop(0)
+
+        status = {"total_local_events": 100, "pending_events": 90, "total_synced_events": 10}
+        with patch.object(TelemetrySync, "sync", side_effect=fake_sync), \
+             patch.object(TelemetrySync, "get_sync_status", return_value=status):
+            cli.main(["sync", "--force", "--timeout", "60", "--batch-size", "50"])
+        return calls
+
+    def test_sync_resumes_after_a_timed_out_batch(self):
+        calls = self._run([
+            {"success": False, "synced_events": 300, "error": "Network error during sync: timed out"},
+            {"success": True, "synced_events": 50, "message": "ok"},
+        ])
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(calls[0]["force"])
+        # The retry must resume from the committed cursor, not rewind again.
+        self.assertFalse(calls[1]["force"])
+
+    def test_sync_does_not_retry_an_http_error(self):
+        calls = self._run([
+            {"success": False, "synced_events": 0, "error": "Cloud API error: 401 Unauthorized"},
+        ])
+        self.assertEqual(len(calls), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
