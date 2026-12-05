@@ -1,5 +1,20 @@
 # Changelog
 
+## 5.9.13
+
+### Fixed
+
+- **"Up to date" no longer means "the check failed".** `tokensafe version
+  --check` used the 1.5 s hot-path budget; on a slow link the request failed,
+  the engine fell back to its cache and printed `✔ TokenSafe is up to date`
+  while the API advertised a newer release. A manual check now waits 10 s and
+  says so when api.tokensafe.dev is unreachable. The .exe updater likewise
+  reports `Could not check for updates` (with the direct Setup link) instead of
+  "already current" when the version service cannot be reached.
+- **E2E tests the updater, not the pip cache.** The pip job no longer purges
+  pip's cache before `tokensafe update`: the previous release's updater now
+  passes `--no-cache-dir`, so the hop proves the product path.
+
 ## 5.9.12
 
 ### Fixed

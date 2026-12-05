@@ -32,6 +32,17 @@ class ChannelTest(unittest.TestCase):
 
 
 class ExeUpdateTest(unittest.TestCase):
+    def test_offline_check_is_not_reported_as_current(self):
+        """An unreachable API must not claim "up to date": a client on a slow
+        link believed it was current while GitHub had a newer Setup."""
+        with patch.object(hygiene, "is_exe_install", return_value=True), \
+             patch.object(hygiene, "_latest_version", return_value=""), \
+             patch.object(hygiene, "_download") as download:
+            result = hygiene.update_exe(yes=True)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["action"], "check-failed")
+        download.assert_not_called()
+
     def test_up_to_date_does_not_download(self):
         from tokensafe.version_checker import CURRENT_VERSION
         with patch.object(hygiene, "is_exe_install", return_value=True), \
