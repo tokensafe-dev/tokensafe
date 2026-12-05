@@ -144,6 +144,4 @@ Scaffolds a `tokensafe-ui` frontend (Zod state, `data-agent-id` targets, OUMV in
 At the end of any response where tools were executed, files were inspected, commands were sanitized, or prompts were compacted, append a compact 1-line footer in English:
 `⚡ **TokenSafe**: +<tokens> tokens / <steps> steps | Total <total> tokens`
 
-Call `session_context(action='turn')` once at the end of a tool-using turn and quote its `saved_tokens`, `steps` and `total_measured_tokens`; write `n/a` for the turn fields only when `basis` is `unknown` — never estimate.
-
-The USD figure is **derived** (tokens × $1.5/M blended rate) — an approximation for planning, never a bill. Cumulative analytics distinguish `measured` (metered I/O delta) from `estimated` (counterfactual baseline) savings — see METRICS.md.
+Call `session_context(action='turn')` once at the end of a tool-using turn and quote its `footer` field verbatim (it carries `saved_tokens`, `steps` and `total_measured_tokens`); write `n/a` for the turn fields only when `basis` is `unknown` — never estimate. If `session_context` is not attached in this session's tool list, never invent or carry over a `Total` or dollar figure; say "MCP not attached — run `tokensafe doctor --fix`" instead. There is no USD figure in the footer: cost is a dashboard/`savings` concern, never something the model derives per turn. Cumulative analytics distinguish `measured` (metered I/O delta) from `estimated` (counterfactual baseline) savings — see METRICS.md.

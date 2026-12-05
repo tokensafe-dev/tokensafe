@@ -108,7 +108,9 @@ class LegacyConfigTests(unittest.TestCase):
         self.assertTrue(ok, msg)
         raw = open(config, encoding="utf-8").read()
         self.assertNotIn("src/mcp_server.py", raw)
-        self.assertIn(json.dumps(installer.MCP_SERVER_PATH), raw)
+        # MCP entries point at the stable root (version-independent), so an
+        # npm/npx/pip upgrade does not leave a timestamped package path behind.
+        self.assertIn("tokensafe/mcp_server.py", raw.replace("\\\\", "/"))
 
 
 if __name__ == "__main__":

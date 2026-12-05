@@ -158,7 +158,7 @@ function platformKey() {
   const arch = process.arch === 'arm64' ? 'arm64' : process.arch === 'x64' ? 'x64' : null;
   if (!arch) return null;
   if (process.platform === 'darwin') return `darwin-${arch}`;
-  if (process.platform === 'win32') return arch === 'x64' ? 'win32-x64' : null;
+  if (process.platform === 'win32') return arch === 'x64' ? 'win32-x64' : arch === 'arm64' ? 'win32-arm64' : null;
   if (process.platform === 'linux') {
     if (!hasGlibc()) return null; // Alpine/musl: no compatible build pinned
     return arch === 'x64' ? 'linux-x64' : arch === 'arm64' ? 'linux-arm64' : null;
@@ -188,8 +188,14 @@ const RUNTIME_PYTHON_LAYOUT = [
   ['python3']
 ];
 
-/** Removes runtime directories this launcher created for an older pin. */
+/** Removes runtime directories this launcher created for an older pin.
+ *
+ * Opt-in: a running MCP server may still execute from an older runtime, and
+ * agent configs embed its absolute interpreter path until the next repair.
+ * Deleting it under a live session is how an upgrade breaks a working host.
+ */
 function pruneStaleRuntimes(keepDir) {
+  if (process.env.TOKENSAFE_PRUNE_RUNTIMES !== '1') return;
   try {
     for (const entry of fs.readdirSync(RUNTIME_ROOT)) {
       const candidate = path.join(RUNTIME_ROOT, entry);

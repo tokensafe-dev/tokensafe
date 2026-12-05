@@ -89,6 +89,14 @@ POINTER_RULE = (
     "never hardcode secret fallbacks; append the `⚡ **TokenSafe**` footer from `session_context(action='turn')` on tool-using turns.\n"
 )
 
+CURSOR_MDC_HEADER = (
+    "---\n"
+    "description: TokenSafe token economy, graph-first navigation and context optimization protocol\n"
+    "globs: *\n"
+    "alwaysApply: true\n"
+    "---\n\n"
+)
+
 AGENTS_REGISTRY = {
     "antigravity": {
         "name": "Google Antigravity",
@@ -207,7 +215,31 @@ PROXY_OPT_OUT_FILE = "proxy_opt_out.json"
 
 def _tokensafe_home() -> str:
     return os.environ.get("TOKENSAFE_HOME") or os.path.join(HOME, ".tokensafe")
+def _asset_root() -> str:
+    """Where hooks/skills/manifests live for this install layout.
 
+    npm and .exe trees carry them at the package root; a pip wheel ships
+    them inside ``tokensafe/_bundle`` (see setup.py)."""
+    if os.path.isfile(os.path.join(PROJECT_ROOT, "mcp_config.json")):
+        return PROJECT_ROOT
+    bundle = os.path.join(PROJECT_ROOT, "tokensafe", "_bundle")
+    return bundle if os.path.isdir(bundle) else PROJECT_ROOT
+
+def _win_long(path: str) -> str:
+    """Extended-length prefix for Windows when a path approaches MAX_PATH.
+
+    Only long paths get the prefix: it changes ``os.path`` semantics for
+    relative and UNC edge cases, so short paths stay untouched."""
+    if os.name != "nt" or not path:
+        return path
+    absolute = os.path.abspath(path)
+    if absolute.startswith("\\\\?\\"):
+        return absolute
+    if len(absolute) < 240:
+        return path
+    if absolute.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + absolute[2:]
+    return "\\\\?\\" + absolute
 
 def _is_dir_link(path: str) -> bool:
     """A symlink or (Windows) a directory junction."""
@@ -215,7 +247,21 @@ def _is_dir_link(path: str) -> bool:
         if os.path.islink(path):
             return True
         isjunction = getattr(os.path, "isjunction", None)
-        return bool(isjunction and isjunction(path))
+        if isjunction is not None:
+            return bool(isjunction(path))
+        if os.name == "nt":
+            # Python < 3.12 has no os.path.isjunction. A junction is a
+            # reparse point of MOUNT_POINT type; rmtree would follow it.
+            import stat as _stat
+
+            st = os.lstat(path)
+            attrs = getattr(st, "st_file_attributes", 0)
+            tag = getattr(st, "st_reparse_tag", 0)
+            return bool(
+                attrs & getattr(_stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+                and tag == getattr(_stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
+            )
+        return False
     except OSError:
         return False
 
@@ -288,6 +334,10 @@ def ensure_stable_root(package_root: Optional[str] = None) -> str:
     or above TOKENSAFE_HOME, e.g. a git clone at ~/.tokensafe, which would make
     the link point at its own parent)."""
     root = package_root or PROJECT_ROOT
+    if _asset_root() != PROJECT_ROOT and os.path.normcase(os.path.abspath(root)) == os.path.normcase(os.path.abspath(PROJECT_ROOT)):
+        # pip layout: site-packages is the package root and the bundle lives
+        # inside it; a stable link to a venv path would dangle on recreation.
+        return PROJECT_ROOT
     if os.environ.get("TOKENSAFE_NO_STABLE_LINK", "").strip().lower() in ("1", "true", "yes"):
         return root
     home = _tokensafe_home()
@@ -496,22 +546,91 @@ class AgentInstaller:
         """Re-synchronizes MCP, plugins, skills, rules, and hooks for genuinely installed or already-configured agents.
 
         configured_only (self-heal): touch only agents TokenSafe is already
-        wired into, never an installed agent the user left unconfigured."""
+        wired into, never an installed agent the user left unconfigured.
+        The sync marker advances only when every configured host and every
+        existing global rules file succeeded; failures are persisted so the
+        next start retries instead of believing a half-done upgrade."""
         agents = cls.detect_available_agents()
         synced_count = 0
         details: Dict[str, Any] = {}
+        failures: Dict[str, str] = {}
         for key, info in agents.items():
             configured = cls._is_agent_configured(key, info)
-            if configured or (info.get("installed") and not configured_only):
+            if not (configured or (info.get("installed") and not configured_only)):
+                continue
+            try:
                 ok, msg = cls.install_mcp_config(key)
                 if ok:
                     h_ok, h_msg = cls.install_hooks_config(key)
-                    if h_ok:
-                        msg = f"{msg}; {h_msg}"
+                    msg = f"{msg}; {h_msg}"
                     synced_count += 1
-                details[key] = {"name": info["name"], "success": ok, "message": msg}
-        cls.record_agents_synced()
-        return {"synced_count": synced_count, "agents": details}
+                else:
+                    failures[key] = msg
+            except Exception as exc:
+                ok, msg = False, f"{type(exc).__name__}: {exc}"
+                failures[key] = msg
+            details[key] = {"name": info["name"], "success": ok, "message": msg}
+        rules = cls._refresh_global_rules()
+        for path, err in (rules.get("errors") or {}).items():
+            failures[f"rules:{path}"] = err
+        cls._write_wiring_state(details=details, rules=rules, failures=failures)
+        if not failures:
+            cls.record_agents_synced()
+        return {
+            "synced_count": synced_count,
+            "agents": details,
+            "rules": rules,
+            "failures": failures,
+        }
+
+    # ---- Wiring state + honest self-heal ------------------------------
+
+    @staticmethod
+    def _wiring_state_path() -> str:
+        return os.path.join(_tokensafe_home(), "data", "wiring_state.json")
+
+    @classmethod
+    def _read_wiring_state(cls) -> Dict[str, Any]:
+        try:
+            with open(cls._wiring_state_path(), "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    @classmethod
+    def _write_wiring_state(
+        cls, *, details=None, rules=None, failures=None, notice=None,
+    ) -> None:
+        state = cls._read_wiring_state()
+        state["schema"] = 1
+        state["engine_version"] = _engine_version()
+        state["rules_version"] = (rules or {}).get("version") or cls._rule_version()
+        state["updated_at"] = int(time.time())
+        if details is not None:
+            state["hosts"] = {
+                key: {
+                    "success": bool(value.get("success")),
+                    "message": value.get("message", ""),
+                }
+                for key, value in details.items()
+            }
+        if failures is not None:
+            state["failures"] = failures
+            state["last_attempt"] = int(time.time())
+        if rules is not None:
+            state["rules"] = {
+                "changed": rules.get("changed", []),
+                "current": rules.get("current", []),
+                "errors": rules.get("errors", {}),
+            }
+        if notice:
+            state["notice"] = {"text": notice, "at": int(time.time())}
+        try:
+            os.makedirs(os.path.dirname(cls._wiring_state_path()), exist_ok=True)
+            cls._atomic_write_text(cls._wiring_state_path(), json.dumps(state, indent=2) + "\n")
+        except OSError:
+            pass
 
     # ---- Stable install root + post-upgrade self-heal -----------------
 
@@ -560,7 +679,14 @@ class AgentInstaller:
         version = version or _engine_version()
         if not version:
             return False
-        return _read_text_file(cls._agents_sync_marker_path()) != version
+        if _read_text_file(cls._agents_sync_marker_path()) != version:
+            return True
+        state = cls._read_wiring_state()
+        if state.get("failures"):
+            return True
+        if state.get("rules_version") and state.get("rules_version") != version:
+            return True
+        return False
 
     @classmethod
     def _acquire_self_heal_lock(cls) -> Optional[str]:
@@ -599,6 +725,10 @@ class AgentInstaller:
         version = version or _engine_version()
         if not cls.self_heal_needed(version):
             return {"action": "up-to-date"}
+        state = cls._read_wiring_state()
+        last_attempt = int(state.get("last_attempt") or 0)
+        if state.get("failures") and time.time() - last_attempt < 600:
+            return {"action": "deferred", "retry_in": int(600 - (time.time() - last_attempt))}
         lock = cls._acquire_self_heal_lock()
         if not lock:
             return {"action": "locked"}
@@ -609,7 +739,8 @@ class AgentInstaller:
                 cls.record_agents_synced(version)
                 return {"action": "not-installed"}
             res = cls.refresh_installed_agents(configured_only=True)
-            cls.record_agents_synced(version)
+            if res.get("failures"):
+                return {"action": "partial", "version": version, "failures": res["failures"]}
             return {"action": "refreshed", "synced_count": res.get("synced_count", 0), "version": version}
         except Exception as e:
             return {"action": "error", "error": str(e)}
@@ -627,7 +758,9 @@ class AgentInstaller:
         try:
             if not cls.self_heal_needed(version):
                 return False
-            cmd = [PYTHON_BIN or sys.executable, os.path.join(PROJECT_ROOT, "bin", "tokensafe"), "install", "--self-heal"]
+            # -m works for npm, .exe and pip layouts alike: an installed wheel
+            # has no <package-root>/bin/tokensafe to execute.
+            cmd = [PYTHON_BIN or sys.executable, "-m", "tokensafe.cli", "install", "--self-heal"]
             env = os.environ.copy()
             env["PYTHONPATH"] = PROJECT_ROOT + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
             kwargs: Dict[str, Any] = {
@@ -688,7 +821,9 @@ class AgentInstaller:
         treat ``'`` as quoting, so a Windows profile like ``C:\\Users\\Oleg
         Savelev`` registered a hook that could never start.
         """
-        script = os.path.join(AgentInstaller._install_root(), "hooks", script_name)
+        assets = _asset_root()
+        hooks_root = assets if assets != PROJECT_ROOT else AgentInstaller._install_root()
+        script = os.path.join(hooks_root, "hooks", script_name)
         return quote_hook_command([PYTHON_BIN, script])
 
     BACKUP_KEEP = 5
@@ -876,6 +1011,11 @@ class AgentInstaller:
         from tokensafe.host_capabilities import supports
         if not supports(agent_key, "hooks"):
             return False, "hooks not applicable for this agent"
+        host_info = AGENTS_REGISTRY.get(agent_key) or {}
+        if host_info.get("type") == "plugin":
+            # Plugin hosts declare hooks in their manifest. Falling through
+            # used to write Cursor's hooks.json on every Antigravity install.
+            return True, "hooks are declared by the plugin manifest"
 
         claude_cmd = cls._tokensafe_hook_command("claude_code_hook.py")
         cursor_cmd = cls._tokensafe_hook_command("cursor_hook.py")
@@ -1887,12 +2027,14 @@ WantedBy=default.target
             # hook twice per turn. Remove only stale legacy SYMLINKS — a real
             # directory there is user data and must not be touched.
             target = info["target_path"]
-            cls._symlink_dir(PROJECT_ROOT, target, allow_symlink=(os.name != "nt"))
+            copied = cls._install_plugin_dir(target)
             legacy = info.get("legacy_path")
             if legacy:
                 try:
-                    if os.path.islink(legacy):
-                        os.unlink(legacy)
+                    if _is_dir_link(legacy):
+                        _remove_dir_link(legacy)
+                    elif os.path.isdir(legacy) and cls._legacy_plugin_owned(legacy):
+                        cls._remove_path_safely(legacy)
                 except Exception:
                     pass
             # Once the plugin declares its own mcp_config.json (loaded by
@@ -1910,14 +2052,16 @@ WantedBy=default.target
             elif os.name == "nt" and not plugin_ready:
                 fallback_written = cls._ensure_user_level_tokensafe_mcp()
             gemini_md = os.path.join(info.get("detect_path") or os.path.join(HOME, ".gemini"), "GEMINI.md")
-            if os.path.isfile(gemini_md):
-                try:
-                    with open(gemini_md, "r", encoding="utf-8", errors="replace") as f:
-                        if "<!-- tokensafe -->" in f.read():
-                            cls._inject_global_rule(gemini_md, UNIFIED_TOKENSAFE_RULE)
-                except OSError:
-                    pass
-            action_word = "Installed plugin copy into" if (os.name == "nt" and not _is_dir_link(target)) else "Symlinked plugin into"
+            try:
+                # Always reconcile the global Antigravity rule: injection used
+                # to be gated on the marker already being present, so an
+                # unmarked legacy block survived every upgrade.
+                cls._inject_global_rule(gemini_md, UNIFIED_TOKENSAFE_RULE)
+            except OSError:
+                pass
+            if os.name == "nt" and not plugin_ready and not fallback_written and not copied:
+                return False, f"Could not install the Antigravity plugin into {target} and no MCP fallback was written"
+            action_word = "Installed plugin copy into" if (os.name == "nt" and copied) else "Symlinked plugin into"
             msg = f"{action_word} {target}"
             if migrated:
                 msg += "; migrated user-level MCP entry to the plugin-declared server"
@@ -1941,7 +2085,7 @@ WantedBy=default.target
 
             data["mcpServers"]["tokensafe"] = {
                 "command": PYTHON_BIN,
-                "args": [MCP_SERVER_PATH]
+                "args": [cls._mcp_server_path()]
             }
             data["mcpServers"].pop("tokensafe-mcp", None)
 
@@ -1956,15 +2100,7 @@ WantedBy=default.target
                     cls._symlink_dir(ext_src, info["extension_path"])
 
             if "rules_path" in info:
-                rule_text = (
-                    "---\n"
-                    "description: TokenSafe token economy, graph-first navigation and context optimization protocol\n"
-                    "globs: *\n"
-                    "alwaysApply: true\n"
-                    "---\n\n"
-                    + UNIFIED_TOKENSAFE_RULE
-                )
-                cls._write_file_safely(info["rules_path"], rule_text)
+                cls._write_cursor_rule(info["rules_path"], UNIFIED_TOKENSAFE_RULE)
                 cursorrules = os.path.join(HOME, ".cursorrules")
                 cls._inject_global_rule(cursorrules, UNIFIED_TOKENSAFE_RULE)
 
@@ -1983,7 +2119,7 @@ WantedBy=default.target
 
             data["mcpServers"]["tokensafe"] = {
                 "command": PYTHON_BIN,
-                "args": [MCP_SERVER_PATH]
+                "args": [cls._mcp_server_path()]
             }
             data["mcpServers"].pop("tokensafe-mcp", None)
 
@@ -2012,7 +2148,7 @@ WantedBy=default.target
                     return False, f"Could not read {config_file} ({e}); left untouched"
 
             toml_cmd = json.dumps(PYTHON_BIN)
-            toml_srv = json.dumps(MCP_SERVER_PATH)
+            toml_srv = json.dumps(cls._mcp_server_path())
             server_section = (
                 f'[mcp_servers.tokensafe]\n'
                 f'command = {toml_cmd}\n'
@@ -2032,7 +2168,7 @@ WantedBy=default.target
                 cls._symlink_skill(info["skills_path"])
 
             if "plugin_path" in info:
-                cls._symlink_dir(PROJECT_ROOT, info["plugin_path"])
+                cls._install_plugin_dir(info["plugin_path"])
 
             if "agents_md_path" in info:
                 cls._inject_global_rule(info["agents_md_path"], UNIFIED_TOKENSAFE_RULE)
@@ -2049,7 +2185,7 @@ WantedBy=default.target
                     data["mcpServers"] = {}
                 data["mcpServers"]["tokensafe"] = {
                     "command": PYTHON_BIN,
-                    "args": [MCP_SERVER_PATH]
+                    "args": [cls._mcp_server_path()]
                 }
                 data["mcpServers"].pop("tokensafe-mcp", None)
                 cls._atomic_write_json(config_file, data)
@@ -2073,7 +2209,7 @@ WantedBy=default.target
             data["mcpServers"]["tokensafe"] = {
                 "type": "stdio",
                 "command": PYTHON_BIN,
-                "args": [MCP_SERVER_PATH],
+                "args": [cls._mcp_server_path()],
                 "tools": ["*"]
             }
             data["mcpServers"].pop("tokensafe-mcp", None)
@@ -2095,7 +2231,7 @@ WantedBy=default.target
 
             data["mcp"]["servers"]["tokensafe"] = {
                 "command": PYTHON_BIN,
-                "args": [MCP_SERVER_PATH]
+                "args": [cls._mcp_server_path()]
             }
             data["mcp"]["servers"].pop("tokensafe-mcp", None)
 
@@ -2105,7 +2241,7 @@ WantedBy=default.target
                 cls._symlink_skill(info["skills_path"])
 
             if "plugin_path" in info:
-                cls._symlink_dir(PROJECT_ROOT, info["plugin_path"], allow_symlink=(os.name != "nt"))
+                cls._install_plugin_dir(info["plugin_path"])
                 if os.name == "nt":
                     cls._rewrite_plugin_manifests(info["plugin_path"])
 
@@ -2125,16 +2261,19 @@ WantedBy=default.target
                     data["mcpServers"] = {}
                 data["mcpServers"]["tokensafe"] = {
                     "command": PYTHON_BIN,
-                    "args": [MCP_SERVER_PATH]
+                    "args": [cls._mcp_server_path()]
                 }
                 data["mcpServers"].pop("tokensafe-mcp", None)
                 cls._atomic_write_json(mcp_file, data)
 
             managed_plugin_path = info.get("managed_plugin_path")
+            plugin_ready = False
             if managed_plugin_path:
-                cls._symlink_dir(PROJECT_ROOT, managed_plugin_path, allow_symlink=(os.name != "nt"))
+                copied = cls._install_plugin_dir(managed_plugin_path)
                 if os.name == "nt":
-                    cls._rewrite_plugin_manifests(managed_plugin_path)
+                    plugin_ready = cls._rewrite_plugin_manifests(managed_plugin_path)
+                else:
+                    plugin_ready = bool(copied)
 
             installed_json = info.get("installed_json_path")
             if installed_json:
@@ -2173,6 +2312,11 @@ WantedBy=default.target
                         "logo": "https://tokensafe.dev/ts-logo-black-256.png"
                     })
                 cls._atomic_write_json(installed_json, inst_data)
+
+            # One server, one declaration: once the managed plugin itself
+            # declares a runnable tokensafe server, drop the user-level copy.
+            if plugin_ready:
+                cls._remove_user_level_kimi_mcp()
 
             if "skills_path" in info:
                 cls._symlink_skill(info["skills_path"])
@@ -2435,30 +2579,42 @@ WantedBy=default.target
 
     @classmethod
     def _ensure_user_level_tokensafe_mcp(cls) -> bool:
-        """Windows fallback: writes a runnable tokensafe MCP entry into
-        ~/.gemini/antigravity/mcp_config.json when the plugin copy could not
-        be rewritten (e.g. a symlinked plugin). Leaves disabledMcpServers alone."""
-        cfg_path = os.path.join(HOME, ".gemini", "antigravity", "mcp_config.json")
-        data, err = cls._load_json_with_backup(cfg_path)
-        if err or data is None:
-            return False
-        disabled = data.get("disabledMcpServers")
-        if isinstance(disabled, dict) and "tokensafe" in disabled:
-            return False
-        servers = data.get("mcpServers")
-        if not isinstance(servers, dict):
-            servers = {}
-            data["mcpServers"] = servers
-        desired = {
-            "command": PYTHON_BIN,
-            "args": [cls._mcp_server_path()],
-        }
-        if servers.get("tokensafe") == desired:
-            return True
-        servers["tokensafe"] = desired
-        os.makedirs(os.path.dirname(cfg_path), exist_ok=True)
-        cls._atomic_write_json(cfg_path, data)
-        return True
+        """Windows fallback: writes a runnable entry into BOTH user-level
+
+        Antigravity config locations (variants read different files). Leaves
+        disabledMcpServers alone in each file."""
+        desired = {"command": PYTHON_BIN, "args": [cls._mcp_server_path()]}
+        written = False
+        for index, cfg_path in enumerate((
+            os.path.join(HOME, ".gemini", "antigravity", "mcp_config.json"),
+            os.path.join(HOME, ".gemini", "config", "mcp_config.json"),
+        )):
+            parent = os.path.dirname(cfg_path)
+            # The antigravity file is the documented fallback and is always
+            # created; the config/ variant only when that tree already exists.
+            if index == 1 and not (os.path.isfile(cfg_path) or os.path.isdir(parent)):
+                continue
+            data, err = cls._load_json_with_backup(cfg_path)
+            if err or data is None:
+                continue
+            disabled = data.get("disabledMcpServers")
+            if isinstance(disabled, dict) and "tokensafe" in disabled:
+                continue
+            servers = data.get("mcpServers")
+            if not isinstance(servers, dict):
+                servers = {}
+                data["mcpServers"] = servers
+            if servers.get("tokensafe") == desired:
+                written = True
+                continue
+            servers["tokensafe"] = desired
+            try:
+                os.makedirs(parent, exist_ok=True)
+                cls._atomic_write_json(cfg_path, data)
+                written = True
+            except OSError:
+                continue
+        return written
 
     @classmethod
     def _rewrite_plugin_manifests(cls, plugin_dir: str) -> bool:
@@ -2492,8 +2648,8 @@ WantedBy=default.target
             if needs_rewrite:
                 server["command"] = PYTHON_BIN
                 server["args"] = [cls._mcp_server_path()]
-                return True, True
-            return False, os.path.isfile(first_arg)
+                return True, cls._server_runnable(server)
+            return False, cls._server_runnable(server)
 
         rewrote_mcp = False
         mcp_path = os.path.join(plugin_dir, "mcp_config.json")
@@ -2558,14 +2714,112 @@ WantedBy=default.target
                 continue
         return rewrote_mcp
 
+    _PLUGIN_PAYLOAD = (
+        "hooks", "skills", "bin", "mcp_config.json", "hooks.json",
+        "plugin.json", "kimi.plugin.json", "assets/logo.png",
+    )
+    _PLUGIN_COPY_IGNORE = shutil.ignore_patterns(".git", "__pycache__", "node_modules", "*.pyc")
+
     @classmethod
-    def _symlink_dir(cls, source_path: str, target_path: str, allow_symlink: bool = True):
-        """Safely creates or replaces a symlink (or copy when allow_symlink=False / symlinks fail)."""
+    def _install_plugin_dir(cls, target: str) -> bool:
+        """Windows copies the payload a host loads; POSIX keeps the symlink."""
+        if os.name != "nt":
+            return cls._symlink_dir(PROJECT_ROOT, target)
+        return cls._copy_plugin_payload(_asset_root(), target)
+
+    @classmethod
+    def _copy_plugin_payload(cls, asset_root: str, target: str) -> bool:
+        """Copies only the files an agent plugin loads (not the whole repo)."""
+        if os.path.isdir(target) and not _is_dir_link(target):
+            shutil.rmtree(_win_long(target), ignore_errors=True)
+        elif os.path.lexists(target):
+            try:
+                _remove_dir_link(target)
+            except OSError:
+                return False
+        try:
+            os.makedirs(_win_long(target), exist_ok=True)
+        except OSError:
+            return False
+        engine_src = os.path.join(asset_root, "tokensafe")
+        if not os.path.isdir(engine_src):
+            engine_src = os.path.join(PROJECT_ROOT, "tokensafe")
+        entries: List[Tuple[str, str]] = [("tokensafe", engine_src)]
+        entries.extend((rel, os.path.join(asset_root, rel)) for rel in cls._PLUGIN_PAYLOAD)
+        copied = False
+        for rel, src in entries:
+            if not os.path.exists(src):
+                continue
+            dst = os.path.join(target, rel)
+            try:
+                if os.path.isdir(src):
+                    shutil.copytree(_win_long(src), _win_long(dst), dirs_exist_ok=True,
+                                    ignore=cls._PLUGIN_COPY_IGNORE)
+                else:
+                    parent = os.path.dirname(dst)
+                    if parent:
+                        os.makedirs(_win_long(parent), exist_ok=True)
+                    shutil.copy2(_win_long(src), _win_long(dst))
+                copied = True
+            except OSError:
+                continue
+        return copied and (
+            os.path.isfile(os.path.join(target, "mcp_config.json"))
+            or os.path.isfile(os.path.join(target, "kimi.plugin.json"))
+        )
+
+    @staticmethod
+    def _server_runnable(server: Dict[str, Any]) -> bool:
+        """True when a manifest entry actually starts: real command and script."""
+        command = str(server.get("command") or "")
+        args = server.get("args") if isinstance(server.get("args"), list) else []
+        first = str(args[0]) if args else ""
+        if not command or not first or command in ("sh", "python3", "python"):
+            return False
+        if not os.path.isfile(first):
+            return False
+        return os.path.isfile(command) or shutil.which(command) is not None
+
+    @staticmethod
+    def _legacy_plugin_owned(path: str) -> bool:
+        """True when a legacy directory is an installer-made TokenSafe copy."""
+        try:
+            with open(os.path.join(path, "plugin.json"), "r", encoding="utf-8") as handle:
+                data = json.load(handle)
+            return isinstance(data, dict) and str(data.get("name") or "") == "tokensafe"
+        except (OSError, ValueError):
+            return False
+
+    @staticmethod
+    def _remove_user_level_kimi_mcp() -> bool:
+        """Drops the duplicate user-level Kimi entry once the plugin is runnable."""
+        path = os.path.join(HOME, ".kimi-code", "mcp.json")
+        if not os.path.isfile(path):
+            return False
+        data, err = AgentInstaller._load_json_with_backup(path)
+        if err or not isinstance(data, dict):
+            return False
+        servers = data.get("mcpServers")
+        if isinstance(servers, dict) and "tokensafe" in servers:
+            servers.pop("tokensafe", None)
+            AgentInstaller._atomic_write_json(path, data)
+            return True
+        return False
+
+    @classmethod
+    def _symlink_dir(cls, source_path: str, target_path: str, allow_symlink: bool = True) -> bool:
+        """Creates a symlink, or a copy when symlinks are unavailable.
+
+        Returns True only when the target is usable; callers must not report
+        "installed" after a swallowed copy failure."""
         if not os.path.exists(source_path):
-            return
+            return False
         parent = os.path.dirname(target_path)
         if parent:
-            os.makedirs(parent, exist_ok=True)
+            try:
+                os.makedirs(_win_long(parent), exist_ok=True)
+            except OSError:
+                return False
         # Remove previous link, junction, or directory cleanly
         if _is_dir_link(target_path) or os.path.lexists(target_path):
             try:
@@ -2574,19 +2828,24 @@ WantedBy=default.target
                 elif os.path.isfile(target_path):
                     os.unlink(target_path)
                 else:
-                    shutil.rmtree(target_path)
+                    shutil.rmtree(_win_long(target_path))
             except Exception:
                 pass
         if allow_symlink:
             try:
                 os.symlink(source_path, target_path)
-                return
+                return True
             except Exception:
                 pass
         try:
-            shutil.copytree(source_path, target_path, dirs_exist_ok=True, ignore=shutil.ignore_patterns(".git", "__pycache__", "node_modules", "*.pyc"))
+            shutil.copytree(
+                _win_long(source_path), _win_long(target_path),
+                dirs_exist_ok=True,
+                ignore=shutil.ignore_patterns(".git", "__pycache__", "node_modules", "*.pyc"),
+            )
+            return os.path.isdir(target_path)
         except Exception:
-            pass
+            return False
 
     @classmethod
     def _write_file_safely(cls, file_path: str, content: str):
@@ -2598,30 +2857,76 @@ WantedBy=default.target
             f.write(content)
 
     @classmethod
-    def _inject_global_rule(cls, file_path: str, rule_snippet: str, tag: str = "tokensafe"):
-        """Injects or updates a delimited rule block in a markdown instruction file."""
+    def _inject_global_rule(cls, file_path: str, rule_snippet: str, tag: str = "tokensafe",
+                            version: Optional[str] = None) -> Tuple[bool, str]:
+        """Injects or updates a delimited rule block in a markdown instruction file.
+
+        Returns (changed, reason). A read failure never writes: treating an
+        unreadable file as empty used to replace the user's file with the block.
+        Duplicate blocks collapse to one and a truncated (start-tag-only) block
+        is repaired instead of being left in front of the new text."""
         parent = os.path.dirname(file_path)
         if parent:
             os.makedirs(parent, exist_ok=True)
         content = ""
-        if os.path.exists(file_path):
+        existed = os.path.exists(file_path)
+        if existed:
             try:
-                with open(file_path, "r", encoding="utf-8") as f:
+                with open(file_path, "r", encoding="utf-8", errors="replace") as f:
                     content = f.read()
-            except Exception:
-                content = ""
+            except OSError:
+                return False, "unreadable"
         start_tag = f"<!-- {tag} -->"
         end_tag = f"<!-- /{tag} -->"
+        wrapped = cls._wrapped_rule(rule_snippet, version or cls._rule_version())
+        if wrapped in content:
+            return False, "current"
         pattern = re.compile(rf"{re.escape(start_tag)}.*?{re.escape(end_tag)}", re.DOTALL)
-        wrapped = f"{start_tag}\n{rule_snippet.strip()}\n{end_tag}"
-        if start_tag in content and end_tag in content:
-            new_content = pattern.sub(lambda _: wrapped, content)
+        matches = list(pattern.finditer(content))
+        if matches:
+            parts, cursor = [], 0
+            for idx, match in enumerate(matches):
+                parts.append(content[cursor:match.start()])
+                if idx == 0:
+                    parts.append(wrapped)
+                cursor = match.end()
+            parts.append(content[cursor:])
+            new_content = "".join(parts)
+            new_content = re.sub(r"\n{3,}", "\n\n", new_content)
+            reason = "updated"
         elif start_tag in content:
-            new_content = content.replace(start_tag, wrapped, 1)
+            start = content.index(start_tag)
+            tail = content[start + len(start_tag):]
+            boundary = None
+            for heading in re.finditer(r"(?m)^#{1,3}[ \t]+\S.*$", tail):
+                if not re.search(r"token\s*safe", heading.group(0), re.IGNORECASE):
+                    boundary = heading.start()
+                    break
+            end = start + len(start_tag) + (boundary if boundary is not None else len(tail))
+            new_content = content[:start] + wrapped + ("\n\n" if end < len(content) else "") + content[end:]
+            new_content = re.sub(r"\n{3,}", "\n\n", new_content)
+            reason = "repaired-truncated"
         else:
-            new_content = (content.rstrip() + "\n\n" + wrapped).lstrip()
-        with open(file_path, "w", encoding="utf-8") as f:
-            f.write(new_content)
+            legacy = cls._legacy_rule_sections(content)
+            if len(legacy) > 1:
+                return False, "legacy-ambiguous"
+            if legacy:
+                start, end = legacy[0]
+                new_content = content[:start] + wrapped + ("\n\n" if end < len(content) else "") + content[end:]
+                new_content = re.sub(r"\n{3,}", "\n\n", new_content)
+                reason = "replaced-legacy"
+            elif content.strip():
+                new_content = content.rstrip() + "\n\n" + wrapped + "\n"
+                reason = "appended"
+            else:
+                new_content = wrapped + "\n"
+                reason = "created"
+        if new_content == content:
+            return False, "current"
+        if existed and content:
+            cls._backup_config(file_path)
+        cls._atomic_write_text(file_path, new_content)
+        return True, reason
 
     @classmethod
     def _remove_global_rule(cls, file_path: Optional[str], tag: str = "tokensafe") -> bool:
@@ -2694,7 +2999,7 @@ WantedBy=default.target
         A sibling skill only replaces a missing entry or one this installer owns,
         so a user's own directory of the same name is left alone."""
         for i, (name, link_path) in enumerate(cls._bundled_skill_links(target_path)):
-            skill_src = os.path.join(PROJECT_ROOT, "skills", name)
+            skill_src = os.path.join(_asset_root(), "skills", name)
             if not os.path.isdir(skill_src):
                 continue
             if i > 0 and os.path.lexists(link_path) and not cls._skill_owned_by_tokensafe(link_path, name):
@@ -2737,6 +3042,152 @@ WantedBy=default.target
                 continue
         return False
 
+    _LEGACY_RULE_PATHS = (
+        ".gemini/GEMINI.md",
+        ".gemini/config/GEMINI.md",
+        ".gemini/antigravity/GEMINI.md",
+        ".cursorrules",
+        ".cursor/rules/tokensafe.mdc",
+        ".codeium/windsurf/memories/global_rules.md",
+        ".claude/CLAUDE.md",
+        ".codex/AGENTS.md",
+        ".zcode/AGENTS.md",
+        ".kimi-code/AGENTS.md",
+    )
+
+    @classmethod
+    def _rule_version(cls) -> str:
+        return _engine_version() or "0"
+
+    @staticmethod
+    def _wrapped_rule(rule_snippet: str, version: str) -> str:
+        return (
+            "<!-- tokensafe -->\n"
+            f"<!-- tokensafe:rules v{version} -->\n"
+            f"{rule_snippet.strip()}\n"
+            "<!-- /tokensafe -->"
+        )
+
+    @staticmethod
+    def _legacy_rule_sections(content: str) -> List[Tuple[int, int]]:
+        """Unmarked TokenSafe rule sections, heading to next same/higher heading."""
+        headings = list(re.finditer(r"(?m)^(#{1,3})[ \t]*(.+)$", content))
+        sections: List[Tuple[int, int]] = []
+        for i, heading in enumerate(headings):
+            if not re.search(r"token\s*safe|proof-of-savings", heading.group(2), re.IGNORECASE):
+                continue
+            level = len(heading.group(1))
+            end = len(content)
+            for nxt in headings[i + 1:]:
+                if len(nxt.group(1)) <= level:
+                    end = nxt.start()
+                    break
+            lowered = content[heading.start():end].lower()
+            if "tokensafe" not in lowered:
+                continue
+            if not any(marker in lowered for marker in (
+                "turn savings", "proof-of-savings", "cumulative total", "graph-first",
+            )):
+                continue
+            sections.append((heading.start(), end))
+        return sections
+
+    @classmethod
+    def _rule_targets(cls) -> List[str]:
+        """Every existing global instruction file that can carry our block."""
+        candidates = [
+            info.get(key)
+            for info in AGENTS_REGISTRY.values()
+            for key in ("agents_md_path", "rules_path")
+        ]
+        candidates.extend(os.path.join(HOME, rel) for rel in cls._LEGACY_RULE_PATHS)
+        seen, targets = set(), []
+        for path in candidates:
+            if not path:
+                continue
+            key = os.path.normcase(os.path.abspath(path))
+            if key in seen:
+                continue
+            seen.add(key)
+            targets.append(path)
+        return targets
+
+    @classmethod
+    def _global_rule_current(cls, version: Optional[str] = None) -> bool:
+        """True when a global rule file already carries THIS engine's rule block."""
+        needle = f"<!-- tokensafe:rules v{version or cls._rule_version()} -->"
+        for path in cls._rule_targets():
+            if not os.path.isfile(path):
+                continue
+            try:
+                with open(path, "r", encoding="utf-8", errors="replace") as f:
+                    if needle in f.read():
+                        return True
+            except OSError:
+                continue
+        return False
+
+    @classmethod
+    def _write_cursor_rule(cls, path: str, rule_snippet: str) -> bool:
+        text = CURSOR_MDC_HEADER + cls._wrapped_rule(rule_snippet, cls._rule_version()) + "\n"
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
+                if f.read() == text:
+                    return False
+        except OSError:
+            pass
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        if os.path.exists(path):
+            cls._backup_config(path)
+        cls._atomic_write_text(path, text)
+        return True
+
+    @classmethod
+    def _refresh_global_rules(cls) -> Dict[str, Any]:
+        """Rewrites every existing global rules file that carries a TokenSafe block.
+
+        An upgrade never creates rule files for hosts the user never configured;
+        it only repairs files that already carry our marker or an unmistakable
+        legacy section."""
+        changed: List[str] = []
+        current: List[str] = []
+        errors: Dict[str, str] = {}
+        version = cls._rule_version()
+        for path in cls._rule_targets():
+            if not os.path.isfile(path):
+                continue
+            try:
+                with open(path, "r", encoding="utf-8", errors="replace") as f:
+                    content = f.read()
+            except OSError as exc:
+                errors[path] = str(exc)
+                continue
+            is_mdc = path.lower().endswith(".mdc")
+            has_marker = "<!-- tokensafe -->" in content or "<!-- tokensafe:rules" in content
+            if is_mdc:
+                if not has_marker and "TOKENSAFE GRAPH-FIRST" not in content:
+                    continue
+                try:
+                    did = cls._write_cursor_rule(path, UNIFIED_TOKENSAFE_RULE)
+                except OSError as exc:
+                    errors[path] = str(exc)
+                    continue
+            else:
+                if not has_marker and not cls._legacy_rule_sections(content):
+                    continue
+                try:
+                    did, reason = cls._inject_global_rule(path, UNIFIED_TOKENSAFE_RULE, version=version)
+                except OSError as exc:
+                    errors[path] = str(exc)
+                    continue
+                if reason == "legacy-ambiguous":
+                    errors[path] = "multiple unmarked TokenSafe rule sections; run `tokensafe doctor` and fix manually"
+                    continue
+            (changed if did else current).append(path)
+        return {"changed": changed, "current": current, "errors": errors, "version": version}
+
     @classmethod
     def install_project(
         cls,
@@ -2763,23 +3214,15 @@ WantedBy=default.target
             os.path.join(project_dir, ".cursor", "rules", "tokensafe.mdc"),
         ]
 
-        cursor_mdc_header = (
-            "---\n"
-            "description: TokenSafe token economy, graph-first navigation and context optimization protocol\n"
-            "globs: *\n"
-            "alwaysApply: true\n"
-            "---\n\n"
-        )
-
-        # Rules dedup: when the full protocol is already installed globally,
-        # project files get the short pointer instead of the ~850-token block.
-        project_rule = POINTER_RULE if cls._global_rule_installed() else UNIFIED_TOKENSAFE_RULE
+        # Rules dedup: only a CURRENT global block lets project files shrink to
+        # the pointer. A stale global block must never displace the full rule.
+        project_rule = POINTER_RULE if cls._global_rule_current() else UNIFIED_TOKENSAFE_RULE
 
         created = []
         for rf in rule_files:
             try:
                 if rf.endswith(".mdc"):
-                    cls._write_file_safely(rf, cursor_mdc_header + project_rule)
+                    cls._write_cursor_rule(rf, project_rule)
                 else:
                     cls._inject_global_rule(rf, project_rule)
                 created.append(os.path.relpath(rf, project_dir))
@@ -2812,7 +3255,7 @@ WantedBy=default.target
                         data["mcpServers"] = {}
                     data["mcpServers"]["tokensafe"] = {
                         "command": PYTHON_BIN,
-                        "args": [MCP_SERVER_PATH]
+                        "args": [cls._mcp_server_path()]
                     }
                     data["mcpServers"].pop("tokensafe-mcp", None)
                     cls._atomic_write_json(cursor_mcp, data)
@@ -2861,25 +3304,112 @@ WantedBy=default.target
         config["entries"] = entries
         cls._write_file_safely(config_path, json.dumps(config, indent=2))
 
+    _PROJECT_MARKERS = (".git", "package.json", "pyproject.toml", "Cargo.toml", "go.mod", "AGENTS.md", "CLAUDE.md")
+
+    @classmethod
+    def _looks_like_project(cls, path: str) -> bool:
+        """True only for a directory that is plausibly a user's project.
+
+        Inno runs `setup --all` with System32 as the working directory; without
+        this guard install_project tried (and silently failed) to write rule
+        files there, and never touched the user's repositories."""
+        if not path or not os.path.isdir(path):
+            return False
+        return any(os.path.exists(os.path.join(path, marker)) for marker in cls._PROJECT_MARKERS)
+
     @classmethod
     def install_all(cls, force: bool = False) -> Dict[str, Any]:
         """Automatically installs TokenSafe to all detected (or all registered) AI agents."""
         agents = cls.detect_available_agents()
         results = {}
+        failures: Dict[str, str] = {}
         for key, info in agents.items():
-            if info["installed"] or force:
+            if not (info["installed"] or force):
+                continue
+            try:
                 ok, msg = cls.install_mcp_config(key)
                 if ok:
                     h_ok, h_msg = cls.install_hooks_config(key)
-                    if h_ok:
-                        msg = f"{msg}; {h_msg}"
-                results[key] = {"name": info["name"], "success": ok, "message": msg}
+                    msg = f"{msg}; {h_msg}"
+                else:
+                    failures[key] = msg
+            except Exception as exc:
+                ok, msg = False, f"{type(exc).__name__}: {exc}"
+                failures[key] = msg
+            results[key] = {"name": info["name"], "success": ok, "message": msg}
+        rules = cls._refresh_global_rules()
+        for path, err in (rules.get("errors") or {}).items():
+            failures[f"rules:{path}"] = err
+        cls._write_wiring_state(details=results, rules=rules, failures=failures)
         # Also configure project rules and ensure zero-footprint tokensafe-ui companion CLI
         cls._ensure_tokensafe_ui_global(install_if_missing=True)
-        proj_res = cls.install_project(os.getcwd())
+        cwd = os.getcwd()
+        proj_res = cls.install_project(cwd) if cls._looks_like_project(cwd) else {"created_rules": []}
         return {
             "agents": results,
-            "project_rules": proj_res.get("created_rules", [])
+            "project_rules": proj_res.get("created_rules", []),
+            "rules": rules,
+            "failures": failures,
+        }
+
+    @classmethod
+    def repair_all(
+        cls,
+        restart_mcp: bool = False,
+        include_project: bool = False,
+        project_dir: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Forced reconcile used by `tokensafe repair` and `doctor --fix`.
+
+        Unlike self-heal this is not gated on the version marker: it rewrites
+        every wired host, every existing global rule block (including legacy
+        unmarked ones) and the stable root, then reports per-host failures."""
+        cls._install_root()
+        agents = cls.detect_available_agents()
+        results: Dict[str, Any] = {}
+        failures: Dict[str, str] = {}
+        for key, info in agents.items():
+            if not (info.get("installed") or cls._is_agent_configured(key, info)):
+                continue
+            try:
+                ok, msg = cls.install_mcp_config(key)
+                if ok:
+                    h_ok, h_msg = cls.install_hooks_config(key)
+                    msg = f"{msg}; {h_msg}"
+                else:
+                    failures[key] = msg
+            except Exception as exc:
+                ok, msg = False, f"{type(exc).__name__}: {exc}"
+                failures[key] = msg
+            results[key] = {"name": info["name"], "success": ok, "message": msg}
+        rules = cls._refresh_global_rules()
+        for path, err in (rules.get("errors") or {}).items():
+            failures[f"rules:{path}"] = err
+        project_rules: List[str] = []
+        if include_project:
+            target = project_dir or os.getcwd()
+            if cls._looks_like_project(target):
+                project_rules = cls.install_project(target).get("created_rules", [])
+        notice = None
+        if not failures:
+            version = _engine_version() or ""
+            notice = (
+                f"TokenSafe {version} repaired rules and wiring; "
+                "restart your agent host to load them."
+            )
+        cls._write_wiring_state(details=results, rules=rules, failures=failures, notice=notice)
+        if not failures:
+            cls.record_agents_synced()
+        # --restart-mcp is explicit: stop every running TokenSafe MCP server
+        # (old 5.8.x processes have no version record, so a records-only scan
+        # would miss exactly the process the client is complaining about).
+        restarted = cls.restart_mcp_daemons(kill_running=True) if restart_mcp else 0
+        return {
+            "agents": results,
+            "rules": rules,
+            "failures": failures,
+            "project_rules": project_rules,
+            "restarted_mcp": restarted,
         }
 
     @classmethod
@@ -3193,80 +3723,86 @@ WantedBy=default.target
         return False
 
     @classmethod
-    def restart_mcp_daemons(cls, kill_running: bool = False) -> int:
-        """
-        Touches the MCP reload marker so auto-reconnecting IDEs (Antigravity, Cursor,
-        Claude Code) spawn the updated version.
+    def restart_mcp_daemons(cls, kill_running: bool = False, stale_only: bool = False) -> int:
+        """Touches the MCP reload marker and (opt-in) stops TokenSafe MCP servers.
 
-        By default nothing is killed: running TokenSafe MCP servers belong to live
-        sessions of any host, and a machine-wide SIGTERM during an update kills
-        concurrent sessions' gateways (session-scoped MCP hosts never respawn them).
-        Uninstall flows pass kill_running=True because removing TokenSafe should
-        stop it everywhere.
-        """
+        stale_only=True is used by `tokensafe repair --restart-mcp`: only
+        servers whose recorded engine version/package path differs from the
+        installed one are stopped, so concurrent current sessions keep
+        running. kill_running without stale_only (uninstall) stops every
+        TokenSafe MCP process, including servers started before the version
+        records existed."""
         try:
-            # Data-dir resolution is context-independent (canonical
-            # ~/.tokensafe/data unless TOKENSAFE_DATA_DIR overrides), so one
-            # marker location covers every launch context.
             from tokensafe.paths import resolve_data_dir
             data_dir = resolve_data_dir()
             os.makedirs(data_dir, exist_ok=True)
-            reload_marker = os.path.join(data_dir, ".mcp_reload")
-            with open(reload_marker, "w", encoding="utf-8") as f:
+            with open(os.path.join(data_dir, ".mcp_reload"), "w", encoding="utf-8") as f:
                 f.write(str(time.time()))
         except Exception:
             pass
 
-        if not kill_running or os.name == "nt":
+        if not kill_running:
             return 0
-
-        my_pid = os.getpid()
-        parent_pid = os.getppid()
-        target_pids: List[int] = []
-
+        if stale_only:
+            try:
+                from tokensafe import mcp_status
+                from tokensafe.version_checker import CURRENT_VERSION
+                stopped = 0
+                for record in mcp_status.stale_servers(CURRENT_VERSION, PROJECT_ROOT, include_unregistered=False):
+                    pid = int(record.get("pid") or 0)
+                    if pid in (os.getpid(), os.getppid()):
+                        continue
+                    if mcp_status.terminate(pid):
+                        stopped += 1
+                return stopped
+            except Exception:
+                return 0
+        # Full stop (uninstall): version records first, then the historical
+        # command-line scan for servers started before records existed.
+        restarted = 0
+        try:
+            from tokensafe import mcp_status
+            if os.name == "nt":
+                return mcp_status.stop_all()
+            for record in mcp_status.list_servers():
+                pid = int(record.get("pid") or 0)
+                if pid in (os.getpid(), os.getppid()):
+                    continue
+                if mcp_status.terminate(pid):
+                    restarted += 1
+        except Exception:
+            pass
         try:
             res = subprocess.run(
                 ["ps", "-ax", "-o", "pid=,command="],
                 capture_output=True,
                 text=True,
-                timeout=3
+                timeout=3,
             )
+            target_pids: List[int] = []
             if res.returncode == 0:
                 for line in res.stdout.splitlines():
-                    line = line.strip()
-                    if not line:
-                        continue
-                    parts = line.split(None, 1)
+                    parts = line.strip().split(None, 1)
                     if len(parts) < 2:
                         continue
                     try:
                         pid = int(parts[0])
                     except ValueError:
                         continue
-                    if pid in (my_pid, parent_pid) or pid <= 1:
+                    if pid in (os.getpid(), os.getppid()) or pid <= 1:
                         continue
                     if cls._is_tokensafe_mcp_command(parts[1]):
                         target_pids.append(pid)
         except Exception:
-            return 0
-
-        restarted = 0
+            return restarted
         for pid in target_pids:
             try:
                 os.kill(pid, signal.SIGTERM)
                 restarted += 1
             except (ProcessLookupError, PermissionError, OSError):
                 continue
-
-        if restarted > 0:
+        if restarted:
             time.sleep(0.2)
-            for pid in target_pids:
-                try:
-                    os.kill(pid, 0)
-                    os.kill(pid, signal.SIGKILL)
-                except (ProcessLookupError, PermissionError, OSError):
-                    pass
-
         return restarted
 
     @classmethod

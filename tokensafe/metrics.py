@@ -1663,8 +1663,23 @@ class MetricsTracker:
             f"⚡ **TokenSafe**: {turn_label} tokens / {step_label} steps "
             f"| Total {total_measured:,} tokens"
         )
+        try:
+            from tokensafe.version_checker import CURRENT_VERSION as _server_version
+        except Exception:
+            _server_version = ""
+        wiring_notice = None
+        try:
+            import time as _time
+            from tokensafe.installer import AgentInstaller
+            notice = (AgentInstaller._read_wiring_state().get("notice") or {})
+            if notice and _time.time() - int(notice.get("at") or 0) < 7 * 86400:
+                wiring_notice = str(notice.get("text") or "") or None
+        except Exception:
+            wiring_notice = None
         return {
             "basis": basis,
+            "server_version": _server_version,
+            "wiring_notice": wiring_notice,
             "saved_tokens": turn_saved,
             "estimated_saved_tokens": turn_saved_estimated,
             "steps": steps,

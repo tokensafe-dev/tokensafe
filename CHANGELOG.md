@@ -1,5 +1,56 @@
 # Changelog
 
+## 5.9.0
+
+### Upgrade repair (the fix for a client still seeing the old money footer)
+
+- Injected rule blocks carry `<!-- tokensafe:rules v<version> -->`; an upgrade
+  rewrites every existing global rules file — including legacy unmarked
+  `TokenSafe Turn Savings ... Cumulative Total ... ($)` blocks, duplicate
+  blocks and start-tag-only truncations — not only the detected hosts.
+- `~/.tokensafe/data/wiring_state.json` records per-host results; failures are
+  retried with backoff and the `agents_synced_version` marker advances only
+  when every configured host and every rule file succeeded.
+- `tokensafe repair [--restart-mcp] [--project|--all] [--json]`: forced
+  reconcile of rules, MCP entries, plugins and the stable root.
+  `tokensafe doctor --fix` runs it and reports per-host results.
+- Running MCP servers register `{pid, version, package_root}`; doctor reports
+  `STALE_MCP_SERVER`, and `repair --restart-mcp` stops TokenSafe's own MCP
+  processes (opt-in; normal upgrades never kill a live session).
+- Direct MCP entries now point at `~/.tokensafe/current` instead of the
+  version-keyed package path, so npx/nvm/pip upgrades stop leaving stale
+  commands behind. `session_context(action='turn')` gained `server_version`
+  and `wiring_notice`.
+- doctor detects legacy money-footer directives, unversioned blocks and stale
+  installed skill copies (`STALE_TOKENSafe_RULES`, `UNVERSIONED_TOKENSafe_RULES`,
+  `STALE_SKILL_COPY`).
+
+### Windows
+
+- Plugin installs copy only the payload a host loads (engine, hooks, skills,
+  bin, manifests); copy failures are reported instead of claiming success;
+  long paths get the `\\?\` prefix.
+- Antigravity falls back to a user-level MCP entry in both user-level config
+  locations when the plugin copy cannot be rewritten; hook wiring no longer
+  writes `~/.cursor/hooks.json`; junction detection works on Python 3.10/3.11.
+- Kimi: the managed plugin is the single MCP declaration; the duplicate
+  `~/.kimi-code/mcp.json` entry is migrated away once the plugin is runnable.
+- `.exe` Provision runs `install --self-heal` (silent upgrades repair wiring),
+  `setup --all` runs from `{app}`, and a win-arm64 runtime is pinned.
+- The npm launcher no longer prunes runtimes a live host may still execute
+  (`TOKENSAFE_PRUNE_RUNTIMES=1` opts back in).
+
+### pip
+
+- The wheel ships `tokensafe/_bundle/{hooks,skills,bin,manifests}`; a pip
+  install now wires agents like npm/.exe instead of failing on missing paths.
+
+### Tests
+
+- Windows matrix covers Python 3.10–3.13; the .exe workflow runs the
+  Provision/self-heal path; new `tests/test_upgrade_repair.py` covers legacy
+  rule migration, wiring-state retries, payload copies and stale-MCP doctor.
+
 ## 5.8.3
 
 ### Fixed

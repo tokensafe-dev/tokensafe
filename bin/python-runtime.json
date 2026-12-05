@@ -29,6 +29,11 @@
       "asset": "cpython-3.12.16+20261124-x86_64-pc-windows-msvc-install_only.tar.gz",
       "sha256": "8152ff5b6c6c044ddbbaa3531dda59cb9ce5bd6cb670d4c9ac2e3ab91afa8778",
       "size": 47497711
+    },
+    "win32-arm64": {
+      "asset": "cpython-3.12.16+20261124-aarch64-pc-windows-msvc-install_only.tar.gz",
+      "sha256": "f1c1944f9eb00be38022fcb64fcf7b985e482c0adea3071e06f4201206e1e480",
+      "size": 44736746
     }
   }
 }
