@@ -42,12 +42,14 @@ jobs:
           # The previous release's updater installs `tokensafe@latest`, so wait
           # for the dist-tag, not just the version document.
           $ready = $false
-          for ($i = 0; $i -lt 60; $i++) {
+          # npm's validation queue has taken close to an hour; do not fail the
+          # upgrade proof because the registry is slow.
+          for ($i = 0; $i -lt 240; $i++) {
             $latest = npm view tokensafe dist-tags.latest 2>$null
             if ($latest -eq $version) { $ready = $true; break }
             Start-Sleep -Seconds 15
           }
-          if (-not $ready) { throw "npm latest did not move to $version after 15 minutes" }
+          if (-not $ready) { throw "npm latest did not move to $version after 60 minutes" }
           $env:TOKENSAFE_HOME = Join-Path $env:RUNNER_TEMP 'ts-home-npm'
           $env:TOKENSAFE_DATA_DIR = Join-Path $env:RUNNER_TEMP 'ts-data-npm'
           $env:TOKENSAFE_TELEMETRY_DISABLED = '1'
