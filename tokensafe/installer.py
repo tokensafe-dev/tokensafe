@@ -3344,7 +3344,13 @@ WantedBy=default.target
         # Also configure project rules and ensure zero-footprint tokensafe-ui companion CLI
         cls._ensure_tokensafe_ui_global(install_if_missing=True)
         cwd = os.getcwd()
-        proj_res = cls.install_project(cwd) if cls._looks_like_project(cwd) else {"created_rules": []}
+        engine_root = os.path.normcase(os.path.abspath(PROJECT_ROOT))
+        if os.path.normcase(os.path.abspath(cwd)) == engine_root:
+            # The installer runs `install --all` from {app}; never write project
+            # rule files into the installed engine tree.
+            proj_res = {"created_rules": []}
+        else:
+            proj_res = cls.install_project(cwd) if cls._looks_like_project(cwd) else {"created_rules": []}
         return {
             "agents": results,
             "project_rules": proj_res.get("created_rules", []),
@@ -3951,7 +3957,7 @@ WantedBy=default.target
         return candidates[0] if candidates else None
 
     @classmethod
-    def self_update(cls, yes: bool = False):
+    def self_update(cls, yes: bool = False, restart_mcp: bool = True):
         """
         One-click self update for TokenSafe:
         1. Detects package installation source (git, npm, pip, .exe).
@@ -3975,6 +3981,16 @@ WantedBy=default.target
                     print(f"  {GREEN}✔{RESET} TokenSafe v{result.get('version')} is already current.")
                 elif result.get("ok") and action == "installed":
                     print(f"  {GREEN}✔{RESET} TokenSafe v{result.get('version')} installed.")
+                    if restart_mcp:
+                        bin_dir = install_hygiene.canonical_bin_dir()
+                        if bin_dir:
+                            try:
+                                subprocess.run(
+                                    [os.path.join(bin_dir, "tokensafe.cmd"), "repair", "--restart-mcp"],
+                                    capture_output=True, text=True, timeout=300,
+                                )
+                            except Exception:
+                                pass
                     print(f"  {CYAN}→{RESET} Restart your agent host to load the new engine.")
                     sys.exit(0)
                 elif action == "declined":
@@ -4182,12 +4198,18 @@ WantedBy=default.target
         except Exception:
             pass
 
-        # 6. Flag the reload so auto-reconnecting IDEs pick the new version.
-        #    Running servers are NOT killed: they belong to live sessions of
-        #    other agents, and session-scoped MCP hosts never respawn them.
-        restarted_count = cls.restart_mcp_daemons()
-        if restarted_count == 0:
-            print(f"  {CYAN}ℹ{RESET} Reload marker written; running sessions keep their current engine until restarted (by design).")
+        # 6. Restart running TokenSafe MCP servers by default: an upgrade that
+        #    leaves the old process serving the old footer is exactly the bug
+        #    this command exists to prevent. --no-restart-mcp opts out.
+        if restart_mcp:
+            stopped = cls.restart_mcp_daemons(kill_running=True)
+            if stopped:
+                print(f"  {GREEN}✔{RESET} Stopped {stopped} running TokenSafe MCP server(s); restart your host to respawn them.")
+            else:
+                print(f"  {CYAN}ℹ{RESET} No running TokenSafe MCP servers to stop; the reload marker is set.")
+        else:
+            cls.restart_mcp_daemons()
+            print(f"  {CYAN}ℹ{RESET} Reload marker written; running servers keep their engine (--no-restart-mcp).")
 
         # 7. Proxy re-assertion (ultimate, default-on): TokenSafe is the default LLM
         # route for every wire-able agent. Agent/app updates are known to rewrite
