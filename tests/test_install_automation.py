@@ -1,0 +1,48 @@
+"""Install/update automation: no project rules in the engine tree, bare CLI, restart default."""
+
+import unittest
+from unittest.mock import patch
+
+from tokensafe import installer
+
+
+class InstallAutomationTest(unittest.TestCase):
+    def test_install_all_skips_project_rules_in_the_engine_root(self):
+        with patch("os.getcwd", return_value=installer.PROJECT_ROOT), \
+             patch.object(installer.AgentInstaller, "detect_available_agents", return_value={}), \
+             patch.object(installer.AgentInstaller, "_ensure_tokensafe_ui_global", return_value={}), \
+             patch.object(installer.AgentInstaller, "_refresh_global_rules", return_value={"changed": [], "current": [], "errors": {}, "version": "x"}), \
+             patch.object(installer.AgentInstaller, "_write_wiring_state", return_value=None), \
+             patch.object(installer.AgentInstaller, "install_project") as project:
+            result = installer.AgentInstaller.install_all(force=False)
+        project.assert_not_called()
+        self.assertEqual(result["project_rules"], [])
+
+
+class BareCliTest(unittest.TestCase):
+    def test_bare_tokensafe_on_a_fresh_install_configures_detected_agents(self):
+        from tokensafe import cli
+
+        with patch.object(installer.AgentInstaller, "any_agent_configured", return_value=False), \
+             patch.object(installer.AgentInstaller, "install_all", return_value={"agents": {}}) as install, \
+             patch("sys.stdin.isatty", return_value=False):
+            cli.main([])
+        install.assert_called_once_with(force=False)
+
+    def test_update_restarts_mcp_by_default(self):
+        from tokensafe import cli
+
+        with patch.object(installer.AgentInstaller, "self_update") as update:
+            cli.main(["update"])
+        update.assert_called_once_with(yes=False, restart_mcp=True)
+
+    def test_update_no_restart_flag(self):
+        from tokensafe import cli
+
+        with patch.object(installer.AgentInstaller, "self_update") as update:
+            cli.main(["update", "--no-restart-mcp"])
+        update.assert_called_once_with(yes=False, restart_mcp=False)
+
+
+if __name__ == "__main__":
+    unittest.main()

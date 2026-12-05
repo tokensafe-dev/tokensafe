@@ -281,7 +281,22 @@ def _command_help(name: str) -> bool:
 
 def main(argv: Optional[List[str]] = None):
     args = sys.argv[1:] if argv is None else list(argv)
-    command = args[0] if args else "stats"
+    if not args:
+        # Bare `tokensafe` from a pip console script (no JS launcher): wire
+        # agents on a fresh install, otherwise show stats. A non-TTY shell
+        # configures detected agents instead of hanging on input().
+        from tokensafe.installer import AgentInstaller
+        if not AgentInstaller.any_agent_configured():
+            print("TokenSafe is installed but not wired into an agent yet.")
+            if sys.stdin.isatty():
+                AgentInstaller.run_interactive()
+            else:
+                res = AgentInstaller.install_all(force=False)
+                print(f"  Configured {len(res.get('agents', {}))} detected agent(s) non-interactively.")
+            return
+        command = "stats"
+    else:
+        command = args[0]
 
     if command in ("--help", "-h", "help"):
         if len(args) > 1 and _command_help(args[1]):
@@ -758,6 +773,10 @@ def main(argv: Optional[List[str]] = None):
             print(f"\n\033[32m✔ Universal project rules injected into: {', '.join(res['project_rules'])}\033[0m\n")
             # Proxy default-on is asserted INSIDE install_all (_ensure_proxy_default);
             # the retired interactive prompt must never be referenced here again.
+        elif "--all-detected" in args:
+            res = AgentInstaller.install_all(force=False)
+            configured = sum(1 for item in res["agents"].values() if item["success"])
+            print(f"\n\033[32m✔ Configured {configured} detected agent(s) (--all-detected).\033[0m\n")
         elif "--project" in args:
             agents_plugin = None
             if "--agents-plugin" in args:
@@ -771,6 +790,10 @@ def main(argv: Optional[List[str]] = None):
         elif "--refresh" in args or "--sync-installed" in args:
             res = AgentInstaller.refresh_installed_agents()
             print(f"\n\033[32m✔ Synchronized {res['synced_count']} installed/configured agent environment(s).\033[0m\n")
+        elif not sys.stdin.isatty():
+            res = AgentInstaller.install_all(force=False)
+            configured = sum(1 for item in res["agents"].values() if item["success"])
+            print(f"\n\033[32m✔ No terminal: configured {configured} detected agent(s).\033[0m\n")
         else:
             AgentInstaller.run_interactive()
         if "--open-panel" in args:
@@ -861,7 +884,10 @@ def main(argv: Optional[List[str]] = None):
 
     elif command in ("update", "upgrade"):
         from tokensafe.installer import AgentInstaller
-        AgentInstaller.self_update(yes="--yes" in args or "--force" in args)
+        AgentInstaller.self_update(
+            yes="--yes" in args or "--force" in args,
+            restart_mcp="--no-restart-mcp" not in args,
+        )
 
     elif command in ("check-update", "check_update"):
         from tokensafe.version_checker import CURRENT_VERSION, VersionChecker

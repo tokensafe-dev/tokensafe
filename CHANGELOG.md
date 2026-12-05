@@ -1,5 +1,23 @@
 # Changelog
 
+## 5.9.4
+
+### Changed
+
+- **Bare `tokensafe` now installs on a fresh machine.** A pip console script
+  with no arguments used to print stats; when no agent is wired it now runs the
+  installer (interactive on a TTY, `install --all-detected` otherwise).
+- **`tokensafe install` without flags in a non-TTY** configures detected agents
+  instead of calling `input()`; `--all-detected` is the explicit form.
+- **`.exe` Provision runs `install --all-detected`**: silent installs now wire
+  every detected agent, not only the ones already configured.
+- **`tokensafe update` restarts TokenSafe MCP servers by default**
+  (`--no-restart-mcp` opts out). For `.exe` installs it runs
+  `repair --restart-mcp` through the freshly installed binary after the silent
+  Setup, so no old server keeps serving the previous engine.
+- **`install --all` no longer injects project rules into the engine root**
+  (the `.exe` `{app}` tree).
+
 ## 5.9.3
 
 ### Fixed

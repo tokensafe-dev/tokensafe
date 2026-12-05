@@ -256,7 +256,7 @@ COMMANDS: Tuple[Command, ...] = (
        aliases=("opt-in", "optin")),
     _c("sync", "Push queued telemetry to the cloud backend.",
        _AC, "tokensafe sync [--force]", aliases=("push",)),
-    _c("update", "Self-update the package and re-sync agent configs.",
+    _c("update", "Self-update the package, re-sync agents and restart stale MCP servers.",
        _AC, "tokensafe update", aliases=("upgrade",)),
     _c("repair", "Force-refresh global rules, MCP wiring and plugins; optionally stop running MCP servers.",
        _AC, "tokensafe repair [--restart-mcp] [--project|--all] [--json]",
