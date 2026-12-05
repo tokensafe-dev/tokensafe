@@ -367,6 +367,12 @@ class TelemetrySync:
             page_limit = 2000
             max_pages = 25
             batch_size = min(max(1, int(batch_size or 50)), 200)
+            if verbose:
+                print(
+                    f"  Syncing events after #{last_id} in batches of {batch_size} "
+                    f"(timeout {timeout:g}s)…",
+                    flush=True,
+                )
             for page_idx in range(max_pages):
                 try:
                     with closing(sqlite3.connect(db_path, timeout=5.0)) as conn:
@@ -585,6 +591,8 @@ class TelemetrySync:
                                     "last_synced_rollup_orig": last_synced_rollup_orig,
                                     "last_synced_rollup_usd": last_synced_rollup_usd,
                                 })
+                                if verbose:
+                                    print(f"  … {total_sent:,} sent", flush=True)
                                 if current_last_id > prev_last_id:
                                     _sync_meta_write(db_path, {"last_synced_event_id": current_last_id})
                                 if chunk and processed_n < len(chunk):

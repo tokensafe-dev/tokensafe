@@ -18,7 +18,9 @@ permissions:
 jobs:
   npm-update:
     runs-on: windows-latest
-    timeout-minutes: 30
+    # The wait loop below allows the npm validation queue up to 60 minutes;
+    # the job timeout must outlast it or the run cancels its own proof.
+    timeout-minutes: 70
     steps:
       - uses: actions/checkout@v4
         with:
@@ -106,6 +108,11 @@ jobs:
           $env:PYTHONUTF8 = '1'
           $before = tokensafe version
           Write-Host "before update: $before"
+          # The previous release's updater may predate the --no-cache-dir fix
+          # (5.9.11): a stale simple-index page would answer "already satisfied"
+          # and hide the rest of the upgrade chain behind it. Purge pip's cache
+          # so this run proves the update path rather than the cache TTL.
+          python -m pip cache purge
           tokensafe update --yes
           $after = tokensafe version
           Write-Host "after update: $after"
