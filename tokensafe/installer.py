@@ -1487,6 +1487,20 @@ class AgentInstaller:
             return False
 
     @classmethod
+    def _wait_proxy_health(cls, timeout: float = 15.0) -> bool:
+        """Waits for the daemon to bind /health instead of one-shot probing.
+
+        A launchd/systemd restart imports the engine before listen(); the old
+        4.8 s budget produced a false "proxy did not answer" on slower
+        machines even though the daemon came up seconds later."""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if cls.proxy_health(timeout=1.5):
+                return True
+            time.sleep(0.5)
+        return False
+
+    @classmethod
     def _wiring_backup_path(cls) -> str:
         return os.path.join(HOME, ".tokensafe", "data", cls._WIRING_BACKUP)
 
@@ -1809,12 +1823,8 @@ WantedBy=default.target
         report: Dict[str, Any] = {"daemon": None, "wiring": None, "health": False, "manual_steps": []}
         d_ok, d_msg = cls.install_proxy_daemon()
         report["daemon"] = {"ok": d_ok, "message": d_msg}
-        # Give the daemon a moment to boot before wiring agents to it.
-        for _ in range(6):
-            if cls.proxy_health():
-                break
-            time.sleep(0.8)
-        report["health"] = cls.proxy_health()
+        # Give the daemon time to import and bind before wiring agents to it.
+        report["health"] = cls._wait_proxy_health(15.0)
         if d_ok and not report["health"]:
             report["wiring"] = {"ok": False, "message": "daemon installed but /health did not answer — check ~/.tokensafe/data/proxy.log; agents NOT rewired"}
             return report
@@ -1902,7 +1912,7 @@ WantedBy=default.target
                 cls.proxy_on()
             wired_ok = cls.wire_proxy_config()[0]
             zcode_ok = cls._wire_zcode_provider()[0]
-            if cls.proxy_health(timeout=3.0):
+            if cls._wait_proxy_health(10.0):
                 if wired_ok and zcode_ok:
                     print(f"  {GREEN}✔{RESET} TokenSafe proxy daemon active — Claude Code / ZCode routed through the local optimizer.")
                 else:
