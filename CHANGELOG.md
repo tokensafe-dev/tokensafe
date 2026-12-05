@@ -1,5 +1,23 @@
 # Changelog
 
+## 5.9.12
+
+### Fixed
+
+- **A seat's version badge no longer lags its upgrade.** Events now carry
+  `client_version`/`platform`, which the API writes onto the license row during
+  a plain sync. The admin/team seat used to wait for a separate
+  `tokensafe version --check` from the new binary, so a client that had updated
+  still showed `v5.9.6 · Update`.
+- **`tokensafe sync` resumes itself after a stalled batch.** One read timeout
+  used to end the run even though every acknowledged batch had already
+  committed its cursor. The CLI now retries from the last synced event (up to 5
+  times; never on HTTP/auth errors), so a 1,300-event backlog drains without
+  manual reruns.
+- **E2E waits for the PyPI wheel on the simple index**, not the JSON API, which
+  lists a version while its first upload is still in flight (the 5.9.11 pip job
+  tested against a wheel that appeared 15 s later).
+
 ## 5.9.11
 
 ### Fixed

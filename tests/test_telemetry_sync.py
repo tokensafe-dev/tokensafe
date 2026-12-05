@@ -115,6 +115,11 @@ class TestTelemetrySync(unittest.TestCase):
         self.assertEqual(by_type["SCOPED_SEARCH"]["agent"], "mcp")
         self.assertEqual(by_type["COMMAND_FILTER"]["agent"], "proxy")
         self.assertEqual(by_type["PROMPT"]["agent"], "cursor")
+        # Provenance travels with every event so the API refreshes
+        # licenses.client_version / platform on plain syncs, without waiting
+        # for a separate `version --check` from the upgraded binary.
+        self.assertTrue(all(ev.get("client_version") for ev in events))
+        self.assertTrue(all(ev.get("platform") for ev in events))
 
     @patch("urllib.request.urlopen")
     def test_sync_checkpoints_each_batch_on_partial_failure(self, mock_urlopen):

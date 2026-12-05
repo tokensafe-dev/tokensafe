@@ -46,6 +46,19 @@ _DEFAULT_METRICS_DB_PATH = METRICS_DB_PATH
 _DEFAULT_SYNC_STATE_PATH = SYNC_STATE_PATH
 _DEFAULT_SYNC_LOCK_PATH = SYNC_LOCK_PATH
 
+# Provenance stamped on every event. The API refreshes licenses.client_version /
+# platform from the last event carrying them, so the admin seat row stops
+# depending on a separate `version --check` run to notice an upgrade.
+try:
+    from tokensafe.version_checker import CURRENT_VERSION as _CLIENT_VERSION
+except Exception:
+    _CLIENT_VERSION = ""
+try:
+    import platform as _platform_mod
+    _PLATFORM_TAG = f"{_platform_mod.system().lower()}-{_platform_mod.machine().lower()}"
+except Exception:
+    _PLATFORM_TAG = ""
+
 
 def _data_dir() -> str:
     if DATA_DIR != _DEFAULT_DATA_DIR:
@@ -523,6 +536,8 @@ class TelemetrySync:
                         "timestamp": ts_int,
                         "measurement": resolve_measurement(str(r["event_type"] or "PROMPT"), r["measurement"]),
                         "client_event_id": f"ev:{install_id}:{ev_id}",
+                        "client_version": _CLIENT_VERSION,
+                        "platform": _PLATFORM_TAG,
                     }))
 
                 for i in range(0, len(formatted_items), batch_size):

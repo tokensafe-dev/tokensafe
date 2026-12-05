@@ -91,13 +91,18 @@ jobs:
           $prev = $tags[1].TrimStart('v')
           Write-Host "current=$version previous=$prev"
           python -m pip install --quiet "tokensafe==$prev"
+          # pip resolves against the simple index (behind a CDN), not the JSON
+          # API. The API lists a version as soon as the first upload starts, so
+          # a JSON check passed while `pip install` still saw only the previous
+          # release (v5.9.11 E2E: upload began 21:15:0x, wheel landed 21:15:25).
+          # Wait for the wheel on the same index pip reads.
           $ready = $false
           for ($i = 0; $i -lt 60; $i++) {
-            python -c "import json,urllib.request,sys; d=json.load(urllib.request.urlopen('https://pypi.org/pypi/tokensafe/json')); sys.exit(0 if '$version' in d['releases'] else 1)"
-            if ($LASTEXITCODE -eq 0) { $ready = $true; break }
+            $page = (Invoke-WebRequest -Uri 'https://pypi.org/simple/tokensafe/' -UseBasicParsing -TimeoutSec 20).Content
+            if ($page.Contains("tokensafe-$version-py3-none-any.whl")) { $ready = $true; break }
             Start-Sleep -Seconds 15
           }
-          if (-not $ready) { throw "PyPI $version not published after 15 minutes" }
+          if (-not $ready) { throw "PyPI $version wheel not on the simple index after 15 minutes" }
           $env:TOKENSAFE_HOME = Join-Path $env:RUNNER_TEMP 'ts-home-pip'
           $env:TOKENSAFE_DATA_DIR = Join-Path $env:RUNNER_TEMP 'ts-data-pip'
           $env:TOKENSAFE_TELEMETRY_DISABLED = '1'
