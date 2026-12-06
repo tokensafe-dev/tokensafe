@@ -31,7 +31,7 @@ class TestTurnFooterScope(unittest.TestCase):
         self.assertEqual(turn["steps"], 1)
         self.assertIn("Session", turn["footer"])
         self.assertIn("Lifetime", turn["footer"])
-        self.assertIn("| T", turn["footer"])
+        self.assertNotIn(" | T", turn["footer"])
 
 
 if __name__ == "__main__":

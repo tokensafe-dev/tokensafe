@@ -21,6 +21,16 @@
 - **`session_context(action='budget')` fits the host's 8 s cap.** The full
   environment audit now warms in the background; the first call reports
   `quality_score: {status: "warming"}` and later calls reuse a 60 s cache.
+- **WinError 448 is a skip, not a repair failure.** A junction such as
+  `~/.zcode` -> `D:\...` is usable by the host but not traversable by Python;
+  `repair` printed "Repair finished with failures" and told the user to fix it.
+  It now reports `skipped (untrusted mount point)` and leaves the host config
+  untouched, so the Finish page and `doctor --fix` no longer end red.
+- **The turn footer says when nothing happened.** With no TokenSafe event since
+  `TURN_START` it prints `no TokenSafe calls this turn` instead of
+  `+n/a tokens / n/a steps`, and the cryptic `| T<id>` suffix is gone (the id
+  stays in the JSON). The extensionless `bin\tokensafe` next to
+  `tokensafe.cmd` is no longer counted as a second launcher.
 
 ## 5.10.1
 
