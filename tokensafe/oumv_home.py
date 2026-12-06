@@ -132,6 +132,35 @@ def _policy_sources(workspace_dir: str) -> List[Tuple[str, Optional[Dict[str, An
     return out
 
 
+def _deep_merge(base: Dict[str, Any], overlay: Dict[str, Any]) -> Dict[str, Any]:
+    """Overlay wins per key; nested tables merge instead of replacing."""
+    merged = dict(base)
+    for key, value in overlay.items():
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = _deep_merge(merged[key], value)
+        else:
+            merged[key] = value
+    return merged
+
+
+def read_policy(workspace_dir: str) -> Dict[str, Any]:
+    """Merged `.tokensafe/oumv.json` view (repo copy first, authoritative last).
+
+    The authoritative out-of-repo file wins per key; nested tables merge, so a
+    repo can declare `commands.build` while the authoritative copy keeps its
+    `permissions`. An unreadable authoritative file yields an empty view: a
+    corrupt policy must not silently fall back to what the repo says.
+    """
+    merged: Dict[str, Any] = {}
+    for _path, data, authoritative in _policy_sources(workspace_dir):
+        if data is None:
+            if authoritative:
+                return {}
+            continue
+        merged = _deep_merge(merged, data)
+    return merged
+
+
 def permission_denial(workspace_dir: Optional[str], action: str) -> Optional[str]:
     """Error text when either policy file sets ``permissions.<action>=false``.
 

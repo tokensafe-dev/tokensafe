@@ -105,6 +105,24 @@ _VERIFY_SUBCOMMAND_ALLOWLIST = {
     "swift": frozenset({"test", "build"}),
     "tokensafe": frozenset({"tests"}),
 }
+# Package/task managers the project resolver may return: the subcommand, not
+# the executable, carries the meaning. `poetry run pytest` and `uv run pytest`
+# are the project's own environment; `make test`, `mvn -q test` and
+# `composer run-script test` are the project's own declared entry points.
+_VERIFY_MANAGER_COMMANDS = {
+    "poetry": frozenset({"run"}),
+    "uv": frozenset({"run"}),
+    "pipenv": frozenset({"run"}),
+    "hatch": frozenset({"run"}),
+    "composer": frozenset({"run-script", "test"}),
+    "make": frozenset({"test", "build", "check", "lint"}),
+}
+_VERIFY_PYTHON_RUN_INNER = frozenset({"pytest", "py.test", "tox", "nox", "unittest"})
+_VERIFY_MAVEN_TASKS = frozenset({"test", "verify", "package", "install", "compile"})
+_VERIFY_GRADLE_TASKS = frozenset({"test", "check", "build", "assemble"})
+# Wrappers a project keeps in its own tree; they are executable project code,
+# not a name from the model, so they are allowed after a containment check.
+_VERIFY_WORKSPACE_WRAPPERS = frozenset({"mvnw", "mvnw.cmd", "gradlew", "gradlew.bat"})
 # Flags that execute arbitrary code or fetch packages whatever the runner. Short
 # flags are runner-specific: `-c` is `python -c` but also `pytest -c pytest.ini`,
 # `dotnet test -c Release` and `jest -c jest.config.js`; `-p` is `node -p` but
@@ -192,23 +210,45 @@ def validate_verify_command(
 
     raw_exe = argv[0]
     if "/" in raw_exe or "\\" in raw_exe:
-        # The project's own runner binary is allowed: a store-broken package
-        # manager must not be the only way to run vitest/jest.
-        local_bin = os.path.realpath(os.path.join(base_dir or ".", "node_modules", ".bin"))
+        # Two allowed shapes: the project's own node_modules/.bin runner (a
+        # store-broken package manager must not be the only way to run tests)
+        # and an executable inside the workspace (the project venv's python,
+        # mvnw/gradlew, vendor/bin/phpunit). Both are proven by realpath
+        # containment; the allowlist check below then sees the basename.
+        real_base = os.path.realpath(os.path.abspath(base_dir or "."))
         candidate = os.path.realpath(
-            raw_exe if os.path.isabs(raw_exe) else os.path.join(base_dir or ".", raw_exe)
+            raw_exe if os.path.isabs(raw_exe) else os.path.join(real_base, raw_exe)
         )
         runner = os.path.basename(candidate).lower()
         if runner.endswith(".exe"):
             runner = runner[:-4]
-        if os.path.dirname(candidate) != local_bin or runner not in _VERIFY_LOCAL_RUNNERS:
+        local_bin = os.path.join(real_base, "node_modules", ".bin")
+        inside = candidate == real_base or candidate.startswith(real_base + os.sep)
+        # node_modules and .git are dependency/VCS trees, not the project's own
+        # scripts; everything else inside the workspace is project code the
+        # project itself would run (same trust level as the `make` target).
+        excluded = (os.path.join(real_base, "node_modules"), os.path.join(real_base, ".git"))
+        inside_project = inside and not any(
+            candidate == root or candidate.startswith(root + os.sep) for root in excluded
+        )
+        executable = os.name == "nt" or os.access(candidate, os.X_OK)
+        node_runner = os.path.dirname(candidate) == local_bin and runner in _VERIFY_LOCAL_RUNNERS
+        workspace_script = inside_project and os.path.isfile(candidate) and executable
+        workspace_runner = workspace_script and (
+            runner in _VERIFY_PYTHON_RUNNERS
+            or runner in _VERIFY_SIMPLE_RUNNERS
+            or runner in _VERIFY_WORKSPACE_WRAPPERS
+        )
+        if not (node_runner or workspace_script):
             return (
                 None,
                 f"Path-qualified executables ('{raw_exe}') are disallowed in apply_edits.verify.",
                 "VERIFY_COMMAND_BLOCKED",
             )
-        # Validate the runner name, not the path: argv[0] still executes the
-        # project's binary, while the allowlist check sees "vitest".
+        # A declared project script runs as itself; a known runner keeps the
+        # basename allowlist so `python -m <module>` / `-c`, `-e` rules apply.
+        if not workspace_runner:
+            return argv, None, None
         raw_exe = runner
 
     exe = raw_exe.lower()
@@ -273,6 +313,56 @@ def validate_verify_command(
             f"'{exe}' verify command only allows subcommands: {sorted(allowed_subs)}.",
             "VERIFY_COMMAND_BLOCKED",
         )
+
+    if exe in ("mvn", "mvnw"):
+        rest = [a for a in args_rest if a not in ("-q", "-B", "--batch-mode", "--quiet")]
+        if rest and rest[0] in _VERIFY_MAVEN_TASKS:
+            return argv, None, None
+        return (
+            None,
+            f"'{exe}' verify command only allows tasks: {sorted(_VERIFY_MAVEN_TASKS)}.",
+            "VERIFY_COMMAND_BLOCKED",
+        )
+
+    if exe in ("gradle", "gradlew"):
+        rest = [a for a in args_rest if a not in ("-q", "--quiet")]
+        if rest and rest[0] in _VERIFY_GRADLE_TASKS:
+            return argv, None, None
+        return (
+            None,
+            f"'{exe}' verify command only allows tasks: {sorted(_VERIFY_GRADLE_TASKS)}.",
+            "VERIFY_COMMAND_BLOCKED",
+        )
+
+    if exe in _VERIFY_MANAGER_COMMANDS:
+        head = args_rest[0] if args_rest else ""
+        if head not in _VERIFY_MANAGER_COMMANDS[exe]:
+            return (
+                None,
+                f"'{exe}' verify command only allows: {sorted(_VERIFY_MANAGER_COMMANDS[exe])}.",
+                "VERIFY_COMMAND_BLOCKED",
+            )
+        if exe in ("poetry", "uv", "pipenv") and head == "run":
+            inner = args_rest[1] if len(args_rest) > 1 else ""
+            if inner not in _VERIFY_PYTHON_RUN_INNER:
+                return (
+                    None,
+                    f"'{exe} run' must name a test runner: {sorted(_VERIFY_PYTHON_RUN_INNER)}.",
+                    "VERIFY_COMMAND_BLOCKED",
+                )
+        if exe == "hatch" and head == "run":
+            inner = args_rest[1] if len(args_rest) > 1 else ""
+            if not inner.startswith(("test", "check", "lint", "build")):
+                return None, "'hatch run' must name a test/check environment.", "VERIFY_COMMAND_BLOCKED"
+        if exe == "composer" and head == "run-script":
+            name = args_rest[1] if len(args_rest) > 1 else ""
+            if not name.startswith(_VERIFY_SAFE_SCRIPT_PREFIXES):
+                return (
+                    None,
+                    f"composer run-script only allows scripts starting with {_VERIFY_SAFE_SCRIPT_PREFIXES}.",
+                    "VERIFY_COMMAND_BLOCKED",
+                )
+        return argv, None, None
 
     if exe in _VERIFY_SIMPLE_RUNNERS:
         return argv, None, None
@@ -870,40 +960,73 @@ def _select_python_test_targets(base_dir: str, files: List[str]) -> Tuple[Option
     return targets, note
 
 
-def resolve_auto_verify(base_dir: str, files: Optional[List[str]] = None) -> Tuple[Optional[List[str]], str]:
-    """`verify="auto"` resolution: ``(argv, note)``; argv None means skip, note says why."""
+def _resolve_test_command(
+    base_dir: str, files: Optional[List[str]] = None
+) -> Tuple[Optional[List[str]], str, str]:
+    """The project's declared test command as ``(argv, note, source)``.
+
+    The decision lives in ``tokensafe.project_commands``: policy first, then the
+    project's own declaration. Nothing here invents a runner — ``argv=None``
+    means the project declared no test command and the caller must say so.
+    """
+    from tokensafe.project_commands import resolve as resolve_project_command
+
+    resolved = resolve_project_command(base_dir, "test", files=files)
+    if resolved.argv is None:
+        skip_note = _python_verify_skip_note(base_dir, files)
+        return None, skip_note or resolved.note, resolved.source
+    argv = list(resolved.argv)
+    note = resolved.note
+    if _is_pytest_argv(argv):
+        # Tests, not the edited sources: `pytest -q pkg/module.py` collects
+        # nothing and exits 5, which used to be reported as a failed verify.
+        targets, target_note = _select_python_test_targets(base_dir, list(files or []))
+        if targets is None:
+            return None, target_note, resolved.source
+        argv = argv + targets
+        note = target_note or note
+    return argv, note, resolved.source
+
+
+def resolve_auto_verify(
+    base_dir: str, files: Optional[List[str]] = None, with_source: bool = False
+) -> Any:
+    """`verify="auto"` resolution: ``(argv, note)``; argv None means skip, note says why.
+
+    ``with_source=True`` also returns where the command came from
+    (``policy``/``project``/``override``/``none``), so the result can report
+    provenance instead of implying TokenSafe chose the runner.
+    """
     edited = [str(f) for f in (files or []) if str(f).strip()]
     if edited and all(_is_doc_or_asset(f) for f in edited):
         # A README or an image cannot change a test verdict; running the whole
         # suite for it cost up to the full verify budget on every docs edit.
-        return None, (
+        note = (
             "only documentation/asset files were edited; auto-verify skipped "
             "(pass verify='<command>' to run tests anyway)"
         )
-    argv = detect_verify_command(base_dir, files=files)
+        return (None, note, "none") if with_source else (None, note)
+    argv, note, source = _resolve_test_command(base_dir, files)
     if argv is None:
-        skip_note = _python_verify_skip_note(base_dir, files)
-        if skip_note:
-            return None, skip_note
-        return None, (
-            "no declared test command found (go.mod / package.json scripts.test / "
-            "pytest config / a tests/ directory)"
-        )
-    note = ""
+        return (None, note, source) if with_source else (None, note)
     if _is_pytest_argv(argv):
-        targets, note = _select_python_test_targets(base_dir, list(files or []))
-        if _python_module_available("pytest", base_dir) is False:
+        interpreter = argv[0] if os.path.basename(argv[0]).lower().startswith("python") else "python3"
+        if _python_module_available("pytest", base_dir, interpreter) is False:
             # The project's interpreter has no pytest: running it only produced
             # "No module named pytest", reported as a failed verify of a good edit.
-            fallback = _unittest_argv(base_dir, targets or [])
+            targets, _target_note = _select_python_test_targets(base_dir, list(files or []))
+            fallback = _unittest_argv(base_dir, targets or [], interpreter)
             if fallback is None:
-                return None, (
-                    "pytest is not installed for python3 and the tests are not unittest-based; "
-                    "auto-verify skipped (install pytest or pass verify='<command>')"
+                message = (
+                    "pytest is not installed for the project interpreter and the tests are not "
+                    "unittest-based; auto-verify skipped (install pytest or pass verify='<command>')"
                 )
+                return (None, message, source) if with_source else (None, message)
             argv = fallback
-            note = "; ".join(part for part in ("pytest is not installed for python3: ran unittest", note) if part)
-    return argv, note
+            note = "; ".join(
+                part for part in ("pytest is not installed for the project interpreter: ran unittest", note) if part
+            )
+    return (argv, note, source) if with_source else (argv, note)
 
 
 def _is_doc_or_asset(rel: str) -> bool:
@@ -961,17 +1084,18 @@ def _uses_unittest(path: str) -> bool:
         return False
 
 
-def _unittest_argv(base_dir: str, targets: List[str]) -> Optional[List[str]]:
-    """``python3 -m unittest`` for the same tests, or None when they are not unittest-based.
+def _unittest_argv(base_dir: str, targets: List[str], interpreter: str = "python3") -> Optional[List[str]]:
+    """``python -m unittest`` for the same tests, or None when they are not unittest-based.
 
     pytest-style tests (bare ``def test_x(): assert``) collect nothing under unittest,
     and before Python 3.12 that is exit 0 — a pass nobody earned — so they are
-    never handed to unittest.
+    never handed to unittest. ``interpreter`` is the project's own venv python
+    when it has one; the fallback must not run in TokenSafe's interpreter.
     """
     if targets:
         if not all(_uses_unittest(os.path.join(base_dir, t)) for t in targets):
             return None
-        return ["python3", "-m", "unittest", "-q"] + list(targets)
+        return [interpreter, "-m", "unittest", "-q"] + list(targets)
     for test_dir in _PY_TEST_DIRS:
         root = os.path.join(base_dir, test_dir)
         if not os.path.isdir(root):
@@ -983,7 +1107,7 @@ def _unittest_argv(base_dir: str, targets: List[str]) -> Optional[List[str]]:
                     continue
                 seen += 1
                 if _uses_unittest(os.path.join(dirpath, name)):
-                    argv = ["python3", "-m", "unittest", "discover", "-q", "-s", test_dir]
+                    argv = [interpreter, "-m", "unittest", "discover", "-q", "-s", test_dir]
                     if os.path.isfile(os.path.join(root, "__init__.py")):
                         # A package test dir imports as `tests.x`; anchor at the repo root.
                         argv += ["-t", "."]
@@ -1027,94 +1151,18 @@ def _is_unittest_argv(argv: Optional[List[str]]) -> bool:
 def detect_verify_command(base_dir: str, files: Optional[List[str]] = None) -> Optional[List[str]]:
     """The project's own test command, for `apply_edits(verify="auto")`.
 
-    Only commands the project already declares are used (for pytest, narrowed to the
-    edited test files and the existing tests mapped from edited sources, see
-    `_select_python_test_targets`) — and only runner/flag shapes that `validate_verify_command`
-    accepts, so a resolved command can never come back blocked. Returning None is a normal
-    outcome: the caller then says "applied unverified" instead of inventing a verdict.
+    Resolution lives in ``tokensafe.project_commands``: policy first, then the
+    project's own declaration (package.json scripts run through the lockfile's
+    manager, a Makefile target, tox/nox/poetry/uv/the project venv, composer
+    scripts, mvnw/gradlew, go.mod, Cargo.toml, dotnet). Returning None is a
+    normal outcome: the caller then says "applied unverified" instead of
+    inventing a verdict.
 
-    `files` (the paths being edited) narrows the run to the edited packages: an
-    unscoped `go test ./...` in a real module outlives the MCP tool timeout and can be
-    red on unrelated pre-existing failures, which would roll back a good edit.
+    `files` (the paths being edited) narrows pytest and `go test` to the edited
+    packages: an unscoped suite can outlive the MCP tool timeout and be red on
+    unrelated pre-existing failures.
     """
-    def has(name: str) -> bool:
-        return os.path.exists(os.path.join(base_dir, name))
-
-    # Per-repo override: a project whose suite is expensive (or whose runner needs
-    # flags) names the command once instead of timing out on the default.
-    override = os.path.join(base_dir, ".tokensafe", "verify.json")
-    if os.path.isfile(override):
-        try:
-            import json as _json
-            with open(override, "r", encoding="utf-8") as handle:
-                cfg = _json.load(handle)
-            command = cfg.get("command") if isinstance(cfg, dict) else None
-            if isinstance(command, list):
-                argv = [str(item) for item in command]
-            elif isinstance(command, str) and command.strip():
-                argv = shlex.split(command)
-            else:
-                argv = []
-            if argv:
-                return argv
-        except (OSError, ValueError):
-            pass
-
-    if has("go.mod"):
-        pkgs: List[str] = []
-        for f in files or []:
-            abs_f = os.path.abspath(os.path.join(base_dir, f))
-            rel = os.path.relpath(abs_f, base_dir).replace("\\", "/")
-            if rel.startswith(".."):
-                continue
-            pkg = os.path.dirname(rel) or "."
-            pkg = "." if pkg == "." else "./" + pkg
-            if pkg not in pkgs:
-                pkgs.append(pkg)
-        return ["go", "test"] + (pkgs or ["./..."])
-    if has("Cargo.toml"):
-        return ["cargo", "test", "--quiet"] if shutil.which("cargo") else None
-    pkg = os.path.join(base_dir, "package.json")
-    if os.path.exists(pkg):
-        try:
-            import json as _json
-            with open(pkg, "r", encoding="utf-8") as f:
-                scripts = (_json.load(f) or {}).get("scripts") or {}
-            if isinstance(scripts, dict) and scripts.get("test"):
-                # Prefer the runner binary the project actually installed: a package
-                # manager that cannot start (pnpm with a root-owned store retried
-                # forever) turned every edit into a client-side timeout. Fall back to
-                # the lockfile's manager only when it is on PATH.
-                local_bin = os.path.join(base_dir, "node_modules", ".bin")
-                script = str(scripts.get("test") or "")
-                for runner, argv in (
-                    ("vitest", [os.path.join(local_bin, "vitest"), "run"]),
-                    ("jest", [os.path.join(local_bin, "jest")]),
-                    ("mocha", [os.path.join(local_bin, "mocha")]),
-                ):
-                    if runner in script and os.path.isfile(argv[0]):
-                        return argv
-                if has("bun.lock") or has("bun.lockb"):
-                    managers = ["bun", "run", "test"]
-                elif has("pnpm-lock.yaml"):
-                    managers = ["pnpm", "test"]
-                elif has("yarn.lock"):
-                    managers = ["yarn", "test"]
-                else:
-                    managers = ["npm", "test", "--silent"]
-                if shutil.which(managers[0]):
-                    return managers
-                return None
-        except (OSError, ValueError):
-            pass
-    if not _python_project_declared(base_dir):
-        return None
-    # Tests, not the edited sources: `pytest -q pkg/module.py` collects nothing
-    # and exits 5, which used to be reported as a failed verification.
-    targets, _note = _select_python_test_targets(base_dir, list(files or []))
-    if targets is None:
-        return None
-    return ["python3", "-m", "pytest", "-q"] + targets
+    return _resolve_test_command(base_dir, files)[0]
 
 
 def _normalize_hunk_text(value: Any) -> Any:
@@ -1258,13 +1306,16 @@ def _execute_batch_edits_impl(
     verified_argv: Optional[List[str]] = None
     auto_verify_note = ""
     auto_run_note = ""
+    auto_source = ""
     if verify:
         # verify="auto" -> run the project's own declared test command. This is the
         # tool's strongest convergence lever (edit + verdict in one call) and it was
         # never used because agents had to type the command from the task text.
         if str(verify).strip().lower() == "auto":
             requested = [str(e.get("path") or "") for e in edits if isinstance(e, dict) and e.get("path")]
-            verified_argv, resolve_note = resolve_auto_verify(real_base, files=requested)
+            verified_argv, resolve_note, auto_source = resolve_auto_verify(
+                real_base, files=requested, with_source=True
+            )
             if verified_argv:
                 # shlex.join round-trips through validate_verify_command's shlex.split
                 # (a test path with a space stays one argument).
@@ -1979,7 +2030,15 @@ def _execute_batch_edits_impl(
 
     if auto_verify_note and applied_files_info and not dry_run:
         # Asked to verify, could not: say so plainly instead of reporting success as a pass.
-        result["verify"] = {"command": "auto", "passed": None, "note": auto_verify_note}
+        result["verify"] = {
+            "command": "auto",
+            "passed": None,
+            "note": auto_verify_note,
+            "commandSource": auto_source or "none",
+        }
+    if isinstance(result.get("verify"), dict) and not result["verify"].get("commandSource"):
+        # Provenance, not a claim: "policy" and "project" say whose command ran.
+        result["verify"]["commandSource"] = auto_source or "explicit"
 
     if best_effort and applied_files_info:
         result.setdefault("edits_kept", True)
