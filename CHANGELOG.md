@@ -17,6 +17,11 @@
   or a browser duplicate (`TokenSafe-Setup (1).exe`) whose version is hidden,
   becomes a `STALE_SETUP_DOWNLOADS` issue. Nothing is deleted - a stale Setup
   reuses the AppId and overwrites the installed tree.
+- **A disabled plugin manifest stays disabled.** `repair`/`doctor --fix` used
+  to delete `mcp_config.json.disabled*`, copy `mcp_config.json` back into the
+  Antigravity plugin tree and re-register the duplicate server in hosts that
+  load that manifest. The marker is preserved now, and Antigravity falls back
+  to the user-level MCP entry.
 
 ### Changed
 

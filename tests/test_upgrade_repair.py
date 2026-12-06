@@ -169,6 +169,17 @@ class WindowsPluginTest(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(target, "mcp_config.json")))
         self.assertTrue(os.path.exists(os.path.join(target, "kimi.plugin.json")))
 
+    def test_payload_respects_a_disabled_manifest_marker(self):
+        target = os.path.join(self.tmp, "plugin-disabled")
+        os.makedirs(target)
+        marker = os.path.join(target, "mcp_config.json.disabled-20261205-2120")
+        with open(marker, "w", encoding="utf-8") as handle:
+            json.dump({"mcpServers": {}}, handle)
+        ok = installer.AgentInstaller._copy_plugin_payload(self.repo, target)
+        self.assertTrue(ok)
+        self.assertFalse(os.path.exists(os.path.join(target, "mcp_config.json")))
+        self.assertTrue(os.path.isfile(marker))
+
     def test_antigravity_hooks_do_not_write_cursor_config(self):
         entry = {
             "name": "Google Antigravity",
