@@ -45,6 +45,20 @@ const OPTIONAL_DEPS = [
   'Pillow>=10.0.0'
 ];
 
+/** The manifest is the single source of truth; the array above is the fallback
+ * for an older runtime pin that has no optional_deps. */
+function optionalDeps() {
+  try {
+    const manifest = loadManifest();
+    if (Array.isArray(manifest.optional_deps) && manifest.optional_deps.length) {
+      return manifest.optional_deps;
+    }
+  } catch (_) {
+    /* fall back to the pinned copy */
+  }
+  return OPTIONAL_DEPS;
+}
+
 function note(message) {
   console.error(`⚡ TokenSafe: ${message}`);
 }
@@ -133,7 +147,7 @@ function installDeps(python, isolated) {
   if (!pipInstall(python, REQUIRED_DEPS, scope)) {
     if (!probePython(python, true)) return false;
   }
-  if (!pipInstall(python, OPTIONAL_DEPS, scope)) {
+  if (!pipInstall(python, optionalDeps(), scope)) {
     note('optional accelerators (tree-sitter grammars, Pillow) were not installed — stdlib fallbacks stay active');
   }
   return probePython(python, true) !== null;

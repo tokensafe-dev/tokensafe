@@ -4,6 +4,12 @@
 
 ### Fixed
 
+- **The .exe install ships the Tree-sitter grammars.** `bootstrap.ps1` only
+  installed `cryptography`, so a fresh .exe install reported `AST: 0/13` and
+  silently fell back to stdlib slicing; the npm launcher already installed the
+  optional accelerators. The list now lives in `bin/python-runtime.json`, the
+  bootstrapper installs it best-effort into the same managed runtime (skipped
+  in the CI smoke test), and an offline run still leaves the fallbacks active.
 - **A second Setup no longer installs over the first.** The Windows installer
   sets `SetupMutex`, so a second launch reports "Setup is already running".
   The Finish page runs agent wiring, `repair --dedupe` and login in one

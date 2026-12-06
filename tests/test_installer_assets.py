@@ -72,6 +72,20 @@ class WindowsInstallerAssetsTest(unittest.TestCase):
         # is not covered by /SUPPRESSMSGBOXES and blocks the process forever.
         self.assertIn("if WizardSilent then", source)
 
+    def test_bootstrap_installs_the_optional_grammars(self):
+        manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+        self.assertIn("optional_deps", manifest)
+        self.assertIn("tree-sitter-python", manifest["optional_deps"])
+        self.assertIn("tree-sitter-typescript", manifest["optional_deps"])
+        source = BOOTSTRAP_PATH.read_text(encoding="utf-8")
+        self.assertIn("Install-Accelerators", source)
+        self.assertIn("optional_deps", source)
+        self.assertIn("TOKENSAFE_SKIP_ACCELERATORS", source)
+        # The smoke test exercises the same path, so CI proves the wheels land.
+        self.assertIn("Install-Accelerators -Python $Script:Python", source)
+        launcher = (PROJECT_ROOT / "bin" / "tokensafe.js").read_text(encoding="utf-8")
+        self.assertIn("manifest.optional_deps", launcher)
+
     def test_bootstrap_verifies_the_same_pin_as_the_launcher(self):
         manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
         target = manifest["targets"]["win32-x64"]

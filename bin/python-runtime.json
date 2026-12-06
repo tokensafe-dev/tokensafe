@@ -4,6 +4,23 @@
   "release": "20261124",
   "source": "astral-sh/python-build-standalone",
   "base_url": "https://github.com/astral-sh/python-build-standalone/releases/download",
+  "optional_deps": [
+    "tree-sitter>=0.23",
+    "tree-sitter-python",
+    "tree-sitter-javascript",
+    "tree-sitter-typescript",
+    "tree-sitter-go",
+    "tree-sitter-rust",
+    "tree-sitter-java",
+    "tree-sitter-php",
+    "tree-sitter-kotlin",
+    "tree-sitter-c-sharp",
+    "tree-sitter-c",
+    "tree-sitter-cpp",
+    "tree-sitter-ruby",
+    "tree-sitter-swift",
+    "Pillow>=10.0.0"
+  ],
   "targets": {
     "darwin-arm64": {
       "asset": "cpython-3.12.16+20261124-aarch64-apple-darwin-install_only.tar.gz",
