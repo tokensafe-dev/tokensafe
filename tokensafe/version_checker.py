@@ -453,31 +453,7 @@ class VersionChecker:
                 return False
 
         elif plat == "win32":
-            try:
-                import ctypes
-                flags = 0x00000004 | 0x00000040 | 0x00010000 | 0x00040000  # MB_YESNO | MB_ICONINFORMATION | MB_SETFOREGROUND | MB_TOPMOST
-                msg = (
-                    f"A new version of TokenSafe (v{latest_version}) is available.\n\n"
-                    f"Current version: v{current_version}\n"
-                    f"Latest version:  v{latest_version}\n\n"
-                    "Would you like to update now?"
-                )
-                title = "TokenSafe Update Available"
-
-                def _win_worker():
-                    res = ctypes.windll.user32.MessageBoxW(0, msg, title, flags)
-                    if res == 6:  # IDYES
-                        # `start ""`: the first quoted token is the window title,
-                        # so pass an empty one and the allowlisted argv after /k.
-                        subprocess.Popen(
-                            ["cmd.exe", "/c", "start", "", "cmd.exe", "/k", *shlex.split(update_command)],
-                            creationflags=getattr(subprocess, "DETACHED_PROCESS", 0)
-                        )
-
-                threading.Thread(target=_win_worker, daemon=True).start()
-                return True
-            except Exception:
-                return False
+            return cls._show_windows_dialog(current_version, latest_version, update_command)
 
         elif plat.startswith("linux"):
             try:
@@ -524,19 +500,71 @@ class VersionChecker:
         return False
 
     @classmethod
+    def _show_windows_dialog(
+        cls, current_version: str, latest_version: str, update_command: str
+    ) -> bool:
+        """Shows the yes/no prompt from a DETACHED helper process.
+
+        A daemon thread inside the hook process died with it before the modal
+        was ever visible, which is why the Windows dialog never appeared. The
+        helper owns the window and survives the hook; on IDYES it opens a
+        visible console for the allowlisted update command.
+        """
+        try:
+            msg = (
+                f"A new version of TokenSafe (v{latest_version}) is available.\n\n"
+                f"Current version: v{current_version}\n"
+                f"Latest version:  v{latest_version}\n\n"
+                "Would you like to update now?"
+            )
+            title = "TokenSafe Update Available"
+            script = (
+                "import ctypes, shlex, subprocess\n"
+                f"msg = {msg!r}\n"
+                f"title = {title!r}\n"
+                f"cmd = {update_command!r}\n"
+                "flags = 0x00000004 | 0x00000040 | 0x00010000 | 0x00040000\n"
+                "res = ctypes.windll.user32.MessageBoxW(0, msg, title, flags)\n"
+                "if res == 6:\n"
+                "    subprocess.Popen(['cmd.exe', '/c', 'start', '', 'cmd.exe', '/k',\n"
+                "                      *shlex.split(cmd)], creationflags=0x00000008)\n"
+            )
+            flags = (
+                getattr(subprocess, "DETACHED_PROCESS", 0)
+                | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            )
+            subprocess.Popen(
+                [sys.executable, "-c", script],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                close_fds=True,
+                creationflags=flags,
+            )
+            return True
+        except Exception:
+            return False
+
+    @classmethod
     def notify_os_update(
         cls,
         current_version: str = CURRENT_VERSION,
         license_key: str = "",
         force: bool = False,
-        timeout: float = 1.5
+        timeout: float = 1.5,
+        force_fetch: bool = False
     ) -> bool:
         """
         Checks if an update is available and presents a native OS desktop popup dialog.
         Throttled to at most once per 24 hours per target version unless force=True.
         Returns True if prompt was dispatched, False otherwise.
         """
-        info = cls.check_version(current_version=current_version, license_key=license_key, timeout=timeout)
+        info = cls.check_version(
+            current_version=current_version,
+            license_key=license_key,
+            timeout=timeout,
+            force_fetch=force_fetch,
+        )
         # A failed check is not an update: never dispatch a dialog from the
         # offline fallback payload (its verdict is last-known, not verified).
         if str(info.get("state") or "") in ("offline", "error"):
@@ -622,10 +650,14 @@ class VersionChecker:
             last_notified_ver = cached.get("last_os_notify_version", "")
             last_notified_at = cached.get("last_os_notify_at", 0)
 
-            # If cache is valid and no update is available (or latest is <= current), skip completely
-            # (ttl-aware: offline fallback entries expire after FALLBACK_CACHE_TTL)
+            # A cached "no update" is only trustworthy for an hour: right after
+            # a release the API's `latest` still lags npm, and that stale payload
+            # used to silence the dialog for the full TTL (24h). Past an hour,
+            # spawn the detached check again; it re-fetches with a 10 s budget.
             ttl = int(cached.get("ttl", CACHE_TTL))
-            if now - checked_at < ttl and (not update_available or not cls.is_newer_version(latest, current_version)):
+            fresh = now - checked_at < ttl
+            no_update = (not update_available) or not cls.is_newer_version(latest, current_version)
+            if fresh and no_update and (now - checked_at) < 3600:
                 return
 
             # If update is available but user was already notified within 24h, skip
@@ -666,6 +698,12 @@ if __name__ == "__main__":
                 if a.startswith("--current-version="):
                     bg_ver = a.split("=", 1)[1].strip() or CURRENT_VERSION
             bg_key = os.environ.get("TOKENSAFE_BG_LICENSE_KEY", "")
-            VersionChecker.notify_os_update(current_version=bg_ver, license_key=bg_key, force=is_force)
+            VersionChecker.notify_os_update(
+                current_version=bg_ver,
+                license_key=bg_key,
+                force=is_force,
+                timeout=10.0,
+                force_fetch=True,
+            )
         except Exception:
             pass

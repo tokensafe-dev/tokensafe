@@ -129,6 +129,56 @@ class TestVersionChecker(unittest.TestCase):
             self.assertIn("--check-bg", args[0])
             self.assertIn("--force", args[0])
 
+    def test_background_rechecks_a_stale_no_update_cache(self):
+        from unittest.mock import patch
+        VersionChecker.save_cache({
+            "checked_at": int(time.time()) - 7200,
+            "client_version": "1.2.0",
+            "latest_version": "1.2.0",
+            "update_available": False,
+            "ttl": 86400,
+        })
+        with patch("subprocess.Popen") as mock_popen:
+            VersionChecker.notify_os_update_background(current_version="1.2.0")
+        self.assertTrue(mock_popen.called)
+
+    def test_background_trusts_a_fresh_no_update_cache(self):
+        from unittest.mock import patch
+        VersionChecker.save_cache({
+            "checked_at": int(time.time()) - 60,
+            "client_version": "1.2.0",
+            "latest_version": "1.2.0",
+            "update_available": False,
+            "ttl": 86400,
+        })
+        with patch("subprocess.Popen") as mock_popen:
+            VersionChecker.notify_os_update_background(current_version="1.2.0")
+        mock_popen.assert_not_called()
+
+    def test_notify_passes_force_fetch_to_check_version(self):
+        from unittest.mock import patch
+        with patch.object(VersionChecker, "check_version", return_value={
+                "state": "online", "update_available": True, "latest_version": "1.3.0"}) as check, \
+             patch.object(VersionChecker, "show_os_dialog", return_value=True):
+            self.assertTrue(VersionChecker.notify_os_update(
+                current_version="1.2.0", force=True, timeout=10.0, force_fetch=True))
+        _, kwargs = check.call_args
+        self.assertTrue(kwargs.get("force_fetch"))
+        self.assertEqual(kwargs.get("timeout"), 10.0)
+
+    def test_windows_dialog_runs_in_a_detached_helper(self):
+        from unittest.mock import patch
+        with patch("tokensafe.version_checker.subprocess.Popen") as popen:
+            ok = VersionChecker._show_windows_dialog("1.2.0", "1.3.0", "tokensafe update")
+        self.assertTrue(ok)
+        args, kwargs = popen.call_args
+        self.assertEqual(args[0][0], sys.executable)
+        self.assertEqual(args[0][1], "-c")
+        script = args[0][2]
+        self.assertIn("MessageBoxW", script)
+        self.assertIn("cmd.exe", script)
+        self.assertTrue(kwargs.get("close_fds"))
+
     def test_check_bg_script_mode_imports_and_caches(self):
         """Regression: `python3 tokensafe/version_checker.py --check-bg` used to die
         on `from tokensafe.paths import ...` (sys.path[0] = tokensafe/, no PROJECT_ROOT on
