@@ -838,6 +838,40 @@ class EnvironmentAuditor:
                             "of PATH) or `tokensafe repair --dedupe --yes` to remove the others"
                         ),
                     })
+                downloads = install_hygiene.scan_setup_downloads()
+                older = [item for item in downloads if item["stale"]]
+                # A plain alias without a version cannot be classified; a
+                # browser duplicate ("TokenSafe-Setup (1).exe") means at least
+                # one earlier download is still around, so it is worth a look.
+                duplicates = [
+                    item for item in downloads
+                    if item["stale"] is None and " (" in os.path.basename(item["path"])
+                ]
+                flagged = older + duplicates
+                if flagged:
+                    details = []
+                    if older:
+                        details.append(
+                            "older than this engine: " + ", ".join(
+                                f"{os.path.basename(item['path'])} (v{item['version']})"
+                                for item in older
+                            )
+                        )
+                    if duplicates:
+                        details.append(
+                            "version unknown (Properties > Details): " + ", ".join(
+                                os.path.basename(item["path"]) for item in duplicates
+                            )
+                        )
+                    issues.append({
+                        "type": "STALE_SETUP_DOWNLOADS",
+                        "path": "; ".join(item["path"] for item in flagged),
+                        "description": (
+                            "stale TokenSafe Setup files in Downloads - " + "; ".join(details) +
+                            ". A stale Setup reuses the AppId and overwrites the installed tree "
+                            "(ignoreversion), so delete it; the updater downloads to %TEMP%"
+                        ),
+                    })
             except Exception:
                 pass
         try:

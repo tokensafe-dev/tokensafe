@@ -21,6 +21,24 @@
   Locally learned templates (provider `local`) are promoted after a structure
   is seen twice, so the cache keeps working without any LLM.
 
+## Unreleased
+
+### Fixed
+
+- **A second Setup no longer installs over the first.** The Windows installer
+  sets `SetupMutex`, so a second launch reports "Setup is already running".
+  The Finish page runs agent wiring, `repair --dedupe` and login in one
+  console with a "keep this window open" banner: the two windows it used to
+  open looked like a repeated installation, and closing the one that ran
+  `--dedupe` left the duplicate launchers behind. `repair --dedupe` now also
+  removes a same-version duplicate `.exe` tree (keeping the tree it runs from
+  or `%LOCALAPPDATA%\Programs\TokenSafe`), not only a strictly older one.
+- **Doctor warns about stale Setup downloads.** `%USERPROFILE%\Downloads` is
+  scanned for `TokenSafe-Setup*.exe`: a versioned file older than the engine,
+  or a browser duplicate (`TokenSafe-Setup (1).exe`) whose version is hidden,
+  becomes a `STALE_SETUP_DOWNLOADS` issue. Nothing is deleted - a stale Setup
+  reuses the AppId and overwrites the installed tree.
+
 ## 5.10.0
 
 ### Fixed

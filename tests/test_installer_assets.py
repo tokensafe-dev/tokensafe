@@ -38,6 +38,25 @@ class WindowsInstallerAssetsTest(unittest.TestCase):
         self.assertIn("NeedsAddPath", source)
         self.assertIn("CurUninstallStepChanged", source)
 
+    def test_installer_blocks_a_second_instance(self):
+        source = ISS_PATH.read_text(encoding="utf-8")
+        # Inno does not guard concurrent instances on its own; two launches of
+        # the same Setup installed over the same tree. The mutex turns the
+        # second one into "Setup is already running".
+        self.assertIn("SetupMutex=TokenSafeSetup", source)
+
+    def test_finish_page_runs_one_console(self):
+        source = ISS_PATH.read_text(encoding="utf-8")
+        run_block = source.split("[Run]", 1)[1].split("[UninstallRun]", 1)[0]
+        # Two Finish-page windows looked like a second installation, and
+        # closing the one that ran --dedupe left the duplicate launchers
+        # behind. Agent wiring, dedupe and login share one visible console.
+        self.assertEqual(run_block.count("Filename:"), 1)
+        self.assertIn("setup --all", run_block)
+        self.assertIn("repair --restart-mcp --dedupe", run_block)
+        self.assertIn("login", run_block)
+        self.assertIn("keep this window open", run_block)
+
     def test_installer_runs_the_bootstrapper(self):
         source = ISS_PATH.read_text(encoding="utf-8")
         self.assertIn("bootstrap.ps1", source)
