@@ -891,6 +891,15 @@ class AgentInstaller:
         target = config_file
         if os.path.islink(config_file):
             target = os.path.realpath(config_file)
+        # Hosts watch these files: rewriting identical bytes bumps the mtime and
+        # makes the host reload/re-register MCP servers for nothing. A repair
+        # that changes nothing must leave the file alone.
+        try:
+            with open(target, "r", encoding="utf-8") as existing:
+                if existing.read() == content:
+                    return
+        except OSError:
+            pass
         parent = os.path.dirname(target)
         if parent:
             os.makedirs(parent, exist_ok=True)
@@ -2749,6 +2758,31 @@ WantedBy=default.target
     @classmethod
     def _copy_plugin_payload(cls, asset_root: str, target: str, include_mcp_config: bool = True) -> bool:
         """Copies only the files an agent plugin loads (not the whole repo)."""
+        # The host loads this directory at startup and reloads when it changes.
+        # Recopying an identical payload on every repair is pure churn (and a
+        # window where the manifest is missing); a version marker makes repair
+        # idempotent. A git checkout always copies, and the env flag forces it.
+        asset_checkout = os.path.isdir(os.path.join(asset_root, ".git"))
+        version_marker = ""
+        try:
+            from tokensafe.version_checker import CURRENT_VERSION
+            version_marker = f".tokensafe-payload-{CURRENT_VERSION}"
+        except Exception:
+            version_marker = ""
+        if (version_marker and not asset_checkout
+                and os.environ.get("TOKENSAFE_FORCE_PLUGIN_REFRESH") != "1"
+                and os.path.isdir(target) and not _is_dir_link(target)):
+            try:
+                existing_names = os.listdir(target)
+            except OSError:
+                existing_names = []
+            complete = (
+                any(name.startswith("mcp_config.json.disabled") for name in existing_names)
+                or "mcp_config.json" in existing_names
+                or "kimi.plugin.json" in existing_names
+            )
+            if version_marker in existing_names and complete:
+                return True
         # A user who renamed the manifest to mcp_config.json.disabled* made a
         # deliberate choice (ZCode loads Antigravity's manifest too and showed
         # a second server). Repair must not resurrect it: skip the manifest and
@@ -2808,6 +2842,12 @@ WantedBy=default.target
             try:
                 with open(os.path.join(target, disabled_marker), "wb") as handle:
                     handle.write(marker_bytes)
+            except OSError:
+                pass
+        if version_marker:
+            try:
+                with open(os.path.join(target, version_marker), "w", encoding="utf-8") as handle:
+                    handle.write(version_marker + "\n")
             except OSError:
                 pass
         return copied and (

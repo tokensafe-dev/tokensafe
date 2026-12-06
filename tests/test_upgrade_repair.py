@@ -4,6 +4,7 @@ import json
 import os
 import shutil
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -122,6 +123,20 @@ class WiringStateTest(unittest.TestCase):
         self.assertEqual(res["action"], "deferred")
 
 
+class IdempotentConfigWriteTest(unittest.TestCase):
+    def test_identical_json_is_not_rewritten(self):
+        tmp = tempfile.mkdtemp(prefix="ts_write_")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        path = os.path.join(tmp, "mcp_config.json")
+        installer.AgentInstaller._atomic_write_json(path, {"a": 1})
+        before = os.stat(path).st_mtime_ns
+        time.sleep(0.01)
+        installer.AgentInstaller._atomic_write_json(path, {"a": 1})
+        self.assertEqual(os.stat(path).st_mtime_ns, before)
+        installer.AgentInstaller._atomic_write_json(path, {"a": 2})
+        self.assertNotEqual(os.stat(path).st_mtime_ns, before)
+
+
 class WindowsPluginTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="ts_win_")
@@ -168,6 +183,18 @@ class WindowsPluginTest(unittest.TestCase):
         self.assertTrue(ok)
         self.assertFalse(os.path.exists(os.path.join(target, "mcp_config.json")))
         self.assertTrue(os.path.exists(os.path.join(target, "kimi.plugin.json")))
+
+    def test_second_payload_copy_is_skipped(self):
+        from tokensafe.version_checker import CURRENT_VERSION
+        target = os.path.join(self.tmp, "plugin-idempotent")
+        self.assertTrue(installer.AgentInstaller._copy_plugin_payload(self.repo, target))
+        self.assertTrue(os.path.isfile(
+            os.path.join(target, f".tokensafe-payload-{CURRENT_VERSION}")))
+        sentinel = os.path.join(target, "hooks", "session_start.py")
+        before = os.stat(sentinel).st_mtime_ns
+        time.sleep(0.01)
+        self.assertTrue(installer.AgentInstaller._copy_plugin_payload(self.repo, target))
+        self.assertEqual(os.stat(sentinel).st_mtime_ns, before)
 
     def test_payload_respects_a_disabled_manifest_marker(self):
         target = os.path.join(self.tmp, "plugin-disabled")

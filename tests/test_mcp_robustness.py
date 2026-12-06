@@ -382,7 +382,7 @@ class StuckWatchdogTest(_ServerCase):
     def _serve_stuck(self, handler):
         return self.serve(handler, extra_patches=(patch("tokensafe.mcp_server._tool_timeout", return_value=0.1),))
 
-    def test_stuck_read_restarts_only_when_idle(self):
+    def test_stuck_read_is_abandoned_without_a_restart(self):
         stuck_gate, busy_gate = self._gate(), self._gate()
 
         def handler(name, args):
@@ -396,21 +396,25 @@ class StuckWatchdogTest(_ServerCase):
         self.assertFalse(mcp._watchdog_tick())
         time.sleep(0.45)
         self.assertEqual([c.tool_name for c in mcp._stuck_calls()], ["scoped_search"])
-        # Another call awaiting its answer: no restart.
+        # A server that keeps serving: the zombie is abandoned, not killed.
         with patch("tokensafe.mcp_server._tool_timeout", return_value=30.0):
             stdin.send(_call(2, "smart_read_file", {}))
             self.assertTrue(_wait_until(lambda: mcp._in_flight_count() == 1))
-            self.assertFalse(mcp._watchdog_tick())
+            with patch("sys.stderr") as err:
+                self.assertFalse(mcp._watchdog_tick())
             self.assertEqual(self.exits, [])
+            self.assertTrue(mcp._stuck_calls()[0].abandoned)
+            logged = "".join(c.args[0] for c in err.write.call_args_list)
+            self.assertIn("abandoning", logged)
+            self.assertIn("scoped_search", logged)
             busy_gate.set()
             self.assertTrue(out.wait_count(2, timeout=5))
         self.assertTrue(_wait_until(lambda: mcp._in_flight_count() == 0))
+        # A second tick is a no-op: the zombie is already marked.
         with patch("sys.stderr") as err:
-            self.assertTrue(mcp._watchdog_tick())
-        self.assertEqual(self.exits, [0])
-        logged = "".join(c.args[0] for c in err.write.call_args_list)
-        self.assertEqual(logged.count("\n"), 1)
-        self.assertIn("scoped_search", logged)
+            self.assertFalse(mcp._watchdog_tick())
+        self.assertEqual(err.write.call_count, 0)
+        stuck_gate.set()
 
     def test_never_restarts_during_a_write(self):
         gate = self._gate()
@@ -431,7 +435,7 @@ class StuckWatchdogTest(_ServerCase):
         self.assertFalse(mcp._watchdog_tick())
         self.assertEqual(self.exits, [])
 
-    def test_restart_allowed_once_a_stuck_write_is_past_its_write_phase(self):
+    def test_stuck_write_is_abandoned_by_default(self):
         gate = self._gate()
 
         def handler(name, args):
@@ -447,6 +451,25 @@ class StuckWatchdogTest(_ServerCase):
         time.sleep(0.45)
         self.assertFalse(mcp._write_in_progress())
         with patch("sys.stderr"):
+            self.assertFalse(mcp._watchdog_tick())
+        self.assertEqual(self.exits, [])
+        self.assertTrue(mcp._stuck_calls()[0].abandoned)
+
+    def test_self_restart_opt_in_keeps_the_exit_path(self):
+        gate = self._gate()
+
+        def handler(name, args):
+            call_context.mark_write_phase_done()
+            gate.wait(10)
+            return {"content": [{"type": "text", "text": "x"}]}
+
+        stdin, out, _ = self._serve_stuck(handler)
+        root = os.path.realpath(os.path.join(self.tmp, "repo2-optin"))
+        os.makedirs(os.path.join(root, ".git"))
+        stdin.send(_call(1, "apply_edits", {"root": root, "edits": [{"path": "a.py"}], "verify": "auto"}))
+        self.assertTrue(out.wait_count(1, timeout=5))
+        time.sleep(0.45)
+        with patch.dict(os.environ, {"TOKENSAFE_MCP_SELF_RESTART": "1"}), patch("sys.stderr"):
             self.assertTrue(mcp._watchdog_tick())
         self.assertEqual(self.exits, [0])
 
@@ -501,6 +524,27 @@ class RestartPathTest(_ServerCase):
                 self.assertFalse(mcp._reload_due())
                 self.assertFalse(mcp._exit_for_restart("", still_due=mcp._reload_due))
             self.assertEqual(exits, [0])
+
+
+class BudgetQualityCacheTest(unittest.TestCase):
+    def test_cold_cache_warms_in_the_background(self):
+        with patch.object(mcp, "_QUALITY_AUDIT_CACHE",
+                          {"at": 0.0, "audit": None, "warming": False}), \
+             patch("tokensafe.environment_auditor.EnvironmentAuditor.audit") as audit, \
+             patch.object(mcp.threading, "Thread") as thread:
+            self.assertIsNone(mcp._quality_score_for_budget({}))
+        audit.assert_not_called()
+        thread.assert_called_once()
+
+    def test_warm_cache_reuses_the_audit(self):
+        cached = {"at": time.time(), "audit": {"hosts": {}}, "warming": False}
+        with patch.object(mcp, "_QUALITY_AUDIT_CACHE", cached), \
+             patch("tokensafe.environment_auditor.EnvironmentAuditor.audit") as audit, \
+             patch("tokensafe.quality_score.ContextQualityScore.calculate",
+                   return_value={"score": 90}) as calc:
+            self.assertEqual(mcp._quality_score_for_budget({"used_pct": 10}), {"score": 90})
+        audit.assert_not_called()
+        calc.assert_called_once()
 
 
 _SLOW_TEST = """import os, subprocess, sys, time, unittest
