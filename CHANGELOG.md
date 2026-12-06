@@ -17,6 +17,12 @@
   or a browser duplicate (`TokenSafe-Setup (1).exe`) whose version is hidden,
   becomes a `STALE_SETUP_DOWNLOADS` issue. Nothing is deleted - a stale Setup
   reuses the AppId and overwrites the installed tree.
+- **`doctor --fix` no longer writes project rule files by default.** It called
+  `repair_all(include_project=True)` unconditionally, so running it from a
+  repository re-created the five legacy rule files (`CLAUDE.md`,
+  `.cursorrules`, `.windsurfrules`, `.clinerules`,
+  `.github/copilot-instructions.md`) and their tokens. Project rules now follow
+  `repair` semantics: only with `--project` or `--all`.
 
 ### Changed
 

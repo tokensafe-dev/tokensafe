@@ -19,6 +19,27 @@ class InstallAutomationTest(unittest.TestCase):
         self.assertEqual(result["project_rules"], [])
 
 
+class DoctorFixProjectRulesTest(unittest.TestCase):
+    def test_doctor_fix_writes_project_rules_only_with_the_flag(self):
+        from tokensafe import cli, install_hygiene
+        from tokensafe.environment_auditor import EnvironmentAuditor
+        calls = []
+
+        def fake_repair(**kwargs):
+            calls.append(kwargs.get("include_project"))
+            return {"agents": {}, "rules": {"changed": []}, "failures": {},
+                    "project_rules": [], "restarted_mcp": 0}
+
+        with patch.object(EnvironmentAuditor, "auto_fix",
+                          return_value={"fixed": [], "skipped": []}), \
+             patch.object(EnvironmentAuditor, "format_cli_report", return_value=""), \
+             patch.object(install_hygiene, "dedupe", return_value={"removed": []}), \
+             patch.object(installer.AgentInstaller, "repair_all", side_effect=fake_repair):
+            cli.main(["doctor", "--fix"])
+            cli.main(["doctor", "--fix", "--project"])
+        self.assertEqual(calls, [False, True])
+
+
 class ProxyStartupWaitTest(unittest.TestCase):
     def test_wait_proxy_health_retries_until_ready(self):
         with patch.object(installer.AgentInstaller, "proxy_health", side_effect=[False, False, True]) as health, \
