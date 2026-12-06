@@ -91,6 +91,20 @@
   `[lang: N lines]` marker and is never longer than the safe compaction.
   Locally learned templates (provider `local`) are promoted after a structure
   is seen twice, so the cache keeps working without any LLM.
+- **Review Gatekeeper: tests are not Tier 0 anymore.** Test files start at
+  tier_1, and test-runner configuration (`pytest.ini`, `tox.ini`,
+  `conftest.py`, jest/vitest config) escalates to tier_2. A diff that removes
+  assertions or test definitions, or adds `.only/.skip/xfail`, is flagged and
+  cannot auto-merge: the gate must not be weakened by the diff it is checking.
+- **Always-on rule files have a per-file budget.** `tokensafe doctor` now
+  budgets every always-on file (`AGENTS.md`, `CLAUDE.md`, `.cursorrules`,
+  `.windsurfrules`, `.clinerules`, copilot instructions, `.agents/rules/*.md`)
+  at 4,000 tokens, separately from cross-IDE overlap, so one heavy file is
+  visible without waiting for a duplicate.
+- **Context-trap benchmark tasks.** The Go agent matrix adds
+  `product-price-validator` and `order-stock-validator`, where the break sits
+  in a shared validator outside the route slice; the task prompt no longer
+  points at the handler.
 
 ## 5.10.0
 
