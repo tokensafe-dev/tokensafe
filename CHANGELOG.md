@@ -1,6 +1,6 @@
 # Changelog
 
-## 5.10.1
+## Unreleased
 
 ### Fixed
 
@@ -10,6 +10,22 @@
   optional accelerators. The list now lives in `bin/python-runtime.json`, the
   bootstrapper installs it best-effort into the same managed runtime (skipped
   in the CI smoke test), and an offline run still leaves the fallbacks active.
+- **Repair is idempotent.** Identical config files are not rewritten (hosts
+  watch them and reloaded MCP servers on every mtime bump) and a plugin payload
+  already at the current version is not recopied (that deletion window could
+  race an MCP reload). `TOKENSAFE_FORCE_PLUGIN_REFRESH=1` forces the copy.
+- **A stuck handler no longer kills the MCP server.** Past
+  `timeout + TOKENSAFE_MCP_HARD_KILL_SEC` it is cancelled and logged instead of
+  `os._exit`, so a host that does not respawn a plugin-declared server keeps
+  every tool; `TOKENSAFE_MCP_SELF_RESTART=1` restores the old exit.
+- **`session_context(action='budget')` fits the host's 8 s cap.** The full
+  environment audit now warms in the background; the first call reports
+  `quality_score: {status: "warming"}` and later calls reuse a 60 s cache.
+
+## 5.10.1
+
+### Fixed
+
 - **A second Setup no longer installs over the first.** The Windows installer
   sets `SetupMutex`, so a second launch reports "Setup is already running".
   The Finish page runs agent wiring, `repair --dedupe` and login in one

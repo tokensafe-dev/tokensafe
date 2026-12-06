@@ -4618,13 +4618,11 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
             tracker, session_id=session_id, model=model, window_tokens=window_tokens,
             transcript_path=transcript_path, discover_transcript=True
         )
-        try:
-            from tokensafe.quality_score import ContextQualityScore
-            from tokensafe.environment_auditor import EnvironmentAuditor
-            audit = EnvironmentAuditor.audit()
-            budget["quality_score"] = ContextQualityScore.calculate(budget=budget, audit=audit)
-        except Exception:
-            pass
+        quality = _quality_score_for_budget(budget)
+        budget["quality_score"] = quality or {
+            "status": "warming",
+            "note": "the full environment audit is running in the background; call budget again in a few seconds",
+        }
         return {"content": [{"type": "text", "text": json.dumps(budget, indent=2, ensure_ascii=False)}]}
 
     elif name == "compact_conversation":
@@ -7819,6 +7817,45 @@ def _supervise_call(call: _ToolCall) -> None:
         _finish_call(call, result)
 
 
+_QUALITY_AUDIT_CACHE: Dict[str, Any] = {"at": 0.0, "audit": None, "warming": False}
+
+
+def _quality_score_for_budget(budget: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Quality score from a cached EnvironmentAuditor.audit().
+
+    The full audit scans every host config, skill dir and rules file; on a cold
+    cache it takes longer than the host's tools/call cap, so it warms in the
+    background and the first budget call reports `status: warming` instead of
+    timing out. The score itself is recomputed per budget from the cached audit.
+    """
+    try:
+        from tokensafe.quality_score import ContextQualityScore
+        from tokensafe.environment_auditor import EnvironmentAuditor
+    except Exception:
+        return None
+    now = time.time()
+    audit = _QUALITY_AUDIT_CACHE.get("audit")
+    if audit is None or now - float(_QUALITY_AUDIT_CACHE.get("at") or 0.0) >= 60.0:
+        if not _QUALITY_AUDIT_CACHE.get("warming"):
+            _QUALITY_AUDIT_CACHE["warming"] = True
+
+            def _warm() -> None:
+                try:
+                    _QUALITY_AUDIT_CACHE["audit"] = EnvironmentAuditor.audit()
+                    _QUALITY_AUDIT_CACHE["at"] = time.time()
+                except Exception:
+                    pass
+                finally:
+                    _QUALITY_AUDIT_CACHE["warming"] = False
+
+            threading.Thread(target=_warm, name="tokensafe-budget-audit", daemon=True).start()
+        return None
+    try:
+        return ContextQualityScore.calculate(budget=budget, audit=audit)
+    except Exception:
+        return None
+
+
 def _start_tool_call(msg_id: Any, params: dict) -> None:
     """Registers a tools/call and hands it to a supervisor; never blocks the read loop."""
     tool_name = str(params.get("name") or "")
@@ -8035,14 +8072,46 @@ def _exit_for_restart(reason: str, still_due=None) -> bool:
 
 
 def _watchdog_tick(now: Optional[float] = None) -> bool:
-    """One stuck-handler check. True when the restart path was taken."""
-    stuck = _stuck_restart_due(now)
+    """One stuck-handler check.
+
+    The supervisor already answered the host with a timeout at `call.timeout`
+    and handed the worker slot back; a handler still running past timeout +
+    TOKENSAFE_MCP_HARD_KILL_SEC is a zombie. It used to take the whole process
+    down (os._exit) hoping the host respawns it, but a host that does not
+    respawn a plugin-declared server loses every tool. Abandon it instead:
+    cancel it, log once, keep serving. A wedged workspace lock shows up as a
+    queue timeout; a dead server is not recoverable without a host restart.
+    TOKENSAFE_MCP_SELF_RESTART=1 restores the old exit behavior.
+    """
+    stuck = [call for call in _stuck_calls(now) if not call.abandoned]
     if not stuck:
         return False
-    names = sorted({c.tool_name or "?" for c in stuck})
-    return _exit_for_restart(
-        f"stuck handler past timeout + {_hard_kill_seconds():.0f}s: {', '.join(names)}"
-    )
+    names = sorted({call.tool_name or "?" for call in stuck})
+    if os.environ.get("TOKENSAFE_MCP_SELF_RESTART") == "1":
+        due = _stuck_restart_due(now)
+        if not due:
+            return False
+        return _exit_for_restart(
+            f"stuck handler past timeout + {_hard_kill_seconds():.0f}s: {', '.join(names)}"
+        )
+    try:
+        sys.stderr.write(
+            f"tokensafe-mcp: abandoning stuck handler(s) past timeout + "
+            f"{_hard_kill_seconds():.0f}s: {', '.join(names)}\n"
+        )
+        sys.stderr.flush()
+    except Exception:
+        pass
+    for call in stuck:
+        call.abandoned = True
+        call.cancelled = True
+        try:
+            call.ctx.cancel("stuck handler abandoned")
+        except Exception:
+            pass
+        call.release_slot()
+        call.changed.set()
+    return False
 
 
 _WATCHDOG_GEN = [0]
