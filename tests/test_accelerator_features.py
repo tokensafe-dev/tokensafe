@@ -156,8 +156,8 @@ class TestAcceleratorFeatures(unittest.TestCase):
         from tokensafe.batch_editor import detect_verify_command
         with open(os.path.join(self.tmp_dir, "Makefile"), "w", encoding="utf-8") as f:
             f.write("test:\n\t@true\n")
-        self.assertIsNone(detect_verify_command(self.tmp_dir),
-                          "make/npm-style undeclared runners must not be auto-resolved")
+        self.assertEqual(detect_verify_command(self.tmp_dir), ["make", "test"],
+                         "a declared Makefile target is the project's own command")
 
         os.remove(os.path.join(self.tmp_dir, "Makefile"))
         with open(os.path.join(self.tmp_dir, "pyproject.toml"), "w", encoding="utf-8") as f:

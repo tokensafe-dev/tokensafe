@@ -636,6 +636,22 @@ def generate_config(
         },
     }
 
+    # Seed the project's own build/test commands once, so every adapter runs
+    # what the project declared instead of a language-default tool. Only
+    # resolved (declared) commands are written; nothing is invented.
+    try:
+        from tokensafe.project_commands import BUILD, TEST, resolve as resolve_project_command
+
+        commands = {}
+        for kind in (BUILD, TEST):
+            resolved = resolve_project_command(workspace_dir, kind)
+            if resolved.argv:
+                commands[kind] = resolved.argv
+        if commands:
+            config["commands"] = commands
+    except Exception:
+        pass
+
     if os.path.isfile(target_file) and not force:
         try:
             with open(target_file, "r", encoding="utf-8") as f:

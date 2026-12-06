@@ -1,0 +1,359 @@
+"""Project-declared build/test commands — one resolver for engine and adapters.
+
+The rule this module exists for: TokenSafe never picks a runner the project did
+not declare. It answers "what did THIS project declare?" in a fixed order and
+returns ``argv=None`` when the answer is "nothing"; the caller then reports an
+honest skip instead of inventing ``pytest``/``vitest``/``php -l``.
+
+Sources, in order:
+1. ``.tokensafe/oumv.json`` ``commands.<kind>`` (repo copy, authoritative copy
+   outside the repo winning per key); legacy ``build.command`` is still read.
+2. ``.tokensafe/verify.json`` ``command`` (test only, the pre-existing override).
+3. The project's own declaration: ``package.json`` scripts (run through the
+   lockfile's package manager so flags/env/``pretest`` survive), a ``Makefile``
+   target, ``composer.json`` scripts, ``pom.xml``/``build.gradle`` wrappers,
+   tox/nox/hatch/poetry/uv and the project venv, ``go.mod``, ``Cargo.toml``,
+   or a .NET solution/project.
+
+The returned command is executed as the project itself would run it: the
+package manager, not the runner binary, unless the declared script is literally
+``<runner> run``.
+"""
+
+from __future__ import annotations
+
+import glob
+import json
+import os
+import shlex
+import shutil
+from dataclasses import dataclass
+from typing import Any, Dict, Iterable, List, Optional, Sequence
+
+TEST = "test"
+BUILD = "build"
+KINDS = (TEST, BUILD)
+
+# Script bodies that name nothing but the runner itself; only these may be run
+# as the local binary (the pnpm-with-root-owned-store fix must keep working).
+_BARE_RUNNER_SCRIPTS = {
+    "vitest": ("vitest",),
+    "vitest run": ("vitest", "run"),
+    "jest": ("jest",),
+    "mocha": ("mocha",),
+    "ava": ("ava",),
+}
+_LOCAL_RUNNERS = ("vitest", "jest", "mocha", "ava")
+
+
+@dataclass(frozen=True)
+class ResolvedCommand:
+    """``argv=None`` means "the project declared nothing usable"."""
+
+    argv: Optional[List[str]]
+    source: str  # policy | project | override | none
+    note: str = ""
+
+    @property
+    def display(self) -> str:
+        return shlex.join(self.argv) if self.argv else ""
+
+    def __bool__(self) -> bool:
+        return bool(self.argv)
+
+
+def _read_json(path: str) -> Dict[str, Any]:
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _argv_of(value: Any) -> Optional[List[str]]:
+    if isinstance(value, list):
+        argv = [str(item) for item in value if str(item).strip()]
+        return argv or None
+    if isinstance(value, str) and value.strip():
+        try:
+            argv = shlex.split(value)
+        except ValueError:
+            return None
+        return argv or None
+    return None
+
+
+def _policy_command(workspace: str, kind: str) -> Optional[List[str]]:
+    """``commands.<kind>`` from the merged policy; legacy ``build.command`` too."""
+    try:
+        from tokensafe.oumv_home import read_policy
+
+        policy = read_policy(workspace)
+    except Exception:
+        return None
+    commands = policy.get("commands")
+    if isinstance(commands, dict):
+        argv = _argv_of(commands.get(kind))
+        if argv:
+            return argv
+    if kind == BUILD:
+        build = policy.get("build")
+        if isinstance(build, dict):
+            return _argv_of(build.get("command"))
+    return None
+
+
+def _verify_json_command(workspace: str) -> Optional[List[str]]:
+    path = os.path.join(workspace, ".tokensafe", "verify.json")
+    if not os.path.isfile(path):
+        return None
+    return _argv_of(_read_json(path).get("command"))
+
+
+def _make_targets(workspace: str) -> List[str]:
+    path = os.path.join(workspace, "Makefile")
+    if not os.path.isfile(path):
+        path = os.path.join(workspace, "makefile")
+    if not os.path.isfile(path):
+        return []
+    targets: List[str] = []
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                if line.startswith(("\t", "#")) or ":" not in line:
+                    continue
+                name = line.split(":", 1)[0].strip()
+                if name and not name.startswith(".") and "=" not in name and " " not in name:
+                    targets.append(name)
+    except OSError:
+        return []
+    return targets
+
+
+def _make_command(workspace: str, kind: str) -> Optional[List[str]]:
+    if kind in _make_targets(workspace) and shutil.which("make"):
+        return ["make", kind]
+    return None
+
+
+def _js_manager(workspace: str) -> str:
+    for marker, manager in (
+        ("bun.lock", "bun"),
+        ("bun.lockb", "bun"),
+        ("pnpm-lock.yaml", "pnpm"),
+        ("yarn.lock", "yarn"),
+        ("package-lock.json", "npm"),
+        ("npm-shrinkwrap.json", "npm"),
+    ):
+        if os.path.isfile(os.path.join(workspace, marker)):
+            return manager
+    return "npm"
+
+
+def _js_manager_argv(manager: str, kind: str) -> List[str]:
+    if kind == TEST:
+        if manager == "npm":
+            return ["npm", "test", "--silent"]
+        if manager in ("pnpm", "yarn"):
+            # `pnpm test`/`yarn test` are the project's own aliases; `run` is
+            # only needed for a non-default script name.
+            return [manager, "test"]
+        return [manager, "run", "test"]
+    return [manager, "run", "build"]
+
+
+def _local_runner(workspace: str, script: str) -> Optional[List[str]]:
+    rest = _BARE_RUNNER_SCRIPTS.get(script.strip())
+    if not rest:
+        return None
+    runner = rest[0]
+    candidate = os.path.join(workspace, "node_modules", ".bin", runner)
+    if not os.path.isfile(candidate):
+        return None
+    return [candidate, *rest[1:]]
+
+
+def _js_command(workspace: str, kind: str, script: str) -> ResolvedCommand:
+    local = _local_runner(workspace, script)
+    if local:
+        return ResolvedCommand(local, "project", f"package.json scripts.{kind}")
+    manager = _js_manager(workspace)
+    if not shutil.which(manager):
+        return ResolvedCommand(
+            None,
+            "project",
+            f"package.json declares scripts.{kind}, but the package manager '{manager}' is not on PATH",
+        )
+    return ResolvedCommand(_js_manager_argv(manager, kind), "project", f"package.json scripts.{kind}")
+
+
+def _python_interpreter(workspace: str) -> str:
+    for rel in (
+        os.path.join(".venv", "bin", "python"),
+        os.path.join("venv", "bin", "python"),
+        os.path.join(".venv", "Scripts", "python.exe"),
+        os.path.join("venv", "Scripts", "python.exe"),
+    ):
+        candidate = os.path.join(workspace, rel)
+        if os.path.isfile(candidate):
+            return candidate
+    return "python3"
+
+
+def _python_declared(workspace: str) -> bool:
+    for marker in ("pytest.ini", "tox.ini", "pyproject.toml", "setup.cfg", "conftest.py", "setup.py"):
+        if os.path.exists(os.path.join(workspace, marker)):
+            return True
+    return os.path.isdir(os.path.join(workspace, "tests"))
+
+
+def _pyproject_text(workspace: str) -> str:
+    try:
+        with open(os.path.join(workspace, "pyproject.toml"), "r", encoding="utf-8", errors="replace") as handle:
+            return handle.read(400_000)
+    except OSError:
+        return ""
+
+
+def _python_test(workspace: str) -> Optional[ResolvedCommand]:
+    if not _python_declared(workspace):
+        return None
+    text = _pyproject_text(workspace)
+    if os.path.isfile(os.path.join(workspace, "tox.ini")) and shutil.which("tox"):
+        return ResolvedCommand(["tox"], "project", "tox.ini")
+    if os.path.isfile(os.path.join(workspace, "noxfile.py")) and shutil.which("nox"):
+        return ResolvedCommand(["nox"], "project", "noxfile.py")
+    if "[tool.hatch" in text and shutil.which("hatch"):
+        return ResolvedCommand(["hatch", "run", "test"], "project", "pyproject.toml [tool.hatch]")
+    poetry_declared = os.path.isfile(os.path.join(workspace, "poetry.lock")) or "[tool.poetry]" in text
+    if poetry_declared and shutil.which("poetry"):
+        return ResolvedCommand(["poetry", "run", "pytest", "-q"], "project", "pyproject.toml [tool.poetry]")
+    if os.path.isfile(os.path.join(workspace, "uv.lock")) and shutil.which("uv"):
+        return ResolvedCommand(["uv", "run", "pytest", "-q"], "project", "uv.lock")
+    interpreter = _python_interpreter(workspace)
+    return ResolvedCommand([interpreter, "-m", "pytest", "-q"], "project", interpreter)
+
+
+def _go_test_packages(workspace: str, files: Optional[Sequence[str]]) -> List[str]:
+    packages: List[str] = []
+    for rel in files or []:
+        abs_path = os.path.abspath(os.path.join(workspace, rel))
+        relative = os.path.relpath(abs_path, workspace).replace("\\", "/")
+        if relative.startswith(".."):
+            continue
+        package = os.path.dirname(relative) or "."
+        package = "." if package == "." else "./" + package
+        if package not in packages:
+            packages.append(package)
+    return packages
+
+
+def _composer_command(workspace: str, kind: str) -> Optional[ResolvedCommand]:
+    path = os.path.join(workspace, "composer.json")
+    if not os.path.isfile(path):
+        return None
+    scripts = _read_json(path).get("scripts")
+    if not isinstance(scripts, dict) or kind not in scripts:
+        return None
+    if not shutil.which("composer"):
+        return ResolvedCommand(None, "project", f"composer.json declares scripts.{kind}, but 'composer' is not on PATH")
+    return ResolvedCommand(["composer", "run-script", kind], "project", f"composer.json scripts.{kind}")
+
+
+def _java_command(workspace: str, kind: str) -> Optional[ResolvedCommand]:
+    task = "test" if kind == TEST else "package"
+    if os.path.isfile(os.path.join(workspace, "pom.xml")):
+        wrapper = os.path.join(workspace, "mvnw")
+        if os.path.isfile(wrapper) and os.access(wrapper, os.X_OK):
+            return ResolvedCommand([wrapper, "-q", task], "project", "pom.xml + mvnw")
+        if shutil.which("mvn"):
+            return ResolvedCommand(["mvn", "-q", task], "project", "pom.xml")
+        return ResolvedCommand(None, "project", "pom.xml exists, but neither ./mvnw nor 'mvn' is available")
+    for name in ("build.gradle", "build.gradle.kts"):
+        if os.path.isfile(os.path.join(workspace, name)):
+            wrapper = os.path.join(workspace, "gradlew")
+            if os.path.isfile(wrapper) and os.access(wrapper, os.X_OK):
+                return ResolvedCommand([wrapper, task], "project", f"{name} + gradlew")
+            if shutil.which("gradle"):
+                return ResolvedCommand(["gradle", task], "project", name)
+            return ResolvedCommand(None, "project", f"{name} exists, but neither ./gradlew nor 'gradle' is available")
+    return None
+
+
+def _dotnet_command(workspace: str, kind: str) -> Optional[ResolvedCommand]:
+    solutions = sorted(glob.glob(os.path.join(workspace, "*.sln")))
+    projects = sorted(glob.glob(os.path.join(workspace, "*.csproj"))) or sorted(
+        glob.glob(os.path.join(workspace, "*", "*.csproj"))
+    )
+    if not solutions and not projects:
+        return None
+    if not shutil.which("dotnet"):
+        return ResolvedCommand(None, "project", "a .NET solution/project exists, but 'dotnet' is not on PATH")
+    return ResolvedCommand(["dotnet", kind], "project", "*.sln/*.csproj")
+
+
+def resolve(workspace: str, kind: str = TEST, files: Optional[Sequence[str]] = None) -> ResolvedCommand:
+    """The project's declared command for ``kind``, or an honest "nothing declared"."""
+    if kind not in KINDS:
+        raise ValueError(f"unknown command kind '{kind}'")
+    ws = os.path.abspath(workspace or ".")
+
+    argv = _policy_command(ws, kind)
+    if argv:
+        return ResolvedCommand(argv, "policy", f".tokensafe/oumv.json commands.{kind}")
+
+    if kind == TEST:
+        argv = _verify_json_command(ws)
+        if argv:
+            return ResolvedCommand(argv, "override", ".tokensafe/verify.json")
+
+    package = _read_json(os.path.join(ws, "package.json"))
+    scripts = package.get("scripts")
+    if isinstance(scripts, dict):
+        script = scripts.get(kind)
+        if isinstance(script, str) and script.strip():
+            resolved = _js_command(ws, kind, script)
+            if resolved.argv or resolved.note:
+                return resolved
+
+    make = _make_command(ws, kind)
+    if make:
+        return ResolvedCommand(make, "project", f"Makefile target '{kind}'")
+
+    composer = _composer_command(ws, kind)
+    if composer:
+        return composer
+
+    java = _java_command(ws, kind)
+    if java:
+        return java
+
+    if kind == TEST:
+        python = _python_test(ws)
+        if python:
+            return python
+
+    if os.path.isfile(os.path.join(ws, "go.mod")):
+        if not shutil.which("go"):
+            return ResolvedCommand(None, "project", "go.mod exists, but 'go' is not on PATH")
+        if kind == TEST:
+            return ResolvedCommand(["go", "test"] + (_go_test_packages(ws, files) or ["./..."]), "project", "go.mod")
+        return ResolvedCommand(["go", "build", "./..."], "project", "go.mod")
+
+    if os.path.isfile(os.path.join(ws, "Cargo.toml")):
+        if not shutil.which("cargo"):
+            return ResolvedCommand(None, "project", "Cargo.toml exists, but 'cargo' is not on PATH")
+        if kind == TEST:
+            return ResolvedCommand(["cargo", "test", "--quiet"], "project", "Cargo.toml")
+        return ResolvedCommand(["cargo", "build", "--quiet"], "project", "Cargo.toml")
+
+    dotnet = _dotnet_command(ws, kind)
+    if dotnet:
+        return dotnet
+
+    return ResolvedCommand(
+        None,
+        "none",
+        f"no declared test command found; set commands.{kind} in .tokensafe/oumv.json",
+    )
