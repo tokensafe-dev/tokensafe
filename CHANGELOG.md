@@ -31,6 +31,12 @@
   `+n/a tokens / n/a steps`, and the cryptic `| T<id>` suffix is gone (the id
   stays in the JSON). The extensionless `bin\tokensafe` next to
   `tokensafe.cmd` is no longer counted as a second launcher.
+- **The update prompt survives the hook.** On Windows the MessageBox ran in a
+  daemon thread of the short-lived hook process, so it never appeared; it now
+  runs in a detached helper and opens a visible console for the allowlisted
+  update command. A cached "no update" is trusted for one hour instead of the
+  full 24 h TTL, and the detached check re-fetches with a 10 s budget, so a
+  release is not hidden by an API that still advertises the previous version.
 
 ## 5.10.1
 
