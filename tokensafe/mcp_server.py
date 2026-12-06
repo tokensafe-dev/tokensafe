@@ -981,8 +981,10 @@ FULL_TOOLS = [   {   'annotations': {'readOnlyHint': True},
         'name': 'oumv_graph'},
     {   'annotations': {'readOnlyHint': False, 'destructiveHint': False},
         'description': 'Atomic or best-effort multi-hunk and multi-file code editor (up to 50 files) with optional '
-                       'inline verification command (e.g. npm test, pytest). Replaces serial single-hunk edit turns. '
-                       'Validates hunks in-memory before disk write and preserves CRLF/permissions.',
+                       'inline verification command (e.g. npm test, pytest). Multi-line target/replacement MUST be '
+                       'arrays of lines — a raw newline inside a JSON string makes the call unparseable; for a big '
+                       'block omit target and use start_line+end_line. Validates hunks in-memory before disk write '
+                       'and preserves CRLF/permissions.',
         'inputSchema': {   'properties': {   'best_effort': {   'description': 'If true, commits valid files while '
                                                                                'returning drift hints for failed files',
                                                                 'type': 'boolean'},
@@ -1007,13 +1009,26 @@ FULL_TOOLS = [   {   'annotations': {'readOnlyHint': True},
                                                                                                                                                                      'line '
                                                                                                                                                                      'bound',
                                                                                                                                                              'type': 'integer'},
+                                                                                                                                     'match_whitespace': {   'description': 'Match '
+                                                                                                                                                                            'the '
+                                                                                                                                                                            'target '
+                                                                                                                                                                            'block '
+                                                                                                                                                                            'ignoring '
+                                                                                                                                                                            'whitespace/indentation',
+                                                                                                                                                             'type': 'boolean'},
                                                                                                                                      'replace_all': {   'description': 'Replace '
                                                                                                                                                                        'all '
                                                                                                                                                                        'occurrences',
                                                                                                                                                         'type': 'boolean'},
                                                                                                                                      'replacement': {   'description': 'Replacement '
-                                                                                                                                                                       'string',
-                                                                                                                                                        'type': 'string'},
+                                                                                                                                                                       'text: an array '
+                                                                                                                                                                       'of lines for '
+                                                                                                                                                                       'multi-line '
+                                                                                                                                                                       '(never raw '
+                                                                                                                                                                       'newlines in a '
+                                                                                                                                                                       'string)',
+                                                                                                                                                        'type': ['string', 'array'],
+                                                                                                                                                        'items': {'type': 'string'}},
                                                                                                                                      'start_line': {   'description': 'Optional '
                                                                                                                                                                        '1-based '
                                                                                                                                                                        'start '
@@ -1021,13 +1036,16 @@ FULL_TOOLS = [   {   'annotations': {'readOnlyHint': True},
                                                                                                                                                                        'bound',
                                                                                                                                                                        'type': 'integer'},
                                                                                                                                      'target': {   'description': 'Exact '
-                                                                                                                                                                  'string '
-                                                                                                                                                                  'to '
-                                                                                                                                                                  'be '
-                                                                                                                                                                  'replaced',
-                                                                                                                                                   'type': 'string'}},
-                                                                                                                   'required': [   'target',
-                                                                                                                                   'replacement'],
+                                                                                                                                                                  'block: an array '
+                                                                                                                                                                  'of lines for '
+                                                                                                                                                                  'multi-line; omit '
+                                                                                                                                                                  'it with '
+                                                                                                                                                                  'start_line+end_line '
+                                                                                                                                                                  'to replace '
+                                                                                                                                                                  'those lines',
+                                                                                                                                                   'type': ['string', 'array'],
+                                                                                                                                                   'items': {'type': 'string'}}},
+                                                                                                                   'required': ['replacement'],
                                                                                                                    'type': 'object'},
                                                                                                       'type': 'array'},
                                                                                          'overwrite': {   'description': 'Allow '
@@ -1065,6 +1083,16 @@ FULL_TOOLS = [   {   'annotations': {'readOnlyHint': True},
                                                                                       'TOKENSAFE_TOOL_TIMEOUT-5); hard '
                                                                                       'cap 120)',
                                                                        'type': 'integer'}},
+                           'examples': [
+                               {'edits': [{'path': 'src/app.py', 'hunks': [{
+                                   'target': ['def f():', '    return 1'],
+                                   'replacement': ['def f():', '    return 2'],
+                               }]}]},
+                               {'edits': [{'path': 'src/app.py', 'hunks': [{
+                                   'start_line': 10, 'end_line': 12,
+                                   'replacement': ['new line 1', 'new line 2'],
+                               }]}]},
+                           ],
                            'required': ['edits'],
                            'type': 'object'},
         'name': 'apply_edits'},
@@ -1235,12 +1263,12 @@ TOOLS = [{'name': 'smart_read_file',
                                              'items': {'type': 'object'}}}}},
  {'name': 'apply_edits',
   'annotations': {'readOnlyHint': False, 'destructiveHint': False},
-  'description': 'Multi-hunk editor (up to 50 files) with optional inline verify. PREFER target/replacement '
-                 'as arrays of lines for any multi-line text (JSON-safe; never embed raw newlines). The edit and its verdict '
-                 'come back in one call. Shape: edits=[{path, hunks:[{target, replacement}]}]; a '
-                 'top-level path fills edits that omit one (single-file shorthand). target/replacement '
-                 'take a string or an array of lines; in a single string escape every newline as \\n and '
-                 'every double quote as \\" so the arguments stay valid JSON.',
+  'description': 'Multi-hunk editor (up to 50 files) with optional inline verify. Multi-line '
+                 'target/replacement MUST be arrays of lines: a raw newline inside a JSON string makes the '
+                 'whole call unparseable, so never embed one. For a block addressable by line, omit target '
+                 'and pass start_line+end_line+replacement (smallest, escape-free payload). The edit and its '
+                 'verdict come back in one call. Shape: edits=[{path, hunks:[{target, replacement}]}]; a '
+                 'top-level path fills edits that omit one (single-file shorthand).',
   'inputSchema': {'type': 'object',
                   'properties': {'edits': {'type': 'array',
                                            'maxItems': 50,
@@ -1283,6 +1311,16 @@ TOOLS = [{'name': 'smart_read_file',
                                                                        '(default min(120, '
                                                                        'TOKENSAFE_TOOL_TIMEOUT-5); hard cap '
                                                                        '120)'}},
+                  'examples': [
+                      {'edits': [{'path': 'src/app.py', 'hunks': [{
+                          'target': ['def f():', '    return 1'],
+                          'replacement': ['def f():', '    return 2'],
+                      }]}]},
+                      {'edits': [{'path': 'src/app.py', 'hunks': [{
+                          'start_line': 10, 'end_line': 12,
+                          'replacement': ['new line 1', 'new line 2'],
+                      }]}]},
+                  ],
                   'required': ['edits']}},
  {'name': 'repo_map',
   'annotations': {'readOnlyHint': True},
@@ -5950,6 +5988,21 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
             # it instead of handing the model another round trip.
             edits, scope_notes = _autoscope_edits(edits, cwd)
 
+            # Count multi-line JSON strings BEFORE execute_batch_edits normalizes
+            # array hunks into joined strings: the hint describes the caller's
+            # payload shape, not the engine's internal representation.
+            multiline_fields = 0
+            for _edit in (edits or []) if isinstance(edits, list) else []:
+                if not isinstance(_edit, dict):
+                    continue
+                for _hunk in (_edit.get("hunks") or []):
+                    if not isinstance(_hunk, dict):
+                        continue
+                    for _key in ("target", "replacement"):
+                        _value = _hunk.get(_key)
+                        if isinstance(_value, str) and ("\n" in _value or "\r" in _value):
+                            multiline_fields += 1
+
             res = execute_batch_edits(
                 edits=edits,
                 best_effort=best_effort,
@@ -6171,6 +6224,28 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                             )
             except Exception:
                 pass
+
+            # In-band teach: a payload that arrived as a multi-line JSON string
+            # parsed this time, but the next one may not. The host rejects an
+            # unparseable call before TokenSafe sees it, so the only durable fix
+            # is the caller emitting arrays (or a target-less range hunk).
+            if multiline_fields:
+                lines.append(
+                    f"\n↳ hint: {multiline_fields} hunk field(s) carried raw multi-line strings; "
+                    "send target/replacement as arrays of lines, or omit target and use "
+                    "start_line+end_line for large blocks — a raw newline inside a JSON string "
+                    "can make the whole call unparseable before TokenSafe sees it."
+                )
+                try:
+                    tracker.record_event(
+                        session_id=_mcp_session_id(),
+                        event_type="APPLY_EDITS_MULTILINE_STRING",
+                        original_tokens=0,
+                        optimized_tokens=0,
+                        details={"fields": multiline_fields},
+                    )
+                except Exception:
+                    pass
 
             out_msg = {"content": [{"type": "text", "text": "\n".join(lines)}]}
             if applied_files:
