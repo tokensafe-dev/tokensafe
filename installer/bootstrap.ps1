@@ -150,6 +150,45 @@ function Install-Cryptography {
     return $false
 }
 
+function Test-Accelerators {
+    param([string]$Python)
+    # Both are optional: AST slicing and image downscale fall back to stdlib.
+    # Probe a base grammar too: tree_sitter alone does not prove the wheels
+    # that make AST slicing per-language actually work.
+    $result = Invoke-NativeCapture -File $Python -Arguments @('-c', 'import tree_sitter, tree_sitter_python, tree_sitter_typescript, PIL')
+    return ($result.ExitCode -eq 0)
+}
+
+function Install-Accelerators {
+    param([string]$Python)
+    if ($env:TOKENSAFE_SKIP_ACCELERATORS -eq '1') { return }
+    if (Test-Accelerators -Python $Python) {
+        Write-Step 'Tree-sitter grammars already importable'
+        return
+    }
+    $packages = @()
+    try {
+        $manifest = Get-Content -Path (Join-Path $AppDir 'bin\python-runtime.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+        $packages = @($manifest.optional_deps | Where-Object { "$_".Trim() })
+    } catch {
+        Write-Step 'optional dependency list is unreadable; skipping accelerators'
+        return
+    }
+    if ($packages.Count -eq 0) { return }
+    # Best effort: the installer must still succeed offline or when a wheel is
+    # missing. --timeout/--retries keep a dead link from blocking the install.
+    Write-Step 'Installing optional accelerators (tree-sitter grammars, Pillow)'
+    $code = Invoke-Native -File $Python -Arguments (@(
+        '-m', 'pip', 'install', '--quiet', '--disable-pip-version-check',
+        '--no-warn-script-location', '--no-input', '--timeout', '20', '--retries', '1'
+    ) + $packages)
+    if (Test-Accelerators -Python $Python) {
+        Write-Step 'Tree-sitter grammars ready'
+    } else {
+        Write-Step "pip exited with $code; accelerators stay off (stdlib fallbacks remain active)"
+    }
+}
+
 function Get-ManagedPython {
     $manifestPath = Join-Path $AppDir 'bin\python-runtime.json'
     if (-not (Test-Path $manifestPath)) { throw "Missing runtime manifest: $manifestPath" }
@@ -245,6 +284,11 @@ try {
             }
         }
     }
+
+    # Also runs in SmokeTest: that is the CI proof that the pinned runtime can
+    # actually install the grammar wheels. TOKENSAFE_SKIP_ACCELERATORS=1 opts
+    # out (offline or bandwidth-constrained runs).
+    Install-Accelerators -Python $Script:Python
 
     New-CliShims -Python $Script:Python
 
