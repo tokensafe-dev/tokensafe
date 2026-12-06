@@ -169,34 +169,42 @@ def _handle(payload: dict) -> dict:
     elif last_user_input and len(last_user_input.strip()) >= 5 and not _proxy_is_active():
         from tokensafe.agent import context as kernel
         compaction = kernel.compact_prompt(last_user_input)
-        saved_tokens = compaction["saved_tokens"]
-        reduction_pct = compaction["reduction_pct"]
+        hint_text = str(compaction.get("hint_text") or compaction["compact_text"])
+        hint_tokens = int(compaction.get("hint_tokens") or compaction.get("compact_tokens") or 0)
+        original_tokens = compaction["original_tokens"]
+        counterfactual = max(0, original_tokens - hint_tokens)
 
-        if saved_tokens >= 5:
+        # The hint is injected alongside the original prompt (the host does not
+        # replace it), so it never counts as a token saving; the proxy path is
+        # the only place that truly replaces prompt text.
+        if hint_text and counterfactual >= 5:
             tier = compaction.get("tier", "REGEX")
             tracker.record_event(
                 session_id=conversation_id,
                 event_type="PROMPT",
-                original_tokens=compaction["original_tokens"],
-                optimized_tokens=compaction["compact_tokens"],
+                original_tokens=original_tokens,
+                optimized_tokens=original_tokens,
                 details={
                     "action": compaction["action"],
                     "target_file": compaction["target_file"],
                     "symbol": compaction["symbol"],
                     "traits": compaction["traits"],
                     "tier": tier,
+                    "mode": "hint",
+                    "hint_tokens": hint_tokens,
+                    "counterfactual_saved": counterfactual,
                     "model": _model_name(payload) or resolve_event_model(transcript_path, conversation_id)
                 }
             )
 
             badge_markdown = (
-                f"⚡ **Token Optimizer:** Compaction active ({tier}) — saved **{saved_tokens} tokens** "
-                f"(-{reduction_pct}%) on this prompt."
+                f"⚡ **Token Optimizer:** Intent hint applied ({tier}) — "
+                f"context unchanged; hint is {hint_tokens} tokens."
             )
 
             inject_steps.append({
                 "systemMessage": {
-                    "systemMessage": f"[TOCP Compressed Intent]: {compaction['compact_text']}",
+                    "systemMessage": f"[TOCP Compressed Intent]: {hint_text}",
                     "metadata": {
                         "user_markdown": badge_markdown
                     }

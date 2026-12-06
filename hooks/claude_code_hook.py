@@ -242,8 +242,8 @@ def handle(event: str, payload: dict, agent: str = AGENT) -> dict:
         if context and meta.get("compacted"):
             parts.append(
                 f"{context}\n"
-                f"(TokenSafe: compacted ~{meta['saved_tokens']} prompt tokens, "
-                f"-{meta.get('reduction_pct', 0)}% — original intent preserved.)"
+                f"(TokenSafe: local intent hint, {meta.get('hint_tokens', 0)} tokens; "
+                f"the original prompt is unchanged.)"
             )
 
         transcript_path = str(payload.get("transcript_path") or "")

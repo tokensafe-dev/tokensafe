@@ -19,7 +19,7 @@ from tokensafe.paths import resolve_data_dir
 from tokensafe.cloud_url import cloud_base_url
 
 class UniversalDistiller:
-    """Managed-cloud-first semantic intent compiler: TokenSafe Cloud (zero keys) with optional BYOK DeepSeek, OpenAI, and Google Gemini."""
+    """Local-first intent compiler; opt-in TokenSafe Cloud or BYOK DeepSeek, OpenAI, and Google Gemini."""
 
     DEFAULT_TIMEOUT = 2.5
     # After a failed roundtrip, skip all remote distillation for this long.
@@ -95,8 +95,8 @@ class UniversalDistiller:
 
         - guest / free tiers: always (False, True) — hard-off, env keys ignored.
         - paid tiers: env TOKENSAFE_CLOUD_DISTILL wins, then config.json
-          `cloud_distill`; an UNSET flag defaults to ON (legacy behavior — the
-          CLI surfaces a disclosure so nobody's behavior changes silently).
+          `cloud_distill`; an UNSET flag defaults to OFF (local-first). An
+          explicit true is required to send prompts to the cloud.
         """
         if not tier:
             tier, _ = LicenseManager.get_active_license()
@@ -107,7 +107,7 @@ class UniversalDistiller:
             return (env in ("1", "true", "yes", "on"), True)
         cfg_value = cls._read_config().get("cloud_distill")
         if cfg_value is None:
-            return (True, False)
+            return (False, False)
         return (bool(cfg_value), True)
 
     SYSTEM_PROMPT = """You are a multilingual semantic code intent compiler for the Token-Optimized Communication Protocol (TOCP). Your task is to compress verbose, conversational developer requests into an ultra-dense S-Expression with this exact syntax:
@@ -253,8 +253,8 @@ Rules:
 
         Cloud Prompt Booster (managed cloud) requires a PAID tier — guest and
         community-free are hard-off — AND the booster consent flag (config.json
-        `cloud_distill` or env TOKENSAFE_CLOUD_DISTILL); unset defaults to ON
-        for paid tiers (legacy behavior, disclosed by the CLI)."""
+        `cloud_distill` or env TOKENSAFE_CLOUD_DISTILL); unset defaults to OFF
+        for paid tiers, so no prompt leaves the machine without explicit consent."""
         tier, _ = LicenseManager.get_active_license()
         if tier not in cls.PAID_TIERS:
             return {}

@@ -609,8 +609,8 @@ FULL_TOOLS = [   {   'annotations': {'readOnlyHint': True},
                            'type': 'object'},
         'name': 'get_api_surface'},
     {   'annotations': {'readOnlyHint': True},
-        'description': 'Compresses a verbose developer prompt into an ultra-dense TOCP S-Expression via DeepSeek-V3 / '
-                       'Regex.',
+        'description': 'Compresses a verbose developer prompt into an ultra-dense TOCP S-Expression locally; '
+                       'opt-in cloud/BYOK distillation when the booster is enabled.',
         'inputSchema': {   'properties': {   'prompt': {   'description': 'Natural language request from developer',
                                                            'type': 'string'}},
                            'required': ['prompt'],

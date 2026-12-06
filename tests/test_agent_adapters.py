@@ -67,10 +67,21 @@ class TestClaudeCodeAdapter(AdapterBase):
         ctx = out["hookSpecificOutput"]["additionalContext"]
         self.assertIn("[TOCP Compressed Intent]", ctx)
         self.assertEqual(out["hookSpecificOutput"]["hookEventName"], "UserPromptSubmit")
-        # Savings recorded with honest estimated label (injection, not replace)
+        # The hint is additive: the PROMPT event exists for observability but
+        # claims zero savings (the original prompt is still in context).
         s = self._summary()
         self.assertEqual(s["breakdown"].get("PROMPT", {}).get("count", 0), 1)
-        self.assertGreater(s["total_saved_tokens_estimated"], 0)
+        self.assertEqual(s["total_saved_tokens_estimated"], 0)
+        import sqlite3
+        conn = sqlite3.connect(os.environ["TOKENSAFE_DB_PATH"])
+        try:
+            row = conn.execute(
+                "SELECT original_tokens, optimized_tokens, details FROM events WHERE event_type='PROMPT'"
+            ).fetchone()
+        finally:
+            conn.close()
+        self.assertEqual(row[0], row[1])
+        self.assertIn('"mode": "hint"', row[2])
 
     def test_session_start_injects_directives_once(self):
         out = self._run_hook({

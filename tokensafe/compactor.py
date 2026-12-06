@@ -242,7 +242,7 @@ class PromptCompactor:
             r"refactoris\w*|réécr\w*|restructur\w*|"
             r"refator\w*|reescrev\w*|"
             r"rifattorizz\w*|"
-            r"перепиш\w*|отрефактор\w*|передела\w*|модернизируй\w*)\b|"
+            r"перепиш\w*|перепис\w*|отрефактор\w*|передел\w*|модернизируй\w*)\b|"
             r"(重构|重写|改构|リファクタリング|再構築|書き直し)",
             re.I
         )),
@@ -504,31 +504,112 @@ class PromptCompactor:
                 pass
         return cls.DEFAULT_MIN_DISTILL_TOKENS
 
+    _SYMBOL_STOPWORDS = {
+        "in", "on", "at", "to", "of", "for", "with", "from", "by", "the", "a", "an",
+        "is", "are", "was", "were", "be", "been", "being", "it", "this", "that",
+        "and", "or", "not", "no", "do", "does", "did", "can", "will", "should", "must",
+        "в", "на", "из", "с", "и", "или", "не", "для", "по", "к", "у", "о",
+    }
+
+    @classmethod
+    def _symbol_ok(cls, cand: str, target_file: str) -> bool:
+        return bool(cand) and cand != target_file and cand.lower() not in cls._SYMBOL_STOPWORDS
+
     @classmethod
     def extract_symbol(cls, text: str, target_file: str = "") -> str:
         """Extracts identifier/symbol name from text across supported languages."""
-        m_sym = cls.SYMBOL_REGEX_KEYWORD.search(text)
-        if m_sym and m_sym.group(1) != target_file:
-            return m_sym.group(1)
+        for m in cls.SYMBOL_REGEX_KEYWORD.finditer(text):
+            if cls._symbol_ok(m.group(1), target_file):
+                return m.group(1)
         m_cjk_pre = cls.SYMBOL_REGEX_CJK_PREFIX.search(text)
-        if m_cjk_pre and m_cjk_pre.group(1) != target_file:
+        if m_cjk_pre and cls._symbol_ok(m_cjk_pre.group(1), target_file):
             return m_cjk_pre.group(1)
         m_cjk_suf = cls.SYMBOL_REGEX_CJK_SUFFIX.search(text)
-        if m_cjk_suf and m_cjk_suf.group(1) != target_file:
+        if m_cjk_suf and cls._symbol_ok(m_cjk_suf.group(1), target_file):
             return m_cjk_suf.group(1)
         m_backtick = cls.SYMBOL_REGEX_BACKTICK.search(text)
-        if m_backtick and m_backtick.group(1) != target_file:
+        if m_backtick and cls._symbol_ok(m_backtick.group(1), target_file):
             return m_backtick.group(1)
         m_call = cls.SYMBOL_REGEX_CALL.search(text)
-        if m_call and m_call.group(1) != target_file:
+        if m_call and cls._symbol_ok(m_call.group(1), target_file):
             return m_call.group(1)
         return ""
+
+    HINT_MAX_WORDS = 12
+
+    @staticmethod
+    def _summarize_fenced_code(text: str) -> str:
+        """One-line marker for code blocks in an intent hint (never in compact_text)."""
+        blocks = re.findall(r"```[^\n`]*\n([\s\S]*?)```", text)
+        if not blocks:
+            return "[code]"
+        lines = sum(len(b.splitlines()) for b in blocks)
+        langs: List[str] = []
+        for m in re.finditer(r"```([^\n`]*)", text):
+            lang = m.group(1).strip().split()[0] if m.group(1).strip() else ""
+            if lang and lang not in langs:
+                langs.append(lang)
+        label = ",".join(langs) if langs else "code"
+        return f"[{label}: {lines} lines]"
+
+    @classmethod
+    def _build_hint(
+        cls,
+        raw_text: str,
+        masked_text: str,
+        protected_spans: Dict[str, str],
+        action: str,
+        target_file: str,
+        symbol: str,
+        traits: List[str],
+        has_fenced_code: bool,
+        matched_action_regex: Optional[re.Pattern] = None,
+    ) -> str:
+        """Deterministic intent hint for additive injection.
+
+        Hooks append this to the conversation while the original prompt stays
+        in context, so it may drop code/URLs and cap the intent clause. It is
+        never used to replace a prompt (the proxy uses ``compact_text``).
+        """
+        text = masked_text
+        if target_file:
+            text = text.replace(target_file, " ")
+        if symbol:
+            text = re.sub(r"\b" + re.escape(symbol) + r"\b", " ", text)
+        # Inline code carries identifiers; restore it. Fenced blocks and URLs stay masked.
+        for tok, val in protected_spans.items():
+            if "\n" not in val and not val.startswith(("http://", "https://")):
+                text = text.replace(tok, f" {val} ")
+        # A URL masked inside an inline span leaves the inner token behind.
+        text = re.sub(r"__TSPH_\d+__", " ", text)
+        for pattern in cls._stop_phrases_for(raw_text):
+            text = re.sub(pattern, " ", text, flags=re.I)
+        if matched_action_regex is not None:
+            text = matched_action_regex.sub(" ", text)
+        for regex, _tag in cls.TRAIT_MAPPINGS:
+            text = regex.sub(" ", text)
+        text = re.sub(r"[\.,:;\"'\(\)\[\]\{\}`\?¿¡！。，：；“”‘’「」『』、]", " ", text)
+        words = re.sub(r"\s+", " ", text).strip().split()
+        intent = " ".join(words[: cls.HINT_MAX_WORDS]).replace('"', "'")
+        if has_fenced_code:
+            marker = cls._summarize_fenced_code(raw_text)
+            intent = f"{intent} {marker}".strip()
+        parts = [action]
+        if target_file:
+            parts.append(target_file)
+        if symbol:
+            parts.append(symbol)
+        if traits:
+            parts.append(f"[{' '.join(traits)}]")
+        if intent:
+            parts.append(f'"{intent}"')
+        return f"({' '.join(parts)})"
 
     @classmethod
     def compact(
         cls,
         raw_text: str,
-        enable_distill: bool = True,
+        enable_distill: bool = False,
         min_distill_tokens: Optional[int] = None
     ) -> Dict[str, Any]:
         """
@@ -549,6 +630,7 @@ class PromptCompactor:
                 "target_file": "",
                 "symbol": "",
                 "traits": [],
+                "hint_text": "",
                 "tier": "PASS_THROUGH"
             }
 
@@ -572,6 +654,7 @@ class PromptCompactor:
                 "target_file": "",
                 "symbol": "",
                 "traits": [],
+                "hint_text": "",
                 "tier": "PASS_THROUGH"
             }
 
@@ -581,7 +664,10 @@ class PromptCompactor:
         min_distill = min_distill_tokens if min_distill_tokens is not None else cls._get_min_distill_tokens()
         if enable_distill and original_tokens >= min_distill:
             active_tier, _ = LicenseManager.get_active_license()
-            if active_tier in UniversalDistiller.PAID_TIERS:
+            cloud_enabled = active_tier in UniversalDistiller.PAID_TIERS and bool(
+                UniversalDistiller.cloud_booster_enabled(active_tier)[0]
+            )
+            if cloud_enabled:
                 distilled = UniversalDistiller.distill(raw_text)
                 if distilled:
                     dist_tokens = count_tokens(distilled)
@@ -631,6 +717,7 @@ class PromptCompactor:
                             "target_file": target_file,
                             "symbol": symbol,
                             "traits": traits,
+                            "hint_text": distilled,
                             "tier": "DISTILLER"
                         }
 
@@ -736,6 +823,35 @@ class PromptCompactor:
             compact_expr = raw_text.strip()
             compact_tokens = original_tokens
 
+        hint_expr = cls._build_hint(
+            raw_text, code_free, protected_spans, action, target_file, symbol, traits,
+            has_fenced_code, matched_action_regex,
+        )
+        # Local-only cache: replay an exact/template hit, then learn from this
+        # compilation on its second sighting. No L3, no provider call.
+        try:
+            from tokensafe.distiller_cache import DistillationCache
+            cached_hint = DistillationCache.get(raw_text, allow_l3=False)
+            if (cached_hint and cached_hint.startswith("(")
+                    and count_tokens(cached_hint) < count_tokens(hint_expr)):
+                hint_expr = cached_hint
+            # Never let the additive hint be worse than the safe compaction.
+            if not has_fenced_code and compact_tokens <= count_tokens(hint_expr):
+                hint_expr = compact_expr
+            if not has_fenced_code:
+                DistillationCache.learn_local(raw_text, hint_expr)
+        except Exception:
+            pass
+
+        # A hint must be a real S-expression and worth at least one line:
+        # otherwise hooks inject nothing (no hidden token growth).
+        if not hint_expr.startswith("("):
+            hint_expr = ""
+        hint_tokens = count_tokens(hint_expr) if hint_expr else 0
+        if hint_expr and original_tokens - hint_tokens < 5:
+            hint_expr = ""
+            hint_tokens = 0
+
         saved = max(0, original_tokens - compact_tokens)
         pct = (saved / original_tokens * 100.0) if original_tokens > 0 else 0.0
 
@@ -750,5 +866,7 @@ class PromptCompactor:
             "target_file": target_file,
             "symbol": symbol,
             "traits": traits,
+            "hint_text": hint_expr,
+            "hint_tokens": hint_tokens,
             "tier": "REGEX"
         }

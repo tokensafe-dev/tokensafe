@@ -165,8 +165,11 @@ class DistillationCache:
             cls._initialized_dbs.add(db_path)
 
     @classmethod
-    def get(cls, prompt_text: str) -> Optional[str]:
-        """Retrieves cached distillation S-Expression via exact or parametric template lookup."""
+    def get(cls, prompt_text: str, allow_l3: bool = True) -> Optional[str]:
+        """Retrieves cached distillation S-Expression via exact or parametric template lookup.
+
+        ``allow_l3=False`` keeps the lookup strictly local (no Team Cache network call).
+        """
         if not prompt_text or not prompt_text.strip():
             return None
 
@@ -269,6 +272,11 @@ class DistillationCache:
                     except Exception:
                         pass
 
+        if not allow_l3:
+            with cls._lock:
+                cls._misses += 1
+            return None
+
         # 4. Check L3 Shared Team Cache (exact + parametric template in one budget)
         #    Gated on explicit consent (audit §7.11): a paid tier is not consent
         #    to share prompts across machines.
@@ -321,6 +329,50 @@ class DistillationCache:
         with cls._lock:
             cls._misses += 1
         return None
+
+    _local_learn_counts: Dict[str, int] = {}
+
+    @classmethod
+    def learn_local(cls, prompt_text: str, distilled_text: str) -> bool:
+        """Learn a local template from a Tier-1 compilation (no LLM, no egress).
+
+        Promotes a structure only on its second sighting, and never overwrites
+        an existing entry or template (LLM/team results win)."""
+        if not prompt_text or not distilled_text:
+            return False
+        tmpl_prompt, slots = cls._extract_template(prompt_text)
+        if not slots or not cls._to_template_sexpr(distilled_text.strip(), slots):
+            return False
+        tmpl_hash = hashlib.sha256(tmpl_prompt.encode("utf-8")).hexdigest()
+        with cls._lock:
+            if len(cls._local_learn_counts) > 2000:
+                cls._local_learn_counts.clear()
+            seen = cls._local_learn_counts.get(tmpl_hash, 0) + 1
+            cls._local_learn_counts[tmpl_hash] = seen
+        if seen < 2:
+            return False
+        db_path = cls._get_db_path()
+        conn = None
+        try:
+            conn = sqlite3.connect(db_path, timeout=5.0)
+            cls._init_db(conn)
+            cursor = conn.cursor()
+            cursor.execute("SELECT 1 FROM distillation_cache WHERE prompt_hash = ?", (cls._hash_prompt(prompt_text),))
+            if cursor.fetchone():
+                return False
+            cursor.execute("SELECT 1 FROM distillation_templates WHERE template_hash = ?", (tmpl_hash,))
+            if cursor.fetchone():
+                return False
+        except Exception:
+            return False
+        finally:
+            if conn:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+        cls.set(prompt_text, distilled_text, provider="local", sync_remote=False, store_template=True)
+        return True
 
     @classmethod
     def set(

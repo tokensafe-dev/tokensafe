@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **Cloud prompt distillation is opt-in (off by default).** Measured on 132
+  cached prompts, the managed distiller added a median ~75 tokens per prompt
+  over the free local compiler (~$0.0002), while hook paths injected the
+  S-expression additively: the original prompt stayed in context, so no input
+  tokens were actually saved. Paid tiers now require an explicit
+  `tokensafe booster on` (or `TOKENSAFE_CLOUD_DISTILL=1`), and a non-TTY
+  activation no longer opts in silently. The local regex compiler stays offline.
+- **Intent hints are accounted honestly.** Hook injections (Antigravity
+  `injectSteps`, Claude Code `additionalContext`) record `PROMPT` events with
+  zero savings plus a `counterfactual_saved` field; only the proxy path, which
+  really replaces prompt text, keeps measured savings.
+- **Local hint compiler.** Tier 1 now emits a capped S-expression hint
+  (`hint_text`, at most 12 words) that turns fenced code into a
+  `[lang: N lines]` marker and is never longer than the safe compaction.
+  Locally learned templates (provider `local`) are promoted after a structure
+  is seen twice, so the cache keeps working without any LLM.
+
 ## 5.10.0
 
 ### Fixed

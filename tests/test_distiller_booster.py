@@ -67,14 +67,13 @@ class BoosterFlagTestCase(unittest.TestCase):
             self.assertEqual(UniversalDistiller.get_configured_providers(), {})
             self.assertFalse(UniversalDistiller.cloud_booster_enabled("free")[0])
 
-    def test_paid_unset_defaults_on_with_disclosure_marker(self):
+    def test_paid_unset_defaults_off(self):
         with self._tier("solo"):
-            providers = UniversalDistiller.get_configured_providers()
-            self.assertIn("cloud", providers)
-            self.assertEqual(providers["cloud"]["name"], "Cloud Prompt Booster")
+            # Local-first: no prompt leaves the machine without explicit consent.
+            self.assertEqual(UniversalDistiller.get_configured_providers(), {})
             enabled, explicitly_set = UniversalDistiller.cloud_booster_enabled("solo")
-            self.assertTrue(enabled)
-            self.assertFalse(explicitly_set)  # CLI uses this to show the disclosure
+            self.assertFalse(enabled)
+            self.assertFalse(explicitly_set)  # CLI shows the opt-in hint
 
     def test_paid_opt_out_via_config(self):
         self.assertTrue(UniversalDistiller.write_config_value("cloud_distill", False))
