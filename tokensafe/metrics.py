@@ -1888,7 +1888,13 @@ class MetricsTracker:
             agg_row = cursor.fetchone()
             prune_count = agg_row["cnt"] if agg_row else 0
 
-            if prune_count > 0:
+            cursor.execute(
+                f"SELECT COUNT(*) AS cnt FROM events WHERE {combined_where}", params
+            )
+            _all_row = cursor.fetchone()
+            prune_count_all = int(_all_row["cnt"] or 0) if _all_row else 0
+
+            if prune_count_all > 0:
                 # 2. Breakdown of pruned events (with estimated share for the honesty split)
                 cursor.execute(f"""
                     SELECT event_type, COUNT(*) as cnt, COALESCE(SUM(saved_tokens), 0) as saved,
@@ -1984,13 +1990,13 @@ class MetricsTracker:
             except sqlite3.OperationalError:
                 pass
 
-        if vacuum and prune_count > 0:
+        if vacuum and prune_count_all > 0:
             self.vacuum()
 
         db_size_after = os.path.getsize(self.db_path) if os.path.exists(self.db_path) else 0
 
         return {
-            "pruned_events": prune_count,
+            "pruned_events": prune_count_all,
             "db_size_before": db_size_before,
             "db_size_after": db_size_after
         }

@@ -1431,6 +1431,12 @@ class CommandSanitizer:
             return None
         from tokensafe.format_parsers.ansi import strip_ansi
         raw = strip_ansi(raw)
+        try:
+            from tokensafe.secret_redactor import SecretRedactor
+            _redacted = SecretRedactor.redact_text(raw)
+            raw = _redacted[0] if isinstance(_redacted, tuple) else _redacted
+        except Exception:
+            pass
 
         # Every replacement passes the format-invariant gate: no inflation, no
         # dropped diff/table/declaration lines, and structural lossy output gets

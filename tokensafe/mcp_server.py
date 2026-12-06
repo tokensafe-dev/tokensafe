@@ -6727,6 +6727,17 @@ def _fold_text_for_guard(
 
     lines = clean_text.splitlines()
     if len(lines) > 35:
+        try:
+            from tokensafe.output_fold import fold_lines as _fold_lines
+            _selected = _fold_lines(
+                lines, head=20, tail=15, max_lines=35,
+                label="lines folded by TokenSafe Zero-Spill Guard",
+            )
+            _candidate = "\n".join(_selected + [footer])
+            if _wire_bytes(_candidate) <= limit_bytes:
+                return _candidate
+        except Exception:
+            pass
         head = lines[:20]
         tail = lines[-15:]
         omitted = len(lines) - (len(head) + len(tail))

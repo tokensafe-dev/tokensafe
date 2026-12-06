@@ -62,6 +62,12 @@ def fold_tool_text(text: str, tool_name: str = "mcp_tool") -> Tuple[str, bool]:
     Strictly enforces MAX_UNFOLDED_BYTES (8800 bytes) to prevent disk spills."""
     if not text:
         return text, False
+    try:
+        from tokensafe.secret_redactor import SecretRedactor
+        _redacted = SecretRedactor.redact_text(text)
+        text = _redacted[0] if isinstance(_redacted, tuple) else _redacted
+    except Exception:
+        pass
     from tokensafe.format_parsers.ansi import strip_ansi
     text = strip_ansi(text)
     raw_bytes = len(text.encode("utf-8"))
