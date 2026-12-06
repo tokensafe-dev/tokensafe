@@ -68,6 +68,33 @@ TASKS: Dict[str, Dict[str, Any]] = {
             'p, err := db.CreateProduct(req)\n\t\tif err != nil {\n\t\t\tc.JSON(http.StatusOK, gin.H{"error": err.Error()})',
         )],
     },
+    "product-price-validator": {
+        "symptom": "creating a product with a negative price returns 201 instead of 422, so invalid catalog data is accepted.",
+        "repro": (
+            "POST /api/products with {\"title\":\"Bad Product\",\"price\":-10,\"stock\":5} must answer 422 (or 400); "
+            "it answers 201. The route binding succeeds, so the failure is deeper than the handler."
+        ),
+        "context_trap": True,
+        "breaks": [(
+            "benchmark/sandboxes/memory_db.go",
+            '\tif p.Price <= 0 {\n\t\treturn nil, fmt.Errorf("price must be greater than 0")\n\t}',
+            '\tif p.Price < -1000 {\n\t\treturn nil, fmt.Errorf("price must be greater than 0")\n\t}',
+        )],
+    },
+    "order-stock-validator": {
+        "symptom": "an order for more units than the product has returns 201 instead of 400, so stock can go negative.",
+        "repro": (
+            "POST /api/orders with {\"idempotencyKey\":\"order_key_fail\",\"customerId\":\"cust_100\","
+            "\"items\":[{\"productId\":1,\"quantity\":999}]} must answer 400 with insufficient stock; "
+            "it answers 201. The handler already maps the error, so the shared stock check is the suspect."
+        ),
+        "context_trap": True,
+        "breaks": [(
+            "benchmark/sandboxes/memory_db.go",
+            "\t\tif prod.Stock < item.Quantity {",
+            "\t\tif prod.Stock < 0 {",
+        )],
+    },
 }
 
 
@@ -954,6 +981,14 @@ SYSTEM_OUMV = (
 
 def task_prompt(task_id: str) -> str:
     task = TASKS[task_id]
+    if task.get("context_trap"):
+        return (
+            f"The order API has a regression: {task['symptom']}\n"
+            f"Repro: {task['repro']}\n"
+            "The cause is not necessarily in the route handler. Trace the request into the shared packages and fix the cause. "
+            "Verification: `go test ./benchmark -run TestGroundTruthOracleVanilla -count=1` must pass all 12 assertions. "
+            "Do not modify tests or the oracle."
+        )
     return (
         f"The order API has a regression: {task['symptom']}\n"
         f"Repro: {task['repro']}\n"

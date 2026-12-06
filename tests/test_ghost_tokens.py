@@ -53,6 +53,45 @@ class TestGhostTokensAudit(unittest.TestCase):
         file_names = {gf["file"] for gf in res["ghost_files"]}
         self.assertTrue(".cursorrules" in file_names or "CLAUDE.md" in file_names)
 
+    def test_single_always_on_file_over_budget_detected(self):
+        # One CLAUDE.md can be heavy on its own, with no duplicate to fold.
+        with open(os.path.join(self.test_dir, "CLAUDE.md"), "w") as f:
+            f.write("Follow the project rules and never skip the checks.\n" * 500)
+
+        res = EnvironmentAuditor.audit_always_on_files(self.test_dir)
+        self.assertEqual(res["files"], 1)
+        self.assertGreater(res["total_tokens"], 4000)
+        self.assertEqual(len(res["over_budget"]), 1)
+        self.assertEqual(res["over_budget"][0]["path"], "CLAUDE.md")
+
+    def test_single_always_on_file_within_budget(self):
+        with open(os.path.join(self.test_dir, "CLAUDE.md"), "w") as f:
+            f.write("Keep the always-on prefix small.\n")
+
+        res = EnvironmentAuditor.audit_always_on_files(self.test_dir)
+        self.assertEqual(res["files"], 1)
+        self.assertFalse(res["over_budget"])
+        self.assertEqual(res["per_file"][0]["path"], "CLAUDE.md")
+
+    def test_always_on_budget_is_separate_from_overlap(self):
+        with open(os.path.join(self.test_dir, "AGENTS.md"), "w") as f:
+            f.write("Project rules.\n")
+        with open(os.path.join(self.test_dir, "CLAUDE.md"), "w") as f:
+            f.write("Duplicate project rules for another IDE.\n")
+
+        budget = EnvironmentAuditor.audit_always_on_files(self.test_dir)
+        ghosts = EnvironmentAuditor.audit_ghost_tokens(self.test_dir)
+        self.assertEqual(budget["files"], 2)
+        self.assertFalse(budget["over_budget"])
+        self.assertTrue(ghosts["has_ghost_tokens"])
+
+    def test_audit_payload_includes_always_on_files(self):
+        with open(os.path.join(self.test_dir, "CLAUDE.md"), "w") as f:
+            f.write("Keep the always-on prefix small.\n")
+
+        report = EnvironmentAuditor.audit(self.test_dir)
+        self.assertEqual((report.get("always_on_files") or {}).get("files"), 1)
+
     def test_pointer_sized_cross_ide_files_not_flagged(self):
         # Canonical AGENTS.md + pointer stubs that merely redirect to it (the dedup
         # pattern written by the installer and repo hygiene) must not count as ghosts.
