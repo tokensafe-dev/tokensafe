@@ -220,6 +220,9 @@ def _quality(tracker: Any) -> Dict[str, Any]:
         "rules_files": int(rules.get("files", 0) or 0),
         "rules_tokens": int(rules.get("total_tokens", 0) or 0),
         "rules_issues": len(rules.get("violations") or []) + (1 if rules.get("budget_exceeded") else 0),
+        "always_on_files": int((audit.get("always_on_files") or {}).get("files", 0) or 0),
+        "always_on_tokens": int((audit.get("always_on_files") or {}).get("total_tokens", 0) or 0),
+        "always_on_over_budget": len((audit.get("always_on_files") or {}).get("over_budget") or []),
     }
     return score
 

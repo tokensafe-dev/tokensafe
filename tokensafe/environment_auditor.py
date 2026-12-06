@@ -29,6 +29,7 @@ POINTER_RULE_MAX_TOKENS = 250
 # rules.md contract limits
 RULE_FILE_LIMIT_BYTES = 24000   # per rule file, after @[label](path) expansion
 RULES_BUDGET_TOKENS = 20000     # shared always-on/global rules budget
+RULE_FILE_BUDGET_TOKENS = 4000  # per always-on file; overlap is a separate audit
 
 def _is_home_dir(path: str) -> bool:
     try:
@@ -297,6 +298,52 @@ class EnvironmentAuditor:
         }
 
     @classmethod
+    def audit_always_on_files(cls, workspace_root: Optional[str] = None) -> Dict[str, Any]:
+        """Per-file cost of every always-on rule file, separate from overlap.
+
+        A single CLAUDE.md or .cursorrules is injected on every turn even when
+        there is no duplicate to fold. Budget each file on its own so a heavy
+        always-on prefix is visible without waiting for a second IDE file."""
+        root = workspace_root or os.getcwd()
+        candidates = [
+            os.path.join(root, "AGENTS.md"),
+            os.path.join(root, "GEMINI.md"),
+            os.path.join(root, "CLAUDE.md"),
+            os.path.join(root, ".claude", "CLAUDE.md"),
+            os.path.join(root, ".cursorrules"),
+            os.path.join(root, ".windsurfrules"),
+            os.path.join(root, ".clinerules"),
+            os.path.join(root, ".github", "copilot-instructions.md"),
+        ]
+        rules_dir = os.path.join(root, ".agents", "rules")
+        if os.path.isdir(rules_dir):
+            for entry in sorted(os.listdir(rules_dir)):
+                if entry.endswith(".md"):
+                    candidates.append(os.path.join(rules_dir, entry))
+
+        per_file: List[Dict[str, Any]] = []
+        total_tokens = 0
+        for path in candidates:
+            if not os.path.isfile(path):
+                continue
+            text = cls._load_rule_text(path)
+            tokens = count_tokens(text)
+            total_tokens += tokens
+            per_file.append({
+                "path": os.path.relpath(path, root),
+                "tokens": tokens,
+                "budget_tokens": RULE_FILE_BUDGET_TOKENS,
+                "budget_exceeded": tokens > RULE_FILE_BUDGET_TOKENS,
+            })
+        return {
+            "files": len(per_file),
+            "total_tokens": total_tokens,
+            "budget_tokens": RULE_FILE_BUDGET_TOKENS,
+            "per_file": per_file,
+            "over_budget": [p for p in per_file if p["budget_exceeded"]],
+        }
+
+    @classmethod
     def audit(cls, workspace_root: Optional[str] = None) -> Dict[str, Any]:
         """Audits all active MCP servers, skills and rules for context footprint."""
         configured = cls.get_configured_mcp_servers()
@@ -452,6 +499,7 @@ class EnvironmentAuditor:
             "has_critical_bloat": len(bloated_servers) > 0,
             "config_issues": config_issues,
             "rules": rules,
+            "always_on_files": cls.audit_always_on_files(workspace_root),
             "ghost_tokens": ghost_tokens,
             "treesitter": treesitter_info,
         }
@@ -594,6 +642,13 @@ class EnvironmentAuditor:
             parts.append(
                 f"Rule file `{v['path']}` is {v['effective_bytes']:,} bytes after @[label](path) expansion — "
                 f"over the {RULE_FILE_LIMIT_BYTES:,}-byte per-file cap; it will be truncated."
+            )
+
+        always = report.get("always_on_files") or {}
+        for item in always.get("over_budget", []):
+            parts.append(
+                f"Always-on file `{item['path']}` is ~{item['tokens']:,} tokens — over the "
+                f"{RULE_FILE_BUDGET_TOKENS:,}-token per-file budget; trim it or move task-specific notes into skills."
             )
 
         if not parts:
@@ -1449,6 +1504,13 @@ class EnvironmentAuditor:
             lines.append(f"  \033[1mRule Files:\033[0m {rules['files']} files, ~{rules['total_tokens']:,}/20,000 tokens [{budget_flag}]")
             for v in rules.get("violations", []):
                 lines.append(f"    \033[31m✖ {v['path']}: {v['effective_bytes']:,} bytes > {RULE_FILE_LIMIT_BYTES:,} cap\033[0m")
+        always = report.get("always_on_files") or {}
+        if always.get("files"):
+            over = always.get("over_budget") or []
+            always_flag = "\033[33mover per-file budget\033[0m" if over else "\033[32mwithin per-file budget\033[0m"
+            lines.append(f"  \033[1mAlways-on Files:\033[0m {always['files']} files, ~{always['total_tokens']:,} tokens [{always_flag}]")
+            for item in over[:4]:
+                lines.append(f"    \033[33m▲ {item['path']}: ~{item['tokens']:,} tokens > {RULE_FILE_BUDGET_TOKENS:,} per file\033[0m")
 
         ts = report.get("treesitter") or {}
         if ts.get("total", 0) > 0:

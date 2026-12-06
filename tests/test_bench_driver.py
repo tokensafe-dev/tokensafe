@@ -325,6 +325,24 @@ class TestStepEvidence(unittest.TestCase):
         self.assertEqual(step["error_codes"], ["RuntimeError: nope", "-32009"])
 
 
+class TestContextTrapTasks(unittest.TestCase):
+    def test_tasks_exist_and_prompt_does_not_point_at_the_handler(self):
+        for task_id in ("product-price-validator", "order-stock-validator"):
+            self.assertIn(task_id, go_target.TASKS)
+            prompt = go_target.task_prompt(task_id)
+            self.assertIn("not necessarily in the route handler", prompt)
+            self.assertNotIn("Do not modify tests, the oracle, or the database package", prompt)
+
+    def test_break_lands_in_shared_validator(self):
+        ws = go_target.GoWorkspace("product-price-validator")
+        try:
+            path = os.path.join(ws.dir, "benchmark", "sandboxes", "memory_db.go")
+            with open(path, "r", encoding="utf-8") as fh:
+                self.assertIn("p.Price < -1000", fh.read())
+        finally:
+            ws.cleanup()
+
+
 if __name__ == "__main__":
     unittest.main()
 

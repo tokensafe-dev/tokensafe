@@ -3,7 +3,8 @@
 Maps AST-sliced git diff hunks onto GraphEngine centrality (God Nodes),
 static blast radius (importers & callers), RouteIndex endpoints, and
 critical-path patterns to classify changes into:
-  - tier_0: Auto-merge eligible (leaf/tests/docs, unchanged contracts, green gate)
+  - tier_0: Auto-merge eligible (leaf/docs, unchanged contracts, green gate);
+            test files start at tier_1, test config is tier_2
   - tier_1: Fast-track review (moderate blast radius, 1-screen brief)
   - tier_2: Deep human review (God Nodes, public routes/contracts, critical paths,
             migrations/schemas, or any deterministic gate failure)
@@ -19,7 +20,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from tokensafe.diff_slicer import DiffSlicer
-from tokensafe.file_kinds import is_doc_like, is_infra_like, is_policy_file
+from tokensafe.file_kinds import is_doc_like, is_infra_like, is_policy_file, is_test_config
 from tokensafe.guard import TokenSafeGuard
 from tokensafe.review_policy import load_config
 
@@ -38,6 +39,9 @@ _SYMBOL_NAME_RE = re.compile(
 )
 _SCHEMA_EXTS = (".sql", ".prisma", ".proto", ".graphql", ".gql")
 _SCHEMA_FILES = ("openapi.json", "openapi.yaml", "openapi.yml", "swagger.json", "swagger.yaml")
+_TEST_ASSERT_RE = re.compile(r"(?i)\b(?:assert\w*|expect\s*\(|should\b|pytest\.raises|self\.assert\w+)")
+_TEST_DEF_RE = re.compile(r"(?i)^\s*(?:async\s+)?def\s+test_|^\s*(?:it|test)\s*\(")
+_TEST_SKIP_RE = re.compile(r"(?i)(?:\.only\s*\(|\.skip\s*\(|\bxit\s*\(|\bxdescribe\s*\(|@pytest\.mark\.(?:skip|xfail)|pytest\.skip\s*\(|test\.skip\s*\(|describe\.skip\s*\()")
 _MAX_PREIMAGE_BYTES = 2 * 1024 * 1024
 
 
@@ -162,6 +166,35 @@ class RiskAssessment:
             "sliced_diff_tokens": self.sliced_diff_tokens,
             "file_operations": self.file_operations,
         }
+
+
+def _test_integrity_reasons(cf: ChangedFile) -> List[str]:
+    """Deterministic evidence that a test diff weakened the gate."""
+    reasons: List[str] = []
+    for hunk in cf.hunks:
+        removed_asserts = sum(1 for line in hunk.removed_lines if _TEST_ASSERT_RE.search(line))
+        removed_tests = sum(1 for line in hunk.removed_lines if _TEST_DEF_RE.search(line))
+        added_lines = [line for _, line in hunk.added_lines]
+        added_skips = sum(1 for line in added_lines if _TEST_SKIP_RE.search(line))
+        if removed_asserts:
+            reasons.append(f"removed {removed_asserts} assertion(s)")
+        if removed_tests:
+            reasons.append(f"removed {removed_tests} test definition(s)")
+        if added_skips:
+            reasons.append(f"added {added_skips} skip/only marker(s)")
+    return list(dict.fromkeys(reasons))
+
+
+def _is_test_config_change(cf: ChangedFile) -> bool:
+    """Test-runner config, including pyproject changes that touch [tool.pytest]."""
+    if is_test_config(cf.path) or (bool(cf.old_path) and is_test_config(cf.old_path)):
+        return True
+    if os.path.basename(cf.path).lower() == "pyproject.toml":
+        for hunk in cf.hunks:
+            lines = [line for _, line in hunk.added_lines] + list(hunk.removed_lines)
+            if any("[tool.pytest" in line.lower() or "[tool:pytest" in line.lower() for line in lines):
+                return True
+    return False
 
 
 def _run_git(workspace: str, args: Sequence[str], timeout: float = 10.0) -> Tuple[int, str]:
@@ -681,6 +714,9 @@ def assess_risk(
     file_operations: List[Dict[str, Any]] = []
     structural: List[str] = []
     mechanical_summary = {"tests": 0, "docs": 0, "assets": 0, "leaf_hunks": 0}
+    test_files_changed = False
+    test_integrity: List[str] = []
+    test_config_hits: List[str] = []
     code_rel_paths: List[str] = []
 
     with graph.snapshot():
@@ -701,13 +737,28 @@ def assess_risk(
             if cf.is_binary and not cf.is_test and not cf.is_doc and "binary_change" not in structural:
                 structural.append("binary_change")
 
-            # Documentation and tests stay mechanical, but only with the narrow
-            # classifier: .yml/.json are infrastructure, not docs.
+            # Test-runner config controls what the gate collects: it is a control
+            # file, not a mechanical test edit.
+            if _is_test_config_change(cf):
+                test_config_hits.append(cf.path)
+                if "test_config_change" not in structural:
+                    structural.append("test_config_change")
+                continue
+
+            # Documentation stays mechanical; tests are not T0 anymore. A test
+            # diff can remove an assertion, add .only/.skip, or change an expected
+            # value and still come out green because the gate itself got weaker.
+            if cf.is_test and not cf.is_infra:
+                test_files_changed = True
+                for reason in _test_integrity_reasons(cf):
+                    if reason not in test_integrity:
+                        test_integrity.append(reason)
+                mechanical_summary["tests"] += len(cf.hunks) or 1
+                continue
+
+            # Documentation stays mechanical; .yml/.json are infrastructure, not docs.
             if cf.is_doc and not cf.is_infra:
                 mechanical_summary["docs"] += len(cf.hunks) or 1
-                continue
-            if cf.is_test and not cf.is_infra:
-                mechanical_summary["tests"] += len(cf.hunks) or 1
                 continue
 
             code_rel_paths.append(cf.path)
@@ -877,6 +928,16 @@ def assess_risk(
         tier = "tier_1"
     else:
         tier = "tier_2"
+
+    if test_files_changed and tier == "tier_0":
+        tier = "tier_1"
+        reasons.append("Test files changed — auto-merge disabled; test integrity is not assumed.")
+    if test_integrity:
+        if tier == "tier_0":
+            tier = "tier_1"
+        reasons.append("Test integrity: " + ", ".join(test_integrity[:4]) + ".")
+    if test_config_hits:
+        reasons.append("Test configuration changed: " + ", ".join(test_config_hits[:3]) + ".")
 
     if "binary_change" in structural:
         reasons.append("Modifies an opaque binary file that cannot be reviewed statically.")

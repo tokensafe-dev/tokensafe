@@ -24,6 +24,16 @@ TEST_FILE_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Test configuration can silently narrow collection (pytest.ini, jest/vitest
+# config, conftest, setup.cfg). Review risk must treat it as a control file,
+# never as a mechanical test edit.
+TEST_CONFIG_RE = re.compile(
+    r"(?:^|/)(?:pytest\.ini|tox\.ini|conftest\.py|setup\.cfg|"
+    r"jest\.config\.[^/]+|vitest\.config\.[^/]+|jest\.setup\.[^/]+|vitest\.setup\.[^/]+|"
+    r"karma\.conf\.[^/]+|\.mocharc(?:\.[^/]+)?|playwright\.config\.[^/]+|cypress\.config\.[^/]+)$",
+    re.IGNORECASE,
+)
+
 # Executable infrastructure: config-as-code that can run arbitrary commands or
 # change what a protected branch deploys. Always a hotspot, never "mechanical".
 INFRA_DIR_PATTERNS = (
@@ -87,6 +97,11 @@ def is_doc_or_asset(rel: str) -> bool:
 def is_test_like(rel: str) -> bool:
     """Test/spec/fixture paths — mechanical only when they are not infra."""
     return bool(TEST_FILE_RE.search(_norm(rel)))
+
+
+def is_test_config(rel: str) -> bool:
+    """Test-runner configuration that can change what gets collected."""
+    return bool(TEST_CONFIG_RE.search(_norm(rel)))
 
 
 def is_infra_like(rel: str) -> bool:

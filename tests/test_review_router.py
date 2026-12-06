@@ -56,11 +56,14 @@ class TestReviewRouter(unittest.TestCase):
         with open(os.path.join(tmp, "tests", "test_leaf.py"), "w", encoding="utf-8") as fh:
             fh.write("def test_ok():\n    assert True\n")
 
+        with open(os.path.join(tmp, "pytest.ini"), "w", encoding="utf-8") as fh:
+            fh.write("[pytest]\naddopts = -q\n")
+
         _git(tmp, "add", ".")
         _git(tmp, "commit", "-m", "init")
         return tmp
 
-    def test_leaf_and_test_change_routes_tier0(self):
+    def test_leaf_and_test_change_routes_tier1(self):
         with tempfile.TemporaryDirectory() as tmp:
             self._make_sample_repo(tmp)
             with open(os.path.join(tmp, "app", "leaf_helper.py"), "w", encoding="utf-8") as fh:
@@ -72,10 +75,31 @@ class TestReviewRouter(unittest.TestCase):
                 fh.write("def test_ok():\n    assert 'a' == 'a'\n")
 
             res = assess_risk(tmp)
-            self.assertEqual(res.tier, "tier_0")
-            self.assertLessEqual(res.score, 20)
+            self.assertEqual(res.tier, "tier_1")
             self.assertEqual(res.god_nodes_hit, [])
             self.assertGreaterEqual(res.mechanical_summary["tests"], 1)
+            self.assertIn("Test files changed", " ".join(res.reasons))
+            self.assertIn("Test integrity", " ".join(res.reasons))
+
+    def test_added_skip_marker_routes_tier1(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self._make_sample_repo(tmp)
+            with open(os.path.join(tmp, "tests", "test_leaf.py"), "w", encoding="utf-8") as fh:
+                fh.write("import pytest\n\n@pytest.mark.skip\ndef test_ok():\n    assert True\n")
+
+            res = assess_risk(tmp)
+            self.assertEqual(res.tier, "tier_1")
+            self.assertIn("skip/only", " ".join(res.reasons))
+
+    def test_test_config_change_escalates_tier2(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self._make_sample_repo(tmp)
+            with open(os.path.join(tmp, "pytest.ini"), "w", encoding="utf-8") as fh:
+                fh.write("[pytest]\naddopts = -q -k 'not slow'\n")
+
+            res = assess_risk(tmp)
+            self.assertEqual(res.tier, "tier_2")
+            self.assertIn("test_config_change", res.escalated_by)
 
     def test_god_node_body_edit_routes_tier1(self):
         with tempfile.TemporaryDirectory() as tmp:

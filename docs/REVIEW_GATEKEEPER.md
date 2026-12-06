@@ -24,7 +24,7 @@ only together with `enforce`.
 
 | Tier | Meaning | Typical content |
 |---|---|---|
-| `tier_0` | Auto-merge eligible in enforce mode | docs, tests, ignored assets, isolated leaf code, no hotspots |
+| `tier_0` | Auto-merge eligible in enforce mode | docs, ignored assets, isolated leaf code, no hotspots. Test files start at `tier_1`; test-runner config is `tier_2` |
 | `tier_1` | Fast-track review | hotspots (route handler, contract edge), deletions/renames without public symbols |
 | `tier_2` | Deep human review | God Nodes, public contract/route changes, critical paths, schema/migrations, CI/infra or policy edits, deleted/renamed hubs, any deterministic gate failure |
 
