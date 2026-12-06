@@ -1449,6 +1449,16 @@ class CommandSanitizer:
             gated = _format_gate(raw, candidate)
             return (gated, len(raw), len(gated)) if gated else None
 
+        # Blender CLI logs: fold Fra:/Time: progress and keep the traceback.
+        try:
+            from tokensafe.format_parsers.blender import BlenderLogReducer
+            if BlenderLogReducer.detect("", raw):
+                compacted_blender, was_blender = BlenderLogReducer.reduce(raw, resolved_exit or 0)
+                if was_blender:
+                    return _accept(compacted_blender)
+        except Exception:
+            pass
+
         if resolved_exit is None:
             # Unknown exit status: refuse to mute anything that looks like a failure,
             # but allow noise-only stripping (tracebacks stay intact) when it saves >=15%.
