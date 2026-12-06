@@ -96,8 +96,8 @@ class ApplyEditsArraysTest(unittest.TestCase):
         for field in ("target", "replacement"):
             self.assertEqual(hunk_props[field]["type"], ["string", "array"])
             self.assertEqual(hunk_props[field]["items"], {"type": "string"})
-        self.assertIn("array of lines", tool["description"])
-        self.assertIn("escape every newline", tool["description"])
+        self.assertIn("arrays of lines", tool["description"])
+        self.assertIn("unparseable", tool["description"])
 
     def test_line_arrays_join_and_strings_pass_through(self):
         self.assertEqual(_normalize_hunk_text(["a", "b"]), "a\nb")

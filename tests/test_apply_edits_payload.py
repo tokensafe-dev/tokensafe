@@ -1,0 +1,92 @@
+"""apply_edits payload shape: arrays for multi-line, range hunks, in-band hint.
+
+The transport failure this guards against happens in the host's JSON parser:
+a raw newline inside a JSON string makes the whole call unparseable, so the
+schema must advertise arrays and the result must teach the caller in-band.
+"""
+
+import json
+import os
+import tempfile
+import unittest
+from unittest import mock
+
+import tokensafe.mcp_server as mcp
+
+
+class TestApplyEditsSchema(unittest.TestCase):
+    def _tool(self, tools):
+        return next(tool for tool in tools if tool["name"] == "apply_edits")
+
+    def test_both_profiles_accept_arrays_and_targetless_ranges(self):
+        for tools in (mcp.TOOLS, mcp.FULL_TOOLS):
+            hunk = self._tool(tools)["inputSchema"]["properties"]["edits"]["items"]["properties"]["hunks"]["items"]
+            for field in ("target", "replacement"):
+                declared = hunk["properties"][field]["type"]
+                self.assertIsInstance(declared, list, f"{field} must accept arrays")
+                self.assertEqual(set(declared), {"string", "array"}, field)
+            self.assertEqual(hunk["required"], ["replacement"], "target is optional for a range hunk")
+            self.assertIn("start_line", hunk["properties"])
+            self.assertIn("end_line", hunk["properties"])
+            self.assertIn("match_whitespace", hunk["properties"])
+
+    def test_both_profiles_show_the_array_and_range_examples(self):
+        for tools in (mcp.TOOLS, mcp.FULL_TOOLS):
+            examples = self._tool(tools)["inputSchema"].get("examples") or []
+            hunks = [h for example in examples for edit in example["edits"] for h in edit["hunks"]]
+            self.assertTrue(
+                any(isinstance(h.get("target"), list) and isinstance(h.get("replacement"), list) for h in hunks),
+                "an array-of-lines example must be advertised",
+            )
+            self.assertTrue(
+                any("target" not in h and "start_line" in h and "end_line" in h for h in hunks),
+                "a target-less range example must be advertised",
+            )
+
+
+class TestMultilineHint(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="ts_apply_payload_")
+        self.addCleanup(self.tmp.cleanup)
+        self.ws = self.tmp.name
+        self.path = os.path.join(self.ws, "app.py")
+        with open(self.path, "w", encoding="utf-8") as handle:
+            handle.write("a\nb\nc\n")
+
+    def _dispatch(self, hunk):
+        from unittest.mock import MagicMock
+
+        tracker = MagicMock()
+        with mock.patch("tokensafe.mcp_server._get_safe_tracker", return_value=tracker):
+            res = mcp._dispatch_tool_call(
+                "apply_edits",
+                {
+                    "root": self.ws,
+                    "verify": "off",
+                    "edits": [{"path": "app.py", "hunks": [hunk]}],
+                },
+            )
+        events = [call.kwargs.get("event_type") for call in tracker.record_event.call_args_list]
+        return res["content"][0]["text"], events
+
+    def test_a_multiline_string_gets_the_in_band_hint(self):
+        text, events = self._dispatch({"target": "a\nb", "replacement": "a\nB"})
+        self.assertIn("hint:", text)
+        self.assertIn("arrays of lines", text)
+        self.assertIn("start_line+end_line", text)
+        self.assertIn("APPLY_EDITS_MULTILINE_STRING", events)
+
+    def test_arrays_do_not_trigger_the_hint(self):
+        text, events = self._dispatch({"target": ["a", "b"], "replacement": ["a", "B"]})
+        self.assertNotIn("hint:", text)
+        self.assertNotIn("APPLY_EDITS_MULTILINE_STRING", events)
+
+    def test_a_targetless_range_hunk_is_accepted_without_a_hint(self):
+        text, events = self._dispatch({"start_line": 1, "end_line": 3, "replacement": ["a", "B", "c"]})
+        self.assertIn("Applied", text)
+        self.assertNotIn("hint:", text)
+        self.assertNotIn("APPLY_EDITS_MULTILINE_STRING", events)
+
+
+if __name__ == "__main__":
+    unittest.main()
