@@ -37,6 +37,12 @@
   update command. A cached "no update" is trusted for one hour instead of the
   full 24 h TTL, and the detached check re-fetches with a 10 s budget, so a
   release is not hidden by an API that still advertises the previous version.
+- **Tool adoption is measurable.** `TOOL_CALL` events now carry `repo_map.view`,
+  `scoped_search.mode` and `run_helper.action`; `session_context(metrics)` ends
+  with a Tool adoption block (repo_map by view and session, oumv actions,
+  scoped_search modes, God Nodes vs smart_read_file) and `tokensafe stats`
+  prints the God Nodes line. Rows written before this change count as
+  `unknown`, so graph adoption is not inflated retroactively.
 
 ## 5.10.1
 

@@ -278,5 +278,39 @@ class TestUsageSessionsContextSchema(unittest.TestCase):
         self.assertEqual(updated["miss_events"], 2)
 
 
+class ToolAdoptionTest(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        self.tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".db")
+        self.tmp.close()
+        from tokensafe.metrics import MetricsTracker
+        self.tracker = MetricsTracker(db_path=self.tmp.name)
+
+    def tearDown(self):
+        self.tracker.close()
+        if os.path.exists(self.tmp.name):
+            os.remove(self.tmp.name)
+
+    def test_counts_repo_map_views_and_actions(self):
+        tr = self.tracker
+        tr.record_event("s1", "TOOL_CALL", 0, 0, details={"tool": "repo_map", "view": "graph"})
+        tr.record_event("s1", "TOOL_CALL", 0, 0, details={"tool": "repo_map", "view": "tree"})
+        tr.record_event("s2", "TOOL_CALL", 0, 0, details={"tool": "repo_map"})  # legacy row
+        tr.record_event("s2", "TOOL_CALL", 0, 0, details={"tool": "scoped_search", "mode": "regex"})
+        tr.record_event("s2", "TOOL_CALL", 0, 0, details={"tool": "run_helper", "action": "guard"})
+        tr.record_event("s2", "TOOL_CALL", 0, 0, details={"tool": "oumv", "action": "brief"})
+        tr.record_event("s2", "TOOL_CALL", 0, 0, details={"tool": "smart_read_file"})
+        adoption = tr.get_tool_adoption()
+        self.assertEqual(adoption["repo_map"]["graph"], 1)
+        self.assertEqual(adoption["repo_map"]["tree"], 1)
+        self.assertEqual(adoption["repo_map"]["unknown"], 1)
+        self.assertEqual(adoption["repo_map_sessions"]["graph"], 1)
+        self.assertEqual(adoption["oumv_actions"], {"brief": 1})
+        self.assertEqual(adoption["scoped_search_modes"], {"regex": 1})
+        self.assertEqual(adoption["run_helper_actions"], {"guard": 1})
+        self.assertEqual(adoption["smart_read_file"], {"calls": 1, "sessions": 1})
+        self.assertEqual(adoption["god_nodes"], {"calls": 1, "sessions": 1})
+
+
 if __name__ == "__main__":
     unittest.main()

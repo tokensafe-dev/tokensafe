@@ -3798,6 +3798,13 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
         elif requested_name.startswith("oumv_"):
             details["action"] = requested_name[len("oumv_"):]
             _note_oumv_used(str(args.get("workspace_dir") or ""))
+        elif requested_name == "repo_map":
+            # Without the view, graph vs tree is invisible in adoption data.
+            details["view"] = str(args.get("view") or "graph").strip().lower()
+        elif requested_name == "scoped_search":
+            details["mode"] = str(args.get("mode") or "auto").strip().lower()
+        elif requested_name == "run_helper":
+            details["action"] = str(args.get("action") or "").strip().lower()
         try:
             tracker.record_event(
                 session_id=_mcp_session_id(),
@@ -4947,7 +4954,30 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
 
     elif name == "get_token_savings_metrics":
         dashboard = Dashboard(tracker)
-        return {"content": [{"type": "text", "text": dashboard.render_markdown()}]}
+        text = dashboard.render_markdown()
+        adoption = tracker.get_tool_adoption()
+        repo = adoption.get("repo_map") or {}
+        repo_sessions = adoption.get("repo_map_sessions") or {}
+        oumv_actions = adoption.get("oumv_actions") or {}
+        search_modes = adoption.get("scoped_search_modes") or {}
+        helper_actions = adoption.get("run_helper_actions") or {}
+        graph = adoption.get("god_nodes") or {}
+        smart = adoption.get("smart_read_file") or {}
+
+        def _counts(values):
+            return " · ".join(f"{k} {v}" for k, v in values.items() if v) or "none"
+
+        text += "\n\n## Tool adoption\n"
+        text += "- repo_map calls: " + _counts({k: repo.get(k, 0) for k in
+                                                 ("graph", "tree", "api", "importers", "unknown")}) + "\n"
+        text += "- repo_map sessions: " + _counts({k: repo_sessions.get(k, 0) for k in
+                                                    ("graph", "tree", "api", "importers", "unknown")}) + "\n"
+        text += "- oumv actions: " + _counts(oumv_actions) + "\n"
+        text += "- scoped_search modes: " + _counts(search_modes) + "\n"
+        text += "- run_helper actions: " + _counts(helper_actions) + "\n"
+        text += (f"- God Nodes: {graph.get('calls', 0)} calls / {graph.get('sessions', 0)} sessions vs "
+                 f"smart_read_file: {smart.get('calls', 0)} calls / {smart.get('sessions', 0)} sessions\n")
+        return {"content": [{"type": "text", "text": text}]}
 
     elif name == "get_turn_savings":
         # Compact footer source: three numbers, no dashboard payload. An explicit
