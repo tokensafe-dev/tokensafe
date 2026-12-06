@@ -245,12 +245,11 @@ def _print_help():
 
 
 def _booster_consent_prompt() -> None:
-    """One-time Cloud Prompt Booster consent after a PAID license activation.
+    """One-time Cloud Prompt Booster disclosure after a PAID license activation.
 
-    Asks [Y/n] with an honest data-flow disclosure (default Y). Non-TTY runs
-    keep the legacy default (on) and print a disable hint instead of blocking.
-    Users who already chose (config/env) are never re-asked. Fail-open: a
-    broken TTY never blocks activation.
+    Cloud distillation is OFF by default (local-first). This never writes
+    `cloud_distill` unless an interactive user answers yes: a non-TTY run
+    must not opt anyone into egress silently.
     """
     try:
         from tokensafe.distiller import UniversalDistiller
@@ -261,25 +260,23 @@ def _booster_consent_prompt() -> None:
             return
         interactive = sys.stdin.isatty() and sys.stdout.isatty()
         if interactive:
-            print("\n  \033[1m⚡ Cloud Prompt Booster\033[0m — distills long prompts (100+ tokens) cloud-side,")
-            print("  ~5x deeper compression than the local engine (measured median 71% vs 14%).")
-            print("  \033[2mWhat leaves this machine:\033[0m the prompt text (may include code snippets or stack")
-            print("  \033[2mtraces) with secrets automatically scrubbed. Processed transiently via TokenSafe")
-            print("  \033[2mCloud (Google Gemini Flash-Lite); raw text is never stored and not used for training.\033[0m")
+            print("\n  \033[1m⚡ Cloud Prompt Booster\033[0m (optional) — sends long prompts to TokenSafe")
+            print("  Cloud (Google Gemini Flash-Lite). The local compiler already handles them for free;")
+            print("  measured gain is ~75 tokens per prompt.")
+            print("  \033[2mWhat leaves this machine when on:\033[0m the prompt text (may include code")
+            print("  \033[2msnippets or stack traces) with secrets scrubbed. Not stored, not used for training.\033[0m")
             try:
-                answer = input("  Enable Cloud Prompt Booster? [Y/n]: ").strip().lower()
+                answer = input("  Enable Cloud Prompt Booster? [y/N]: ").strip().lower()
             except (EOFError, KeyboardInterrupt):
                 answer = ""
                 print()
-            chosen = answer in ("", "y", "yes")
+            if answer in ("y", "yes"):
+                UniversalDistiller.write_config_value("cloud_distill", True)
+                print("  \033[32m✔ Cloud Prompt Booster enabled.\033[0m")
+            else:
+                print("  \033[33m○ Cloud Prompt Booster stays off — all prompt processing is local.\033[0m")
         else:
-            chosen = True  # non-interactive: keep the legacy default + hint
-        UniversalDistiller.write_config_value("cloud_distill", chosen)
-        if chosen:
-            suffix = "" if interactive else "  \033[2m(default — run \033[36mtokensafe booster off\033[0m \033[2mto disable)\033[0m"
-            print(f"  \033[32m✔ Cloud Prompt Booster enabled.\033[0m{suffix}")
-        else:
-            print("  \033[33m○ Cloud Prompt Booster off — all prompt processing stays 100% local.\033[0m")
+            print("  \033[2mCloud Prompt Booster is off by default. Enable: tokensafe booster on\033[0m")
     except Exception:
         pass
 
@@ -434,7 +431,7 @@ def main(argv: Optional[List[str]] = None):
                 enabled, explicitly_set = UniversalDistiller.cloud_booster_enabled(tier)
                 state = "\033[32mon\033[0m" if enabled else "\033[33moff\033[0m"
                 if not explicitly_set:
-                    state += " \033[2m(active by default — choose: \033[36mtokensafe booster on|off\033[0m\033[2m)\033[0m"
+                    state += " \033[2m(off by default — enable: \033[36mtokensafe booster on\033[0m\033[2m)\033[0m"
                 print(f"  Booster:   Cloud Prompt Booster {state}")
             except Exception:
                 pass
@@ -2732,8 +2729,8 @@ def main(argv: Optional[List[str]] = None):
         tier, _ = LicenseManager.get_active_license()
         print("\n\033[1m\033[36m⚡ CLOUD PROMPT BOOSTER ⚡\033[0m\n")
         if tier not in UniversalDistiller.PAID_TIERS:
-            print("  Cloud Prompt Booster distills long prompts (100+ tokens) cloud-side with")
-            print("  ~5x deeper compression than the local engine. Available on Solo, Team, and Enterprise.")
+            print("  Cloud Prompt Booster (opt-in) distills long prompts (100+ tokens) cloud-side.")
+            print("  Available on Solo, Team, and Enterprise.")
             print("  Guest and Community tiers keep all prompt processing 100% local by design.\n")
         elif sub in ("on", "enable", "off", "disable"):
             value = sub in ("on", "enable")
@@ -2751,7 +2748,7 @@ def main(argv: Optional[List[str]] = None):
             eg = today_counts()
             state = "\033[32mon\033[0m" if enabled else "\033[33moff\033[0m"
             if not explicitly_set:
-                state += " \033[2m(active by default — make an explicit choice below)\033[0m"
+                state += " \033[2m(off by default — enable below)\033[0m"
             print(f"  Status:    {state}")
             print(f"  Egress:    today — {eg['booster']} booster · {eg['telemetry']} telemetry outbound requests")
             print("  What it sends when on: prompt text (code snippets/stack traces possible) with secrets")
@@ -2779,7 +2776,7 @@ def main(argv: Optional[List[str]] = None):
                 print("    Long prompts (100+ tokens) are distilled cloud-side. Secrets are scrubbed before")
                 print("    egress; raw text is never stored and is not used for training. Zero API keys required.")
                 if not explicitly_set:
-                    print("    \033[2mActive by default for your plan — make an explicit choice: tokensafe booster on|off\033[0m")
+                    print("    \033[2mOff by default — enable: tokensafe booster on\033[0m")
             else:
                 print("  \033[33m○ Cloud Prompt Booster: off\033[0m — long prompts stay on the local regex compactor.")
                 print("    Enable anytime: \033[36mtokensafe booster on\033[0m")

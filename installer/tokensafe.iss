@@ -24,6 +24,10 @@
 
 [Setup]
 AppId={{8E3B1F2C-6A4D-4E59-9C2B-7F1A5D3C9E60}
+; Inno does not guard concurrent instances by default: a browser "Open" plus a
+; double-click started two Setups that installed over each other. The mutex
+; turns the second instance into "Setup is already running" instead.
+SetupMutex=TokenSafeSetup
 AppName=TokenSafe
 AppVersion={#AppVersion}
 AppVerName=TokenSafe {#AppVersion}
@@ -63,20 +67,19 @@ Root: HKCU; Subkey: "Environment"; ValueType: expandsz; ValueName: "Path"; \
     ValueData: "{olddata};{app}\bin"; Check: NeedsAddPath('{app}\bin')
 
 [Run]
-; Agent wiring and login are interactive (they may start a proxy, install the UI
-; companion and open a browser), so they run from the Finish page in a visible
-; console. A hidden, unattended `setup --all` can block forever on a prompt -
+; One console at the end of an interactive install: agent wiring, --dedupe and
+; login. It used to open two windows (setup+repair, then a separate login),
+; which looked like the installer had started twice; closing the one that ran
+; --dedupe left the duplicate launchers behind, so the banner says to keep it
+; open. A hidden, unattended `setup --all` can block forever on a prompt -
 ; that is exactly what a silent install must never do.
 ; --dedupe asks once (visible console) before removing an old npm/pip copy or a
-; second, older .exe tree: those kept winning PATH in new shells and brought
-; the old version back.
-Filename: "{cmd}"; Parameters: "/c ""{app}\bin\tokensafe.cmd"" setup --all & ""{app}\bin\tokensafe.cmd"" repair --restart-mcp --dedupe & echo. & pause"; \
+; duplicate .exe tree: those kept winning PATH in new shells and brought the
+; old version back.
+Filename: "{cmd}"; Parameters: "/c echo. & echo === TokenSafe setup: keep this window open until it finishes === & echo. & ""{app}\bin\tokensafe.cmd"" setup --all & ""{app}\bin\tokensafe.cmd"" repair --restart-mcp --dedupe & echo. & echo === Agent setup finished; login is the last step === & ""{app}\bin\tokensafe.cmd"" login & echo. & pause"; \
     WorkingDir: "{app}"; \
-    Description: "Configure the AI agents found on this machine"; \
+    Description: "Configure the AI agents found on this machine and log in"; \
     Flags: postinstall skipifsilent
-Filename: "{cmd}"; Parameters: "/c ""{app}\bin\tokensafe.cmd"" login"; \
-    Description: "Log in to activate the free Community license"; \
-    Flags: postinstall nowait skipifsilent
 
 [UninstallRun]
 ; Inno runs [UninstallRun] before it deletes any file, so the engine is still

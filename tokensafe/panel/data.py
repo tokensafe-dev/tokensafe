@@ -338,7 +338,7 @@ def config_snapshot() -> Dict[str, Any]:
     return {
         "config": {
             "mcp_enforcement": mode,
-            "cloud_distill": True if cloud is None else _bool(cloud),
+            "cloud_distill": False if cloud is None else _bool(cloud),
             "verify_default": str(raw.get("verify_default") or "").strip(),
         },
         "env_overrides": overrides,

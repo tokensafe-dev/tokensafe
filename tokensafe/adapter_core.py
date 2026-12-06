@@ -216,7 +216,9 @@ def compact_for_injection(prompt: str, agent: str, session_id: str, transcript_p
                 "ingress_sections": len(staged["sections"]),
                 "original_tokens": staged["original_tokens"],
                 "injected_tokens": staged["injected_tokens"],
-                "saved_tokens": staged["saved_tokens"],
+                "saved_tokens": 0,
+                "counterfactual_saved": staged["saved_tokens"],
+                "hint_tokens": staged["injected_tokens"],
                 "reduction_pct": staged["reduction_pct"],
                 "tier": "INGRESS",
             })
@@ -227,8 +229,11 @@ def compact_for_injection(prompt: str, agent: str, session_id: str, transcript_p
         from tokensafe.compactor import PromptCompactor
         from tokensafe.tokenizer import count_tokens
         compaction = PromptCompactor.compact(prompt, enable_distill=False)
-        saved = compaction.get("saved_tokens", 0)
-        if saved < 5:
+        hint_text = str(compaction.get("hint_text") or compaction.get("compact_text") or "")
+        hint_tokens = int(compaction.get("hint_tokens") or compaction.get("compact_tokens") or 0)
+        original_tokens = int(compaction.get("original_tokens") or 0)
+        counterfactual = max(0, original_tokens - hint_tokens)
+        if not hint_text or counterfactual < 5:
             return "", meta
         tracker = _get_tracker()
         if tracker:
@@ -236,15 +241,18 @@ def compact_for_injection(prompt: str, agent: str, session_id: str, transcript_p
                 tracker.record_event(
                     session_id=session_id or f"hook_{agent}",
                     event_type="PROMPT",
-                    original_tokens=compaction["original_tokens"],
-                    optimized_tokens=compaction["compact_tokens"],
-                    details={"agent": agent, "mode": "hook_inject", "tier": compaction.get("tier", "REGEX"),
+                    original_tokens=original_tokens,
+                    optimized_tokens=original_tokens,
+                    details={"agent": agent, "mode": "hint", "tier": compaction.get("tier", "REGEX"),
+                             "hint_tokens": hint_tokens, "counterfactual_saved": counterfactual,
                              "model": resolve_event_model(transcript_path, session_id)},
                 )
             except Exception:
                 pass
-        meta.update({"compacted": True, "saved_tokens": saved, "reduction_pct": compaction.get("reduction_pct", 0)})
-        return f"[TOCP Compressed Intent]: {compaction['compact_text']}", meta
+        meta.update({"compacted": True, "hint": True, "hint_tokens": hint_tokens,
+                    "counterfactual_saved": counterfactual, "saved_tokens": 0,
+                    "reduction_pct": compaction.get("reduction_pct", 0)})
+        return f"[TOCP Compressed Intent]: {hint_text}", meta
     except Exception:
         return "", meta
 

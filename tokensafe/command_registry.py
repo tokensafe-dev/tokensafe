@@ -247,7 +247,7 @@ COMMANDS: Tuple[Command, ...] = (
     _c("activate", "Activate a license key.", _AC, "tokensafe activate <LICENSE_KEY>"),
     _c("logout", "Unlink this device and remove the local license.",
        _AC, "tokensafe logout", aliases=("unlink", "disconnect")),
-    _c("booster", "Cloud Prompt Booster (managed distillation, paid tiers).",
+    _c("booster", "Cloud Prompt Booster (opt-in cloud distillation, paid tiers).",
        _AC, "tokensafe booster [on|off|status]"),
     _c("providers", "Which distillation provider is active.",
        _AC, "tokensafe providers", aliases=("models", "keys")),

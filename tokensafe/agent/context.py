@@ -21,7 +21,7 @@ from tokensafe.tokenizer import count_tokens
 MIN_PROMPT_SAVING = 5
 
 
-def compact_prompt(text: str, enable_distill: bool = True) -> Dict[str, Any]:
+def compact_prompt(text: str, enable_distill: bool = False) -> Dict[str, Any]:
     """Compile a user prompt into TOCP intent form (same call the hook makes)."""
     return PromptCompactor.compact(text, enable_distill=enable_distill)
 

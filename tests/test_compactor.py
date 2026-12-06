@@ -50,12 +50,26 @@ class TestPromptCompactor(unittest.TestCase):
         from unittest.mock import patch
         prompt = "Пожалуйста, поправь функцию authenticate в auth.ts, чтобы она проверяла jwt токен"
         with patch("tokensafe.license_manager.LicenseManager.get_active_license", return_value=("solo", {"tier": "solo"})), \
+             patch.dict("os.environ", {"TOKENSAFE_CLOUD_DISTILL": "1"}), \
              patch("tokensafe.distiller.UniversalDistiller.distill") as mock_distill:
             mock_distill.return_value = '(DEBUG auth.ts [jwt] "verify token")'
             res = PromptCompactor.compact(prompt, enable_distill=True, min_distill_tokens=10)
             self.assertEqual(res["tier"], "DISTILLER")
             self.assertEqual(res["compact_text"], '(DEBUG auth.ts [jwt] "verify token")')
             mock_distill.assert_called_once()
+
+    def test_paid_tier_defaults_to_local_without_consent(self):
+        from unittest.mock import patch
+        prompt = "Пожалуйста, поправь функцию authenticate в auth.ts, чтобы она проверяла jwt токен"
+        with patch("tokensafe.license_manager.LicenseManager.get_active_license", return_value=("team", {"tier": "team"})), \
+             patch.dict("os.environ", {}, clear=False), \
+             patch("tokensafe.distiller.UniversalDistiller._read_config", return_value={}), \
+             patch("tokensafe.distiller.UniversalDistiller.distill") as mock_distill:
+            import os
+            os.environ.pop("TOKENSAFE_CLOUD_DISTILL", None)
+            res = PromptCompactor.compact(prompt, enable_distill=True, min_distill_tokens=10)
+            self.assertEqual(res["tier"], "REGEX")
+            mock_distill.assert_not_called()
 
     def test_free_tier_skips_neural_distillation(self):
         from unittest.mock import patch

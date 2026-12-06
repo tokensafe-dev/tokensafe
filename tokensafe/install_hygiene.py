@@ -71,14 +71,18 @@ def _probe_version(path: str) -> str:
 
 def _channel(path: str) -> str:
     lowered = path.replace("\\", "/").lower()
-    if "/programs/tokensafe/bin/" in lowered:
-        return "exe"
     if "/appdata/roaming/npm/" in lowered or "/node_modules/tokensafe/" in lowered:
         return "npm"
     if "/scripts/tokensafe.exe" in lowered:
         return "pip"
     if "/.local/bin/" in lowered:
         return "git"
+    # Any Inno tree, not just %LOCALAPPDATA%\Programs\TokenSafe: a second
+    # install under %ProgramFiles% used to fall through to "other" and was
+    # never uninstalled by dedupe.
+    parts = lowered.rstrip("/").split("/")
+    if len(parts) >= 3 and parts[-3] == "tokensafe" and parts[-2] == "bin":
+        return "exe"
     return "other"
 
 
@@ -101,6 +105,46 @@ def find_installs() -> List[Dict[str, Any]]:
                 "channel": _channel(candidate),
                 "version": _probe_version(candidate),
             })
+    return found
+
+
+_SETUP_NAME = re.compile(r"^TokenSafe-Setup(?:-(\d+\.\d+\.\d+))?(?: \(\d+\))?\.exe$", re.IGNORECASE)
+
+
+def scan_setup_downloads(downloads_dir: str = "") -> List[Dict[str, Any]]:
+    """TokenSafe Setup files left in Downloads, with the version from the name.
+
+    ``stale`` is True for a version older than this engine, False for the
+    current/newer one, and None when the permanent alias hid the version
+    (``TokenSafe-Setup (1).exe``). Nothing is deleted here: a stale Setup
+    silently overwrites the installed tree because it reuses the AppId and
+    [Files] uses ignoreversion."""
+    if not downloads_dir:
+        if os.name != "nt":
+            return []
+        downloads_dir = os.path.join(os.path.expanduser("~"), "Downloads")
+    try:
+        from tokensafe.version_checker import CURRENT_VERSION, VersionChecker
+    except Exception:
+        return []
+    current = str(CURRENT_VERSION or "")
+    try:
+        names = os.listdir(downloads_dir)
+    except OSError:
+        return []
+    found: List[Dict[str, Any]] = []
+    for name in names:
+        match = _SETUP_NAME.match(name)
+        if not match:
+            continue
+        path = os.path.join(downloads_dir, name)
+        if not os.path.isfile(path):
+            continue
+        version = match.group(1) or ""
+        stale: Optional[bool] = bool(
+            version and VersionChecker.is_newer_version(current, version)
+        ) if version else None
+        found.append({"path": path, "version": version, "stale": stale})
     return found
 
 
@@ -252,30 +296,65 @@ def _exe_root_of(launcher: str) -> str:
     return parent
 
 
-def _older_exe_installs() -> List[Dict[str, Any]]:
-    """Other .exe trees older than this engine (they can still win on PATH).
+def _canonical_exe_root() -> str:
+    """The per-user tree the Windows installer targets."""
+    if os.name != "nt":
+        return ""
+    local = os.environ.get("LOCALAPPDATA") or ""
+    return _norm(os.path.join(local, "Programs", "TokenSafe")) if local else ""
 
-    dedupe() keeps exactly one .exe install, but an old second Inno tree (for
-    example %ProgramFiles%\\TokenSafe next to %LOCALAPPDATA%\\Programs\\TokenSafe)
-    kept resurrecting an old version in new shells. Only trees whose version is
-    strictly older and that ship their own uninstaller are offered.
+
+def _redundant_exe_installs(installs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Other .exe trees dedupe() may uninstall.
+
+    Two cases qualify: a tree strictly older than this engine (it kept winning
+    PATH in new shells) and a same-version duplicate of the canonical
+    %LOCALAPPDATA%\\Programs\\TokenSafe install (two Setups created it). The
+    tree this process runs from is never offered; when it is not an .exe tree,
+    the canonical per-user tree - or, if absent, one tree of the current
+    version - is kept. A *newer* second tree is never touched. Only trees that
+    ship their own uninstaller qualify.
     """
     try:
         from tokensafe.version_checker import CURRENT_VERSION, VersionChecker
     except Exception:
         return []
     bin_dir = canonical_bin_dir()
-    keep = _norm(os.path.dirname(bin_dir)) if bin_dir else ""
+    running_root = _norm(os.path.dirname(bin_dir)) if bin_dir else ""
+    canonical = _canonical_exe_root()
     current = str(CURRENT_VERSION or "")
-    found: List[Dict[str, Any]] = []
-    for item in find_installs():
+    exe_trees = []
+    for item in installs:
         if item.get("channel") != "exe":
             continue
         root = _exe_root_of(item["path"])
-        if not root or (keep and _norm(root) == keep):
+        if root:
+            exe_trees.append((item, root))
+    if not exe_trees:
+        return []
+    keep = running_root
+    if keep and not any(_norm(root) == keep for _item, root in exe_trees):
+        # The running tree was not enumerated (PATH broken); fall back so a
+        # scanned tree is still protected.
+        keep = ""
+    if not keep and canonical and any(_norm(root) == canonical for _item, root in exe_trees):
+        keep = canonical
+    if not keep:
+        for item, root in exe_trees:
+            if str(item.get("version") or "") == current:
+                keep = _norm(root)
+                break
+        else:
+            keep = _norm(exe_trees[0][1])
+    found: List[Dict[str, Any]] = []
+    for item, root in exe_trees:
+        if _norm(root) == keep:
             continue
         version = str(item.get("version") or "")
-        if not version or not VersionChecker.is_newer_version(current, version):
+        if not version:
+            continue
+        older = VersionChecker.is_newer_version(current, version)
+        if not (older or version == current):
             continue
         uninstaller = os.path.join(root, "unins000.exe")
         if not os.path.isfile(uninstaller):
@@ -285,33 +364,38 @@ def _older_exe_installs() -> List[Dict[str, Any]]:
             "root": root,
             "channel": "exe",
             "version": version,
+            "reason": "older" if older else "duplicate",
             "uninstaller": uninstaller,
         })
     return found
 
 
 def dedupe(keep_channel: str, yes: bool = False) -> Dict[str, Any]:
-    """Uninstalls redundant copies, keeping the canonical .exe install.
+    """Uninstalls redundant copies, keeping one .exe install.
 
-    Removes npm/pip/git copies and any *older* .exe tree. Without `yes` an
-    interactive terminal is asked once; a non-interactive shell skips
-    everything (the caller may pass --yes to accept)."""
+    Removes npm/pip/git copies and any older or same-version duplicate .exe
+    tree. Without `yes` an interactive terminal is asked once; a
+    non-interactive shell skips everything (the caller may pass --yes)."""
     report: Dict[str, Any] = {"removed": [], "kept": [], "skipped": []}
     installs = find_installs()
-    older_exe = _older_exe_installs()
+    redundant_exe = _redundant_exe_installs(installs)
     removable = [
         item for item in installs
         if item["channel"] not in (keep_channel, "exe")
-    ] + older_exe
+    ] + redundant_exe
+    redundant_paths = {_norm(item["path"]) for item in removable}
     if removable and not yes:
         if not sys.stdin.isatty():
             report["skipped"].extend(removable)
-            report["kept"].extend(item for item in installs if item not in removable)
+            report["kept"].extend(
+                item for item in installs if _norm(item["path"]) not in redundant_paths
+            )
             return report
         print("  Redundant TokenSafe installs found:")
         for item in removable:
             if item.get("uninstaller"):
-                print(f"    - old .exe v{item['version']} at {item['root']}")
+                kind = "duplicate" if item.get("reason") == "duplicate" else "old"
+                print(f"    - {kind} .exe v{item['version']} at {item['root']}")
             else:
                 print(f"    - {item['channel']} at {item['path']} (v{item.get('version') or '?'})")
         answer = input("  Remove them and keep the .exe install? [y/N]: ").strip().lower()
@@ -360,7 +444,9 @@ def dedupe(keep_channel: str, yes: bool = False) -> Dict[str, Any]:
             (report["removed"] if removed else report["skipped"]).append(item)
         else:
             report["skipped"].append(item)
-    report["kept"].extend(item for item in installs if item not in removable)
+    report["kept"].extend(
+        item for item in installs if _norm(item["path"]) not in redundant_paths
+    )
     return report
 
 

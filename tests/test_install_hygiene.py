@@ -27,6 +27,9 @@ class ChannelTest(unittest.TestCase):
     def test_channels(self):
         self.assertEqual(hygiene._channel(r"C:\Users\a\AppData\Local\Programs\TokenSafe\bin\tokensafe.cmd"), "exe")
         self.assertEqual(hygiene._channel(r"C:\Users\a\AppData\Roaming\npm\tokensafe.cmd"), "npm")
+        # A second Inno tree outside %LOCALAPPDATA% is still an .exe install.
+        self.assertEqual(hygiene._channel(r"C:\Program Files\TokenSafe\bin\tokensafe.cmd"), "exe")
+        self.assertEqual(hygiene._channel(r"C:\Program Files (x86)\TokenSafe\bin\tokensafe.cmd"), "exe")
         self.assertEqual(hygiene._channel(r"C:\Python312\Scripts\tokensafe.exe"), "pip")
         self.assertEqual(hygiene._channel(r"C:\Users\a\.local\bin\tokensafe"), "git")
 
@@ -180,6 +183,91 @@ class OlderExeTreeTest(unittest.TestCase):
              patch.object(hygiene.subprocess, "run", return_value=completed):
             result = hygiene.dedupe("exe", yes=False)
         self.assertEqual(len(result["removed"]), 1)
+
+
+class SameVersionExeTreeTest(unittest.TestCase):
+    def _two_trees(self):
+        import shutil
+        from tokensafe.version_checker import CURRENT_VERSION
+        tmp = tempfile.mkdtemp(prefix="ts_exe_same_")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        keep_root = os.path.join(tmp, "Programs", "TokenSafe")
+        dup_root = os.path.join(tmp, "Downloads", "TokenSafe-copy")
+        for root in (keep_root, dup_root):
+            os.makedirs(os.path.join(root, "bin"))
+            open(os.path.join(root, "bin", "tokensafe.cmd"), "w").close()
+        open(os.path.join(dup_root, "unins000.exe"), "w").close()
+        installs = [
+            {"path": os.path.join(keep_root, "bin", "tokensafe.cmd"),
+             "channel": "exe", "version": CURRENT_VERSION},
+            {"path": os.path.join(dup_root, "bin", "tokensafe.cmd"),
+             "channel": "exe", "version": CURRENT_VERSION},
+        ]
+        return keep_root, dup_root, installs
+
+    def test_same_version_duplicate_is_removed_and_the_running_tree_stays(self):
+        keep_root, dup_root, installs = self._two_trees()
+        calls = []
+        completed = type("R", (), {"returncode": 0})()
+        with patch.object(hygiene, "find_installs", return_value=installs), \
+             patch.object(hygiene, "canonical_bin_dir",
+                          return_value=os.path.join(keep_root, "bin")), \
+             patch.object(hygiene.subprocess, "run",
+                          side_effect=lambda cmd, *a, **k: calls.append(cmd) or completed):
+            result = hygiene.dedupe("exe", yes=True)
+        self.assertEqual(len(result["removed"]), 1)
+        self.assertEqual(result["removed"][0]["reason"], "duplicate")
+        self.assertIn(os.path.join(dup_root, "unins000.exe"), calls[0])
+        self.assertFalse(any(item["path"] == os.path.join(dup_root, "bin", "tokensafe.cmd")
+                             for item in result["kept"]), "a removed tree must not be kept")
+        self.assertTrue(any(item["path"].endswith(
+            os.path.join("TokenSafe", "bin", "tokensafe.cmd")) for item in result["kept"]))
+
+    def test_the_only_exe_tree_is_never_uninstalled(self):
+        import shutil
+        tmp = tempfile.mkdtemp(prefix="ts_exe_only_")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        root = os.path.join(tmp, "old")
+        os.makedirs(os.path.join(root, "bin"))
+        open(os.path.join(root, "bin", "tokensafe.cmd"), "w").close()
+        open(os.path.join(root, "unins000.exe"), "w").close()
+        installs = [{"path": os.path.join(root, "bin", "tokensafe.cmd"),
+                     "channel": "exe", "version": "1.0.0"}]
+        with patch.object(hygiene, "find_installs", return_value=installs), \
+             patch.object(hygiene, "canonical_bin_dir", return_value=""), \
+             patch.object(hygiene.subprocess, "run") as run:
+            result = hygiene.dedupe("npm", yes=True)
+        # dedupe removes duplicates, not the only installed .exe copy.
+        self.assertEqual(result["removed"], [])
+        run.assert_not_called()
+
+
+class SetupDownloadsTest(unittest.TestCase):
+    def test_classifies_versioned_and_alias_downloads(self):
+        import shutil
+        from tokensafe.version_checker import CURRENT_VERSION
+        tmp = tempfile.mkdtemp(prefix="ts_downloads_")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        names = [
+            "TokenSafe-Setup-1.0.0.exe",
+            f"TokenSafe-Setup-{CURRENT_VERSION}.exe",
+            "TokenSafe-Setup.exe",
+            "TokenSafe-Setup (1).exe",
+            "notes.txt",
+        ]
+        for name in names:
+            open(os.path.join(tmp, name), "w").close()
+        found = {os.path.basename(item["path"]): item
+                 for item in hygiene.scan_setup_downloads(tmp)}
+        self.assertEqual(set(found), {names[0], names[1], names[2], names[3]})
+        self.assertTrue(found[names[0]]["stale"])
+        self.assertFalse(found[names[1]]["stale"])
+        self.assertIsNone(found[names[2]]["stale"])
+        self.assertIsNone(found[names[3]]["stale"])
+
+    def test_missing_downloads_dir_is_not_an_error(self):
+        self.assertEqual(hygiene.scan_setup_downloads(os.path.join(tempfile.gettempdir(),
+                                                                   "ts_no_such_dir")), [])
 
 
 if __name__ == "__main__":
