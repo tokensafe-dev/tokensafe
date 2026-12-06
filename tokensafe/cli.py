@@ -2122,11 +2122,16 @@ def main(argv: Optional[List[str]] = None):
                 print(f"  \033[33m⚠\033[0m {item}")
             if not fix_res.get("fixed") and not fix_res.get("skipped"):
                 print("  \033[32m✔\033[0m No auto-fixable config or ghost-token issues found.")
-            # --fix also reconciles wiring and rules: the old auto_fix only
-            # cleaned configs and never rewrote a stale instruction block.
+            # --fix also reconciles global wiring and rules: the old auto_fix
+            # only cleaned configs and never rewrote a stale instruction block.
+            # Project rules stay opt-in, exactly like `repair`: writing them
+            # into whatever directory the host started in re-created the five
+            # ghost rule files on every `doctor --fix`.
             try:
                 from tokensafe.installer import AgentInstaller
-                repair_res = AgentInstaller.repair_all(include_project=True)
+                repair_res = AgentInstaller.repair_all(
+                    include_project="--project" in args or "--all" in args,
+                )
                 for key, item in repair_res["agents"].items():
                     status = "\033[32m✔\033[0m" if item["success"] else "\033[31m✖\033[0m"
                     print(f"  {status} {item['name']}: {item['message']}")
