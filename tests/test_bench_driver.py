@@ -333,6 +333,7 @@ class TestContextTrapTasks(unittest.TestCase):
             self.assertIn("not necessarily in the route handler", prompt)
             self.assertNotIn("Do not modify tests, the oracle, or the database package", prompt)
 
+    @unittest.skipUnless(go_target.GO_ROOT.is_dir(), "tokensafe-backend checkout missing")
     def test_break_lands_in_shared_validator(self):
         ws = go_target.GoWorkspace("product-price-validator")
         try:
