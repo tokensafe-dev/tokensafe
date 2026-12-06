@@ -2749,6 +2749,24 @@ WantedBy=default.target
     @classmethod
     def _copy_plugin_payload(cls, asset_root: str, target: str, include_mcp_config: bool = True) -> bool:
         """Copies only the files an agent plugin loads (not the whole repo)."""
+        # A user who renamed the manifest to mcp_config.json.disabled* made a
+        # deliberate choice (ZCode loads Antigravity's manifest too and showed
+        # a second server). Repair must not resurrect it: skip the manifest and
+        # keep the marker; the Antigravity branch then writes the user-level
+        # MCP fallback because plugin_ready is False.
+        disabled_marker = ""
+        marker_bytes = b""
+        if os.path.isdir(target) and not _is_dir_link(target):
+            try:
+                for name in os.listdir(target):
+                    if name.startswith("mcp_config.json.disabled"):
+                        disabled_marker = name
+                        with open(os.path.join(target, name), "rb") as handle:
+                            marker_bytes = handle.read()
+                        include_mcp_config = False
+                        break
+            except OSError:
+                pass
         if os.path.isdir(target) and not _is_dir_link(target):
             shutil.rmtree(_win_long(target), ignore_errors=True)
         elif os.path.lexists(target):
@@ -2786,9 +2804,16 @@ WantedBy=default.target
                 copied = True
             except OSError:
                 continue
+        if disabled_marker:
+            try:
+                with open(os.path.join(target, disabled_marker), "wb") as handle:
+                    handle.write(marker_bytes)
+            except OSError:
+                pass
         return copied and (
             os.path.isfile(os.path.join(target, "mcp_config.json"))
             or os.path.isfile(os.path.join(target, "kimi.plugin.json"))
+            or bool(disabled_marker)
         )
 
     @staticmethod
