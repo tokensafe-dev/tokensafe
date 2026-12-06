@@ -763,6 +763,16 @@ def main(argv: Optional[List[str]] = None):
         except Exception:
             pass
         print(dashboard.render_terminal())
+        adoption = tracker.get_tool_adoption()
+        graph = adoption.get("god_nodes") or {}
+        smart = adoption.get("smart_read_file") or {}
+        repo = adoption.get("repo_map") or {}
+        print(
+            f"\n  \033[2mGod Nodes:\033[0m {graph.get('calls', 0):,} calls / "
+            f"{graph.get('sessions', 0):,} sessions  \u00b7  "
+            f"smart_read_file: {smart.get('calls', 0):,} calls / {smart.get('sessions', 0):,} sessions  \u00b7  "
+            f"repo_map tree/api: {repo.get('tree', 0):,}/{repo.get('api', 0):,}"
+        )
 
     elif command in ("html", "dashboard-html"):
         # The static file dashboard was retired in favour of the live panel.

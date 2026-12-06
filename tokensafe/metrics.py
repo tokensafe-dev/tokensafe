@@ -11,7 +11,7 @@ import sqlite3
 import threading
 from contextlib import contextmanager
 from datetime import datetime, timedelta
-from typing import Dict, List, Optional, Any, Generator
+from typing import Dict, List, Optional, Any, Generator, Tuple
 
 from tokensafe.paths import resolve_data_dir
 
@@ -1363,6 +1363,65 @@ class MetricsTracker:
             "visible_chars": visible,
             "reasoning_share_pct": round(reason / (reason + visible) * 100.0, 1) if (reason + visible) else 0.0,
             "top": rows[:5],
+        }
+
+    def get_tool_adoption(self) -> Dict[str, Any]:
+        """Counts tool calls by variant from TOOL_CALL events.
+
+        `repo_map` records its `view`, `scoped_search` its `mode`, `run_helper`
+        and `oumv` their action. Rows written before the instrumentation carry
+        only `tool`, so they land under "unknown" instead of inflating graph.
+        """
+        from collections import Counter, defaultdict
+
+        counts: Dict[str, Counter] = defaultdict(Counter)
+        variant_sessions: Dict[Tuple[str, str], set] = defaultdict(set)
+        tool_sessions: Dict[str, set] = defaultdict(set)
+        with self._get_connection() as conn:
+            rows = conn.cursor().execute(
+                "SELECT session_id, details FROM events "
+                "WHERE event_type = 'TOOL_CALL' AND measurement <> 'invalid'"
+            ).fetchall()
+        for row in rows:
+            sid = str(row["session_id"] or "")
+            try:
+                details = json.loads(row["details"] or "{}")
+            except Exception:
+                details = {}
+            tool = str(details.get("tool") or details.get("name") or "").strip()
+            if not tool:
+                continue
+            if tool == "repo_map":
+                key, variant = "repo_map", str(details.get("view") or "unknown").lower()
+            elif tool == "scoped_search":
+                key, variant = "scoped_search", str(details.get("mode") or "unknown").lower()
+            elif tool == "run_helper":
+                key, variant = "run_helper", str(details.get("action") or "unknown").lower()
+            elif tool == "oumv" or tool.startswith("oumv_"):
+                key = "oumv"
+                variant = str(details.get("action") or (tool[5:] if tool.startswith("oumv_") else "status")).lower()
+            else:
+                key, variant = tool, "calls"
+            counts[key][variant] += 1
+            if sid:
+                variant_sessions[(key, variant)].add(sid)
+                tool_sessions[key].add(sid)
+        repo = counts.get("repo_map", Counter())
+        variants = ("graph", "tree", "api", "importers", "unknown")
+        return {
+            "repo_map": {v: int(repo.get(v, 0)) for v in variants},
+            "repo_map_sessions": {v: len(variant_sessions.get(("repo_map", v), set())) for v in variants},
+            "oumv_actions": {k: int(v) for k, v in counts.get("oumv", Counter()).items()},
+            "scoped_search_modes": {k: int(v) for k, v in counts.get("scoped_search", Counter()).items()},
+            "run_helper_actions": {k: int(v) for k, v in counts.get("run_helper", Counter()).items()},
+            "smart_read_file": {
+                "calls": int(sum(counts.get("smart_read_file", Counter()).values())),
+                "sessions": len(tool_sessions.get("smart_read_file", set())),
+            },
+            "god_nodes": {
+                "calls": int(repo.get("graph", 0)),
+                "sessions": len(variant_sessions.get(("repo_map", "graph"), set())),
+            },
         }
 
     def get_usage_rows(self) -> List[Dict[str, Any]]:
