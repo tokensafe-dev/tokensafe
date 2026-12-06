@@ -982,6 +982,10 @@ class ScopedSearch:
         # past (the 2,500-file budget cut a large monorepo search in half).
         if not path_is_file and (
             timed_out or total_scanned_files >= max_scanned_files or not coverage_complete
+        ) and not (
+            stopped_reason == "index_only"
+            and total_files is not None
+            and total_scanned_files == total_files
         ):
             total_label = f"{total_files:,}" if total_files is not None else "unknown"
             reason = stopped_reason or (
@@ -1036,9 +1040,10 @@ class ScopedSearch:
             cap_note = ", results capped" if stopped_reason == "max_results" else ""
             lines.append(f"_coverage: scanned {total_scanned_files:,}/{total_files:,} files, complete{cap_note}{source_suffix}._")
         else:
+            label = "index-only" if stopped_reason == "index_only" else "partial"
             lines.append(
                 f"_coverage: scanned {total_scanned_files:,}/{total_files:,} files, "
-                f"partial: {stopped_reason}{source_suffix}._"
+                f"{label}: {stopped_reason}{source_suffix}._"
             )
         if coverage_source in ("fts_trigram", "graph_symbol_index"):
             lines.append("_Index-only answer: pass `use_regex=true` to force a bounded disk scan._")

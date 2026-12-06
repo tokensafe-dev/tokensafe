@@ -44,6 +44,7 @@ from tokensafe.agent_firewall import AgentFirewall
 from tokensafe.diff_slicer import DiffSlicer
 from tokensafe.guard import TokenSafeGuard
 from tokensafe.scoped_search import ScopedSearch
+from tokensafe.binary_files import is_binary_file, describe_binary
 from tokensafe import route_index
 from tokensafe import oumv_policy
 from tokensafe.license_manager import LicenseManager
@@ -63,7 +64,7 @@ from tokensafe.session_context import current_root, current_session_id
 
 SERVER_INFO = {
     "name": "tokensafe-mcp",
-    "version": "5.9.15"
+    "version": "5.10.0"
 }
 
 # MCP client attribution: the initialize handshake carries clientInfo, which
@@ -2128,14 +2129,6 @@ def _safe_int(value, default: int, lo: Optional[int] = None, hi: Optional[int] =
     return n
 
 
-def _is_binary_file(path: str, probe_bytes: int = 4096) -> bool:
-    try:
-        with open(path, "rb") as f:
-            chunk = f.read(probe_bytes)
-        return b"\x00" in chunk
-    except OSError:
-        return False
-
 
 # Line windows this session actually delivered per file. A batch hunk with no
 # start_line/end_line can be scoped to one of them when a target repeats: the
@@ -2145,6 +2138,8 @@ def _is_binary_file(path: str, probe_bytes: int = 4096) -> bool:
 _LAST_READ_WINDOWS: Dict[str, List[Tuple[int, int]]] = {}
 _LAST_READ_WINDOWS_LOCK = threading.Lock()
 _MAX_READ_WINDOWS = 8
+_IMAGE_DELIVERED: Dict[Tuple[str, str], int] = OrderedDict()
+_MAX_IMAGE_DELIVERED = 200
 # The file's lines when its windows were recorded: windows are always line
 # numbers in THIS snapshot. Once the file changes (apply_edits, the agent's own
 # Edit tool, a formatter), the windows are carried to the new line numbers by a
@@ -2255,6 +2250,30 @@ def _remember_rendered_windows(path: str, text: str) -> None:
         _remember_read_window(target, match.group(1), match.group(2))
 
 
+def _invalidate_read_windows(path: str, ranges: List[Tuple[int, int]]) -> None:
+    """Drops remembered windows that intersect an edit's new line ranges.
+
+    Called after apply_edits so a later read cannot answer "already delivered"
+    for lines the model has never seen in their current form.
+    """
+    if not ranges:
+        return
+    try:
+        key = os.path.realpath(path)
+    except OSError:
+        key = os.path.abspath(path)
+    with _LAST_READ_WINDOWS_LOCK:
+        windows = _LAST_READ_WINDOWS.get(key) or []
+        kept = [
+            w for w in windows
+            if not any(not (w[1] < r[0] or w[0] > r[1]) for r in ranges)
+        ]
+        if kept:
+            _LAST_READ_WINDOWS[key] = kept
+        else:
+            _LAST_READ_WINDOWS.pop(key, None)
+
+
 def _slice_coverage(path: str, start: Any, end: Any) -> Tuple[List[Tuple[int, int]], int]:
     """Merged already-delivered ranges intersecting [start, end], and the size."""
     try:
@@ -2268,7 +2287,15 @@ def _slice_coverage(path: str, start: Any, end: Any) -> Tuple[List[Tuple[int, in
     except OSError:
         key = os.path.abspath(path)
     with _LAST_READ_WINDOWS_LOCK:
+        snap = _READ_SNAPSHOTS.get(key)
+        signature = _file_signature(key)
+        changed = bool(snap is not None and signature is not None and snap[0] != signature)
         windows = _sync_read_windows(key)
+    if changed:
+        # The bytes moved after these windows were delivered (apply_edits,
+        # a formatter, an external writer). The agent's copy is stale: never
+        # answer "already delivered" for a file whose content changed.
+        return [], last - first + 1
     covered: List[Tuple[int, int]] = []
     for window_start, window_end in windows:
         lo, hi = max(first, window_start), min(last, window_end)
@@ -3166,6 +3193,29 @@ def _render_image_peek(path: str, args: dict, tracker=None) -> dict:
     """Return a text metadata block plus a downscaled MCP image block."""
     import base64
 
+    force_full = bool(args.get("force_full"))
+    dedupe_key = None
+    if not force_full:
+        try:
+            digest = AgentFirewall._file_content_hash(path)
+        except Exception:
+            digest = ""
+        if digest:
+            dedupe_key = (_mcp_session_id(), digest)
+            if dedupe_key in _IMAGE_DELIVERED:
+                try:
+                    if tracker is not None:
+                        tracker.record_event(
+                            session_id=_mcp_session_id(),
+                            event_type="IMAGE_DEDUPE",
+                            original_tokens=300,
+                            optimized_tokens=0,
+                            details={"file": os.path.basename(path), "sha256": digest[:16]},
+                        )
+                except Exception:
+                    pass
+                return {"content": [{"type": "text", "text": f"// [TokenSafe: image {os.path.basename(path)} already delivered this session — pass force_full=true to re-read.]"}]}
+
     from tokensafe.image_downscale import ImageDownscaler
 
     try:
@@ -3229,6 +3279,10 @@ def _render_image_peek(path: str, args: dict, tracker=None) -> dict:
             )
     except Exception:
         pass
+    if dedupe_key is not None:
+        _IMAGE_DELIVERED[dedupe_key] = 1
+        while len(_IMAGE_DELIVERED) > _MAX_IMAGE_DELIVERED:
+            _IMAGE_DELIVERED.popitem(last=False)
     return payload
 
 
@@ -3317,8 +3371,8 @@ def handle_tool_call(name: str, args: dict) -> dict:
                                     )
                         except Exception:
                             pass
-                    if oumv_note and content_parts and isinstance(content_parts[-1], dict):
-                        content_parts[-1]["text"] = f"{content_parts[-1].get('text', '')}\n\n{oumv_note}"
+                    if oumv_note and content_parts and isinstance(content_parts[0], dict):
+                        content_parts[0]["text"] = f"{oumv_note}\n\n{content_parts[0].get('text', '')}"
                 except Exception:
                     pass
         return result
@@ -3818,6 +3872,27 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
         except OSError as e:
             return _fallback_error("smart_read_file", f"cannot stat path: {e}")
 
+        # Image/binary gate must run before any text path (if_modified_since,
+        # diff_since, baselines): a PNG with diff_since was previously opened
+        # as UTF-8 text before this guard was reached.
+        from tokensafe.image_downscale import IMAGE_EXTENSIONS as _IMAGE_EXTENSIONS
+
+        if os.path.splitext(path)[1].lower() in _IMAGE_EXTENSIONS:
+            if not args.get("include_image"):
+                return _input_error(
+                    "smart_read_file",
+                    f"'{os.path.basename(path)}' is an image; pass include_image=true to attach a downscaled preview",
+                    fix="set include_image=true to inspect an image file",
+                    example={"path": path, "include_image": True},
+                )
+            return _render_image_peek(path, args, tracker)
+
+        if is_binary_file(path):
+            return _fallback_error(
+                "smart_read_file",
+                f"'{os.path.basename(path)}' appears to be a binary file ({describe_binary(path)})",
+            )
+
         # Cheap delta read: when the caller already has this file and passes the
         # mtime/timestamp it saw, an unchanged file answers with one line instead
         # of re-emitting a slice. Explicit symbol/range requests bypass this.
@@ -3925,20 +4000,8 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                             details={"file": rel, **diff_stats},
                         )
 
-        from tokensafe.image_downscale import IMAGE_EXTENSIONS as _IMAGE_EXTENSIONS
 
-        if os.path.splitext(path)[1].lower() in _IMAGE_EXTENSIONS:
-            if not args.get("include_image"):
-                return _input_error(
-                    "smart_read_file",
-                    f"'{os.path.basename(path)}' is an image; pass include_image=true to attach a downscaled preview",
-                    fix="set include_image=true to inspect an image file",
-                    example={"path": path, "include_image": True},
-                )
-            return _render_image_peek(path, args, tracker)
-
-        if _is_binary_file(path):
-            return _fallback_error("smart_read_file", f"'{os.path.basename(path)}' appears to be a binary file")
+        # (image/binary gate runs earlier, before any text read)
 
         # Bloated lockfiles (package-lock.json, Cargo.lock, poetry.lock, pnpm-lock.yaml):
         # Extract compact dependency bill with reversible hash anchor instead of a 30k token dump.
@@ -5892,6 +5955,28 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                 strict_verify=strict_verify,
                 cwd=cwd
             )
+            if not dry_run:
+                # A write invalidates the windows it touched; the conservative
+                # changed-file check in _slice_coverage covers external writes.
+                for _info in res.get("applied_files") or []:
+                    _ranges = []
+                    for _sh in _info.get("line_shifts") or []:
+                        _start = int(_sh.get("start") or 0)
+                        _lines = int(_sh.get("lines") or 0)
+                        if _start > 0:
+                            _ranges.append((_start, _start + max(0, _lines - 1)))
+                    for _rel in _info.get("relocated") or []:
+                        _line = int(_rel.get("actual_line") or 0)
+                        if _line > 0:
+                            _ranges.append((_line, _line))
+                    for _rh in _info.get("range_hunks") or []:
+                        _start = int(_rh.get("start_line") or 0)
+                        _end = int(_rh.get("end_line") or _start)
+                        if _start > 0:
+                            _ranges.append((_start, _end))
+                    _path = str(_info.get("path") or "")
+                    if _path:
+                        _invalidate_read_windows(os.path.join(cwd, _path), _ranges)
             if res.get("blocked"):
                 tracker.record_event(
                     session_id=_mcp_session_id(),
@@ -6059,7 +6144,7 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                                     f"; full list: oumv(action='understand', query='impact', "
                                     f"target='{target_file}')"
                                 )
-                            lines.append(impact_line)
+                            lines.insert(0, impact_line)
                             impact_backed = True
                             tracker.record_event(
                                 session_id=session_id,

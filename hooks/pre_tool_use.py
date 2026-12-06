@@ -40,6 +40,36 @@ def _resolve_hook_path(raw_path: str, hook_cwd: str) -> str:
     return os.path.abspath(os.path.join(hook_cwd, raw_path))
 
 
+def _image_read_edge(path: str, session_id: str = "") -> int:
+    """First read keeps the original (<=1024px); re-reads use 512px.
+
+    The hook runs as a fresh process per call, so the count is persisted in
+    the data dir and scoped to the conversation.
+    """
+    try:
+        from tokensafe.paths import resolve_data_dir
+        state_path = os.path.join(resolve_data_dir(), "image_reads.json")
+        os.makedirs(os.path.dirname(state_path), exist_ok=True)
+        state = {}
+        if os.path.exists(state_path):
+            with open(state_path, "r", encoding="utf-8") as handle:
+                loaded = json.load(handle)
+                if isinstance(loaded, dict):
+                    state = loaded
+        key = f"{session_id}::{os.path.realpath(path)}"
+        count = int(state.get(key) or 0)
+        state[key] = count + 1
+        if len(state) > 500:
+            state = dict(list(state.items())[-500:])
+        tmp = state_path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as handle:
+            json.dump(state, handle)
+        os.replace(tmp, state_path)
+        return 1024 if count == 0 else 512
+    except Exception:
+        return 1024
+
+
 def _handle(payload: dict) -> dict:
     # If invoked by ZCode / Claude Code (tool_name + tool_input without Antigravity toolCall),
     # route through the CC/ZCode PreToolUse evaluator so we return {} / hookSpecificOutput
@@ -294,11 +324,15 @@ def _handle(payload: dict) -> dict:
                 response["reason"] = quota["warning"]
             return response
 
-        # Step 3-Image: Downscale oversized vision images (>1024px)
-        if path and os.path.exists(path) and path.lower().endswith((".png", ".jpg", ".jpeg", ".webp")):
+        # Step 3-Image/Binary: never text-slice an image or a binary asset.
+        # The image branch used to fall through when no downscale was needed
+        # (<=1024px), so a PNG was "sliced" to lines 1-350 and recorded a fake
+        # measured TOOL_READ.  Return for every image; then guard binaries.
+        from tokensafe.binary_files import is_binary_file, is_image_file
+        if path and os.path.exists(path) and is_image_file(path):
             try:
                 from tokensafe.image_downscale import ImageDownscaler
-                opt_res = ImageDownscaler.optimize(path, max_edge=1024)
+                opt_res = ImageDownscaler.optimize(path, max_edge=_image_read_edge(path, conversation_id))
                 if opt_res.get("success") and opt_res.get("was_downscaled"):
                     response["overwrite"] = {path_key: opt_res["optimized_path"]}
                     response["reason"] = f"Token Optimizer: Downscaled image to {opt_res['new_dimensions']} (Saved ~{opt_res['saved_tokens']} vision tokens)"
@@ -314,9 +348,15 @@ def _handle(payload: dict) -> dict:
                             "saved_tokens": opt_res.get("saved_tokens")
                         }
                     )
-                    return response
+                else:
+                    response["reason"] = "Token Optimizer: image read passed through (text slicing skipped)"
             except Exception:
                 pass
+            return response
+
+        if path and os.path.exists(path) and is_binary_file(path):
+            response["reason"] = "Token Optimizer: binary read passed through (text slicing skipped)"
+            return response
 
         # Step 3-Lockfile: Intercept raw lockfile reads and redirect to generated summary
         if path and os.path.exists(path):

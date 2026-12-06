@@ -129,7 +129,7 @@ def _parse_test_verdict(raw: str, returncode: int, duration_s: float) -> Tuple[O
     verdict = f"Ran {count_str} · {status_word} · {dur_s:.1f}s · rc={returncode}"
     return ran_n, dur_s, verdict
 
-def _run_wrapped_command(sub_cmd: str, emit_json: bool = False) -> int:
+def _run_wrapped_command(sub_cmd: str, emit_json: bool = False, profile: str = "") -> int:
     """Runs a shell command and prints its compacted output.
 
     Shared by `tokensafe wrap` and the installed-package path of `tokensafe
@@ -164,6 +164,33 @@ def _run_wrapped_command(sub_cmd: str, emit_json: bool = False) -> int:
     from tokensafe.stash import stash_block
 
     raw = strip_ansi(raw)
+    try:
+        from tokensafe.secret_redactor import SecretRedactor
+        _redacted = SecretRedactor.redact_text(raw)
+        raw = _redacted[0] if isinstance(_redacted, tuple) else _redacted
+    except Exception:
+        pass
+
+    # Blender profile: fold Fra:/Time: progress, keep Traceback, and flag a
+    # Python exception even when Blender exits 0 (its CLI does that often).
+    try:
+        from tokensafe.format_parsers.blender import BlenderLogReducer
+        if profile == "blender" or BlenderLogReducer.detect(sub_cmd, raw):
+            compacted_blender, was_blender = BlenderLogReducer.reduce(raw, proc.returncode)
+            if was_blender:
+                print(compacted_blender)
+                rc = proc.returncode
+                if (
+                    profile == "blender"
+                    and rc == 0
+                    and "Traceback (most recent call last)" in raw
+                    and os.environ.get("TOKENSAFE_BLENDER_STRICT_RC", "1") != "0"
+                ):
+                    rc = 1
+                return rc
+    except Exception:
+        pass
+
     compacted, was_test = TestOutputParser.compact(raw)
     if was_test:
         print(compacted)
@@ -197,11 +224,9 @@ def _run_wrapped_command(sub_cmd: str, emit_json: bool = False) -> int:
 
     lines = raw.splitlines()
     if len(lines) > 40:
-        head = lines[:15]
-        tail = lines[-15:]
-        omitted = len(lines) - 30
+        from tokensafe.output_fold import fold_lines
         _, marker = stash_block(raw, source="wrap")
-        folded = "\n".join(head + [f"... [{omitted} lines omitted by TokenSafe] ..."] + tail + [marker])
+        folded = "\n".join(fold_lines(lines) + [marker])
         print(folded)
     else:
         print(raw)
@@ -2795,10 +2820,15 @@ def main(argv: Optional[List[str]] = None):
         print(f"\033[1mTokens Saved:\033[0m     \033[32m\033[1m+{res['saved_tokens']} tokens\033[0m ({render_bar(res['reduction_pct'])})\n")
 
     elif command == "wrap":
-        if len(args) < 2:
-            print("Usage: tokensafe wrap <command>")
+        words = list(args[1:])
+        profile = ""
+        if len(words) >= 2 and words[0] == "--profile":
+            profile = words[1]
+            words = words[2:]
+        if not words:
+            print("Usage: tokensafe wrap [--profile blender] <command>")
             sys.exit(1)
-        sys.exit(_run_wrapped_command(" ".join(args[1:])))
+        sys.exit(_run_wrapped_command(" ".join(words), profile=profile))
 
     elif command in ("tests", "testsuite", "unittest"):
         want_json = "--json" in args
@@ -2891,6 +2921,58 @@ def main(argv: Optional[List[str]] = None):
             print(summarize_unittest_output(raw, full_traceback=full_tb))
             print(verdict_line)
         sys.exit(proc.returncode)
+
+    elif command == "redact":
+        from tokensafe.secret_redactor import SecretRedactor
+        result = SecretRedactor.redact_text(sys.stdin.read())
+        sys.stdout.write(result[0] if isinstance(result, tuple) else result)
+
+    elif command == "metrics":
+        if len(args) < 2 or args[1] not in ("audit", "invalidate"):
+            print("Usage: tokensafe metrics audit | invalidate --reason <r> [--apply] [--ext .png,.jpg] [--event-type TOOL_READ] [--purge]")
+            sys.exit(1)
+        tracker = MetricsTracker()
+        if args[1] == "audit":
+            summary = tracker.get_summary()
+            print(json.dumps({
+                "measured": summary.get("total_saved_tokens_measured"),
+                "estimated": summary.get("total_saved_tokens_estimated"),
+                "legacy": summary.get("total_saved_tokens_legacy"),
+                "invalid_saved_tokens": summary.get("invalid_saved_tokens"),
+                "invalid_events": summary.get("invalid_events"),
+                "breakdown": summary.get("breakdown"),
+            }, indent=2, ensure_ascii=False))
+            sys.exit(0)
+        reason = "image-text-slice"
+        event_type = "TOOL_READ"
+        exts: List[str] = []
+        apply = False
+        purge = False
+        i = 2
+        while i < len(args):
+            if args[i] == "--reason" and i + 1 < len(args):
+                reason = args[i + 1]; i += 2
+            elif args[i] == "--ext" and i + 1 < len(args):
+                exts = [e.strip() for e in args[i + 1].split(",") if e.strip()]; i += 2
+            elif args[i] == "--event-type" and i + 1 < len(args):
+                event_type = args[i + 1]; i += 2
+            elif args[i] == "--apply":
+                apply = True; i += 1
+            elif args[i] == "--dry-run":
+                apply = False; i += 1
+            elif args[i] == "--purge":
+                purge = True; i += 1
+            else:
+                i += 1
+        if not exts:
+            exts = [".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".blend", ".blend1", ".glb", ".fbx", ".exr", ".hdr"]
+        res = tracker.invalidate_events(
+            event_type=event_type, extensions=exts, reason=reason,
+            dry_run=not apply, purge=purge,
+        )
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        if not apply:
+            print("\nDry run. Re-run with --apply to write.")
 
     elif command in ("prune", "cleanup"):
         days = None

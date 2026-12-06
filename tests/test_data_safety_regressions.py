@@ -123,9 +123,11 @@ class TestRewritesKeepMeaning(unittest.TestCase):
         self.assertIn("-n 10", self.rewrite("git log"))
 
     def test_ls_keeps_hidden_files(self):
-        self.assertEqual(self.rewrite("ls -la"), "ls -1 -p -a")
-        self.assertEqual(self.rewrite("ls -lA src"), "ls -1 -p -A src")
-        self.assertEqual(self.rewrite("ls -l"), "ls -1 -p")
+        # Long listings are intentionally not rewritten: -lh -> -1 -p dropped
+        # -h/-l/-F and changed the answer to "how big is this file?".
+        self.assertIsNone(self.rewrite("ls -la"))
+        self.assertIsNone(self.rewrite("ls -lA src"))
+        self.assertIsNone(self.rewrite("ls -l"))
 
     def test_curl_fail_keeps_its_exit_code(self):
         for cmd in ("curl -sf https://x.example", "curl -fsSL https://x.example", "curl --fail https://x.example"):

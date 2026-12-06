@@ -81,14 +81,22 @@ def fold_tool_text(text: str, tool_name: str = "mcp_tool") -> Tuple[str, bool]:
     except Exception:
         pass
 
-    hash8, marker = stash_block(text, source=f"mcp:{tool_name}")
-    head = lines[:HEAD_LINES]
-    tail = lines[-TAIL_LINES:]
-    omitted = max(0, len(lines) - (len(head) + len(tail)))
+    try:
+        from tokensafe.format_parsers.blender import BlenderLogReducer
+        if BlenderLogReducer.detect("", text):
+            compacted_blender, was_blender = BlenderLogReducer.reduce(text, 0)
+            if was_blender:
+                return compacted_blender, True
+    except Exception:
+        pass
 
-    folded_lines = head + [
-        f"... [{omitted} lines folded by TokenSafe MCP Proxy] ...",
-    ] + tail + [marker]
+    hash8, marker = stash_block(text, source=f"mcp:{tool_name}")
+    from tokensafe.output_fold import fold_lines
+    folded_lines = fold_lines(
+        lines, head=HEAD_LINES, tail=TAIL_LINES, max_lines=HEAD_LINES + TAIL_LINES + 5,
+        label="lines folded by TokenSafe MCP Proxy",
+    )
+    folded_lines.append(marker)
     folded_res = "\n".join(folded_lines)
 
     if len(folded_res.encode("utf-8")) > MAX_UNFOLDED_BYTES:

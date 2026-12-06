@@ -55,6 +55,11 @@ class CommandSanitizer:
         r"|Cargo\.lock|go\.sum|composer\.lock|poetry\.lock|Gemfile\.lock"
         r"|.*\.min\.js|.*\.min\.css|.*\.bundle\.js|.*\.map)$"
     )
+    # Sensitive reads: pipe through `tokensafe redact` instead of pasting keys.
+    _SENSITIVE_READ_NAMES = (
+        "mcp_config.json", ".env", "credentials.json", "service_account.json",
+        "id_rsa", "id_ed25519", ".npmrc", ".pypirc",
+    )
 
     # Output limiters at command position that make an extra `| head` redundant
     _LIMITER_RE = re.compile(
@@ -525,15 +530,21 @@ class CommandSanitizer:
             if not cls._CURL_FILE_RE.search(stage) and not cls._curl_fails_on_http_error(cmd_args):
                 return stage, 3000, "Capped curl stdout to 4096 bytes", cls._CAP_BYTES_4K
 
-        # ls: replace verbose flags (-l, -a, -la, -lah) while preserving functional flags like -R, -t, -S
-        if cmd_tok == "ls" and cls._LS_VERBOSE_RE.search(stage):
-            # -a/-A select WHICH entries are listed; dropping them hid dotfiles.
-            def _compact_ls(m: "re.Match[str]") -> str:
-                flags = m.group(1)
-                keep = "".join(f for f in "aA" if f in flags)
-                return "ls -1 -p" + (f" -{keep}" if keep else "")
-            new_stage = cls._LS_VERBOSE_RE.sub(_compact_ls, stage, count=1)
-            return new_stage, 380, "Replaced verbose ls flags with compact, secret-safe format (-1 -p)", None
+        # ls: no rewrite.  `ls -lh` -> `ls -1 -p` silently dropped -h/-l/-F
+        # (and `-p` adds a trailing slash), so a size/mtime check became a
+        # different question.  The 380-token estimate is not worth it.
+
+        # Sensitive config reads: pipe through `tokensafe redact` so an API key
+        # in mcp_config.json/.env never reaches the model's context.
+        if cmd_tok in ("cat", "head", "tail", "grep", "egrep", "rg", "less"):
+            joined = " ".join(cmd_args)
+            if (
+                any(name in joined for name in cls._SENSITIVE_READ_NAMES)
+                and "tokensafe redact" not in stage
+                and not cls._has_redirect(stage)
+                and cls._is_tokensafe_available()
+            ):
+                return f"{stage} | tokensafe redact", 500, "Piped sensitive config output through `tokensafe redact`", None
 
         return None
 

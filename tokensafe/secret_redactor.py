@@ -138,6 +138,31 @@ class SecretRedactor:
             re.compile(r"https://(?:ptb\.|canary\.)?discord(?:app)?\.com/api/webhooks/\d{10,}/[A-Za-z0-9_-]{30,}"),
             "https://discord.com/api/webhooks/[REDACTED_DISCORD_WEBHOOK]"
         ),
+        (
+            "context7_key",
+            re.compile(r"\bctx7sk[-_][A-Za-z0-9]{16,}\b"),
+            "ctx7sk-MOCK_TOKENSafe_ANCHOR"
+        ),
+        (
+            "xai_key",
+            re.compile(r"\bxai-[A-Za-z0-9]{20,}\b"),
+            "xai-MOCK_TOKENSafe_ANCHOR"
+        ),
+        (
+            "groq_key",
+            re.compile(r"\bgsk_[A-Za-z0-9]{20,}\b"),
+            "gsk_MOCK_TOKENSafe_ANCHOR"
+        ),
+        (
+            "perplexity_key",
+            re.compile(r"\bpplx-[A-Za-z0-9]{20,}\b"),
+            "pplx-MOCK_TOKENSafe_ANCHOR"
+        ),
+        (
+            "bearer_token",
+            re.compile(r"(?i)\b(Authorization\s*:\s*Bearer\s+)([A-Za-z0-9._\-]{20,})"),
+            r"\1[REDACTED_BEARER_TOKEN]"
+        ),
     ]
 
     _TEST_FILE_RE = re.compile(

@@ -1,5 +1,47 @@
 # Changelog
 
+## 5.10.0
+
+### Fixed
+
+- **Binary and image reads are never text-sliced.** A PNG <=1024px used to
+  fall through to the text slicer and record a fake measured `TOOL_READ`
+  (25 images = 4.24M in one Blender session; 60% of lifetime measured).
+  The hook now returns for every image and binary asset (`.blend`, `.glb`,
+  `.fbx`, `.exr`, ...), and `smart_read_file` gates images/binaries before
+  any text path.
+- **Metrics repair.** `tokensafe metrics invalidate --reason image-text-slice
+  --apply` marks bad `TOOL_READ` rows `invalid` (non-destructive) and excludes
+  them from summary/turn/sessions/prune; `tokensafe metrics audit` prints the
+  split.
+- **Read dedupe after edits.** A window whose file changed is no longer
+  reported as "already delivered"; `apply_edits` invalidates the ranges it
+  touches.
+- **Footer honesty.** `Total` is now `Lifetime`; the footer adds `Session` and
+  `T<anchor-id>`, counts shell steps (`COMMAND_FILTER`/`COMMAND_REPAIR`),
+  excludes `invalid`, and never sums a fallback anchor from another session.
+- **`ls -l*` is not rewritten.** The old `-lh` -> `-1 -p` rewrite dropped
+  `-h/-l/-F` and changed size/mtime answers.
+- **Error-aware folding.** Head/tail folds keep error blocks;
+  `tokensafe wrap --profile blender` folds `Fra:` progress, keeps
+  `Traceback`, and flags Blender's exit-0 Python exceptions.
+
+### Added
+
+- `tokensafe redact` (stdin->stdout); wrapped output and the MCP proxy redact
+  secrets, and sensitive config reads (`cat mcp_config.json`, `.env`, ...) are
+  piped through it.
+- `tokensafe wrap --profile blender`; `skills/blender` ships in the npm
+  tarball and the Kimi manifest.
+- MCP image peek dedupe: a repeated image returns a pointer unless
+  `force_full=true`; second reads are downscaled to 512px.
+- The OUMV advisory is the first line of a read/edit response.
+
+### Changed
+
+- `scoped_search` says `Index-only` (not `Partial`) when the index covered
+  N/N files.
+
 ## 5.9.15
 
 ### Fixed

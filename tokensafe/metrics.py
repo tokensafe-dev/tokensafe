@@ -58,6 +58,9 @@ ESTIMATED_EVENT_TYPES = frozenset({
     "DEPLOY_PROBE",
     "SCHEMA_SLICE",
     "GAME_ASSET_SLICE",
+    # A re-attached image that was already delivered this session: the 300
+    # tokens are a vision-token estimate, not a metered read.
+    "IMAGE_DEDUPE",
 })
 
 # PRAGMA user_version this module migrates to. v7 split the lifetime rollup
@@ -992,16 +995,18 @@ class MetricsTracker:
             # 2. Active events (anything not labelled 'measured' counts as estimated)
             cursor.execute("""
                 SELECT
-                    COUNT(*) as active_events,
-                    COALESCE(SUM(original_tokens), 0) as active_orig,
-                    COALESCE(SUM(optimized_tokens), 0) as active_opt,
-                    COALESCE(SUM(saved_tokens), 0) as active_saved,
-                    COALESCE(SUM(est_usd_saved), 0.0) as active_usd,
+                    COALESCE(SUM(CASE WHEN measurement <> 'invalid' THEN 1 ELSE 0 END), 0) as active_events,
+                    COALESCE(SUM(CASE WHEN measurement <> 'invalid' THEN original_tokens ELSE 0 END), 0) as active_orig,
+                    COALESCE(SUM(CASE WHEN measurement <> 'invalid' THEN optimized_tokens ELSE 0 END), 0) as active_opt,
+                    COALESCE(SUM(CASE WHEN measurement <> 'invalid' THEN saved_tokens ELSE 0 END), 0) as active_saved,
+                    COALESCE(SUM(CASE WHEN measurement <> 'invalid' THEN est_usd_saved ELSE 0.0 END), 0.0) as active_usd,
                     COALESCE(SUM(CASE WHEN measurement = 'measured' THEN saved_tokens ELSE 0 END), 0) as active_saved_measured,
-                    COALESCE(SUM(CASE WHEN measurement = 'measured' THEN 0 ELSE saved_tokens END), 0) as active_saved_estimated,
+                    COALESCE(SUM(CASE WHEN measurement = 'estimated' THEN saved_tokens ELSE 0 END), 0) as active_saved_estimated,
                     COALESCE(SUM(CASE WHEN measurement = 'measured' THEN original_tokens ELSE 0 END), 0) as active_orig_measured,
                     COALESCE(SUM(CASE WHEN measurement = 'measured' THEN est_usd_saved ELSE 0.0 END), 0.0) as active_usd_measured,
-                    COALESCE(SUM(CASE WHEN measurement = 'measured' THEN 0.0 ELSE est_usd_saved END), 0.0) as active_usd_estimated
+                    COALESCE(SUM(CASE WHEN measurement = 'estimated' THEN est_usd_saved ELSE 0.0 END), 0.0) as active_usd_estimated,
+                    COALESCE(SUM(CASE WHEN measurement = 'invalid' THEN 1 ELSE 0 END), 0) as invalid_events,
+                    COALESCE(SUM(CASE WHEN measurement = 'invalid' THEN saved_tokens ELSE 0 END), 0) as invalid_saved
                 FROM events
             """)
             ev_row = cursor.fetchone()
@@ -1015,6 +1020,7 @@ class MetricsTracker:
                 SELECT event_type, COUNT(*) as count, COALESCE(SUM(saved_tokens), 0) as saved,
                        COALESCE(SUM(CASE WHEN measurement = 'estimated' THEN saved_tokens ELSE 0 END), 0) as estimated_saved
                 FROM events
+                WHERE measurement <> 'invalid'
                 GROUP BY event_type
             """)
             combined_breakdown = dict(life_breakdown)
@@ -1089,6 +1095,8 @@ class MetricsTracker:
             "total_saved_tokens_basis": savings_basis,
             "output_overspend_tokens": overspend_tokens,
             "output_overspend_events": overspend_events,
+            "invalid_saved_tokens": int(_ev("invalid_saved")),
+            "invalid_events": int(_ev("invalid_events")),
             "total_original_tokens_measured": orig_measured,
             "total_original_tokens_legacy": orig_legacy,
             "measured_reduction_pct": round(measured_reduction, 1),
@@ -1560,7 +1568,6 @@ class MetricsTracker:
             return (
                 real == wanted_root
                 or real.startswith(wanted_root + os.sep)
-                or wanted_root.startswith(real + os.sep)
             )
 
         with self._get_connection() as conn:
@@ -1615,17 +1622,23 @@ class MetricsTracker:
                 # Only this conversation's hook events and this server's tool
                 # events belong to the turn; concurrent sessions in the same
                 # metrics DB must not inflate the footer.
-                scope = [str(anchor["session_id"] or "")]
-                if session_id and session_id not in scope:
-                    scope.append(str(session_id))
+                if root_fallback:
+                    # The anchor belongs to another workspace/session; summing
+                    # its event stream is the cross-session inflation this
+                    # footer must never repeat. Count only this MCP session.
+                    scope = [str(session_id)] if session_id else [""]
+                else:
+                    scope = [str(anchor["session_id"] or "")]
+                    if session_id and session_id not in scope:
+                        scope.append(str(session_id))
                 placeholders = ",".join("?" for _ in scope)
                 cursor.execute(
-                    "SELECT COUNT(*) AS events,"
+                    "SELECT COALESCE(SUM(CASE WHEN measurement <> 'invalid' THEN 1 ELSE 0 END), 0) AS events,"
                     " COALESCE(SUM(CASE WHEN measurement = 'measured' THEN saved_tokens ELSE 0 END), 0) AS measured_saved,"
-                    " COALESCE(SUM(CASE WHEN measurement <> 'measured' THEN saved_tokens ELSE 0 END), 0) AS estimated_saved,"
-                    " COALESCE(SUM(CASE WHEN event_type = 'TOOL_CALL' THEN 1 ELSE 0 END), 0) AS steps,"
+                    " COALESCE(SUM(CASE WHEN measurement = 'estimated' THEN saved_tokens ELSE 0 END), 0) AS estimated_saved,"
+                    " COALESCE(SUM(CASE WHEN event_type IN ('TOOL_CALL','COMMAND_FILTER','COMMAND_REPAIR') THEN 1 ELSE 0 END), 0) AS steps,"
                     " COALESCE(SUM(CASE WHEN measurement = 'measured' THEN 1 ELSE 0 END), 0) AS measured_events"
-                    f" FROM events WHERE id > ? AND event_type <> 'TURN_END' AND session_id IN ({placeholders})",
+                    f" FROM events WHERE id > ? AND event_type <> 'TURN_END' AND measurement <> 'invalid' AND session_id IN ({placeholders})",
                     (int(anchor["id"]), *scope),
                 )
                 row = cursor.fetchone()
@@ -1652,6 +1665,19 @@ class MetricsTracker:
         else:
             note = "quote saved_tokens/steps/total_measured_tokens; n/a for the turn fields only when basis is unknown"
         total_measured = int(summary.get("total_saved_tokens_measured") or 0)
+        session_saved = 0
+        if anchor is not None and not root_fallback:
+            try:
+                with self._get_connection() as conn:
+                    cur = conn.cursor()
+                    cur.execute(
+                        "SELECT total_saved_tokens FROM sessions WHERE session_id = ?",
+                        (str(anchor["session_id"]),),
+                    )
+                    srow = cur.fetchone()
+                    session_saved = int(srow["total_saved_tokens"] or 0) if srow else 0
+            except Exception:
+                session_saved = 0
         if basis == "measured":
             turn_label = f"+{turn_saved:,}"
         elif basis == "estimated":
@@ -1661,8 +1687,10 @@ class MetricsTracker:
         step_label = str(steps) if basis != "unknown" else "n/a"
         footer = (
             f"⚡ **TokenSafe**: {turn_label} tokens / {step_label} steps "
-            f"| Total {total_measured:,} tokens"
+            f"| Session {session_saved:,} | Lifetime {total_measured:,} tokens"
         )
+        if anchor is not None:
+            footer += f" | T{int(anchor['id'])}"
         try:
             from tokensafe.version_checker import CURRENT_VERSION as _server_version
         except Exception:
@@ -1685,6 +1713,8 @@ class MetricsTracker:
             "steps": steps,
             "turn_events": turn_events,
             "total_measured_tokens": total_measured,
+            "session_saved_tokens": session_saved,
+            "turn_id": int(anchor["id"]) if anchor is not None else None,
             "since": since,
             "root": wanted_root or None,
             "turn_root": anchor_root or None,
@@ -1713,8 +1743,83 @@ class MetricsTracker:
                     COALESCE(SUM(saved_tokens), 0) as total_saved_tokens,
                     COALESCE(SUM(est_usd_saved), 0.0) as total_usd_saved
                 FROM events
+                WHERE measurement <> 'invalid'
                 GROUP BY session_id
             """)
+
+    def invalidate_events(
+        self,
+        event_type: str = "TOOL_READ",
+        extensions: Optional[List[str]] = None,
+        reason: str = "invalid",
+        dry_run: bool = True,
+        purge: bool = False,
+    ) -> Dict[str, Any]:
+        """Marks bogus measured events as 'invalid' (audit-only) or deletes them.
+
+        Invalid rows leave every total (summary, turn footer, sessions, prune).
+        Active events are not part of lifetime_aggregates, so no lifetime edit
+        is needed; already-pruned history cannot be audited and is reported.
+        """
+        exts = {str(e).lower() for e in (extensions or ())}
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT id, saved_tokens, details FROM events "
+                "WHERE event_type = ? AND measurement <> 'invalid'",
+                (event_type,),
+            )
+            matches = []
+            for row in cursor.fetchall():
+                try:
+                    details = json.loads(row["details"] or "{}")
+                except (TypeError, ValueError):
+                    details = {}
+                target = str(details.get("target_file") or details.get("file") or "")
+                ext = os.path.splitext(target)[1].lower()
+                if exts and ext not in exts:
+                    continue
+                matches.append((int(row["id"]), int(row["saved_tokens"] or 0), details))
+            total_saved = sum(s for _, s, _ in matches)
+            result: Dict[str, Any] = {
+                "event_type": event_type,
+                "extensions": sorted(exts),
+                "reason": reason,
+                "matched_events": len(matches),
+                "matched_saved_tokens": total_saved,
+                "applied": not dry_run,
+                "purged": bool(purge and not dry_run),
+                "measured_before": int(self.get_summary().get("total_saved_tokens_measured") or 0),
+            }
+            if dry_run or not matches:
+                result["measured_after"] = result["measured_before"]
+                return result
+            if not purge:
+                import shutil
+                backup = f"{self.db_path}.bak-{int(time.time())}"
+                try:
+                    shutil.copy2(self.db_path, backup)
+                    result["backup"] = backup
+                except OSError:
+                    pass
+                updates = []
+                for event_id, _saved, details in matches:
+                    marked = dict(details)
+                    marked["invalid_reason"] = reason
+                    updates.append((json.dumps(marked, ensure_ascii=False), event_id))
+                cursor.executemany(
+                    "UPDATE events SET measurement = 'invalid', details = ? WHERE id = ?",
+                    updates,
+                )
+            else:
+                cursor.executemany(
+                    "DELETE FROM events WHERE id = ?",
+                    [(event_id,) for event_id, _saved, _details in matches],
+                )
+            conn.commit()
+        self.recalculate_sessions()
+        result["measured_after"] = int(self.get_summary().get("total_saved_tokens_measured") or 0)
+        return result
 
     def prune(
         self,
@@ -1774,11 +1879,11 @@ class MetricsTracker:
                     COALESCE(SUM(CASE WHEN measurement = 'measured' THEN original_tokens ELSE 0 END), 0) as m_orig,
                     COALESCE(SUM(CASE WHEN measurement = 'measured' THEN saved_tokens ELSE 0 END), 0) as m_saved,
                     COALESCE(SUM(CASE WHEN measurement = 'measured' THEN est_usd_saved ELSE 0.0 END), 0.0) as m_usd,
-                    COALESCE(SUM(CASE WHEN measurement = 'measured' THEN 0 ELSE original_tokens END), 0) as e_orig,
-                    COALESCE(SUM(CASE WHEN measurement = 'measured' THEN 0 ELSE saved_tokens END), 0) as e_saved,
-                    COALESCE(SUM(CASE WHEN measurement = 'measured' THEN 0.0 ELSE est_usd_saved END), 0.0) as e_usd
+                    COALESCE(SUM(CASE WHEN measurement = 'estimated' THEN original_tokens ELSE 0 END), 0) as e_orig,
+                    COALESCE(SUM(CASE WHEN measurement = 'estimated' THEN saved_tokens ELSE 0 END), 0) as e_saved,
+                    COALESCE(SUM(CASE WHEN measurement = 'estimated' THEN est_usd_saved ELSE 0.0 END), 0.0) as e_usd
                 FROM events
-                WHERE {combined_where}
+                WHERE ({combined_where}) AND measurement <> 'invalid'
             """, params)
             agg_row = cursor.fetchone()
             prune_count = agg_row["cnt"] if agg_row else 0
@@ -1789,7 +1894,7 @@ class MetricsTracker:
                     SELECT event_type, COUNT(*) as cnt, COALESCE(SUM(saved_tokens), 0) as saved,
                            COALESCE(SUM(CASE WHEN measurement = 'estimated' THEN saved_tokens ELSE 0 END), 0) as est_saved
                     FROM events
-                    WHERE {combined_where}
+                    WHERE ({combined_where}) AND measurement <> 'invalid'
                     GROUP BY event_type
                 """, params)
                 pruned_breakdown = {
@@ -1831,7 +1936,7 @@ class MetricsTracker:
                             COALESCE(SUM(saved_tokens), 0),
                             COALESCE(SUM(est_usd_saved), 0.0)
                         FROM events
-                        WHERE ({combined_where}) AND id <= ?
+                        WHERE ({combined_where}) AND measurement <> 'invalid' AND id <= ?
                     """, [*params, last_synced_id])
                     s_row = cursor.fetchone()
                     if s_row:

@@ -1119,7 +1119,8 @@ def get_oumv_read_edit_advisory(workspace_dir: str, file_path: str, session_id: 
         sess_key = hashlib.sha256(f"{session_id or 'default'}:{os.path.realpath(ws)}".encode("utf-8")).hexdigest()[:16]
         data_dir = resolve_data_dir()
         marker = os.path.join(data_dir, f".oumv_nudge_{sess_key}")
-        if os.path.isfile(marker):
+        auto = os.environ.get("TOKENSAFE_OUMV_AUTO", "").strip().lower() in ("1", "true", "yes")
+        if os.path.isfile(marker) and not auto:
             return None
         os.makedirs(data_dir, exist_ok=True)
         _gc_oumv_markers(data_dir)

@@ -107,11 +107,9 @@ class TestCommandSanitizer(unittest.TestCase):
     def test_ls_command_sanitization(self):
         for cmd in ("ls -la frontend", "ls -lah", "ls -l frontend/src", "ls -al"):
             new_cmd, saved, reason = CommandSanitizer.sanitize(cmd)
-            self.assertIsNotNone(new_cmd)
-            self.assertIn("ls -1 -p", new_cmd)
-            self.assertGreater(saved, 300)
+            self.assertIsNone(new_cmd)
 
-        # Unflagged ls is unchanged
+        # Unflagged ls is unchanged too
         cmd_clean = "ls frontend"
         new_cmd, saved, reason = CommandSanitizer.sanitize(cmd_clean)
         self.assertIsNone(new_cmd)

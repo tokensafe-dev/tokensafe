@@ -52,9 +52,9 @@ class TestCompoundStageRewrites(unittest.TestCase):
         self.assertIn("git log -n 10", new_cmd)
 
     def test_pipe_stage_preserved(self):
-        new_cmd, _, _ = self.cs.sanitize("cd /tmp && ls -la")
+        new_cmd, _, _ = self.cs.sanitize("cd /tmp && git log")
         self.assertIsNotNone(new_cmd)
-        self.assertEqual(new_cmd, "cd /tmp && ls -1 -p -a")
+        self.assertEqual(new_cmd, "cd /tmp && git log -n 10 --oneline")
 
     def test_excludes_never_leak_into_next_stage(self):
         # Regression: excludes used to be appended to the tail of the command
