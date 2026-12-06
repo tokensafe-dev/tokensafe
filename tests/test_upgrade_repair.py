@@ -137,6 +137,23 @@ class IdempotentConfigWriteTest(unittest.TestCase):
         self.assertNotEqual(os.stat(path).st_mtime_ns, before)
 
 
+class UntrustedMountPointTest(unittest.TestCase):
+    def test_winerror_448_is_a_skip_not_a_failure(self):
+        class _Err(OSError):
+            winerror = 448
+
+        ok, msg = installer.AgentInstaller._host_wiring_outcome(
+            _Err("[WinError 448] The path cannot be traversed because it contains an untrusted mount point")
+        )
+        self.assertTrue(ok)
+        self.assertIn("untrusted mount point", msg)
+
+    def test_other_errors_stay_failures(self):
+        ok, msg = installer.AgentInstaller._host_wiring_outcome(RuntimeError("boom"))
+        self.assertFalse(ok)
+        self.assertIn("RuntimeError: boom", msg)
+
+
 class WindowsPluginTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="ts_win_")

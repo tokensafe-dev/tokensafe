@@ -92,10 +92,14 @@ def find_installs() -> List[Dict[str, Any]]:
     seen = set()
     dirs = _path_dirs() + [d for d in _known_dirs() if d]
     for dir_path in dirs:
-        for name in _NAMES:
-            candidate = os.path.join(dir_path, name)
-            if not os.path.isfile(candidate):
+        present = [name for name in _NAMES if os.path.isfile(os.path.join(dir_path, name))]
+        for name in present:
+            # The extensionless `tokensafe` is the Windows cmd shim's target,
+            # not a second launcher: reporting it gave `? exe ...\tokensafe`
+            # next to the real `5.10.2 exe ...\tokensafe.cmd`.
+            if name == "tokensafe" and len(present) > 1:
                 continue
+            candidate = os.path.join(dir_path, name)
             key = _norm(candidate)
             if key in seen:
                 continue

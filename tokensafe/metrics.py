@@ -1659,7 +1659,7 @@ class MetricsTracker:
             )
         elif basis == "unknown":
             note = (
-                "no TURN_START yet for this turn; n/a is correct for the turn fields. "
+                "no TokenSafe events since TURN_START for this turn; the footer says so. "
                 "Pass root='<workspace>' if the MCP server cwd is a different repo."
             )
         else:
@@ -1683,14 +1683,20 @@ class MetricsTracker:
         elif basis == "estimated":
             turn_label = f"+~{turn_saved_estimated:,}"
         else:
-            turn_label = "+n/a"
-        step_label = str(steps) if basis != "unknown" else "n/a"
-        footer = (
-            f"⚡ **TokenSafe**: {turn_label} tokens / {step_label} steps "
-            f"| Session {session_saved:,} | Lifetime {total_measured:,} tokens"
-        )
-        if anchor is not None:
-            footer += f" | T{int(anchor['id'])}"
+            turn_label = ""
+        if basis == "unknown":
+            # No TokenSafe event since TURN_START. `+n/a tokens / n/a steps`
+            # read like a broken metric; say what actually happened. The turn
+            # id stays in the JSON for tooling and out of the footer.
+            footer = (
+                "⚡ **TokenSafe**: no TokenSafe calls this turn "
+                f"| Session {session_saved:,} | Lifetime {total_measured:,} tokens"
+            )
+        else:
+            footer = (
+                f"⚡ **TokenSafe**: {turn_label} tokens / {steps} steps "
+                f"| Session {session_saved:,} | Lifetime {total_measured:,} tokens"
+            )
         try:
             from tokensafe.version_checker import CURRENT_VERSION as _server_version
         except Exception:

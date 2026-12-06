@@ -571,8 +571,9 @@ class AgentInstaller:
                 else:
                     failures[key] = msg
             except Exception as exc:
-                ok, msg = False, f"{type(exc).__name__}: {exc}"
-                failures[key] = msg
+                ok, msg = cls._host_wiring_outcome(exc)
+                if not ok:
+                    failures[key] = msg
             details[key] = {"name": info["name"], "success": ok, "message": msg}
         rules = cls._refresh_global_rules()
         for path, err in (rules.get("errors") or {}).items():
@@ -3405,6 +3406,21 @@ WantedBy=default.target
             return False
         return any(os.path.exists(os.path.join(path, marker)) for marker in cls._PROJECT_MARKERS)
 
+    @staticmethod
+    def _host_wiring_outcome(exc: Exception) -> Tuple[bool, str]:
+        """Classifies a host-wiring exception.
+
+        WinError 448 (ERROR_UNTRUSTED_MOUNT_POINT) is structural: a junction
+        such as ~/.zcode -> D:\\... is usable by the host but not traversable
+        by Python. Repair reports a skip, not a failure the client is told to
+        fix (the only "fix" would be deleting their junction)."""
+        if getattr(exc, "winerror", None) == 448 or "untrusted mount point" in str(exc):
+            return True, (
+                "skipped: Windows refuses to traverse this path (untrusted mount point); "
+                "the host's own config is untouched"
+            )
+        return False, f"{type(exc).__name__}: {exc}"
+
     @classmethod
     def install_all(cls, force: bool = False) -> Dict[str, Any]:
         """Automatically installs TokenSafe to all detected (or all registered) AI agents."""
@@ -3422,8 +3438,9 @@ WantedBy=default.target
                 else:
                     failures[key] = msg
             except Exception as exc:
-                ok, msg = False, f"{type(exc).__name__}: {exc}"
-                failures[key] = msg
+                ok, msg = cls._host_wiring_outcome(exc)
+                if not ok:
+                    failures[key] = msg
             results[key] = {"name": info["name"], "success": ok, "message": msg}
         rules = cls._refresh_global_rules()
         for path, err in (rules.get("errors") or {}).items():
@@ -3473,8 +3490,9 @@ WantedBy=default.target
                 else:
                     failures[key] = msg
             except Exception as exc:
-                ok, msg = False, f"{type(exc).__name__}: {exc}"
-                failures[key] = msg
+                ok, msg = cls._host_wiring_outcome(exc)
+                if not ok:
+                    failures[key] = msg
             results[key] = {"name": info["name"], "success": ok, "message": msg}
         rules = cls._refresh_global_rules()
         for path, err in (rules.get("errors") or {}).items():

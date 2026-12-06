@@ -116,6 +116,20 @@ class FindInstallsTest(unittest.TestCase):
         # The temp npm dir is not the real %APPDATA%\npm, so it stays "other";
         # _channel() itself is covered by ChannelTest.
 
+    def test_bare_script_is_not_a_second_launcher(self):
+        tmp = tempfile.mkdtemp(prefix="ts_hygiene_")
+        self.addCleanup(__import__("shutil").rmtree, tmp, ignore_errors=True)
+        exe_dir = os.path.join(tmp, "Programs", "TokenSafe", "bin")
+        os.makedirs(exe_dir)
+        for name in ("tokensafe.cmd", "tokensafe"):
+            open(os.path.join(exe_dir, name), "w").close()
+        with patch.dict(os.environ, {"PATH": exe_dir}), \
+             patch.object(hygiene, "_known_dirs", return_value=[]), \
+             patch.object(hygiene, "_probe_version", return_value="5.10.2"):
+            found = hygiene.find_installs()
+        self.assertEqual(len(found), 1)
+        self.assertEqual(found[0]["path"], os.path.join(exe_dir, "tokensafe.cmd"))
+
     def test_dedupe_dry_run_never_uninstalls(self):
         installs = [
             {"path": r"C:\A\tokensafe.cmd", "channel": "exe", "version": "5.9.1"},
