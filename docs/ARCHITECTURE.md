@@ -108,11 +108,12 @@ TokenSafe distills verbose prompts into compact intent expressions (`-40% to -70
 
 | Deployment Mode | Supported Tier | Distillation Engine | Required API Keys | Setup |
 |---|---|---|---|---|
-| **TokenSafe Cloud (SaaS)** | **Engineering Team & Solo** | **Google Gemini Flash-Lite** (`gemini-flash-lite-latest`) | **None (zero keys needed)** | Included in subscription |
 | **Local Regex Compactor** | **Developer Sandbox (Free)** | **Deterministic multilingual regex** (9 languages) | **None** | Local execution only (500,000 tokens/mo) |
 | **Self-Hosted Docker** | **Enterprise & VPC** | **BYOK multi-provider** (Gemini, DeepSeek, OpenAI, Claude) | `GEMINI_API_KEY`, `DEEPSEEK_API_KEY`, etc. | Private VPC container deployment |
 
 ### Token Arbitrage Guard
+
+Managed cloud prompt distillation was retired on 2026-12-07: every tier compiles prompts with the local regex compactor, and only a self-hosted deployment with BYOK keys calls a remote provider.
 
 To keep distillation overhead lower than the tokens it saves:
 

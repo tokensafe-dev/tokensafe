@@ -173,7 +173,7 @@ TokenSafe's AST, MCP, proxy, and guard modules use Python's standard library onl
 
 ## 7. Cloud MCP Endpoint
 
-The stdio server slices your local files. Cloud features (team savings metrics, license status, server-side prompt distillation, shared team cache, billing) live on the remote streamable-HTTP endpoint:
+The stdio server slices your local files. Cloud features (team savings metrics, license status, shared team cache, billing) live on the remote streamable-HTTP endpoint:
 
 ```
 https://api.tokensafe.dev/mcp
@@ -201,4 +201,4 @@ Set `export TOKENSAFE_LICENSE="TS2.…"`, then run `get_setup_instructions` via 
 2. Authentication: **None** — the four public tools work immediately
 3. Ask ChatGPT to "show TokenSafe public stats" or "search TokenSafe docs"
 
-License-gated tools (team metrics, distillation) return a clear upgrade hint when called without a key. The funnel is intentional: see the value, then bring the same endpoint into Codex / Claude Code with your Bearer key to unlock the paid tools.
+License-gated tools (team metrics, team cache) return a clear upgrade hint when called without a key. The funnel is intentional: see the value, then bring the same endpoint into Codex / Claude Code with your Bearer key to unlock the paid tools.

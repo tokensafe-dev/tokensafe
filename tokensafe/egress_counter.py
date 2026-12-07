@@ -2,12 +2,12 @@
 TokenSafe Egress Counter: day-keyed outbound-request transparency ledger.
 
 Tracks HTTP requests that carry user content or machine metadata off the
-device (Cloud Prompt Booster distillation, telemetry sync) so
-`tokensafe status` can show a verifiable "what left this machine today" line.
+device (telemetry sync) so `tokensafe status` can show a verifiable
+"what left this machine today" line.
 Deliberately local-only, dependency-free, and fail-open: a counter failure
 must never break the network path it observes.
 
-Storage: <data_dir>/egress.json — {"YYYY-MM-DD": {"booster": N, "telemetry": M}}
+Storage: <data_dir>/egress.json — {"YYYY-MM-DD": {"telemetry": M}}
 (only the trailing 14 days are kept to bound the file size).
 """
 import datetime
@@ -19,7 +19,7 @@ from typing import Dict
 from tokensafe.paths import resolve_data_dir
 
 _LOCK = threading.Lock()
-KINDS = ("booster", "telemetry")
+KINDS = ("telemetry",)
 
 
 def _egress_path() -> str:
@@ -61,7 +61,7 @@ def increment(kind: str) -> None:
 
 
 def today_counts() -> Dict[str, int]:
-    """Returns {"booster": N, "telemetry": M} for today (zeros on any failure)."""
+    """Returns {"telemetry": M} for today (zeros on any failure)."""
     try:
         day = datetime.date.today().isoformat()
         row = _load(_egress_path()).get(day) or {}

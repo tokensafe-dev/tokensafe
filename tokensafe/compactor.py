@@ -658,16 +658,15 @@ class PromptCompactor:
                 "tier": "PASS_THROUGH"
             }
 
-        # Tier 2: Managed Cloud Intent Distiller (BYOK Gemini / OpenAI / DeepSeek for self-hosted)
+        # Tier 2: BYOK intent distiller for self-hosted deployments (managed
+        # cloud distillation was retired; everyone else keeps the local tiers).
         # Exclusive to paid tiers (solo/team/enterprise); guest and community-free
         # are hard-off — explicit paid set, not a != "free" string check.
         min_distill = min_distill_tokens if min_distill_tokens is not None else cls._get_min_distill_tokens()
         if enable_distill and original_tokens >= min_distill:
             active_tier, _ = LicenseManager.get_active_license()
-            cloud_enabled = active_tier in UniversalDistiller.PAID_TIERS and bool(
-                UniversalDistiller.cloud_booster_enabled(active_tier)[0]
-            )
-            if cloud_enabled:
+            byok_enabled = active_tier in UniversalDistiller.PAID_TIERS and UniversalDistiller.is_self_hosted()
+            if byok_enabled:
                 distilled = UniversalDistiller.distill(raw_text)
                 if distilled:
                     dist_tokens = count_tokens(distilled)

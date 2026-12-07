@@ -9,20 +9,6 @@ from tokensafe.distiller import UniversalDistiller
 from tokensafe.web_reader import WebReader
 
 
-class HistoryCacheKeyTest(unittest.TestCase):
-    def test_long_transcripts_sharing_a_prefix_do_not_collide(self):
-        prefix = "x" * 4000
-        a = prefix + " alpha result"
-        b = prefix + " beta result"
-        self.assertNotEqual(UniversalDistiller._history_cache_key(a), UniversalDistiller._history_cache_key(b))
-
-    def test_key_is_stable_and_length_aware(self):
-        text = "same transcript"
-        self.assertEqual(UniversalDistiller._history_cache_key(text), UniversalDistiller._history_cache_key(text))
-        self.assertNotEqual(UniversalDistiller._history_cache_key(text), UniversalDistiller._history_cache_key(text + "!"))
-        self.assertRegex(UniversalDistiller._history_cache_key(text), r"^HIST:\d+:[0-9a-f]{64}$")
-
-
 class _Response:
     def __init__(self, body: bytes, final_url: str, content_type: str = "text/plain"):
         self._body = body

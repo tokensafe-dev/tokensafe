@@ -100,7 +100,7 @@ Claude Desktop / Cursor MCP config:
 }
 ```
 
-Cloud features (team metrics, opt-in cloud distillation, shared team cache, billing) run on the remote endpoint `https://api.tokensafe.dev/mcp` with `Authorization: Bearer <TS2. license key>`. Four public tools work without a key, so ChatGPT connects with authentication set to **None**.
+Cloud features (team metrics, shared team cache, billing) run on the remote endpoint `https://api.tokensafe.dev/mcp` with `Authorization: Bearer <TS2. license key>`. Four public tools work without a key, so ChatGPT connects with authentication set to **None**.
 
 Full per-agent configuration, hook details, and the Codex/ChatGPT setup live in [docs/AGENT_SETUP.md](docs/AGENT_SETUP.md).
 
@@ -554,7 +554,7 @@ TokenSafe follows an open-core model: verify local context savings and guardrail
 | Plan | Price | Monthly Allowance | Included Capabilities |
 |---|---|---|---|
 | **Developer Sandbox** | **$0** forever | **500,000 tokens / mo** | 13-language local AST slicer CLI, local secret & `.env` guard, SQLite & terminal dashboard |
-| **Engineering Team** *(Recommended)* | **$29 / seat / mo** *(~$24 / seat / mo billed $290/yr)* | **Unlimited** | **7-Day Free Trial**, **shared team cache (L3 monorepo hits)**, org-wide guard & git leak shield, Friday per-seat ROI digest, centralized seat provisioning & revoke, opt-in cloud distillation (zero keys needed) |
+| **Engineering Team** *(Recommended)* | **$29 / seat / mo** *(~$24 / seat / mo billed $290/yr)* | **Unlimited** | **7-Day Free Trial**, **shared team cache (L3 monorepo hits)**, org-wide guard & git leak shield, Friday per-seat ROI digest, centralized seat provisioning & revoke |
 | **Enterprise & VPC** | **Custom** | **Unlimited** | Org audit log (guard forensics: who / what / when, CSV & SIEM export), central guard policies, self-hosted VPC proxy (private BYOK), zero-telemetry / air-gapped mode, SAML / OIDC SSO, dedicated onboarding & SLA |
 
 *Working solo? [Individual Solo plans](https://tokensafe.dev#pricing) start at **$9 / mo** ($89 / yr).*
@@ -566,7 +566,7 @@ TokenSafe follows an open-core model: verify local context savings and guardrail
 ## FAQ
 
 **Does my source code leave my machine?**
-No. Slicing, guarding, compaction, and metrics run locally. The cloud receives only counters (token totals and event types), never file contents or prompts, unless you explicitly enable the opt-in Cloud Prompt Booster (`tokensafe booster on`). Set `TOKENSAFE_TELEMETRY_DISABLED=1` to disable all telemetry sync; local features keep working.
+No. Slicing, guarding, compaction, and metrics run locally. The cloud receives only counters (token totals and event types), never file contents or prompts. Set `TOKENSAFE_TELEMETRY_DISABLED=1` to disable all telemetry sync; local features keep working.
 
 **How does offline license verification work?**
 License keys are `TS2.*` tokens signed with Ed25519. Your client verifies the signature offline against an embedded public key and caches the result for up to an hour. Enforcement never requires a network round trip.
@@ -575,7 +575,7 @@ License keys are `TS2.*` tokens signed with Ed25519. Your client verifies the si
 `measured` means the model literally received fewer bytes than the tool produced. `estimated` means savings are counted against a reasonable modeled baseline. The dashboard always shows the split and never invents numbers for missing data.
 
 **What exactly does the $29/seat plan include?**
-Unlimited compaction and opt-in managed cloud distillation (zero API keys for developers), the shared L3 monorepo cache, org-wide guard policies, the Friday per-seat ROI digest, and centralized seat provisioning and revocation. Billed annually it is $290/seat/year (~$24/seat/mo).
+Unlimited compaction, the shared L3 monorepo cache, org-wide guard policies, the Friday per-seat ROI digest, and centralized seat provisioning and revocation. Billed annually it is $290/seat/year (~$24/seat/mo).
 
 **Can we self-host?**
 The Enterprise & VPC plan covers a private VPC Docker proxy with BYOK provider keys, zero-telemetry / air-gapped mode, and SAML/OIDC SSO, deployed together with the TokenSafe engineering team: [corp@tokensafe.dev](mailto:corp@tokensafe.dev).
@@ -637,7 +637,7 @@ Endpoint: `https://api.tokensafe.dev/mcp`, auth `Authorization: Bearer <TS1./TS2
 | `search_docs` | Public | Search public documentation |
 | `get_license_status` | Licensed | Active tier, seat, and trial state |
 | `get_team_metrics` | Licensed | Team savings metrics with `measured` / `estimated` split |
-| `distill_prompt` | Licensed | Opt-in managed cloud prompt distillation (zero API keys) |
+
 | `team_cache_lookup` | Licensed | Shared L3 team cache lookup |
 | `team_cache_store` | Licensed | Shared L3 team cache store |
 | `list_invoices` | Licensed | Billing history |

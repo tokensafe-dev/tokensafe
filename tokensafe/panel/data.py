@@ -321,7 +321,7 @@ def config_snapshot() -> Dict[str, Any]:
     else:
         mode = ""
 
-    cloud = raw.get("cloud_distill")
+
 
     def _bool(value: Any) -> bool:
         if isinstance(value, bool):
@@ -332,7 +332,7 @@ def config_snapshot() -> Dict[str, Any]:
     for var, key in (
         ("TOKENSAFE_MCP_ENFORCEMENT", "mcp_enforcement"),
         ("TOKENSAFE_VERIFY_DEFAULT", "verify_default"),
-        ("TOKENSAFE_CLOUD_DISTILL", "cloud_distill"),
+
         ("TOKENSAFE_MCP_PROFILE", ""),
         ("TOKENSAFE_DATA_DIR", ""),
     ):
@@ -341,7 +341,7 @@ def config_snapshot() -> Dict[str, Any]:
     return {
         "config": {
             "mcp_enforcement": mode,
-            "cloud_distill": False if cloud is None else _bool(cloud),
+
             "verify_default": str(raw.get("verify_default") or "").strip(),
         },
         "env_overrides": overrides,
@@ -354,7 +354,7 @@ def write_config(updates: Dict[str, Any]) -> Dict[str, Any]:
 
     import json as _json
 
-    allowed = ("mcp_enforcement", "cloud_distill", "verify_default")
+    allowed = ("mcp_enforcement", "verify_default")
     data_dir = resolve_data_dir()
     path = os.path.join(data_dir, "config.json")
     raw: Dict[str, Any] = {}

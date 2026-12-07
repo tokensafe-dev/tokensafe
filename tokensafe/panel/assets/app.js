@@ -1390,11 +1390,6 @@ function renderSettings() {
     enforcement.value = cfg.mcp_enforcement || "";
     enforcement.disabled = envWins("mcp_enforcement");
   }
-  const cloud = $("#cfg-cloud");
-  if (cloud) {
-    cloud.value = cfg.cloud_distill ? "1" : "0";
-    cloud.disabled = envWins("cloud_distill");
-  }
   const verify = $("#cfg-verify");
   if (verify) {
     verify.value = cfg.verify_default || "";
@@ -1411,7 +1406,6 @@ async function saveSettings(event) {
   event.preventDefault();
   const body = {
     mcp_enforcement: $("#cfg-enforcement").value,
-    cloud_distill: $("#cfg-cloud").value === "1",
     verify_default: $("#cfg-verify").value,
   };
   const button = $("#settings-save");

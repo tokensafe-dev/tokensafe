@@ -70,4 +70,4 @@ Seat and license management is available through the [dashboard](https://dashboa
 
 - **Telemetry opt-out**: set `TOKENSAFE_TELEMETRY_DISABLED=1` to disable all cloud telemetry sync. Local metrics keep working; nothing leaves the machine.
 - **Data location**: local metrics live in `~/.tokensafe/data/` (override with `TOKENSAFE_DATA_DIR`). Source code is never transmitted: slicing, guarding, and compaction run locally on file contents that never leave the disk.
-- **Zero source code transmitted**: the cloud sees only counters (token totals, event types), never file contents or prompts, unless you explicitly enable the opt-in Cloud Prompt Booster. Full accounting contract: [METRICS.md](../METRICS.md).
+- **Zero source code transmitted**: the cloud sees only counters (token totals, event types), never file contents or prompts. Full accounting contract: [METRICS.md](../METRICS.md).

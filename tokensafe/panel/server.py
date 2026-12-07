@@ -466,12 +466,6 @@ class PanelHandler(BaseHTTPRequestHandler):
                         self._error(400, "mcp_enforcement must be off|advise|deny (or empty)")
                         return
                     updates["mcp_enforcement"] = mode or None
-                if "cloud_distill" in body:
-                    value = body.get("cloud_distill")
-                    if not isinstance(value, bool):
-                        self._error(400, "cloud_distill must be a boolean")
-                        return
-                    updates["cloud_distill"] = value
                 if "verify_default" in body:
                     value = str(body.get("verify_default") or "").strip().lower()
                     if value not in ("", "auto", "off"):
