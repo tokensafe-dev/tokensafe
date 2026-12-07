@@ -280,15 +280,15 @@ class DistillationCache:
         # 4. Check L3 Shared Team Cache (exact + parametric template in one budget)
         #    Gated on explicit consent (audit §7.11): a paid tier is not consent
         #    to share prompts across machines.
-        booster_allowed = False
+        team_cache_allowed = False
         try:
             from tokensafe.consent import Consent
-            booster_allowed = Consent.prompt_booster_enabled()
+            team_cache_allowed = Consent.team_cache_enabled()
         except Exception:
-            booster_allowed = False
+            team_cache_allowed = False
         try:
-            if not booster_allowed:
-                raise RuntimeError("prompt booster consent not granted")
+            if not team_cache_allowed:
+                raise RuntimeError("team cache consent not granted")
             # §6: a short prompt is cheaper to distill locally than to look up remotely.
             try:
                 l3_floor = int(os.environ.get("TOKENSAFE_L3_MIN_PROMPT_CHARS", str(cls._L3_MIN_PROMPT_CHARS)))
@@ -447,8 +447,8 @@ class DistillationCache:
         if sync_remote:
             try:
                 from tokensafe.consent import Consent
-                if not Consent.prompt_booster_enabled():
-                    raise RuntimeError("prompt booster consent not granted")
+                if not Consent.team_cache_enabled():
+                    raise RuntimeError("team cache consent not granted")
                 from tokensafe.team_cache import TeamCache
                 TeamCache.put("PROMPT", prompt_text, clean_distilled, tokens_saved=45)
                 if tmpl_hash and tmpl_sexpr:

@@ -50,7 +50,7 @@ class TestPromptCompactor(unittest.TestCase):
         from unittest.mock import patch
         prompt = "Пожалуйста, поправь функцию authenticate в auth.ts, чтобы она проверяла jwt токен"
         with patch("tokensafe.license_manager.LicenseManager.get_active_license", return_value=("solo", {"tier": "solo"})), \
-             patch.dict("os.environ", {"TOKENSAFE_CLOUD_DISTILL": "1"}), \
+             patch("tokensafe.distiller.UniversalDistiller.is_self_hosted", return_value=True), \
              patch("tokensafe.distiller.UniversalDistiller.distill") as mock_distill:
             mock_distill.return_value = '(DEBUG auth.ts [jwt] "verify token")'
             res = PromptCompactor.compact(prompt, enable_distill=True, min_distill_tokens=10)

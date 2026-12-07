@@ -361,12 +361,10 @@ class TestServer(PanelTestBase):
         self.assertIn("env_overrides", snapshot)
         saved = self.request("/api/config", method="PUT", body={
             "mcp_enforcement": "deny",
-            "cloud_distill": False,
             "verify_default": "off",
         })
         payload = json.loads(saved.read().decode("utf-8"))
         self.assertEqual(payload["config"]["mcp_enforcement"], "deny")
-        self.assertFalse(payload["config"]["cloud_distill"])
         self.assertEqual(payload["config"]["verify_default"], "off")
         with open(os.path.join(self.data_dir, "config.json"), "r", encoding="utf-8") as handle:
             on_disk = json.load(handle)
@@ -374,8 +372,6 @@ class TestServer(PanelTestBase):
         # Invalid values are refused with a 400.
         self.assertEqual(
             self.status("/api/config", method="PUT", body={"mcp_enforcement": "ban"}), 400)
-        self.assertEqual(
-            self.status("/api/config", method="PUT", body={"cloud_distill": "yes"}), 400)
         # Env overrides are listed and marked as winning.
         with mock.patch.dict(os.environ, {"TOKENSAFE_VERIFY_DEFAULT": "off"}):
             snapshot2 = json.loads(self.request("/api/config").read().decode("utf-8"))

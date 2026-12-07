@@ -244,43 +244,6 @@ def _print_help():
     print(command_registry.render_help(version))
 
 
-def _booster_consent_prompt() -> None:
-    """One-time Cloud Prompt Booster disclosure after a PAID license activation.
-
-    Cloud distillation is OFF by default (local-first). This never writes
-    `cloud_distill` unless an interactive user answers yes: a non-TTY run
-    must not opt anyone into egress silently.
-    """
-    try:
-        from tokensafe.distiller import UniversalDistiller
-        if UniversalDistiller.is_self_hosted():
-            return  # BYOK self-hosted: own keys are their own explicit opt-in
-        _enabled, explicitly_set = UniversalDistiller.cloud_booster_enabled()
-        if explicitly_set:
-            return
-        interactive = sys.stdin.isatty() and sys.stdout.isatty()
-        if interactive:
-            print("\n  \033[1m⚡ Cloud Prompt Booster\033[0m (optional) — sends long prompts to TokenSafe")
-            print("  Cloud (Google Gemini Flash-Lite). The local compiler already handles them for free;")
-            print("  measured gain is ~75 tokens per prompt.")
-            print("  \033[2mWhat leaves this machine when on:\033[0m the prompt text (may include code")
-            print("  \033[2msnippets or stack traces) with secrets scrubbed. Not stored, not used for training.\033[0m")
-            try:
-                answer = input("  Enable Cloud Prompt Booster? [y/N]: ").strip().lower()
-            except (EOFError, KeyboardInterrupt):
-                answer = ""
-                print()
-            if answer in ("y", "yes"):
-                UniversalDistiller.write_config_value("cloud_distill", True)
-                print("  \033[32m✔ Cloud Prompt Booster enabled.\033[0m")
-            else:
-                print("  \033[33m○ Cloud Prompt Booster stays off — all prompt processing is local.\033[0m")
-        else:
-            print("  \033[2mCloud Prompt Booster is off by default. Enable: tokensafe booster on\033[0m")
-    except Exception:
-        pass
-
-
 _COMMANDS_WITH_OWN_HELP = {"review"}  # renders a richer, subcommand-aware matrix
 
 
@@ -426,15 +389,7 @@ def main(argv: Optional[List[str]] = None):
             print("  Upgrade:   https://tokensafe.dev/signup ($9/mo Solo · 7-Day Team Trial)")
         else:
             print(f"  Tier:      \033[32m{tier.upper()}\033[0m (Unlimited)")
-            try:
-                from tokensafe.distiller import UniversalDistiller
-                enabled, explicitly_set = UniversalDistiller.cloud_booster_enabled(tier)
-                state = "\033[32mon\033[0m" if enabled else "\033[33moff\033[0m"
-                if not explicitly_set:
-                    state += " \033[2m(off by default — enable: \033[36mtokensafe booster on\033[0m\033[2m)\033[0m"
-                print(f"  Booster:   Cloud Prompt Booster {state}")
-            except Exception:
-                pass
+
         profile, _sextant_tier = oumv_policy.current()
         if profile == oumv_policy.PROFILE_READ_ONLY:
             print(f"  Sextant:   \033[33mread-only\033[0m (observe everywhere; change/verify on Solo+)")
@@ -444,7 +399,7 @@ def main(argv: Optional[List[str]] = None):
         try:
             from tokensafe.egress_counter import today_counts
             _eg = today_counts()
-            print(f"  Egress:    today — {_eg['booster']} booster · {_eg['telemetry']} telemetry outbound requests")
+            print(f"  Egress:    today — {_eg['telemetry']} telemetry outbound requests")
         except Exception:
             pass
         # Cloud heartbeat (non-blocking; keeps the machine visible server-side)
@@ -2221,8 +2176,8 @@ def main(argv: Optional[List[str]] = None):
                 source = {"env": " [env override]", "file": " [file]"}.get(row["source"], "")
                 print(f"  {row['feature']:<16} {state}{source}")
                 print(f"    {row['description']}")
-            print("\n  Grant with: tokensafe consent grant prompt-booster")
-            print("  Revoke with: tokensafe consent revoke prompt-booster\n")
+            print("\n  Grant with: tokensafe consent grant team-cache")
+            print("  Revoke with: tokensafe consent revoke team-cache\n")
         elif sub in ("grant", "allow", "on", "enable", "revoke", "deny", "off", "disable"):
             if len(args) < 3:
                 print(f"Usage: tokensafe consent {sub} <{', '.join(sorted(FEATURES))}>")
@@ -2534,10 +2489,6 @@ def main(argv: Optional[List[str]] = None):
                 print("  \033[32m✔ Community Edition license activated (500,000 free tokens/month).\033[0m")
             print(f"  \033[36m✔ Web dashboard unlocked at:\033[0m https://tokensafe.dev/dashboard\n")
 
-            # Cloud Prompt Booster consent (paid tiers only; already-chosen users skipped)
-            if detected_tier in ("solo", "team", "enterprise"):
-                _booster_consent_prompt()
-
             # Sync local token metrics
             try:
                 from tokensafe.telemetry_sync import TelemetrySync
@@ -2624,13 +2575,6 @@ def main(argv: Optional[List[str]] = None):
         ok, msg = LicenseManager.save_license(key)
         if ok:
             print(f"\n\033[32m\033[1m✔ {msg}\033[0m")
-            # Cloud Prompt Booster consent (paid tiers only; already-chosen users skipped)
-            try:
-                valid, lic_meta, _ = LicenseManager.validate_license(key)
-                if valid and str(lic_meta.get("tier", "")).lower() in ("solo", "team", "enterprise"):
-                    _booster_consent_prompt()
-            except Exception:
-                pass
             # Automatically report version and seat activation to cloud
             try:
                 from tokensafe.version_checker import VersionChecker
@@ -2736,67 +2680,14 @@ def main(argv: Optional[List[str]] = None):
             print("  Sextant:    full (change and verify the running app)")
         print()
 
-    elif command in ("booster",):
-        from tokensafe.license_manager import LicenseManager
-        from tokensafe.distiller import UniversalDistiller
-        from tokensafe.egress_counter import today_counts
-        sub = args[1].strip().lower() if len(args) > 1 else "status"
-        tier, _ = LicenseManager.get_active_license()
-        print("\n\033[1m\033[36m⚡ CLOUD PROMPT BOOSTER ⚡\033[0m\n")
-        if tier not in UniversalDistiller.PAID_TIERS:
-            print("  Cloud Prompt Booster (opt-in) distills long prompts (100+ tokens) cloud-side.")
-            print("  Available on Solo, Team, and Enterprise.")
-            print("  Guest and Community tiers keep all prompt processing 100% local by design.\n")
-        elif sub in ("on", "enable", "off", "disable"):
-            value = sub in ("on", "enable")
-            if UniversalDistiller.write_config_value("cloud_distill", value):
-                if value:
-                    print("  \033[32m✔ Booster enabled\033[0m — long prompts are distilled via TokenSafe Cloud")
-                    print("    (secrets scrubbed before egress; raw text never stored; not used for training).")
-                else:
-                    print("  \033[33m○ Booster disabled\033[0m — all prompt processing stays 100% local.")
-            else:
-                print("  \033[31m✖ Failed to write data/config.json — check permissions.\033[0m")
-            print()
-        else:
-            enabled, explicitly_set = UniversalDistiller.cloud_booster_enabled(tier)
-            eg = today_counts()
-            state = "\033[32mon\033[0m" if enabled else "\033[33moff\033[0m"
-            if not explicitly_set:
-                state += " \033[2m(off by default — enable below)\033[0m"
-            print(f"  Status:    {state}")
-            print(f"  Egress:    today — {eg['booster']} booster · {eg['telemetry']} telemetry outbound requests")
-            print("  What it sends when on: prompt text (code snippets/stack traces possible) with secrets")
-            print("  scrubbed → TokenSafe Cloud → Google Gemini Flash-Lite. Transient processing;")
-            print("  raw text never stored, not used for training.")
-            print("  Toggle:    \033[36mtokensafe booster on|off\033[0m\n")
-
     elif command in ("providers", "models", "keys"):
-        from tokensafe.license_manager import LicenseManager
         from tokensafe.distiller import UniversalDistiller
-        tier, _ = LicenseManager.get_active_license()
-        print("\n\033[1m\033[36m⚡ TOKENSAFE LLM DISTILLATION PROVIDERS ⚡\033[0m\n")
-        if tier not in UniversalDistiller.PAID_TIERS:
-            tier_label = "Guest (Offline)" if tier == "guest" else "Free Community Edition"
-            print(f"  \033[33mTier: {tier_label}\033[0m")
-            print("  Cloud Prompt Booster (managed distillation, zero API keys) is reserved for Solo, Team, and Enterprise tiers.")
-            print("  Guest and Community Editions operate with the zero-latency, zero-cost Local Regex Compactor.\n")
-            print("  \033[1mTo unlock the Cloud Prompt Booster:\033[0m")
-            print("  1. Start 7-day free trial or upgrade at: https://tokensafe.dev")
-            print("  2. Activate your key: \033[32mtokensafe activate <KEY>\033[0m\n")
-        elif not UniversalDistiller.is_self_hosted():
-            enabled, explicitly_set = UniversalDistiller.cloud_booster_enabled(tier)
-            if enabled:
-                print(f"  \033[32m✔\033[0m \033[1mCloud Prompt Booster\033[0m [Active: gemini-flash-lite-latest via TokenSafe Cloud]")
-                print("    Long prompts (100+ tokens) are distilled cloud-side. Secrets are scrubbed before")
-                print("    egress; raw text is never stored and is not used for training. Zero API keys required.")
-                if not explicitly_set:
-                    print("    \033[2mOff by default — enable: tokensafe booster on\033[0m")
-            else:
-                print("  \033[33m○ Cloud Prompt Booster: off\033[0m — long prompts stay on the local regex compactor.")
-                print("    Enable anytime: \033[36mtokensafe booster on\033[0m")
-            print()
-            print("  \033[2m💡 Tip: To run self-hosted with custom BYOK keys in Docker, export TOKENSAFE_SELF_HOSTED=1.\033[0m\n")
+        print("\n\033[1m\033[36m⚡ TOKENSAFE PROMPT COMPILER ⚡\033[0m\n")
+        if not UniversalDistiller.is_self_hosted():
+            print("  \033[36mMode: Local regex compactor\033[0m — zero latency, zero cost,")
+            print("  and no prompt ever leaves this machine.")
+            print("  \033[2mManaged cloud distillation was retired (2026-12-07). For remote BYOK")
+            print("  distillation in Docker, export TOKENSAFE_SELF_HOSTED=1.\033[0m\n")
         else:
             print("  \033[36mMode: Self-Hosted Docker (Custom BYOK Keys)\033[0m\n")
             configured = UniversalDistiller.get_configured_providers()

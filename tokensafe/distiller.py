@@ -16,10 +16,10 @@ from typing import Optional, Dict, Any, Tuple
 from tokensafe.distiller_cache import DistillationCache
 from tokensafe.license_manager import LicenseManager
 from tokensafe.paths import resolve_data_dir
-from tokensafe.cloud_url import cloud_base_url
+
 
 class UniversalDistiller:
-    """Local-first intent compiler; opt-in TokenSafe Cloud or BYOK DeepSeek, OpenAI, and Google Gemini."""
+    """Local-first intent compiler; self-hosted BYOK DeepSeek, OpenAI, and Google Gemini."""
 
     DEFAULT_TIMEOUT = 2.5
     # After a failed roundtrip, skip all remote distillation for this long.
@@ -89,27 +89,6 @@ class UniversalDistiller:
         except Exception:
             return False
 
-    @classmethod
-    def cloud_booster_enabled(cls, tier: str = "") -> Tuple[bool, bool]:
-        """Returns (enabled, explicitly_set) for the Cloud Prompt Booster.
-
-        - guest / free tiers: always (False, True) — hard-off, env keys ignored.
-        - paid tiers: env TOKENSAFE_CLOUD_DISTILL wins, then config.json
-          `cloud_distill`; an UNSET flag defaults to OFF (local-first). An
-          explicit true is required to send prompts to the cloud.
-        """
-        if not tier:
-            tier, _ = LicenseManager.get_active_license()
-        if tier not in cls.PAID_TIERS:
-            return (False, True)
-        env = os.environ.get("TOKENSAFE_CLOUD_DISTILL", "").strip().lower()
-        if env:
-            return (env in ("1", "true", "yes", "on"), True)
-        cfg_value = cls._read_config().get("cloud_distill")
-        if cfg_value is None:
-            return (False, False)
-        return (bool(cfg_value), True)
-
     SYSTEM_PROMPT = """You are a multilingual semantic code intent compiler for the Token-Optimized Communication Protocol (TOCP). Your task is to compress verbose, conversational developer requests into an ultra-dense S-Expression with this exact syntax:
 (ACTION [filepath] [symbol] [[traits...]] ["minimal_intent"])
 
@@ -160,117 +139,18 @@ Rules:
         return os.environ.get("TOKENSAFE_SELF_HOSTED", "").lower() in ("1", "true", "yes")
 
     @classmethod
-    def _call_cloud_distill(cls, raw_text: str, lic_key: str, mode: str = "") -> Optional[str]:
-        from tokensafe.secret_redactor import SecretRedactor
-        from tokensafe.egress_counter import increment as _egress_increment
-        from tokensafe.version_checker import CURRENT_VERSION
-        cloud_url = cloud_base_url()
-        endpoint = f"{cloud_url}/api/distill"
-        # Egress hygiene: scrub secrets from whatever leaves this machine. Idempotent
-        # with the compactor's own redaction pass (anchors are not re-matched).
-        scrubbed_text, _, _ = SecretRedactor.redact_text(raw_text)
-        payload = {"prompt": scrubbed_text.strip()}
-        if mode:
-            payload["mode"] = mode
-        timeout = cls.HISTORY_DISTILL_TIMEOUT if mode == "history" else cls.DEFAULT_TIMEOUT
-        req = urllib.request.Request(
-            endpoint,
-            data=json.dumps(payload).encode("utf-8"),
-            headers={
-                "Authorization": f"Bearer {lic_key}",
-                "Content-Type": "application/json",
-                "User-Agent": f"TokenSafe/{CURRENT_VERSION}"
-            }
-        )
-        try:
-            from tokensafe.ssl_context import shared_ssl_context
-            _egress_increment("booster")
-            ssl_ctx = shared_ssl_context()
-            try:
-                resp_ctx = (
-                    urllib.request.urlopen(req, timeout=timeout, context=ssl_ctx)
-                    if ssl_ctx is not None
-                    else urllib.request.urlopen(req, timeout=timeout)
-                )
-            except TypeError:
-                resp_ctx = urllib.request.urlopen(req, timeout=timeout)
-            with resp_ctx as resp:
-                if resp.status == 200:
-                    data = json.loads(resp.read().decode("utf-8"))
-                    if data.get("success") and data.get("distilled"):
-                        return data["distilled"].strip()
-        except Exception:
-            return None
-        return None
-
-    HISTORY_DISTILL_TIMEOUT = 8.0
-
-    @staticmethod
-    def _history_cache_key(raw_text: str) -> str:
-        # The key used to be the first 4000 characters, so two long transcripts
-        # that shared a prefix collided and one received the other's ledger.
-        import hashlib
-        digest = hashlib.sha256(raw_text.encode("utf-8", "ignore")).hexdigest()
-        return f"HIST:{len(raw_text)}:{digest}"
-
-    @classmethod
-    def distill_history(cls, raw_text: str) -> Optional[str]:
-        """
-        Managed-cloud history summarization for the Tool Result Ledger (v3.0.0):
-        compresses an aged tool-result segment into a terse state ledger.
-        Paid license required (free tier = hard-off per the distiller contract);
-        managed cloud only — self-hosted BYOK keeps the mechanical fold.
-        Shares the failure-cooldown breaker with prompt distillation.
-        """
-        if not raw_text or len(raw_text.strip()) < 50:
-            return None
-        if cls._cooldown_active():
-            return None
-        cache_key_text = cls._history_cache_key(raw_text)
-        cached = DistillationCache.get(cache_key_text)
-        if cached:
-            return cached
-        tier, _ = LicenseManager.get_active_license()
-        if tier not in cls.PAID_TIERS:
-            return None
-        providers = cls.get_configured_providers()
-        if "cloud" not in providers:
-            return None  # self-hosted BYOK: mechanical fold stays the contract
-        lic_key = LicenseManager.get_active_license_key()
-        if not lic_key:
-            return None
-        cloud_res = cls._call_cloud_distill(raw_text, lic_key, mode="history")
-        if cloud_res:
-            DistillationCache.set(cache_key_text, cloud_res, provider="cloud-managed")
-            cls._clear_failure()
-            return cloud_res
-        cls._record_failure()
-        return None
-
-    @classmethod
     def get_configured_providers(cls) -> Dict[str, Dict[str, Any]]:
         """Scans environment and data/config.json for configured LLM distillation keys.
 
-        Cloud Prompt Booster (managed cloud) requires a PAID tier — guest and
-        community-free are hard-off — AND the booster consent flag (config.json
-        `cloud_distill` or env TOKENSAFE_CLOUD_DISTILL); unset defaults to OFF
-        for paid tiers, so no prompt leaves the machine without explicit consent."""
+        Managed cloud distillation was retired (2026-12-07): prompts never leave
+        the machine. Only a self-hosted deployment with its own BYOK keys has a
+        remote provider; everyone else uses the local regex compiler."""
         tier, _ = LicenseManager.get_active_license()
         if tier not in cls.PAID_TIERS:
             return {}
 
         if not cls.is_self_hosted():
-            enabled, _explicitly_set = cls.cloud_booster_enabled(tier)
-            if not enabled:
-                return {}
-            return {
-                "cloud": {
-                    "provider": "cloud",
-                    "name": "Cloud Prompt Booster",
-                    "model": "gemini-flash-lite-latest",
-                    "status": "managed"
-                }
-            }
+            return {}
 
         config_file_data = {}
         config_path = os.path.join(resolve_data_dir(), "config.json")
@@ -319,7 +199,7 @@ Rules:
     def distill(cls, raw_text: str, preferred_provider: Optional[str] = None) -> Optional[str]:
         """
         Distills raw conversational text into an S-Expression using the best available provider.
-        Priority: Managed Cloud (license-auth, zero keys) -> Explicit preferred -> Gemini -> OpenAI -> DeepSeek.
+        Priority: Explicit preferred -> Gemini -> OpenAI -> DeepSeek (self-hosted BYOK).
         Requires an active paid subscription (solo/team/enterprise; guest & free are hard-off).
         """
         tier, _ = LicenseManager.get_active_license()
@@ -343,23 +223,7 @@ Rules:
         if not providers:
             return None
 
-        # 1. Managed Cloud Distillation (Default for Solo/Team SaaS)
-        if "cloud" in providers:
-            lic_key = LicenseManager.get_active_license_key()
-
-            if lic_key:
-                cloud_res = cls._call_cloud_distill(raw_text, lic_key)
-                if cloud_res:
-                    clean = cls._sanitize_s_expression(cloud_res)
-                    if clean:
-                        DistillationCache.set(raw_text, clean, provider="cloud-managed")
-                        cls._clear_failure()
-                        return clean
-                # Failure (network/timeout/invalid shape): trip the cooldown breaker
-                cls._record_failure()
-            return None
-
-        # 2. Self-Hosted Docker Mode (BYOK local providers)
+        # Self-hosted BYOK providers (managed cloud distillation was retired).
         # Determine order
         pref = preferred_provider
         if not pref:

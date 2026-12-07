@@ -71,6 +71,21 @@
   to a marker write that races another host), the cache write retries a
   Windows `PermissionError` on the replace, and a prompt that never appeared
   removes its sentinel so the 24 h snooze is not burned.
+- **Paid activation no longer offers the retired Cloud Prompt Booster.** The
+  post-login consent prompt (`Enable Cloud Prompt Booster? [y/N]`) is gone:
+  cloud prompt distillation is disabled, so asking a fresh Team/Solo user for
+  consent to it only promised egress that no longer exists. The
+  `tokensafe booster` toggle and `TOKENSAFE_CLOUD_DISTILL` stay for anyone
+  running the distiller deliberately.
+- **Cloud prompt distillation is retired.** The managed Gemini distiller cost more
+  than the ~75 tokens/prompt it saved, so it is gone from the product: the
+  client keeps only the local regex compiler (and BYOK providers behind
+  `TOKENSAFE_SELF_HOSTED=1`), `tokensafe booster`, the `prompt_booster` consent
+  and the panel toggle are removed, and `distill_history` falls back to the
+  mechanical fold. The API keeps `/api/distill` only for the review critic
+  (`mode=review`); prompt-mode calls get a 410, and the remote MCP server no
+  longer advertises `distill_prompt`. The L3 team cache now has its own
+  explicit `team_cache` consent instead of riding on the removed booster flag.
 
 ## 5.10.1
 

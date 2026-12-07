@@ -23,33 +23,33 @@ class ConsentTest(unittest.TestCase):
         )
         env.start()
         self.addCleanup(env.stop)
-        os.environ.pop("TOKENSAFE_PROMPT_BOOSTER", None)
+        os.environ.pop("TOKENSAFE_TEAM_CACHE", None)
 
-    def test_prompt_booster_is_off_by_default(self):
-        self.assertFalse(Consent.prompt_booster_enabled())
+    def test_team_cache_is_off_by_default(self):
+        self.assertFalse(Consent.team_cache_enabled())
         status = {row["feature"]: row for row in Consent.status()}
-        self.assertFalse(status["prompt_booster"]["granted"])
-        self.assertEqual(status["prompt_booster"]["source"], "default")
+        self.assertFalse(status["team_cache"]["granted"])
+        self.assertEqual(status["team_cache"]["source"], "default")
 
     def test_grant_and_revoke_round_trip(self):
-        Consent.grant("prompt_booster")
-        self.assertTrue(Consent.prompt_booster_enabled())
+        Consent.grant("team_cache")
+        self.assertTrue(Consent.team_cache_enabled())
         path = consent_mod.consent_path()
         self.assertTrue(os.path.isfile(path))
         with open(path, encoding="utf-8") as handle:
             data = json.load(handle)
-        self.assertIn("prompt_booster", data["granted"])
+        self.assertIn("team_cache", data["granted"])
 
-        Consent.revoke("prompt_booster")
-        self.assertFalse(Consent.prompt_booster_enabled())
+        Consent.revoke("team_cache")
+        self.assertFalse(Consent.team_cache_enabled())
 
     def test_env_override_wins_over_the_file(self):
-        Consent.grant("prompt_booster")
-        with mock.patch.dict(os.environ, {"TOKENSAFE_PROMPT_BOOSTER": "0"}, clear=False):
-            self.assertFalse(Consent.prompt_booster_enabled())
-        Consent.revoke("prompt_booster")
-        with mock.patch.dict(os.environ, {"TOKENSAFE_PROMPT_BOOSTER": "1"}, clear=False):
-            self.assertTrue(Consent.prompt_booster_enabled())
+        Consent.grant("team_cache")
+        with mock.patch.dict(os.environ, {"TOKENSAFE_TEAM_CACHE": "0"}, clear=False):
+            self.assertFalse(Consent.team_cache_enabled())
+        Consent.revoke("team_cache")
+        with mock.patch.dict(os.environ, {"TOKENSAFE_TEAM_CACHE": "1"}, clear=False):
+            self.assertTrue(Consent.team_cache_enabled())
 
     def test_unknown_feature_is_refused(self):
         with self.assertRaises(ValueError):
@@ -64,7 +64,7 @@ class ConsentTest(unittest.TestCase):
         self.assertIsNone(result)
 
     def test_distiller_uses_l3_when_consented(self):
-        Consent.grant("prompt_booster")
+        Consent.grant("team_cache")
         with mock.patch.dict(os.environ, {"TOKENSAFE_L3_MIN_PROMPT_CHARS": "0"}), mock.patch(
             "tokensafe.team_cache.TeamCache.get_many",
             return_value={("PROMPT", "a very long prompt text for the cache"): "distilled!"},
@@ -75,7 +75,7 @@ class ConsentTest(unittest.TestCase):
     def test_cli_status_and_grant(self):
         repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         env = dict(os.environ, TOKENSAFE_HOME=self.home)
-        env.pop("TOKENSAFE_PROMPT_BOOSTER", None)
+        env.pop("TOKENSAFE_TEAM_CACHE", None)
         status = subprocess.run(
             [sys.executable, "-m", "tokensafe.cli", "consent", "status"],
             cwd=repo_root, capture_output=True, text=True, timeout=120, env=env,
@@ -84,11 +84,11 @@ class ConsentTest(unittest.TestCase):
         self.assertIn("not granted", status.stdout)
 
         grant = subprocess.run(
-            [sys.executable, "-m", "tokensafe.cli", "consent", "grant", "prompt-booster"],
+            [sys.executable, "-m", "tokensafe.cli", "consent", "grant", "team-cache"],
             cwd=repo_root, capture_output=True, text=True, timeout=120, env=env,
         )
         self.assertEqual(grant.returncode, 0, grant.stderr)
-        self.assertTrue(Consent.prompt_booster_enabled())
+        self.assertTrue(Consent.team_cache_enabled())
 
 
 if __name__ == "__main__":

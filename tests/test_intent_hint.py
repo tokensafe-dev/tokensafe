@@ -12,7 +12,6 @@ class IntentHintTestCase(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self._old_data_dir = os.environ.get("TOKENSAFE_DATA_DIR")
         os.environ["TOKENSAFE_DATA_DIR"] = self._tmp.name
-        os.environ.pop("TOKENSAFE_CLOUD_DISTILL", None)
         from tokensafe.distiller_cache import DistillationCache
         DistillationCache.clear()
         DistillationCache._local_learn_counts.clear()

@@ -304,26 +304,6 @@ def _compact_generic_result(text: str) -> Optional[str]:
     return folded if folded != text else None
 
 
-def _maybe_distill_history(text: str) -> Optional[str]:
-    """Optional managed-cloud summarization (D): paid license + explicit opt-in
-    only; degrades silently to the mechanical fold on any failure."""
-    if not _env_flag("TOKENSAFE_HISTORY_DISTILL", "0"):
-        return None
-    try:
-        from tokensafe.distiller import UniversalDistiller
-        tier, _lic = None, None
-        try:
-            from tokensafe.license_manager import LicenseManager
-            tier, _lic = LicenseManager.get_active_license()
-        except Exception:
-            return None
-        if tier == "free":
-            return None
-        return UniversalDistiller.distill_history(text)
-    except Exception:
-        return None
-
-
 def _compact_result(tool_name: str, tool_args: Dict[str, Any], text: str) -> Optional[str]:
     """Returns the compact replacement content, or None when nothing shorter
     was produced (caller then leaves the result untouched)."""
@@ -334,10 +314,7 @@ def _compact_result(tool_name: str, tool_args: Dict[str, Any], text: str) -> Opt
     if tool_name in _READ_TOOLS:
         path = _arg_value(tool_args, _PATH_KEYS)
         return _compact_read_result(text, path)
-    # Mixed/prose results: managed distillation when enabled, else head/tail.
-    distilled = _maybe_distill_history(text)
-    if distilled:
-        return distilled
+    # Mixed/prose results: head/tail fold (cloud distillation was retired).
     return _compact_generic_result(text)
 
 
