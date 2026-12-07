@@ -169,7 +169,17 @@ class VersionChecker:
             tmp = f"{cache_path}.tmp.{os.getpid()}.{threading.get_ident()}"
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(result, f, indent=2)
-            os.replace(tmp, cache_path)
+            # Windows refuses os.replace while another hook has the cache open
+            # for reading; retry briefly instead of dropping the write (a lost
+            # marker meant the next hook asked about the same update again).
+            for attempt in range(4):
+                try:
+                    os.replace(tmp, cache_path)
+                    break
+                except PermissionError:
+                    if attempt == 3:
+                        raise
+                    time.sleep(0.05 * (attempt + 1))
             return result
         except Exception:
             return None
@@ -570,7 +580,7 @@ class VersionChecker:
         if str(info.get("state") or "") in ("offline", "error"):
             return False
         update_available = info.get("update_available", False)
-        latest = info.get("latest_version", current_version)
+        latest = cls.safe_version(info.get("latest_version", current_version), current_version)
         cmd = cls.safe_update_command(info.get("update_command"))
 
         # Sanity check: never notify if latest is not strictly newer (prevents downgrades)
@@ -585,7 +595,9 @@ class VersionChecker:
         dd = cls._effective_data_dir()
         os.makedirs(dd, exist_ok=True)
         claim_path = os.path.join(dd, ".update_dialog.claim")
+        sentinel_path = os.path.join(dd, f".update_notify-{latest}")
         now = int(time.time())
+        sentinel_created = False
         try:
             if os.path.exists(claim_path):
                 if (now - os.path.getmtime(claim_path)) < 60:
@@ -600,6 +612,29 @@ class VersionChecker:
             pass
 
         try:
+            # Per-version sentinel, independent of version_cache.json: O_EXCL
+            # cannot race, while the cache marker is lost when a concurrent
+            # reader makes the cache's os.replace fail on Windows. A lost
+            # marker is exactly what showed the same update twice.
+            if not force:
+                try:
+                    fd = os.open(sentinel_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                except FileExistsError:
+                    try:
+                        age = now - os.path.getmtime(sentinel_path)
+                    except OSError:
+                        age = CACHE_TTL
+                    if age < CACHE_TTL:
+                        return False
+                    try:
+                        os.remove(sentinel_path)
+                        fd = os.open(sentinel_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                    except OSError:
+                        return False
+                os.write(fd, str(now).encode("utf-8"))
+                os.close(fd)
+                sentinel_created = True
+
             # Re-read cache inside the lock/claim so stale or concurrent updates are visible
             cached = cls.load_cache() or dict(info)
             last_notified_ver = cached.get("last_os_notify_version", "")
@@ -623,6 +658,11 @@ class VersionChecker:
                 # Nothing appeared (no display, no osascript): do not burn the
                 # 24h snooze on a prompt the user never saw.
                 cls._restore_notify_marker(last_notified_ver, last_notified_at)
+                if sentinel_created:
+                    try:
+                        os.remove(sentinel_path)
+                    except OSError:
+                        pass
             return dispatched
         finally:
             try:
@@ -663,6 +703,15 @@ class VersionChecker:
             # If update is available but user was already notified within 24h, skip
             if update_available and last_notified_ver == latest and (now - last_notified_at < CACHE_TTL):
                 return
+            sentinel = os.path.join(
+                cls._effective_data_dir(),
+                f".update_notify-{cls.safe_version(latest, current_version)}",
+            )
+            try:
+                if os.path.isfile(sentinel) and (now - os.path.getmtime(sentinel)) < CACHE_TTL:
+                    return
+            except OSError:
+                pass
 
         try:
             flags = 0
