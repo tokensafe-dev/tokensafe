@@ -1412,6 +1412,59 @@ class TestDialogClaim(unittest.TestCase):
         self.assertTrue(shown)
         fake_dialog.assert_called_once()
 
+    def test_per_version_sentinel_blocks_without_cache_marker(self):
+        from unittest.mock import patch
+        from tokensafe.version_checker import VersionChecker
+        data_dir = VersionChecker._effective_data_dir()
+        os.makedirs(data_dir, exist_ok=True)
+        sentinel = os.path.join(data_dir, ".update_notify-9.9.13")
+        with open(sentinel, "w") as f:
+            f.write("1")
+        self.addCleanup(lambda: os.path.exists(sentinel) and os.remove(sentinel))
+        with patch.object(VersionChecker, "check_version",
+                          return_value={"update_available": True, "latest_version": "9.9.13",
+                                        "update_command": "tokensafe update"}), \
+             patch.object(VersionChecker, "_claim_notify_marker"), \
+             patch.object(VersionChecker, "show_os_dialog") as fake_dialog:
+            shown = VersionChecker.notify_os_update()
+        self.assertFalse(shown)
+        fake_dialog.assert_not_called()
+
+    def test_stale_sentinel_allows_dialog(self):
+        import time as _time
+        from unittest.mock import patch
+        from tokensafe.version_checker import VersionChecker
+        data_dir = VersionChecker._effective_data_dir()
+        os.makedirs(data_dir, exist_ok=True)
+        sentinel = os.path.join(data_dir, ".update_notify-9.9.14")
+        with open(sentinel, "w") as f:
+            f.write("1")
+        stale = _time.time() - 90000
+        os.utime(sentinel, (stale, stale))
+        self.addCleanup(lambda: os.path.exists(sentinel) and os.remove(sentinel))
+        with patch.object(VersionChecker, "check_version",
+                          return_value={"update_available": True, "latest_version": "9.9.14",
+                                        "update_command": "tokensafe update"}), \
+             patch.object(VersionChecker, "show_os_dialog", return_value=True) as fake_dialog:
+            shown = VersionChecker.notify_os_update()
+        self.assertTrue(shown)
+        fake_dialog.assert_called_once()
+
+    def test_sentinel_removed_when_dialog_never_appeared(self):
+        from unittest.mock import patch
+        from tokensafe.version_checker import VersionChecker
+        data_dir = VersionChecker._effective_data_dir()
+        os.makedirs(data_dir, exist_ok=True)
+        sentinel = os.path.join(data_dir, ".update_notify-9.9.15")
+        self.addCleanup(lambda: os.path.exists(sentinel) and os.remove(sentinel))
+        with patch.object(VersionChecker, "check_version",
+                          return_value={"update_available": True, "latest_version": "9.9.15",
+                                        "update_command": "tokensafe update"}), \
+             patch.object(VersionChecker, "show_os_dialog", return_value=False):
+            shown = VersionChecker.notify_os_update()
+        self.assertFalse(shown)
+        self.assertFalse(os.path.exists(sentinel))
+
 
 class TestByAgentBreakdown(unittest.TestCase):
     """Honest Cumulative Total: per-agent aggregation with measured/estimated split."""

@@ -62,6 +62,15 @@
   already deleted it; `disabledMcpServers` remains the explicit opt-out.
   macOS/Linux still migrate to the plugin-declared server. The uninstaller
   also removes the bootstrap-generated `tokensafe.py` / `agy-tokens.py`.
+- **The update prompt shows once, not twice.** The 24 h "already asked" marker
+  lived only in `version_cache.json`, which is rewritten with `os.replace`;
+  on Windows a concurrent hook holding the file open makes that replace fail
+  and `_mutate_cache` swallowed it, so the marker was lost and the next host
+  showed the same dialog again. The dialog claim now also creates a
+  per-version sentinel with `O_CREAT | O_EXCL` (immune to cache rewrites and
+  to a marker write that races another host), the cache write retries a
+  Windows `PermissionError` on the replace, and a prompt that never appeared
+  removes its sentinel so the 24 h snooze is not burned.
 
 ## 5.10.1
 
