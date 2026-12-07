@@ -112,19 +112,34 @@ def main():
                 response = {"decision": "continue", "reason": BUDGET_NUDGE_REASON}
 
         if response.get("decision") != "continue":
-            turn_events = tracker.get_last_events(conversation_id, ("TURN_START", "TURN_END"))
-            last_start = turn_events.get("TURN_START")
-            last_end = turn_events.get("TURN_END")
-            if last_start and not (
-                last_end and int(last_end.get("id", 0) or 0) > int(last_start.get("id", 0) or 0)
-            ):
-                from tokensafe.adapter_core import record_turn_end
-                record_turn_end(
-                    tracker,
-                    conversation_id,
-                    agent="antigravity",
-                    terminationReason=termination_reason or None,
-                )
+            # Close the turn only on a final stop. Antigravity also stops while
+            # it waits for a background task and on the budget nudge; a
+            # TURN_END there split one user turn into several footer windows
+            # (the footer then said "no TokenSafe calls this turn").
+            final_stop = fully_idle or bool(
+                termination_reason
+                and termination_reason not in ("NO_TOOL_CALL", "MAX_TOKEN_BUDGET_EXCEEDED")
+            )
+            if final_stop:
+                turn_events = tracker.get_last_events(conversation_id, ("TURN_START", "TURN_END"))
+                last_start = turn_events.get("TURN_START")
+                last_end = turn_events.get("TURN_END")
+                if last_start and not (
+                    last_end and int(last_end.get("id", 0) or 0) > int(last_start.get("id", 0) or 0)
+                ):
+                    from tokensafe.adapter_core import record_turn_end
+                    record_turn_end(
+                        tracker,
+                        conversation_id,
+                        agent="antigravity",
+                        terminationReason=termination_reason or None,
+                        fullyIdle=fully_idle,
+                    )
+                    try:
+                        from tokensafe.host_session import clear_conversation
+                        clear_conversation(conversation_id)
+                    except Exception:
+                        pass
     except Exception:
         response = {}
 

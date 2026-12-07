@@ -127,13 +127,16 @@ class TestTurnRootFallback(_EnvTest):
         tr.record_event("convA", "TURN_START", 0, 0, {"root": root_a})
         tr.record_event("convA", "PROMPT", 100, 40, measurement="measured")
         with patch("tokensafe.mcp_server._workspace_root", return_value=self._repo("server")):
-            res = mcp_server._dispatch_tool_call(
+            res = mcp_server.handle_tool_call(
                 "session_context", {"action": "turn", "root": root_b}
             )
         payload = json.loads(res["content"][0]["text"])
         self.assertEqual(os.path.realpath(payload["root"]), os.path.realpath(root_b))
-        self.assertTrue(payload["root_fallback"])
-        self.assertEqual(payload["saved_tokens"], 0)
+        # An explicit root alone must not borrow another conversation's turn.
+        self.assertFalse(payload["root_fallback"])
+        self.assertFalse(payload["boundary_known"])
+        self.assertTrue(payload["mcp_shared"])
+        self.assertIn("turn boundary unknown", payload["footer"])
 
 
 class TestScopedSearchWrongRootRescue(_EnvTest):

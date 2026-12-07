@@ -1478,9 +1478,11 @@ def record_turn_start(tracker, session_id: str, root: str = "", agent: str = "",
 def record_turn_end(tracker, session_id: str, agent: str = "", **details) -> None:
     """Write the zero-value TURN_END marker when an execution loop finishes.
 
-    Hooks like Antigravity PreInvocation fire on every LLM step inside one user
-    turn rather than once per prompt; pairing TURN_END with TURN_START lets the
-    next user prompt open a fresh turn even if the prompt text repeats.
+    Antigravity PreInvocation fires on every LLM step inside one user turn, and
+    the host also stops the loop for background tasks and budget nudges. Only a
+    final Stop (fullyIdle=True) should pair with TURN_START; otherwise the next
+    step is a continuation of the same turn. A changed prompt opens a new turn
+    with or without TURN_END.
     """
     if tracker is None:
         return

@@ -220,6 +220,11 @@ def handle(event: str, payload: dict, agent: str = AGENT) -> dict:
             record_turn_start(tracker, session_id, root=str(payload.get("cwd") or os.getcwd()), agent=agent)
         except Exception:
             pass
+        try:
+            from tokensafe.host_session import record_prompt
+            record_prompt(session_id, str(payload.get("cwd") or os.getcwd()), agent)
+        except Exception:
+            pass
 
         if quota.get("is_quota_exceeded"):
             try:
@@ -359,6 +364,17 @@ def handle(event: str, payload: dict, agent: str = AGENT) -> dict:
         return {}
 
     if event == "PreToolUse":
+        try:
+            from tokensafe.host_session import record_tool_call
+            record_tool_call(
+                session_id,
+                str(payload.get("cwd") or os.getcwd()),
+                agent,
+                str(payload.get("tool_name") or ""),
+                payload.get("tool_input") or {},
+            )
+        except Exception:
+            pass
         from tokensafe.adapter_core import evaluate_cc_pre_tool_use
         return evaluate_cc_pre_tool_use(payload, agent=agent)
 
@@ -436,6 +452,11 @@ def handle(event: str, payload: dict, agent: str = AGENT) -> dict:
         return {}
 
     if event == "Stop":
+        try:
+            from tokensafe.host_session import clear_conversation
+            clear_conversation(session_id)
+        except Exception:
+            pass
         # Fold-at-rest (opt-in TOKENSAFE_FOLD_AT_REST=1): when the session goes
         # idle, prune superseded intermediate read results from the transcript
         # IN PLACE (structure/UUID-preserving tombstones + one-file backup), so

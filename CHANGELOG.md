@@ -4,6 +4,27 @@
 
 ### Fixed
 
+- **The turn footer counts the whole user turn again.** Antigravity stops the
+  loop while it waits for a background task and on the budget nudge; those
+  Stops wrote `TURN_END`, and the next step opened a new `TURN_START` even
+  with the same prompt. The footer then said "no TokenSafe calls this turn"
+  for a turn with dozens of calls. `TURN_END` is now written only for a final
+  Stop (`fullyIdle`), and a repeated prompt after an intermediate Stop keeps
+  the same turn. A history fold no longer resets the turn on its own.
+- **The footer is bound to the host conversation, not the repo root.** The
+  MCP server never receives `conversationId`; PreToolUse now leaves a
+  short-lived tool+args marker that the server reads for each call. `Session`
+  sums that conversation's hook and MCP events, so `+30,506 | Session 0` and
+  the second-window `+0 / 2 steps` disappear. When no marker exists, the
+  footer says `turn boundary unknown` instead of borrowing another window's
+  numbers. `events` gains a nullable `conversation_id` (schema v8); the
+  `mcp:<client>` session key is unchanged for pointer caches and telemetry.
+- **`session_context(action='budget')` cannot measure another session.** A
+  non-ZCode host used to fall back to the newest `~/.zcode` rollout and
+  reported 398,139 tokens (199%) for a 138,660-token prompt. The ZCode scan
+  now runs only for a ZCode host (or an explicit transcript), refuses a named
+  session that owns no rollout, and the Antigravity budget reads its own
+  transcript from `session_paths.json`.
 - **The .exe install ships the Tree-sitter grammars.** `bootstrap.ps1` only
   installed `cryptography`, so a fresh .exe install reported `AST: 0/13` and
   silently fell back to stdlib slicing; the npm launcher already installed the

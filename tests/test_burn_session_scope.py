@@ -126,5 +126,78 @@ class BurnSessionScopeTests(unittest.TestCase):
         self.assertNotIn("321,817", ctx)
 
 
+def _write_zcode_rollout(path: str, input_tokens: int = 398139) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        for i in range(3):
+            f.write(json.dumps({
+                "startedAt": f"2026-12-07T13:50:2{i}.000Z",
+                "model": {"modelId": "deepseek-flash"},
+                "response": {"usage": {
+                    "inputTokens": input_tokens,
+                    "cacheReadTokens": 0,
+                    "outputTokens": 100,
+                }},
+            }) + "\n")
+
+
+class ZcodeForeignSessionTests(unittest.TestCase):
+    def setUp(self):
+        self.home = tempfile.mkdtemp(prefix="ts_zcode_home_")
+        self.data = tempfile.mkdtemp(prefix="ts_zcode_data_")
+        self.db = os.path.join(self.data, "metrics.db")
+        self.rollout = os.path.join(
+            self.home, ".zcode", "cli", "rollout", "model-io-other.jsonl"
+        )
+        _write_zcode_rollout(self.rollout)
+        self._env = patch.dict(os.environ, {
+            "HOME": self.home,
+            "TOKENSAFE_DATA_DIR": self.data,
+            "TOKENSAFE_DB_PATH": self.db,
+            "TOKENSAFE_TELEMETRY_DISABLED": "1",
+        })
+        self._env.start()
+
+    def tearDown(self):
+        self._env.stop()
+        shutil.rmtree(self.home, ignore_errors=True)
+        shutil.rmtree(self.data, ignore_errors=True)
+
+    def test_named_non_zcode_session_refuses_foreign_rollout(self):
+        self.assertIsNone(collect_live_burn_snapshot(
+            agent="auto", session_id="mcp:antigravity-client", home_dir=self.home
+        ))
+        self.assertIsNone(collect_live_burn_snapshot(
+            agent="antigravity", session_id="mcp:antigravity-client", home_dir=self.home
+        ))
+
+    def test_anonymous_auto_rollout_is_guessed(self):
+        snap = collect_live_burn_snapshot(agent="auto", home_dir=self.home)
+        self.assertTrue(snap["guessed_transcript"])
+
+    def test_zcode_host_trusts_its_rollout(self):
+        snap = collect_live_burn_snapshot(
+            agent="zcode", session_id="mcp:zcode", home_dir=self.home
+        )
+        self.assertFalse(snap["guessed_transcript"])
+        self.assertEqual(snap["last_input_tokens"], 398139)
+
+    def test_budget_unknown_for_foreign_rollout_and_measured_for_zcode(self):
+        from tokensafe.governor import ContextBudget
+        from tokensafe.metrics import MetricsTracker
+        tracker = MetricsTracker(db_path=self.db)
+        foreign = ContextBudget.estimate(
+            tracker, session_id="mcp:antigravity-client",
+            discover_transcript=True, agent="antigravity",
+        )
+        self.assertEqual(foreign["measurement"], "unknown")
+        own = ContextBudget.estimate(
+            tracker, session_id="mcp:zcode", discover_transcript=True,
+            agent="zcode", window_tokens=1000000,
+        )
+        self.assertEqual(own["measurement"], "measured")
+        self.assertEqual(own["used_tokens"], 398139)
+
+
 if __name__ == "__main__":
     unittest.main()

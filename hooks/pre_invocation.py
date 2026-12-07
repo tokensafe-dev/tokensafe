@@ -61,30 +61,54 @@ def _prompt_digest(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()[:16] if text else ""
 
 
+def _turn_end_is_final(last_end: dict) -> bool:
+    """True only for a real end-of-turn Stop.
+
+    Antigravity also stops the loop while it waits for a background task and
+    when the token budget is exhausted; those Stops are continuations, not a
+    new user turn. The host's fullyIdle flag is the reliable signal; legacy
+    rows without it are final unless their reason is a known continuation.
+    """
+    details = (last_end or {}).get("details") or {}
+    if details.get("fullyIdle") is True:
+        return True
+    reason = str(details.get("terminationReason") or "")
+    return bool(reason) and reason not in ("NO_TOOL_CALL", "MAX_TOKEN_BUDGET_EXCEEDED")
+
+
 def _should_record_turn_start(recent_events: dict, prompt_hash: str, invocation_num: int) -> bool:
     """True only when this PreInvocation opens a new user turn.
 
     Antigravity invokes PreInvocation before every LLM call inside a tool loop
-    (invocationNum 1, 1, 2, 3, ...), not once per user prompt. Resetting
-    TURN_START on continuation steps discards earlier tool calls and savings
-    from the same user turn.
+    (invocationNum is 1 on every step in practice, so it cannot separate a
+    continuation from a new prompt). A mid-turn Stop (background task, budget
+    nudge) used to reset TURN_START and made the footer report "no TokenSafe
+    calls" for a turn with dozens of calls; a history fold did the same. Only
+    a changed prompt or a final Stop opens a new turn when the prompt repeats.
     """
     last_start = recent_events.get("TURN_START")
     if not last_start:
         return True
-    last_end = recent_events.get("TURN_END")
-    if last_end and int(last_end.get("id", 0) or 0) > int(last_start.get("id", 0) or 0):
-        return True
     prev_hash = str((last_start.get("details") or {}).get("prompt_hash") or "")
+    same_prompt = bool(prompt_hash) and prompt_hash == prev_hash
+    last_end = recent_events.get("TURN_END")
+    end_is_newer = bool(
+        last_end and int(last_end.get("id", 0) or 0) > int(last_start.get("id", 0) or 0)
+    )
     if prompt_hash and prev_hash != prompt_hash:
         if prev_hash or invocation_num <= 1:
             return True
+    if end_is_newer:
+        # A changed/unknown prompt starts a turn; a repeated prompt only after
+        # a final Stop. A background-task or budget Stop keeps the same turn.
+        return (not same_prompt) or _turn_end_is_final(last_end)
     last_fold = recent_events.get("HISTORY_FOLD")
     if (
         invocation_num <= 1
         and last_fold
         and int(last_fold.get("id", 0) or 0) > int(last_start.get("id", 0) or 0)
         and int((last_fold.get("details") or {}).get("turns", 0) or 0) > 1
+        and not same_prompt
     ):
         return True
     return False
@@ -128,6 +152,14 @@ def _handle(payload: dict) -> dict:
     inject_steps = []
     workspace_paths = payload.get("workspacePaths") if isinstance(payload.get("workspacePaths"), list) else []
     hook_cwd = str(payload.get("cwd") or (workspace_paths[0] if workspace_paths else "") or os.getcwd())
+
+    # Cross-process hint the MCP server reads when no per-call PreToolUse
+    # marker exists (single live conversation for this workspace only).
+    try:
+        from tokensafe.host_session import record_prompt
+        record_prompt(conversation_id, hook_cwd, "antigravity")
+    except Exception:
+        pass
 
     # Turn boundary for the proof-of-savings footer: recorded only when a new
     # user turn begins, never on intermediate tool-loop invocations.

@@ -11,6 +11,7 @@ import time
 import json
 import re
 import hashlib
+import contextvars
 import threading
 import traceback
 import fnmatch
@@ -71,6 +72,12 @@ SERVER_INFO = {
 # lets every session-scoped metric name the REAL agent instead of a shared
 # anonymous bucket (see METRICS.md by_agent).
 _MCP_CLIENT_NAME = ""
+# The host conversation bound to the current MCP tool call. The stdio server
+# never receives conversationId from the host; PreToolUse writes a marker
+# (tokensafe.host_session) and this is the resolved value for this call.
+_HOST_CONVERSATION: "contextvars.ContextVar[Tuple[str, bool]]" = contextvars.ContextVar(
+    "tokensafe_host_conversation", default=("", False)
+)
 _TOOLS_LISTED = False
 _EPOCH_GEN = 0
 _IN_PROCESS_DELIVERED: "OrderedDict[Tuple[str, str, str], Tuple[str, int]]" = OrderedDict()
@@ -291,6 +298,20 @@ def _set_mcp_client(name: str):
     global _MCP_CLIENT_NAME
     clean = re.sub(r"[^a-z0-9_-]", "", str(name or "").lower())[:30]
     _MCP_CLIENT_NAME = clean
+
+
+def _host_agent_hint() -> str:
+    """Best-effort host name from the MCP clientInfo name.
+
+    Only used to decide whether the budget may scan the ZCode rollout folder;
+    a wrong guess can only make the measurement unknown, never foreign.
+    """
+    name = (_MCP_CLIENT_NAME or "").lower()
+    for agent in ("antigravity", "zcode", "claude", "cursor", "windsurf",
+                  "cline", "kimi", "copilot", "codex", "zed"):
+        if agent in name:
+            return "claude" if agent == "claude" else agent
+    return ""
 
 
 def _mcp_session_id() -> str:
@@ -1957,6 +1978,13 @@ class _SafeTrackerProxy:
 
     def record_event(self, *args, **kwargs):
         try:
+            if not kwargs.get("conversation_id"):
+                _conv = _HOST_CONVERSATION.get()[0]
+                if _conv:
+                    kwargs["conversation_id"] = _conv
+        except Exception:
+            pass
+        try:
             return self._inner.record_event(*args, **kwargs)
         except Exception:
             return 0
@@ -3322,6 +3350,22 @@ def _render_image_peek(path: str, args: dict, tracker=None) -> dict:
 def handle_tool_call(name: str, args: dict) -> dict:
     if args is None or not isinstance(args, dict):
         args = {}
+    # Bind this call to a host conversation when PreToolUse left a marker for
+    # exactly this tool + args. Unbound calls stay empty (the footer says
+    # "turn boundary unknown") instead of borrowing another window's data.
+    try:
+        from tokensafe.host_session import resolve_conversation as _resolve_host_conversation
+        _bound_conv, _bound_exact = _resolve_host_conversation(
+            name,
+            args,
+            workspace=str(
+                args.get("root") or args.get("cwd") or args.get("workspace_dir")
+                or args.get("project_path") or ""
+            ) or (_workspace_root() or ""),
+        )
+    except Exception:
+        _bound_conv, _bound_exact = "", False
+    _HOST_CONVERSATION.set((_bound_conv, _bound_exact))
     try:
         result = _dispatch_tool_call(name, args)
         if name == "smart_read_file" and isinstance(result, dict) and not result.get("isError"):
@@ -4615,15 +4659,32 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
         window_tokens = args.get("window_tokens")
         session_id = str(args.get("session_id") or _mcp_session_id())
         transcript_path = str(args.get("transcript_path") or "")
+        host_agent = _host_agent_hint()
+        conversation_id = _HOST_CONVERSATION.get()[0]
+        if not transcript_path and conversation_id:
+            try:
+                from tokensafe.transcript_recall import lookup_session
+                info = lookup_session(conversation_id) or {}
+                transcript_path = str(info.get("path") or "")
+            except Exception:
+                transcript_path = ""
         try:
             if window_tokens is not None:
                 window_tokens = int(window_tokens)
         except (TypeError, ValueError):
             window_tokens = None
+        # Only the ZCode host may auto-discover a rollout. Every other host
+        # gets a measurement only from its own conversation transcript.
+        discover = bool(host_agent == "zcode" and not transcript_path)
         budget = ContextBudget.estimate(
             tracker, session_id=session_id, model=model, window_tokens=window_tokens,
-            transcript_path=transcript_path, discover_transcript=True
+            transcript_path=transcript_path, discover_transcript=discover,
+            agent=host_agent or "auto",
         )
+        if budget.get("measurement") == "measured":
+            budget["breakdown_note"] = (
+                "breakdown is instrumented event mass, not the measured prompt size"
+            )
         quality = _quality_score_for_budget(budget)
         budget["quality_score"] = quality or {
             "status": "warming",
@@ -4984,7 +5045,10 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
         # get_turn_summary falls back to the newest recent TURN_START and labels it.
         explicit_root = str(args.get("root") or args.get("project_path") or "").strip()
         turn_root = explicit_root or _workspace_root()
-        turn = tracker.get_turn_summary(root=turn_root, session_id=_mcp_session_id())
+        turn_conv = _HOST_CONVERSATION.get()[0]
+        turn = tracker.get_turn_summary(
+            root=turn_root, session_id=_mcp_session_id(), conversation_id=turn_conv
+        )
         return {"content": [{"type": "text", "text": json.dumps(turn, indent=2, ensure_ascii=False)}]}
 
     elif name == "get_import_neighborhood":
