@@ -185,7 +185,8 @@ def _parse_iso(ts: Optional[str]) -> Optional[float]:
         return None
 
 
-def _scan_zcode_tail(home: str, session_id: str = "", explicit_path: str = "") -> Optional[Dict[str, Any]]:
+def _scan_zcode_tail(home: str, session_id: str = "", explicit_path: str = "",
+                     require_match: bool = False, mark_guessed: bool = False) -> Optional[Dict[str, Any]]:
     rollout_dir = os.path.join(home, ".zcode", "cli", "rollout")
     if explicit_path and os.path.isfile(explicit_path) and "model-io-" in os.path.basename(explicit_path):
         candidates = [explicit_path]
@@ -200,6 +201,7 @@ def _scan_zcode_tail(home: str, session_id: str = "", explicit_path: str = "") -
     active_parallel = 0
     best_path = None
     best_mtime = 0.0
+    matched = bool(explicit_path and os.path.isfile(explicit_path) and "model-io-" in os.path.basename(explicit_path))
     for fp in candidates:
         try:
             mt = os.path.getmtime(fp)
@@ -208,6 +210,7 @@ def _scan_zcode_tail(home: str, session_id: str = "", explicit_path: str = "") -
             if session_id and session_id in os.path.basename(fp):
                 best_path = fp
                 best_mtime = mt
+                matched = True
             elif not (session_id and best_path and session_id in os.path.basename(best_path)) and mt > best_mtime:
                 best_mtime = mt
                 best_path = fp
@@ -215,6 +218,10 @@ def _scan_zcode_tail(home: str, session_id: str = "", explicit_path: str = "") -
             continue
 
     if not best_path or (now - best_mtime > 3600 and not explicit_path):
+        return None
+    # A named host session that does not own any rollout must not measure the
+    # newest file from another process/window (the Antigravity 398k case).
+    if require_match and session_id and not matched:
         return None
 
     lines = _read_tail_lines(best_path, max_bytes=131072)
@@ -305,6 +312,9 @@ def _scan_zcode_tail(home: str, session_id: str = "", explicit_path: str = "") -
         "active_parallel_sessions": active_parallel,
         "rate_limit_hits": rate_limit_hits,
         "max_gap_seconds": round(max_gap_s, 1),
+        # True when this is the newest file for an anonymous caller, not a
+        # file that provably belongs to the named session.
+        "guessed_transcript": bool(mark_guessed and not matched),
     }
 
 
@@ -375,6 +385,7 @@ def _scan_generic_transcript_tail(transcript_path: str, agent: str) -> Optional[
     turns = 0
     spills = 0
     total_chars = 0
+    last_in = last_cr = 0
     prev_ts: Optional[float] = None
     max_gap_s = 0.0
     for ln in lines:
@@ -390,6 +401,15 @@ def _scan_generic_transcript_tail(transcript_path: str, agent: str) -> Optional[
             prev_ts = ts
         if step.get("type") == "PLANNER_RESPONSE" or step.get("tool_calls") or step.get("role") == "assistant":
             turns += 1
+        # Antigravity/Claude transcripts carry the real usage block; use it
+        # instead of the character heuristic when present.
+        try:
+            raw_in = int(step.get("input_tokens") or step.get("inputTokens") or 0)
+            cr = int(step.get("cache_read_tokens") or step.get("cacheReadTokens") or 0)
+            if raw_in or cr:
+                last_in, last_cr = raw_in + cr, cr
+        except (TypeError, ValueError):
+            pass
         content = step.get("content") or ""
         if isinstance(content, str) and "The output was large and was saved to:" in content:
             spills += 1
@@ -398,8 +418,8 @@ def _scan_generic_transcript_tail(transcript_path: str, agent: str) -> Optional[
         "file_path": transcript_path,
         "model": "",
         "turns_sampled": turns,
-        "last_input_tokens": total_chars // 4,
-        "last_cache_read_tokens": 0,
+        "last_input_tokens": last_in or total_chars // 4,
+        "last_cache_read_tokens": last_cr,
         "last_output_tokens": 0,
         "cache_hit_pct": 100.0,
         "model_switches": 0,
@@ -449,7 +469,9 @@ def collect_live_burn_snapshot(
     ag = (agent or "auto").lower()
 
     if ag == "zcode" or (transcript_path and "model-io-" in os.path.basename(transcript_path)):
-        return _scan_zcode_tail(home, session_id=session_id, explicit_path=transcript_path)
+        # The ZCode host owns the rollout folder; the newest file is its own.
+        return _scan_zcode_tail(home, session_id=session_id, explicit_path=transcript_path,
+                                require_match=False, mark_guessed=False)
 
     if ag in ("claude_code", "claude", "kimi", "kimi_code"):
         if transcript_path and os.path.isfile(transcript_path):
@@ -479,7 +501,12 @@ def collect_live_burn_snapshot(
         return _scan_generic_transcript_tail(transcript_path, ag)
 
     if ag == "auto":
-        z = _scan_zcode_tail(home, session_id=session_id)
+        # A named host session (mcp:*, hook_* …) must never fall back to the
+        # newest rollout of another process; an anonymous caller gets it but
+        # the snapshot is labelled guessed and the governor ignores it.
+        named = bool(session_id) and _is_host_session_id(session_id)
+        z = _scan_zcode_tail(home, session_id=session_id,
+                             require_match=named, mark_guessed=not named)
         if z:
             return z
     return None

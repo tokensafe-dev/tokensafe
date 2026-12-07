@@ -212,10 +212,33 @@ class TestPreInvocationLeanTurn(unittest.TestCase):
                     ).fetchone()[0]
                 self.assertEqual(starts, 1)
 
-                # Stop hook closes the turn cleanly; an identical prompt next turn
+                # A mid-turn Stop (background task, budget nudge) must not close
+                # the turn: the same prompt continues and the footer keeps its
+                # earlier steps.
+                with patch("sys.stdin", io.StringIO(json.dumps({
+                    "conversationId": "multi_sess",
+                    "terminationReason": "NO_TOOL_CALL",
+                    "fullyIdle": False,
+                }))), patch("sys.stdout", new_callable=io.StringIO):
+                    stop_hook.main()
+                _invoke("fix the bug", 1)
+                with tracker._get_connection() as conn:
+                    starts = conn.execute(
+                        "SELECT COUNT(*) FROM events WHERE event_type = 'TURN_START'"
+                    ).fetchone()[0]
+                self.assertEqual(starts, 1)
+                turn_after_mid_stop = tracker.get_turn_summary(
+                    root=tmp, session_id="mcp:antigravity-client"
+                )
+                self.assertEqual(turn_after_mid_stop["saved_tokens"], 800)
+
+                # A final Stop closes the turn; an identical prompt next turn
                 # starts a fresh window.
-                with patch("sys.stdin", io.StringIO(json.dumps({"conversationId": "multi_sess", "terminationReason": "NO_TOOL_CALL"}))), \
-                     patch("sys.stdout", new_callable=io.StringIO):
+                with patch("sys.stdin", io.StringIO(json.dumps({
+                    "conversationId": "multi_sess",
+                    "terminationReason": "NO_TOOL_CALL",
+                    "fullyIdle": True,
+                }))), patch("sys.stdout", new_callable=io.StringIO):
                     stop_hook.main()
 
                 _invoke("fix the bug", 1)

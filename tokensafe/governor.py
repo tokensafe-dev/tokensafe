@@ -479,7 +479,8 @@ class ContextBudget:
                  model: str = "", window_tokens: Optional[int] = None,
                  history_tokens: int = 0, transcript_path: str = "",
                  prompt_tokens: Optional[int] = None,
-                 discover_transcript: bool = False) -> Dict[str, Any]:
+                 discover_transcript: bool = False,
+                 agent: str = "auto") -> Dict[str, Any]:
         """Estimate how full the context window is.
 
         The primary figure is the last request's prompt size (`prompt_tokens`,
@@ -528,10 +529,14 @@ class ContextBudget:
             try:
                 from tokensafe.burn_monitor import collect_live_burn_snapshot
                 snap = collect_live_burn_snapshot(
-                    agent="auto",
+                    agent=agent,
                     session_id=session_id or "",
                     transcript_path=transcript_path or "",
                 ) or {}
+                # A guessed newest transcript is not this session; it must not
+                # become a measured prompt size (the 321k handoff false alert).
+                if snap.get("guessed_transcript"):
+                    snap = {}
                 candidate = int(snap.get("last_input_tokens") or 0)
                 if candidate <= 0 and transcript_path:
                     try:

@@ -75,6 +75,17 @@ def _handle(payload: dict) -> dict:
     # route through the CC/ZCode PreToolUse evaluator so we return {} / hookSpecificOutput
     # instead of {"decision": "allow"} (which causes hook.run.failed in ZCode).
     if not isinstance(payload.get("toolCall"), dict) and payload.get("tool_name"):
+        try:
+            from tokensafe.host_session import record_tool_call
+            record_tool_call(
+                str(payload.get("session_id") or payload.get("conversationId") or ""),
+                str(payload.get("cwd") or ""),
+                str(payload.get("agent") or "zcode"),
+                str(payload.get("tool_name") or ""),
+                payload.get("tool_input") or {},
+            )
+        except Exception:
+            pass
         from tokensafe.adapter_core import evaluate_cc_pre_tool_use
         return evaluate_cc_pre_tool_use(payload, agent=str(payload.get("agent") or "zcode"))
 
@@ -94,6 +105,13 @@ def _handle(payload: dict) -> dict:
     workspace_paths = [str(w) for w in payload["workspacePaths"] if str(w).strip()] if isinstance(payload.get("workspacePaths"), list) else []
     explicit_cwd = str(payload.get("cwd") or "").strip()
     hook_cwd = explicit_cwd or (workspace_paths[0] if workspace_paths else "") or os.getcwd()
+    # The MCP server cannot see conversationId; this marker (tool + args) is
+    # what binds the tool's savings to this window's conversation.
+    try:
+        from tokensafe.host_session import record_tool_call
+        record_tool_call(conversation_id, hook_cwd, "antigravity", tool_name, args)
+    except Exception:
+        pass
     try:
         from tokensafe.paths import save_active_workspace
         if workspace_paths:

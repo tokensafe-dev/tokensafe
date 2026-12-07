@@ -66,7 +66,7 @@ ESTIMATED_EVENT_TYPES = frozenset({
 # PRAGMA user_version this module migrates to. v7 split the lifetime rollup
 # into measured / estimated columns; mass rolled up before v7 has no reliable
 # split and is reported as "legacy unclassified", never as measured.
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 # Lifetime rollup split columns (user_version 7). Pre-v7 rollup mass is
 # total_* minus these, i.e. legacy.
@@ -341,6 +341,27 @@ class MetricsTracker:
                 pass
 
     @staticmethod
+    def _ensure_event_conversation_column(cursor) -> None:
+        """Adds the user_version 8 conversation id used by the footer.
+
+        MCP events keep their `mcp:<client>` session key (pointer caches, loop
+        detection and telemetry depend on it); the conversation id is the
+        per-window attribution the footer sums. Nullable: hook events backfill
+        it from their session id, and legacy rows stay null.
+        """
+        try:
+            cursor.execute("ALTER TABLE events ADD COLUMN conversation_id TEXT;")
+        except sqlite3.OperationalError:
+            pass  # column already present
+        try:
+            cursor.execute(
+                "CREATE INDEX IF NOT EXISTS idx_events_conversation_id "
+                "ON events(conversation_id);"
+            )
+        except sqlite3.OperationalError:
+            pass
+
+    @staticmethod
     def _ensure_lifetime_split_columns(cursor) -> None:
         """Adds the user_version 7 measured/estimated rollup columns.
 
@@ -414,6 +435,9 @@ class MetricsTracker:
                         # New columns start at 0, so all pre-v7 rollup mass
                         # reads as legacy unclassified (total minus split).
                         self._ensure_lifetime_split_columns(cursor)
+                        # user_version 8: per-conversation attribution for the
+                        # turn footer (MCP events keep their mcp:* session key).
+                        self._ensure_event_conversation_column(cursor)
                         if user_ver < 7:
                             cursor.execute(_V7_RELABEL_SQL)
                         try:
@@ -449,9 +473,11 @@ class MetricsTracker:
                         reduction_pct REAL NOT NULL,
                         est_usd_saved REAL NOT NULL,
                         details TEXT,
-                        measurement TEXT NOT NULL DEFAULT 'measured'
+                        measurement TEXT NOT NULL DEFAULT 'measured',
+                        conversation_id TEXT
                     )
                 """)
+                self._ensure_event_conversation_column(cursor)
                 # Migration for databases created before the measurement column existed.
                 try:
                     cursor.execute(
@@ -686,7 +712,8 @@ class MetricsTracker:
         original_tokens: int,
         optimized_tokens: int,
         details: Optional[Dict[str, Any]] = None,
-        measurement: Optional[str] = None
+        measurement: Optional[str] = None,
+        conversation_id: str = ""
     ) -> Dict[str, Any]:
         """Records an optimization event and updates session totals.
 
@@ -701,6 +728,11 @@ class MetricsTracker:
         est_usd = round(saved_tokens * USD_PER_TOKEN, 6)
         now_iso = datetime.now().isoformat()
         details_json = json.dumps(details or {}, ensure_ascii=False)
+        # Hook events pass their conversation id (or it is their session id);
+        # MCP events pass the host marker id, while the mcp:* session key
+        # stays untouched for pointer caches, loops and telemetry.
+        if not conversation_id and session_id and not str(session_id).startswith("mcp"):
+            conversation_id = str(session_id)
 
         with self._get_connection() as conn:
             cursor = conn.cursor()
@@ -709,11 +741,11 @@ class MetricsTracker:
                 INSERT INTO events (
                     session_id, timestamp, event_type, original_tokens,
                     optimized_tokens, saved_tokens, reduction_pct, est_usd_saved, details,
-                    measurement
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    measurement, conversation_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (session_id, now_iso, event_type, original_tokens,
                   optimized_tokens, saved_tokens, round(reduction_pct, 2), est_usd, details_json,
-                  measurement_label))
+                  measurement_label, conversation_id or None))
 
             # 2. Upsert session
             cursor.execute("""
@@ -1607,8 +1639,8 @@ class MetricsTracker:
             pass
         return ""
 
-    def get_turn_summary(self, root: Optional[str] = None, session_id: str = "") -> Dict[str, Any]:
-        """Savings recorded since the last UserPromptSubmit marker.
+    def _get_turn_summary_legacy(self, root: Optional[str] = None, session_id: str = "") -> Dict[str, Any]:
+        """Root-based turn summary used by the CLI and callers without a host id.
 
         Only the prompt hook knows where a turn begins, so it writes a zero-value
         TURN_START event; every event after it belongs to that turn. MCP tool
@@ -1784,6 +1816,165 @@ class MetricsTracker:
             "root": wanted_root or None,
             "turn_root": anchor_root or None,
             "root_fallback": root_fallback,
+            "boundary_known": bool(anchor is not None),
+            "session_known": bool(anchor is not None and not root_fallback),
+            "conversation_id": None,
+            "mcp_shared": False,
+            "note": note,
+            "footer": footer,
+        }
+
+    def get_turn_summary(self, root: Optional[str] = None, session_id: str = "",
+                         conversation_id: Optional[str] = None) -> Dict[str, Any]:
+        """Turn + session savings for the host conversation the MCP server bound.
+
+        `conversation_id=None` keeps the legacy root-based path for CLI/tests.
+        A non-empty id anchors strictly on that conversation's TURN_START and
+        sums only events stamped with it (hook events and MCP events recorded by
+        this server). An empty string means the server could not bind the call
+        to a host conversation: the boundary is unknown, and no other window's
+        data is ever used."""
+        if conversation_id is None:
+            return self._get_turn_summary_legacy(root=root, session_id=session_id)
+        conv = str(conversation_id or "")
+        wanted_root = os.path.realpath(root) if root else ""
+        anchor = None
+        anchor_root = ""
+        since = None
+        boundary_known = False
+        turn_saved = 0
+        turn_saved_estimated = 0
+        steps = 0
+        turn_events = 0
+        session_saved = 0
+        session_known = False
+        basis = "unknown"
+
+        if conv:
+            with self._get_connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute(
+                    "SELECT id, session_id, timestamp, details FROM events "
+                    "WHERE event_type = 'TURN_START' "
+                    "AND (conversation_id = ? OR (conversation_id IS NULL AND session_id = ?)) "
+                    "ORDER BY id DESC LIMIT 1",
+                    (conv, conv),
+                )
+                anchor = cursor.fetchone()
+                if anchor is not None:
+                    boundary_known = True
+                    since = anchor["timestamp"]
+                    anchor_root = str(self._event_row(anchor)["details"].get("root") or "")
+                    cursor.execute(
+                        "SELECT COALESCE(SUM(CASE WHEN measurement <> 'invalid' THEN 1 ELSE 0 END), 0) AS events,"
+                        " COALESCE(SUM(CASE WHEN measurement = 'measured' THEN saved_tokens ELSE 0 END), 0) AS measured_saved,"
+                        " COALESCE(SUM(CASE WHEN measurement = 'estimated' THEN saved_tokens ELSE 0 END), 0) AS estimated_saved,"
+                        " COALESCE(SUM(CASE WHEN event_type IN ('COMMAND_FILTER','COMMAND_REPAIR') THEN 1"
+                        " WHEN event_type = 'TOOL_CALL' AND details NOT LIKE '%\"tool\": \"session_context\"%' THEN 1"
+                        " ELSE 0 END), 0) AS steps,"
+                        " COALESCE(SUM(CASE WHEN measurement = 'measured' THEN 1 ELSE 0 END), 0) AS measured_events"
+                        " FROM events WHERE id > ? AND event_type <> 'TURN_END' AND measurement <> 'invalid'"
+                        " AND (conversation_id = ? OR (conversation_id IS NULL AND session_id = ?))",
+                        (int(anchor["id"]), conv, conv),
+                    )
+                    row = cursor.fetchone()
+                    turn_events = int(row["events"] or 0)
+                    turn_saved = int(row["measured_saved"] or 0)
+                    turn_saved_estimated = int(row["estimated_saved"] or 0)
+                    steps = int(row["steps"] or 0)
+                    if int(row["measured_events"] or 0) > 0:
+                        basis = "measured"
+                    elif turn_events > 0:
+                        basis = "estimated"
+                    first = cursor.execute(
+                        "SELECT MIN(id) FROM events WHERE event_type = 'TURN_START' "
+                        "AND (conversation_id = ? OR (conversation_id IS NULL AND session_id = ?))",
+                        (conv, conv),
+                    ).fetchone()
+                    first_id = int(first[0]) if first and first[0] is not None else int(anchor["id"])
+                    srow = cursor.execute(
+                        "SELECT COALESCE(SUM(saved_tokens), 0) AS total FROM events "
+                        "WHERE id >= ? AND measurement <> 'invalid' "
+                        "AND (conversation_id = ? OR (conversation_id IS NULL AND session_id = ?))",
+                        (first_id, conv, conv),
+                    ).fetchone()
+                    session_saved = int(srow["total"] or 0) if srow else 0
+                    session_known = True
+
+        summary = self.get_summary()
+        total_measured = int(summary.get("total_saved_tokens_measured") or 0)
+        if not conv:
+            note = (
+                "turn boundary unknown: the MCP server could not bind this call to a host "
+                "conversation (no per-call marker; another window may share this workspace). "
+                "No other session's numbers are used."
+            )
+        elif not boundary_known:
+            note = (
+                f"no TURN_START for conversation '{conv}' in the metrics DB; "
+                "the turn boundary is unknown (the footer says so)."
+            )
+        elif turn_events == 0:
+            note = (
+                "the TURN_START is known and no TokenSafe event followed it; "
+                "the footer says no calls this turn."
+            )
+        else:
+            note = "quote saved_tokens/steps/total_measured_tokens; Session is hook + MCP for this conversation"
+        if basis == "measured":
+            turn_label = f"+{turn_saved:,}"
+        elif basis == "estimated":
+            turn_label = f"+~{turn_saved_estimated:,}"
+        else:
+            turn_label = ""
+        session_label = f"{session_saved:,}" if session_known else "unknown"
+        if basis in ("measured", "estimated"):
+            footer = (
+                f"⚡ **TokenSafe**: {turn_label} tokens / {steps} steps "
+                f"| Session {session_label} | Lifetime {total_measured:,} tokens"
+            )
+        elif boundary_known and turn_events == 0:
+            footer = (
+                "⚡ **TokenSafe**: no TokenSafe calls this turn "
+                f"| Session {session_label} | Lifetime {total_measured:,} tokens"
+            )
+        else:
+            footer = (
+                "⚡ **TokenSafe**: turn boundary unknown "
+                f"| Session {session_label} | Lifetime {total_measured:,} tokens"
+            )
+        try:
+            from tokensafe.version_checker import CURRENT_VERSION as _server_version
+        except Exception:
+            _server_version = ""
+        wiring_notice = None
+        try:
+            import time as _time
+            from tokensafe.installer import AgentInstaller
+            notice = (AgentInstaller._read_wiring_state().get("notice") or {})
+            if notice and _time.time() - int(notice.get("at") or 0) < 7 * 86400:
+                wiring_notice = str(notice.get("text") or "") or None
+        except Exception:
+            wiring_notice = None
+        return {
+            "basis": basis,
+            "server_version": _server_version,
+            "wiring_notice": wiring_notice,
+            "saved_tokens": turn_saved,
+            "estimated_saved_tokens": turn_saved_estimated,
+            "steps": steps,
+            "turn_events": turn_events,
+            "total_measured_tokens": total_measured,
+            "session_saved_tokens": session_saved,
+            "turn_id": int(anchor["id"]) if anchor is not None else None,
+            "since": since,
+            "root": wanted_root or None,
+            "turn_root": anchor_root or None,
+            "root_fallback": False,
+            "boundary_known": boundary_known,
+            "session_known": session_known,
+            "conversation_id": conv or None,
+            "mcp_shared": not bool(conv),
             "note": note,
             "footer": footer,
         }
