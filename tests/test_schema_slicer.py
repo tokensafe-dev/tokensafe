@@ -190,23 +190,24 @@ class TestRangedSchemaRead(unittest.TestCase):
         text = "\n".join(f"model M{i} {{ id Int @id }}" for i in range(20))
         path = self._write("schema.prisma", text)
         out = self._read(path, 3, 6)
-        self.assertIn("TOCP Raw Slice", out)
+        # A dedupe/pointer reply may omit the slice header; the requested lines
+        # and the absence of the digest are the contract.
         self.assertNotIn("Schema Slice", out)
         self.assertIn("model M2", out)
+        self.assertNotIn("model M1 ", out)
 
     def test_ranged_sql_dump_returns_raw_lines(self):
         text = "\n".join(f"INSERT INTO t VALUES ({i});" for i in range(40))
         path = self._write("dump.sql", text)
         out = self._read(path, 5, 8)
-        self.assertIn("TOCP Raw Slice", out)
         self.assertNotIn("SQL DDL skeleton", out)
         self.assertIn("VALUES (4)", out)
+        self.assertNotIn("VALUES (3)", out)
 
     def test_ranged_openapi_returns_raw_lines(self):
         spec = {"openapi": "3.0.3", "paths": {"/x": {"get": {"summary": "x"}}}}
         path = self._write("openapi.json", json.dumps(spec, indent=2))
         out = self._read(path, 1, 4)
-        self.assertIn("TOCP Raw Slice", out)
         self.assertNotIn("## Paths", out)
         self.assertIn("openapi", out)
 
