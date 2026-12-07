@@ -2069,12 +2069,23 @@ WantedBy=default.target
             # rewriting `sh -c` / `python3`; if the target is still a link,
             # write a user-level fallback entry so MCP is never left unattached.
             plugin_ready = cls._rewrite_plugin_manifests(target) if os.name == "nt" else True
+            plugin_disabled = cls._antigravity_plugin_disabled()
             migrated = False
             fallback_written = False
-            if (os.name != "nt" or plugin_ready) and os.path.isfile(os.path.join(PROJECT_ROOT, "mcp_config.json")):
-                migrated = cls._remove_user_level_tokensafe_mcp()
-            elif os.name == "nt" and not plugin_ready:
+            preserved_user_mcp = False
+            if os.name == "nt":
+                # Windows Antigravity reads ~/.gemini/antigravity/mcp_config.json
+                # and mounts the plugin-declared server only after a host
+                # restart. Every update before 5.10.7 migrated that entry away,
+                # so the plugin manifest stayed the only registration and a
+                # plugin that did not mount cost every tool. Keep the entry and
+                # put it back when an older installer already deleted it;
+                # disabledMcpServers is the explicit opt-out.
                 fallback_written = cls._ensure_user_level_tokensafe_mcp()
+                if plugin_ready and not plugin_disabled:
+                    preserved_user_mcp = fallback_written
+            elif not plugin_disabled and os.path.isfile(os.path.join(PROJECT_ROOT, "mcp_config.json")):
+                migrated = cls._remove_user_level_tokensafe_mcp()
             gemini_md = os.path.join(info.get("detect_path") or os.path.join(HOME, ".gemini"), "GEMINI.md")
             try:
                 # Always reconcile the global Antigravity rule: injection used
@@ -2089,11 +2100,14 @@ WantedBy=default.target
             msg = f"{action_word} {target}"
             if migrated:
                 msg += "; migrated user-level MCP entry to the plugin-declared server"
-            if os.name == "nt" and not plugin_ready:
+            elif preserved_user_mcp:
+                msg += "; kept user-level MCP entry (fallback alongside the plugin-declared server)"
+            if os.name == "nt" and (not plugin_ready or plugin_disabled):
+                reason = "plugin is disabled in config.json" if (plugin_ready and plugin_disabled) else "the plugin copy could not be rewritten"
                 if fallback_written:
-                    msg += "; wrote user-level MCP fallback entry (the plugin copy could not be rewritten)"
+                    msg += f"; wrote user-level MCP fallback entry ({reason})"
                 else:
-                    msg += "; kept the user-level MCP entry (the plugin copy could not be rewritten)"
+                    msg += f"; no user-level MCP fallback was written ({reason})"
             return True, msg
 
         elif info["type"] == "cursor_env":
@@ -2603,13 +2617,29 @@ WantedBy=default.target
             except Exception:
                 continue
         return removed
+    @staticmethod
+    def _antigravity_plugin_disabled() -> bool:
+        """True when ~/.gemini/config/config.json explicitly disables the tokensafe plugin."""
+        cfg_path = os.path.join(HOME, ".gemini", "config", "config.json")
+        if not os.path.isfile(cfg_path):
+            return False
+        try:
+            with open(cfg_path, "r", encoding="utf-8") as handle:
+                data = json.load(handle)
+            plugins = data.get("plugins") if isinstance(data, dict) else None
+            entry = plugins.get("tokensafe") if isinstance(plugins, dict) else None
+            return isinstance(entry, dict) and entry.get("enabled") is False
+        except Exception:
+            return False
 
     @classmethod
     def _ensure_user_level_tokensafe_mcp(cls) -> bool:
-        """Windows fallback: writes a runnable entry into BOTH user-level
+        """Windows: writes or refreshes the user-level Antigravity MCP entry.
 
-        Antigravity config locations (variants read different files). Leaves
-        disabledMcpServers alone in each file."""
+        Creates the documented ``~/.gemini/antigravity/mcp_config.json`` entry
+        even when it is absent: every update before 5.10.7 deleted it, so the
+        upgrade itself has to put it back. Existing entries are refreshed in
+        place; ``disabledMcpServers`` is the explicit opt-out in each file."""
         desired = {"command": PYTHON_BIN, "args": [cls._mcp_server_path()]}
         written = False
         for index, cfg_path in enumerate((
@@ -2617,10 +2647,24 @@ WantedBy=default.target
             os.path.join(HOME, ".gemini", "config", "mcp_config.json"),
         )):
             parent = os.path.dirname(cfg_path)
-            # The antigravity file is the documented fallback and is always
+            # The antigravity file is the documented registry and is always
             # created; the config/ variant only when that tree already exists.
             if index == 1 and not (os.path.isfile(cfg_path) or os.path.isdir(parent)):
                 continue
+            if os.path.isfile(cfg_path):
+                try:
+                    with open(cfg_path, "r", encoding="utf-8") as handle:
+                        peek = json.load(handle)
+                except Exception:
+                    peek = None
+                if isinstance(peek, dict):
+                    disabled = peek.get("disabledMcpServers")
+                    if isinstance(disabled, dict) and "tokensafe" in disabled:
+                        continue
+                    peek_servers = peek.get("mcpServers")
+                    if isinstance(peek_servers, dict) and peek_servers.get("tokensafe") == desired:
+                        written = True
+                        continue
             data, err = cls._load_json_with_backup(cfg_path)
             if err or data is None:
                 continue

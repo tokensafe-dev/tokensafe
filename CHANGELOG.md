@@ -43,6 +43,25 @@
   scoped_search modes, God Nodes vs smart_read_file) and `tokensafe stats`
   prints the God Nodes line. Rows written before this change count as
   `unknown`, so graph adoption is not inflated retroactively.
+- **`tokensafe` works in Windows Git Bash again.** The .exe tree's
+  extensionless `bin\tokensafe` was the shipped Python launcher
+  (`#!/usr/bin/env python3`); `repair --windows-path` puts `{app}\bin` first
+  on PATH, so Git Bash executed it ahead of `tokensafe.cmd` and `python3`
+  resolved the Microsoft Store stub ("Python was not found"). The bootstrapper
+  now keeps the Python entry as `tokensafe.py` and writes `bin\tokensafe` as a
+  POSIX `#!/bin/sh` shim that execs the provisioned interpreter; the `.cmd`
+  shims and the Provision/Setup calls target `tokensafe.py`. A tree where the
+  shim exists but `tokensafe.py` is gone fails the bootstrap instead of
+  installing a `.cmd` that feeds a shell script to python.
+- **Antigravity's user-level MCP entry survives every update.** On Windows the
+  installer migrated `tokensafe` out of `~/.gemini/antigravity/mcp_config.json`
+  whenever the plugin manifest was runnable, leaving the plugin-declared
+  server as the only registration; clients lost every TokenSafe tool after an
+  update and had to restore the `.backup` by hand. The Windows path now keeps
+  and refreshes the user-level entry, and recreates it when an older installer
+  already deleted it; `disabledMcpServers` remains the explicit opt-out.
+  macOS/Linux still migrate to the plugin-declared server. The uninstaller
+  also removes the bootstrap-generated `tokensafe.py` / `agy-tokens.py`.
 
 ## 5.10.1
 

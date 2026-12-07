@@ -57,6 +57,15 @@ class WindowsInstallerAssetsTest(unittest.TestCase):
         self.assertIn("login", run_block)
         self.assertIn("keep this window open", run_block)
 
+    def test_uninstaller_removes_bootstrap_generated_entrypoints(self):
+        source = ISS_PATH.read_text(encoding="utf-8")
+        # tokensafe.py / agy-tokens.py are created by bootstrap.ps1 after Inno
+        # installs the tree; without an explicit entry the uninstaller leaves
+        # them behind and {app}\bin is never empty.
+        self.assertIn("[UninstallDelete]", source)
+        self.assertIn(r'{app}\bin\tokensafe.py', source)
+        self.assertIn(r'{app}\bin\agy-tokens.py', source)
+
     def test_installer_runs_the_bootstrapper(self):
         source = ISS_PATH.read_text(encoding="utf-8")
         self.assertIn("bootstrap.ps1", source)
@@ -136,6 +145,21 @@ class WindowsInstallerAssetsTest(unittest.TestCase):
         self.assertIn("win32-x64", manifest["targets"])
         self.assertIn("win32-arm64", manifest["targets"])
 
+    def test_bootstrap_creates_git_bash_shim_for_installed_trees(self):
+        source = BOOTSTRAP_PATH.read_text(encoding="utf-8")
+        self.assertIn("Write-PosixShim", source)
+        self.assertIn("tokensafe-gitbash-shim", source)
+        self.assertIn("tokensafe.py", source)
+        self.assertIn("agy-tokens.py", source)
+        # UTF-8 without BOM + LF-only so Git Bash #!/bin/sh never sees a BOM.
+        self.assertIn("UTF8Encoding $false", source)
+        # Must not rewrite bin/tokensafe in a .git checkout during CI builds.
+        self.assertIn("Join-Path $AppDir '.git'", source)
+        # Provision/Setup must invoke tokensafe.py once New-CliShims replaces bin/tokensafe.
+        self.assertIn("$cliEntry", source)
+        # A corrupted tree (shim present, entry deleted) must fail loudly instead
+        # of producing a .cmd that feeds a shell script to python.
+        self.assertIn("tokensafe.py is missing", source)
 
 if __name__ == "__main__":
     unittest.main()
