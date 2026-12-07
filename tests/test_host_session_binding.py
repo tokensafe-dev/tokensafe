@@ -112,6 +112,55 @@ class HostSessionBindingTest(unittest.TestCase):
             ("", False),
         )
 
+    def test_two_conversations_same_tool_and_args_stay_unknown(self):
+        # The old heuristic picked the newest marker (0.5s newer) and borrowed
+        # another window's savings. Without an exact args-hash match and a
+        # unique conversation id the answer must be "unbound".
+        args = {"path": "a.ts", "root": self.root}
+        record_tool_call("convA", self.root, "zcode", "mcp__tokensafe__smart_read_file", args)
+        record_tool_call("convB", self.root, "zcode", "mcp__tokensafe__smart_read_file", args)
+        self.assertEqual(
+            resolve_conversation("smart_read_file", args, self.root),
+            ("", False),
+        )
+
+    def test_tool_marker_survives_a_slow_mcp_queue(self):
+        args = {"path": "slow.ts", "root": self.root}
+        record_tool_call("convA", self.root, "zcode", "mcp__tokensafe__smart_read_file", args)
+        import time as _time
+        base = _time.time()
+        with patch("tokensafe.host_session.time.time", return_value=base + 10):
+            self.assertEqual(
+                resolve_conversation("smart_read_file", args, self.root),
+                ("convA", True),
+            )
+        with patch("tokensafe.host_session.time.time", return_value=base + 31):
+            self.assertEqual(resolve_conversation("smart_read_file", args, self.root), ("", False))
+
+    def test_binding_is_exposed_on_the_turn_payload(self):
+        tracker = self._tracker()
+        record_turn_start(tracker, "convA", root=self.root, agent="zcode", prompt_hash="a")
+        exact = tracker.get_turn_summary(root=self.root, session_id="mcp:zcode",
+                                         conversation_id="convA", bound_exact=True)
+        prompt = tracker.get_turn_summary(root=self.root, session_id="mcp:zcode",
+                                          conversation_id="convA", bound_exact=False)
+        unbound = tracker.get_turn_summary(root=self.root, session_id="mcp:zcode",
+                                           conversation_id="")
+        self.assertEqual(exact["binding"], "exact")
+        self.assertFalse(exact["mcp_shared"])
+        self.assertEqual(prompt["binding"], "prompt")
+        self.assertIn("binding=prompt", prompt["note"])
+        self.assertEqual(unbound["binding"], "unknown")
+        self.assertTrue(unbound["mcp_shared"])
+
+    def test_markers_are_written_under_the_isolated_data_dir(self):
+        import glob
+        record_prompt("convA", self.root, "zcode")
+        record_tool_call("convA", self.root, "zcode",
+                         "mcp__tokensafe__smart_read_file", {"path": "a.ts"})
+        self.assertTrue(glob.glob(os.path.join(self.data, "active_prompt_*.json")))
+        self.assertTrue(glob.glob(os.path.join(self.data, "active_conv_*.json")))
+
     def test_prompt_fallback_is_used_only_for_one_live_conversation(self):
         record_prompt("convA", self.root, "antigravity")
         self.assertEqual(resolve_conversation("session_context", {}, self.root), ("convA", False))

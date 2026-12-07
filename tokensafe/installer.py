@@ -68,7 +68,7 @@ UNIFIED_TOKENSAFE_RULE = (
     "9. **Session & Context Hygiene (`session_context`)**: Call `tokensafe:session_context(action='budget', model=...)` before large tasks. Act only on `measurement: 'measured'`: `estimated` is a cumulative floor and `unknown` (`used_pct: null`) means pass `transcript_path`; neither justifies a compaction. On a measured `warning`/`critical`, call `action='compact'` (with `transcript_path`). Use `action='prune'` for superseded reads, `action='mistakes'` for anti-stuck memory, `action='recall_transcript'` (or `id='<session>:<index>'`) / `action='recall'` for prior-session context, `action='remember'` to store lasting decisions/preferences, and `action='metrics'` for savings/adoption analytics (`total_saved_tokens_basis`) — or `tokensafe stats`.\n"
     "10. **Secret Leak Prevention (Zero Hardcoded Fallbacks)**: Never hardcode real private keys, API secrets, or webhook secrets as fallback arguments in `os.environ.get()`, `os.getenv()`, or `process.env`. Whenever blocked, state:\n"
     "`🛡️ **TokenSafe Security Guard**: Prevented secret / private key leak into git (<target_file>: <details>)`\n"
-    "11. **Proof-of-Savings Turn Footer (strictly English)**: On tool-using turns call `session_context(action='turn', root='<workspace>')` once at the end and append its `footer` field verbatim. If `session_context` is not attached in this session's tool list, never invent, estimate, or carry over a `Lifetime` or dollar figure — output \"⚡ **TokenSafe**: MCP not attached — run `tokensafe doctor --fix` or `tokensafe install`\" instead. Keep a known `Lifetime` with `n/a` turn fields only when `session_context(action='turn')` itself returns `basis: 'unknown'`.\n"
+    "11. **Proof-of-Savings Turn Footer (strictly English)**: On every tool-using turn call `session_context(action='turn', root='<workspace>')` once at the end and append its `footer` field verbatim. Print \"⚡ **TokenSafe**: MCP not attached — run `tokensafe doctor --fix` or `tokensafe install`\" ONLY when `session_context` is absent from your advertised tool list — never because you did not call it. If you used any TokenSafe MCP tool this turn, the MCP is attached: call `action='turn'`; if that call fails, say `turn boundary unknown` and do not invent numbers. `root=` does not scope the numbers; the host conversation does. A footer written without the tool call is reported as FOOTER_MISSING.\n"
     "12. **Universal OUMV Protocol (`oumv`)**: When the routing brief marks a workspace OUMV-supported and the file/symbol is known, call `tokensafe:oumv(action='brief', target='<file|symbol>')` first; call `action='status'` only when the root/stack is unknown. `DISCONNECTED` means no live DevServer, not unavailable: brief/observe/understand/graph/index work offline via the static graph. Call `action='understand', query='impact'` before edits; writes need Solo+. `tokensafe dev` starts a zero-footprint live Vite RPC.\n"
     "13. **String Catalogs (`dict`)**: NEVER read a whole i18n catalog (`messages/<locale>/*.ts`, `locales/*.json`) to review or edit translations. A catalog is 100% payload, so reading 18 files per locale is the most expensive way to work, and fanning out one subagent per locale that each re-reads the English oracle multiplies it. Start with `tokensafe:run_helper(action='dict', command='lint --locale <l> --base en --json')` (CLI: `tokensafe dict lint --locale <l>`), which returns only suspect keys: untranslated, missing, orphan, placeholder drift, English leakage, brand loss. Patch with `dict apply --locale <l> --patch patch.json`, after `--dry-run`: it writes byte-preserving edits. `smart_read_file` on a catalog returns a digest on purpose; `dict show --keys a.b` returns exact values.\n"
 )
@@ -86,7 +86,7 @@ POINTER_RULE = (
     "`tokensafe:session_context(action='budget'|'compact'|'prune'|'mistakes'|'remember'|'recall'|'recall_transcript')` for context, memory & anti-stuck hygiene, and "
     "`tokensafe:run_helper(action='sanitize'|'guard'|'diff'|'deps'|'web'|'expand'|'image'|'compress'|'dict')` "
     "(string catalogs: `dict lint --locale <l>`, then `dict apply`, never read whole catalogs); "
-    "never hardcode secret fallbacks; append the `⚡ **TokenSafe**` footer from `session_context(action='turn')` on tool-using turns.\n"
+    "never hardcode secret fallbacks; on tool-using turns append the `⚡ **TokenSafe**` footer from `session_context(action='turn')`; print `MCP not attached` only when the tool is absent from your tool list.\n"
 )
 
 CURSOR_MDC_HEADER = (
@@ -3468,6 +3468,9 @@ WantedBy=default.target
     @classmethod
     def install_all(cls, force: bool = False) -> Dict[str, Any]:
         """Automatically installs TokenSafe to all detected (or all registered) AI agents."""
+        # Repoint ~/.tokensafe/current even when no agent is detected: install
+        # from a new npm prefix must not leave the host on the previous tree.
+        cls._install_root()
         agents = cls.detect_available_agents()
         results = {}
         failures: Dict[str, str] = {}
@@ -3511,6 +3514,7 @@ WantedBy=default.target
     def repair_all(
         cls,
         restart_mcp: bool = False,
+        restart_all_mcp: bool = False,
         include_project: bool = False,
         project_dir: Optional[str] = None,
     ) -> Dict[str, Any]:
@@ -3556,10 +3560,13 @@ WantedBy=default.target
         cls._write_wiring_state(details=results, rules=rules, failures=failures, notice=notice)
         if not failures:
             cls.record_agents_synced()
-        # --restart-mcp is explicit: stop every running TokenSafe MCP server
-        # (old 5.8.x processes have no version record, so a records-only scan
-        # would miss exactly the process the client is complaining about).
-        restarted = cls.restart_mcp_daemons(kill_running=True) if restart_mcp else 0
+        # --restart-mcp is explicit: stop stale TokenSafe MCP servers by
+        # version/package_root so concurrent current sessions keep running.
+        # --restart-all-mcp is the uninstall-grade full stop.
+        restarted = (
+            cls.restart_mcp_daemons(kill_running=True, stale_only=not restart_all_mcp)
+            if restart_mcp else 0
+        )
         return {
             "agents": results,
             "rules": rules,

@@ -213,6 +213,14 @@ def handle(event: str, payload: dict, agent: str = AGENT) -> dict:
         except Exception:
             pass
 
+        # Footer audit for the turn that just ended: before the new TURN_START,
+        # so the latest marker is still the previous user turn.
+        try:
+            from tokensafe.protocol_enforcement import audit_footer
+            audit_footer(tracker, session_id)
+        except Exception:
+            pass
+
         # Turn boundary for the proof-of-savings footer; recorded before the
         # quota branch so an exceeded turn still reports its own numbers.
         try:
@@ -351,6 +359,19 @@ def handle(event: str, payload: dict, agent: str = AGENT) -> dict:
             mcp_note = protocol_reminder(tracker, session_id)
             if mcp_note:
                 parts.append(mcp_note)
+        except Exception:
+            pass
+
+        # Footer reminder: previous turn used TokenSafe tools but did not call
+        # session_context(action='turn'). One compact note per missing turn.
+        try:
+            from tokensafe.protocol_enforcement import footer_reminder
+            if tracker is None:
+                from tokensafe.metrics import MetricsTracker
+                tracker = MetricsTracker()
+            footer_note = footer_reminder(tracker, session_id)
+            if footer_note:
+                parts.append(footer_note)
         except Exception:
             pass
 

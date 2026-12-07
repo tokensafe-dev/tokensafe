@@ -37,6 +37,13 @@ class TestContextCoupling(unittest.TestCase):
             self.assertIn("session_context", rules)
             self.assertIn("compact", rules)
 
+    def test_footer_directive_is_unambiguous(self):
+        from tokensafe.adapter_core import TOKENSAFE_DIRECTIVES
+        from tokensafe.installer import POINTER_RULE, UNIFIED_TOKENSAFE_RULE
+        for rules in (UNIFIED_TOKENSAFE_RULE, POINTER_RULE, TOKENSAFE_DIRECTIVES):
+            self.assertIn("tool list", rules)
+            self.assertNotIn("not attached in this session's tool list", rules)
+
     def test_measure_transcript_counts_content(self):
         from tokensafe.history_compactor import HistoryCompactor
         from tokensafe.tokenizer import count_tokens

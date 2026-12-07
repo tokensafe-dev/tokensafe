@@ -852,7 +852,8 @@ def main(argv: Optional[List[str]] = None):
                 hygiene["dedupe"] = install_hygiene.dedupe(keep, yes="--yes" in args)
             hygiene["installs"] = install_hygiene.find_installs()
         res = AgentInstaller.repair_all(
-            restart_mcp="--restart-mcp" in args,
+            restart_mcp="--restart-mcp" in args or "--restart-all-mcp" in args,
+            restart_all_mcp="--restart-all-mcp" in args,
             include_project="--project" in args or "--all" in args,
         )
         res["hygiene"] = hygiene

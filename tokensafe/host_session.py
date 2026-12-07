@@ -23,7 +23,12 @@ import os
 import time
 from typing import Any, Dict, Optional, Tuple
 
-_TOOL_TTL_SEC = 5.0
+# The PreToolUse hook writes the marker, then the host may queue the MCP
+# call behind a cold start or another request. The hook timeout is 10s, so a
+# 5s marker expired before slow calls reached the server and silently degraded
+# an exact binding to the prompt fallback. 30s covers the queue without
+# widening the collision window much beyond one tool round trip.
+_TOOL_TTL_SEC = 30.0
 _PROMPT_TTL_SEC = 900.0
 _MARKER_MAX_AGE_SEC = 3600.0
 
@@ -173,13 +178,10 @@ def resolve_conversation(tool: str, args: Any, workspace: str = "") -> Tuple[str
         ids.discard("")
         if len(ids) == 1:
             return next(iter(ids)), bool(exact)
-        pool.sort(key=lambda item: float(item.get("ts") or 0), reverse=True)
-        if len(pool) >= 2:
-            try:
-                if float(pool[0].get("ts") or 0) - float(pool[1].get("ts") or 0) > 0.5:
-                    return str(pool[0].get("conversation_id") or ""), False
-            except (TypeError, ValueError):
-                pass
+        # Two conversations produced a candidate for this tool; without an
+        # exact args-hash match there is no safe way to tell which one is live.
+        # Never pick the newest: that is the cross-window borrow the footer
+        # must not repeat.
         return "", False
 
     prompts = []

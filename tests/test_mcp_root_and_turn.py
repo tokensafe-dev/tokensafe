@@ -99,7 +99,8 @@ class TestTurnRootFallback(_EnvTest):
         self.assertEqual(turn["basis"], "unknown")
         self.assertFalse(turn["root_fallback"])
         self.assertIn("Pass root=", turn["note"])
-        self.assertIn("no TokenSafe calls this turn", turn["footer"])
+        self.assertIn("turn boundary unknown", turn["footer"])
+        self.assertNotIn("no TokenSafe calls this turn", turn["footer"])
         self.assertRegex(turn["footer"], r"Lifetime [\d,]+ tokens")
 
     def test_measured_zero_still_has_a_numeric_total(self):

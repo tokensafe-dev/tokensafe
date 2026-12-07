@@ -1113,6 +1113,15 @@ def execute_batch_search(
             "summary_md": "Error: queries array is empty."
         }
 
+    # Hosts/models sometimes send `regex` as the pattern key. Treat it as a
+    # pattern and default the query type to regex unless the caller chose one.
+    for q in queries:
+        if not isinstance(q, dict):
+            continue
+        if not (q.get("pattern") or q.get("query")) and isinstance(q.get("regex"), str) and q["regex"].strip():
+            q["pattern"] = q["regex"]
+            q.setdefault("type", "regex")
+
     if len(queries) > MAX_BATCH_QUERIES:
         return {
             "success": False,

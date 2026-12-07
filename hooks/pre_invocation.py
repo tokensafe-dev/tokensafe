@@ -161,6 +161,15 @@ def _handle(payload: dict) -> dict:
     except Exception:
         pass
 
+    # Footer audit for the turn that just ended: run before the new TURN_START
+    # so the latest marker is still the previous user turn. The reminder below
+    # consumes FOOTER_MISSING in the same invocation.
+    try:
+        from tokensafe.protocol_enforcement import audit_footer
+        audit_footer(tracker, conversation_id)
+    except Exception:
+        pass
+
     # Turn boundary for the proof-of-savings footer: recorded only when a new
     # user turn begins, never on intermediate tool-loop invocations.
     prompt_hash = _prompt_digest(last_user_input)
@@ -366,6 +375,18 @@ def _handle(payload: dict) -> dict:
         if mcp_note:
             inject_steps.append({
                 "systemMessage": {"systemMessage": mcp_note, "metadata": {}}
+            })
+    except Exception:
+        pass
+
+    # 4c. Footer reminder: the previous turn used TokenSafe tools but did not
+    # call session_context(action='turn'). One compact note per missing turn.
+    try:
+        from tokensafe.protocol_enforcement import footer_reminder
+        footer_note = footer_reminder(tracker, conversation_id)
+        if footer_note:
+            inject_steps.append({
+                "systemMessage": {"systemMessage": footer_note, "metadata": {}}
             })
     except Exception:
         pass
