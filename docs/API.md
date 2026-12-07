@@ -20,7 +20,7 @@ TokenSafe Cloud enforces strict zero-trust boundaries between the local client a
 | `POST` | `/api/team/seat/create` | **Bearer Auth** | `Authorization: Bearer <jwt\|key>`, JSON `{ owner_email, member_email }` | Generates a cryptographically signed seat license for a team member. |
 | `POST` | `/api/team/seat/revoke` | **Bearer Auth** | `Authorization: Bearer <jwt\|key>`, JSON `{ owner_email, license_key }` | Revokes an active team seat license key. |
 | `POST` | `/api/telemetry/sync` | **License Auth** | JSON `{ license_key, email, events: [...] }` | Syncs batch telemetry events (enforces max 50 events/batch). |
-| `POST` | `/api/distill` | **License Auth** | `Authorization: Bearer <key>` (or JSON `license_key`), JSON `{ prompt, mode }` | Prompt/history compression. `mode: "review"` runs the Review Gatekeeper's semantic critic (Gemini) and returns a JSON findings array in `distilled`; requires Solo+ and a provider key. |
+| `POST` | `/api/distill` | **License Auth** | `Authorization: Bearer <key>` (or JSON `license_key`), JSON `{ prompt, mode }` | Review critic only: `mode: "review"` returns a JSON findings array in `distilled`. Prompt/history modes are retired and answer 410. Requires Solo+ and a provider key. |
 
 ### `POST /api/distill` — review mode
 
@@ -36,7 +36,7 @@ Content-Type: application/json
 { "success": true, "distilled": "[{\"file\":\"a.py\",\"symbol\":\"run\",\"line\":2,\"severity\":\"warning\",\"category\":\"edge_case\",\"fix_hint\":\"...\"}]", "cached": false }
 ```
 
-Review mode is deliberately **not** cached in the shared team cache (each PR diff is unique) and returns `success: false` with a 4xx when the provider key is absent. Client-side callers treat a 200 whose `distilled` is not a JSON array as `*_unparsed`, never as "no findings".
+Review mode is deliberately **not** cached in the shared team cache (each PR diff is unique) and returns `success: false` with a 4xx when the provider key is absent. Client-side callers treat a 200 whose `distilled` is not a JSON array as `*_unparsed`, never as "no findings"; the hosted GitHub/GitLab app reports `skipped_no_license` (no paid master license) and `unavailable` (provider key missing/timeout) in its brief instead of failing the review.
 
 ## Review Gatekeeper endpoints
 
@@ -51,7 +51,7 @@ Team decision log, outcomes and calibration. Appends accept the Team license as
 | `POST` | `/api/team/review/outcomes` | **License/Owner** | JSON `{outcome}` or `{outcomes:[...]}` | Upsert merge/close/revert/hotfix/incident outcomes. |
 | `GET` | `/api/team/review/outcomes` | **Owner** | `?limit=` | Recent outcomes. |
 | `GET` | `/api/team/review/stats` | **Owner** | `?min_sample=30` | Tier 0 precision with Wilson CI, false-escalation rate, per-tier medians, ROI with `basis` (`measured` only with enough samples). |
-| `POST` | `/api/team/github/settings` | **Owner** | JSON `{installation_id, rollout_stage?, freeze?, freeze_reason?, mode?, auto_merge_tier0?, semantic_critic_enabled?}` | Manual rollout promotion and per-repo freeze; never auto-promotes. |
+| `POST` | `/api/team/github/settings` | **Owner** | JSON `{installation_id, rollout_stage?, freeze?, freeze_reason?, mode?, auto_merge_tier0?, semantic_critic_enabled?, semantic_critic_blocking?}` | Manual rollout promotion and per-repo freeze; `semantic_critic_blocking` (default false) makes a parsed critic blocker fail the gate. Never auto-promotes. |
 
 A compact line per decision is also written to `org_audit_log` as
 `review.decision`, so existing audit pagination applies. Decision/outcome record
@@ -70,4 +70,4 @@ Seat and license management is available through the [dashboard](https://dashboa
 
 - **Telemetry opt-out**: set `TOKENSAFE_TELEMETRY_DISABLED=1` to disable all cloud telemetry sync. Local metrics keep working; nothing leaves the machine.
 - **Data location**: local metrics live in `~/.tokensafe/data/` (override with `TOKENSAFE_DATA_DIR`). Source code is never transmitted: slicing, guarding, and compaction run locally on file contents that never leave the disk.
-- **Zero source code transmitted**: the cloud sees only counters (token totals, event types), never file contents or prompts. Full accounting contract: [METRICS.md](../METRICS.md).
+- **Zero source code transmitted**: the cloud sees only counters (token totals, event types), never file contents or prompts. The opt-in Review Gatekeeper critic is the exception: it sends a token-bounded, secret-redacted diff bundle when `semantic_critic.enabled` is true. Full accounting contract: [METRICS.md](../METRICS.md).

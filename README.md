@@ -566,7 +566,7 @@ TokenSafe follows an open-core model: verify local context savings and guardrail
 ## FAQ
 
 **Does my source code leave my machine?**
-No. Slicing, guarding, compaction, and metrics run locally. The cloud receives only counters (token totals and event types), never file contents or prompts. Set `TOKENSAFE_TELEMETRY_DISABLED=1` to disable all telemetry sync; local features keep working.
+No. Slicing, guarding, compaction, and metrics run locally. The cloud receives only counters (token totals and event types), never file contents or prompts. Set `TOKENSAFE_TELEMETRY_DISABLED=1` to disable all telemetry sync; local features keep working. The one exception is the opt-in Review Gatekeeper semantic critic: when `semantic_critic.enabled` is true it sends a token-bounded, secret-redacted diff bundle to TokenSafe Cloud.
 
 **How does offline license verification work?**
 License keys are `TS2.*` tokens signed with Ed25519. Your client verifies the signature offline against an embedded public key and caches the result for up to an hour. Enforcement never requires a network round trip.

@@ -342,6 +342,8 @@ def _normalize_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
     critic["enabled"] = bool(critic.get("enabled", False))
     critic["max_bundle_tokens"] = _coerce_int(critic.get("max_bundle_tokens", 4000), 4000, 500)
     critic["provider"] = str(critic.get("provider") or "cloud").strip().lower() or "cloud"
+    if "blocking" in critic:
+        critic["blocking"] = bool(critic["blocking"])
     cfg["semantic_critic"] = critic
     cfg["policy_hash"] = canonical_policy_hash(cfg)
     return cfg

@@ -421,7 +421,7 @@ def run_semantic_critic(
     bundle_text: str,
     *,
     provider: str = "cloud",
-    timeout: float = 12.0,
+    timeout: float = 25.0,
 ) -> Tuple[str, List[ReviewFinding]]:
     """Invoke optional backend Gemini critic (/api/distill mode='review') or BYOK Gemini."""
     scrubbed, _, _ = SecretRedactor.redact_text(bundle_text or "")
@@ -714,6 +714,9 @@ def evaluate_review(
     findings.extend(_apply_ci_evidence(cfg, evidence, ci_evidence))
 
     critic_cfg = cfg.get("semantic_critic") or {}
+    # Client default is True (blocks like before the flag existed); the hosted
+    # app's semantic_critic_blocking defaults to False (advisory).
+    critic_blocking = bool(critic_cfg.get("blocking", True))
     should_run_critic = bool(critic_cfg.get("enabled", False)) if run_critic is None else bool(run_critic)
 
     bundle: Optional[Dict[str, Any]] = None
@@ -732,7 +735,10 @@ def evaluate_review(
         )
         findings.extend(critic_findings)
 
-    blockers = [f for f in findings if f.severity == "blocker"]
+    blockers = [
+        f for f in findings
+        if f.severity == "blocker" and (critic_blocking or f.category != "semantic")
+    ]
     gate_passed = len(blockers) == 0
 
     tier = assessment.tier

@@ -101,6 +101,46 @@ class TestReviewGateAndBrief(unittest.TestCase):
                 term = render_terminal(report)
                 self.assertIn("TokenSafe Review Gatekeeper", term)
 
+    def _write_critic_policy(self, tmp, blocking):
+        os.makedirs(os.path.join(tmp, ".tokensafe"), exist_ok=True)
+        with open(os.path.join(tmp, ".tokensafe", "review.json"), "w", encoding="utf-8") as fh:
+            json.dump({"semantic_critic": {"enabled": True, "blocking": blocking}}, fh)
+
+    def _run(self, blocking):
+        critic_payload = {
+            "success": True,
+            "distilled": json.dumps([{
+                "file": "worker.py",
+                "symbol": "run",
+                "line": 2,
+                "severity": "blocker",
+                "category": "invariant",
+                "fix_hint": "Restore the invariant.",
+            }]),
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            _init_repo(tmp)
+            self._write_critic_policy(tmp, blocking)
+            with open(os.path.join(tmp, "worker.py"), "w", encoding="utf-8") as fh:
+                fh.write("def run():\n    return 2\n")
+            with (
+                patch("tokensafe.license_manager.LicenseManager.get_active_license", return_value=("team", {})),
+                patch("tokensafe.license_manager.LicenseManager.get_active_license_key", return_value="TS2_FAKE_KEY"),
+                patch("urllib.request.urlopen", return_value=_FakeHTTPResp(200, critic_payload)),
+            ):
+                return evaluate_review(tmp, run_critic=True)
+
+    def test_critic_blocker_is_advisory_when_blocking_false(self):
+        report = self._run(blocking=False)
+        self.assertTrue(report.gate_passed)
+        self.assertNotEqual(report.tier, "tier_2")
+        self.assertTrue(any(f.severity == "blocker" and f.category == "semantic" for f in report.findings))
+
+    def test_critic_blocker_blocks_when_blocking_true(self):
+        report = self._run(blocking=True)
+        self.assertFalse(report.gate_passed)
+        self.assertEqual(report.tier, "tier_2")
+
 
 if __name__ == "__main__":
     unittest.main()
