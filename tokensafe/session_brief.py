@@ -57,7 +57,8 @@ _FRONTEND_LINES = {
 _NODE_MOUNT_LINE = (
     "backend {provider}/{framework}: install `tokensafe-backend-node` and mount it "
     "(`mountTokensafe(app)` for Express, `registerTokensafe(app)` for Fastify); "
-    "then use the oumv tool for endpoints/impact; verify (Solo+) for live checks."
+    "then use the oumv tool: action='brief' for a known file/symbol first; action='status' "
+    "only when the root/stack is unknown; verify (Solo+) for live checks."
 )
 
 # Keyed by FRAMEWORK, not provider: the provider says which package ships the
@@ -91,7 +92,8 @@ _BACKEND_LINES = {
     "elysia": (
         "backend elysia/{framework} (Bun): install `tokensafe-backend-node` and add "
         "`app.use(require('tokensafe-backend-node/elysia').oumv())` before `app.listen()`; "
-        "then use the oumv tool for endpoints/impact; verify (Solo+) for live checks."
+        "then use the oumv tool: action='brief' for a known file/symbol first; action='status' "
+        "only when the root/stack is unknown; verify (Solo+) for live checks."
     ),
     "gin": (
         "backend {provider}/{framework}: OUMV mounts with one AutoMount line "

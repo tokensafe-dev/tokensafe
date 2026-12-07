@@ -1083,6 +1083,9 @@ _STOP_LABELS = {
 def _coverage_note(res: Dict[str, Any]) -> Optional[str]:
     """One compact line saying why a query's results may be incomplete."""
     if not res.get("partial"):
+        if res.get("truncated"):
+            return ("_capped: result limit reached; more matches may exist in "
+                    "unscanned files; narrow `path` or raise `max_results`._")
         return None
     reason = _STOP_LABELS.get(str(res.get("stopped_reason") or ""), "search stopped early")
     scanned = res.get("scanned_files")
@@ -1125,6 +1128,18 @@ def execute_batch_search(
     # Concurrent execution across queries. The executor is not used as a
     # context manager: its __exit__ joins every worker, which would block past
     # the deadline on a worker stuck in one slow system call.
+    # An obviously regex pattern (alternation, class escapes) must not pay a
+    # literal pass first: the paidz session re-scanned the repo for 59 of 97
+    # queries after an empty literal pass. Explicit type="text" stays literal.
+    for q in queries:
+        if not isinstance(q, dict):
+            continue
+        if str(q.get("type") or "").strip():
+            continue
+        pattern = str(q.get("pattern") or q.get("query") or "")
+        if pattern and ScopedSearch._looks_like_regex(pattern):
+            q["type"] = "regex"
+
     # Literal text queries that share every option run as one rg pass.
     groups: Dict[Tuple[Any, ...], List[int]] = {}
     for i, q in enumerate(queries):

@@ -37,6 +37,13 @@ class TestScopedSearch(unittest.TestCase):
         if self._orig_ws:
             save_active_workspace(self._orig_ws)
 
+    def test_pattern_alias_is_accepted(self):
+        res = handle_tool_call("scoped_search", {
+            "pattern": "def handle_tool_call", "scope": "code",
+        })
+        self.assertNotIn("isError", res, res)
+        self.assertIn("handle_tool_call", res["content"][0]["text"])
+
     def test_scoped_search_basic(self):
         res = ScopedSearch.search("USD_PER_TOKEN", scope="code")
         self.assertTrue(res["success"])

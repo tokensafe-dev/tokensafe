@@ -208,7 +208,7 @@ def _limits(timeout_s: int):
     return _apply
 
 
-def run(
+def _run_impl(
     program: str,
     paths: Any,
     root: str = "",
@@ -330,3 +330,42 @@ def run(
         payload.setdefault("elapsed_ms", elapsed_ms)
         payload.setdefault("skipped", skipped)
         return payload
+
+
+_ERROR_HINTS = {
+    "program_error": (
+        "the file map is INPUT['files'] (a list of {path, text}); "
+        "set RESULT = ... before the program ends"
+    ),
+    "no_result": "assign RESULT before the program ends",
+    "import_not_allowed": (
+        "only allowlisted stdlib modules may be imported; `paths` already "
+        "expands globs, so iterate INPUT['files'] instead"
+    ),
+    "name_not_allowed": "open/exec/eval/... are blocked; read files through INPUT['files']",
+    "dunder_attribute": "dunder attribute access is blocked",
+    "timeout": "the program exceeded timeout_ms; narrow the paths or the work",
+    "result_too_large": "return a smaller RESULT or raise max_result_bytes",
+    "path_outside_root": "paths must stay inside root",
+    "input_too_large": "narrow paths or the per-file size",
+    "program_failed": "the child produced no result; check stderr/message",
+}
+
+
+def run(
+    program: str,
+    paths: Any,
+    root: str = "",
+    timeout_ms: int = DEFAULT_TIMEOUT_MS,
+    max_result_bytes: int = MAX_RESULT_BYTES,
+) -> Dict[str, Any]:
+    """Run one restricted program over repository files; return its JSON result."""
+    result = _run_impl(
+        program, paths, root=root, timeout_ms=timeout_ms,
+        max_result_bytes=max_result_bytes,
+    )
+    if isinstance(result, dict) and not result.get("ok"):
+        hint = _ERROR_HINTS.get(str(result.get("error") or ""))
+        if hint:
+            result.setdefault("hint", hint)
+    return result

@@ -494,6 +494,7 @@ class OUMVGateway:
             *( [env_be] if env_be else [] ),
             "http://localhost:8080/__oumv/rpc",
             "http://localhost:8000/__oumv/rpc",
+            "http://localhost:3000/__oumv/rpc",
             "http://localhost:3001/__oumv/rpc",
             "http://localhost:5000/__oumv/rpc",
             "http://localhost:9000/__oumv/rpc",
@@ -1207,31 +1208,64 @@ class OUMVGateway:
         except Exception:
             pass
 
+        fe_stack = stack_info.get("frontend") or {}
         be_stack = stack_info.get("backend") or {}
-        be_unsupported = bool(be_stack) and not be_stack.get("oumv_supported", True) and not be
+        fe_detected, be_detected = bool(fe_stack), bool(be_stack)
+
+        def _role_block(connected: Optional[Dict[str, Any]], stack: Dict[str, Any]) -> Dict[str, Any]:
+            if connected:
+                block = dict(connected)
+                block["status"] = "LIVE"
+                block.setdefault("tip", "Live DevServer connected.")
+                return block
+            if not stack:
+                return {"status": "NOT_DETECTED"}
+            supported = bool(stack.get("oumv_supported", True))
+            if not supported:
+                return {
+                    "status": "UNSUPPORTED",
+                    "framework": stack.get("framework", "node"),
+                    "provider": stack.get("provider", "node"),
+                    "tip": (f"No live runtime adapter for {stack.get('framework', 'this stack')} yet; "
+                            "static brief/observe/understand/graph/index still work."),
+                }
+            return {
+                "status": "STATIC_SUPPORTED",
+                "framework": stack.get("framework", "None"),
+                "provider": stack.get("provider"),
+                "tip": ("Static OUMV works offline: brief/observe/understand/graph/index. "
+                        "Run 'tokensafe dev' only for live DOM/state."),
+            }
+
+        if fe or be:
+            overall = "LIVE"
+        elif any(bool((stack_info.get(kind) or {}).get("oumv_supported", True))
+                 for kind in ("frontend", "backend")) and (fe_detected or be_detected):
+            overall = "STATIC_READY"
+        elif fe_detected or be_detected:
+            overall = "STATIC_ONLY"
+        else:
+            overall = "NO_STACK"
 
         result: Dict[str, Any] = {
             "mode": "OUT_OF_THE_BOX_HYBRID",
-            "frontend": fe or {
-                "status": "DISCONNECTED",
-                "framework": (stack_info.get("frontend") or {}).get("framework", "None"),
-                "tip": "Static AST analysis active. Run 'tokensafe dev' (zero repo footprint) for live Vite OUMV.",
+            "status": overall,
+            "live": {"frontend": bool(fe), "backend": bool(be)},
+            "static": {
+                "ready": True,
+                "actions": ["brief", "observe", "understand", "graph", "index"],
             },
-            "backend": be or ({
-                "status": "UNSUPPORTED",
-                "framework": be_stack.get("framework", "node"),
-                "provider": be_stack.get("provider", "node"),
-                "tip": f"No OUMV runtime adapter for {be_stack.get('framework', 'Node.js')} yet (planned). Use repo_map, smart_read_file, and scoped_search for backend code.",
-            } if be_unsupported else {
-                "status": "DISCONNECTED",
-                "framework": be_stack.get("framework", "None"),
-                "tip": "Static AST analysis active. When backend DevServer starts (port 8080/8000), live OUMV auto-connects.",
-            }),
+            "next": "oumv(action='brief', target='<file|symbol>')",
+            "frontend": _role_block(fe, fe_stack),
+            "backend": _role_block(be, be_stack),
             "adapters": cls._adapter_lifecycle(stack_info, fe, be),
             "staticIntelligence": "ACTIVE (L0/L1/L2 AST observation & cross-stack linking ready)",
             # Actionable rows verbatim; tooling/library packages folded into one
             # line per role (the full list stays in detect_project_stack).
-            "detectedStack": compact_detected_stack(stack_info),
+            "detectedStack": {
+                k: v for k, v in compact_detected_stack(stack_info).items()
+                if k not in ("workspace", "frontend", "backend")
+            },
             "workspace": ws,
         }
         # A folder of repositories is the common multi-root shape (hosts report
@@ -1288,6 +1322,8 @@ class OUMVGateway:
                     "adapter": item.get("adapter"),
                     "status": item.get("status"),
                     "effective": item.get("effective"),
+                    "staticFallback": item.get("effective") in ("supported", "partial"),
+                    "detail": ((item.get("lifecycle") or {}).get("health") or {}).get("detail"),
                     "lifecycle": {
                         "state": (item.get("lifecycle") or {}).get("state"),
                         "health": {
@@ -1365,8 +1401,8 @@ class OUMVGateway:
             elif effective == "planned":
                 state, health = "UNSUPPORTED", "unsupported"
                 detail = (
-                    f"{f'{profile}/{provider}' if provider else profile} has no implemented OUMV runtime adapter yet. "
-                    "Do not use the oumv tool for this profile — use repo_map, smart_read_file, and scoped_search instead."
+                    f"{f'{profile}/{provider}' if provider else profile} has no implemented OUMV "
+                    "runtime adapter yet; static brief/observe/understand/graph/index still work."
                 )
             else:
                 state, health = "DISCOVER", "unavailable"
@@ -1388,8 +1424,12 @@ class OUMVGateway:
                 },
             }
 
-        adapters.append(_entry("frontend", fe, fe_detected, fe_info))
-        adapters.append(_entry("backend", be, be_detected, be_info))
+        # Only detected profiles get a row: a backend-only repo used to emit a
+        # phantom frontend/unknown "unsupported" entry (and vice versa).
+        if fe_detected:
+            adapters.append(_entry("frontend", fe, True, fe_info))
+        if be_detected:
+            adapters.append(_entry("backend", be, True, be_info))
         return adapters
 
     @staticmethod

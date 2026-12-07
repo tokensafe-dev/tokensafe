@@ -412,7 +412,18 @@ def build_brief(workspace: str, target: str, symbol: Optional[str] = None,
     evidence = {
         "provenance": "static",
         "sourceAdapter": "tokensafe-graph-engine",
-        "confidence": "probable",
+        # The skeleton/exports/props/state/version are exact file text; only the
+        # text-level call sites are probable (graph edges are confirmed).
+        "confidence": "mixed",
+        "static": True,
+        "sections": {
+            "file": "confirmed",
+            "skeleton": "confirmed",
+            "exports": "confirmed",
+            "publicProps": "confirmed",
+            "moduleState": "confirmed",
+            "callSites": "probable",
+        },
     }
     if not raw:
         return {

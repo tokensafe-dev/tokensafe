@@ -162,5 +162,54 @@ input PostInput { title: String }
         self.assertIn("model User", sliced)
 
 
+class TestRangedSchemaRead(unittest.TestCase):
+    """An explicit line range is a read, even for schema/SQL files."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir, True)
+
+    def _write(self, name, text):
+        path = os.path.join(self.dir, name)
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        return path
+
+    def _read(self, path, start, end):
+        from tokensafe.mcp_server import handle_tool_call
+        res = handle_tool_call("smart_read_file", {
+            "root": self.dir,
+            "path": os.path.basename(path),
+            "start_line": start,
+            "end_line": end,
+        })
+        self.assertNotIn("isError", res, res)
+        return res["content"][0]["text"]
+
+    def test_ranged_prisma_read_returns_raw_lines(self):
+        text = "\n".join(f"model M{i} {{ id Int @id }}" for i in range(20))
+        path = self._write("schema.prisma", text)
+        out = self._read(path, 3, 6)
+        self.assertIn("TOCP Raw Slice", out)
+        self.assertNotIn("Schema Slice", out)
+        self.assertIn("model M2", out)
+
+    def test_ranged_sql_dump_returns_raw_lines(self):
+        text = "\n".join(f"INSERT INTO t VALUES ({i});" for i in range(40))
+        path = self._write("dump.sql", text)
+        out = self._read(path, 5, 8)
+        self.assertIn("TOCP Raw Slice", out)
+        self.assertNotIn("SQL DDL skeleton", out)
+        self.assertIn("VALUES (4)", out)
+
+    def test_ranged_openapi_returns_raw_lines(self):
+        spec = {"openapi": "3.0.3", "paths": {"/x": {"get": {"summary": "x"}}}}
+        path = self._write("openapi.json", json.dumps(spec, indent=2))
+        out = self._read(path, 1, 4)
+        self.assertIn("TOCP Raw Slice", out)
+        self.assertNotIn("## Paths", out)
+        self.assertIn("openapi", out)
+
+
 if __name__ == "__main__":
     unittest.main()

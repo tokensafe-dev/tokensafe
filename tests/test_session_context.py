@@ -251,8 +251,9 @@ class TestOumvWorkspaceRouting(unittest.TestCase):
         self.assertNotIn("isError", res, res["content"][0]["text"])
         payload = json.loads(res["content"][0]["text"])
         self.assertEqual(payload["workspace"], self.repo)
-        self.assertEqual(payload["detectedStack"]["workspace"], self.repo)
-        self.assertEqual(payload["detectedStack"]["frontend"]["framework"], "react")
+        self.assertEqual(payload["workspace"], self.repo)
+        self.assertEqual(payload["frontend"]["framework"], "react")
+        self.assertEqual(payload["frontend"]["status"], "STATIC_SUPPORTED")
 
     def test_workspace_dir_is_honored(self):
         import json

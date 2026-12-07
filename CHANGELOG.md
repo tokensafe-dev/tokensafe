@@ -4,6 +4,30 @@
 
 ### Fixed
 
+- **An explicit line range is a read, even for schema/SQL files.** A ranged
+  `smart_read_file` on `schema.prisma`, a SQL dump, OpenAPI, lockfiles or a
+  log used to return the digest/reduced form and ignore the range; the model
+  then raw-read the lines. Those reducers now run only when no range is given,
+  and the range path does its own paging and `RAW_SLICE` accounting.
+- **`run_helper(compute)` explains its contract and stops billing failures.**
+  The schema now documents `INPUT = {"root", "files": [{"path", "text"}]}` and
+  the allowed imports; `program_error`/`import_not_allowed` return a hint that
+  names `INPUT['files']` and `paths` globs. A failed program no longer records
+  its input bytes as measured savings (a NameError claimed 33,976 tokens).
+- **`scoped_search` accepts `pattern` and does not scan obvious regex twice.**
+  The host rejected `pattern` before dispatch; it and `file_path` are declared
+  aliases now. Batch queries with `|`/class escapes run as regex up front
+  instead of a literal pass plus retry, and a result cap says how many files
+  were not scanned instead of calling the scan complete.
+- **OUMV status is a verdict, not a live-endpoint probe.** `status` now has a
+  top-level `STATIC_READY`/`LIVE`/`NO_STACK`, `live`, `static.actions` and a
+  `next` brief hint; a backend-only repo no longer reports a phantom
+  `frontend/unknown` (and vice versa), and the compact form keeps the static
+  fallback detail. `status` no longer marks OUMV as used, so the read/edit
+  advisory still says "call brief" and `apply_edits` no longer records
+  `oumv_informed` from a status-only session. `brief` labels exact sections
+  `confirmed` and call sites `probable`, and the tool/installer/routing text
+  is brief-first. Adoption metrics count substantive actions separately.
 - **The turn footer counts the whole user turn again.** Antigravity stops the
   loop while it waits for a background task and on the budget nudge; those
   Stops wrote `TURN_END`, and the next step opened a new `TURN_START` even
