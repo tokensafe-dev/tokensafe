@@ -48,7 +48,7 @@ whenever a hotspot is present.
   "test_command": "",
   "test_timeout_seconds": 120,
   "check_ci": true,
-  "semantic_critic": {"enabled": false, "max_bundle_tokens": 4000, "provider": "cloud"},
+  "semantic_critic": {"enabled": false, "blocking": true, "max_bundle_tokens": 4000, "provider": "cloud"},
   "rollout": {
     "stage": "report",
     "probation_clean_tier0": 10,
@@ -312,8 +312,14 @@ window, baseline, percentile reporting, synthetic + opt-in repositories) is in
 - Deletions and renames are analysed against the pre-image (`git show base:path`):
   a public symbol, a hub, a critical path or remaining text references escalate
   the change instead of hiding behind a post-change graph.
-- The semantic critic is opt-in, secret-redacted on both sides, token-bounded,
-  and reports `*_unparsed` when the provider answers outside the review schema.
+- The semantic critic is opt-in, secret-redacted on both sides and token-bounded.
+  A parsed `blocker` escalates to `tier_2` only when blocking is enabled: the
+  CLI policy key `blocking` defaults to **true**, the hosted GitHub/GitLab
+  setting `semantic_critic_blocking` defaults to **false** (advisory).
+  `*_unparsed`, `unavailable`, `skipped_no_license` and `skipped_empty` are
+  reported as status, never as a clean review. The CLI waits 25 s for the
+  critic (server 12 s); the BYOK fallback model is
+  `TOKENSAFE_REVIEW_GEMINI_MODEL` (default `gemini-2.5-flash`).
 
 ## GitHub App
 

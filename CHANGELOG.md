@@ -131,6 +131,17 @@
   (`mode=review`); prompt-mode calls get a 410, and the remote MCP server no
   longer advertises `distill_prompt`. The L3 team cache now has its own
   explicit `team_cache` consent instead of riding on the removed booster flag.
+- **The Review Gatekeeper critic got its missing guardrails.** The CLI now
+  waits 25 s for the critic (the server allows 12 s for Gemini plus license
+  and team lookups), so a slow provider no longer reports `unavailable` while
+  the server is still answering. A parsed critic `blocker` fails the gate only
+  when blocking is enabled: the CLI policy key `blocking` defaults to true
+  (unchanged behavior), the hosted GitHub/GitLab setting
+  `semantic_critic_blocking` defaults to false; hosted findings and
+  `critic_blocked` are now persisted in the review decision. The review prompt
+  no longer claims AST slicing the app does not send, and release rollout warns
+  when `GEMINI_API_KEY` is missing (read from `/api/admin/overview` with
+  `TOKENSAFE_ADMIN_KEY`).
 
 ## 5.10.1
 

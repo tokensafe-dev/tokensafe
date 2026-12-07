@@ -364,6 +364,15 @@ class TestEvidenceAndCritic(unittest.TestCase):
         self.assertEqual(status, "cloud_gemini_unparsed")
         self.assertEqual(findings, [])
 
+    def test_critic_timeout_is_unavailable(self):
+        with patch(
+            "tokensafe.license_manager.LicenseManager.get_active_license_key", return_value="TS2_FAKE"
+        ), patch("urllib.request.urlopen", side_effect=TimeoutError("timed out")), \
+             patch.dict(os.environ, {"GEMINI_API_KEY": ""}, clear=False):
+            status, findings = run_semantic_critic("review this")
+        self.assertEqual(status, "unavailable")
+        self.assertEqual(findings, [])
+
     def test_critic_bundle_respects_hard_cap(self):
         risk = RiskAssessment(
             tier="tier_2",
