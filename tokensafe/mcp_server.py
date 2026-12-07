@@ -484,7 +484,8 @@ def _foreign_root_note(cwd: str) -> str:
     return (
         f"  ⇢ `{target}` is outside this session's root (`{primary}`) and has an "
         f"OUMV-supported stack ({label}): call the oumv tool with "
-        f"action='status', workspace_dir='{target}' before editing here."
+        f"action='brief', target='<file|symbol>', workspace_dir='{target}' before a first read "
+        f"(action='status' only when the root/stack is unknown)."
     )
 
 
@@ -1267,6 +1268,9 @@ TOOLS = [{'name': 'smart_read_file',
   'description': 'Search replacing grep/find: query+scope, or queries=[{query|pattern,type,path,glob}] batch (max 20).',
   'inputSchema': {'type': 'object',
                   'properties': {'query': {'type': 'string'},
+                                 'pattern': {'type': 'string',
+                                             'description': 'Alias for query (the handler accepts it)'},
+                                 'file_path': {'type': 'string', 'description': 'Alias for path'},
                                  'mode': {'type': 'string',
                                           'description': 'auto|text|regex|glob|fuzzy|git'},
                                  'scope': {'type': 'string',
@@ -1280,7 +1284,19 @@ TOOLS = [{'name': 'smart_read_file',
                                  'queries': {'type': 'array',
                                              'maxItems': 20,
                                              'description': 'batch items: {pattern, type?, path?, glob?}',
-                                             'items': {'type': 'object'}}}}},
+                                             'items': {'type': 'object',
+                                                       'properties': {
+                                                           'pattern': {'type': 'string'},
+                                                           'query': {'type': 'string'},
+                                                           'type': {'type': 'string'},
+                                                           'path': {'type': 'string'},
+                                                           'glob': {'type': 'string'},
+                                                           'file_type': {'type': 'string'},
+                                                           'scope': {'type': 'string'},
+                                                           'case_sensitive': {'type': 'boolean'},
+                                                           'max_results': {'type': 'integer'},
+                                                           'output_mode': {'type': 'string'}
+                                                       }}}}}},
  {'name': 'apply_edits',
   'annotations': {'readOnlyHint': False, 'destructiveHint': False},
   'description': 'Multi-hunk editor (up to 50 files) with optional inline verify. Multi-line '
@@ -1403,8 +1419,10 @@ TOOLS = [{'name': 'smart_read_file',
   'annotations': {'readOnlyHint': False},
   'description': "Call this FIRST on an OUMV-supported stack (React/Vue/Solid/Angular+Vite, Go Gin/Chi/net-http, "
                  "FastAPI/Starlette/Flask/Django, Express/Fastify/Next.js, Elysia, ASP.NET Core, Spring Boot, "
-                 "Laravel/Symfony): 'status' first, then 'brief' (target= file|symbol) or 'observe' L0-L4 instead "
-                 "of a first read; 'understand' (query=) before edits. Other actions: 'verify' (verify_action=), "
+                 "Laravel/Symfony): 'brief' (target= file|symbol) or 'observe' L0-L4 instead of a first "
+                 "read; use 'status' only when the root/stack is unknown; 'understand' (query='impact') "
+                 "before edits. A DISCONNECTED live runtime is not unavailable: reads work offline via the "
+                 "static graph. Other actions: 'verify' (verify_action=), "
                  "'mutate' (OCC edit, expectedVersion=), 'graph', 'index' (query, kinds?, limit?), 'preview' "
                  "(batch= dry-run), 'build' (timeout_ms=), 'cancel' (requestId=). Reads work offline via the "
                  "static graph; writes need Solo+ (read-only on guest/free).",
@@ -1501,10 +1519,16 @@ TOOLS = [{'name': 'smart_read_file',
                                  'command': {'type': 'string'},
                                  'code': {'type': 'string'},
                                  'program': {'type': 'string',
-                                             'description': 'compute: restricted Python source; set RESULT'},
+                                             'description': ("compute: restricted Python source. INPUT = "
+                                                             "{\"root\": abs, \"files\": [{\"path\", \"text\"}]}; "
+                                                             "assign RESULT. Allowed imports: json, re, math, "
+                                                             "statistics, collections, itertools, functools, "
+                                                             "operator, string, datetime, decimal, fractions, "
+                                                             "heapq, bisect, textwrap, unicodedata")},
                                  'paths': {'type': 'array',
                                            'items': {'type': 'string'},
-                                           'description': 'compute: repo-relative globs/files (max 200)'},
+                                           'description': ("compute: repo-relative globs/files (max 200); "
+                                                           "their contents arrive in INPUT[\"files\"]")},
                                  'max_result_bytes': {'type': 'integer',
                                                       'description': 'compute: JSON result cap (default 64 KiB)'},
                                  'file_path': {'type': 'string'},
@@ -3219,10 +3243,13 @@ def _run_compute_action(args: dict) -> dict:
         timeout_ms=args.get("timeout_ms") or 5000,
         max_result_bytes=args.get("max_result_bytes") or 65536,
     )
+    ok = bool(result.get("ok"))
     try:
         tracker = _get_safe_tracker()
-        input_bytes = int(result.get("input_bytes") or 0)
-        result_bytes = int(result.get("result_bytes") or 0)
+        # A failed program delivered no answer: do not claim its input bytes
+        # as saved (a NameError used to record 33,976 measured tokens).
+        input_bytes = int(result.get("input_bytes") or 0) if ok else 0
+        result_bytes = int(result.get("result_bytes") or 0) if ok else 0
         tracker.record_event(
             session_id=_mcp_session_id(),
             event_type="REPO_COMPUTE",
@@ -3231,6 +3258,8 @@ def _run_compute_action(args: dict) -> dict:
             details={
                 "files": int(result.get("files_read") or 0),
                 "error": result.get("error") or "",
+                "hint": result.get("hint") or "",
+                "ok": ok,
                 "elapsed_ms": int(result.get("elapsed_ms") or 0),
             },
         )
@@ -3794,7 +3823,11 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
         if ws:
             args = dict(args, workspace_dir=ws)
             oumv_call_meta["workspace"] = os.path.basename(os.path.realpath(ws))
-            _note_oumv_used(ws)
+            # `status` is a probe, not use: marking it here silenced the
+            # read/edit advisory that says "now call brief" (the paidz session
+            # called status twice and never briefed).
+            if action in ("brief", "observe", "understand", "mutate", "verify"):
+                _note_oumv_used(ws)
         if file_target:
             args = dict(args, target=args.get("target") or file_target)
         mapped = _OUMV_ACTIONS[action]
@@ -3840,7 +3873,8 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
             details.update(oumv_call_meta)
         elif requested_name.startswith("oumv_"):
             details["action"] = requested_name[len("oumv_"):]
-            _note_oumv_used(str(args.get("workspace_dir") or ""))
+            if details["action"] != "status":
+                _note_oumv_used(str(args.get("workspace_dir") or ""))
         elif requested_name == "repo_map":
             # Without the view, graph vs tree is invisible in adoption data.
             details["view"] = str(args.get("view") or "graph").strip().lower()
@@ -4090,7 +4124,7 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
         # Bloated lockfiles (package-lock.json, Cargo.lock, poetry.lock, pnpm-lock.yaml):
         # Extract compact dependency bill with reversible hash anchor instead of a 30k token dump.
         from tokensafe.format_parsers.lockfiles import LockfileReducer
-        if LockfileReducer.is_lockfile(path):
+        if LockfileReducer.is_lockfile(path) and start_line is None and end_line is None:
             try:
                 with open(path, "r", encoding="utf-8", errors="replace") as f:
                     raw_lock_text = f.read()
@@ -4112,7 +4146,7 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
         # Tabular and database dump files (CSV, TSV, SQL, HAR):
         # Extract schema, data types, and sample rows instead of dumping 10k rows into context.
         from tokensafe.format_parsers.tabular import TabularReducer
-        if TabularReducer.is_tabular_or_dump(path):
+        if TabularReducer.is_tabular_or_dump(path) and start_line is None and end_line is None:
             try:
                 with open(path, "r", encoding="utf-8", errors="replace") as f:
                     raw_data_text = f.read()
@@ -4165,7 +4199,7 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                 pass
 
         # Kubernetes manifests (.yaml / .yml with multiple resources):
-        if path.lower().endswith((".yaml", ".yml")):
+        if path.lower().endswith((".yaml", ".yml")) and start_line is None and end_line is None:
             from tokensafe.format_parsers.docker_k8s import ContainerAndK8sReducer
             try:
                 with open(path, "r", encoding="utf-8", errors="replace") as f:
@@ -4186,7 +4220,7 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                 pass
 
         # Structured NDJSON / JSON log files (.ndjson, .log, .jsonl):
-        if path.lower().endswith((".ndjson", ".log", ".jsonl")):
+        if path.lower().endswith((".ndjson", ".log", ".jsonl")) and start_line is None and end_line is None:
             from tokensafe.format_parsers.json_log import JSONLogReducer
             try:
                 with open(path, "r", encoding="utf-8", errors="replace") as f:
@@ -4212,7 +4246,7 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
         # symbol returns the exact node/object block instead of the whole scene.
         from tokensafe.format_parsers.game_assets import GameAssetSlicer
         game_kind = GameAssetSlicer.detect(path)
-        if game_kind:
+        if game_kind and start_line is None and end_line is None:
             sliced_game, ginfo = GameAssetSlicer.slice_file(os.path.abspath(path), symbol or "")
             if sliced_game:
                 orig_t = st.st_size // 4
@@ -4232,7 +4266,7 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
         # `symbol` carries the target (a spec path, model, type or table); an empty
         # symbol yields a compact overview instead of a 20k-50k token dump.
         schema_kind = SchemaSlicer.detect(os.path.abspath(path))
-        if schema_kind:
+        if schema_kind and start_line is None and end_line is None:
             sliced, sinfo = SchemaSlicer.slice_file(os.path.abspath(path), target=(symbol or ""))
             if sliced:
                 orig_t = st.st_size // 4
@@ -5033,6 +5067,9 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
         text += "- repo_map sessions: " + _counts({k: repo_sessions.get(k, 0) for k in
                                                     ("graph", "tree", "api", "importers", "unknown")}) + "\n"
         text += "- oumv actions: " + _counts(oumv_actions) + "\n"
+        text += (f"- oumv depth: {adoption.get('oumv_substantive_calls', 0)} substantive calls · "
+                 f"{adoption.get('sessions_with_brief', 0)} brief sessions · "
+                 f"{adoption.get('sessions_with_understand', 0)} understand sessions\n")
         text += "- scoped_search modes: " + _counts(search_modes) + "\n"
         text += "- run_helper actions: " + _counts(helper_actions) + "\n"
         text += (f"- God Nodes: {graph.get('calls', 0)} calls / {graph.get('sessions', 0)} sessions vs "
@@ -5297,7 +5334,8 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
             )
 
         raw_scope = str(args.get("scope") or "all").strip()
-        raw_path = args.get("project_path") or args.get("path") or args.get("root_dir") or args.get("directory")
+        raw_path = (args.get("project_path") or args.get("path") or args.get("root_dir")
+                    or args.get("directory") or args.get("file_path"))
         active_ws = _workspace_root()
 
         # `cwd` is the single-mode base as well, not just batch mode: agents editing a
@@ -5779,8 +5817,9 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
             if ws_err:
                 return _fallback_error("oumv_status", ws_err)
             ws = ws or _oumv_default_workspace() or safe_getcwd()
-            res = OUMVGateway.status(workspace_dir=ws, verbose=bool(args.get("verbose")))
-            return {"content": [{"type": "text", "text": json.dumps(res, indent=2, ensure_ascii=False)}]}
+            res = OUMVGateway.status(workspace_dir=ws, verbose=bool(args.get("verbose")),
+                                 mark_used=False)
+            return {"content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False, separators=(",", ":"))}]}
         except Exception as e:
             return _fallback_error("oumv_status", f"failed to check OUMV status: {e}")
 
@@ -5818,7 +5857,7 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
             # Deliberately do NOT seed the read cache: brief returns signatures,
             # while a later read may return the raw body for files <200 lines.
             # A pointer would then claim the model already saw text it never got.
-            return {"content": [{"type": "text", "text": json.dumps(res, indent=2, ensure_ascii=False)}]}
+            return {"content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False, separators=(",", ":"))}]}
         except Exception as e:
             return _fallback_error("oumv_brief", f"failed to build brief: {e}")
 
@@ -6387,8 +6426,9 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                 # joined twice.
                 q_spec: Dict[str, Any] = {
                     "pattern": args.get("query") or args.get("pattern"),
-                    "type": args.get("type", "text"),
                 }
+                if args.get("type") is not None:
+                    q_spec["type"] = args.get("type")
                 has_explicit_root = bool(args.get("root") or args.get("cwd") or args.get("project_path"))
                 for key in ("path", "glob", "file_type", "scope", "output_mode",
                             "case_sensitive", "max_results", "use_regex"):

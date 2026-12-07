@@ -1155,6 +1155,9 @@ class MetricsTracker:
         cutoff = (datetime.now() - timedelta(days=window)).isoformat()
         tool_calls = 0
         oumv_calls = 0
+        substantive_calls = 0
+        brief_sessions: set = set()
+        understand_sessions: set = set()
         by_action: Dict[str, int] = {}
         edit_sessions: set = set()
         supported_edit_sessions: set = set()
@@ -1191,6 +1194,13 @@ class MetricsTracker:
                         or (tool[len("oumv_"):] if tool.startswith("oumv_") else "unknown")
                     )
                     by_action[action] = by_action.get(action, 0) + 1
+                    if action in ("brief", "observe", "understand", "mutate", "verify"):
+                        substantive_calls += 1
+                    sid_text = str(row["session_id"])
+                    if action == "brief":
+                        brief_sessions.add(sid_text)
+                    elif action == "understand":
+                        understand_sessions.add(sid_text)
             else:
                 sid = str(row["session_id"])
                 edit_sessions.add(sid)
@@ -1210,6 +1220,10 @@ class MetricsTracker:
             "window_days": window,
             "tool_calls": tool_calls,
             "oumv_calls": oumv_calls,
+            "oumv_substantive_calls": substantive_calls,
+            "oumv_substantive_share": _share(substantive_calls, tool_calls),
+            "sessions_with_brief": len(brief_sessions),
+            "sessions_with_understand": len(understand_sessions),
             "oumv_call_share": _share(oumv_calls, tool_calls),
             "oumv_by_action": dict(sorted(by_action.items(), key=lambda kv: (-kv[1], kv[0]))),
             "edit_sessions": len(edit_sessions),

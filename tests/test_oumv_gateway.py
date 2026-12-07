@@ -98,8 +98,12 @@ class TestOUMVGateway(unittest.TestCase):
         status = OUMVGateway.status(workspace_dir=self.test_dir)
         self.assertIn("frontend", status)
         self.assertIn("backend", status)
-        self.assertEqual(status["frontend"]["status"], "DISCONNECTED")
-        self.assertEqual(status["backend"]["status"], "DISCONNECTED")
+        self.assertEqual(status["frontend"]["status"], "NOT_DETECTED")
+        self.assertEqual(status["backend"]["status"], "NOT_DETECTED")
+        self.assertEqual(status["status"], "NO_STACK")
+        self.assertEqual(status["live"], {"frontend": False, "backend": False})
+        self.assertTrue(status["static"]["ready"])
+        self.assertIn("brief", status["next"])
         # No detected stack -> no adapter lifecycle entries (honest empty list)
         self.assertEqual(status.get("adapters"), [])
 
@@ -128,6 +132,30 @@ class TestOUMVGateway(unittest.TestCase):
         # Adapter Contract fields present
         self.assertTrue(fe_adapter["capabilities"])
         self.assertEqual(fe_adapter["security"]["workspaceBoundary"], True)
+
+    def test_backend_only_status_has_no_phantom_frontend(self):
+        with open(os.path.join(self.test_dir, "pyproject.toml"), "w", encoding="utf-8") as handle:
+            handle.write("[project]\nname = 'svc'\ndependencies = ['fastapi']\n")
+        with patch("tokensafe.oumv_gateway.get_active_workspace", return_value=self.test_dir):
+            status = OUMVGateway.status(workspace_dir=self.test_dir)
+        self.assertEqual(status["status"], "STATIC_READY")
+        self.assertEqual(status["backend"]["status"], "STATIC_SUPPORTED")
+        self.assertEqual(status["frontend"]["status"], "NOT_DETECTED")
+        self.assertEqual({a["profile"] for a in status["adapters"]}, {"backend"})
+        self.assertNotIn("frontend/unknown", [a["adapter"] for a in status["adapters"]])
+        self.assertIn("brief", status["next"])
+
+    def test_frontend_only_status_has_no_phantom_backend(self):
+        with open(os.path.join(self.test_dir, "package.json"), "w", encoding="utf-8") as handle:
+            json.dump({"dependencies": {"react": "^18.2.0"},
+                       "devDependencies": {"vite": "^5.0.0"}}, handle)
+        with patch("tokensafe.oumv_gateway.get_active_workspace", return_value=self.test_dir):
+            status = OUMVGateway.status(workspace_dir=self.test_dir)
+        self.assertEqual(status["status"], "STATIC_READY")
+        self.assertEqual(status["frontend"]["status"], "STATIC_SUPPORTED")
+        self.assertEqual(status["backend"]["status"], "NOT_DETECTED")
+        self.assertEqual({a["profile"] for a in status["adapters"]}, {"frontend"})
+        self.assertNotIn("backend/unknown", [a["adapter"] for a in status["adapters"]])
 
     def test_status_compact_hides_the_capability_matrix(self):
         package_json = {"dependencies": {"react": "^18.2.0"}, "devDependencies": {"vite": "^5.0.0"}}
@@ -180,7 +208,7 @@ class TestOUMVGateway(unittest.TestCase):
 
         with patch.object(OUMVGateway, "_probe_candidates", return_value=None):
             status = OUMVGateway.status(workspace_dir=self.test_dir)
-        self.assertEqual(status["frontend"]["status"], "DISCONNECTED")
+        self.assertEqual(status["frontend"]["status"], "NOT_DETECTED")
         self.assertTrue(status.get("staleRuntimes"))
 
     @patch.object(OUMVGateway, "_rpc_call")
@@ -635,7 +663,7 @@ class TestOUMVGateway(unittest.TestCase):
         os.chmod(corrupt, 0o600)
         with patch.object(OUMVGateway, "_probe_candidates", return_value=None):
             status = OUMVGateway.status(workspace_dir=self.test_dir)
-        self.assertEqual(status["frontend"]["status"], "DISCONNECTED")
+        self.assertEqual(status["frontend"]["status"], "NOT_DETECTED")
         reasons = " ".join(entry.get("reason", "") for entry in status.get("staleRuntimes", []))
         self.assertIn("unreadable", reasons)
 
@@ -648,7 +676,7 @@ class TestOUMVGateway(unittest.TestCase):
         os.utime(path, (old, old))
         with patch.object(OUMVGateway, "_probe_candidates", return_value=None):
             status = OUMVGateway.status(workspace_dir=self.test_dir)
-        self.assertEqual(status["frontend"]["status"], "DISCONNECTED")
+        self.assertEqual(status["frontend"]["status"], "NOT_DETECTED")
         self.assertTrue(any("older than 12 h" in e.get("reason", "") for e in status.get("staleRuntimes", [])))
 
     def test_port_reused_by_non_oumv_listener_is_not_adopted(self):
@@ -665,7 +693,7 @@ class TestOUMVGateway(unittest.TestCase):
 
         with patch.object(OUMVGateway, "_probe_candidates", return_value=None):
             status = OUMVGateway.status(workspace_dir=self.test_dir)
-        self.assertEqual(status["frontend"]["status"], "DISCONNECTED")
+        self.assertEqual(status["frontend"]["status"], "NOT_DETECTED")
         self.assertTrue(any("no live OUMV handshake" in e.get("reason", "") for e in status.get("staleRuntimes", [])))
 
     def test_prune_removes_only_stale_descriptors(self):

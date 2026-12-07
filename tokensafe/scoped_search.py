@@ -1036,9 +1036,13 @@ class ScopedSearch:
                 f"_coverage: scanned {total_scanned_files:,} files, total unknown "
                 f"({stopped_reason}){source_suffix}._"
             )
+        elif coverage_complete and stopped_reason == "max_results" and total_scanned_files < total_files:
+            lines.append(
+                f"_coverage: stopped at the result cap; scanned {total_scanned_files:,}/"
+                f"{total_files:,} files ({total_files - total_scanned_files:,} not scanned){source_suffix}._"
+            )
         elif coverage_complete:
-            cap_note = ", results capped" if stopped_reason == "max_results" else ""
-            lines.append(f"_coverage: scanned {total_scanned_files:,}/{total_files:,} files, complete{cap_note}{source_suffix}._")
+            lines.append(f"_coverage: scanned {total_scanned_files:,}/{total_files:,} files, complete{source_suffix}._")
         else:
             label = "index-only" if stopped_reason == "index_only" else "partial"
             lines.append(

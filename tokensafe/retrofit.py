@@ -1758,8 +1758,9 @@ def format_oumv_workspace_brief(workspace_dir: str, include_live: bool = False) 
             run_hint = "; start live bridge via 'tokensafe dev'" if pkg.get("vite") else ""
             parts.append(
                 f"{label}: OUMV SUPPORTED (read actions are free of charge — use the oumv tool: "
-                f"action='status' first, then 'brief'/'observe'/'understand'; write actions "
-                f"verify/mutate/preview/build need Solo or higher{run_hint})"
+                f"action='brief' for a known file/symbol first; action='status' only when the "
+                f"root/stack is unknown; 'observe'/'understand' for live state and impact; write "
+                f"actions verify/mutate/preview/build need Solo or higher{run_hint})"
             )
         else:
             parts.append(

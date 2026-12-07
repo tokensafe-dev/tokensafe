@@ -89,7 +89,8 @@ class ForeignRootNudgeTest(unittest.TestCase):
         text = result["content"][0]["text"]
         self.assertNotIn("isError", result, text)
         self.assertIn("is outside this session's root", text)
-        self.assertIn("call the oumv tool with action='status'", text)
+        self.assertIn("action='brief'", text)
+        self.assertIn("action='status' only when the root/stack is unknown", text)
         self.assertNotIn("tokensafe:", text)
         self.assertIn(os.path.realpath(self.foreign), text)
         with open(os.path.join(self.foreign, "src", "App.jsx"), encoding="utf-8") as handle:

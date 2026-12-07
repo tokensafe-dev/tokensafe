@@ -68,15 +68,16 @@ class TestRegexRetry(unittest.TestCase):
         self.assertIn("as literal and as regex", res["markdown"])
 
     # --- batch path ------------------------------------------------------
-    def test_batch_text_alternation_is_retried_as_regex(self):
+    def test_batch_text_alternation_is_treated_as_regex_up_front(self):
         from tokensafe.batch_search import execute_batch_search
         out = execute_batch_search(
             [{"pattern": "alpha_handler|beta_handler", "path": "src"}], cwd=self.root
         )
         res = out["results"][0]
         self.assertEqual(res["count"], 2)
-        self.assertTrue(res.get("retried_as_regex"))
-        self.assertIn("auto-retried as regex", out["summary_md"])
+        self.assertFalse(res.get("retried_as_regex"))
+        self.assertNotIn("regex_note", res)
+        self.assertNotIn("auto-retried as regex", out["summary_md"])
 
     def test_batch_genuine_literal_pipe_is_not_reinterpreted(self):
         from tokensafe.batch_search import _execute_single_query
@@ -84,12 +85,28 @@ class TestRegexRetry(unittest.TestCase):
         self.assertEqual(res["count"], 1)
         self.assertNotIn("regex_note", res)
 
-    def test_batch_zero_both_ways_is_explained(self):
+    def test_batch_zero_regex_is_reported_as_regex(self):
         from tokensafe.batch_search import execute_batch_search
         out = execute_batch_search([{"pattern": "nope_zz|nada_qq"}], cwd=self.root)
         self.assertEqual(out["results"][0]["count"], 0)
         self.assertFalse(out["results"][0].get("retried_as_regex"))
-        self.assertIn("as literal and as regex", out["summary_md"])
+        self.assertIn("[regex]", out["summary_md"])
+        self.assertNotIn("as literal and as regex", out["summary_md"])
+
+    def test_batch_literal_pipe_occurrence_still_runs_regex(self):
+        from tokensafe.batch_search import execute_batch_search
+        path = os.path.join(self.root, "src", "literal.py")
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write("x = alpha_handler|beta_handler\n")
+        out = execute_batch_search(
+            [{"pattern": "alpha_handler|beta_handler"}], cwd=self.root
+        )
+        res = out["results"][0]
+        files = {m["file"] for m in res["matches"]}
+        self.assertIn("src/literal.py", files)
+        self.assertIn("src/alpha.py", files)
+        self.assertIn("src/beta.py", files)
+        self.assertFalse(res.get("retried_as_regex"))
 
     def test_batch_explicit_regex_type_unchanged(self):
         from tokensafe.batch_search import _execute_single_query

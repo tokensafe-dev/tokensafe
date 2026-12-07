@@ -87,6 +87,39 @@ class TestRepoCompute(unittest.TestCase):
         self.assertIn('"files": 2', result["content"][0]["text"])
 
 
+    def test_program_error_hint_names_input_files(self):
+        result = repo_compute.run("RESULT = FILES", ["**/*.py"], root=self.root)
+        self.assertFalse(result.get("ok"))
+        self.assertEqual(result.get("error"), "program_error")
+        self.assertIn("INPUT['files']", result.get("hint") or "")
+
+    def test_import_error_hint_points_at_paths(self):
+        result = repo_compute.run("import glob\nRESULT = 1", ["**/*.py"], root=self.root)
+        self.assertFalse(result.get("ok"))
+        self.assertEqual(result.get("error"), "import_not_allowed")
+        self.assertIn("paths", result.get("hint") or "")
+
+    def test_failed_compute_records_no_savings(self):
+        data = os.path.join(self.root, "compute_data")
+        os.environ["TOKENSAFE_DATA_DIR"] = data
+        os.environ["TOKENSAFE_DB_PATH"] = os.path.join(data, "metrics.db")
+        self.addCleanup(os.environ.pop, "TOKENSAFE_DATA_DIR", None)
+        self.addCleanup(os.environ.pop, "TOKENSAFE_DB_PATH", None)
+        handle_tool_call("run_helper", {
+            "action": "compute",
+            "program": "RESULT = FILES",
+            "paths": ["**/*.py"],
+            "root": self.root,
+        })
+        from tokensafe.metrics import MetricsTracker
+        events = MetricsTracker().get_recent_events(limit=20)
+        compute = [e for e in events if e["event_type"] == "REPO_COMPUTE"]
+        self.assertTrue(compute)
+        self.assertEqual(compute[-1]["saved_tokens"], 0)
+        self.assertFalse(compute[-1]["details"].get("ok"))
+        self.assertIn("INPUT['files']", compute[-1]["details"].get("hint") or "")
+
+
 class TestImagePeek(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

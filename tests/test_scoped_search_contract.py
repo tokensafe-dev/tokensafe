@@ -41,7 +41,8 @@ class TestScopedSearchContract(unittest.TestCase):
         self.assertEqual(res["coverage"]["stopped_reason"], "max_results")
         self.assertLessEqual(res["scanned_files"], res["total_files"])
         self.assertEqual(res["total_files"], 5)
-        self.assertIn("results capped", res["markdown"])
+        self.assertIn("stopped at the result cap", res["markdown"])
+        self.assertIn("not scanned", res["markdown"])
 
     def test_every_disk_answer_carries_coverage(self):
         from tokensafe.scoped_search import ScopedSearch

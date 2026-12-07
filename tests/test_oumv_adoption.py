@@ -63,6 +63,35 @@ class OumvAdoptionTest(unittest.TestCase):
         self.assertTrue(OUMVGateway.was_recently_used(self.tmp))
         self.assertIsNone(get_oumv_read_edit_advisory(self.tmp, app, "session-b"))
 
+    def test_status_tool_call_does_not_silence_the_advisory(self):
+        app = self._react_repo()
+        handle_tool_call("oumv", {"action": "status", "workspace_dir": self.tmp})
+        self.assertFalse(OUMVGateway.was_recently_used(self.tmp))
+        note = get_oumv_read_edit_advisory(self.tmp, app, "session-status")
+        self.assertIsNotNone(note)
+        self.assertIn("brief", note)
+
+    def test_status_only_does_not_mark_edits_oumv_informed(self):
+        self._react_repo()
+        self._write("src/a.ts", "export function foo() { return 1; }\n")
+        handle_tool_call("oumv", {"action": "status", "workspace_dir": self.tmp})
+        result = handle_tool_call("apply_edits", {
+            "root": self.tmp,
+            "verify": "off",
+            "edits": [{
+                "path": "src/a.ts",
+                "hunks": [{
+                    "target": "export function foo() { return 1; }",
+                    "replacement": "export function foo() { return 2; }",
+                }],
+            }],
+        })
+        self.assertNotIn("isError", result, result)
+        events = MetricsTracker().get_recent_events(limit=30)
+        batch = next(ev for ev in events if ev["event_type"] == "BATCH_EDIT")
+        self.assertIs(batch["details"].get("oumv_supported"), True)
+        self.assertIsNot(batch["details"].get("oumv_informed"), True)
+
     def test_generated_texts_name_a_callable_free_tool(self):
         self._react_repo()
         brief = build_workspace_brief(self.tmp, include_live=False)
