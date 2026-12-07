@@ -266,6 +266,132 @@ class InstallerHostMatrixTest(unittest.TestCase):
         hook_cmd = hooks_data["token-optimizer"]["SessionStart"][0]["command"]
         self.assertIn(os.path.abspath(os.path.join(plugin_path, "hooks", "session_start.py")), hook_cmd)
 
+    def test_windows_antigravity_preserves_and_refreshes_existing_user_level_mcp(self):
+        tmp = tempfile.mkdtemp(prefix="tokensafe_win_preserve_")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        fake_repo = os.path.join(tmp, "repo")
+        fake_home = os.path.join(tmp, "home")
+        os.makedirs(os.path.join(fake_repo, "hooks"))
+        os.makedirs(os.path.join(fake_repo, "tokensafe"))
+        with open(os.path.join(fake_repo, "tokensafe", "mcp_server.py"), "w", encoding="utf-8") as f:
+            f.write("# stub\n")
+        with open(os.path.join(fake_repo, "hooks", "session_start.py"), "w", encoding="utf-8") as f:
+            f.write("# stub\n")
+        with open(os.path.join(fake_repo, "mcp_config.json"), "w", encoding="utf-8") as f:
+            json.dump({"mcpServers": {"tokensafe": {"command": "sh", "args": ["-c", "exec sh x"]}}}, f)
+        with open(os.path.join(fake_repo, "hooks.json"), "w", encoding="utf-8") as f:
+            json.dump({"token-optimizer": {"SessionStart": [{"type": "command", "command": "python3 hooks/session_start.py"}]}}, f)
+
+        agy_dir = os.path.join(fake_home, ".gemini", "antigravity")
+        os.makedirs(agy_dir)
+        agy_cfg = os.path.join(agy_dir, "mcp_config.json")
+        with open(agy_cfg, "w", encoding="utf-8") as f:
+            json.dump({
+                "mcpServers": {
+                    "tokensafe": {"command": "C:\\old\\python.exe", "args": ["C:\\old\\mcp_server.py"]},
+                    "other-server": {"command": "echo"},
+                }
+            }, f)
+
+        target = os.path.join(fake_home, ".gemini", "config", "plugins", "tokensafe")
+        orig_entry = installer.AGENTS_REGISTRY["antigravity"]
+        installer.AGENTS_REGISTRY["antigravity"] = {
+            "name": "Google Antigravity",
+            "type": "plugin",
+            "target_path": target,
+            "detect_path": os.path.join(fake_home, ".gemini"),
+        }
+        try:
+            with patch.object(wp.os, "name", "nt"), \
+                 patch("tokensafe.installer.HOME", fake_home), \
+                 patch("tokensafe.installer.PROJECT_ROOT", fake_repo), \
+                 patch.dict(os.environ, {"TOKENSAFE_NO_STABLE_LINK": "1"}):
+                ok, msg = installer.AgentInstaller.install_mcp_config("antigravity")
+            self.assertTrue(ok)
+            self.assertIn("kept user-level MCP entry", msg)
+            with open(agy_cfg, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            self.assertIn("tokensafe", data["mcpServers"])
+            self.assertIn("other-server", data["mcpServers"])
+            self.assertEqual(data["mcpServers"]["tokensafe"]["command"], installer.PYTHON_BIN)
+            self.assertTrue(data["mcpServers"]["tokensafe"]["args"][0].endswith("mcp_server.py"))
+        finally:
+            installer.AGENTS_REGISTRY["antigravity"] = orig_entry
+
+    def test_windows_antigravity_disabled_plugin_writes_user_level_fallback(self):
+        tmp = tempfile.mkdtemp(prefix="tokensafe_win_disabled_")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        fake_repo = os.path.join(tmp, "repo")
+        fake_home = os.path.join(tmp, "home")
+        os.makedirs(os.path.join(fake_repo, "tokensafe"))
+        with open(os.path.join(fake_repo, "tokensafe", "mcp_server.py"), "w", encoding="utf-8") as f:
+            f.write("# stub\n")
+        with open(os.path.join(fake_repo, "mcp_config.json"), "w", encoding="utf-8") as f:
+            json.dump({"mcpServers": {"tokensafe": {"command": "sh", "args": ["-c", "exec sh x"]}}}, f)
+        cfg_dir = os.path.join(fake_home, ".gemini", "config")
+        os.makedirs(cfg_dir)
+        with open(os.path.join(cfg_dir, "config.json"), "w", encoding="utf-8") as f:
+            json.dump({"plugins": {"tokensafe": {"enabled": False}}}, f)
+
+        target = os.path.join(cfg_dir, "plugins", "tokensafe")
+        orig_entry = installer.AGENTS_REGISTRY["antigravity"]
+        installer.AGENTS_REGISTRY["antigravity"] = {
+            "name": "Google Antigravity",
+            "type": "plugin",
+            "target_path": target,
+            "detect_path": os.path.join(fake_home, ".gemini"),
+        }
+        try:
+            with patch.object(wp.os, "name", "nt"), \
+                 patch("tokensafe.installer.HOME", fake_home), \
+                 patch("tokensafe.installer.PROJECT_ROOT", fake_repo), \
+                 patch.dict(os.environ, {"TOKENSAFE_NO_STABLE_LINK": "1"}):
+                ok, msg = installer.AgentInstaller.install_mcp_config("antigravity")
+            self.assertTrue(ok)
+            self.assertIn("user-level MCP fallback entry", msg)
+            fallback_cfg = os.path.join(fake_home, ".gemini", "antigravity", "mcp_config.json")
+            self.assertTrue(os.path.isfile(fallback_cfg))
+            with open(fallback_cfg, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            self.assertEqual(data["mcpServers"]["tokensafe"]["command"], installer.PYTHON_BIN)
+        finally:
+            installer.AGENTS_REGISTRY["antigravity"] = orig_entry
+
+    def test_windows_antigravity_recreates_a_deleted_user_level_mcp(self):
+        tmp = tempfile.mkdtemp(prefix="tokensafe_win_recreate_")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        fake_repo = os.path.join(tmp, "repo")
+        fake_home = os.path.join(tmp, "home")
+        os.makedirs(os.path.join(fake_repo, "tokensafe"))
+        with open(os.path.join(fake_repo, "tokensafe", "mcp_server.py"), "w", encoding="utf-8") as f:
+            f.write("# stub\n")
+        with open(os.path.join(fake_repo, "mcp_config.json"), "w", encoding="utf-8") as f:
+            json.dump({"mcpServers": {"tokensafe": {"command": "sh", "args": ["-c", "exec sh x"]}}}, f)
+        os.makedirs(os.path.join(fake_home, ".gemini", "config"))
+
+        target = os.path.join(fake_home, ".gemini", "config", "plugins", "tokensafe")
+        orig_entry = installer.AGENTS_REGISTRY["antigravity"]
+        installer.AGENTS_REGISTRY["antigravity"] = {
+            "name": "Google Antigravity",
+            "type": "plugin",
+            "target_path": target,
+            "detect_path": os.path.join(fake_home, ".gemini"),
+        }
+        try:
+            with patch.object(wp.os, "name", "nt"), \
+                 patch("tokensafe.installer.HOME", fake_home), \
+                 patch("tokensafe.installer.PROJECT_ROOT", fake_repo), \
+                 patch.dict(os.environ, {"TOKENSAFE_NO_STABLE_LINK": "1"}):
+                ok, msg = installer.AgentInstaller.install_mcp_config("antigravity")
+            self.assertTrue(ok)
+            self.assertIn("kept user-level MCP entry", msg)
+            fallback_cfg = os.path.join(fake_home, ".gemini", "antigravity", "mcp_config.json")
+            self.assertTrue(os.path.isfile(fallback_cfg))
+            with open(fallback_cfg, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            self.assertEqual(data["mcpServers"]["tokensafe"]["command"], installer.PYTHON_BIN)
+        finally:
+            installer.AGENTS_REGISTRY["antigravity"] = orig_entry
 
 if __name__ == "__main__":
     unittest.main()

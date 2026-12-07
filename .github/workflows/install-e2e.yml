@@ -195,5 +195,16 @@ jobs:
           $after = & $cmd version
           Write-Host "after update: $after"
           if ($after -notmatch "v$version") { throw ".exe update left '$after', expected v$version" }
+          # Git Bash resolves the extensionless {app}\bin\tokensafe before
+          # tokensafe.cmd; before 5.10.7 that file was the Python launcher and
+          # `#!/usr/bin/env python3` hit the Microsoft Store stub. Exercise the
+          # reported path, not just the .cmd shim.
+          $bash = Join-Path ${env:ProgramFiles} 'Git\bin\bash.exe'
+          if (-not (Test-Path $bash)) { throw 'Git Bash not found on the runner' }
+          $appBin = Join-Path $env:LOCALAPPDATA 'Programs\TokenSafe\bin'
+          $posixBin = (& $bash --noprofile --norc -c "cygpath -u '$appBin'").Trim()
+          $gb = (& $bash --noprofile --norc -c "PATH='$posixBin':`$PATH; tokensafe version" 2>&1) -join "`n"
+          Write-Host "git bash: $gb"
+          if ($gb -notmatch "v$version") { throw "Git Bash resolved '$gb', expected v$version" }
           $uninstall = Join-Path $env:LOCALAPPDATA 'Programs\TokenSafe\unins000.exe'
           if (Test-Path $uninstall) { & $uninstall /VERYSILENT /SUPPRESSMSGBOXES /NORESTART | Out-Null }

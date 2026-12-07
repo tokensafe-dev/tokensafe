@@ -92,6 +92,13 @@ Filename: "{cmd}"; Parameters: "/c ""{app}\bin\tokensafe.cmd"" uninstall --all";
     WorkingDir: "{app}"; Flags: runhidden waituntilterminated; \
     RunOnceId: "TokenSafeUnwireAgents"
 
+[UninstallDelete]
+; tokensafe.py / agy-tokens.py are created by bootstrap.ps1 after Inno has
+; installed the tree, so the uninstaller has to name them explicitly or
+; {app}\bin survives with two orphan entrypoints.
+Type: files; Name: "{app}\bin\tokensafe.py"
+Type: files; Name: "{app}\bin\agy-tokens.py"
+
 [Code]
 const
   BootstrapRelative = 'installer\bootstrap.ps1';

@@ -246,21 +246,73 @@ function Get-ManagedPython {
     return $python
 }
 
+function Write-PosixShim {
+    param([string]$Path, [string]$Python, [string]$Entry)
+    $pyFwd = ($Python -replace '\\', '/') -replace "'", "'\''"
+    $entryFwd = ($Entry -replace '\\', '/') -replace "'", "'\''"
+    $content = "#!/bin/sh`n# tokensafe-gitbash-shim`nexec '$pyFwd' '$entryFwd' `"`$@`"`n"
+    $utf8NoBom = New-Object System.Text.UTF8Encoding $false
+    [System.IO.File]::WriteAllText($Path, $content, $utf8NoBom)
+}
+
 function New-CliShims {
     param([string]$Python)
     $bin = Join-Path $AppDir 'bin'
     $cli = Join-Path $bin 'tokensafe'
+    $agy = Join-Path $bin 'agy-tokens'
+    $isCheckout = Test-Path (Join-Path $AppDir '.git')
+    $cmdTarget = $cli
+    $agyCmdTarget = $cli
+    if (-not $isCheckout) {
+        # Keep the Python entrypoint in tokensafe.py so the extensionless `tokensafe`
+        # can be a POSIX `#!/bin/sh` shim in Git Bash (MSYS2 runs `tokensafe` ahead of
+        # `tokensafe.cmd`, and `#!/usr/bin/env python3` hits the WindowsApps Store stub).
+        $pyCli = Join-Path $bin 'tokensafe.py'
+        $cliIsShim = $false
+        if (Test-Path $cli) {
+            $head = (Get-Content -Path $cli -TotalCount 3 -ErrorAction SilentlyContinue) -join "`n"
+            $cliIsShim = $head -match 'tokensafe-gitbash-shim'
+            if (-not $cliIsShim) {
+                Copy-Item -Path $cli -Destination $pyCli -Force
+            }
+        }
+        if (-not (Test-Path $pyCli)) {
+            if ($cliIsShim) {
+                throw "bin\tokensafe is the Git Bash shim but bin\tokensafe.py is missing; reinstall TokenSafe"
+            }
+        } else {
+            $cmdTarget = $pyCli
+        }
+        $pyAgy = Join-Path $bin 'agy-tokens.py'
+        if (Test-Path $agy) {
+            $head = (Get-Content -Path $agy -TotalCount 3 -ErrorAction SilentlyContinue) -join "`n"
+            if ($head -notmatch 'tokensafe-gitbash-shim') {
+                Copy-Item -Path $agy -Destination $pyAgy -Force
+            }
+        }
+        if (Test-Path $pyAgy) { $agyCmdTarget = $pyAgy } else { $agyCmdTarget = $cmdTarget }
+    }
     $content = (@(
         '@echo off',
-        ('"{0}" "{1}" %*' -f $Python, $cli)
+        ('"{0}" "{1}" %*' -f $Python, $cmdTarget)
+    ) -join "`r`n") + "`r`n"
+    $agyContent = (@(
+        '@echo off',
+        ('"{0}" "{1}" %*' -f $Python, $agyCmdTarget)
     ) -join "`r`n") + "`r`n"
     Set-Content -Path (Join-Path $bin 'tokensafe.cmd') -Value $content -Encoding ASCII
-    Set-Content -Path (Join-Path $bin 'agy-tokens.cmd') -Value $content -Encoding ASCII
-    Write-Step "Created $bin\tokensafe.cmd"
+    Set-Content -Path (Join-Path $bin 'agy-tokens.cmd') -Value $agyContent -Encoding ASCII
+    if (-not $isCheckout) {
+        Write-PosixShim -Path $cli -Python $Python -Entry $cmdTarget
+        Write-PosixShim -Path $agy -Python $Python -Entry $agyCmdTarget
+        Write-Step "Created $bin\tokensafe.cmd and Git Bash shim $bin\tokensafe"
+    } else {
+        Write-Step "Created $bin\tokensafe.cmd"
+    }
 }
 
 try {
-    if (-not (Test-Path (Join-Path $AppDir 'bin\tokensafe'))) {
+    if (-not (Test-Path (Join-Path $AppDir 'bin\tokensafe')) -and -not (Test-Path (Join-Path $AppDir 'bin\tokensafe.py'))) {
         throw "Not a TokenSafe tree: $AppDir"
     }
     New-Item -ItemType Directory -Path $TokenSafeHome -Force | Out-Null
@@ -292,6 +344,9 @@ try {
 
     New-CliShims -Python $Script:Python
 
+    $cliEntry = Join-Path $AppDir 'bin\tokensafe.py'
+    if (-not (Test-Path $cliEntry)) { $cliEntry = Join-Path $AppDir 'bin\tokensafe' }
+
     if ($Mode -eq 'Provision') {
         # Silent .exe upgrades never reach the Finish page: reconcile the
         # agent wiring here so an upgrade repairs rules/manifests by itself.
@@ -299,10 +354,10 @@ try {
         $previous = $ErrorActionPreference
         $ErrorActionPreference = 'Continue'
         try {
-            & $Script:Python (Join-Path $AppDir 'bin\tokensafe') install --all-detected
+            & $Script:Python $cliEntry install --all-detected
             # An older npm/pip launcher earlier in PATH keeps winning after an
             # upgrade; move this install's bin to the front of the user PATH.
-            & $Script:Python (Join-Path $AppDir 'bin\tokensafe') repair --windows-path
+            & $Script:Python $cliEntry repair --windows-path
         } finally {
             $ErrorActionPreference = $previous
         }
@@ -313,7 +368,7 @@ try {
         $previous = $ErrorActionPreference
         $ErrorActionPreference = 'Continue'
         try {
-            & $Script:Python (Join-Path $AppDir 'bin\tokensafe') setup --all
+            & $Script:Python $cliEntry setup --all
         } finally {
             $ErrorActionPreference = $previous
         }
