@@ -1,6 +1,37 @@
 # Changelog
 
-## Unreleased
+## 5.10.11
+
+### Fixed
+
+- **The footer binds only to an exact or single-live conversation.** A 5s
+  PreToolUse marker expired behind a cold MCP start and silently fell back to
+  another window's prompt marker; the marker now lives 30s, two conversations
+  with the same tool+args resolve to `unknown` instead of "newest wins", and
+  the payload exposes `binding: exact|prompt|unknown`. The legacy root path
+  says `turn boundary unknown` when no `TURN_START` matched, and no longer
+  counts the footer call as a step.
+- **A missing footer is now observable and reminded once.** The directive says
+  `MCP not attached` only when `session_context` is absent from the advertised
+  tool list (never because it was not called); a turn with TokenSafe calls and
+  no `session_context(action='turn')` records `FOOTER_MISSING`, and the next
+  prompt gets one compact reminder. `session_context(action='metrics')` shows
+  `footer audits: N missing / M reminded`. The lean profile keeps
+  `session_context` so the footer tool is never hidden.
+- **`scoped_search` accepts the `regex` key.** Both schemas declare it, a
+  `regex` pattern enables regex mode unless `mode`/`use_regex` says otherwise,
+  and batch items normalize it. `apply_edits(verify='off')` on a multi-file or
+  multi-hunk batch now names the project test command it skipped (recorded in
+  `BATCH_EDIT.details`).
+- **Adoption and install hygiene.** A first `repo_map(view='tree')` adds one
+  God Nodes hint until a graph call happens; OUMV read advisories emit
+  `OUMV_NUDGE` and `get_oumv_adoption()` reports `oumv_advisory_shown`/
+  `_sessions`. Doctor compares each MCP server's `package_root` (and reports
+  unregistered processes and split installs); `repair --restart-mcp` stops
+  only stale servers, with `--restart-all-mcp` for the full stop; `install`
+  repoints `~/.tokensafe/current` even when no agent is detected.
+
+## 5.10.10
 
 ### Fixed
 

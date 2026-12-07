@@ -858,17 +858,55 @@ class EnvironmentAuditor:
             CURRENT_VERSION = ""
         try:
             from tokensafe import mcp_status
-            for record in mcp_status.list_servers():
+            expected_root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+            try:
+                records = mcp_status.stale_servers(
+                    CURRENT_VERSION, expected_root, include_unregistered=True
+                )
+            except Exception:
+                records = mcp_status.list_servers()
+            for record in records:
                 version = str(record.get("version") or "")
-                if version and CURRENT_VERSION and version != CURRENT_VERSION:
+                reason = str(record.get("reason") or "")
+                package_root = str(record.get("package_root") or "")
+                if reason == "unregistered":
+                    description = (
+                        "running TokenSafe MCP server is not registered with this install; "
+                        "run `tokensafe repair --restart-mcp` and restart the host"
+                    )
+                elif reason == "path" or (version and CURRENT_VERSION and version == CURRENT_VERSION):
+                    description = (
+                        f"running MCP server is v{version or '?'} from '{package_root or 'unknown'}', "
+                        f"installed at '{expected_root}'; run `tokensafe repair --restart-mcp` and restart the host"
+                    )
+                else:
+                    description = (
+                        f"running MCP server is v{version or '?'}, installed v{CURRENT_VERSION}; "
+                        "run `tokensafe repair --restart-mcp` and restart the host"
+                    )
+                if (version or reason) and (reason or version != CURRENT_VERSION):
                     issues.append({
                         "type": "STALE_MCP_SERVER",
                         "path": f"pid {record.get('pid')}",
-                        "description": (
-                            f"running MCP server is v{version}, installed v{CURRENT_VERSION}; "
-                            "run `tokensafe repair --restart-mcp` and restart the host"
-                        ),
+                        "description": description,
                     })
+            # Same-version split installs were invisible: the version marker
+            # matches, but the host loads a different package root.
+            try:
+                link = os.path.join(os.path.expanduser("~"), ".tokensafe", "current")
+                if os.path.islink(link):
+                    target = os.path.realpath(link)
+                    if expected_root and os.path.realpath(expected_root) != target:
+                        issues.append({
+                            "type": "SPLIT_INSTALL",
+                            "path": link,
+                            "description": (
+                                f"~/.tokensafe/current -> {target}, but this CLI runs from "
+                                f"{os.path.realpath(expected_root)}; repair repoints the host link"
+                            ),
+                        })
+            except Exception:
+                pass
         except Exception:
             pass
         try:

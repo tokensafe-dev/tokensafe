@@ -204,6 +204,17 @@ class TestRangedSchemaRead(unittest.TestCase):
         self.assertIn("VALUES (4)", out)
         self.assertNotIn("VALUES (3)", out)
 
+    def test_ranged_lockfile_returns_raw_lines(self):
+        lines = ["{", "  \"name\": \"x\",", "  \"lockfileVersion\": 3,", "  \"packages\": {"]
+        for i, letter in enumerate("abcdefgh", start=1):
+            lines.append(f'    "node_modules/{letter}": {{"version": "1.0.{i}"}},')
+        lines.append("  }"); lines.append("}")
+        path = self._write("package-lock.json", "\n".join(lines))
+        out = self._read(path, 5, 8)
+        self.assertIn("node_modules/a", out)
+        self.assertIn("node_modules/d", out)
+        self.assertNotIn("node_modules/e", out)
+
     def test_ranged_openapi_returns_raw_lines(self):
         spec = {"openapi": "3.0.3", "paths": {"/x": {"get": {"summary": "x"}}}}
         path = self._write("openapi.json", json.dumps(spec, indent=2))

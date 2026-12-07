@@ -37,6 +37,7 @@ DEFAULT_PROFILE_TOOLS = frozenset({
 })
 LEAN_PROFILE_TOOLS = frozenset({
     "smart_read_file", "scoped_search", "apply_edits", "repo_map", "oumv",
+    "session_context",
 })
 
 

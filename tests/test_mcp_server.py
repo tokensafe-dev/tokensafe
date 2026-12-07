@@ -101,7 +101,7 @@ class TestMCPServer(unittest.TestCase):
         lean = [t for t in TOOLS if t["name"] in _LEAN_TOOL_NAMES]
         self.assertEqual(
             sorted(t["name"] for t in lean),
-            ["apply_edits", "oumv", "repo_map", "scoped_search", "smart_read_file"],
+            ["apply_edits", "oumv", "repo_map", "scoped_search", "session_context", "smart_read_file"],
         )
         self.assertLess(len(lean), len(TOOLS))
 

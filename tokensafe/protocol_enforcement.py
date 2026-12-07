@@ -536,6 +536,72 @@ def protocol_reminder(tracker: Optional[Any], session_id: str) -> str:
         return ""
 
 
+_EVENT_FOOTER_MISSING = "FOOTER_MISSING"
+_EVENT_FOOTER_REMINDER = "FOOTER_REMINDER"
+
+FOOTER_REMINDER_TEXT = (
+    "[TokenSafe footer] The previous turn used {tools} TokenSafe MCP tool(s) but did not call "
+    "session_context(action='turn'). Append that tool's footer at the end of every tool-using "
+    "turn; never print 'MCP not attached' unless session_context is absent from your tool list."
+)
+
+
+def audit_footer(tracker: Optional[Any], conversation_id: str) -> Optional[Dict[str, Any]]:
+    """Record FOOTER_MISSING for the previous turn when the footer tool was not called.
+
+    Run at the START of a new UserPromptSubmit, before the new TURN_START is written:
+    the latest TURN_START is then the turn the model just finished. A Stop-time audit
+    would fire on ZCode's mid-turn pauses and flag a turn before its footer exists."""
+    tr = _tracker(tracker)
+    if tr is None or not conversation_id:
+        return None
+    try:
+        audit = tr.get_footer_audit(conversation_id)
+        if not audit or audit.get("turn_id") is None:
+            return None
+        if int(audit.get("token_tools") or 0) <= 0:
+            return None
+        if int(audit.get("footer_served") or 0) > 0:
+            return None
+        details = {
+            "turn_id": int(audit["turn_id"]),
+            "token_tools": int(audit["token_tools"]),
+            "mcp_tool_uses": int(audit.get("mcp_tool_uses") or 0),
+            "tool_calls": int(audit.get("tool_calls") or 0),
+        }
+        _record(tr, conversation_id, _EVENT_FOOTER_MISSING, details=details)
+        return details
+    except Exception:
+        return None
+
+
+def footer_reminder(tracker: Optional[Any], session_id: str) -> str:
+    """One compact reminder per missing footer; empty when already reminded."""
+    tr = _tracker(tracker)
+    if tr is None or not session_id:
+        return ""
+    try:
+        latest = tr.get_last_events(session_id, [_EVENT_FOOTER_MISSING, _EVENT_FOOTER_REMINDER])
+        missing = latest.get(_EVENT_FOOTER_MISSING)
+        if not isinstance(missing, dict):
+            return ""
+        details = missing.get("details") if isinstance(missing.get("details"), dict) else {}
+        missing_turn = int(details.get("turn_id") or 0)
+        remind = latest.get(_EVENT_FOOTER_REMINDER) or {}
+        rdetails = remind.get("details") if isinstance(remind.get("details"), dict) else {}
+        if missing_turn and missing_turn <= int(rdetails.get("turn_id") or 0):
+            return ""
+        tr.record_event(
+            session_id=session_id,
+            event_type=_EVENT_FOOTER_REMINDER,
+            original_tokens=0,
+            optimized_tokens=0,
+            details={"turn_id": missing_turn},
+        )
+        return FOOTER_REMINDER_TEXT.format(tools=int(details.get("token_tools") or 0))
+    except Exception:
+        return ""
+
 def audit_session(tracker: Optional[Any], session_id: str, workspace: str = "") -> Optional[Dict[str, Any]]:
     """Returns a summary when code work bypassed TokenSafe MCP entirely."""
     tr = _tracker(tracker)
