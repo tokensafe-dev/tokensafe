@@ -848,6 +848,83 @@ class EnvironmentAuditor:
                 })
         return issues
 
+    @staticmethod
+    def _stable_root_path() -> str:
+        """Real path of ~/.tokensafe/current when it is our stable link."""
+        link = os.path.join(os.path.expanduser("~"), ".tokensafe", "current")
+        try:
+            if os.path.islink(link):
+                return os.path.realpath(link)
+        except Exception:
+            pass
+        return ""
+
+    @staticmethod
+    def _package_version(root: str) -> str:
+        """Version of an installed package root, or "" when unreadable."""
+        try:
+            with open(os.path.join(root, "package.json"), "r", encoding="utf-8") as handle:
+                return str(json.load(handle).get("version") or "")
+        except Exception:
+            return ""
+
+    @classmethod
+    def _stale_mcp_issues(cls, records: List[Dict[str, Any]], current_version: str,
+                          expected_root: str, stable_root: str) -> List[Dict[str, str]]:
+        """Classify running servers against both the CLI root and the host link.
+
+        A server is current when its version matches and its package root is either
+        the CLI that runs this audit or the stable link the host actually launches.
+        Comparing only with the CLI root flagged identical /usr/local + nvm trees
+        as stale and recommended a restart that changed nothing."""
+        issues: List[Dict[str, str]] = []
+        valid_roots = set()
+        for root in (expected_root, stable_root):
+            if not root:
+                continue
+            try:
+                valid_roots.add(os.path.normcase(os.path.realpath(root)))
+            except Exception:
+                valid_roots.add(os.path.normcase(str(root)))
+        for record in records or []:
+            version = str(record.get("version") or "")
+            reason = str(record.get("reason") or "")
+            package_root = str(record.get("package_root") or "")
+            try:
+                root_key = os.path.normcase(os.path.realpath(package_root)) if package_root else ""
+            except Exception:
+                root_key = os.path.normcase(package_root)
+            if version and current_version and version == current_version and root_key in valid_roots:
+                continue
+            if not reason and version and current_version and version == current_version and root_key:
+                reason = "path"
+            if not (version or reason):
+                continue
+            if reason == "unregistered":
+                description = (
+                    "running TokenSafe MCP server is not registered with this install; "
+                    "run `tokensafe repair --restart-mcp` and restart the host"
+                )
+            elif reason == "path":
+                description = (
+                    f"running MCP server is v{version or '?'} from '{package_root or 'unknown'}', "
+                    f"but the host link/CLI root is '{stable_root or expected_root}'; "
+                    "run `tokensafe repair --restart-mcp` and restart the host"
+                )
+            elif version and current_version and version != current_version:
+                description = (
+                    f"running MCP server is v{version}, installed v{current_version}; "
+                    "run `tokensafe repair --restart-mcp` and restart the host"
+                )
+            else:
+                continue
+            issues.append({
+                "type": "STALE_MCP_SERVER",
+                "path": f"pid {record.get('pid')}",
+                "description": description,
+            })
+        return issues
+
     @classmethod
     def audit_wiring(cls) -> List[Dict[str, str]]:
         """Stale running MCP servers and persisted wiring failures."""
@@ -859,54 +936,38 @@ class EnvironmentAuditor:
         try:
             from tokensafe import mcp_status
             expected_root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+            stable_root = cls._stable_root_path()
             try:
                 records = mcp_status.stale_servers(
                     CURRENT_VERSION, expected_root, include_unregistered=True
                 )
             except Exception:
                 records = mcp_status.list_servers()
-            for record in records:
-                version = str(record.get("version") or "")
-                reason = str(record.get("reason") or "")
-                package_root = str(record.get("package_root") or "")
-                if reason == "unregistered":
-                    description = (
-                        "running TokenSafe MCP server is not registered with this install; "
-                        "run `tokensafe repair --restart-mcp` and restart the host"
+            issues.extend(cls._stale_mcp_issues(
+                records, CURRENT_VERSION, expected_root, stable_root
+            ))
+            # A same-version duplicate is harmless; report a split only when the
+            # host link actually points at a different engine version.
+            if stable_root:
+                try:
+                    target_version = cls._package_version(stable_root)
+                    same_root = (
+                        os.path.normcase(os.path.realpath(stable_root))
+                        == os.path.normcase(os.path.realpath(expected_root))
                     )
-                elif reason == "path" or (version and CURRENT_VERSION and version == CURRENT_VERSION):
-                    description = (
-                        f"running MCP server is v{version or '?'} from '{package_root or 'unknown'}', "
-                        f"installed at '{expected_root}'; run `tokensafe repair --restart-mcp` and restart the host"
-                    )
-                else:
-                    description = (
-                        f"running MCP server is v{version or '?'}, installed v{CURRENT_VERSION}; "
-                        "run `tokensafe repair --restart-mcp` and restart the host"
-                    )
-                if (version or reason) and (reason or version != CURRENT_VERSION):
-                    issues.append({
-                        "type": "STALE_MCP_SERVER",
-                        "path": f"pid {record.get('pid')}",
-                        "description": description,
-                    })
-            # Same-version split installs were invisible: the version marker
-            # matches, but the host loads a different package root.
-            try:
-                link = os.path.join(os.path.expanduser("~"), ".tokensafe", "current")
-                if os.path.islink(link):
-                    target = os.path.realpath(link)
-                    if expected_root and os.path.realpath(expected_root) != target:
+                    if (target_version and CURRENT_VERSION
+                            and target_version != CURRENT_VERSION and not same_root):
                         issues.append({
                             "type": "SPLIT_INSTALL",
-                            "path": link,
+                            "path": os.path.join(os.path.expanduser("~"), ".tokensafe", "current"),
                             "description": (
-                                f"~/.tokensafe/current -> {target}, but this CLI runs from "
-                                f"{os.path.realpath(expected_root)}; repair repoints the host link"
+                                f"~/.tokensafe/current -> {stable_root} (v{target_version}), "
+                                f"but this CLI is v{CURRENT_VERSION} at {expected_root}; "
+                                "repair repoints the host link"
                             ),
                         })
-            except Exception:
-                pass
+                except Exception:
+                    pass
         except Exception:
             pass
         try:
