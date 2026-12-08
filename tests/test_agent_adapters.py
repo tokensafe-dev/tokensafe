@@ -91,11 +91,42 @@ class TestClaudeCodeAdapter(AdapterBase):
         })
         self.assertEqual(out["hookSpecificOutput"]["hookEventName"], "SessionStart")
         self.assertIn("Mandatory Directives", out["hookSpecificOutput"]["additionalContext"])
-        # Sentinel for the one-shot DIRECTIVES block: the exact count tracks the
-        # routing bullets (the multi-root bullet adds the shorthand-name note).
+        # Sentinel for the one-shot DIRECTIVES block: exactly one copy. The
+        # bullet count varies with the workspace — OUMV, multi-root and catalog
+        # bullets are gated — so only the block itself and the core search
+        # guidance are fixed.
         ctx = out["hookSpecificOutput"]["additionalContext"]
         directives_only = ctx.split("[TokenSafe Architecture")[0]
-        self.assertEqual(directives_only.count("tokensafe:"), 7)
+        self.assertEqual(directives_only.count("[TokenSafe Mandatory Directives]"), 1)
+        self.assertIn("scoped_search", directives_only)
+
+    def test_session_start_skips_directives_when_global_rule_is_current(self):
+        """The installed ~/.claude/CLAUDE.md already carries the protocol: the
+        hook must send only the dynamic state, not a second copy of the rules."""
+        from unittest.mock import patch
+        from tokensafe.version_checker import CURRENT_VERSION
+        home = tempfile.mkdtemp(prefix="tokensafe_home_")
+        self.addCleanup(__import__("shutil").rmtree, home, ignore_errors=True)
+        os.makedirs(os.path.join(home, ".claude"), exist_ok=True)
+        with open(os.path.join(home, ".claude", "CLAUDE.md"), "w", encoding="utf-8") as fh:
+            fh.write(
+                f"<!-- tokensafe -->\n<!-- tokensafe:rules v{CURRENT_VERSION} -->\n"
+                "## TOKENSAFE GRAPH-FIRST OPTIMIZATION PROTOCOL\n"
+                "7. **Secret Leak Prevention (Zero Hardcoded Fallbacks)**\n"
+                "<!-- /tokensafe -->\n"
+            )
+        with patch.dict(os.environ, {"HOME": home}):
+            out = self._run_hook({
+                "hook_event_name": "SessionStart",
+                "session_id": "cc_test_dedupe",
+                "source": "startup",
+                "cwd": home,
+            })
+        ctx = out["hookSpecificOutput"]["additionalContext"]
+        self.assertNotIn("Mandatory Directives", ctx)
+        self.assertIn("[TokenSafe SessionStart", ctx)
+        self.assertIn(f"workspace: {home}", ctx)
+        self.assertIn("workspace-scoped", ctx)
 
     def test_short_prompt_passes_through_clean(self):
         out = self._run_hook({

@@ -40,7 +40,38 @@ def handle(event: str, payload: dict) -> dict:
         return _cc_handle(event, payload, agent=AGENT)
 
     if event == "SessionStart":
-        extra = TOKENSAFE_DIRECTIVES
+        from tokensafe.adapter_core import build_directives, session_header
+        from tokensafe.workspace_facts import directive_facts
+        kimi_cwd = str(payload.get("cwd") or os.getcwd())
+        extra = session_header(kimi_cwd)
+        routing = ""
+        facts = {"oumv": True, "multi_root": True, "catalogs": True}
+        try:
+            from tokensafe.paths import is_plugin_or_system_dir
+            from tokensafe.session_brief import (
+                build_workspace_brief,
+                workspace_roots_from_env,
+                workspace_roots_from_payload,
+            )
+            if not is_plugin_or_system_dir(kimi_cwd):
+                _extra_roots = workspace_roots_from_payload(payload) + workspace_roots_from_env()
+                routing = build_workspace_brief(
+                    kimi_cwd,
+                    include_live=True,
+                    extra_workspaces=_extra_roots,
+                )
+                facts = directive_facts(routing, kimi_cwd, _extra_roots)
+        except Exception:
+            pass
+        # Rules dedup: the installed ~/.kimi-code/AGENTS.md already carries the
+        # protocol; only the dynamic state is sent.
+        try:
+            from tokensafe.rule_marker import rule_block_current
+            _rules_installed = rule_block_current(AGENT)
+        except Exception:
+            _rules_installed = False
+        if not _rules_installed:
+            extra = f"{extra}\n{build_directives(**facts)}"
         try:
             from tokensafe.protocol_enforcement import (
                 consume_audit_note,
@@ -77,26 +108,10 @@ def handle(event: str, payload: dict) -> dict:
                 extra = f"{extra}\n\n{guard}"
         except Exception:
             pass
-        # Routing brief: every open folder is classified, not only cwd. A folder
-        # of repos is classified per child; only plugin/system dirs are skipped.
-        try:
-            from tokensafe.paths import is_plugin_or_system_dir
-            from tokensafe.session_brief import (
-                build_workspace_brief,
-                workspace_roots_from_env,
-                workspace_roots_from_payload,
-            )
-            kimi_cwd = str(payload.get("cwd") or os.getcwd())
-            if not is_plugin_or_system_dir(kimi_cwd):
-                routing = build_workspace_brief(
-                    kimi_cwd,
-                    include_live=True,
-                    extra_workspaces=workspace_roots_from_payload(payload) + workspace_roots_from_env(),
-                )
-                if routing:
-                    extra = f"{extra}\n\n{routing}"
-        except Exception:
-            pass
+        # Routing brief was built before the directives (its verdicts decide
+        # which conditional bullets apply).
+        if routing:
+            extra = f"{extra}\n\n{routing}"
         try:
             from tokensafe.burn_monitor import get_burn_warnings
             burn_warn = get_burn_warnings(

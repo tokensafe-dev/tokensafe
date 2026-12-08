@@ -28,7 +28,7 @@ if PROJECT_ROOT not in sys.path:
 from tokensafe.metrics import MetricsTracker
 from tokensafe.license_manager import LicenseManager
 from tokensafe.environment_auditor import EnvironmentAuditor
-from tokensafe.adapter_core import TOKENSAFE_DIRECTIVES as PROTOCOL_DIRECTIVES
+from tokensafe.adapter_core import build_directives, session_header
 
 
 def _user_markdown(markdown: str) -> dict:
@@ -115,7 +115,34 @@ def main():
     except Exception:
         pass
 
-    directives = PROTOCOL_DIRECTIVES
+    # Routing brief first: its verdicts decide which conditional directive
+    # bullets apply, and the block states the workspace it describes so a
+    # replayed payload is inert.
+    routing = ""
+    facts = {"oumv": True, "multi_root": True, "catalogs": True}
+    try:
+        from tokensafe.paths import is_plugin_or_system_dir as _is_system_dir
+        from tokensafe.session_brief import (
+            build_workspace_brief as _build_brief,
+            workspace_roots_from_env as _roots_from_env,
+        )
+        if explicit_root and os.path.isdir(explicit_root) and not _is_system_dir(explicit_root):
+            _extra_roots = workspace_paths[1:] + _roots_from_env()
+            routing = _build_brief(explicit_root, include_live=True, extra_workspaces=_extra_roots)
+            from tokensafe.workspace_facts import directive_facts
+            facts = directive_facts(routing, explicit_root, _extra_roots)
+    except Exception:
+        pass
+    # Rules dedup: the installed ~/.gemini/GEMINI.md already carries the
+    # protocol for an Antigravity install; only the dynamic state follows.
+    try:
+        from tokensafe.rule_marker import rule_block_current
+        _rules_installed = rule_block_current("gemini")
+    except Exception:
+        _rules_installed = False
+    directives = session_header(explicit_root or workspace_root)
+    if not _rules_installed:
+        directives = f"{directives}\n{build_directives(**facts)}"
     try:
         from tokensafe.protocol_enforcement import session_mode_line
         mode_line = session_mode_line()
@@ -153,20 +180,10 @@ def main():
                         extra.append(oumv_brief)
                 except Exception:
                     pass
-            # Routing brief: what goes through OUMV, what goes through TokenSafe tools.
-            # Every open folder is routed: the first path is the session root, the
-            # rest are additional working directories the agent may edit.
-            try:
-                from tokensafe.session_brief import build_workspace_brief, workspace_roots_from_env
-                routing = build_workspace_brief(
-                    explicit_root,
-                    include_live=True,
-                    extra_workspaces=workspace_paths[1:] + workspace_roots_from_env(),
-                )
-                if routing:
-                    extra.append(routing)
-            except Exception:
-                pass
+            # Routing brief was built before the directives (its verdicts
+            # decide which conditional bullets apply).
+            if routing:
+                extra.append(routing)
             if extra:
                 directives = f"{directives}\n\n" + "\n".join(extra)
     except Exception:

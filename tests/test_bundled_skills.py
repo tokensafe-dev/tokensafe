@@ -34,7 +34,8 @@ def _frontmatter(path):
 
 class TestBundledSkillFiles(unittest.TestCase):
     def test_every_bundled_skill_has_valid_frontmatter(self):
-        self.assertEqual(BUNDLED_SKILLS[0], "token-optimizer")
+        self.assertEqual(BUNDLED_SKILLS[0], "tokensafe-context")
+        self.assertNotIn("token-optimizer", BUNDLED_SKILLS)
         self.assertIn("oumv-protocol", BUNDLED_SKILLS)
         for name in BUNDLED_SKILLS:
             skill_md = os.path.join(SKILLS_DIR, name, "SKILL.md")
@@ -81,7 +82,7 @@ class TestBundledSkillInstall(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
         self.skills_dir = os.path.join(self.tmp, ".claude", "skills")
-        self.anchor = os.path.join(self.skills_dir, "token-optimizer")
+        self.anchor = os.path.join(self.skills_dir, "tokensafe-context")
         self.oumv_link = os.path.join(self.skills_dir, "oumv-protocol")
         entry = {
             "name": "Claude Code CLI",
@@ -118,6 +119,29 @@ class TestBundledSkillInstall(unittest.TestCase):
         self._uninstall()
         for name in BUNDLED_SKILLS:
             self.assertFalse(os.path.lexists(os.path.join(self.skills_dir, name)), name)
+
+    def test_legacy_skill_link_is_swept_when_it_is_ours(self):
+        # An older install linked skills/token-optimizer into the package; the
+        # upgrade must not leave a second copy of the same protocol behind.
+        old_pkg = os.path.join(self.tmp, "oldpkg")
+        legacy_pkg = os.path.join(old_pkg, "skills", "token-optimizer")
+        os.makedirs(legacy_pkg)
+        os.makedirs(os.path.join(old_pkg, "tokensafe"))
+        with open(os.path.join(old_pkg, "tokensafe", "installer.py"), "w", encoding="utf-8") as f:
+            f.write("# old tokensafe package\n")
+        os.makedirs(self.skills_dir, exist_ok=True)
+        os.symlink(legacy_pkg, os.path.join(self.skills_dir, "token-optimizer"))
+        self._install()
+        self.assertFalse(os.path.lexists(os.path.join(self.skills_dir, "token-optimizer")))
+
+    def test_foreign_skill_of_the_old_name_is_left_alone(self):
+        foreign = os.path.join(self.skills_dir, "token-optimizer")
+        os.makedirs(foreign)
+        with open(os.path.join(foreign, "SKILL.md"), "w", encoding="utf-8") as f:
+            f.write("---\nname: token-optimizer\ndescription: someone else\n---\n")
+        self._install()
+        self.assertTrue(os.path.isdir(foreign))
+        self.assertTrue(os.path.isfile(os.path.join(foreign, "SKILL.md")))
 
     def test_user_owned_oumv_skill_is_neither_replaced_nor_removed(self):
         os.makedirs(self.oumv_link)
@@ -175,11 +199,11 @@ class TestBundledSkillInstall(unittest.TestCase):
         for name in BUNDLED_SKILLS:
             self.assertFalse(os.path.lexists(os.path.join(self.skills_dir, name)), name)
 
-    def test_every_agent_with_token_optimizer_gets_the_bundled_skills(self):
+    def test_every_agent_with_tokensafe_context_gets_the_bundled_skills(self):
         for key, info in AGENTS_REGISTRY.items():
             if "skills_path" not in info:
                 continue
-            self.assertEqual(os.path.basename(info["skills_path"]), "token-optimizer", key)
+            self.assertEqual(os.path.basename(info["skills_path"]), BUNDLED_SKILLS[0], key)
             links = AgentInstaller._bundled_skill_links(info["skills_path"])
             self.assertEqual([n for n, _ in links], list(BUNDLED_SKILLS))
             for name, link in links:

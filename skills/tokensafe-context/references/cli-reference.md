@@ -7,9 +7,10 @@ tokensafe --version           # Print version and exit (no metrics side effects)
 
 # Telemetry & Economics
 tokensafe stats               # View terminal report with tokens saved & USD ROI
-tokensafe html                # Launch interactive Apple-style HTML dashboard
-tokensafe benchmark           # Run the zero-context-loss benchmark suite (simulated SWE-bench harness; see BENCHMARK_REPORT.md)
+tokensafe html                # Launch the control panel (alias of tokensafe panel)
+tokensafe benchmark           # Zero-context-loss benchmark suite (--real runs the SWE-bench-style harness; see BENCHMARK_REPORT.md)
 tokensafe tests [cmd]        # Run the project's test suite (auto-detect; --traceback for full stacks)
+tokensafe dict lint --locale <l> --base en   # Only the suspect i18n keys (then dict apply / dict show)
 
 # Code Intelligence & Architecture
 tokensafe graph [path]        # Inspect God Nodes and centrality ranking
@@ -20,7 +21,8 @@ tokensafe index [path]        # Build/update incremental FTS5 trigram full-text 
 
 # Multi-Agent Ecosystem Management
 tokensafe install             # Interactive agent installer (Cursor, Windsurf, Claude, etc.)
-tokensafe install --all       # Automatically configure all 9 detected agent environments
+tokensafe install --all       # Automatically configure all 10 detected agent environments
+tokensafe repair              # Re-sync MCP configs, skills, rules and hooks after an upgrade
 tokensafe update              # One-click self-update & multi-agent re-synchronization
 
 # System Health & Hygiene
@@ -33,7 +35,7 @@ tokensafe web <url>           # Fetch web page/docs and print clean compact Mark
 tokensafe optimize-image <img># Downscale oversized screenshot to max 1024px (-50-75% vision tokens)
 tokensafe prune-superseded <t># Prune outdated intermediate reads from conversation transcript
 tokensafe mistakes [list]     # Inspect persistent dead-ends, git reverts & anti-stuck prompt guard
-tokensafe mcp wrap [--all]    # Wrap third-party MCP servers behind tokensafe mcp-proxy
+tokensafe mcp wrap [NAME|--all] # Wrap third-party MCP servers behind tokensafe mcp-proxy
 tokensafe mcp unwrap [--all]  # Restore third-party MCP servers to direct execution
 tokensafe prune               # Compact metrics database and prune old events
 tokensafe vacuum              # Reclaim SQLite database disk space
