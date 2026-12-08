@@ -443,8 +443,17 @@ def handle(event: str, payload: dict, agent: str = AGENT) -> dict:
         # hash of every file the model has just seen (Read) or rewritten
         # (Write/Edit) so PreToolUse can detect external changes later.
         try:
-            if tool in ("Read", "view_file", "read_file", "Write", "write_file",
-                        "Edit", "MultiEdit", "edit_file", "replace_file_content"):
+            # ZCode/Antigravity deliver MCP calls as mcp__tokensafe__smart_read_file;
+            # the raw name never matched the tracking list, so MCP reads left no
+            # snapshot and the next native Edit asked "changed on disk" falsely.
+            try:
+                from tokensafe.protocol_enforcement import normalize_mcp_tool
+                track_tool = normalize_mcp_tool(tool) or tool
+            except Exception:
+                track_tool = tool
+            if track_tool in ("Read", "view_file", "read_file", "smart_read_file",
+                              "Write", "write_file", "Edit", "MultiEdit", "edit_file",
+                              "replace_file_content"):
                 ti = payload.get("tool_input")
                 if isinstance(ti, dict):
                     track_fp = str(ti.get("file_path") or ti.get("Path") or ti.get("path") or ti.get("FilePath") or "")

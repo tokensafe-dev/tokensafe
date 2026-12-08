@@ -100,6 +100,34 @@ class TestClaudeCodeStaleGuard(unittest.TestCase):
         claude_code_hook.handle("PostToolUse", payload)
         self.assertIsNone(check_stale(p), "post-edit state must match disk")
 
+    def test_post_tool_use_mcp_qualified_read_records_state(self):
+        # Hosts qualify MCP tools; the raw name must still refresh the snapshot.
+        from hooks import claude_code_hook
+        p = self._project_file("print(1)")
+        payload = {
+            "session_id": "trk_cc_mcp",
+            "tool_name": "mcp__tokensafe__smart_read_file",
+            "tool_input": {"path": p},
+            "tool_response": "print(1)",
+        }
+        self.assertEqual(claude_code_hook.handle("PostToolUse", payload), {})
+        self._project_file("print(2)")
+        self.assertIsNotNone(check_stale(p), "MCP-qualified read did not snapshot the file")
+
+    def test_apply_edits_refreshes_snapshot(self):
+        # A TokenSafe MCP write must not look like an external edit afterwards.
+        from tokensafe.mcp_server import handle_tool_call
+        p = self._project_file("print(1)")
+        res = handle_tool_call("apply_edits", {
+            "root": self._proj,
+            "path": "app.py",
+            "edits": [{"hunks": [{"target": "print(1)", "replacement": "print(2)"}]}],
+            "verify": "off",
+        })
+        self.assertNotIn("isError", res, res["content"][0]["text"])
+        self._project_file("print(3)")
+        self.assertIsNotNone(check_stale(p), "apply_edits did not refresh the snapshot")
+
 
 class TestAntigravityStaleGuard(unittest.TestCase):
     def setUp(self):

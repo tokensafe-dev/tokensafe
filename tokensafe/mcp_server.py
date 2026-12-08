@@ -6250,7 +6250,17 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                             _ranges.append((_start, _end))
                     _path = str(_info.get("path") or "")
                     if _path:
-                        _invalidate_read_windows(os.path.join(cwd, _path), _ranges)
+                        _abs_path = os.path.join(cwd, _path)
+                        _invalidate_read_windows(_abs_path, _ranges)
+                        # Our own write is the newest "seen" state: without this the
+                        # next native Edit on the same file asks "changed on disk"
+                        # even though the model itself just wrote it (PostToolUse
+                        # hooks do not receive MCP tool calls on every host).
+                        try:
+                            from tokensafe.file_state import FileState
+                            FileState.record_seen(_abs_path)
+                        except Exception:
+                            pass
             if res.get("blocked"):
                 tracker.record_event(
                     session_id=_mcp_session_id(),

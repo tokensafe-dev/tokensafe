@@ -66,9 +66,16 @@ def main():
             except Exception:
                 pass
 
-            if tool_name in ("read_file", "view_file", "Read", "smart_read_file", "write_file",
-                             "edit_file", "Write", "Edit", "MultiEdit", "replace_file_content",
-                             "NotebookEdit"):
+            # Hosts qualify MCP tools (mcp__tokensafe__smart_read_file); compare the
+            # canonical tail or the tracking list never fires.
+            try:
+                from tokensafe.protocol_enforcement import normalize_mcp_tool
+                track_tool = normalize_mcp_tool(tool_name) or tool_name
+            except Exception:
+                track_tool = tool_name
+            if track_tool in ("read_file", "view_file", "Read", "smart_read_file", "write_file",
+                              "edit_file", "Write", "Edit", "MultiEdit", "replace_file_content",
+                              "NotebookEdit"):
                 tracked_path = ""
                 for key in ("Path", "TargetFile", "path", "FilePath", "file_path", "notebook_path"):
                     val = args.get(key)
