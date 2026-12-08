@@ -2,6 +2,52 @@
 
 ## Unreleased
 
+### Fixed — honest footer, turn binding, read coverage (5.10.12)
+
+- **`Session` now shows its measured/estimated split.** The bound turn summary
+  computes `session_measured_tokens` and `session_estimated_tokens`; the footer
+  reads `Session 314,842 (10,112 measured + 304,730 est.)` and `Lifetime …
+  measured tokens`. In the 2026-12-08 Antigravity replay 96.8% of the old
+  `Session` number was estimated while `basis: measured` sat next to it.
+- **`basis` follows the money, not the event count.** A zero-value measured
+  `TOOL_CALL` used to force `+0 tokens` while real estimated savings were
+  hidden; a scoped-search-only turn now renders `+~5,000 tokens`.
+- **`FOOTER_MISSING` is a final-Stop audit.** It no longer fires on every
+  `PreInvocation` (102 duplicate rows in one replay), dedups per turn id, and
+  uses the transcript's final assistant text: a served-but-not-printed footer
+  is still missing, and a printed footer is not.
+- **Turns start at the prompt.** A new `UserPromptSubmit` hook records
+  `TURN_START` before the first tool call; the 4,318 estimated tokens that used
+  to fall outside the turn (the first three `scoped_search` calls) are included.
+  A new prompt over an open turn writes `TURN_SUPERSEDED`.
+- **Per-call binding actually fires for MCP tools.** `hooks.json` now lists
+  `session_context`, `scoped_search`, `smart_read_file`, `apply_edits`,
+  `repo_map`, `run_helper`, `oumv` and `review_gatekeeper` in PreToolUse; the
+  marker also carries the parent-PID chain, so two windows on one workspace
+  bind to their own conversation when their chains differ (and stay `unknown`
+  when they do not). The payload exposes `binding_reason`/`unknown_reason`.
+- **Read windows are delivery-accurate.** A gap response records the lines it
+  returned; a Zero-Spill fold invalidates the file's read windows; endpoint
+  bodies are no longer recorded as delivered. `apply_edits` refuses a
+  target-less range that this session never received (80+ line files) and
+  offers `allow_unread_range=true`; small files stay editable.
+- **Glob sees `.github`.** A shared `ALLOWED_DOT_DIRS` covers glob/fuzzy/batch
+  walking and ripgrep uses `--hidden` with `.env`/key/`.git` exclusions;
+  `*deploy*` now finds `.github/workflows/deploy.yml`.
+- **Budget and context are visible.** The 80%`BUDGET_WARNING` now reaches the
+  model's `systemMessage`, re-arms per turn/band, and the budget breakdown
+  filters by conversation. The turn payload adds a measured `context` block
+  (input/cache/output/peak) from the Antigravity transcript and a `ctx 261k/1M`
+  footer suffix. `transcript_full.jsonl` is discovered.
+- **`verify` always says something.** Omitting `verify` with the default off
+  now renders `⚠ UNVERIFIED … verify_default is off`; `verify='off'` names the
+  skipped command for a single hunk too.
+- **`wiring_notice` is one-shot per conversation**, and install/refresh clears a
+  stale notice instead of replaying it for seven days.
+- **Session totals survive pruning.** A `conversation_totals` table (schema v9)
+  keeps measured/estimated sums per conversation; `Session` no longer shrinks
+  when old events are pruned.
+
 ### Changed
 
 - **SessionStart stops repeating the rules the host already has.** When the

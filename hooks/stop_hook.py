@@ -127,6 +127,30 @@ def main():
                 if last_start and not (
                     last_end and int(last_end.get("id", 0) or 0) > int(last_start.get("id", 0) or 0)
                 ):
+                    # Footer audit: the final answer is authoritative. A served
+                    # footer that was never printed is still missing, and the
+                    # audit runs once per turn id instead of once per LLM step.
+                    final_text = str(
+                        payload.get("lastAssistantMessage")
+                        or payload.get("lastModelResponse")
+                        or payload.get("finalMessage")
+                        or ""
+                    )
+                    if not final_text:
+                        try:
+                            from tokensafe.protocol_enforcement import last_assistant_text
+                            final_text = last_assistant_text(
+                                conversation_id,
+                                str(payload.get("transcriptPath")
+                                    or payload.get("transcript_path") or ""),
+                            )
+                        except Exception:
+                            final_text = ""
+                    try:
+                        from tokensafe.protocol_enforcement import audit_footer
+                        audit_footer(tracker, conversation_id, final_text=final_text or None)
+                    except Exception:
+                        pass
                     from tokensafe.adapter_core import record_turn_end
                     record_turn_end(
                         tracker,

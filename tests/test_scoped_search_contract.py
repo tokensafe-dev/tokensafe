@@ -74,5 +74,33 @@ class TestScopedSearchContract(unittest.TestCase):
         self.assertIn("invalid glob pattern", res["error"])
 
 
+class TestDotDirectories(unittest.TestCase):
+    def setUp(self):
+        self.root = tempfile.mkdtemp(prefix="ts_search_dots_")
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+        for rel, body in {
+            ".github/workflows/deploy.yml": "name: deploy\n",
+            ".env": "BOT_TOKEN=secret\n",
+            ".env.example": "BOT_TOKEN=\n",
+            "src/app.py": "print('ok')\n",
+        }.items():
+            path = os.path.join(self.root, rel)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(body)
+
+    def test_glob_finds_github_workflows(self):
+        from tokensafe.batch_search import _run_glob_search
+        hits, _scanned, _total = _run_glob_search("*deploy*", self.root)
+        self.assertIn(".github/workflows/deploy.yml", hits)
+
+    def test_glob_does_not_scan_dot_env(self):
+        from tokensafe.batch_search import _run_glob_search
+        hits, _scanned, _total = _run_glob_search(".env", self.root)
+        self.assertEqual(hits, [])
+        example, _scanned, _total = _run_glob_search(".env.example", self.root)
+        self.assertEqual(example, [".env.example"])
+
+
 if __name__ == "__main__":
     unittest.main()

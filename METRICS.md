@@ -19,6 +19,28 @@ Both labels appear in every surface that aggregates savings:
 
 **Reports lead with the `measured` number.** Estimated (counterfactual) savings, and legacy rollup mass that predates the split (see rule 3), are shown on their own labelled lines and are never summed into the headline or its USD value. `total_saved_tokens` (all bases summed) survives only as an API field for compatibility; quote `total_saved_tokens_measured`.
 
+## Turn footer semantics (5.10.12+)
+
+`session_context(action='turn')` returns one footer and the fields behind it:
+
+- `saved_tokens` is the turn's **measured** sum; `estimated_saved_tokens` is the turn's
+  estimated sum. `basis` follows the money: measured savings win, then estimated,
+  then a genuinely zero measured delta (which prints `+0`).
+- `Session` is the conversation total and is always **measured + estimated**, printed
+  with its split: `Session 314,842 (10,112 measured + 304,730 est.)`. `Lifetime` is
+  the DB-wide **measured-only** total and says so.
+- `steps` counts real tool calls (MCP + native + command filters), never the
+  `session_context` query itself.
+- Zero-value bookkeeping events (`FOOTER_*`, `BUDGET_WARNING`, reminders,
+  `TURN_*`, `session_context` markers) never create or force a turn.
+- `FOOTER_MISSING` is written once per turn at the **final Stop**, from the
+  transcript's last assistant text: a served-but-unprinted footer is still
+  missing; a printed footer is not.
+- `context` (when the host transcript is available) carries measured
+  input/cache/output and `peak_context_tokens`; the footer appends
+  `ctx 261k/1000k`. `Session` totals live in `conversation_totals` (schema v9)
+  and survive event pruning.
+
 ## Event types
 
 | Event type | Label | What "original" means |

@@ -64,11 +64,11 @@ Use the `tokensafe` MCP tools over raw file reads and high-output shell commands
 1. **Search (`scoped_search`)**: never run `grep`/`egrep`/`ripgrep`/`git grep`/`find` over a source tree (`src/`, `views/`, `components/`); a search of exactly one named existing file is allowed. Use `tokensafe:scoped_search(query, path='.', scope='code')` (`mode='auto'|'text'|'regex'|'glob'|'fuzzy'|'git'`) or `queries=[...]` for up to 20 concurrent queries. Pass `root`/`cwd` when the target repo differs from the session root; a 0-match or `partial` scan means the root is wrong or too wide, not that the code is absent.
 2. **Read (`smart_read_file`)**: `(path, symbol)` returns the declaration, its slice and line range instead of the file; `dep_mode='signature'` folds inert code, `force_full=true` after a pointer hit or a compaction. `targets=[{path, symbol}]` bundles 2-8 symbols, `package_name`+`symbol` slices third-party `.d.ts`, `endpoint='POST /api/x'` resolves route to handler body + line range. Never re-read an unchanged file: reuse the skeleton or pointer hit.
 3. **Map (`repo_map`)**: for an unfamiliar repository or a broad refactor call `view='graph'` first (God Nodes, <250 tokens); `view='api'` for exported types and `view='tree'` instead of `ls -la`. Skip the map when the task already names the failing endpoint, symbol or file.
-4. **Edit (`apply_edits`)**: surgical hunks, never reprint a whole file. Take `start_line`/`end_line` from the slice header (`// --- Lx-Ly`); a hunk may omit `target` and replace exactly those lines. A repeated `target` is rejected with its occurrence lines: retry scoped to them. `verify` defaults to the project-declared test command and returns the verdict in the same call, so do not re-run the suite; `verify='off'` for a slow one. Never `sed -i`, `perl -i` or `2>/dev/null`.
+4. **Edit (`apply_edits`)**: surgical hunks, never reprint a whole file. Take `start_line`/`end_line` from the slice header (`// --- Lx-Ly`); a hunk may omit `target` and replace exactly those lines, but a range this session never received is refused (read it or pass `allow_unread_range=true`). A repeated `target` is rejected with its occurrence lines: retry scoped to them. `verify` defaults to the project-declared test command and returns the verdict in the same call, so do not re-run the suite; `verify='off'` for a slow one. Never `sed -i`, `perl -i` or `2>/dev/null`.
 5. **Tests & output**: Run tests via 'tokensafe tests [cmd]' or 'tokensafe wrap "<cmd>"' (auto-detects the project runner; 1-line verdict with rc preserved). Never leave `vitest`/`jest`/`bun` in watch mode.
 6. **Context (`session_context`)**: `budget` before a large task; act only on `measurement: 'measured'` (`estimated`/`unknown` never justify `compact`). Use `compact` on a measured warning/critical, `prune` for superseded reads, `mistakes` before retrying a dead end, `recall`/`recall_transcript` for prior-session context, `remember` for lasting decisions, `metrics` or `tokensafe stats` for savings.
 7. **Secret Leak Prevention (Zero Hardcoded Fallbacks)**: never hardcode real keys, API secrets or webhook secrets as fallback arguments in `os.environ.get()`, `os.getenv()` or `process.env`. When blocked, state `🛡️ **TokenSafe Security Guard**: Prevented secret / private key leak into git (<target_file>: <details>)`.
-8. **Proof-of-Savings Footer (strictly English)**: on every tool-using turn call `session_context(action='turn')` once at the end and append its `footer` field verbatim. Print "MCP not attached" only when `session_context` is absent from your advertised tool list; if the call fails, say `turn boundary unknown` and do not invent numbers.
+8. **Proof-of-Savings Footer (strictly English)**: on every tool-using turn call `session_context(action='turn')` once at the end and append its `footer` field verbatim. The footer labels the Session split (`measured + est.`) and may include `ctx <peak>/<window>` after the context block; never quote `Session` as if it were measured-only. Print "MCP not attached" only when `session_context` is absent from your advertised tool list; if the call fails, say `turn boundary unknown` and do not invent numbers.
 9. **OUMV (`oumv`)**: when the routing brief marks the workspace OUMV-supported, call `action='brief'` before a first read, `action='status'` only when the root/stack is unknown, `action='understand', query='impact'` before edits. `DISCONNECTED` means no live runtime, not unavailable: offline reads work via the static graph; writes need Solo+. `tokensafe dev` starts a zero-footprint live Vite bridge.
 10. **String Catalogs (`dict`)**: NEVER read a whole `messages/<locale>/*.ts` or `locales/*.json` catalog to review or edit translations. Run `tokensafe dict lint --locale <l> --base en --json` (MCP: `run_helper(action='dict', command='lint --locale <l>')`) for only the suspect keys, then patch with `tokensafe dict apply --locale <l> --patch patch.json` after `--dry-run`; edits are byte-preserving. `smart_read_file` on a catalog returns a digest on purpose; `dict show --keys a.b` returns exact values.
 """
@@ -578,7 +578,8 @@ class AgentInstaller:
         rules = cls._refresh_global_rules()
         for path, err in (rules.get("errors") or {}).items():
             failures[f"rules:{path}"] = err
-        cls._write_wiring_state(details=details, rules=rules, failures=failures)
+        cls._write_wiring_state(details=details, rules=rules, failures=failures,
+                                clear_notice=True)
         if not failures:
             cls.record_agents_synced()
         return {
@@ -606,9 +607,13 @@ class AgentInstaller:
     @classmethod
     def _write_wiring_state(
         cls, *, details=None, rules=None, failures=None, notice=None,
+        clear_notice: bool = False,
     ) -> None:
         state = cls._read_wiring_state()
         state["schema"] = 1
+        if clear_notice:
+            state.pop("notice", None)
+            state.pop("seen", None)
         state["engine_version"] = _engine_version()
         state["rules_version"] = (rules or {}).get("version") or cls._rule_version()
         state["updated_at"] = int(time.time())
@@ -631,6 +636,32 @@ class AgentInstaller:
             }
         if notice:
             state["notice"] = {"text": notice, "at": int(time.time())}
+        try:
+            os.makedirs(os.path.dirname(cls._wiring_state_path()), exist_ok=True)
+            cls._atomic_write_text(cls._wiring_state_path(), json.dumps(state, indent=2) + "\n")
+        except OSError:
+            pass
+
+    @classmethod
+    def mark_wiring_notice_seen(cls, conversation_id: str) -> None:
+        """Remember that this conversation already saw the repair notice.
+
+        The notice used to be re-read from wiring_state.json on every turn call
+        for seven days (11 identical payloads in the 2026-12-08 session).
+        """
+        conv = str(conversation_id or "")
+        if not conv:
+            return
+        state = cls._read_wiring_state()
+        notice = state.get("notice") or {}
+        at = notice.get("at") if isinstance(notice, dict) else None
+        if not at:
+            return
+        seen = state.get("seen") if isinstance(state.get("seen"), dict) else {}
+        if str(seen.get(conv)) == str(at):
+            return
+        seen[conv] = at
+        state["seen"] = seen
         try:
             os.makedirs(os.path.dirname(cls._wiring_state_path()), exist_ok=True)
             cls._atomic_write_text(cls._wiring_state_path(), json.dumps(state, indent=2) + "\n")
@@ -3505,7 +3536,8 @@ WantedBy=default.target
         rules = cls._refresh_global_rules()
         for path, err in (rules.get("errors") or {}).items():
             failures[f"rules:{path}"] = err
-        cls._write_wiring_state(details=results, rules=rules, failures=failures)
+        cls._write_wiring_state(details=results, rules=rules, failures=failures,
+                                clear_notice=True)
         # Also configure project rules and ensure zero-footprint tokensafe-ui companion CLI
         cls._ensure_tokensafe_ui_global(install_if_missing=True)
         cwd = os.getcwd()

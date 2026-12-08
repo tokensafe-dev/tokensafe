@@ -92,13 +92,13 @@ class VerifyOffAdvisoryTest(_TempRepoTest):
         self.assertIn("verification skipped (verify='off')", text)
         self.assertIn("project test command: true [override]", text)
 
-    def test_single_hunk_off_has_no_advisory(self):
+    def test_single_hunk_off_names_the_skipped_verification(self):
         res = handle_tool_call("apply_edits", {
             "root": self.tmp,
             "verify": "off",
             "edits": [self._edit("a.py", "alpha = 1", "alpha = 10")],
         })
-        self.assertNotIn("verification skipped", res["content"][0]["text"])
+        self.assertIn("verification skipped (verify='off')", res["content"][0]["text"])
 
     def test_multi_file_off_without_a_command_says_so(self):
         res = handle_tool_call("apply_edits", {

@@ -480,7 +480,8 @@ class ContextBudget:
                  history_tokens: int = 0, transcript_path: str = "",
                  prompt_tokens: Optional[int] = None,
                  discover_transcript: bool = False,
-                 agent: str = "auto") -> Dict[str, Any]:
+                 agent: str = "auto",
+                 conversation_id: str = "") -> Dict[str, Any]:
         """Estimate how full the context window is.
 
         The primary figure is the last request's prompt size (`prompt_tokens`,
@@ -495,11 +496,22 @@ class ContextBudget:
         try:
             with tracker._get_connection() as conn:
                 cursor = conn.cursor()
-                cursor.execute(
-                    "SELECT event_type, COALESCE(SUM(optimized_tokens), 0) AS received, COUNT(*) AS cnt "
-                    "FROM events WHERE session_id = ? GROUP BY event_type;",
-                    (session_id or "",)
-                )
+                if conversation_id:
+                    # A shared MCP server serves several windows. The session_id
+                    # bucket is process-global; the conversation id keeps the
+                    # breakdown from mixing another window's events.
+                    cursor.execute(
+                        "SELECT event_type, COALESCE(SUM(optimized_tokens), 0) AS received, COUNT(*) AS cnt "
+                        "FROM events WHERE (conversation_id = ? OR (conversation_id IS NULL AND session_id = ?)) "
+                        "GROUP BY event_type;",
+                        (conversation_id, conversation_id),
+                    )
+                else:
+                    cursor.execute(
+                        "SELECT event_type, COALESCE(SUM(optimized_tokens), 0) AS received, COUNT(*) AS cnt "
+                        "FROM events WHERE session_id = ? GROUP BY event_type;",
+                        (session_id or "",),
+                    )
                 for row in cursor.fetchall():
                     ev_type = row["event_type"]
                     instrumented_events += int(row["cnt"] or 0)

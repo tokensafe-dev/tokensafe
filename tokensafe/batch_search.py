@@ -31,7 +31,9 @@ import time
 from concurrent.futures import ThreadPoolExecutor, wait
 from typing import Dict, Any, Iterator, List, Optional, Tuple
 
-from tokensafe.scoped_search import ScopedSearch, IGNORED_DIRS, IGNORED_EXTENSIONS, CODE_EXTENSIONS
+from tokensafe.scoped_search import (
+    ScopedSearch, IGNORED_DIRS, IGNORED_EXTENSIONS, CODE_EXTENSIONS, ALLOWED_DOT_DIRS,
+)
 from tokensafe.globmatch import GlobPatternError, compile_patterns, matches_any
 from tokensafe.format_parsers.ansi import strip_ansi
 
@@ -364,9 +366,16 @@ def _run_rg_query(
     if glob_filter:
         cmd.extend(["--glob", glob_filter])
 
-    # Ignore default heavy folders
-    for d in ("node_modules", ".git", "dist", "build", ".venv", "__pycache__"):
+    # Hidden dirs are where CI/deploy configs live (.github/workflows). The
+    # Python walker allowlists the safe ones; rg needs --hidden plus explicit
+    # excludes for secrets and heavy caches.
+    cmd.append("--hidden")
+    for d in ("node_modules", ".git", "dist", "build", ".venv", "__pycache__",
+              ".cache", ".npm", ".bun", ".rustup", ".cargo", ".local",
+              ".gemini", ".system_generated"):
         cmd.extend(["--glob", f"!{d}/**"])
+    for pat in (".env", ".env.*", "*.pem", "*.key"):
+        cmd.extend(["--glob", f"!{pat}"])
 
     target_path = os.path.normpath(os.path.join(cwd, path_filter)) if path_filter else cwd
     cmd.extend(["--", pattern, target_path])
@@ -452,8 +461,13 @@ def _run_rg_text_group(
         cmd.extend(["--type", file_type])
     if glob_filter:
         cmd.extend(["--glob", glob_filter])
-    for d in ("node_modules", ".git", "dist", "build", ".venv", "__pycache__"):
+    cmd.append("--hidden")
+    for d in ("node_modules", ".git", "dist", "build", ".venv", "__pycache__",
+              ".cache", ".npm", ".bun", ".rustup", ".cargo", ".local",
+              ".gemini", ".system_generated"):
         cmd.extend(["--glob", f"!{d}/**"])
+    for pat in (".env", ".env.*", "*.pem", "*.key"):
+        cmd.extend(["--glob", f"!{pat}"])
     for pat in patterns:
         cmd.extend(["-e", pat])
     target_path = os.path.normpath(os.path.join(cwd, path_filter)) if path_filter else cwd
@@ -619,10 +633,17 @@ def _iter_search_files(
     for root, dirs, files in os.walk(search_root):
         if budget is not None and budget.expired():
             return
-        dirs[:] = [d for d in dirs if d not in IGNORED_DIRS and not d.startswith(".")]
+        dirs[:] = [
+            d for d in dirs
+            if d not in IGNORED_DIRS and (not d.startswith(".") or d in ALLOWED_DOT_DIRS)
+        ]
         for f in files:
             if budget is not None and budget.expired():
                 return
+            # Secrets stay invisible even when the dot-dir allowlist lets the
+            # walker into .github/.claude. `.env.example` remains searchable.
+            if f == ".env" or (f.startswith(".env.") and f != ".env.example"):
+                continue
             full_path = os.path.join(root, f)
             yield full_path, os.path.relpath(full_path, cwd)
 

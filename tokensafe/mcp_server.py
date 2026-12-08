@@ -65,7 +65,7 @@ from tokensafe.session_context import current_root, current_session_id
 
 SERVER_INFO = {
     "name": "tokensafe-mcp",
-    "version": "5.10.11"
+    "version": "5.10.12"
 }
 
 # MCP client attribution: the initialize handshake carries clientInfo, which
@@ -77,6 +77,12 @@ _MCP_CLIENT_NAME = ""
 # (tokensafe.host_session) and this is the resolved value for this call.
 _HOST_CONVERSATION: "contextvars.ContextVar[Tuple[str, bool]]" = contextvars.ContextVar(
     "tokensafe_host_conversation", default=("", False)
+)
+# Why the binding succeeded or failed (tool_marker, tool_marker_pid,
+# prompt_marker, ambiguous_prompt_marker, no_marker). The footer carries this
+# so "unknown" is diagnosable instead of a generic guess.
+_HOST_BINDING_REASON: "contextvars.ContextVar[str]" = contextvars.ContextVar(
+    "tokensafe_host_binding_reason", default=""
 )
 _TOOLS_LISTED = False
 _EPOCH_GEN = 0
@@ -283,6 +289,17 @@ def _forget_delivered_for_read(tool_args: Optional[Dict[str, Any]]) -> None:
         _ensure_delivered_loaded()
         if _IN_PROCESS_DELIVERED.pop((abs_path, symbol, dep_mode), None) is not None:
             _schedule_delivered_save()
+    # The Zero-Spill fold removed part (or all) of a range/symbol/endpoint
+    # body. Invalidating every delivered window for this file is deliberately
+    # conservative: a later read may re-deliver some bytes, but it can never
+    # answer "already delivered" for lines the model did not receive.
+    try:
+        key = os.path.realpath(abs_path)
+        with _LAST_READ_WINDOWS_LOCK:
+            _LAST_READ_WINDOWS.pop(key, None)
+            _READ_SNAPSHOTS.pop(key, None)
+    except Exception:
+        pass
 
 
 def _bump_delivered_epoch() -> None:
@@ -1618,6 +1635,14 @@ def _tighten_apply_edits_schema() -> None:
             "Apply at the block equal to target modulo whitespace (blank lines, indentation, "
             "trailing space) instead of failing; only when exactly one block matches"
         )
+        tool["inputSchema"]["properties"]["allow_unread_range"] = {
+            "type": "boolean",
+            "description": (
+                "Target-less hunks only: allow replacing lines this session never "
+                "received. The default refuses such a hunk with the exact coverage "
+                "and a fix; set true only after force_full/expand recovered the text."
+            ),
+        }
 
 
 _tighten_apply_edits_schema()
@@ -2456,6 +2481,10 @@ def _slice_dedup_response(path: str, start: Any, end: Any) -> Optional[str]:
         chunk, err = _read_line_slice(path, lo, hi)
         if err:
             return None
+        # The gap was just delivered; record it so a later overlapping read
+        # does not re-deliver it (the old 80% branch returned the gap without
+        # remembering it and undercounted coverage).
+        _remember_read_window(path, lo, hi)
         parts.append(f"// --- L{lo}-L{hi}\n{(chunk or '').rstrip()}")
     return "\n".join(parts)
 
@@ -2965,7 +2994,9 @@ def _render_endpoint_slice(
             entries.append(f"// calls: {callees}")
         entries.append(f"// --- L{first}-L{last}")
         entries.extend(body_lines)
-        _remember_read_window(os.path.join(root, body_file), first, last)
+        # Do not record an endpoint body as a delivered range: this is a
+        # synthesized view, and _shape_result may fold it after this point.
+        # A later ranged read must still be allowed to fetch the raw file.
     delivered = "\n".join(entries) + "\n"
     if tracker is not None:
         try:
@@ -3399,6 +3430,27 @@ def _render_image_peek(path: str, args: dict, tracker=None) -> dict:
     return payload
 
 
+def _runtime_identity() -> Dict[str, Any]:
+    """Which engine file is actually serving this call.
+
+    A host can keep an older plugin copy alive after a repair; the footer then
+    reports the old behavior even though the installed package is fixed. The
+    hash makes that visible instead of requiring a process inspection.
+    """
+    try:
+        path = os.path.realpath(__file__)
+        with open(path, "rb") as handle:
+            digest = hashlib.sha256(handle.read()).hexdigest()[:16]
+    except Exception:
+        path, digest = __file__, ""
+    try:
+        from tokensafe.version_checker import CURRENT_VERSION
+        version = CURRENT_VERSION
+    except Exception:
+        version = ""
+    return {"path": path, "sha256": digest, "version": version}
+
+
 def handle_tool_call(name: str, args: dict) -> dict:
     if args is None or not isinstance(args, dict):
         args = {}
@@ -3406,8 +3458,8 @@ def handle_tool_call(name: str, args: dict) -> dict:
     # exactly this tool + args. Unbound calls stay empty (the footer says
     # "turn boundary unknown") instead of borrowing another window's data.
     try:
-        from tokensafe.host_session import resolve_conversation as _resolve_host_conversation
-        _bound_conv, _bound_exact = _resolve_host_conversation(
+        from tokensafe.host_session import resolve_conversation_details as _resolve_host_conversation
+        _bound_conv, _bound_exact, _bound_reason = _resolve_host_conversation(
             name,
             args,
             workspace=str(
@@ -3416,8 +3468,9 @@ def handle_tool_call(name: str, args: dict) -> dict:
             ) or (_workspace_root() or ""),
         )
     except Exception:
-        _bound_conv, _bound_exact = "", False
+        _bound_conv, _bound_exact, _bound_reason = "", False, "resolver_error"
     _HOST_CONVERSATION.set((_bound_conv, _bound_exact))
+    _HOST_BINDING_REASON.set(_bound_reason)
     try:
         result = _dispatch_tool_call(name, args)
         if name == "smart_read_file" and isinstance(result, dict) and not result.get("isError"):
@@ -4756,7 +4809,7 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
         budget = ContextBudget.estimate(
             tracker, session_id=session_id, model=model, window_tokens=window_tokens,
             transcript_path=transcript_path, discover_transcript=discover,
-            agent=host_agent or "auto",
+            agent=host_agent or "auto", conversation_id=conversation_id,
         )
         if budget.get("measurement") == "measured":
             budget["breakdown_note"] = (
@@ -5131,8 +5184,39 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
         turn_conv, turn_exact = _HOST_CONVERSATION.get()
         turn = tracker.get_turn_summary(
             root=turn_root, session_id=_mcp_session_id(), conversation_id=turn_conv,
-            bound_exact=turn_exact,
+            bound_exact=turn_exact, binding_reason=_HOST_BINDING_REASON.get(),
         )
+        turn["runtime"] = _runtime_identity()
+        try:
+            from tokensafe.transcript_recall import lookup_session
+            from tokensafe.transcript_analyzer import usage_from_transcript
+            info = lookup_session(turn_conv) or {}
+            ctx = usage_from_transcript(str(info.get("path") or ""))
+            if ctx:
+                try:
+                    from tokensafe.governor import ContextBudget as _ContextBudget
+                    agent_hint = str(info.get("agent") or _host_agent_hint() or "")
+                    window = _ContextBudget.resolve_window(
+                        "gemini" if agent_hint == "antigravity" else ""
+                    )
+                except Exception:
+                    window = 0
+                if window:
+                    ctx["window_tokens"] = int(window)
+                    ctx["used_pct"] = round(
+                        float(ctx.get("peak_context_tokens") or 0) / float(window) * 100, 1
+                    )
+                turn["context"] = ctx
+                if ctx.get("peak_context_tokens") and ctx.get("window_tokens"):
+                    label = (
+                        f"ctx {int(ctx['peak_context_tokens']) / 1000:.0f}k/"
+                        f"{int(ctx['window_tokens']) / 1000:.0f}k"
+                    )
+                    turn["footer"] = turn["footer"].replace(
+                        " | Lifetime", f" | {label} | Lifetime", 1
+                    )
+        except Exception:
+            pass
         # Zero-value marker for the Stop audit: this turn did call the footer
         # tool. Excluded from the turn aggregation (see get_turn_summary), so
         # it cannot change the numbers the footer just returned.
@@ -6150,6 +6234,9 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                 "off", "none", "skip", "false", "0",
             )
             verify_implicit = False
+            verify_default_off = bool(
+                args.get("verify") in (None, "") and not _verify_default_enabled()
+            )
             if verify_off:
                 verify = None
             elif verify in (None, "") and _verify_default_enabled():
@@ -6227,7 +6314,9 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                 verify=verify,
                 verify_timeout_sec=verify_timeout,
                 strict_verify=strict_verify,
-                cwd=cwd
+                cwd=cwd,
+                read_coverage=_slice_coverage,
+                allow_unread_range=bool(args.get("allow_unread_range", False)),
             )
             if not dry_run:
                 # A write invalidates the windows it touched; the conservative
@@ -6275,6 +6364,20 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                     fix="pass a safe project test command in `verify` or set verify='off'",
                     example={"root": cwd, "edits": edits, "verify": "off"},
                 )
+            if verify_default_off and not dry_run and res.get("edits_applied") and not res.get("verify"):
+                # Omitting verify used to produce no verdict at all: the 2026-12-08
+                # step 117 rendered a silent "Applied". Say why nothing ran.
+                res["verify"] = {
+                    "command": "auto",
+                    "passed": None,
+                    "status": "skipped",
+                    "reason": "verify_default_off",
+                    "note": (
+                        "verification not requested (verify_default is off); "
+                        "pass verify=true to run the project test command"
+                    ),
+                    "commandSource": "none",
+                }
             applied_files = res.get("applied_files") or []
             lines = []
             verify_red = isinstance(res.get("verify"), dict) and res["verify"].get("passed") is False
@@ -6354,29 +6457,25 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
             verify_command = None
             verify_source = None
             if verify_off and not dry_run and applied_files:
-                _hunk_total = sum(
-                    len(e.get("hunks") or []) for e in (edits or []) if isinstance(e, dict)
-                )
-                if len(edits or []) > 1 or _hunk_total > 1:
-                    try:
-                        import shlex as _shlex
-                        from tokensafe.batch_editor import resolve_auto_verify
-                        _files = [str(f.get("path") or "") for f in applied_files if f.get("path")]
-                        _argv, _note, _source = resolve_auto_verify(cwd, _files, with_source=True)
-                    except Exception:
-                        _argv, _note, _source = None, "", "none"
-                    if _argv:
-                        verify_command = _shlex.join(_argv)
-                        verify_source = _source
-                        verify_advisory = (
-                            f"  ↳ verification skipped (verify='off'); project test command: "
-                            f"{verify_command} [{_source}]"
-                        )
-                    else:
-                        verify_advisory = (
-                            "  ↳ verification skipped (verify='off'); no project test command declared"
-                        )
-                    lines.append(verify_advisory)
+                try:
+                    import shlex as _shlex
+                    from tokensafe.batch_editor import resolve_auto_verify
+                    _files = [str(f.get("path") or "") for f in applied_files if f.get("path")]
+                    _argv, _note, _source = resolve_auto_verify(cwd, _files, with_source=True)
+                except Exception:
+                    _argv, _note, _source = None, "", "none"
+                if _argv:
+                    verify_command = _shlex.join(_argv)
+                    verify_source = _source
+                    verify_advisory = (
+                        f"  ↳ verification skipped (verify='off'); project test command: "
+                        f"{verify_command} [{_source}]"
+                    )
+                else:
+                    verify_advisory = (
+                        "  ↳ verification skipped (verify='off'); no project test command declared"
+                    )
+                lines.append(verify_advisory)
 
             if "verify" in res:
                 v = res["verify"]

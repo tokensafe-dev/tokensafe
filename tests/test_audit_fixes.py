@@ -1330,6 +1330,35 @@ class TestContextBudgetHUD(unittest.TestCase):
         self.assertEqual(res2.returncode, 0, res2.stderr)
         self.assertNotIn("Context Budget", res2.stdout, "warning must fire only once per session")
 
+    def test_hook_rearms_the_warning_on_a_new_turn(self):
+        transcript = os.path.join(self._tmp, "model-io-session.jsonl")
+        with open(transcript, "w", encoding="utf-8") as tf:
+            tf.write(json.dumps({
+                "model": {"modelId": "claude-x"},
+                "response": {
+                    "usage": {"inputTokens": 170000, "cacheReadTokens": 160000, "outputTokens": 100},
+                    "text": "ok",
+                },
+            }) + "\n")
+        env = {**os.environ, "AGY_MODEL": "claude-x"}
+
+        def run(prompt):
+            payload = json.dumps({
+                "lastUserInput": prompt,
+                "conversationId": "warn_sess_2",
+                "invocationNum": 1,
+                "transcriptPath": transcript,
+            })
+            return subprocess.run(
+                [sys.executable, os.path.join(PROJECT_ROOT, "hooks", "pre_invocation.py")],
+                input=payload, capture_output=True, text=True, timeout=60, env=env,
+            )
+
+        first = run("first prompt")
+        self.assertIn("Context Budget", first.stdout)
+        second = run("a different prompt")
+        self.assertIn("Context Budget", second.stdout, "a new turn must re-arm the warning")
+
 
 @unittest.skipIf(
     not os.path.exists(os.path.join(PROJECT_ROOT, 'tokensafe', 'cloud_backend.py')),

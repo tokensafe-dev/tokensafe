@@ -14,7 +14,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from hooks import pre_invocation, stop_hook
+from hooks import pre_invocation, stop_hook, user_prompt_submit
 from tokensafe.adapter_core import record_turn_start
 from tokensafe.host_session import clear_conversation, record_prompt, record_tool_call
 from tokensafe.metrics import MetricsTracker
@@ -137,6 +137,127 @@ class PaidzReplayTest(unittest.TestCase):
         self.assertEqual(unbound["basis"], "unknown")
         self.assertFalse(unbound["boundary_known"])
         self.assertIn("turn boundary unknown", unbound["footer"])
+
+    def _submit(self, text, conversation_id):
+        self._hook(user_prompt_submit, {
+            "prompt": text,
+            "conversationId": conversation_id,
+            "cwd": self.root,
+        })
+
+    def test_prompt_submit_starts_turn_before_first_tool(self):
+        self._submit("найди deploy", "paidz-conv")
+        tracker = self._tracker()
+        tracker.record_event("mcp:antigravity-client", "SCOPED_SEARCH", 5000, 0,
+                             measurement="estimated", conversation_id="paidz-conv")
+        turn = self._turn()
+        self.assertEqual(turn["estimated_saved_tokens"], 5000)
+        with tracker._get_connection() as conn:
+            details = conn.execute(
+                "SELECT details FROM events WHERE event_type = 'TURN_START' ORDER BY id DESC LIMIT 1"
+            ).fetchone()[0]
+        self.assertIn('"source": "prompt"', details)
+
+    def test_a_new_prompt_supersedes_an_open_turn(self):
+        self._submit("первый", "paidz-conv")
+        self._submit("второй", "paidz-conv")
+        tracker = self._tracker()
+        with tracker._get_connection() as conn:
+            superseded = conn.execute(
+                "SELECT COUNT(*) FROM events WHERE event_type = 'TURN_SUPERSEDED'"
+            ).fetchone()[0]
+            starts = conn.execute(
+                "SELECT COUNT(*) FROM events WHERE event_type = 'TURN_START'"
+            ).fetchone()[0]
+        self.assertEqual(starts, 2)
+        self.assertEqual(superseded, 1)
+
+    def test_scoped_search_only_turn_is_estimated_not_zero(self):
+        self._prompt("найди deploy", "paidz-conv")
+        tracker = self._tracker()
+        tracker.record_event("mcp:antigravity-client", "SCOPED_SEARCH", 5000, 0,
+                             measurement="estimated", conversation_id="paidz-conv")
+        turn = self._turn()
+        self.assertEqual(turn["basis"], "estimated")
+        self.assertEqual(turn["saved_tokens"], 0)
+        self.assertEqual(turn["estimated_saved_tokens"], 5000)
+        self.assertIn("+~5,000 tokens", turn["footer"])
+        self.assertNotIn("+0 tokens", turn["footer"])
+        self.assertIn("(0 measured + 5,000 est.)", turn["footer"])
+
+    def test_footer_splits_session_measured_and_estimated(self):
+        self._prompt("сделай фичу", "paidz-conv")
+        tracker = self._tracker()
+        tracker.record_event("mcp:antigravity-client", "AST_SLICE", 1000, 200,
+                             measurement="measured", conversation_id="paidz-conv")
+        tracker.record_event("mcp:antigravity-client", "SCOPED_SEARCH", 5000, 0,
+                             measurement="estimated", conversation_id="paidz-conv")
+        turn = self._turn()
+        self.assertEqual(turn["saved_tokens"], 800)
+        self.assertEqual(turn["estimated_saved_tokens"], 5000)
+        self.assertEqual(turn["session_measured_tokens"], 800)
+        self.assertEqual(turn["session_estimated_tokens"], 5000)
+        self.assertIn("Session 5,800 (800 measured + 5,000 est.)", turn["footer"])
+        self.assertIn("Lifetime", turn["footer"])
+        self.assertIn("measured tokens", turn["footer"])
+        self.assertIn("mcp_server.py", turn["runtime"]["path"])
+
+    def test_final_stop_flags_a_missing_footer_once(self):
+        self._prompt("сделай", "paidz-conv")
+        tracker = self._tracker()
+        tracker.record_event("mcp:antigravity-client", "MCP_TOOL_USED", 0, 0,
+                             {"tool": "smart_read_file"}, conversation_id="paidz-conv")
+        self._hook(stop_hook, {
+            "conversationId": "paidz-conv",
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": True,
+            "lastAssistantMessage": "Implemented the feature.",
+        })
+        missing = tracker.get_last_event("paidz-conv", "FOOTER_MISSING")
+        self.assertIsNotNone(missing)
+        self.assertEqual(missing["details"]["turn_id"], missing["details"]["turn_id"])
+        # A second idle Stop cannot duplicate the row.
+        self._hook(stop_hook, {
+            "conversationId": "paidz-conv",
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": True,
+            "lastAssistantMessage": "Implemented the feature.",
+        })
+        with tracker._get_connection() as conn:
+            count = conn.execute(
+                "SELECT COUNT(*) FROM events WHERE event_type = 'FOOTER_MISSING'"
+            ).fetchone()[0]
+        self.assertEqual(count, 1)
+
+    def test_final_stop_accepts_a_printed_footer(self):
+        self._prompt("сделай", "paidz-conv")
+        tracker = self._tracker()
+        tracker.record_event("mcp:antigravity-client", "MCP_TOOL_USED", 0, 0,
+                             {"tool": "smart_read_file"}, conversation_id="paidz-conv")
+        self._hook(stop_hook, {
+            "conversationId": "paidz-conv",
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": True,
+            "lastAssistantMessage": "Done.\n⚡ **TokenSafe**: +1,000 tokens / 2 steps | Session 1,000",
+        })
+        self.assertIsNone(tracker.get_last_event("paidz-conv", "FOOTER_MISSING"))
+
+    def test_turn_payload_reports_context_burn(self):
+        self._prompt("контекст", "paidz-conv")
+        transcript = os.path.join(self.tmp.name, "session_context.jsonl")
+        with open(transcript, "w", encoding="utf-8") as handle:
+            for inp, cache, out in ((100000, 50000, 100), (120000, 60000, 200)):
+                handle.write(json.dumps({
+                    "type": "PLANNER_RESPONSE",
+                    "input_tokens": inp,
+                    "cache_read_tokens": cache,
+                    "output_tokens": out,
+                }) + "\n")
+        remember_session("paidz-conv", transcript, agent="antigravity", cwd=self.root)
+        turn = self._turn()
+        self.assertEqual(turn["context"]["peak_context_tokens"], 180000)
+        self.assertEqual(turn["context"]["measurement"], "measured")
+        self.assertIn("ctx 180k/1000k", turn["footer"])
 
     def test_budget_reads_the_own_antigravity_transcript(self):
         from tokensafe import mcp_server
