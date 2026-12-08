@@ -13,7 +13,7 @@ description: >-
 TokenSafe is the local token-economy, context-governor and runtime-verification layer for
 coding agents. The mandatory protocol is installed into the host's global instructions
 (`~/.zcode/AGENTS.md`, `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, `~/.kimi-code/AGENTS.md`
-via `tokensafe install`); this skill is the working reference for the tools themselves.
+by the TokenSafe installer); this skill is the working reference for the tools themselves.
 `tokensafe:` is shorthand for the MCP server name, not a callable tool name.
 
 ## Pick the tool
