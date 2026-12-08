@@ -25,8 +25,10 @@ progress, and screenshots read several times. Follow this loop.
 
 ## 2. Read render output correctly
 
-- `look` returns a text summary plus a file path. Read that PNG once.
-- Prefer `mode="frames"` (a contact sheet) over reading four separate frames.
+- `look` returns one image plus its stats. Read it once; rely on the stats
+  when the composition is already known.
+- Prefer `mode="angles"` (a contact sheet) over reading four separate views;
+  `mode="frames"` renders an animation strip, not a contact sheet.
 - Re-reads of the same image are downscaled (first read keeps the original,
   later reads use 512px) and the MCP image peek returns a pointer for an image
   already delivered this session — pass `force_full=true` only when you need

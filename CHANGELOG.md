@@ -1,5 +1,39 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **SessionStart stops repeating the rules the host already has.** When the
+  agent's global rule file carries this engine's block (marker
+  `<!-- tokensafe:rules v<version> -->` plus the full-rule fingerprint), the
+  hook sends only the dynamic state — anti-stuck guard, routing brief, burn
+  warning, cumulative banner. A ZCode session dropped from 7,015 to 1,903
+  characters (~1.3k tokens saved); Antigravity and Kimi dedupe the same way,
+  and a host without the installed block still gets the directives.
+- **The block now names its workspace.** Every SessionStart payload opens with
+  `[TokenSafe SessionStart · workspace: <path>]` and a rule that a block naming
+  another workspace must be ignored — hosts that replay a previous session's
+  hook context (ZCode was observed replaying another project's) can no longer
+  steer the agent with stale paths, briefs or dead ends.
+- **Conditional bullets.** The OUMV, multi-root and i18n-catalog bullets are
+  injected only when the routing brief (or a directory probe) says they apply;
+  a container of repos keeps all three. Single-stack repos stop paying for
+  ~460 tokens of rules they cannot use.
+- **The global rule block is 8.5 KB → ~3 KB.** The twelve sections keep their
+  hard invariants and tool names; the long mechanics live in the
+  `tokensafe-context` skill and the MCP tool descriptions. The secret-leak
+  section keeps the "Zero Hardcoded Fallbacks" fingerprint the hook checks.
+- **Skill renamed `token-optimizer` → `tokensafe-context`.** The name collided
+  with an unrelated third-party project; the npm package, `kimi.plugin.json`,
+  installer links, docs and tests follow. Links left by the old name are swept
+  only when they are ours (a link into a tokensafe package or a marked copy),
+  so a user's own `token-optimizer` skill is never touched.
+- **Skill and references refreshed.** The skill body is now a workflow
+  reference (~14.5 KB → ~6 KB), not a second copy of the protocol; the MCP
+  reference lists all 8 tools (including `review_gatekeeper`) and the current
+  action sets, and the CLI reference matches the installed commands.
+
 ## 5.10.11
 
 ### Fixed

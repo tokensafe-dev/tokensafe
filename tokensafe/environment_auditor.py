@@ -1040,7 +1040,9 @@ class EnvironmentAuditor:
                 })
         for root in cls.get_skills_dirs(project):
             for dirpath, _dirs, files in os.walk(root):
-                if "SKILL.md" not in files or os.path.basename(dirpath) not in ("token-optimizer", "oumv-protocol"):
+                if "SKILL.md" not in files or os.path.basename(dirpath) not in (
+                    "tokensafe-context", "token-optimizer", "oumv-protocol"
+                ):
                     continue
                 try:
                     with open(os.path.join(dirpath, "SKILL.md"), "r", encoding="utf-8", errors="replace") as handle:

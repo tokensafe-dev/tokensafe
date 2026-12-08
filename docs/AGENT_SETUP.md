@@ -47,7 +47,7 @@ Host delivery is automatic and host-independent:
 | `run_helper(action='dict')` | every MCP host (no eighth tool, no extra schema tax) |
 | Rule 13 in `UNIFIED_TOKENSAFE_RULE` / `POINTER_RULE` | all installed global + project rule files (10 hosts) |
 | `TOKENSAFE_DIRECTIVES` session injection | Antigravity, Claude Code, ZCode, Kimi |
-| `skills/token-optimizer/SKILL.md` | skill-based installs |
+| `skills/tokensafe-context/SKILL.md` | skill-based installs |
 | MCP `initialize.instructions` (workspace brief) | all 9 MCP-connected hosts |
 | HTTP proxy `fold_catalog_results` | any host routed through `tokensafe proxy` (catches native `read_file`) |
 | `tokensafe mcp wrap` | any MCP host whose config is wrapped |

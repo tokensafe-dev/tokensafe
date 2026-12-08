@@ -75,8 +75,42 @@ def handle(event: str, payload: dict, agent: str = AGENT) -> dict:
             VersionChecker.notify_os_update_background()
         except Exception:
             pass
-        from tokensafe.adapter_core import TOKENSAFE_DIRECTIVES
-        extra = TOKENSAFE_DIRECTIVES
+        # The block names its own workspace: a host that replays a previous
+        # session's hook context (ZCode was observed doing it across projects)
+        # must not let another repo's brief steer this session.
+        from tokensafe.adapter_core import build_directives, session_header
+        from tokensafe.workspace_facts import directive_facts
+        session_cwd = str(payload.get("cwd") or os.getcwd())
+        extra = session_header(session_cwd)
+        routing = ""
+        facts = {"oumv": True, "multi_root": True, "catalogs": True}
+        try:
+            from tokensafe.paths import is_plugin_or_system_dir
+            from tokensafe.session_brief import (
+                build_workspace_brief,
+                workspace_roots_from_env,
+                workspace_roots_from_payload,
+            )
+            if not is_plugin_or_system_dir(session_cwd):
+                _extra_roots = workspace_roots_from_payload(payload) + workspace_roots_from_env()
+                routing = build_workspace_brief(
+                    session_cwd,
+                    include_live=True,
+                    extra_workspaces=_extra_roots,
+                )
+                facts = directive_facts(routing, session_cwd, _extra_roots)
+        except Exception:
+            pass
+        # Rules dedup: the installer already wrote this engine's rule block into
+        # the host's global instructions; re-sending it costs ~1.3k tokens a
+        # session and adds nothing. Only the dynamic state follows.
+        try:
+            from tokensafe.rule_marker import rule_block_current
+            _rules_installed = rule_block_current(agent)
+        except Exception:
+            _rules_installed = False
+        if not _rules_installed:
+            extra = f"{extra}\n{build_directives(**facts)}"
         # Protocol enforcement status + the one-shot audit from the previous
         # session (Stop hook). Both are no-ops in advise mode / without a note.
         try:
@@ -132,29 +166,10 @@ def handle(event: str, payload: dict, agent: str = AGENT) -> dict:
                     )
         except Exception:
             pass
-        # Routing brief: which stack is worked through OUMV vs TokenSafe tools.
-        # Hosts that report several roots get all of them classified, not just cwd.
-        # A container folder (a parent of repos) is classified per child by
-        # build_workspace_brief; gating on is_project_root alone suppressed that
-        # exact case, so only plugin/system dirs are skipped here.
-        try:
-            from tokensafe.paths import is_plugin_or_system_dir
-            from tokensafe.session_brief import (
-                build_workspace_brief,
-                workspace_roots_from_env,
-                workspace_roots_from_payload,
-            )
-            cwd_for_brief = str(payload.get("cwd") or os.getcwd())
-            if not is_plugin_or_system_dir(cwd_for_brief):
-                routing = build_workspace_brief(
-                    cwd_for_brief,
-                    include_live=True,
-                    extra_workspaces=workspace_roots_from_payload(payload) + workspace_roots_from_env(),
-                )
-                if routing:
-                    extra = f"{extra}\n\n{routing}"
-        except Exception:
-            pass
+        # Routing brief was built before the directives (its verdicts decide
+        # which conditional bullets apply); append it here, after the banner.
+        if routing:
+            extra = f"{extra}\n\n{routing}"
         try:
             from tokensafe.burn_monitor import get_burn_warnings
             # Only this session's own transcript is measured (never the newest
@@ -196,7 +211,7 @@ def handle(event: str, payload: dict, agent: str = AGENT) -> dict:
         return {
             "hookSpecificOutput": {
                 "hookEventName": "SessionStart",
-                "additionalContext": extra,
+                "additionalContext": extra.strip(),
             }
         }
 

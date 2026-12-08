@@ -60,6 +60,49 @@ TOKENSAFE_DIRECTIVES = (
     "• String Catalogs (i18n): NEVER read a whole messages/<locale>/*.ts catalog, and never spawn one subagent per locale that each re-reads the English files. Run 'tokensafe dict lint --locale <l> --base en' (MCP: run_helper(action='dict', command='lint --locale <l>')) to get only the suspect keys, then patch them with 'tokensafe dict apply --locale <l> --patch patch.json' (add --dry-run first). smart_read_file on a catalog returns a digest by design; 'dict show --keys a.b' returns exact values."
 )
 
+# Long bullets that only matter when the workspace has that surface. The
+# SessionStart hook keeps the rest and builds the applicable subset, so a
+# single-stack repo does not pay for OUMV, multi-root and catalog rules.
+_CONDITIONAL_BULLETS = (
+    ("oumv", "• OUMV "),
+    ("multi_root", "• Multi-Root Sessions:"),
+    ("catalogs", "• String Catalogs (i18n):"),
+)
+
+
+def build_directives(
+    oumv: bool = True,
+    multi_root: bool = True,
+    catalogs: bool = True,
+) -> str:
+    """Directives with the bullets that cannot apply to this workspace removed."""
+    flags = {"oumv": oumv, "multi_root": multi_root, "catalogs": catalogs}
+    dropped = tuple(prefix for key, prefix in _CONDITIONAL_BULLETS if not flags[key])
+    if not dropped:
+        return TOKENSAFE_DIRECTIVES
+    kept = [
+        line for line in TOKENSAFE_DIRECTIVES.splitlines()
+        if not any(line.startswith(prefix) for prefix in dropped)
+    ]
+    return "\n".join(kept)
+
+
+def session_header(workspace: str, when: str = "") -> str:
+    """First line of every SessionStart payload.
+
+    Hosts replay a previous session's hook context (ZCode observed doing it
+    across workspaces), so the block states which workspace it describes. The
+    rule makes a replayed block inert instead of letting another project's
+    paths steer the agent.
+    """
+    stamp = f" · {when}" if when else ""
+    return (
+        f"[TokenSafe SessionStart · workspace: {workspace}{stamp}]\n"
+        "• This block is workspace-scoped: if the workspace above is not your "
+        "current one, ignore the block."
+    )
+
+
 # High-precision deny patterns: secrets and irreversible destruction only.
 _SECRET_PATTERNS = [
     r"sk_live_[0-9a-zA-Z]{10,}",

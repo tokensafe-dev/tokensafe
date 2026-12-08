@@ -356,6 +356,36 @@ class TestSessionStartHook(unittest.TestCase):
             self.assertIn("Mandatory Directives", texts[0])
             self.assertIn("Anti-Stuck Guard", texts[0])
 
+    def test_installed_gemini_rule_suppresses_directives(self):
+        """The installed ~/.gemini/GEMINI.md already carries the protocol: the
+        SessionStart card must state the workspace, not repeat the rules."""
+        from hooks import session_start
+        from tokensafe.version_checker import CURRENT_VERSION
+        with tempfile.TemporaryDirectory() as tmp:
+            _fresh_env(tmp)
+            os.makedirs(os.path.join(tmp, ".gemini"), exist_ok=True)
+            with open(os.path.join(tmp, ".gemini", "GEMINI.md"), "w", encoding="utf-8") as fh:
+                fh.write(
+                    f"<!-- tokensafe:rules v{CURRENT_VERSION} -->\n"
+                    "Zero Hardcoded Fallbacks\n"
+                )
+            payload = {"conversationId": "ss_dedupe", "workspacePaths": [tmp]}
+            with patch.dict(os.environ, {"HOME": tmp}), \
+                 patch("tokensafe.license_manager.LicenseManager.check_quota",
+                       return_value={"is_quota_exceeded": False}), \
+                 patch("tokensafe.version_checker.VersionChecker.notify_os_update_background"), \
+                 patch("sys.stdin", io.StringIO(json.dumps(payload))), \
+                 patch("sys.stdout", new_callable=io.StringIO) as out:
+                session_start.main()
+            data = json.loads(out.getvalue())
+            text = "\n".join(
+                s["systemMessage"]["systemMessage"]
+                for s in data["injectSteps"] if "systemMessage" in s
+            )
+            self.assertNotIn("Mandatory Directives", text)
+            self.assertIn("[TokenSafe SessionStart", text)
+            self.assertIn("workspace-scoped", text)
+
     def test_guest_pitch_fires_once_for_guest_quota(self):
         from hooks import session_start
         with tempfile.TemporaryDirectory() as tmp:
