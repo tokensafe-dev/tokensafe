@@ -21,6 +21,12 @@ class _TempEnv(unittest.TestCase):
         os.environ["TOKENSAFE_DB_PATH"] = os.path.join(data_dir, "metrics.db")
         with open(os.path.join(self.tmp, "a.py"), "w", encoding="utf-8") as handle:
             handle.write("def a():\n    return 1\n")
+        # These are process-wide adoption markers; a shuffled run must not
+        # inherit a hint already spent by another module.
+        from tokensafe import mcp_server as _mcp
+        _mcp._REPO_MAP_PENDING.clear()
+        _mcp._REPO_MAP_GRAPH_SEEN.clear()
+        _mcp._REPO_MAP_HINTED.clear()
 
     def tearDown(self):
         if self._orig_data_dir is None:
