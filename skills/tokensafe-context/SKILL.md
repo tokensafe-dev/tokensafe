@@ -11,9 +11,7 @@ description: >-
 # TokenSafe context economy & code navigation
 
 TokenSafe is the local token-economy, context-governor and runtime-verification layer for
-coding agents. The mandatory protocol is installed into the host's global instructions
-(`~/.zcode/AGENTS.md`, `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, `~/.kimi-code/AGENTS.md`
-by the TokenSafe installer); this skill is the working reference for the tools themselves.
+coding agents. This skill is the working reference for its tools.
 `tokensafe:` is shorthand for the MCP server name, not a callable tool name.
 
 ## Pick the tool
@@ -78,12 +76,6 @@ subagent per locale. `run_helper(action='dict', command='lint --locale <l> --bas
 only the suspect keys (untranslated, missing, orphan, placeholder drift, English leakage);
 write back with `dict apply --locale <l> --patch patch.json` after `--dry-run` — it is
 byte-preserving. `dict show --keys a.b` returns exact values.
-
-## Proof-of-savings footer
-
-On every tool-using turn call `session_context(action='turn')` once at the end and append its
-`footer` field verbatim. Print `MCP not attached` only when `session_context` is absent from
-your advertised tool list; if the call fails, say `turn boundary unknown` — never invent numbers.
 
 ## References
 
