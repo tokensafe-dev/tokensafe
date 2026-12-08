@@ -24,7 +24,7 @@ import json
 import time
 import hashlib
 import tempfile
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from tokensafe.paths import resolve_data_dir
 from tokensafe.win_paths import state_key
@@ -118,6 +118,28 @@ def _prune_state(state: Dict[str, Any]) -> Dict[str, Any]:
     return live
 
 
+def path_keys(path: str) -> List[str]:
+    """State keys for a path: the literal key plus its symlink-resolved alias.
+
+    Hosts hand native tools one spelling (/var/... on macOS) and the MCP server
+    the resolved one (/private/var/...). Recording and looking up both keeps a
+    write from looking like an external edit on the other spelling; the literal
+    key stays first so the documented no-symlink-walk stability is preserved
+    for entries that were never aliased.
+    """
+    keys: List[str] = []
+    candidates = [str(path)]
+    try:
+        candidates.append(os.path.realpath(os.path.abspath(os.path.expanduser(str(path)))))
+    except Exception:
+        pass
+    for candidate in candidates:
+        key = state_key(candidate)
+        if key and key not in keys:
+            keys.append(key)
+    return keys
+
+
 def record_seen(path: str) -> bool:
     """Snapshots the current on-disk hash of ``path`` (post-Read/post-Write).
 
@@ -125,27 +147,32 @@ def record_seen(path: str) -> bool:
     (deleted targets can never be stale)."""
     if not path:
         return False
-    abs_path = state_key(path)
+    keys = path_keys(path)
+    if not keys:
+        return False
     try:
         with open(os.path.abspath(path), "rb") as f:
             blob = f.read()
     except FileNotFoundError:
         try:
             state = _prune_state(_load_state())
-            if abs_path in state:
-                state.pop(abs_path, None)
+            if any(key in state for key in keys):
+                for key in keys:
+                    state.pop(key, None)
                 _save_state(state)
         except Exception:
             pass
         return False
     except Exception:
         return False
-    if _skip_path(abs_path):
+    if _skip_path(keys[0]):
         return False
     try:
         sha = hashlib.sha256(blob).hexdigest()
+        entry = {"sha": sha, "ts": time.time(), "size": len(blob)}
         state = _prune_state(_load_state())
-        state[abs_path] = {"sha": sha, "ts": time.time(), "size": len(blob)}
+        for key in keys:
+            state[key] = dict(entry)
         # Trim AFTER insertion so the cap holds on the saved snapshot too.
         state = _prune_state(state)
         _save_state(state)
@@ -160,13 +187,16 @@ def check_stale(path: str) -> Optional[Dict[str, Any]]:
     if not path:
         return None
     try:
-        abs_path = state_key(path)
-        if _skip_path(abs_path):
+        keys = path_keys(path)
+        if not keys or _skip_path(keys[0]):
             return None
-        entry = _load_state().get(abs_path)
-        if not isinstance(entry, dict):
+        state = _load_state()
+        entries = [state.get(key) for key in keys]
+        entries = [item for item in entries if isinstance(item, dict)]
+        if not entries:
             return None
-        with open(abs_path, "rb") as f:
+        entry = max(entries, key=lambda item: float(item.get("ts") or 0))
+        with open(keys[0], "rb") as f:
             blob = f.read()
         sha = hashlib.sha256(blob).hexdigest()
         if sha == entry.get("sha"):
