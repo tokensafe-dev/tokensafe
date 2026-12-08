@@ -27,12 +27,15 @@ import json
 import os
 import shlex
 import shutil
+import subprocess
 from dataclasses import dataclass
 from typing import Any, Dict, Iterable, List, Optional, Sequence
 
 TEST = "test"
 BUILD = "build"
 KINDS = (TEST, BUILD)
+
+_MODULE_PROBE_CACHE: Dict[tuple, bool] = {}
 
 # Script bodies that name nothing but the runner itself; only these may be run
 # as the local binary (the pnpm-with-root-owned-store fix must keep working).
@@ -216,6 +219,62 @@ def _pyproject_text(workspace: str) -> str:
         return ""
 
 
+def _python_module_available(interpreter: str, module: str) -> bool:
+    """Whether `interpreter -c 'import <module>'` succeeds (cached)."""
+    key = (interpreter, module)
+    if key in _MODULE_PROBE_CACHE:
+        return _MODULE_PROBE_CACHE[key]
+    try:
+        completed = subprocess.run(
+            [interpreter, "-c", f"import {module}"],
+            capture_output=True, timeout=3,
+        )
+        available = completed.returncode == 0
+    except Exception:
+        available = False
+    _MODULE_PROBE_CACHE[key] = available
+    return available
+
+
+def _pytest_declared(workspace: str, text: str) -> bool:
+    if os.path.isfile(os.path.join(workspace, "pytest.ini")):
+        return True
+    if os.path.isfile(os.path.join(workspace, "conftest.py")):
+        return True
+    if "[tool.pytest" in text or "[pytest]" in text:
+        return True
+    lowered = text.lower()
+    return "pytest" in lowered and ("dependencies" in lowered or "requirements" in lowered)
+
+
+def _python_tests_use_unittest(workspace: str) -> bool:
+    """Any `tests/*.py` importing unittest — the project's declared framework."""
+    tests_dir = os.path.join(workspace, "tests")
+    if not os.path.isdir(tests_dir):
+        return False
+    seen = 0
+    try:
+        for name in sorted(os.listdir(tests_dir)):
+            if not name.endswith(".py"):
+                continue
+            path = os.path.join(tests_dir, name)
+            if not os.path.isfile(path):
+                continue
+            seen += 1
+            try:
+                with open(path, "r", encoding="utf-8", errors="replace") as handle:
+                    body = handle.read(120_000)
+            except OSError:
+                continue
+            if "import unittest" in body or "from unittest" in body:
+                return True
+            if seen >= 24:
+                break
+    except OSError:
+        return False
+    return False
+
+
 def _python_test(workspace: str) -> Optional[ResolvedCommand]:
     if not _python_declared(workspace):
         return None
@@ -232,7 +291,30 @@ def _python_test(workspace: str) -> Optional[ResolvedCommand]:
     if os.path.isfile(os.path.join(workspace, "uv.lock")) and shutil.which("uv"):
         return ResolvedCommand(["uv", "run", "pytest", "-q"], "project", "uv.lock")
     interpreter = _python_interpreter(workspace)
-    return ResolvedCommand([interpreter, "-m", "pytest", "-q"], "project", interpreter)
+    declares_pytest = _pytest_declared(workspace, text)
+    if declares_pytest:
+        if _python_module_available(interpreter, "pytest"):
+            return ResolvedCommand([interpreter, "-m", "pytest", "-q"], "project", interpreter)
+        if not _python_tests_use_unittest(workspace):
+            return ResolvedCommand(
+                None, "project",
+                "pytest is declared but not installed for the project interpreter",
+            )
+    if _python_tests_use_unittest(workspace):
+        # The project's own CI runs unittest; do not silently switch it to a
+        # pytest that may not even be installed (the 5.10.11 resolver did).
+        discover = ["tests"] if os.path.isdir(os.path.join(workspace, "tests")) else []
+        return ResolvedCommand(
+            [interpreter, "-m", "unittest", "discover", *discover],
+            "project",
+            "tests/ import unittest",
+        )
+    if _python_module_available(interpreter, "pytest"):
+        return ResolvedCommand([interpreter, "-m", "pytest", "-q"], "project", interpreter)
+    return ResolvedCommand(
+        None, "project",
+        "Python tests found, but neither pytest nor a unittest suite is declared",
+    )
 
 
 def _go_test_packages(workspace: str, files: Optional[Sequence[str]]) -> List[str]:
@@ -331,7 +413,7 @@ def resolve(workspace: str, kind: str = TEST, files: Optional[Sequence[str]] = N
 
     if kind == TEST:
         python = _python_test(ws)
-        if python:
+        if python is not None:
             return python
 
     if os.path.isfile(os.path.join(ws, "go.mod")):

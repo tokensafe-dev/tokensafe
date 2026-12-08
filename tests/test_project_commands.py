@@ -110,6 +110,39 @@ class TestDeclaredEntryPoints(_Workspace):
         argv, error, _ = validate_verify_command(" ".join(resolved.argv), self.ws)
         self.assertIsNotNone(argv, error)
 
+    def test_a_unittest_project_uses_unittest_not_a_missing_pytest(self):
+        self._write("tests/test_demo.py", "import unittest\n\nclass T(unittest.TestCase):\n    pass\n")
+        with mock.patch("tokensafe.project_commands._python_interpreter", return_value="python3"), \
+             mock.patch("tokensafe.project_commands._python_module_available", return_value=False):
+            resolved = resolve(self.ws, "test")
+        self.assertEqual(resolved.argv, ["python3", "-m", "unittest", "discover", "tests"])
+        self.assertEqual(resolved.source, "project")
+        self.assertIn("unittest", resolved.note)
+
+    def test_a_declared_but_missing_pytest_is_an_honest_skip(self):
+        self._write("pytest.ini", "[pytest]\n")
+        self._write("tests/test_demo.py", "def test_demo():\n    assert True\n")
+        with mock.patch("tokensafe.project_commands._python_interpreter", return_value="python3"), \
+             mock.patch("tokensafe.project_commands._python_module_available", return_value=False):
+            resolved = resolve(self.ws, "test")
+        self.assertIsNone(resolved.argv)
+        self.assertIn("pytest is declared but not installed", resolved.note)
+
+    def test_a_declared_and_available_pytest_still_wins(self):
+        self._write("pytest.ini", "[pytest]\n")
+        self._write("tests/test_demo.py", "def test_demo():\n    assert True\n")
+        with mock.patch("tokensafe.project_commands._python_interpreter", return_value="python3"), \
+             mock.patch("tokensafe.project_commands._python_module_available", return_value=True):
+            resolved = resolve(self.ws, "test")
+        self.assertEqual(resolved.argv, ["python3", "-m", "pytest", "-q"])
+
+    def test_unittest_stays_even_when_pytest_is_installed_but_not_declared(self):
+        self._write("tests/test_demo.py", "import unittest\n")
+        with mock.patch("tokensafe.project_commands._python_interpreter", return_value="python3"), \
+             mock.patch("tokensafe.project_commands._python_module_available", return_value=True):
+            resolved = resolve(self.ws, "test")
+        self.assertEqual(resolved.argv, ["python3", "-m", "unittest", "discover", "tests"])
+
     def test_composer_script(self):
         self._json("composer.json", {"scripts": {"test": "phpunit"}})
         with mock.patch("tokensafe.project_commands.shutil.which", return_value="/usr/local/bin/composer"):
