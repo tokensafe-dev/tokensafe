@@ -545,13 +545,63 @@ FOOTER_REMINDER_TEXT = (
     "turn; never print 'MCP not attached' unless session_context is absent from your tool list."
 )
 
+_FOOTER_MARK = "⚡ **TokenSafe**"
 
-def audit_footer(tracker: Optional[Any], conversation_id: str) -> Optional[Dict[str, Any]]:
-    """Record FOOTER_MISSING for the previous turn when the footer tool was not called.
 
-    Run at the START of a new UserPromptSubmit, before the new TURN_START is written:
-    the latest TURN_START is then the turn the model just finished. A Stop-time audit
-    would fire on ZCode's mid-turn pauses and flag a turn before its footer exists."""
+def last_assistant_text(conversation_id: str, transcript_path: str = "") -> str:
+    """Best-effort text of the final assistant message for a conversation.
+
+    Antigravity writes PLANNER_RESPONSE.content (and, in some versions,
+    role=assistant content) to its JSONL transcript. The Stop hook has no
+    reliable final-message field, so the transcript is the authority for
+    "was the footer actually printed?" — a FOOTER_SERVED marker only proves
+    the tool returned it.
+    """
+    path = str(transcript_path or "")
+    if not path:
+        try:
+            from tokensafe.transcript_recall import lookup_session
+            info = lookup_session(conversation_id) or {}
+            path = str(info.get("path") or "")
+        except Exception:
+            path = ""
+    if not path or not os.path.exists(path):
+        return ""
+    last = ""
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    record = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(record, dict):
+                    continue
+                kind = str(record.get("type") or "")
+                role = str(record.get("role") or record.get("source") or "")
+                content = record.get("content")
+                if not isinstance(content, str):
+                    continue
+                if kind == "PLANNER_RESPONSE" or role in ("assistant", "MODEL"):
+                    if content.strip():
+                        last = content
+    except OSError:
+        return ""
+    return last
+
+
+def audit_footer(tracker: Optional[Any], conversation_id: str,
+                 final_text: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """Record FOOTER_MISSING when the turn's final answer lacks the footer.
+
+    `final_text` is authoritative: a model that called session_context but did
+    not print the returned footer still missed it. Without the text (CLI/direct
+    callers) the legacy `FOOTER_SERVED` marker is the only available signal.
+    One row per turn id, so a multi-step turn cannot produce 100 duplicates.
+    """
     tr = _tracker(tracker)
     if tr is None or not conversation_id:
         return None
@@ -561,13 +611,24 @@ def audit_footer(tracker: Optional[Any], conversation_id: str) -> Optional[Dict[
             return None
         if int(audit.get("token_tools") or 0) <= 0:
             return None
-        if int(audit.get("footer_served") or 0) > 0:
+        if final_text is not None:
+            if not str(final_text).strip():
+                return None
+            if _FOOTER_MARK in str(final_text):
+                return None
+        elif int(audit.get("footer_served") or 0) > 0:
             return None
+        missing = tr.get_last_event(conversation_id, _EVENT_FOOTER_MISSING)
+        if isinstance(missing, dict):
+            mdetails = missing.get("details") if isinstance(missing.get("details"), dict) else {}
+            if int(mdetails.get("turn_id") or 0) == int(audit["turn_id"]):
+                return None
         details = {
             "turn_id": int(audit["turn_id"]),
             "token_tools": int(audit["token_tools"]),
             "mcp_tool_uses": int(audit.get("mcp_tool_uses") or 0),
             "tool_calls": int(audit.get("tool_calls") or 0),
+            "text_available": final_text is not None,
         }
         _record(tr, conversation_id, _EVENT_FOOTER_MISSING, details=details)
         return details

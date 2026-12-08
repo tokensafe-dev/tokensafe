@@ -19,6 +19,11 @@ IGNORED_DIRS = {
     ".cache", ".npm", ".bun", ".rustup", ".cargo", ".local", ".output", ".vite"
 }
 
+# Dot-directories that hold real project configuration. They are searched by
+# text/regex and, since 5.10.12, by glob/fuzzy/batch too: `.github/workflows/
+# deploy.yml` was invisible to `*deploy*` while repo_map found it.
+ALLOWED_DOT_DIRS = frozenset({".github", ".gitlab", ".claude", ".agents"})
+
 IGNORED_EXTENSIONS = {
     ".pyc", ".pyo", ".pyd", ".so", ".dll", ".dylib", ".exe", ".bin",
     ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".svg",
@@ -562,10 +567,10 @@ class ScopedSearch:
                 stopped_reason = "file_budget"
                 break
 
-            # Prune ignored directories in-place (allow safe dot-config dirs like .github/.claude/.gemini)
+            # Prune ignored directories in-place (allow safe dot-config dirs like .github/.claude)
             dirnames[:] = [
                 d for d in sorted(dirnames)
-                if d not in IGNORED_DIRS and (not d.startswith(".") or d in (".github", ".gitlab", ".claude", ".gemini", ".agents"))
+                if d not in IGNORED_DIRS and (not d.startswith(".") or d in ALLOWED_DOT_DIRS)
             ]
 
             manifest_priority = {"package.json", "pyproject.toml", "cargo.toml", "go.mod"}

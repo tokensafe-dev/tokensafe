@@ -89,6 +89,15 @@ def _should_record_turn_start(recent_events: dict, prompt_hash: str, invocation_
     last_start = recent_events.get("TURN_START")
     if not last_start:
         return True
+    # UserPromptSubmit already opened this turn before the model ran. Skip the
+    # duplicate when the text matches (or is absent); a genuinely different
+    # prompt means the prompt hook did not fire, so PreInvocation is the fallback.
+    if str((last_start.get("details") or {}).get("source") or "") == "prompt":
+        prev = str((last_start.get("details") or {}).get("prompt_hash") or "")
+        if not prompt_hash or prompt_hash == prev:
+            last_end = recent_events.get("TURN_END")
+            if not (last_end and int(last_end.get("id", 0) or 0) > int(last_start.get("id", 0) or 0)):
+                return False
     prev_hash = str((last_start.get("details") or {}).get("prompt_hash") or "")
     same_prompt = bool(prompt_hash) and prompt_hash == prev_hash
     last_end = recent_events.get("TURN_END")
@@ -161,14 +170,10 @@ def _handle(payload: dict) -> dict:
     except Exception:
         pass
 
-    # Footer audit for the turn that just ended: run before the new TURN_START
-    # so the latest marker is still the previous user turn. The reminder below
-    # consumes FOOTER_MISSING in the same invocation.
-    try:
-        from tokensafe.protocol_enforcement import audit_footer
-        audit_footer(tracker, conversation_id)
-    except Exception:
-        pass
+    # The footer audit lives in the final Stop hook: PreInvocation runs before
+    # every LLM step, so auditing here flagged the in-progress turn on every
+    # tool round (102 FOOTER_MISSING rows in the 2026-12-08 paidz replay). The
+    # reminder below still consumes a missing footer written by Stop.
 
     # Turn boundary for the proof-of-savings footer: recorded only when a new
     # user turn begins, never on intermediate tool-loop invocations.
@@ -405,8 +410,25 @@ def _handle(payload: dict) -> dict:
         if (budget.get("measurement") == "measured"
                 and budget_pct is not None
                 and budget.get("threshold") in ("warning", "critical")):
+            band = str(budget.get("threshold") or "")
+            current_start = {}
+            try:
+                current_start = tracker.get_last_event(conversation_id, "TURN_START") or {}
+            except Exception:
+                current_start = {}
+            current_turn_id = int(current_start.get("id") or 0)
             already = recent_events.get("BUDGET_WARNING")
-            if not already:
+            already_details = (already or {}).get("details") if isinstance(already, dict) else {}
+            same_turn_band = bool(
+                isinstance(already_details, dict)
+                and band
+                and str(already_details.get("band") or "") == band
+                and int(already_details.get("turn_id") or 0) == current_turn_id
+            )
+            # One warning per band per turn, not one per conversation: the
+            # 2026-12-08 session warned at 11:18 and then grew to 261k tokens
+            # without a second nudge.
+            if not same_turn_band:
                 if transcript_path:
                     action = (f"Call tokensafe:session_context(action='compact', transcript_path='{transcript_path}') "
                               f"now to fold past turns before continuing.")
@@ -420,7 +442,8 @@ def _handle(payload: dict) -> dict:
                 )
                 inject_steps.append({
                     "systemMessage": {
-                        "systemMessage": "",
+                        # Model-visible text; the user_markdown copy is for the banner.
+                        "systemMessage": warn,
                         "metadata": {"user_markdown": warn}
                     }
                 })
@@ -432,6 +455,8 @@ def _handle(payload: dict) -> dict:
                     details={"used_pct": budget.get("used_pct"), "budget_pct": budget_pct,
                              "effective_limit": budget.get("effective_limit_tokens"),
                              "window": budget["window_tokens"],
+                             "band": band,
+                             "turn_id": current_turn_id,
                              "measurement": budget.get("measurement")}
                 )
     except Exception:

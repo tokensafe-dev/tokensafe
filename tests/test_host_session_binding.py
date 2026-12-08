@@ -11,9 +11,11 @@ from tokensafe.adapter_core import record_turn_start
 from tokensafe.metrics import MetricsTracker, SCHEMA_VERSION
 from tokensafe.host_session import (
     clear_conversation,
+    live_conversations,
     record_prompt,
     record_tool_call,
     resolve_conversation,
+    resolve_conversation_details,
 )
 
 
@@ -228,6 +230,48 @@ class HostSessionBindingTest(unittest.TestCase):
         self.assertEqual(payload["used_source"], "transcript_usage:antigravity")
         self.assertIn(transcript, payload["measured_from"])
         self.assertNotEqual(payload["used_tokens"], 398139)
+
+    def test_session_context_marker_binds_exact_with_pid(self):
+        record_tool_call(
+            "convA", self.root, "antigravity",
+            "mcp_tokensafe_tokensafe_session_context",
+            {"action": "turn", "root": self.root},
+            host_pid=101, host_pid_chain=[101, 1],
+        )
+        with patch("tokensafe.host_session._host_chain", return_value=[101, 1]):
+            conv, exact, reason = resolve_conversation_details(
+                "mcp_tokensafe_tokensafe_session_context",
+                {"action": "turn", "root": self.root},
+                self.root,
+            )
+        self.assertEqual((conv, exact, reason), ("convA", True, "tool_marker_pid"))
+        self.assertEqual(live_conversations(self.root), 1)
+
+    def test_two_windows_distinct_pid_chains_bind_to_their_own_conversation(self):
+        args = {"action": "turn", "root": self.root}
+        record_tool_call("convA", self.root, "antigravity",
+                         "mcp_tokensafe_tokensafe_session_context", args,
+                         host_pid=101, host_pid_chain=[101, 1])
+        record_tool_call("convB", self.root, "antigravity",
+                         "mcp_tokensafe_tokensafe_session_context", args,
+                         host_pid=202, host_pid_chain=[202, 1])
+        self.assertEqual(live_conversations(self.root), 2)
+        with patch("tokensafe.host_session._host_chain", return_value=[101, 1]):
+            self.assertEqual(
+                resolve_conversation_details("mcp_tokensafe_tokensafe_session_context", args, self.root)[:2],
+                ("convA", True),
+            )
+        with patch("tokensafe.host_session._host_chain", return_value=[202, 1]):
+            self.assertEqual(
+                resolve_conversation_details("mcp_tokensafe_tokensafe_session_context", args, self.root)[:2],
+                ("convB", True),
+            )
+        # A shared Electron main process: no safe tie-break.
+        with patch("tokensafe.host_session._host_chain", return_value=[1]):
+            conv, exact, reason = resolve_conversation_details(
+                "mcp_tokensafe_tokensafe_session_context", args, self.root,
+            )
+        self.assertEqual((conv, exact, reason), ("", False, "ambiguous_tool_marker"))
 
     def test_schema_upgrade_adds_conversation_id(self):
         legacy = os.path.join(self.tmp, "legacy.db")

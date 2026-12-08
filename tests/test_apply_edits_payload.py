@@ -53,19 +53,18 @@ class TestMultilineHint(unittest.TestCase):
         with open(self.path, "w", encoding="utf-8") as handle:
             handle.write("a\nb\nc\n")
 
-    def _dispatch(self, hunk):
+    def _dispatch(self, hunk, **extra):
         from unittest.mock import MagicMock
 
         tracker = MagicMock()
+        args = {
+            "root": self.ws,
+            "verify": "off",
+            "edits": [{"path": "app.py", "hunks": [hunk]}],
+        }
+        args.update(extra)
         with mock.patch("tokensafe.mcp_server._get_safe_tracker", return_value=tracker):
-            res = mcp._dispatch_tool_call(
-                "apply_edits",
-                {
-                    "root": self.ws,
-                    "verify": "off",
-                    "edits": [{"path": "app.py", "hunks": [hunk]}],
-                },
-            )
+            res = mcp._dispatch_tool_call("apply_edits", args)
         events = [call.kwargs.get("event_type") for call in tracker.record_event.call_args_list]
         return res["content"][0]["text"], events
 
@@ -82,7 +81,10 @@ class TestMultilineHint(unittest.TestCase):
         self.assertNotIn("APPLY_EDITS_MULTILINE_STRING", events)
 
     def test_a_targetless_range_hunk_is_accepted_without_a_hint(self):
-        text, events = self._dispatch({"start_line": 1, "end_line": 3, "replacement": ["a", "B", "c"]})
+        text, events = self._dispatch(
+            {"start_line": 1, "end_line": 3, "replacement": ["a", "B", "c"]},
+            allow_unread_range=True,
+        )
         self.assertIn("Applied", text)
         self.assertNotIn("hint:", text)
         self.assertNotIn("APPLY_EDITS_MULTILINE_STRING", events)

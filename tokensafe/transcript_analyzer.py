@@ -89,10 +89,11 @@ def discover_transcript_paths(
             except Exception:
                 pass
 
-    # 1. Google Antigravity transcripts
+    # 1. Google Antigravity transcripts (compact and full; full has untruncated fields)
     if ag in ("auto", "antigravity", "gemini"):
-        _add_glob("antigravity", os.path.join(home, ".gemini", "antigravity", "brain", "*", ".system_generated", "logs", "transcript.jsonl"))
-        _add_glob("antigravity", os.path.join(home, ".gemini", "antigravity", "brain", "*", "transcript.jsonl"))
+        for name in ("transcript.jsonl", "transcript_full.jsonl"):
+            _add_glob("antigravity", os.path.join(home, ".gemini", "antigravity", "brain", "*", ".system_generated", "logs", name))
+            _add_glob("antigravity", os.path.join(home, ".gemini", "antigravity", "brain", "*", name))
 
     # 2. ZCode model-io rollouts
     if ag in ("auto", "zcode", "z.ai"):
@@ -124,6 +125,59 @@ def discover_transcript_paths(
 
     unique.sort(key=lambda x: x[2], reverse=True)
     return unique[:limit]
+
+
+def usage_from_transcript(file_path: str) -> Optional[Dict[str, Any]]:
+    """Sum/peak the Antigravity PLANNER_RESPONSE usage fields.
+
+    The 2026-12-08 session burned 27M tokens (25.7M cache reads, peak 261k) and
+    the turn footer showed none of it. These fields are already in the host
+    transcript; this is the smallest honest source for a `context` block.
+    """
+    if not file_path or not os.path.isfile(file_path):
+        return None
+    input_tokens = cache_read_tokens = output_tokens = 0
+    peak = last = steps = 0
+    try:
+        with open(file_path, "r", encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    record = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(record, dict):
+                    continue
+                if str(record.get("type") or "") != "PLANNER_RESPONSE":
+                    continue
+                try:
+                    inp = int(record.get("input_tokens") or 0)
+                    cache = int(record.get("cache_read_tokens") or 0)
+                    out = int(record.get("output_tokens") or 0)
+                except (TypeError, ValueError):
+                    continue
+                input_tokens += inp
+                cache_read_tokens += cache
+                output_tokens += out
+                steps += 1
+                last = inp + cache
+                peak = max(peak, last)
+    except OSError:
+        return None
+    if not steps:
+        return None
+    return {
+        "input_tokens": input_tokens,
+        "cache_read_tokens": cache_read_tokens,
+        "output_tokens": output_tokens,
+        "peak_context_tokens": peak,
+        "last_context_tokens": last,
+        "steps": steps,
+        "measurement": "measured",
+        "source": f"transcript_usage:{os.path.basename(file_path)}",
+    }
 
 
 def analyze_transcript(file_path: str, agent_type: str = "antigravity") -> Dict[str, Any]:

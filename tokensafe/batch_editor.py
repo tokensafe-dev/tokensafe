@@ -1221,7 +1221,9 @@ def execute_batch_edits(
     verify: Optional[str] = None,
     verify_timeout_sec: int = 120,
     strict_verify: bool = False,
-    cwd: Optional[str] = None
+    cwd: Optional[str] = None,
+    read_coverage: Optional[Any] = None,
+    allow_unread_range: bool = False,
 ) -> Dict[str, Any]:
     """Applies a batch under TokenSafe's per-file write locks.
 
@@ -1235,7 +1237,9 @@ def execute_batch_edits(
     """
     if dry_run:
         return _execute_batch_edits_impl(edits, best_effort, dry_run, verify, verify_timeout_sec,
-                                         strict_verify, cwd, release_locks=None)
+                                         strict_verify, cwd, release_locks=None,
+                                         read_coverage=read_coverage,
+                                         allow_unread_range=allow_unread_range)
     from contextlib import ExitStack
     from tokensafe import oumv_home
     with ExitStack() as stack:
@@ -1252,7 +1256,9 @@ def execute_batch_edits(
                 "dry_run": dry_run,
             }
         return _execute_batch_edits_impl(edits, best_effort, dry_run, verify, verify_timeout_sec,
-                                         strict_verify, cwd, release_locks=stack.close)
+                                         strict_verify, cwd, release_locks=stack.close,
+                                         read_coverage=read_coverage,
+                                         allow_unread_range=allow_unread_range)
 
 
 def _execute_batch_edits_impl(
@@ -1264,6 +1270,8 @@ def _execute_batch_edits_impl(
     strict_verify: bool,
     cwd: Optional[str],
     release_locks: Optional[Any] = None,
+    read_coverage: Optional[Any] = None,
+    allow_unread_range: bool = False,
 ) -> Dict[str, Any]:
     """
     Applies multi-file, multi-hunk edits in memory, writes atomically or best-effort,
@@ -1623,6 +1631,37 @@ def _execute_batch_edits_impl(
             if e_val is not None and e_val > 0 and e_val > original_line_count:
                 e_val = original_line_count
                 hunk_clamped = True
+
+            # A target-less hunk addresses raw line numbers. Refuse to replace a
+            # region the model never received: the 2026-12-08 paidz replay edited
+            # lines 785-792 after response-budget paging had stopped at 749, and
+            # the repair cost an hour. `allow_unread_range` is the explicit exit.
+            if (
+                target is None
+                and read_coverage is not None
+                and not allow_unread_range
+                and s_val is not None
+                and e_val is not None
+                # A small file is cheap enough that a blind range edit cannot
+                # hide a 250-line hole; the guard targets bot.ts-sized files.
+                and original_line_count > 80
+            ):
+                try:
+                    covered, requested = read_coverage(abs_path, s_val, e_val)
+                except Exception:
+                    covered, requested = [], 0
+                covered_lines = sum(int(hi) - int(lo) + 1 for lo, hi in (covered or []))
+                if requested and covered_lines < int(requested):
+                    failed_files.append({
+                        "path": rel_path,
+                        "error": (
+                            f"Hunk #{hunk_idx+1} replaces lines {s_val}-{e_val}, but only "
+                            f"{covered_lines} of {requested} were delivered this session. "
+                            "Read the range first (smart_read_file) or pass allow_unread_range=true."
+                        ),
+                    })
+                    file_failed = True
+                    break
 
             # Earlier hunks above this range changed the line count; rebase the
             # original coordinates so the target is searched where the agent saw it.

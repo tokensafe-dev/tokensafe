@@ -51,6 +51,41 @@ class FooterAuditTest(unittest.TestCase):
                              conversation_id="convA")
         self.assertIsNone(audit_footer(tracker, "convA"))
 
+    def test_served_but_not_printed_is_missing(self):
+        tracker = self._tracker()
+        record_turn_start(tracker, "convA", root=self.tmp, agent="zcode", prompt_hash="a")
+        tracker.record_event("mcp:zcode", "MCP_TOOL_USED", 0, 0,
+                             details={"tool": "smart_read_file"}, conversation_id="convA")
+        tracker.record_event("mcp:zcode", "FOOTER_SERVED", 0, 0,
+                             details={"action": "turn"}, measurement="estimated",
+                             conversation_id="convA")
+        self.assertIsNotNone(
+            audit_footer(tracker, "convA", final_text="Implemented the feature.")
+        )
+
+    def test_audit_is_deduped_per_turn(self):
+        tracker = self._tracker()
+        record_turn_start(tracker, "convA", root=self.tmp, agent="zcode", prompt_hash="a")
+        tracker.record_event("mcp:zcode", "MCP_TOOL_USED", 0, 0,
+                             details={"tool": "smart_read_file"}, conversation_id="convA")
+        self.assertIsNotNone(audit_footer(tracker, "convA", final_text="Done."))
+        self.assertIsNone(audit_footer(tracker, "convA", final_text="Done."))
+        with tracker._get_connection() as conn:
+            count = conn.execute(
+                "SELECT COUNT(*) FROM events WHERE event_type = 'FOOTER_MISSING'"
+            ).fetchone()[0]
+        self.assertEqual(count, 1)
+
+    def test_a_printed_footer_is_not_missing(self):
+        tracker = self._tracker()
+        record_turn_start(tracker, "convA", root=self.tmp, agent="zcode", prompt_hash="a")
+        tracker.record_event("mcp:zcode", "MCP_TOOL_USED", 0, 0,
+                             details={"tool": "smart_read_file"}, conversation_id="convA")
+        self.assertIsNone(audit_footer(
+            tracker, "convA",
+            final_text="Done.\n\n⚡ **TokenSafe**: +1,000 tokens / 2 steps | Session 1,000",
+        ))
+
     def test_audit_is_silent_without_token_tools(self):
         tracker = self._tracker()
         record_turn_start(tracker, "convA", root=self.tmp, agent="zcode", prompt_hash="a")
