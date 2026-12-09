@@ -409,7 +409,9 @@ def main(argv: Optional[List[str]] = None):
             pending = int(sync_status.get("pending_events", 0) or 0)
             state = str(sync_status.get("license_state") or "")
             failures = int(sync_status.get("consecutive_failures", 0) or 0)
-            if state in ("invalid", "revoked", "deleted", "expired"):
+            if state == "invalid" and not failures:
+                print("  Cloud:     \033[33m⚠ license invalid — syncing anonymously\033[0m")
+            elif state in ("invalid", "revoked", "deleted", "expired"):
                 reason = sync_status.get("last_error") or f"license {state}"
                 print(f"  Cloud:     \033[33m⚠ {reason}\033[0m ({pending:,} events queued)")
             elif pending:
