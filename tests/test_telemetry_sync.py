@@ -1,3 +1,4 @@
+import io
 import os
 import json
 import time
@@ -29,8 +30,18 @@ class TestTelemetrySync(unittest.TestCase):
         ts_mod.SYNC_STATE_PATH = os.path.join(self.tmp_dir.name, "sync_state.json")
         ts_mod.SYNC_LOCK_PATH = os.path.join(self.tmp_dir.name, ".sync.lock")
         ts_mod.METRICS_DB_PATH = os.path.join(self.tmp_dir.name, "metrics.db")
+        # These cases exercise the HTTP flow, not license validation: an
+        # unverifiable key now stops the sync on purpose (see
+        # TestTelemetryLicenseGate).
+        self._validate_patch = patch.object(
+            ts_mod.LicenseManager,
+            "validate_license",
+            return_value=(True, {"tier": "solo", "email": "test@domain.com"}, "License is active and valid"),
+        )
+        self._validate_patch.start()
 
     def tearDown(self):
+        self._validate_patch.stop()
         ts_mod.DATA_DIR = self.orig_data_dir
         ts_mod.SYNC_STATE_PATH = self.orig_state_path
         ts_mod.SYNC_LOCK_PATH = self.orig_lock_path
@@ -387,6 +398,95 @@ class TestTelemetrySync(unittest.TestCase):
         res2 = TelemetrySync.sync(cloud_url="http://mock-cloud.internal", license_key="TS1.mock.key", email="t@d.com")
         self.assertTrue(res2["success"])
         self.assertEqual([e["event_type"] for e in sent_events if e["event_type"] == "ROLLUP_LIFETIME"], [])
+
+
+class TestTelemetryLicenseGate(unittest.TestCase):
+    """A key that exists but no longer verifies must stop the sync instead of
+    being laundered into the community bucket; 401s must explain why."""
+
+    def setUp(self):
+        self._prev_telemetry_disabled = os.environ.pop("TOKENSAFE_TELEMETRY_DISABLED", None)
+        self.tmp_dir = tempfile.TemporaryDirectory()
+        self._orig = (ts_mod.DATA_DIR, ts_mod.SYNC_STATE_PATH, ts_mod.SYNC_LOCK_PATH, ts_mod.METRICS_DB_PATH)
+        ts_mod.DATA_DIR = self.tmp_dir.name
+        ts_mod.SYNC_STATE_PATH = os.path.join(self.tmp_dir.name, "sync_state.json")
+        ts_mod.SYNC_LOCK_PATH = os.path.join(self.tmp_dir.name, ".sync.lock")
+        ts_mod.METRICS_DB_PATH = os.path.join(self.tmp_dir.name, "metrics.db")
+
+    def tearDown(self):
+        (ts_mod.DATA_DIR, ts_mod.SYNC_STATE_PATH, ts_mod.SYNC_LOCK_PATH, ts_mod.METRICS_DB_PATH) = self._orig
+        self.tmp_dir.cleanup()
+        if self._prev_telemetry_disabled is not None:
+            os.environ["TOKENSAFE_TELEMETRY_DISABLED"] = self._prev_telemetry_disabled
+
+    @patch("urllib.request.urlopen")
+    @patch.object(ts_mod.LicenseManager, "validate_license", return_value=(False, {}, "invalid"))
+    def test_invalid_key_stops_and_keeps_the_queue(self, _mock_validate, mock_urlopen):
+        tracker = MetricsTracker(db_path=ts_mod.METRICS_DB_PATH)
+        tracker.record_event("s1", "PROMPT", 200, 50)
+
+        res = TelemetrySync.sync(
+            cloud_url="http://mock-cloud.internal",
+            license_key="TS1.expired.key",
+            email="x@y.com",
+        )
+
+        self.assertFalse(res["success"])
+        self.assertEqual(res["license_state"], "invalid")
+        self.assertIn("License expired or revoked", res["error"])
+        mock_urlopen.assert_not_called()
+        st = TelemetrySync.get_sync_status()
+        self.assertEqual(st["pending_events"], 1)
+        self.assertEqual(st["license_state"], "invalid")
+        self.assertEqual(st["consecutive_failures"], 1)
+        self.assertTrue(st["last_error"])
+
+    @patch.object(ts_mod.LicenseManager, "get_active_license_key", return_value="")
+    @patch("urllib.request.urlopen")
+    def test_no_key_still_syncs_as_community(self, mock_urlopen, _mock_active_key):
+        captured = []
+        def make_resp(req, *args, **kwargs):
+            captured.append(json.loads(req.data.decode("utf-8")))
+            resp = MagicMock()
+            resp.status = 200
+            resp.read.return_value = json.dumps({"status": "synced", "records_saved": 1}).encode("utf-8")
+            resp.__enter__.return_value = resp
+            resp.__exit__.return_value = False
+            return resp
+            return resp
+
+        mock_urlopen.side_effect = make_resp
+        tracker = MetricsTracker(db_path=ts_mod.METRICS_DB_PATH)
+        tracker.record_event("s1", "PROMPT", 200, 50)
+
+        res = TelemetrySync.sync(cloud_url="http://mock-cloud.internal")
+
+        self.assertTrue(res["success"], res)
+        self.assertEqual(res["license_state"], "community")
+        self.assertEqual(captured[0]["license_key"], "community")
+        self.assertEqual(captured[0]["email"], "community@tokensafe.dev")
+
+    @patch("urllib.request.urlopen")
+    def test_401_reports_the_server_license_state(self, mock_urlopen):
+        mock_urlopen.side_effect = urllib.error.HTTPError(
+            "http://mock-cloud.internal", 401, "Unauthorized", None,
+            io.BytesIO(b'{"license_state": "revoked"}'),
+        )
+        tracker = MetricsTracker(db_path=ts_mod.METRICS_DB_PATH)
+        tracker.record_event("s1", "PROMPT", 200, 50)
+
+        with patch.object(ts_mod.LicenseManager, "validate_license",
+                          return_value=(True, {"tier": "team", "email": "x@y.com"}, "ok")):
+            res = TelemetrySync.sync(
+                cloud_url="http://mock-cloud.internal",
+                license_key="TS2.revoked.key",
+                email="x@y.com",
+            )
+
+        self.assertFalse(res["success"])
+        self.assertEqual(res["license_state"], "revoked")
+        self.assertIn("revoked", res["error"].lower())
+        self.assertEqual(TelemetrySync.get_sync_status()["license_state"], "revoked")
 
 
 if __name__ == "__main__":

@@ -242,7 +242,11 @@ class TelemetrySync:
             "last_synced_event_id": last_id,
             "pending_events": pending,
             "last_synced_at": state.get("last_synced_at", 0),
-            "total_synced_events": state.get("total_synced_events", 0)
+            "total_synced_events": state.get("total_synced_events", 0),
+            "consecutive_failures": int(state.get("consecutive_failures", 0) or 0),
+            "last_attempt_at": state.get("last_attempt_at", 0),
+            "last_error": state.get("last_error", ""),
+            "license_state": state.get("license_state", "unknown")
         }
 
     @classmethod
@@ -286,21 +290,36 @@ class TelemetrySync:
                 pass
 
             target_email = (email or "").strip().lower()
+            license_state = "active" if active_key else "anonymous"
             if active_key and not active_key.startswith("ts_live_"):
                 is_valid, payload, _ = LicenseManager.validate_license(active_key)
                 if not is_valid:
-                    # Expired/revoked license must downgrade to Community sync instead of getting 401 forever
-                    active_key = ""
-                    if not target_email:
-                        target_email = ""
-                elif not target_email:
+                    # A key that exists but no longer verifies (expired, corrupted).
+                    # Do NOT launder it into the community bucket: that would
+                    # attribute the events to nobody and freeze the customer's row
+                    # with no explanation. Stop, keep the queue, and say why.
+                    fail_state = cls.get_state()
+                    fail_state["consecutive_failures"] = int(fail_state.get("consecutive_failures", 0) or 0) + 1
+                    fail_state["last_attempt_at"] = int(time.time())
+                    fail_state["license_state"] = "invalid"
+                    fail_state["last_error"] = "License expired or revoked — re-activate to resume sync"
+                    cls.save_state(fail_state)
+                    return {
+                        "success": False,
+                        "synced_events": 0,
+                        "license_state": "invalid",
+                        "error": "License expired or revoked — run 'tokensafe login' or 'tokensafe activate <KEY>' to resume telemetry sync.",
+                    }
+                if not target_email:
                     target_email = str(payload.get("email", "")).strip().lower()
 
-            # Community fallback: unauthenticated or expired users participate in global community sync
-            if not target_email and not active_key.startswith("ts_live_"):
-                target_email = "community@tokensafe.dev"
+            # Community is the home of installs that never had a license; it is
+            # not a fallback for a key the server should reject.
             if not active_key:
                 active_key = "community"
+                license_state = "community"
+                if not target_email:
+                    target_email = "community@tokensafe.dev"
 
             db_path = _metrics_db_path()
             if not os.path.exists(db_path):
@@ -362,7 +381,7 @@ class TelemetrySync:
             if active_key:
                 headers["Authorization"] = f"Bearer {active_key}"
 
-            def _record_failure(err_msg: str) -> Dict[str, Any]:
+            def _record_failure(err_msg: str, license_state_hint: str = "unknown") -> Dict[str, Any]:
                 fail_state = {
                     "last_synced_event_id": current_last_id,
                     "last_synced_at": state.get("last_synced_at", 0) if total_sent == 0 else int(time.time()),
@@ -374,11 +393,14 @@ class TelemetrySync:
                     "last_synced_rollup_tokens": last_synced_rollup,
                     "last_synced_rollup_orig": last_synced_rollup_orig,
                     "last_synced_rollup_usd": last_synced_rollup_usd,
+                    "license_state": license_state_hint or "unknown",
+                    "last_error": err_msg,
                 }
                 cls.save_state(fail_state)
                 return {
                     "success": False,
                     "synced_events": total_sent,
+                    "license_state": license_state_hint or "unknown",
                     "error": err_msg
                 }
 
@@ -620,6 +642,8 @@ class TelemetrySync:
                                     "last_attempt_at": int(time.time()),
                                     "last_quota_sync_at": int(time.time()),
                                     "consecutive_failures": 0,
+                                    "license_state": license_state,
+                                    "last_error": "",
                                     "total_synced_events": cumulative_synced,
                                     "lifetime_rollup_synced": rollup_synced,
                                     "last_synced_rollup_tokens": last_synced_rollup,
@@ -648,6 +672,18 @@ class TelemetrySync:
                             else:
                                 return _record_failure(f"Server returned HTTP {resp.status}")
                     except urllib.error.HTTPError as he:
+                        server_state = ""
+                        try:
+                            err_body = json.loads(he.read().decode("utf-8") or "{}")
+                            server_state = str(err_body.get("license_state") or "")
+                        except Exception:
+                            server_state = ""
+                        if server_state in ("revoked", "deleted", "expired"):
+                            msg = (
+                                f"License {server_state} — run 'tokensafe login' or "
+                                "'tokensafe activate <KEY>' to resume telemetry sync."
+                            )
+                            return _record_failure(msg, license_state_hint=server_state)
                         return _record_failure(f"Cloud API error: {he.code} {he.reason}")
                     except Exception as ex:
                         return _record_failure(f"Network error during sync: {str(ex)}")
@@ -661,6 +697,7 @@ class TelemetrySync:
                 "records_saved": total_new_rows,
                 "duplicates": total_duplicates,
                 "total_synced": cumulative_synced,
+                "license_state": license_state,
                 "message": f"Successfully synchronized {total_sent:,} events to TokenSafe Cloud."
             }
 
