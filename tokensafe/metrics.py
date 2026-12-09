@@ -1246,11 +1246,14 @@ class MetricsTracker:
         backed_edits = 0
         advisory_shown = 0
         advisory_sessions: set = set()
+        delegated = 0
+        delegated_sessions: set = set()
+        delegated_saved = 0
         try:
             with self._get_connection() as conn:
                 rows = conn.cursor().execute(
-                    "SELECT session_id, timestamp, event_type, details FROM events "
-                    "WHERE timestamp >= ? AND event_type IN ('TOOL_CALL', 'BATCH_EDIT', 'OUMV_NUDGE') "
+                    "SELECT session_id, timestamp, event_type, saved_tokens, details FROM events "
+                    "WHERE timestamp >= ? AND event_type IN ('TOOL_CALL', 'BATCH_EDIT', 'OUMV_NUDGE', 'OUMV_DELEGATED') "
                     "ORDER BY timestamp ASC",
                     (cutoff,),
                 ).fetchall()
@@ -1268,6 +1271,11 @@ class MetricsTracker:
             if row["event_type"] == "OUMV_NUDGE":
                 advisory_shown += 1
                 advisory_sessions.add(str(row["session_id"]))
+                continue
+            if row["event_type"] == "OUMV_DELEGATED":
+                delegated += 1
+                delegated_sessions.add(str(row["session_id"]))
+                delegated_saved += int(row["saved_tokens"] or 0)
                 continue
             if row["event_type"] == "TOOL_CALL":
                 tool_calls += 1
@@ -1320,11 +1328,16 @@ class MetricsTracker:
             "oumv_backed_edits": backed_edits,
             "oumv_advisory_shown": advisory_shown,
             "oumv_advisory_sessions": len(advisory_sessions),
+            "oumv_delegated": delegated,
+            "oumv_delegated_sessions": len(delegated_sessions),
+            "oumv_delegated_saved_tokens": delegated_saved,
+            "oumv_live_sessions": len(delegated_sessions),
             "oumv_backed_share": _share(backed_edits, supported_edits),
             "basis": "event_details",
             "note": (
                 "TOOL_CALL is written by the MCP server; edit flags exist only on "
-                "5.5.0+ events. Session ids are per MCP connection, not per chat; "
+                "5.5.0+ events. OUMV_DELEGATED counts automatic OUMV-first reads "
+                "on supported+live stacks. Session ids are per MCP connection, not per chat; "
                 "details are kept for the retention window (30 days)."
             ),
         }

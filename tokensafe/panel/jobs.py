@@ -429,88 +429,23 @@ def _dev_log_path(project: str) -> str:
 
 
 def dev_start(project: str, port: Optional[int] = None) -> Dict[str, Any]:
-    project = os.path.realpath(os.path.abspath(project))
-    existing = discovery.get_dev_state(project)
-    if existing and _pid_alive(int(existing.get("pid") or 0)):
-        return dev_status(project)
-
-    log_path = _dev_log_path(project)
-    try:
-        with open(log_path, "wb"):
-            pass
-    except OSError:
-        pass
-    argv = [python_executable(), "-m", "tokensafe.cli", "dev"]
-    if port:
-        argv += ["--port", str(int(port))]
-    env = _job_env()
-    kwargs: Dict[str, Any] = {}
-    if os.name == "posix":
-        kwargs["start_new_session"] = True
-    else:
-        kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-    with open(log_path, "ab") as log:
-        proc = subprocess.Popen(argv, cwd=project, stdin=subprocess.DEVNULL,
-                                stdout=log, stderr=subprocess.STDOUT, env=env, **kwargs)
-    discovery.set_dev_state(project, {
-        "pid": int(proc.pid),
-        "log": log_path,
-        "project": project,
-        "port": int(port) if port else None,
-        "startedAt": time.strftime("%Y-%m-%dT%H:%M:%S"),
-    })
-    return dev_status(project)
+    from tokensafe import dev_supervisor
+    extra = ["--port", str(int(port))] if port else []
+    return dev_supervisor.start(
+        project, extra_args=extra, interpreter=python_executable()
+    )
 
 
 def dev_status(project: str) -> Dict[str, Any]:
-    project = os.path.realpath(os.path.abspath(project))
-    state = discovery.get_dev_state(project) or {}
-    pid = int(state.get("pid") or 0)
-    alive = _pid_alive(pid)
-    url = ""
-    log_path = str(state.get("log") or _dev_log_path(project))
-    try:
-        if os.path.isfile(log_path):
-            with open(log_path, "rb") as handle:
-                handle.seek(0, os.SEEK_END)
-                size = handle.tell()
-                handle.seek(max(0, size - 8192))
-                tail = handle.read().decode("utf-8", "replace")
-            match = _URL.search(tail)
-            if match:
-                url = match.group(0)
-    except OSError:
-        pass
-    return {
-        "running": alive,
-        "pid": pid if alive else 0,
-        "url": url,
-        "log": log_path,
-        "startedAt": state.get("startedAt"),
-    }
+    from tokensafe import dev_supervisor
+    return dev_supervisor.status(project)
 
 
 def dev_stop(project: str) -> Dict[str, Any]:
-    project = os.path.realpath(os.path.abspath(project))
-    state = discovery.get_dev_state(project) or {}
-    pid = int(state.get("pid") or 0)
-    if pid:
-        _kill_tree(pid)
-    discovery.set_dev_state(project, None)
-    return dev_status(project)
+    from tokensafe import dev_supervisor
+    return dev_supervisor.stop(project)
 
 
 def dev_log(project: str, max_bytes: int = 24000) -> Dict[str, Any]:
-    project = os.path.realpath(os.path.abspath(project))
-    path = _dev_log_path(project)
-    text = ""
-    try:
-        if os.path.isfile(path):
-            with open(path, "rb") as handle:
-                handle.seek(0, os.SEEK_END)
-                size = handle.tell()
-                handle.seek(max(0, size - int(max_bytes)))
-                text = handle.read().decode("utf-8", "replace")
-    except OSError:
-        pass
-    return {"log": text, "path": path}
+    from tokensafe import dev_supervisor
+    return dev_supervisor.log(project, max_bytes=max_bytes)

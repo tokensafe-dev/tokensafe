@@ -46,6 +46,7 @@ EVENT_NAMES = {
     "AST_SKELETON": "AST Skeletonizer (Signatures)",
     "GRAPH_SKELETON": "Graph-Guided Slicer (Call-Graph)",
     "GRAPH_TOPOLOGY": "Architecture Graph (God Nodes)",
+    "OUMV_DELEGATED": "OUMV-first read (compact brief / live observe)",
     "COMMAND_FILTER": "Command Sanitizer (CLI)",
     "OUTPUT_GUARD": "Output Guard (full-file writes metered)",
     "LOOP_GUARD": "Anti-Stuck Loop Guard",
@@ -353,6 +354,12 @@ class Dashboard:
                 f"| **Backed edits** | {adoption['oumv_backed_edits']} / {adoption['supported_edits']} "
                 f"({_adopt_pct(adoption.get('oumv_backed_share'))}) |"
             )
+            if adoption.get("oumv_delegated"):
+                md.append(
+                    f"| **OUMV-first reads** | {adoption['oumv_delegated']:,} delegated, "
+                    f"{adoption['oumv_delegated_saved_tokens']:,} tokens saved, "
+                    f"{adoption.get('oumv_live_sessions', 0):,} live sessions |"
+                )
             md.append(f"| **Basis** | event details, {adoption['window_days']}d window |")
 
 

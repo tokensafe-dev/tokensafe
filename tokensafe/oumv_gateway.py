@@ -549,6 +549,45 @@ class OUMVGateway:
         return True
 
     @staticmethod
+    def _descriptor_workspace_root(data: Dict[str, Any]) -> str:
+        recorded = (
+            data.get("workspaceRoot")
+            or (data.get("frontend") or {}).get("workspaceRoot")
+            or (data.get("backend") or {}).get("workspaceRoot")
+            or data.get("workspace")
+        )
+        return str(recorded or "")
+
+    @classmethod
+    def _child_runtime_files(cls, workspace_dir: str) -> List[str]:
+        """Descriptors for a nested app inside a monorepo project root."""
+        try:
+            from tokensafe.paths import is_project_root
+            root = os.path.realpath(os.path.abspath(workspace_dir))
+            if not is_project_root(root):
+                return []
+            runtimes = os.path.dirname(cls.global_runtime_file(root))
+            if not os.path.isdir(runtimes):
+                return []
+            out: List[str] = []
+            for name in os.listdir(runtimes):
+                if not name.endswith(".json"):
+                    continue
+                path = os.path.join(runtimes, name)
+                try:
+                    with open(path, "r", encoding="utf-8") as handle:
+                        data = json.load(handle)
+                    recorded = cls._descriptor_workspace_root(data if isinstance(data, dict) else {})
+                    recorded_real = os.path.realpath(os.path.abspath(recorded))
+                    if recorded_real != root and os.path.commonpath([root, recorded_real]) == root:
+                        out.append(path)
+                except Exception:
+                    continue
+            return out
+        except Exception:
+            return []
+
+    @staticmethod
     def _descriptor_path_is_trusted(path: str, workspace_dir: Optional[str] = None) -> bool:
         """Only the global registry is trusted; a repo-local descriptor is not.
 
@@ -626,6 +665,17 @@ class OUMVGateway:
                     )
                 except Exception as exc:
                     cls._record_stale(st, None, None, f"runtime.json is unreadable: {exc}")
+        else:
+            # A monorepo bridge usually lives in the nested frontend package.
+            for child in cls._child_runtime_files(workspace_dir):
+                try:
+                    with open(child, "r", encoding="utf-8") as f:
+                        child_data = json.load(f)
+                    child_root = cls._descriptor_workspace_root(child_data if isinstance(child_data, dict) else {})
+                    if child_root and cls._descriptor_path_is_trusted(child, child_root):
+                        lock_paths.append(child)
+                except Exception:
+                    continue
         now = time.time()
         for lp in lock_paths:
             if not os.path.isfile(lp):

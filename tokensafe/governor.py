@@ -467,6 +467,7 @@ class ContextBudget:
         "TOOL_READ": "tools", "GRAPH_SKELETON": "tools", "AST_SKELETON": "tools",
         "SCOPED_SEARCH": "tools", "DIR_LIST": "tools", "COMMAND_FILTER": "tools",
         "TEAM_CACHE_HIT": "tools", "SUBAGENT_DEDUP": "tools",
+        "OUMV_DELEGATED": "tools",
         "HISTORY_FOLD": "history",
         "EPOCH_ROLLOVER": "history",
         "PROMPT": "prompts",
