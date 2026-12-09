@@ -93,11 +93,11 @@ class TeamCache:
         return False, ""
 
     @classmethod
-    def _consent_allowed(cls, cache_type: Optional[str] = None) -> bool:
-        """Owner policy + local opt-out; legacy consent for older APIs."""
+    def _consent_allowed(cls) -> bool:
+        """Strict opt-in: a paid tier is not consent for code sharing."""
         try:
-            from tokensafe.team_cloud import TeamCloudPolicy
-            return bool(TeamCloudPolicy.effective_for_type(cache_type))
+            from tokensafe.consent import Consent
+            return bool(Consent.team_cache_enabled())
         except Exception:
             return False
 
@@ -213,7 +213,7 @@ class TeamCache:
         Queries Shared Team Cache for compiled S-Expression or AST Skeleton.
         Returns cached value string or None if miss/disabled/timed out/in cooldown.
         """
-        if not cls._consent_allowed(cache_type):
+        if not cls._consent_allowed():
             return None
         cloud_url = cls._get_cloud_url()
         if cls._is_in_cooldown(cloud_url):
@@ -297,9 +297,7 @@ class TeamCache:
         results: Dict[Tuple[str, str], Optional[str]] = {item: None for item in lookups}
         if not lookups:
             return results
-        lookups = [item for item in lookups if cls._consent_allowed(item[0])]
-        results = {item: None for item in lookups}
-        if not lookups:
+        if not cls._consent_allowed():
             return results
         if not lic_key:
             is_team, resolved_key = cls._is_team_tier()
@@ -470,9 +468,7 @@ class TeamCache:
         results: Dict[Tuple[str, str], Optional[str]] = {item: None for item in lookups}
         if not lookups:
             return results
-        lookups = [item for item in lookups if cls._consent_allowed(item[0])]
-        results = {item: None for item in lookups}
-        if not lookups:
+        if not cls._consent_allowed():
             return results
         cloud_url = cls._get_cloud_url()
 
@@ -545,8 +541,7 @@ class TeamCache:
         lic_key: Optional[str] = None,
     ) -> Dict[Tuple[str, str], Optional[str]]:
         """Bulk-prefetches cache entries; hits are also cached locally for get()."""
-        lookups = [item for item in lookups if cls._consent_allowed(item[0])]
-        if not lookups:
+        if not cls._consent_allowed():
             return {item: None for item in lookups}
         if not lic_key:
             is_team, resolved_key = cls._is_team_tier()
@@ -571,7 +566,7 @@ class TeamCache:
         Asynchronously broadcasts a freshly compiled distillation or skeleton to the Team Cache.
         Runs in a detached daemon thread so developer workflows never wait on network I/O.
         """
-        if not cls._consent_allowed(cache_type):
+        if not cls._consent_allowed():
             return
         cloud_url = cls._get_cloud_url()
         if cls._is_in_cooldown(cloud_url, "put"):
@@ -673,7 +668,7 @@ class TeamCache:
         lic_key: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """Queries Shared Team Cache for recent entries of a specific type (e.g. TEAM_MISTAKE)."""
-        if not cls._consent_allowed(cache_type):
+        if not cls._consent_allowed():
             return []
         cloud_url = cls._get_cloud_url()
         if cls._is_in_cooldown(cloud_url):
@@ -718,7 +713,7 @@ class TeamCache:
     def get_stats(cls) -> Dict[str, Any]:
         """Retrieves team cache hit rates and token savings metrics."""
         if not cls._consent_allowed():
-            return {"active": False, "reason": "Team Cloud is not enabled for this device"}
+            return {"active": False, "reason": "team cache consent not granted"}
         is_team, lic_key = cls._is_team_tier()
         if not is_team:
             return {"active": False, "reason": "Requires active TokenSafe Team subscription"}
