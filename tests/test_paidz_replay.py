@@ -99,7 +99,7 @@ class PaidzReplayTest(unittest.TestCase):
         self.assertEqual(turn["saved_tokens"], 800)
         self.assertEqual(turn["steps"], 2)
         self.assertEqual(turn["session_saved_tokens"], 5800)
-        self.assertIn("+800 tokens / 2 steps", turn["footer"])
+        self.assertIn("+800 measured +5,000 est | 2 steps", turn["footer"])
         self.assertIn("Session 5,800", turn["footer"])
         self.assertNotIn("no TokenSafe calls", turn["footer"])
 
@@ -181,9 +181,9 @@ class PaidzReplayTest(unittest.TestCase):
         self.assertEqual(turn["basis"], "estimated")
         self.assertEqual(turn["saved_tokens"], 0)
         self.assertEqual(turn["estimated_saved_tokens"], 5000)
-        self.assertIn("+~5,000 tokens", turn["footer"])
+        self.assertIn("+0 measured +5,000 est", turn["footer"])
         self.assertNotIn("+0 tokens", turn["footer"])
-        self.assertIn("(0 measured + 5,000 est.)", turn["footer"])
+        self.assertIn("(all estimated)", turn["footer"])
 
     def test_footer_splits_session_measured_and_estimated(self):
         self._prompt("сделай фичу", "paidz-conv")
@@ -197,9 +197,9 @@ class PaidzReplayTest(unittest.TestCase):
         self.assertEqual(turn["estimated_saved_tokens"], 5000)
         self.assertEqual(turn["session_measured_tokens"], 800)
         self.assertEqual(turn["session_estimated_tokens"], 5000)
-        self.assertIn("Session 5,800 (800 measured + 5,000 est.)", turn["footer"])
+        self.assertIn("Session 5,800 (14% measured)", turn["footer"])
         self.assertIn("Lifetime", turn["footer"])
-        self.assertIn("measured tokens", turn["footer"])
+        self.assertIn("measured", turn["footer"])
         self.assertIn("mcp_server.py", turn["runtime"]["path"])
 
     def test_final_stop_flags_a_missing_footer_once(self):

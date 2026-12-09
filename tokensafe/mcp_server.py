@@ -3472,6 +3472,15 @@ def handle_tool_call(name: str, args: dict) -> dict:
     _HOST_CONVERSATION.set((_bound_conv, _bound_exact))
     _HOST_BINDING_REASON.set(_bound_reason)
     try:
+        from tokensafe import call_context as _call_ctx_mod
+        _call_ctx = _call_ctx_mod.current()
+        if _call_ctx is not None:
+            # The transport thread shapes the result after this worker returns;
+            # the call object is the only bridge that carries the binding there.
+            _call_ctx.host_conversation_id = _bound_conv
+    except Exception:
+        pass
+    try:
         result = _dispatch_tool_call(name, args)
         if name == "smart_read_file" and isinstance(result, dict) and not result.get("isError"):
             content_parts = result.get("content") or []
@@ -4458,20 +4467,40 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
             # One response, filled from the top and cut at the end (v5.8.0): 51
             # ranged reads in the 2026-12-04 transcripts came back as 20 head +
             # 15 tail lines with a hole in the middle. The prelude goes first.
+            range_hash = ""
+            if _wire_bytes(content or "") > _RESPONSE_BUDGET_BYTES:
+                try:
+                    from tokensafe.stash import stash_block
+                    _hash8, _ = stash_block(content or "", source="range_continuation")
+                    range_hash = _hash8 or ""
+                except Exception:
+                    range_hash = ""
             prefetch_block, page_text, cut = _page_range_slice(
-                prefetch_block, os.path.basename(path), slice_first, content or ""
+                prefetch_block, os.path.basename(path), slice_first, content or "", range_hash
             )
             slice_last = cut - 1 if cut else requested_last
             # Only the delivered lines count as read: hunk auto-scoping and the
             # slice dedup must not trust a line the caller never saw.
             _remember_read_window(path, slice_first, slice_last)
             range_label = f"{slice_first}-{slice_last}" if requested_lines else str(slice_first)
+            continuation = ""
+            if cut:
+                continuation = _slice_continuation(cut, requested_last, range_hash)
             delivered = (
                 (prefetch_block or "")
                 + f"// [TOCP Raw Slice: lines {range_label} of {os.path.basename(path)}]\n"
                 + page_text
-                + (_slice_continuation(cut, requested_last) if cut else "")
+                + continuation
             )
+            if continuation and _wire_bytes(delivered) > _RESPONSE_BUDGET_BYTES:
+                # The expand hash is a bonus; the response budget is hard.
+                continuation = _slice_continuation(cut, requested_last)
+                delivered = (
+                    (prefetch_block or "")
+                    + f"// [TOCP Raw Slice: lines {range_label} of {os.path.basename(path)}]\n"
+                    + page_text
+                    + continuation
+                )
             # A requested line range is a read, not an optimization: the caller already
             # knew what it wanted and any agent does the same with offset/limit. Charging
             # the whole file as the counterfactual credited 257k tokens to a 30-line read
@@ -6442,6 +6471,14 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                             f"  ↳ hunk #{entry.get('hunk')}: replaced lines "
                             f"{entry.get('start_line')}-{entry.get('end_line')} without a target."
                         )
+                    _syntax = f.get("syntax") if isinstance(f, dict) else None
+                    if isinstance(_syntax, dict) and _syntax.get("status"):
+                        # Parsed before the write even when verify='off': a green
+                        # test run cannot undo a file that no longer parses.
+                        lines.append(
+                            f"  ↳ syntax: {_syntax.get('status')} "
+                            f"({_syntax.get('tool') or 'none'})"
+                        )
             for note in scope_notes:
                 lines.append(f"  ↳ {note}")
             for warning in res.get("warnings") or []:
@@ -7154,6 +7191,20 @@ def _fold_text_for_guard(
                 if _wire_bytes(folded) <= limit_bytes:
                     return folded
 
+            # The requested symbol is larger than the whole response budget:
+            # name its exact range instead of returning a head/tail that omits
+            # the declaration the caller asked for.
+            _start_line = clean_text.count("\n", 0, focus_start) + 1
+            _end_line = _start_line + body.count("\n")
+            _sym = str((tool_args or {}).get("symbol") or "requested block")
+            _note = (
+                f"\n... [requested {_sym} spans lines {_start_line}-{_end_line}; it does not fit "
+                f"one response — read that range with start_line/end_line, or expand the stash] ...\n"
+            )
+            _candidate = _note + footer
+            if _wire_bytes(_candidate) <= limit_bytes:
+                return _candidate
+
     # A raw line slice keeps its order: fill the budget from the top and cut
     # at the end. Head+tail once answered 51 ranged reads with a hole in the
     # middle (v5.8.0).
@@ -7286,16 +7337,22 @@ def _cap_mcp_output_size(
 _RESPONSE_BUDGET_BYTES = 8800 - _ENVELOPE_HEADROOM_BYTES
 
 
-def _slice_continuation(next_line: int, last_line: int) -> str:
-    """Tells the caller exactly where a paged line range continues."""
+def _slice_continuation(next_line: int, last_line: int, hash8: str = "") -> str:
+    """Tells the caller exactly where a paged line range continues.
+
+    The omitted tail is stashed, so the caller can expand it by hash instead
+    of paying for another file read (and a re-play of the delivered prefix)."""
+    hint = f"re-read with start_line={next_line}, end_line={last_line}"
+    if hash8:
+        hint += f", or run_helper(action=\"expand\", hash=\"{hash8}\")"
     return (
         f"// [TokenSafe: lines {next_line}-{last_line} of the requested range are not delivered "
-        f"(response budget) — re-read with start_line={next_line}, end_line={last_line}]\n"
+        f"(response budget) — {hint}]\n"
     )
 
 
 def _page_range_slice(
-    prefetch_block: str, name: str, first: int, content: str
+    prefetch_block: str, name: str, first: int, content: str, hash8: str = ""
 ) -> Tuple[str, str, Optional[int]]:
     """Cuts a requested line range to the leading lines that fit one response.
 
@@ -7315,7 +7372,7 @@ def _page_range_slice(
     def _fits(count: int) -> bool:
         last = first + count - 1
         text = "".join(line + "\n" for line in lines[:count])
-        tail = _slice_continuation(first + count, first + len(lines) - 1)
+        tail = _slice_continuation(first + count, first + len(lines) - 1, hash8)
         return _wire_bytes(f"// [TOCP Raw Slice: lines {first}-{last} of {name}]\n" + text + tail) <= _RESPONSE_BUDGET_BYTES
 
     low, high = 0, len(lines)  # an empty page fits, the whole range does not
@@ -7976,7 +8033,15 @@ def _finish_call(call: _ToolCall, result: Optional[dict]) -> None:
         _LAST_ACTIVITY = time.time()
 
 
-def _shape_result(tool_name: str, raw: Any, tool_args: Optional[Dict[str, Any]] = None) -> dict:
+def _call_conversation(call: Any) -> str:
+    try:
+        return str(getattr(call.ctx, "host_conversation_id", "") or "")
+    except Exception:
+        return ""
+
+
+def _shape_result(tool_name: str, raw: Any, tool_args: Optional[Dict[str, Any]] = None,
+                  conversation_id: str = "") -> dict:
     redacted = _redact_result_secrets(raw)
     if _is_expand_call(tool_name, tool_args):
         # `expand_ref` restores exactly the bytes a fold marker pointed at. Capping
@@ -7984,6 +8049,33 @@ def _shape_result(tool_name: str, raw: Any, tool_args: Optional[Dict[str, Any]] 
         # that is already a fold marker: an endless loop instead of the payload.
         return redacted
     shaped = _cap_mcp_output_size(redacted, tool_name=tool_name, tool_args=tool_args)
+    # A lossy fold is a real saving for the prompt even though it needs
+    # expand_ref to restore: record it as estimated, bound to the host call.
+    try:
+        _before = "".join(
+            str(block.get("text") or "")
+            for block in (redacted.get("content") or [])
+            if isinstance(block, dict)
+        )
+        _after = "".join(
+            str(block.get("text") or "")
+            for block in (shaped.get("content") or [])
+            if isinstance(block, dict)
+        )
+        if _after and len(_after) < len(_before):
+            from tokensafe.tokenizer import count_tokens as _count_tokens
+            from tokensafe.metrics import MetricsTracker as _MetricsTracker
+            _MetricsTracker().record_event(
+                session_id=_mcp_session_id(),
+                event_type="MCP_FOLD",
+                original_tokens=_count_tokens(_before),
+                optimized_tokens=_count_tokens(_after),
+                measurement="estimated",
+                details={"tool": tool_name},
+                conversation_id=conversation_id or None,
+            )
+    except Exception:
+        pass
     if tool_name == "smart_read_file":
         text = "".join(
             str(block.get("text") or "")
@@ -8127,7 +8219,7 @@ def _supervise_call(call: _ToolCall) -> None:
                 result = _shape_result(tool_name, _fallback_error(
                     tool_name, f"{reason} (queued {_queue_wait_seconds():.1f}s); nothing was run",
                     hint="retry after the running call finishes",
-                ), call.args)
+                ), call.args, conversation_id=_call_conversation(call))
             return
 
         # 2. Running: the tool's own budget starts once it actually runs
@@ -8154,16 +8246,16 @@ def _supervise_call(call: _ToolCall) -> None:
                     target=_forward_oumv_cancel, args=(call.oumv_request_id,), daemon=True
                 ).start()
             call.release_slot()
-            result = _shape_result(tool_name, _fallback_error(tool_name, f"execution exceeded {timeout:.1f}s timeout"), call.args)
+            result = _shape_result(tool_name, _fallback_error(tool_name, f"execution exceeded {timeout:.1f}s timeout"), call.args, conversation_id=_call_conversation(call))
             return
         if call.error is not None:
-            result = _shape_result(tool_name, _fallback_error(tool_name, call.error), call.args)
+            result = _shape_result(tool_name, _fallback_error(tool_name, call.error), call.args, conversation_id=_call_conversation(call))
         elif call.result is None:
-            result = _shape_result(tool_name, _fallback_error(tool_name, "empty result returned"), call.args)
+            result = _shape_result(tool_name, _fallback_error(tool_name, "empty result returned"), call.args, conversation_id=_call_conversation(call))
         else:
             # Before shaping: the note stays inside the wire budget, and the failure
             # text is compared before any fold marker is added.
-            result = _shape_result(tool_name, _anti_stuck_mark(tool_name, call.args, call.result), call.args)
+            result = _shape_result(tool_name, _anti_stuck_mark(tool_name, call.args, call.result), call.args, conversation_id=_call_conversation(call))
     except Exception as exc:
         fallback = _fallback_error(tool_name, f"{type(exc).__name__}: {str(exc)}")
         try:

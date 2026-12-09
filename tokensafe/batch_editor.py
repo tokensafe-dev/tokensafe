@@ -1026,6 +1026,18 @@ def resolve_auto_verify(
             note = "; ".join(
                 part for part in ("pytest is not installed for the project interpreter: ran unittest", note) if part
             )
+    if _is_unittest_argv(argv) and edited:
+        # A unittest project resolves to whole-suite discovery; run only the
+        # tests mapped from the edited files instead of the whole suite.
+        targets, _target_note = _select_python_test_targets(base_dir, edited)
+        if targets:
+            interpreter = argv[0] if os.path.basename(argv[0]).lower().startswith("python") else "python3"
+            mapped = _unittest_argv(base_dir, targets, interpreter)
+            if mapped:
+                argv = mapped
+                note = "; ".join(
+                    part for part in ("mapped to the edited files' tests", note) if part
+                )
     return (argv, note, source) if with_source else (argv, note)
 
 
@@ -1777,6 +1789,45 @@ def _execute_batch_edits_impl(
             "dry_run": dry_run
         }
 
+    # Syntax gate: a range hunk can be syntactically complete per-file math and
+    # still leave unbalanced braces/JSX (2026-12-08 paidz: 23 TS/TSX errors and
+    # 12 repair edits). Parse the new content before any byte is written.
+    _syntax_failures: List[Dict[str, str]] = []
+    _syntax_enabled = os.environ.get("TOKENSAFE_SYNTAX_CHECK", "1").strip().lower() not in (
+        "0", "false", "off", "no", "disabled",
+    )
+    if _syntax_enabled:
+        try:
+            from tokensafe.syntax_guard import check_syntax as _check_syntax
+        except Exception:
+            _check_syntax = None
+        if _check_syntax is not None:
+            for _syntax_path, _syntax_info in prepared_files.items():
+                if int(_syntax_info.get("hunk_count") or 0) == 0 and not _syntax_info.get("is_create"):
+                    continue
+                _syntax_result = _check_syntax(
+                    _syntax_path, str(_syntax_info.get("new_content") or "")
+                )
+                _syntax_info["syntax"] = _syntax_result
+                if _syntax_result.get("status") == "failed":
+                    _syntax_failures.append({
+                        "path": _syntax_info.get("rel_path") or _syntax_path,
+                        "error": (
+                            f"Syntax check failed ({_syntax_result.get('tool')}): "
+                            f"{_syntax_result.get('error')}"
+                        ),
+                    })
+    if _syntax_failures:
+        return {
+            "success": False,
+            "error": f"Syntax check failed on {len(_syntax_failures)} file(s). 0 files modified.",
+            "applied_count": 0,
+            "applied_files": [],
+            "failed_count": len(_syntax_failures),
+            "failed_files": _syntax_failures,
+            "dry_run": dry_run,
+        }
+
     applied_files_info: List[Dict[str, Any]] = []
     # Restore points for atomic rollback: registered BEFORE a file can be truncated.
     backups: List[Tuple[str, Optional[bytes], Optional[bytes]]] = []
@@ -1867,6 +1918,7 @@ def _execute_batch_edits_impl(
                     # Post-write content hash: the next read/call can use it as
                     # the version instead of guessing from mtime.
                     "version": hashlib.sha256(p_info["new_content"].encode("utf-8")).hexdigest(),
+                    "syntax": p_info.get("syntax"),
                 }
                 if p_info.get("line_shifts"):
                     written_info["line_shifts"] = p_info["line_shifts"]
@@ -1893,6 +1945,7 @@ def _execute_batch_edits_impl(
                 "clamped_hunks": p_info.get("clamped_hunks", 0),
                 "is_create": p_info["is_create"],
                 "version": hashlib.sha256(p_info["new_content"].encode("utf-8")).hexdigest(),
+                "syntax": p_info.get("syntax"),
                 "dry_run": True
             }
             if p_info.get("line_shifts"):

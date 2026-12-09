@@ -82,6 +82,17 @@ class RangePageTest(unittest.TestCase):
         self.assertEqual(numbers, list(range(1, last + 1)))
         self.assertIn(f"re-read with start_line={last + 1}, end_line=600", text)
 
+    def test_continuation_stashes_the_omitted_tail_for_expand(self):
+        text = self._read(1, 600)
+        last = self._last_line_of(text)
+        self.assertIn('run_helper(action="expand", hash="', text)
+        hash8 = text.split('hash="', 1)[1].split('"', 1)[0]
+        from tokensafe.stash import retrieve_block
+        stashed = retrieve_block(hash8)
+        self.assertIsNotNone(stashed)
+        self.assertIn(f"func handler{last + 1:03d}", stashed)
+        self.assertIn("func handler600", stashed)
+
     def test_following_the_continuation_reads_the_rest_in_order(self):
         first = self._read(1, 600)
         last = self._last_line_of(first)

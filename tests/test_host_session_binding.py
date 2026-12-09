@@ -185,7 +185,7 @@ class HostSessionBindingTest(unittest.TestCase):
         payload = json.loads(res["content"][0]["text"])
         self.assertEqual(payload["basis"], "measured")
         self.assertEqual(payload["saved_tokens"], 800)
-        self.assertIn("+800 tokens", payload["footer"])
+        self.assertIn("+800 measured", payload["footer"])
 
         clear_conversation("convA")
         res2 = mcp_server.handle_tool_call("session_context",

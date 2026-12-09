@@ -141,6 +141,14 @@ _AUTOPRUNE_INTERVAL = float(os.environ.get("TOKENSAFE_AUTOPRUNE_INTERVAL", "3600
 # first real query uses.
 
 
+def _short_tokens(n: int) -> str:
+    """Compact footer number: 16.35M above a million, commas below."""
+    n = int(n or 0)
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.2f}M"
+    return f"{n:,}"
+
+
 class MetricsTracker:
     """Manages persistent token savings metrics in SQLite with lifetime rollups and retention."""
 
@@ -1798,6 +1806,7 @@ class MetricsTracker:
             turn_saved = 0
             turn_saved_estimated = 0
             steps = 0
+            token_tools = 0
             turn_events = 0
             since = None
             basis = "unknown"
@@ -1820,9 +1829,10 @@ class MetricsTracker:
                     "SELECT COALESCE(SUM(CASE WHEN measurement <> 'invalid' THEN 1 ELSE 0 END), 0) AS events,"
                     " COALESCE(SUM(CASE WHEN measurement = 'measured' THEN saved_tokens ELSE 0 END), 0) AS measured_saved,"
                     " COALESCE(SUM(CASE WHEN measurement = 'estimated' THEN saved_tokens ELSE 0 END), 0) AS estimated_saved,"
-                    " COALESCE(SUM(CASE WHEN event_type IN ('COMMAND_FILTER','COMMAND_REPAIR') THEN 1"
-                    " WHEN event_type = 'TOOL_CALL' AND details NOT LIKE '%\"tool\": \"session_context\"%' THEN 1"
-                    " ELSE 0 END), 0) AS steps,"
+                    " COALESCE(SUM(CASE WHEN event_type = 'HOST_TOOL_CALL' THEN 1 ELSE 0 END), 0) AS host_calls,"
+                    " COALESCE(SUM(CASE WHEN event_type = 'MCP_TOOL_USED' AND details NOT LIKE '%\"tool\": \"session_context\"%' THEN 1 ELSE 0 END), 0) AS mcp_uses,"
+                    " COALESCE(SUM(CASE WHEN event_type = 'TOOL_CALL' AND details NOT LIKE '%\"tool\": \"session_context\"%' THEN 1 ELSE 0 END), 0) AS mcp_tool_calls,"
+                    " COALESCE(SUM(CASE WHEN event_type IN ('COMMAND_FILTER','COMMAND_REPAIR') THEN 1 ELSE 0 END), 0) AS command_filters,"
                     " COALESCE(SUM(CASE WHEN measurement = 'measured' THEN 1 ELSE 0 END), 0) AS measured_events"
                     f" FROM events WHERE id > ? AND event_type NOT IN ('BUDGET_NUDGE','BUDGET_WARNING','FOOTER_MISSING',"
                     "  'FOOTER_REMINDER','FOOTER_SERVED','NOTIFICATION_TURN','PRIOR_CONTEXT_INJECTED',"
@@ -1836,12 +1846,14 @@ class MetricsTracker:
                 turn_events = int(row["events"] or 0)
                 turn_saved = int(row["measured_saved"] or 0)
                 turn_saved_estimated = int(row["estimated_saved"] or 0)
-                steps = int(row["steps"] or 0)
+                token_tools = max(int(row["mcp_uses"] or 0), int(row["mcp_tool_calls"] or 0))
+                host_steps = max(int(row["host_calls"] or 0), int(row["command_filters"] or 0))
+                steps = host_steps + token_tools
                 if turn_saved > 0:
                     basis = "measured"
                 elif turn_saved_estimated > 0:
                     basis = "estimated"
-                elif int(row["measured_events"] or 0) > 0:
+                elif token_tools > 0:
                     basis = "measured"
                 elif anchor is not None:
                     basis = "none"
@@ -1878,27 +1890,25 @@ class MetricsTracker:
                     session_saved = int(srow["total_saved_tokens"] or 0) if srow else 0
             except Exception:
                 session_saved = 0
-        if basis == "measured":
-            turn_label = f"+{turn_saved:,} tokens / {steps} steps"
-        elif basis == "estimated":
-            turn_label = f"+~{turn_saved_estimated:,} tokens / {steps} steps"
-        elif anchor is not None and not root_fallback:
-            turn_label = (
-                "no TokenSafe calls this turn" if turn_events == 0
-                else f"no measured savings this turn / {steps} steps"
-            )
-        else:
-            turn_label = "turn boundary unknown"
         unknown_boundary = basis == "unknown" and (anchor is None or root_fallback)
+        if unknown_boundary:
+            turn_label = "turn boundary unknown"
+        elif turn_saved == 0 and turn_saved_estimated == 0 and token_tools == 0:
+            turn_label = f"no TokenSafe calls this turn | {steps} steps"
+        else:
+            parts = [f"+{turn_saved:,} measured"]
+            if turn_saved_estimated > 0:
+                parts.append(f"+{turn_saved_estimated:,} est")
+            turn_label = " ".join(parts) + f" | {steps} steps"
         if unknown_boundary:
             footer = (
                 f"⚡ **TokenSafe**: {turn_label} "
-                f"| Session unknown | Lifetime {total_measured:,} measured tokens"
+                f"| Session unknown | Lifetime {_short_tokens(total_measured)} measured"
             )
         else:
             footer = (
                 f"⚡ **TokenSafe**: {turn_label} "
-                f"| Session {session_saved:,} | Lifetime {total_measured:,} measured tokens"
+                f"| Session {session_saved:,} | Lifetime {_short_tokens(total_measured)} measured"
             )
         try:
             from tokensafe.version_checker import CURRENT_VERSION as _server_version
@@ -1920,6 +1930,7 @@ class MetricsTracker:
             "saved_tokens": turn_saved,
             "estimated_saved_tokens": turn_saved_estimated,
             "steps": steps,
+            "token_tools": token_tools,
             "turn_events": turn_events,
             "total_measured_tokens": total_measured,
             "session_saved_tokens": session_saved,
@@ -1968,6 +1979,7 @@ class MetricsTracker:
         turn_saved = 0
         turn_saved_estimated = 0
         steps = 0
+        token_tools = 0
         turn_events = 0
         session_saved = 0
         session_measured = 0
@@ -1996,9 +2008,10 @@ class MetricsTracker:
                         "SELECT COALESCE(SUM(CASE WHEN measurement <> 'invalid' THEN 1 ELSE 0 END), 0) AS events,"
                         " COALESCE(SUM(CASE WHEN measurement = 'measured' THEN saved_tokens ELSE 0 END), 0) AS measured_saved,"
                         " COALESCE(SUM(CASE WHEN measurement = 'estimated' THEN saved_tokens ELSE 0 END), 0) AS estimated_saved,"
-                        " COALESCE(SUM(CASE WHEN event_type IN ('COMMAND_FILTER','COMMAND_REPAIR') THEN 1"
-                        " WHEN event_type = 'TOOL_CALL' THEN 1"
-                        " ELSE 0 END), 0) AS steps,"
+                        " COALESCE(SUM(CASE WHEN event_type = 'HOST_TOOL_CALL' THEN 1 ELSE 0 END), 0) AS host_calls,"
+                        " COALESCE(SUM(CASE WHEN event_type = 'MCP_TOOL_USED' THEN 1 ELSE 0 END), 0) AS mcp_uses,"
+                        " COALESCE(SUM(CASE WHEN event_type = 'TOOL_CALL' THEN 1 ELSE 0 END), 0) AS mcp_tool_calls,"
+                        " COALESCE(SUM(CASE WHEN event_type IN ('COMMAND_FILTER','COMMAND_REPAIR') THEN 1 ELSE 0 END), 0) AS command_filters,"
                         " COALESCE(SUM(CASE WHEN measurement = 'measured' THEN 1 ELSE 0 END), 0) AS measured_events"
                         " FROM events WHERE id > ? AND measurement <> 'invalid'"
                         " AND event_type NOT IN ('BUDGET_NUDGE','BUDGET_WARNING','FOOTER_MISSING',"
@@ -2013,7 +2026,9 @@ class MetricsTracker:
                     turn_events = int(row["events"] or 0)
                     turn_saved = int(row["measured_saved"] or 0)
                     turn_saved_estimated = int(row["estimated_saved"] or 0)
-                    steps = int(row["steps"] or 0)
+                    token_tools = max(int(row["mcp_uses"] or 0), int(row["mcp_tool_calls"] or 0))
+                    host_steps = max(int(row["host_calls"] or 0), int(row["command_filters"] or 0))
+                    steps = host_steps + token_tools
                     # Basis follows the money, not the event count: a measured
                     # zero-value TOOL_CALL used to force "+0 tokens" while the
                     # real estimated savings sat in estimated_saved.
@@ -2021,7 +2036,7 @@ class MetricsTracker:
                         basis = "measured"
                     elif turn_saved_estimated > 0:
                         basis = "estimated"
-                    elif int(row["measured_events"] or 0) > 0:
+                    elif token_tools > 0:
                         # A genuinely zero measured delta (a zero-value tool
                         # call) stays measured and prints "+0"; the old bug was
                         # zero measured shadowing real estimated savings, which
@@ -2093,28 +2108,30 @@ class MetricsTracker:
             unknown_reason = "no_turn_start"
         elif binding == "unknown":
             unknown_reason = binding_reason or "ambiguous_windows"
-        if basis == "measured":
-            turn_label = f"+{turn_saved:,} tokens / {steps} steps"
-        elif basis == "estimated":
-            turn_label = f"+~{turn_saved_estimated:,} tokens / {steps} steps"
-        elif boundary_known and turn_events == 0:
-            turn_label = "no TokenSafe calls this turn"
-        elif boundary_known:
-            turn_label = f"no measured savings this turn / {steps} steps"
-        else:
+        if not boundary_known:
             turn_label = "turn boundary unknown"
             if unknown_reason:
                 turn_label += f" ({unknown_reason})"
+        elif turn_saved == 0 and turn_saved_estimated == 0 and token_tools == 0:
+            turn_label = f"no TokenSafe calls this turn | {steps} steps"
+        else:
+            parts = [f"+{turn_saved:,} measured"]
+            if turn_saved_estimated > 0:
+                parts.append(f"+{turn_saved_estimated:,} est")
+            turn_label = " ".join(parts) + f" | {steps} steps"
         if session_known:
-            session_label = (
-                f"{session_saved:,} ({session_measured:,} measured + "
-                f"{session_estimated:,} est.)"
-            )
+            _total = session_measured + session_estimated
+            if _total > 0:
+                _pct = round(session_measured * 100 / _total)
+                _share = f"{_pct}% measured" if _pct > 0 else "all estimated"
+                session_label = f"{_total:,} ({_share})"
+            else:
+                session_label = "0"
         else:
             session_label = "unknown"
         footer = (
             f"⚡ **TokenSafe**: {turn_label} "
-            f"| Session {session_label} | Lifetime {total_measured:,} measured tokens"
+            f"| Session {session_label} | Lifetime {_short_tokens(total_measured)} measured"
         )
         try:
             from tokensafe.version_checker import CURRENT_VERSION as _server_version
@@ -2150,6 +2167,7 @@ class MetricsTracker:
             "saved_tokens": turn_saved,
             "estimated_saved_tokens": turn_saved_estimated,
             "steps": steps,
+            "token_tools": token_tools,
             "turn_events": turn_events,
             "total_measured_tokens": total_measured,
             "session_saved_tokens": session_saved,

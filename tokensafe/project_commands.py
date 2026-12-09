@@ -303,9 +303,14 @@ def _python_test(workspace: str) -> Optional[ResolvedCommand]:
     if _python_tests_use_unittest(workspace):
         # The project's own CI runs unittest; do not silently switch it to a
         # pytest that may not even be installed (the 5.10.11 resolver did).
-        discover = ["tests"] if os.path.isdir(os.path.join(workspace, "tests")) else []
+        if os.path.isdir(os.path.join(workspace, "tests")):
+            # Keep the project root as top-level so `tests.*` imports resolve;
+            # bare `discover tests` makes the test dir the top-level.
+            argv = [interpreter, "-m", "unittest", "discover", "-q", "-s", "tests", "-t", "."]
+        else:
+            argv = [interpreter, "-m", "unittest", "discover"]
         return ResolvedCommand(
-            [interpreter, "-m", "unittest", "discover", *discover],
+            argv,
             "project",
             "tests/ import unittest",
         )

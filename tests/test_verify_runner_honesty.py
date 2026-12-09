@@ -54,28 +54,31 @@ class _Workspace(unittest.TestCase):
 class TestAutoVerifyRunnerChoice(_Workspace):
     def test_unittest_suite_runs_with_unittest_when_pytest_is_absent(self):
         _write(os.path.join(self.ws, "tests", "test_mod.py"), UNITTEST_CASE)
-        with patch("tokensafe.batch_editor._python_module_available", return_value=False):
+        with patch("tokensafe.project_commands._python_module_available", return_value=False):
             argv, note = resolve_auto_verify(self.ws, files=["pkg/mod.py"])
         self.assertEqual(argv, ["python3", "-m", "unittest", "-q", "tests/test_mod.py"])
-        self.assertIn("pytest is not installed", note)
+        self.assertIn("unittest", note)
 
     def test_whole_suite_fallback_discovers_the_test_dir(self):
         _write(os.path.join(self.ws, "tests", "__init__.py"), "")
         _write(os.path.join(self.ws, "tests", "test_mod.py"), UNITTEST_CASE)
-        with patch("tokensafe.batch_editor._python_module_available", return_value=False):
+        with patch("tokensafe.project_commands._python_module_available", return_value=False):
             argv, _note = resolve_auto_verify(self.ws, files=["conftest.py"])
         self.assertEqual(argv, ["python3", "-m", "unittest", "discover", "-q", "-s", "tests", "-t", "."])
 
     def test_pytest_style_tests_are_skipped_not_handed_to_unittest(self):
         _write(os.path.join(self.ws, "tests", "test_mod.py"), "def test_ok():\n    assert True\n")
-        with patch("tokensafe.batch_editor._python_module_available", return_value=False):
+        with patch("tokensafe.project_commands._python_module_available", return_value=False):
             argv, note = resolve_auto_verify(self.ws, files=["pkg/mod.py"])
         self.assertIsNone(argv)
-        self.assertIn("pytest is not installed", note)
+        self.assertIn("pytest", note)
 
     def test_pytest_is_kept_when_installed(self):
         _write(os.path.join(self.ws, "tests", "test_mod.py"), UNITTEST_CASE)
-        with patch("tokensafe.batch_editor._python_module_available", return_value=True):
+        # A declared pytest outranks the unittest import in the tests.
+        _write(os.path.join(self.ws, "pytest.ini"), "[pytest]\n")
+        with patch("tokensafe.project_commands._python_module_available", return_value=True), \
+                patch("tokensafe.batch_editor._python_module_available", return_value=True):
             argv, _note = resolve_auto_verify(self.ws, files=["pkg/mod.py"])
         self.assertEqual(argv, ["python3", "-m", "pytest", "-q", "tests/test_mod.py"])
 
@@ -87,7 +90,7 @@ class TestAutoVerifyRunnerChoice(_Workspace):
 
     def test_end_to_end_unittest_project_passes(self):
         _write(os.path.join(self.ws, "tests", "test_mod.py"), UNITTEST_CASE)
-        with patch("tokensafe.batch_editor._python_module_available", return_value=False):
+        with patch("tokensafe.project_commands._python_module_available", return_value=False):
             res = execute_batch_edits(edits=self._edit(), verify="auto", cwd=self.ws)
         self.assertTrue(res["success"], res.get("verify"))
         self.assertTrue(res["verify"]["passed"])
@@ -99,7 +102,7 @@ class TestAutoVerifyRunnerChoice(_Workspace):
         # reported as a failed verify (`No module named 'tests.test_mod'`).
         _write(os.path.join(self.ws, "tests", "test_mod.py"), UNITTEST_CASE)
         engine_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        with patch("tokensafe.batch_editor._python_module_available", return_value=False), \
+        with patch("tokensafe.project_commands._python_module_available", return_value=False), \
                 patch.dict(os.environ, {"PYTHONPATH": engine_root}):
             res = execute_batch_edits(edits=self._edit(), verify="auto", cwd=self.ws)
         self.assertTrue(res["success"], res.get("verify"))
@@ -158,7 +161,7 @@ class TestReportSeparatesEditFromVerdict(_Workspace):
     def test_implicit_verify_is_labelled(self):
         _write(os.path.join(self.ws, "tests", "test_mod.py"), UNITTEST_CASE)
         with patch.dict(os.environ, {"TOKENSAFE_VERIFY_DEFAULT": "auto"}), \
-             patch("tokensafe.batch_editor._python_module_available", return_value=False):
+             patch("tokensafe.project_commands._python_module_available", return_value=False):
             res = mcp._dispatch_tool_call("apply_edits", {"edits": self._edit(), "cwd": self.ws})
         self.assertIn("verify ran by default", res["content"][0]["text"])
 

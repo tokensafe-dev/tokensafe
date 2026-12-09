@@ -70,9 +70,30 @@ def main():
             # canonical tail or the tracking list never fires.
             try:
                 from tokensafe.protocol_enforcement import normalize_mcp_tool
-                track_tool = normalize_mcp_tool(tool_name) or tool_name
+                mcp_tool = normalize_mcp_tool(tool_name)
+                track_tool = mcp_tool or tool_name
             except Exception:
+                mcp_tool = ""
                 track_tool = tool_name
+
+            # One zero-value counter per HOST tool call: the footer's `steps` is
+            # the turn's real work, not just the bound MCP TOOL_CALLs. MCP tools
+            # are already counted by MCP_TOOL_USED, so they are skipped here
+            # (counting both would double a TokenSafe call).
+            if not mcp_tool:
+                try:
+                    from tokensafe.metrics import MetricsTracker
+                    _host_conv = str(payload.get("conversationId") or payload.get("session_id") or "")
+                    if _host_conv:
+                        MetricsTracker().record_event(
+                            session_id=_host_conv,
+                            event_type="HOST_TOOL_CALL",
+                            original_tokens=0,
+                            optimized_tokens=0,
+                            details={"tool": track_tool, "agent": "antigravity"},
+                        )
+                except Exception:
+                    pass
             if track_tool in ("read_file", "view_file", "Read", "smart_read_file", "write_file",
                               "edit_file", "Write", "Edit", "MultiEdit", "replace_file_content",
                               "NotebookEdit"):
