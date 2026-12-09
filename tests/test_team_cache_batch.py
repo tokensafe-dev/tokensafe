@@ -11,6 +11,7 @@ import unittest
 from unittest import mock
 
 from tokensafe.team_cache import TeamCache
+from tokensafe.team_cloud import TeamCloudPolicy
 
 
 class TeamCacheBatchTest(unittest.TestCase):
@@ -20,6 +21,13 @@ class TeamCacheBatchTest(unittest.TestCase):
         # test skip the batch path, so this suite is order-dependent.
         self._orig_consent = os.environ.get("TOKENSAFE_TEAM_CACHE")
         os.environ["TOKENSAFE_TEAM_CACHE"] = "1"
+        # Serial discovery shares one process; a leaked owner policy from
+        # another module must not turn this legacy-consent suite off.
+        self._policy_patch = mock.patch.object(
+            TeamCloudPolicy, "get", return_value={"supported": False}
+        )
+        self._policy_patch.start()
+        self.addCleanup(self._policy_patch.stop)
         self.addCleanup(self._restore_consent)
 
     def _restore_consent(self):

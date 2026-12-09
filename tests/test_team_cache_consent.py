@@ -10,13 +10,14 @@ from unittest.mock import patch
 from tokensafe.consent import Consent
 from tokensafe.oumv_gateway import OUMVGateway
 from tokensafe.team_cache import TeamCache
+from tokensafe.team_cloud import TeamCloudPolicy
 
 
 class _TempHome(unittest.TestCase):
     def setUp(self):
         self._orig = {k: os.environ.get(k) for k in
                       ("TOKENSAFE_HOME", "TOKENSAFE_DATA_DIR", "TOKENSAFE_DB_PATH",
-                       "TOKENSAFE_TEAM_CACHE")}
+                       "TOKENSAFE_TEAM_CACHE", "TOKENSAFE_TEAM_CLOUD")}
         self.tmp = tempfile.mkdtemp(prefix="ts_team_consent_")
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         self.home = os.path.join(self.tmp, "home")
@@ -25,6 +26,12 @@ class _TempHome(unittest.TestCase):
         os.environ["TOKENSAFE_DB_PATH"] = os.path.join(self.tmp, "data", "metrics.db")
         os.makedirs(os.environ["TOKENSAFE_DATA_DIR"], exist_ok=True)
         os.environ.pop("TOKENSAFE_TEAM_CACHE", None)
+        os.environ.pop("TOKENSAFE_TEAM_CLOUD", None)
+        self._policy_patch = patch.object(
+            TeamCloudPolicy, "get", return_value={"supported": False}
+        )
+        self._policy_patch.start()
+        self.addCleanup(self._policy_patch.stop)
 
     def tearDown(self):
         for key, value in self._orig.items():
