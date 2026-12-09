@@ -125,7 +125,7 @@ class TestOumvEnforcementAndMonorepo(unittest.TestCase):
 
             # Space-separated port is normalized instead of becoming a directory
             spaced, _, _ = CommandSanitizer.sanitize("vite --port 5175", cwd=web_dir)
-            self.assertEqual(spaced, "tokensafe dev --port=5175")
+            self.assertEqual(spaced, "tokensafe dev --detach --port=5175")
 
             # Do NOT rewrite vite build as dev server
             build_cmd, _, _ = CommandSanitizer.sanitize("vite build", cwd=web_dir)
