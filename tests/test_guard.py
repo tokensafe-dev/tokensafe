@@ -38,6 +38,18 @@ class TestTokenSafeGuard(unittest.TestCase):
         res = TokenSafeGuard.inspect_file_write("src/config.py", safe_code)
         self.assertFalse(res.blocked)
 
+    def test_public_env_prefix_blocked(self):
+        res = TokenSafeGuard.inspect_file_write(
+            "src/config.ts", "const x = import.meta.env.VITE_STRIPE_SECRET_KEY"
+        )
+        self.assertTrue(res.blocked)
+        self.assertEqual(res.check_name, "SECRET_FALLBACK")
+
+        ok = TokenSafeGuard.inspect_file_write(
+            "src/config.ts", "const x = import.meta.env.VITE_API_URL"
+        )
+        self.assertFalse(ok.blocked)
+
     def test_tls_verify_bypass_blocked(self):
         # Python verify=False blocked in non-test code
         py_tls = 'response = requests.get("https://internal-service.local/data", verify=False)'

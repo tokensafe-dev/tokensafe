@@ -124,6 +124,58 @@ class OfflineVerifyTest(unittest.TestCase):
         self.assertEqual(result["sandbox"]["status"], "unavailable offline")
         self.assertIn("sandbox rollback", result["scope"]["notExecuted"])
 
+    def test_a_job_file_adds_async_scope_note(self):
+        jobs = os.path.join(self.ws, "jobs")
+        os.makedirs(jobs, exist_ok=True)
+        path = os.path.join(jobs, "tasks.py")
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write("@shared_task\ndef send_receipt(order_id):\n    return order_id\n")
+        result = self._verify(path)
+        self.assertIn(
+            "async/background job execution (queue worker not exercised)",
+            result["scope"]["notExecuted"],
+        )
+
+    def test_a_route_handler_that_enqueues_adds_async_scope_note(self):
+        handler = os.path.join(self.ws, "api_jobs.py")
+        with open(handler, "w", encoding="utf-8") as handle:
+            handle.write(
+                "from fastapi import FastAPI, BackgroundTasks\n"
+                "app = FastAPI()\n\n"
+                "@app.post('/api/enqueue')\n"
+                "def enqueue(background: BackgroundTasks):\n"
+                "    background.add_task(lambda: None)\n"
+                "    return {'queued': True}\n"
+            )
+        result = self._verify("POST /api/enqueue")
+        self.assertIn(
+            "async/background job execution (queue worker not exercised)",
+            result["scope"]["notExecuted"],
+        )
+
+    def test_a_202_live_result_names_queued_work(self):
+        def live_url(**kwargs):
+            return "http://127.0.0.1:7331/__oumv/rpc"
+
+        def accepted(*args, **kwargs):
+            return {
+                "status": "passed",
+                "statusCode": 202,
+                "scope": {
+                    "checked": ["in-memory dispatch against the live handler"],
+                    "notExecuted": ["external processes"],
+                },
+            }
+
+        with patch.object(OUMVGateway, "_resolve_client_url", live_url), \
+                patch.object(OUMVGateway, "_rpc_call", accepted):
+            result = OUMVGateway.verify(target="POST /api/orders", workspace_dir=self.ws)
+        self.assertEqual(result["status"], "passed")
+        self.assertEqual(
+            result["scope"]["notExecuted"][0],
+            "queued/background work (HTTP 202 Accepted)",
+        )
+
     def test_a_live_runtime_error_still_propagates(self):
         def live_url(**kwargs):
             return "http://127.0.0.1:7331/__oumv/rpc"

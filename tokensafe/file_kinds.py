@@ -124,6 +124,34 @@ def is_policy_file(rel: str) -> bool:
     return _norm(rel) == POLICY_PATH
 
 
+# Job/queue/worker paths and source markers: their side effects run outside
+# the request the runtime dispatched, so verify must name them as not executed.
+BACKGROUND_PATH_RE = re.compile(
+    r"(?:^|/)(?:jobs?|workers?|tasks?|consumers?|queues?|cron|scheduler|webhooks?|celery|sidekiq|bullmq)(?:/|\.|$)"
+    r"|(?:^|/)[^/]*[._-](?:job|worker|task|consumer|queue)\.[^/]+$",
+    re.IGNORECASE,
+)
+ASYNC_WORK_RE = re.compile(
+    r"@(?:shared_task|celery\.task|app\.task|dramatiq\.actor)\b"
+    r"|\bBackgroundTasks\b"
+    r"|\b(?:enqueue|delay)\s*\("
+    r"|\.queue\.add\s*\("
+    r"|\bsqs\.send_message\s*\("
+    r"|\basyncio\.create_task\s*\(",
+    re.IGNORECASE,
+)
+
+
+def is_background_job_path(rel: str) -> bool:
+    """Queue/worker/cron handler path (deferred work, not request work)."""
+    return bool(BACKGROUND_PATH_RE.search(_norm(rel)))
+
+
+def contains_async_work_markers(source: str) -> bool:
+    """Source enqueues or defers work (Celery/RQ/BullMQ/SQS/BackgroundTasks)."""
+    return bool(source and ASYNC_WORK_RE.search(source))
+
+
 def matches_any(rel: str, patterns: Iterable[str]) -> bool:
     """Case-insensitive substring match, mirroring the review critical paths."""
     low = _norm(rel)

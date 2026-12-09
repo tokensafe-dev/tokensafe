@@ -33,8 +33,10 @@ Content-Type: application/json
 ```
 
 ```json
-{ "success": true, "distilled": "[{\"file\":\"a.py\",\"symbol\":\"run\",\"line\":2,\"severity\":\"warning\",\"category\":\"edge_case\",\"fix_hint\":\"...\"}]", "cached": false }
+{ "success": true, "distilled": "[{\"file\":\"a.py\",\"symbol\":\"run\",\"line\":2,\"severity\":\"warning\",\"category\":\"edge_case\",\"quote\":\"    return 2\",\"fix_hint\":\"...\"}]", "cached": false }
 ```
+
+Every finding must carry `quote` — the exact added or removed diff line it refers to. The hosted GitHub/GitLab app drops findings without a matching quoted line and reports the count as `critic_dropped` in the decision record.
 
 Review mode is deliberately **not** cached in the shared team cache (each PR diff is unique) and returns `success: false` with a 4xx when the provider key is absent. Client-side callers treat a 200 whose `distilled` is not a JSON array as `*_unparsed`, never as "no findings"; the hosted GitHub/GitLab app reports `skipped_no_license` (no paid master license) and `unavailable` (provider key missing/timeout) in its brief instead of failing the review.
 

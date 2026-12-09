@@ -182,6 +182,23 @@ class SecretRedactor:
         r"(?:PUBLIC|PUBKEY|PUB_KEY|_PUB\b|PUB_HEX|PRIVACY|AUTHOR|BYPASS|CACHE_KEY|SORT_KEY|STORAGE_KEY|LOCAL_STORAGE_KEY)",
         re.IGNORECASE,
     )
+    # Client-bundled env vars: Next/Vite/Nuxt/Expo/SvelteKit/Astro/Gatsby inline
+    # these into public JavaScript at build time. A secret-looking name under
+    # one of these prefixes is a leak even when the value itself looks innocuous.
+    _PUBLIC_ENV_PREFIX_RE = re.compile(
+        r"\b(?:NEXT_PUBLIC_|NUXT_PUBLIC_|EXPO_PUBLIC_|REACT_APP_|GATSBY_|VITE_|PUBLIC_)([A-Za-z][A-Za-z0-9_]*)"
+    )
+    _PUBLIC_ENV_SENSITIVE_RE = re.compile(
+        r"(?:^|_)(?:SECRETS?|PRIVATE|PASSWORDS?|PASSWD|CREDENTIALS?|SERVICE_ROLE|ADMIN_KEY|AUTH_TOKEN|ACCESS_TOKEN|REFRESH_TOKEN|PRIV_KEY|SIGNING_KEY|ENCRYPTION_KEY|MASTER_KEY)(?:_|$)"
+        r"|(?:^|_)KEY(?:_|$)",
+        re.IGNORECASE,
+    )
+    # Safe names are matched by suffix, not by a loose substring: an allowlist
+    # hit must not shadow a real SECRET/KEY word elsewhere in the name.
+    _PUBLIC_ENV_SAFE_RE = re.compile(
+        r"(?:PUBLISHABLE(?:_KEY)?|ANON_KEY|PUBLIC_KEY|APP_ID|CLIENT_ID|FIREBASE_API_KEY|SENTRY_DSN|MAPBOX_TOKEN)$",
+        re.IGNORECASE,
+    )
     _ENV_PY_CALL_RE = re.compile(
         r"""os\.(?:environ\.get|getenv)\s*\(\s*['"]([^'"]+)['"]\s*(?:,\s*(?:default\s*=\s*)?['"]([^'"]+)['"]\s*\)|\)\s*or\s*['"]([^'"]+)['"])""",
         re.IGNORECASE,
@@ -211,6 +228,13 @@ class SecretRedactor:
             "Detected AWS secret access key hardcoded in code",
         ),
     )
+
+    @classmethod
+    def detect_secret_types(cls, text: str) -> List[str]:
+        """Search-only variant of redact_text: names of matching secret patterns."""
+        if not text or not isinstance(text, str):
+            return []
+        return [name for name, pattern, _ in cls.PATTERNS if pattern.search(text)]
 
     @classmethod
     def redact_text(cls, text: str) -> Tuple[str, int, List[str]]:
@@ -298,6 +322,18 @@ class SecretRedactor:
         if re.search(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA |ENCRYPTED )?PRIVATE KEY-----", code_snippet):
             if not is_test:
                 return True, "Detected raw PEM private key block hardcoded in non-test source code"
+
+        # 1b. Secret-looking public env names: the prefix itself is the leak.
+        for m in cls._PUBLIC_ENV_PREFIX_RE.finditer(code_snippet):
+            full_name = m.group(0)
+            bare_name = m.group(1)
+            if cls._PUBLIC_ENV_SAFE_RE.search(bare_name):
+                continue
+            if cls._PUBLIC_ENV_SENSITIVE_RE.search(bare_name):
+                return True, (
+                    f"Client-bundled environment variable '{full_name}' looks like a secret: "
+                    "public prefixes (NEXT_PUBLIC_/VITE_/PUBLIC_) are compiled into the browser bundle"
+                )
 
         # 2. Python environment variable fallback patterns: os.environ.get("...", "val") or os.getenv(...) or "val"
         for m in cls._ENV_PY_CALL_RE.finditer(code_snippet):

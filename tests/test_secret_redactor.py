@@ -139,6 +139,37 @@ MIIEowIBAAKCAQEA0Y2X9w8s7d6f5g4h3j2k1l0m9n8b7v6c5x4z3a2s1d0f
         is_bad, _ = SecretRedactor.check_secret_fallback(code_live_stripe, file_path="tests/test_crypto.py")
         self.assertTrue(is_bad)
 
+    def test_check_secret_fallback_public_env_prefix(self):
+        blocked = [
+            "NEXT_PUBLIC_STRIPE_SECRET_KEY",
+            "VITE_SUPABASE_SERVICE_ROLE_KEY",
+            "REACT_APP_AUTH_TOKEN",
+            "PUBLIC_DB_PASSWORD",
+            "NUXT_PUBLIC_SIGNING_KEY",
+            "EXPO_PUBLIC_API_KEY",
+            "NEXT_PUBLIC_ANON_SECRET_KEY",
+        ]
+        for name in blocked:
+            is_bad, reason = SecretRedactor.check_secret_fallback(
+                f"{name} = 'placeholder'", file_path="src/config.ts"
+            )
+            self.assertTrue(is_bad, name)
+            self.assertIn(name, reason)
+
+        allowed = [
+            "VITE_API_URL",
+            "VITE_FIREBASE_API_KEY",
+            "VITE_CLERK_PUBLISHABLE_KEY",
+            "NEXT_PUBLIC_SENTRY_DSN",
+            "PUBLIC_ANON_KEY",
+            "NEXT_PUBLIC_APP_ID",
+        ]
+        for name in allowed:
+            is_bad, _ = SecretRedactor.check_secret_fallback(
+                f"{name} = 'https://example.com'", file_path="src/config.ts"
+            )
+            self.assertFalse(is_bad, name)
+
     def test_registry_hub_and_webhook_credentials_are_redacted(self):
         samples = [
             "npm_" + "a" * 36,
