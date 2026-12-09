@@ -12,7 +12,7 @@ import unittest
 
 from tokensafe.mcp_server import handle_tool_call
 
-SOURCE = """export function first() {
+SOURCE = """async function first() {
   const lock = await redis.set(key, "1", "NX");
   if (!lock) {
     return false;
@@ -20,11 +20,11 @@ SOURCE = """export function first() {
   return true;
 }
 
-export function second() {
+function second() {
   return value();
 }
 
-export function third() {
+function third() {
   return value();
 }
 """
@@ -83,7 +83,7 @@ class ApplyEditsHunkWindowTest(unittest.TestCase):
         text = result["content"][0]["text"]
         self.assertNotIn("isError", result, text)
         self.assertIn('redis.set(key, "2", "NX")', self.read())
-        self.assertNotIn("return false;", self.read().split("export function second")[0])
+        self.assertNotIn("return false;", self.read().split("function second")[0])
 
     def test_a_unique_target_applies_even_when_the_window_points_elsewhere(self):
         result = self.apply(
