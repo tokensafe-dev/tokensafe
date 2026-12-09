@@ -69,6 +69,15 @@ INFRA_BASENAMES = frozenset(
     }
 )
 POLICY_PATH = ".tokensafe/review.json"
+# Changing these decides *who* may approve a change: gate policy, not leaf
+# config. Deliberately not part of DEFAULT_CRITICAL_PATHS so the
+# user-facing critical-path list stays intentional.
+POLICY_PATHS = frozenset({
+    POLICY_PATH,
+    ".github/codeowners",
+    "codeowners",
+    "docs/codeowners",
+})
 
 
 def _norm(rel: str) -> str:
@@ -120,8 +129,8 @@ def is_infra_like(rel: str) -> bool:
 
 
 def is_policy_file(rel: str) -> bool:
-    """The repository review policy itself, never trusted from a PR head."""
-    return _norm(rel) == POLICY_PATH
+    """Files that decide what needs human approval, never trusted from a PR head."""
+    return _norm(rel) in POLICY_PATHS
 
 
 # Job/queue/worker paths and source markers: their side effects run outside

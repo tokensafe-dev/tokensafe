@@ -29,6 +29,11 @@ Outcomes are separate records (`review-outcome.schema.json`): `state`, `merged_a
 `time_to_merge_seconds`, `reverted`, `hotfix`, `incident`, `returned`,
 `changes_requested`, `review_comments`.
 
+Approval events (`github.pr.approved` / `gitlab.mr.approved`) carry the approver
+login plus `decision_id`, `head_sha`, `diff_hash` and `tier`, and the matching
+`review` PR event carries the same binding. An approval record therefore names
+both the person and the exact diff they passed, without joining the decision log.
+
 ## Hash chain
 
 ```

@@ -100,6 +100,16 @@ class TestRouterFailClosed(unittest.TestCase):
             self.assertEqual(res.tier, "tier_2")
             self.assertIn("policy_file_modified", res.escalated_by)
 
+    def test_codeowners_change_always_tier2(self):
+        for rel in ("CODEOWNERS", ".github/CODEOWNERS", "docs/CODEOWNERS"):
+            with tempfile.TemporaryDirectory() as tmp:
+                _init(tmp, {"app.py": "x = 1\n", rel: "* @maintainer\n"})
+                with open(os.path.join(tmp, rel), "w", encoding="utf-8") as fh:
+                    fh.write("* @attacker\n")
+                res = assess_risk(tmp)
+                self.assertEqual(res.tier, "tier_2", rel)
+                self.assertIn("policy_file_modified", res.escalated_by, rel)
+
     def test_deleted_hub_is_tier2_and_leaf_is_tier1(self):
         with tempfile.TemporaryDirectory() as tmp:
             files = {"app/core.py": "def total(x):\n    return x\n"}

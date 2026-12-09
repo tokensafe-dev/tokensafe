@@ -503,6 +503,12 @@ class TestGitHubEventHandlers(_StoreCase):
             result = review_github_app.handle_review_event(payload, token="t")
         self.assertTrue(result["processed"])
         self.assertEqual(result["approval_source"], "codeowner")
+        self.assertEqual(result["diff_hash"], "abc")
+        self.assertEqual(result["tier"], "tier_0")
+        event = store.pr_events(7)[-1]["payload"]
+        self.assertEqual(event["decision_id"], "d1")
+        self.assertEqual(event["diff_hash"], "abc")
+        self.assertEqual(event["head_sha"], "b" * 40)
         self.assertTrue(merge.called)
 
     def test_non_codeowner_approval_does_not_merge(self):
@@ -534,6 +540,38 @@ class TestGitHubEventHandlers(_StoreCase):
             result = review_github_app.handle_review_event(payload, token="t")
         self.assertEqual(result["approval_source"], "rejected")
         self.assertFalse(merge.called)
+
+    def test_stale_approval_never_merges(self):
+        from tokensafe import review_github_app
+
+        store = ReviewStore("acme/web")
+        self._decision(store)  # the decision covers head b*40
+        payload = {
+            "action": "submitted",
+            "repository": {"full_name": "acme/web"},
+            "review": {
+                "state": "APPROVED",
+                "user": {"login": "alice", "type": "User"},
+            },
+            "pull_request": {
+                "number": 7,
+                "node_id": "PR_node",
+                "head": {"sha": "c" * 40},
+                "base": {"sha": "a" * 40},
+                "user": {"login": "bob"},
+            },
+        }
+        with patch("tokensafe.review_github_app._enable_auto_merge", return_value={"status": 200}) as merge:
+            result = review_github_app.handle_review_event(payload, token="t")
+        self.assertEqual(result["approval_source"], "stale_revision")
+        self.assertFalse(result["auto_merge"])
+        self.assertEqual(result["head_sha"], "b" * 40)
+        self.assertEqual(result["review_head_sha"], "c" * 40)
+        self.assertEqual(result["diff_hash"], "abc")
+        self.assertFalse(merge.called)
+        event = store.pr_events(7)[-1]["payload"]
+        self.assertEqual(event["diff_hash"], "abc")
+        self.assertEqual(event["review_head_sha"], "c" * 40)
 
 
 if __name__ == "__main__":

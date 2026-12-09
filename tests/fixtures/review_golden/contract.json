@@ -1,5 +1,5 @@
 {
-  "version": 1,
+  "version": 2,
   "comment": "Shared Review Gatekeeper parity corpus. Executed by tests/test_review_golden.py (engine) and pkg/services/review_golden_test.go (hosted API). Bump version on any semantic change and copy this file to tokensafe-api/pkg/services/testdata/review_golden.json.",
   "actions": [
     {"stage": "report", "mode": "enforce", "tier": "tier_0", "gate_passed": true, "freeze": false, "expect": "label"},
@@ -54,6 +54,9 @@
     {"path": "Dockerfile", "doc": false, "test": false, "infra": true, "policy": false},
     {"path": "docker-compose.yml", "doc": false, "test": false, "infra": true, "policy": false},
     {"path": ".tokensafe/review.json", "doc": false, "test": false, "infra": false, "policy": true},
+    {"path": "CODEOWNERS", "doc": false, "test": false, "infra": false, "policy": true},
+    {"path": ".github/CODEOWNERS", "doc": false, "test": false, "infra": false, "policy": true},
+    {"path": "docs/CODEOWNERS", "doc": false, "test": false, "infra": false, "policy": true},
     {"path": "src/utils.ts", "doc": false, "test": false, "infra": false, "policy": false},
     {"path": "package.json", "doc": false, "test": false, "infra": false, "policy": false}
   ],
