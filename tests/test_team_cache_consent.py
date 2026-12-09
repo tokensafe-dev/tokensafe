@@ -60,6 +60,17 @@ class StrictConsentTest(_TempHome):
             response.__enter__.return_value = response
             self.assertEqual(TeamCache.get("SKELETON", "k"), "cached")
 
+    def test_owner_disabled_policy_blocks_cache_without_network(self):
+        policy = {
+            "supported": True, "configured": True, "enabled": False,
+            "features": {"team_cache": True, "team_memory": True},
+            "enforcement": "opt_out",
+        }
+        with patch("tokensafe.team_cloud.TeamCloudPolicy.get", return_value=policy), \
+             patch("urllib.request.urlopen") as urlopen:
+            self.assertIsNone(TeamCache.get("SKELETON", "k"))
+        self.assertEqual(urlopen.call_count, 0)
+
     def test_revoke_cleanup_drops_local_state(self):
         TeamCache._miss_cache[("SKELETON", "h", "TS2.key")] = 9e9
         TeamCache._prefetch_cache[("SKELETON", "h", "TS2.key")] = (9e9, "v")

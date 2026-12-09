@@ -416,6 +416,11 @@ def team_dashboard() -> Dict[str, Any]:
                         {"available": False, "reason": "unavailable"})
         payload = dict(payload)
         payload["local"] = _safe(_team_local_metrics, [])
+        try:
+            from tokensafe.team_cloud import TeamCloudPolicy
+            payload["cloud"] = TeamCloudPolicy.status()
+        except Exception:
+            payload["cloud"] = {"supported": False, "reason": "unavailable"}
         return payload
 
     return _cached("team", 60.0, build)
