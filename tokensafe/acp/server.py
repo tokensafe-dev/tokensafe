@@ -58,7 +58,7 @@ _RUN_HELPER_WRITE_ACTIONS = frozenset({"image"})
 
 def _requires_permission(name: str, arguments: Any) -> bool:
     """Tools whose default policy is "ask first": they write files or state."""
-    if name == "apply_edits":
+    if name in ("apply_edits", "edit_file", "delete_range", "move_range", "rename_symbol"):
         return True
     if isinstance(arguments, dict):
         action = str(arguments.get("action") or "").strip().lower()

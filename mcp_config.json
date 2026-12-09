@@ -27,6 +27,18 @@
         },
         "run_helper": {
           "eager": true
+        },
+        "edit_file": {
+          "eager": true
+        },
+        "delete_range": {
+          "eager": true
+        },
+        "move_range": {
+          "eager": true
+        },
+        "rename_symbol": {
+          "eager": true
         }
       }
     }

@@ -3,13 +3,13 @@
 ## Tool-surface profiles (`TOKENSAFE_MCP_PROFILE`)
 
 Every advertised tool is re-sent in **every** request, so an unused tool is a per-step tax
-(the eight-tool surface costs ~1,615 tokens per request, the five-tool `lean` one ~1,268).
+(the twelve-tool surface costs ~2,200 tokens per request, the five-tool `lean` one ~1,268).
 
 | Profile | Tools | Use |
 | :--- | :--- | :--- |
-| *(default)* | 8 consolidated | mixed work: also `session_context` (budget/compact/prune/remember/recall/recall_transcript) and `run_helper` (sanitize/guard/web/…) |
+| *(default)* | 12 consolidated | mixed work: also `session_context` (budget/compact/prune/remember/recall/recall_transcript) and `run_helper` (sanitize/guard/web/…) |
 | `lean` | `smart_read_file`, `scoped_search`, `apply_edits`, `repo_map`, `oumv` | a coding session that only reads, searches and edits — recommended default for bug-fix work |
-| `full` | 31 legacy names | debugging an older integration; not for everyday use |
+| `full` | 35 names (12 consolidated + 23 legacy) | debugging an older integration; not for everyday use |
 
 Every legacy tool name stays callable at runtime regardless of the profile; the profile only
 changes what the model is shown. Set it in the MCP server's environment

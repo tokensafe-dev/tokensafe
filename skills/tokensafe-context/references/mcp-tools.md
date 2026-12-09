@@ -1,12 +1,14 @@
 # Core MCP Tools Reference (`tokensafe`)
 
-Exposed via Model Context Protocol (stdio JSON-RPC 2.0) as **8 tools** (legacy tool names still dispatch through separate branches).
+Exposed via Model Context Protocol (stdio JSON-RPC 2.0) as **12 tools** (legacy tool names still dispatch through separate branches).
 
 | MCP Tool | Modes / Actions | Efficiency Impact |
 |---|---|---|
 | `tokensafe:smart_read_file` | Single `path+symbol` (`dep_mode`: `signature`\|`full`, `force_full`); `targets=[{path,symbol}]` bundle (2–8 symbols); `package_name+symbol` (`.d.ts`); `endpoint='POST /api/x'` route → handler. Auto-slices OpenAPI/Prisma/GraphQL/SQL/lockfiles. | **-90% to -98%** token reduction |
 | `tokensafe:scoped_search` | Single `query+scope` (`mode`: `auto`\|`text`\|`regex`\|`glob`\|`fuzzy`\|`git`); or `queries=[...]` batch (up to 20 concurrent queries in <70ms). | **-90% to -95%** vs grep/find |
 | `tokensafe:apply_edits` | `edits=[...]` (up to 50 files, `best_effort`, `dry_run`) + optional `verify` (defaults to the project-declared test command; `strict_verify` restores on failure) in 1 turn. | Replaces serial edit/test loops |
+| `tokensafe:edit_file` | Single-file flat form of `apply_edits`: `path`, `hunks`, optional `verify`/`dry_run`/`strict_verify`. | Fewer round trips than a one-edit `edits=[...]` |
+| `tokensafe:delete_range` / `move_range` / `rename_symbol` | Structural edits that carry **no source text**: delete/move whole 1-based lines, rename an identifier by word boundaries in one file. `verify` defaults to the project test command. | Removes JSON escaping from the three most common refactors |
 | `tokensafe:repo_map` | `view="graph"` (God Nodes & deps), `"api"` (exported types/classes), `"tree"` (clean dir tree), `"importers"` (reverse dependencies). | **~200–500 tokens** vs 50k crawl |
 | `tokensafe:session_context` | `action="budget"` (Grade S–F), `"compact"` (State Ledger), `"prune"` (superseded reads), `"mistakes"` (anti-stuck), `"recall"`/`"remember"`/`"forget"` (project memory), `"recall_transcript"` (prior sessions), `"ingress_show"`/`"ingress_stats"` (staged prompt sections), `"metrics"`, `"turn"` (per-turn footer numbers). | **-80% to -95%** history mass |
 | `tokensafe:oumv` | `action="status"`\|`"brief"`\|`"observe"` (`L0–L4`)\|`"understand"`\|`"index"`\|`"graph"`\|`"mutate"` (OCC)\|`"preview"`\|`"verify"` (sandbox)\|`"build"`\|`"cancel"`. Write actions need Solo+. | Live runtime or offline static analysis |

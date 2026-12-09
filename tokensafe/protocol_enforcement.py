@@ -38,6 +38,7 @@ CODE_EXTS = {
 _MCP_MODERN = frozenset({
     "smart_read_file", "scoped_search", "apply_edits", "repo_map",
     "session_context", "oumv", "run_helper", "review_gatekeeper",
+    "edit_file", "delete_range", "move_range", "rename_symbol",
 })
 _MCP_LEGACY = frozenset({
     "smart_bundle", "get_architecture_graph", "get_api_surface",
@@ -165,6 +166,11 @@ def normalize_mcp_tool(name: str) -> str:
     if not raw:
         return ""
     tail = re.split(r"[:/]+|__", raw)[-1].strip()
+    # `edit_file` is also a host-native editor name (Antigravity, Cursor), so a
+    # BARE `edit_file` must never count as a TokenSafe MCP call; only the
+    # qualified mcp__tokensafe__edit_file form does.
+    if tail == "edit_file" and raw == tail:
+        return ""
     if tail in _MCP_BARE_SAFE:
         return tail
     match = _TARGET_PREFIX_RE.match(tail)

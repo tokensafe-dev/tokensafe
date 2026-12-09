@@ -110,8 +110,9 @@ class TestMCPServer(unittest.TestCase):
         expected_tools = [
             "smart_read_file", "scoped_search", "apply_edits",
             "repo_map", "session_context", "oumv", "review_gatekeeper", "run_helper",
+            "edit_file", "delete_range", "move_range", "rename_symbol",
         ]
-        self.assertEqual(len(tool_names), 8)
+        self.assertEqual(len(tool_names), 12)
         for t in expected_tools:
             self.assertIn(t, tool_names)
             matching = [s for s in TOOLS if s["name"] == t][0]
@@ -122,7 +123,7 @@ class TestMCPServer(unittest.TestCase):
         from tokensafe.mcp_server import FULL_TOOLS
         self.assertIn("session_context", [tool["name"] for tool in FULL_TOOLS])
         self.assertIn("oumv", [tool["name"] for tool in FULL_TOOLS])
-        self.assertEqual(len(FULL_TOOLS), 31)
+        self.assertEqual(len(FULL_TOOLS), 35)
 
     def test_verify_default_falls_back_to_panel_config(self):
         """Env wins; when it is unset, data/config.json `verify_default` decides
@@ -176,7 +177,7 @@ class TestMCPServer(unittest.TestCase):
              patch("sys.stdout", fake_out):
             run_mcp_server()
         resp = json.loads(fake_out.getvalue().strip())
-        self.assertEqual(len(resp["result"]["tools"]), 31)
+        self.assertEqual(len(resp["result"]["tools"]), 35)
 
     def test_compress_prompt_mcp(self):
         res = handle_tool_call("compress_prompt", {"prompt": "Слушай, перепиши функцию get_balance в wallet.ts"})
