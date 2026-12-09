@@ -22,7 +22,7 @@ class _PolicyCase(unittest.TestCase):
         os.makedirs(os.path.join(self.repo, ".tokensafe"), exist_ok=True)
         self.env = mock.patch.dict(
             os.environ,
-            {"TOKENSAFE_HOME": self.home, "TOKENSAFE_DATA_DIR": os.path.join(self.root, "data")},
+            {"TOKENSAFE_HOME": self.home, "TOKENSAFE_DATA_DIR": os.path.join(self.root, "data"), "TOKENSAFE_TEAM_CACHE": "1"},
             clear=False,
         )
         self.env.start()

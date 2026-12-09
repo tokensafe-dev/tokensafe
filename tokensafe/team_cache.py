@@ -45,7 +45,8 @@ class TeamCache:
 
     ALLOWED_CACHE_TYPES = frozenset({
         "PROMPT", "PROMPT_TMPL", "SKELETON", "ARCH_INDEX",
-        "WEB_DOCS", "LOCKFILE_INDEX", "TEAM_MISTAKE", "3RD_PARTY_DTS", "SCHEMA_CONTRACTS"
+        "WEB_DOCS", "LOCKFILE_INDEX", "TEAM_MISTAKE", "3RD_PARTY_DTS", "SCHEMA_CONTRACTS",
+        "OUMV_BRIEF"
     })
 
     @classmethod
@@ -90,6 +91,23 @@ class TeamCache:
         if valid and payload.get("tier") in ("team", "enterprise"):
             return True, key
         return False, ""
+
+    @classmethod
+    def _consent_allowed(cls) -> bool:
+        """Strict opt-in: a paid tier is not consent for code sharing."""
+        try:
+            from tokensafe.consent import Consent
+            return bool(Consent.team_cache_enabled())
+        except Exception:
+            return False
+
+    @classmethod
+    def clear_local_state(cls) -> None:
+        """Drop prefetched/miss/cooldown state after consent is revoked."""
+        cls._miss_cache.clear()
+        cls._prefetch_cache.clear()
+        cls._cooldowns.clear()
+        cls._cooldown_until = 0.0
 
     # These entries describe a repository's own structure, so a teammate's copy
     # from a different checkout must not answer for this one. PROMPT stays
@@ -195,6 +213,8 @@ class TeamCache:
         Queries Shared Team Cache for compiled S-Expression or AST Skeleton.
         Returns cached value string or None if miss/disabled/timed out/in cooldown.
         """
+        if not cls._consent_allowed():
+            return None
         cloud_url = cls._get_cloud_url()
         if cls._is_in_cooldown(cloud_url):
             return None
@@ -277,6 +297,8 @@ class TeamCache:
         results: Dict[Tuple[str, str], Optional[str]] = {item: None for item in lookups}
         if not lookups:
             return results
+        if not cls._consent_allowed():
+            return results
         if not lic_key:
             is_team, resolved_key = cls._is_team_tier()
             if not is_team:
@@ -337,6 +359,8 @@ class TeamCache:
     def report_metrics(cls, force: bool = False, timeout: Optional[float] = None,
                        lic_key: Optional[str] = None) -> bool:
         """Posts accumulated per-type counters to the cloud (dashboard §7.8)."""
+        if not cls._consent_allowed():
+            return False
         now = time.time()
         if not force and now - cls._metrics_reported_at < cls._METRICS_MIN_INTERVAL_SEC:
             return False
@@ -403,6 +427,8 @@ class TeamCache:
     @classmethod
     def team_dashboard(cls, timeout: Optional[float] = None) -> Dict[str, Any]:
         """Returns /api/team/cache/stats for the panel, or an offline marker."""
+        if not cls._consent_allowed():
+            return {"available": False, "reason": "team cache consent not granted"}
         is_team, lic_key = cls._is_team_tier()
         if not is_team:
             return {"available": False, "reason": "team license required"}
@@ -441,6 +467,8 @@ class TeamCache:
         """
         results: Dict[Tuple[str, str], Optional[str]] = {item: None for item in lookups}
         if not lookups:
+            return results
+        if not cls._consent_allowed():
             return results
         cloud_url = cls._get_cloud_url()
 
@@ -513,6 +541,8 @@ class TeamCache:
         lic_key: Optional[str] = None,
     ) -> Dict[Tuple[str, str], Optional[str]]:
         """Bulk-prefetches cache entries; hits are also cached locally for get()."""
+        if not cls._consent_allowed():
+            return {item: None for item in lookups}
         if not lic_key:
             is_team, resolved_key = cls._is_team_tier()
             if not is_team:
@@ -536,6 +566,8 @@ class TeamCache:
         Asynchronously broadcasts a freshly compiled distillation or skeleton to the Team Cache.
         Runs in a detached daemon thread so developer workflows never wait on network I/O.
         """
+        if not cls._consent_allowed():
+            return
         cloud_url = cls._get_cloud_url()
         if cls._is_in_cooldown(cloud_url, "put"):
             return
@@ -636,6 +668,8 @@ class TeamCache:
         lic_key: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """Queries Shared Team Cache for recent entries of a specific type (e.g. TEAM_MISTAKE)."""
+        if not cls._consent_allowed():
+            return []
         cloud_url = cls._get_cloud_url()
         if cls._is_in_cooldown(cloud_url):
             return []
@@ -678,6 +712,8 @@ class TeamCache:
     @classmethod
     def get_stats(cls) -> Dict[str, Any]:
         """Retrieves team cache hit rates and token savings metrics."""
+        if not cls._consent_allowed():
+            return {"active": False, "reason": "team cache consent not granted"}
         is_team, lic_key = cls._is_team_tier()
         if not is_team:
             return {"active": False, "reason": "Requires active TokenSafe Team subscription"}

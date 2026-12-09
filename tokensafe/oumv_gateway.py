@@ -1619,12 +1619,50 @@ class OUMVGateway:
     @classmethod
     def brief(cls, target: Optional[str] = None, symbol: Optional[str] = None,
               workspace_dir: Optional[str] = None, path: Optional[str] = None,
-              verbose: bool = False) -> Any:
-        cls.mark_oumv_used(workspace_dir)
+              verbose: bool = False, mark_used: bool = True) -> Any:
+        if mark_used:
+            cls.mark_oumv_used(workspace_dir)
         target = cls._observe_target(target, path, workspace_dir)
         from tokensafe.oumv_brief import build_brief
         ws = workspace_dir or get_active_workspace() or safe_getcwd()
-        return build_brief(ws, target or "", symbol=symbol, verbose=verbose)
+        cache_key = ""
+        cached = None
+        if not verbose and target:
+            abs_target = target if os.path.isabs(target) else os.path.join(ws, target)
+            version = cls._hash_version(abs_target) if os.path.isfile(abs_target) else None
+            if version:
+                rel = os.path.relpath(abs_target, ws)
+                cache_key = f"OUMV_BRIEF_V1|{rel}|{version}|{symbol or ''}"
+                try:
+                    from tokensafe.team_cache import TeamCache
+                    raw = TeamCache.get("OUMV_BRIEF", cache_key, timeout=0.45)
+                    if raw:
+                        parsed = json.loads(raw)
+                        if isinstance(parsed, dict):
+                            cached = parsed
+                except Exception:
+                    cached = None
+        result = cached if cached is not None else build_brief(ws, target or "", symbol=symbol, verbose=verbose)
+        if cache_key and isinstance(result, dict) and result.get("targetResolved") is not False:
+            try:
+                from tokensafe.team_cache import TeamCache
+                from tokensafe.tokenizer import count_tokens
+                clean = {k: v for k, v in result.items() if k not in ("workspace", "timestamp")}
+                payload = json.dumps(clean, ensure_ascii=False)
+                if len(payload.encode("utf-8")) <= 262_144:
+                    saved = 0
+                    abs_target = target if os.path.isabs(target) else os.path.join(ws, target)
+                    if os.path.isfile(abs_target):
+                        try:
+                            with open(abs_target, "r", encoding="utf-8", errors="replace") as handle:
+                                saved = max(0, count_tokens(handle.read()) - count_tokens(payload))
+                        except Exception:
+                            saved = 0
+                    TeamCache.put("OUMV_BRIEF", cache_key, payload, tokens_saved=saved)
+                    result = clean
+            except Exception:
+                pass
+        return result
 
     # 3. Tool: oumv_understand
     @classmethod

@@ -18,7 +18,7 @@ class SigningIdentityTest(unittest.TestCase):
     def setUp(self):
         self.home = tempfile.mkdtemp(prefix="ts_home_")
         self.addCleanup(shutil.rmtree, self.home, ignore_errors=True)
-        self.env = mock.patch.dict(os.environ, {"TOKENSAFE_HOME": self.home}, clear=False)
+        self.env = mock.patch.dict(os.environ, {"TOKENSAFE_HOME": self.home, "TOKENSAFE_TEAM_CACHE": "1"}, clear=False)
         self.env.start()
         self.addCleanup(self.env.stop)
         team_signing._registered.clear()
@@ -95,7 +95,7 @@ class PutSignsPayloadTest(unittest.TestCase):
 
         self.home = tempfile.mkdtemp(prefix="ts_home_put_")
         self.addCleanup(shutil.rmtree, self.home, ignore_errors=True)
-        self.env = mock.patch.dict(os.environ, {"TOKENSAFE_HOME": self.home}, clear=False)
+        self.env = mock.patch.dict(os.environ, {"TOKENSAFE_HOME": self.home, "TOKENSAFE_TEAM_CACHE": "1"}, clear=False)
         self.env.start()
         self.addCleanup(self.env.stop)
         team_signing._registered.clear()

@@ -30,7 +30,7 @@ CONSENT_VERSION = 1
 
 # feature -> human description shown by `tokensafe consent status`
 FEATURES: Dict[str, str] = {
-    "team_cache": "Team cache: share distilled prompts across your machines and CI",
+    "team_cache": "Team cache: share prompts, skeletons, indexes and OUMV briefs across your machines and CI",
 }
 
 _TRUE = {"1", "true", "yes", "on"}

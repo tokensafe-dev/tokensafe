@@ -31,7 +31,7 @@ class _CacheCase(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.home, ignore_errors=True)
         env = mock.patch.dict(
             os.environ,
-            {"TOKENSAFE_HOME": self.home, "TOKENSAFE_DATA_DIR": os.path.join(self.home, "data")},
+            {"TOKENSAFE_HOME": self.home, "TOKENSAFE_DATA_DIR": os.path.join(self.home, "data"), "TOKENSAFE_TEAM_CACHE": "1"},
             clear=False,
         )
         env.start()

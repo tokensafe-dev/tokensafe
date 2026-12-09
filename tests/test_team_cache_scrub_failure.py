@@ -15,7 +15,7 @@ from tokensafe.team_cache import TeamCache
 class ScrubFailureTest(unittest.TestCase):
     def setUp(self):
         patcher = mock.patch.dict(
-            os.environ, {"TOKENSAFE_CLOUD_URL": "https://cloud.invalid"}, clear=False
+            os.environ, {"TOKENSAFE_CLOUD_URL": "https://cloud.invalid", "TOKENSAFE_TEAM_CACHE": "1"}, clear=False
         )
         patcher.start()
         self.addCleanup(patcher.stop)
