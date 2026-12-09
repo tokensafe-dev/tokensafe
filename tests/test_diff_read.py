@@ -14,7 +14,7 @@ from tokensafe.mcp_server import handle_tool_call
 
 class TestDiffRead(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(self.tmp.cleanup)
         self.data_dir = os.path.join(self.tmp.name, "data")
         os.environ["TOKENSAFE_DATA_DIR"] = self.data_dir
@@ -109,7 +109,7 @@ class _FakeGraph:
 
 class TestBlastRadiusHint(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(self.tmp.cleanup)
         self.data_dir = os.path.join(self.tmp.name, "data")
         os.environ["TOKENSAFE_DATA_DIR"] = self.data_dir

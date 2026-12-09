@@ -12,7 +12,7 @@ from tokensafe.mcp_server import _redact_result_secrets, handle_tool_call
 
 class TestRepoCompute(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(self.tmp.cleanup)
         self.root = self.tmp.name
         with open(os.path.join(self.root, "a.py"), "w", encoding="utf-8") as fh:
@@ -122,7 +122,7 @@ class TestRepoCompute(unittest.TestCase):
 
 class TestImagePeek(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(self.tmp.cleanup)
         self.data_dir = os.path.join(self.tmp.name, "data")
         os.environ["TOKENSAFE_DATA_DIR"] = self.data_dir
