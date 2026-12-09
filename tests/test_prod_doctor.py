@@ -37,6 +37,18 @@ class ProdDoctorTest(unittest.TestCase):
         self.assertEqual(report["artifacts"]["matches"], [])
         self.assertIn("not exposed", format_report(report))
 
+    def test_build_output_secret_is_a_warning_without_echoing_it(self):
+        fake_key = "sk_" + "live_" + "b" * 28
+        self._write("dist/assets/app.js", f'const k = "{fake_key}";\n')
+        report = run_prod_doctor(self.root)
+        self.assertEqual(report["verdict"], "warning")
+        secrets = report["artifacts"]["secrets"]
+        self.assertEqual(len(secrets), 1)
+        self.assertIn("stripe_secret", secrets[0]["types"])
+        rendered = format_report(report)
+        self.assertIn("Build output secrets", rendered)
+        self.assertNotIn(fake_key, rendered)
+
     def test_bundled_route_is_a_warning(self):
         self._write("dist/assets/app.js", 'fetch("/__oumv/rpc", {method: "POST"});\n')
         report = run_prod_doctor(self.root)

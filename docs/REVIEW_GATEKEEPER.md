@@ -41,7 +41,7 @@ whenever a hotspot is present.
   "auto_merge_tier0": false,
   "base_branch": "main",
   "max_pre_review_loops": 2,
-  "critical_paths": ["auth", "billing", "migrations", "schema", "security", ".github/workflows", ".tokensafe/review.json"],
+  "critical_paths": ["auth", "billing", "payment", "stripe", "checkout", "purchase", "subscription", "storekit", "revenuecat", "entitlement", "iap", "migration", "migrations", "schema", "security", "permission", "rbac", "acl", ".github/workflows", ".tokensafe/review.json", "secret"],
   "god_node_top_n": 10,
   "tier0_max_score": 20,
   "tier1_max_score": 55,
@@ -79,6 +79,10 @@ whenever a hotspot is present.
 }
 ```
 
+- `critical_paths` is a case-insensitive substring match. A value in this file
+  **replaces** the built-in list instead of extending it — include every default
+  you want to keep. Defaults cover payment/billing plus mobile IAP terms
+  (`storekit`, `iap`, `purchase`, `subscription`, `revenuecat`, `entitlement`).
 - `test_command` runs inside the deterministic gate (CLI, MCP and the GitHub App)
   and its verdict lands in the brief as `Tests / Runtime (source: local)`.
 - `check_ci` (GitHub App only) folds existing check-runs and commit statuses into

@@ -100,7 +100,9 @@ to the read cache, so a later `smart_read_file` returns a pointer), `understand`
 static report, `mutate` performs the OCC edit, and `verify` returns
 `mode: OFFLINE_STATIC_VERIFY` with only the checks a static index can prove — file exists,
 syntax, OCC version, named symbol, route path/method — listing everything that needs
-execution in `scope.notExecuted`.
+execution in `scope.notExecuted`. A `202 Accepted` live result, or a target that is a
+job/worker/cron handler (or enqueues via Celery/RQ/BullMQ/SQS/BackgroundTasks), adds
+the deferred work to `scope.notExecuted`: the dispatch passing is not proof the job ran.
 
 ```bash
 tokensafe oumv doctor                 # config + adapter presence + blocking reasons

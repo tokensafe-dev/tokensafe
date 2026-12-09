@@ -12,6 +12,9 @@ deployed instance still reach ``/__oumv``? Three independent checks:
    combination that must not ship.
 3. **Live probe** (``--url``) — ``GET <url>/__oumv/rpc`` must answer 404.
    Anything else means the surface is reachable in production.
+4. **Build-output secrets** — text artifacts are searched for provider key
+   patterns. A key baked into public JavaScript is leaked even when it never
+   reached a commit.
 
 The report is informational; nothing here mutates the workspace.
 """
@@ -23,6 +26,8 @@ import re
 import urllib.error
 import urllib.request
 from typing import Any, Dict, List, Optional
+
+from tokensafe.secret_redactor import SecretRedactor
 
 __all__ = ["scan_artifacts", "scan_environment", "probe_endpoint", "run_prod_doctor",
            "format_report"]
@@ -42,6 +47,13 @@ SKIP_DIRS = frozenset({
 ROUTE_MARKER = "/__oumv"
 MAX_FILES = 20000
 MAX_FILE_BYTES = 4 * 1024 * 1024
+SECRET_SCAN_EXTS = (
+    ".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".map", ".json",
+    ".html", ".php", ".py", ".vue", ".svelte",
+)
+MAX_SECRET_FILES = 100
+MAX_SECRET_FILE_BYTES = 512 * 1024
+MAX_SECRET_TOTAL_BYTES = 10 * 1024 * 1024
 
 _ENV_FILE_RE = re.compile(r"(^|/)\.env(\.|$)")
 _PROD_RE = re.compile(r"(?im)^\s*(?:APP_ENV|NODE_ENV|ENV|RAILS_ENV|ASPNETCORE_ENVIRONMENT)\s*[=:]\s*[\"']?production")
@@ -56,6 +68,9 @@ def scan_artifacts(root: str) -> Dict[str, Any]:
     """Searches build outputs for the OUMV route prefix."""
     root = os.path.abspath(root or ".")
     matches: List[Dict[str, Any]] = []
+    secrets: List[Dict[str, Any]] = []
+    secret_files = 0
+    secret_bytes = 0
     scanned = 0
     scanned_dirs: List[str] = []
 
@@ -80,11 +95,25 @@ def scan_artifacts(root: str) -> Dict[str, Any]:
                 except OSError:
                     continue
                 scanned += 1
+                rel_path = os.path.relpath(full, root)
                 if ROUTE_MARKER.encode("utf-8") in blob:
                     matches.append({
-                        "path": os.path.relpath(full, root),
+                        "path": rel_path,
                         "size": len(blob),
                     })
+                if (
+                    name.endswith(SECRET_SCAN_EXTS)
+                    and len(blob) <= MAX_SECRET_FILE_BYTES
+                    and secret_files < MAX_SECRET_FILES
+                    and secret_bytes + len(blob) <= MAX_SECRET_TOTAL_BYTES
+                ):
+                    secret_files += 1
+                    secret_bytes += len(blob)
+                    secret_types = SecretRedactor.detect_secret_types(
+                        blob.decode("utf-8", errors="ignore")
+                    )
+                    if secret_types:
+                        secrets.append({"path": rel_path, "types": secret_types})
             if scanned >= MAX_FILES:
                 break
 
@@ -94,6 +123,8 @@ def scan_artifacts(root: str) -> Dict[str, Any]:
         "scanned_files": scanned,
         "truncated": scanned >= MAX_FILES,
         "matches": matches,
+        "secrets": secrets,
+        "secret_files_scanned": secret_files,
     }
 
 
@@ -170,7 +201,11 @@ def run_prod_doctor(workspace: str, url: Optional[str] = None) -> Dict[str, Any]
         verdict = "exposed"
     elif probe and probe.get("status") == 404:
         verdict = "ok"
-    elif artifacts["matches"] or any(not f.get("acknowledged") for f in environment["findings"]):
+    elif (
+        artifacts["matches"]
+        or artifacts.get("secrets")
+        or any(not f.get("acknowledged") for f in environment["findings"])
+    ):
         verdict = "warning"
     elif probe and probe.get("error"):
         verdict = "unknown"
@@ -213,6 +248,14 @@ def format_report(report: Dict[str, Any]) -> str:
             lines.append("    … scan truncated at %d files" % MAX_FILES)
     else:
         lines.append("  Build artifacts: none of the known output dirs exist")
+
+    secrets = artifacts.get("secrets") or []
+    if secrets:
+        lines.append(
+            "  Build output secrets: %d file(s) contain provider credentials" % len(secrets)
+        )
+        for item in secrets[:5]:
+            lines.append(f"    • {item['path']} ({', '.join(item['types'][:3])})")
 
     env = report.get("environment") or {}
     for finding in (env.get("findings") or []):

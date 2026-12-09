@@ -102,8 +102,14 @@ def render_markdown(report: ReviewReport) -> str:
     if report.findings:
         lines.extend(["", "#### Findings"])
         for f in report.findings[:5]:
+            quote = f" — {_md_code(f.quote)}" if f.quote else ""
             lines.append(
-                f"- **`{f.severity.upper()}`** {_md_code(f.file)}:{f.line} (`{_md_text(f.symbol)}`): {_md_text(f.message)}"
+                f"- **`{f.severity.upper()}`** {_md_code(f.file)}:{f.line} (`{_md_text(f.symbol)}`): {_md_text(f.message)}{quote}"
+            )
+        if report.critic_findings_dropped:
+            lines.append(
+                f"- `{report.critic_findings_dropped}` semantic critic finding(s) dropped: "
+                "no matching quoted diff line."
             )
 
     mech = a.mechanical_summary
@@ -163,7 +169,13 @@ def render_terminal(report: ReviewReport) -> str:
     if report.findings:
         lines.append(f"\n  {bold}Findings:{reset}")
         for f in report.findings[:5]:
-            lines.append(f"    - [{f.severity.upper()}] {f.file}:{f.line} ({f.symbol}): {f.message}")
+            quote = f" — line: {f.quote}" if f.quote else ""
+            lines.append(f"    - [{f.severity.upper()}] {f.file}:{f.line} ({f.symbol}): {f.message}{quote}")
+        if report.critic_findings_dropped:
+            lines.append(
+                f"    - {report.critic_findings_dropped} semantic critic finding(s) dropped: "
+                "no matching quoted diff line"
+            )
 
     if report.mode == "dry_run":
         est_min = _EST_SAVED_MIN.get(report.tier, 0) if report.gate_passed else 0

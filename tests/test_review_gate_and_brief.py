@@ -74,6 +74,7 @@ class TestReviewGateAndBrief(unittest.TestCase):
                         "line": 2,
                         "severity": "warning",
                         "category": "edge_case",
+                        "quote": "    return 2",
                         "fix_hint": "Document return value change.",
                     }
                 ]),
@@ -115,6 +116,7 @@ class TestReviewGateAndBrief(unittest.TestCase):
                 "line": 2,
                 "severity": "blocker",
                 "category": "invariant",
+                "quote": "    return 2",
                 "fix_hint": "Restore the invariant.",
             }]),
         }
@@ -129,6 +131,49 @@ class TestReviewGateAndBrief(unittest.TestCase):
                 patch("urllib.request.urlopen", return_value=_FakeHTTPResp(200, critic_payload)),
             ):
                 return evaluate_review(tmp, run_critic=True)
+
+    def test_critic_findings_without_quoted_line_are_dropped(self):
+        critic_payload = {
+            "success": True,
+            "distilled": json.dumps([
+                {
+                    "file": "worker.py",
+                    "symbol": "run",
+                    "line": 2,
+                    "severity": "warning",
+                    "category": "edge_case",
+                    "quote": "    return 2",
+                    "fix_hint": "Document return value change.",
+                },
+                {
+                    "file": "worker.py",
+                    "symbol": "run",
+                    "line": 99,
+                    "severity": "blocker",
+                    "category": "invented",
+                    "quote": "this line is not in the diff",
+                    "fix_hint": "Drop this one.",
+                },
+            ]),
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            _init_repo(tmp)
+            with open(os.path.join(tmp, "worker.py"), "w", encoding="utf-8") as fh:
+                fh.write("def run():\n    return 2\n")
+            with (
+                patch("tokensafe.license_manager.LicenseManager.get_active_license", return_value=("team", {})),
+                patch("tokensafe.license_manager.LicenseManager.get_active_license_key", return_value="TS2_FAKE_KEY"),
+                patch("urllib.request.urlopen", return_value=_FakeHTTPResp(200, critic_payload)),
+            ):
+                report = evaluate_review(tmp, run_critic=True)
+        self.assertTrue(report.gate_passed)
+        self.assertEqual(report.critic_findings_dropped, 1)
+        semantic = [f for f in report.findings if f.category == "semantic"]
+        self.assertEqual(len(semantic), 1)
+        self.assertEqual(semantic[0].quote, "    return 2")
+        md = render_markdown(report)
+        self.assertIn("return 2", md)
+        self.assertIn("dropped", md)
 
     def test_critic_blocker_is_advisory_when_blocking_false(self):
         report = self._run(blocking=False)

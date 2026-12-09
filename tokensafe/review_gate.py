@@ -46,8 +46,11 @@ _CRITIC_SYSTEM_PROMPT = (
     "You are a senior code reviewer gatekeeper. Inspect ONLY the provided AST-sliced diff "
     "and call-site brief. Ignore style nitpicks. Report at most 3 real bugs, broken invariants, "
     "race conditions, missing edge-case guards, or architectural boundary violations.\n"
+    "Every finding MUST include quote: the exact added or removed diff line it refers to, "
+    "without the leading + or -. Findings without a verbatim quote are discarded.\n"
     "Output strictly valid JSON array: "
-    '[{"file":"...","symbol":"...","line":1,"severity":"blocker|warning","category":"...","fix_hint":"..."}]. '
+    '[{"file":"...","symbol":"...","line":1,"severity":"blocker|warning","category":"...",'
+    '"quote":"exact added or removed diff line","fix_hint":"..."}]. '
     "If no real issues exist, output []."
 )
 
@@ -61,6 +64,7 @@ class ReviewFinding:
     category: str  # "security" | "secret" | "syntax" | "tests" | "semantic"
     message: str
     fix_hint: str
+    quote: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -71,6 +75,7 @@ class ReviewFinding:
             "category": self.category,
             "message": self.message,
             "fix_hint": self.fix_hint,
+            "quote": self.quote,
         }
 
 
@@ -110,6 +115,7 @@ class ReviewReport:
     findings: List[ReviewFinding]
     critic_status: str
     critic_bundle: Optional[Dict[str, Any]] = None
+    critic_findings_dropped: int = 0
     loop_count: int = 0
     max_loops: int = 2
     access_error: str = ""
@@ -135,6 +141,7 @@ class ReviewReport:
             "evidence": self.evidence.to_dict(),
             "findings": [f.to_dict() for f in self.findings],
             "critic_status": self.critic_status,
+            "critic_findings_dropped": self.critic_findings_dropped,
             "loop_count": self.loop_count,
             "max_loops": self.max_loops,
             "policy_hash": self.policy_hash,
@@ -390,6 +397,7 @@ def _parse_critic_findings(raw_text: str) -> Tuple[List[ReviewFinding], bool]:
                     category="semantic",
                     message=str(item.get("category") or "semantic_review"),
                     fix_hint=str(item.get("fix_hint") or ""),
+                    quote=str(item.get("quote") or ""),
                 )
             )
         return parsed
@@ -415,6 +423,43 @@ def _parse_critic_findings(raw_text: str) -> Tuple[List[ReviewFinding], bool]:
         if built:
             return built, True
     return [], False
+
+
+def _normalize_path(value: str) -> str:
+    path = str(value or "").replace("\\", "/").strip()
+    while path.startswith("./"):
+        path = path[2:]
+    return path
+
+
+def _normalize_quote(value: str) -> str:
+    return " ".join(str(value or "").split())
+
+
+def _filter_critic_findings(
+    findings: List[ReviewFinding], assessment: RiskAssessment
+) -> Tuple[List[ReviewFinding], int]:
+    """Drop findings that do not quote an exact added/removed diff line.
+
+    A model objection is only actionable when it points at a line that is really
+    in the change. Findings with an empty quote, an unknown file, or a quote
+    that does not appear verbatim in that file's hunks are discarded.
+    """
+    evidence: Dict[str, set] = {}
+    for changed in assessment.files:
+        lines = evidence.setdefault(_normalize_path(changed.path), set())
+        for hunk in changed.hunks:
+            for _, text in hunk.added_lines:
+                lines.add(_normalize_quote(text))
+            for text in hunk.removed_lines:
+                lines.add(_normalize_quote(text))
+    kept: List[ReviewFinding] = []
+    for finding in findings:
+        path = _normalize_path(finding.file)
+        quote = _normalize_quote(finding.quote)
+        if quote and path in evidence and quote in evidence[path]:
+            kept.append(finding)
+    return kept, len(findings) - len(kept)
 
 
 def run_semantic_critic(
@@ -728,11 +773,13 @@ def evaluate_review(
         )
 
     critic_status = "disabled"
+    critic_dropped = 0
     if should_run_critic and bundle and assessment.files:
         critic_status, critic_findings = run_semantic_critic(
             bundle["text"],
             provider=str(critic_cfg.get("provider") or "cloud"),
         )
+        critic_findings, critic_dropped = _filter_critic_findings(critic_findings, assessment)
         findings.extend(critic_findings)
 
     blockers = [
@@ -850,6 +897,7 @@ def evaluate_review(
         findings=findings,
         critic_status=critic_status,
         critic_bundle=bundle if include_bundle else None,
+        critic_findings_dropped=critic_dropped,
         loop_count=loop_count,
         max_loops=max_loops,
         policy_hash=str(cfg.get("policy_hash") or ""),
@@ -885,8 +933,15 @@ def format_agent_loopback_message(report: ReviewReport) -> str:
     ]
     for idx, f in enumerate(report.findings[:6], 1):
         lines.append(f"{idx}. [{f.severity.upper()}] {f.file}:{f.line} ({f.symbol}) — {f.message}")
+        if f.quote:
+            lines.append(f"   Line: {_normalize_quote(f.quote)}")
         if f.fix_hint:
             lines.append(f"   Fix: {f.fix_hint}")
+    if report.critic_findings_dropped:
+        lines.append(
+            f"{report.critic_findings_dropped} semantic critic finding(s) dropped: "
+            "no matching quoted diff line"
+        )
     if report.assessment.hotspots:
         hs = ", ".join(f"{h.file}:L{h.new_start}" for h in report.assessment.hotspots[:3])
         lines.append(f"Attention Hotspots: {hs}")

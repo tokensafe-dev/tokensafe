@@ -2,6 +2,35 @@
 
 ## Unreleased
 
+### Added — client bundle leaks, IAP paths, quoted critic findings (2026-12-09)
+
+- **Client-bundled env names are blocked.** `NEXT_PUBLIC_`, `VITE_`,
+  `REACT_APP_`, `NUXT_PUBLIC_`, `EXPO_PUBLIC_`, `PUBLIC_` and `GATSBY_` names
+  containing SECRET/PRIVATE/PASSWORD/CREDENTIAL/SERVICE_ROLE, an
+  AUTH/ACCESS/REFRESH token, or a `*_KEY` are rejected in write/edit hooks and
+  `apply_edits`: the value is compiled into public JavaScript.
+  Publishable/anon/public/Firebase/Sentry/Mapbox names stay allowed.
+- **Mobile IAP is a critical path.** `storekit`, `iap`, `purchase`,
+  `subscription`, `revenuecat` and `entitlement` join the built-in
+  `critical_paths` in the engine and the hosted API, so StoreKit/RevenueCat
+  diffs escalate to `tier_2`. A repo `.tokensafe/review.json` still replaces
+  the built-in list.
+- **Critic findings must quote the diff.** Every semantic finding now carries
+  `quote` — the exact added or removed line. The engine and the hosted
+  GitHub/GitLab app drop findings with an empty quote, an unknown file, or a
+  line that is not in the patch, and report `critic_findings_dropped` /
+  `critic_dropped`. The quote is rendered in the brief and agent loopback but
+  is never persisted in the audit record.
+- **`verify` names deferred work.** A live `202 Accepted` answer, or a target
+  that is a job/worker/cron handler (or enqueues via Celery/RQ/BullMQ/SQS/
+  `BackgroundTasks`), adds the deferred work to `scope.notExecuted`. The HTTP
+  status stays spec-defined (`passed` for < 400); the agent can no longer read
+  it as proof the job ran.
+- **`doctor --prod` scans build output for secrets.** Text artifacts in
+  `dist/`, `build/`, `.next/`, `out/` and similar directories are checked for
+  provider key patterns (100 files, 512 KB each, 10 MB total) and reported by
+  path and type only — values are never printed.
+
 ### Fixed — honest footer, turn binding, read coverage (5.10.12)
 
 - **The footer shows measured and estimated, on one line.** It reads

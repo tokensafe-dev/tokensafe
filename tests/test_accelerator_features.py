@@ -305,6 +305,22 @@ class TestAcceleratorFeatures(unittest.TestCase):
         self.assertFalse(res["success"])
         self.assertTrue(any("Security Guard" in err.get("error", "") for err in res["failed_files"]))
 
+    def test_batch_editor_public_env_secret_blocked(self):
+        """Public client env prefixes are rejected even for placeholder values."""
+        file_a = os.path.join(self.tmp_dir, "next.config.js")
+        with open(file_a, "w", encoding="utf-8") as f:
+            f.write("// config\n")
+        var_name = "NEXT_PUBLIC_" + "STRIPE_SECRET_KEY"
+        edits = [
+            {
+                "path": "next.config.js",
+                "hunks": [{"target": "// config", "replacement": f"const k = process.env.{var_name}"}],
+            }
+        ]
+        res = execute_batch_edits(edits=edits, cwd=self.tmp_dir)
+        self.assertFalse(res["success"])
+        self.assertTrue(any("Security Guard" in err.get("error", "") for err in res["failed_files"]))
+
     def test_batch_editor_traversal_symlinks_crlf_and_dedup(self):
         # Reject absolute paths, ../sibling escapes, and symlinks outside workspace
         res_abs = execute_batch_edits([{"path": "/etc/passwd", "create": "x"}], cwd=self.tmp_dir)

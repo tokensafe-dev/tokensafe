@@ -127,6 +127,23 @@ class TestReviewRouter(unittest.TestCase):
             self.assertEqual(res.tier, "tier_2")
             self.assertTrue(len(res.contract_changes) >= 1)
 
+    def test_mobile_iap_critical_paths_escalate_tier2(self):
+        for rel in (
+            "app/ios/StoreKitManager.swift",
+            "app/ios/SubscriptionStore.swift",
+            "app/android/IapBilling.kt",
+        ):
+            with tempfile.TemporaryDirectory() as tmp:
+                self._make_sample_repo(tmp)
+                path = os.path.join(tmp, *rel.split("/"))
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write("// in-app purchase handling\n")
+                _git(tmp, "add", rel)
+                res = assess_risk(tmp)
+                self.assertEqual(res.tier, "tier_2", rel)
+                self.assertIn("critical_path_touched", res.escalated_by, rel)
+
     def test_critical_path_escalates_tier2(self):
         with tempfile.TemporaryDirectory() as tmp:
             self._make_sample_repo(tmp)
