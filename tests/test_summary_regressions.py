@@ -159,6 +159,15 @@ class TestTelemetryDelivery(unittest.TestCase):
         patcher = patch("urllib.request.urlopen", side_effect=fake_urlopen)
         patcher.start()
         self.addCleanup(patcher.stop)
+        # Delivery, not license validation: an unverifiable key now stops the
+        # sync on purpose (tests/test_telemetry_sync.py::TestTelemetryLicenseGate).
+        validate_patcher = patch.object(
+            ts_mod.LicenseManager,
+            "validate_license",
+            return_value=(True, {"tier": "solo", "email": "t@d.com"}, "License is active and valid"),
+        )
+        validate_patcher.start()
+        self.addCleanup(validate_patcher.stop)
 
     def sync(self, **kw):
         return TelemetrySync.sync(cloud_url="http://mock.internal", license_key="TS1.mock.key",
