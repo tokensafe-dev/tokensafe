@@ -421,7 +421,19 @@ class TestTelemetryLicenseGate(unittest.TestCase):
 
     @patch("urllib.request.urlopen")
     @patch.object(ts_mod.LicenseManager, "validate_license", return_value=(False, {}, "invalid"))
-    def test_invalid_key_stops_and_keeps_the_queue(self, _mock_validate, mock_urlopen):
+    def test_invalid_key_syncs_anonymously(self, _mock_validate, mock_urlopen):
+        captured = []
+
+        def make_resp(req, *args, **kwargs):
+            captured.append(json.loads(req.data.decode("utf-8")))
+            resp = MagicMock()
+            resp.status = 200
+            resp.read.return_value = json.dumps({"status": "synced", "records_saved": 1}).encode("utf-8")
+            resp.__enter__.return_value = resp
+            resp.__exit__.return_value = False
+            return resp
+
+        mock_urlopen.side_effect = make_resp
         tracker = MetricsTracker(db_path=ts_mod.METRICS_DB_PATH)
         tracker.record_event("s1", "PROMPT", 200, 50)
 
@@ -431,15 +443,15 @@ class TestTelemetryLicenseGate(unittest.TestCase):
             email="x@y.com",
         )
 
-        self.assertFalse(res["success"])
+        # Nothing piles up on the device: the key cannot prove an identity, so
+        # the batch goes out under the anonymous expired sentinel.
+        self.assertTrue(res["success"], res)
         self.assertEqual(res["license_state"], "invalid")
-        self.assertIn("License expired or revoked", res["error"])
-        mock_urlopen.assert_not_called()
+        self.assertEqual(captured[0]["license_key"], "expired")
+        self.assertEqual(captured[0]["email"], "")
         st = TelemetrySync.get_sync_status()
-        self.assertEqual(st["pending_events"], 1)
+        self.assertEqual(st["pending_events"], 0)
         self.assertEqual(st["license_state"], "invalid")
-        self.assertEqual(st["consecutive_failures"], 1)
-        self.assertTrue(st["last_error"])
 
     @patch.object(ts_mod.LicenseManager, "get_active_license_key", return_value="")
     @patch("urllib.request.urlopen")
@@ -452,7 +464,6 @@ class TestTelemetryLicenseGate(unittest.TestCase):
             resp.read.return_value = json.dumps({"status": "synced", "records_saved": 1}).encode("utf-8")
             resp.__enter__.return_value = resp
             resp.__exit__.return_value = False
-            return resp
             return resp
 
         mock_urlopen.side_effect = make_resp
@@ -467,7 +478,7 @@ class TestTelemetryLicenseGate(unittest.TestCase):
         self.assertEqual(captured[0]["email"], "community@tokensafe.dev")
 
     @patch("urllib.request.urlopen")
-    def test_401_reports_the_server_license_state(self, mock_urlopen):
+    def test_401_switches_the_next_sync_to_the_expired_bucket(self, mock_urlopen):
         mock_urlopen.side_effect = urllib.error.HTTPError(
             "http://mock-cloud.internal", 401, "Unauthorized", None,
             io.BytesIO(b'{"license_state": "revoked"}'),
@@ -486,7 +497,31 @@ class TestTelemetryLicenseGate(unittest.TestCase):
         self.assertFalse(res["success"])
         self.assertEqual(res["license_state"], "revoked")
         self.assertIn("revoked", res["error"].lower())
-        self.assertEqual(TelemetrySync.get_sync_status()["license_state"], "revoked")
+
+        # The dead key is remembered; the next run drains the queue anonymously.
+        captured = []
+
+        def ok_resp(req, *args, **kwargs):
+            captured.append(json.loads(req.data.decode("utf-8")))
+            resp = MagicMock()
+            resp.status = 200
+            resp.read.return_value = json.dumps({"status": "synced", "records_saved": 1}).encode("utf-8")
+            resp.__enter__.return_value = resp
+            resp.__exit__.return_value = False
+            return resp
+
+        mock_urlopen.side_effect = ok_resp
+        with patch.object(ts_mod.LicenseManager, "validate_license",
+                          return_value=(True, {"tier": "team", "email": "x@y.com"}, "ok")):
+            res2 = TelemetrySync.sync(
+                cloud_url="http://mock-cloud.internal",
+                license_key="TS2.revoked.key",
+                email="x@y.com",
+            )
+
+        self.assertTrue(res2["success"], res2)
+        self.assertEqual(captured[0]["license_key"], "expired")
+        self.assertEqual(TelemetrySync.get_sync_status()["license_state"], "invalid")
 
 
 if __name__ == "__main__":

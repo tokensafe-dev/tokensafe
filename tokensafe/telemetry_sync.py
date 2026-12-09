@@ -17,6 +17,7 @@ import json
 import uuid
 import time
 import secrets
+import hashlib
 import sqlite3
 from contextlib import closing
 import threading
@@ -36,6 +37,12 @@ from tokensafe.metrics import resolve_measurement
 from tokensafe.ssl_context import shared_ssl_context
 
 from tokensafe.paths import resolve_data_dir
+
+
+def _license_key_hash(license_key: str) -> str:
+    """Short non-reversible id for a license key kept in sync_state."""
+    return hashlib.sha256(str(license_key).strip().encode("utf-8")).hexdigest()[:16]
+
 
 DATA_DIR = resolve_data_dir()
 METRICS_DB_PATH = os.environ.get("TOKENSAFE_DB_PATH") or os.path.join(DATA_DIR, "metrics.db")
@@ -291,30 +298,29 @@ class TelemetrySync:
 
             target_email = (email or "").strip().lower()
             license_state = "active" if active_key else "anonymous"
-            if active_key and not active_key.startswith("ts_live_"):
+            blocked_hash = str(cls.get_state().get("license_blocked_hash") or "")
+            if (active_key and not active_key.startswith("ts_live_")
+                    and blocked_hash and blocked_hash == _license_key_hash(active_key)):
+                # The server already rejected this exact key (revoked, deleted or
+                # expired). Keep the data flowing anonymously instead of retrying
+                # a dead credential forever.
+                active_key = "expired"
+                license_state = "invalid"
+                target_email = ""
+            elif active_key and not active_key.startswith("ts_live_"):
                 is_valid, payload, _ = LicenseManager.validate_license(active_key)
                 if not is_valid:
-                    # A key that exists but no longer verifies (expired, corrupted).
-                    # Do NOT launder it into the community bucket: that would
-                    # attribute the events to nobody and freeze the customer's row
-                    # with no explanation. Stop, keep the queue, and say why.
-                    fail_state = cls.get_state()
-                    fail_state["consecutive_failures"] = int(fail_state.get("consecutive_failures", 0) or 0) + 1
-                    fail_state["last_attempt_at"] = int(time.time())
-                    fail_state["license_state"] = "invalid"
-                    fail_state["last_error"] = "License expired or revoked — re-activate to resume sync"
-                    cls.save_state(fail_state)
-                    return {
-                        "success": False,
-                        "synced_events": 0,
-                        "license_state": "invalid",
-                        "error": "License expired or revoked — run 'tokensafe login' or 'tokensafe activate <KEY>' to resume telemetry sync.",
-                    }
-                if not target_email:
+                    # An expired/corrupted key cannot prove an identity, but the
+                    # usage is real. Sync it into the anonymous expired bucket
+                    # (never community: that skews published stats and team
+                    # attribution) so nothing piles up on the device.
+                    active_key = "expired"
+                    license_state = "invalid"
+                    target_email = ""
+                elif not target_email:
                     target_email = str(payload.get("email", "")).strip().lower()
 
-            # Community is the home of installs that never had a license; it is
-            # not a fallback for a key the server should reject.
+            # Community is the home of installs that never had a license.
             if not active_key:
                 active_key = "community"
                 license_state = "community"
@@ -489,7 +495,7 @@ class TelemetrySync:
                 if not rows and not synthetic_events:
                     if page_idx == 0:
                         last_q_sync = float(state.get("last_quota_sync_at", 0) or 0)
-                        if not (machine_fp and active_key == "community" and (time.time() - last_q_sync > 3600)):
+                        if not (machine_fp and active_key in ("community", "expired") and (time.time() - last_q_sync > 3600)):
                             return {
                                 "success": True,
                                 "synced_events": 0,
@@ -586,7 +592,7 @@ class TelemetrySync:
                     }
                     if machine_fp:
                         body_dict["machine_fp"] = machine_fp
-                    if machine_fp and active_key == "community":
+                    if machine_fp and active_key in ("community", "expired"):
                         body_dict["machine_id"] = machine_fp
                         body_dict["monthly_measured_saved"] = local_monthly_measured
                     body_bytes = json.dumps(body_dict).encode("utf-8")
@@ -644,6 +650,7 @@ class TelemetrySync:
                                     "consecutive_failures": 0,
                                     "license_state": license_state,
                                     "last_error": "",
+                                    "license_blocked_hash": blocked_hash if license_state != "active" else "",
                                     "total_synced_events": cumulative_synced,
                                     "lifetime_rollup_synced": rollup_synced,
                                     "last_synced_rollup_tokens": last_synced_rollup,
@@ -678,12 +685,20 @@ class TelemetrySync:
                             server_state = str(err_body.get("license_state") or "")
                         except Exception:
                             server_state = ""
-                        if server_state in ("revoked", "deleted", "expired"):
+                        if server_state in ("revoked", "deleted", "expired", "unknown"):
                             msg = (
                                 f"License {server_state} — run 'tokensafe login' or "
-                                "'tokensafe activate <KEY>' to resume telemetry sync."
+                                "'tokensafe activate <KEY>' to restore attribution; "
+                                "usage continues anonymously meanwhile."
                             )
-                            return _record_failure(msg, license_state_hint=server_state)
+                            failure = _record_failure(msg, license_state_hint=server_state)
+                            try:
+                                fail_state = cls.get_state()
+                                fail_state["license_blocked_hash"] = _license_key_hash(active_key)
+                                cls.save_state(fail_state)
+                            except Exception:
+                                pass
+                            return failure
                         return _record_failure(f"Cloud API error: {he.code} {he.reason}")
                     except Exception as ex:
                         return _record_failure(f"Network error during sync: {str(ex)}")
