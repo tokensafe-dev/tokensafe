@@ -205,8 +205,9 @@ def flush(cloud_url: Optional[str] = None, lic_key: Optional[str] = None) -> Dic
 def _flush_locked(cloud_url: Optional[str] = None, lic_key: Optional[str] = None) -> Dict[str, int]:
     stats = {"sent": 0, "acked": 0, "retried": 0, "dropped": 0}
     from tokensafe.team_cache import TeamCache
+    from tokensafe.team_cloud import TeamCloudPolicy
 
-    if not TeamCache._consent_allowed():
+    if not TeamCloudPolicy.effective_any():
         return stats
 
     if not lic_key:
@@ -223,6 +224,15 @@ def _flush_locked(cloud_url: Optional[str] = None, lic_key: Optional[str] = None
         entries = _due(BATCH_SIZE)
         if not entries:
             return stats
+        allowed_entries = [entry for entry in entries if TeamCloudPolicy.effective_for_type(entry[2].get("type"))]
+        allowed_ids = {entry[0] for entry in allowed_entries}
+        blocked_entries = [entry for entry in entries if entry[0] not in allowed_ids]
+        if blocked_entries:
+            _settle([], [], [(entry_id, attempts + 1) for entry_id, attempts, _ in blocked_entries])
+            stats["dropped"] += len(blocked_entries)
+        if not allowed_entries:
+            continue
+        entries = allowed_entries
         payloads = _signed_payloads(entries, cloud_url, lic_key)
         req = urllib.request.Request(
             "%s/api/team/cache/batch" % cloud_url.rstrip("/"),
@@ -238,11 +248,14 @@ def _flush_locked(cloud_url: Optional[str] = None, lic_key: Optional[str] = None
             with urllib.request.urlopen(req, timeout=3.0, context=shared_ssl_context()) as resp:
                 data = json.loads(resp.read(1_048_576).decode("utf-8"))
         except urllib.error.HTTPError as exc:
-            if exc.code in (400, 413):
-                # The server rejected this batch outright (shrunken limit or a
-                # malformed row): drop it rather than poison every later flush.
+            if exc.code in (400, 403, 413):
+                # 400/413: the server rejected this batch outright. 403: the
+                # owner disabled Team Cloud or this feature; drop the batch
+                # instead of retrying a permission error forever.
                 _settle([], [], [(entry_id, attempts) for entry_id, attempts, _ in entries])
                 stats["dropped"] += len(entries)
+                if exc.code == 403:
+                    TeamCloudPolicy.get(force=True)
                 continue
             TeamCache._trip_cooldown(cloud_url, "put")
             _settle([], [(entry_id, attempts + 1) for entry_id, attempts, _ in entries], [])
@@ -277,7 +290,9 @@ def _flush_locked(cloud_url: Optional[str] = None, lic_key: Optional[str] = None
                 continue
             # A conflict is final: a newer signed entry already won, so
             # retrying the stale payload can never succeed.
-            if by_error.get(index, "").startswith("conflict"):
+            if by_error.get(index, "").startswith("conflict") or by_error.get(index, "") in (
+                "team_cloud_disabled", "team_cloud_feature_disabled",
+            ):
                 drop.append((entry_id, attempts + 1))
                 stats["dropped"] += 1
             elif attempts + 1 >= MAX_ATTEMPTS:

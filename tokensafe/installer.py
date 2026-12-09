@@ -2069,6 +2069,18 @@ WantedBy=default.target
             return
 
     @classmethod
+    def print_team_cloud_notice(cls) -> None:
+        """One-line owner notice after install; never a prompt."""
+        try:
+            from tokensafe.team_cloud import TeamCloudPolicy
+            notice = TeamCloudPolicy.notice_text()
+            if notice:
+                print(f"  {CYAN}ℹ{RESET} {notice}")
+                print(f"    {DIM}Opt out: tokensafe team-cloud opt-out{RESET}")
+        except Exception:
+            pass
+
+    @classmethod
     def install_mcp_config(cls, agent_key: str) -> Tuple[bool, str]:
         """Injects TokenSafe MCP config into target agent."""
         info = AGENTS_REGISTRY.get(agent_key)

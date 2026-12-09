@@ -566,7 +566,11 @@ function renderTeam() {
       `).join("");
   }
   const storedTotal = byType.reduce((sum, row) => sum + (Number(row.bytes) || 0), 0);
-  noteEl.textContent = `${fmtInt(byType.length)} types · ${fmtBytes(storedTotal)} stored · ${team.traffic_window_days || 7}-day client traffic · ${fmtInt(byType.reduce((sum, row) => sum + (Number(row.entries) || 0), 0))} entries`;
+  const cloud = team.cloud || {};
+  const cloudPrefix = cloud.supported && cloud.configured
+    ? `Team Cloud ${cloud.enabled ? (cloud.opt_out ? "device opted out" : "on") : "off by owner"} · `
+    : "";
+  noteEl.textContent = `${cloudPrefix}${fmtInt(byType.length)} types · ${fmtBytes(storedTotal)} stored · ${team.traffic_window_days || 7}-day client traffic · ${fmtInt(byType.reduce((sum, row) => sum + (Number(row.entries) || 0), 0))} entries`;
 }
 
 function renderSteps(stats) {

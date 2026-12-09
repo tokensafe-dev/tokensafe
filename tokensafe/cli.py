@@ -804,6 +804,7 @@ def main(argv: Optional[List[str]] = None):
             print(f"\n\033[32m✔ No terminal: configured {configured} detected agent(s).\033[0m\n")
         else:
             AgentInstaller.run_interactive()
+        AgentInstaller.print_team_cloud_notice()
         if "--open-panel" in args:
             # The install already printed what changed; the panel is where the
             # numbers land, so open it instead of asking the user to type another
@@ -2218,6 +2219,35 @@ def main(argv: Optional[List[str]] = None):
                     res = CompetitorAuditor.cleanup(c["id"])
                     print(f"  \033[32m✔ Cleaned {c['name']}: {', '.join(res.get('removed', []))}\033[0m")
 
+    elif command in ("team-cloud", "teamcloud"):
+        from tokensafe.team_cloud import TeamCloudPolicy
+        sub = args[1].lower() if len(args) > 1 else "status"
+        if sub == "opt-out":
+            TeamCloudPolicy.set_opt_out(True)
+            print("\033[32m✔ Team Cloud opted out on this device\033[0m")
+        elif sub in ("opt-in", "enable", "on"):
+            TeamCloudPolicy.set_opt_out(False)
+            print("\033[32m✔ Team Cloud opted in on this device\033[0m")
+        elif sub == "refresh":
+            TeamCloudPolicy.get(force=True)
+            sub = "status"
+        if sub == "status":
+            status = TeamCloudPolicy.status()
+            if not status.get("supported"):
+                print("\n  Team Cloud: no active Team license.\n")
+            else:
+                owner_state = "not configured" if not status.get("configured") else ("ON" if status.get("enabled") else "OFF")
+                device_state = "managed" if status.get("enforcement") == "managed" else ("opted out" if status.get("opt_out") else "active")
+                effective = status.get("effective") or {}
+                print(f"\n  Team Cloud: owner={owner_state} | device={device_state} | enforcement={status.get('enforcement')}")
+                print(f"    Team Cache: {'ON' if effective.get('team_cache') else 'OFF'}")
+                print(f"    Team Memory: {'ON' if effective.get('team_memory') else 'OFF'}")
+                print(f"    Team ID: {status.get('team_id') or '(not reported)'}")
+                print("    Opt out: tokensafe team-cloud opt-out\n")
+        else:
+            print("Usage: tokensafe team-cloud [status | opt-out | opt-in | refresh]")
+            sys.exit(1)
+
     elif command in ("consent", "opt-in", "optin"):
         from tokensafe.consent import Consent, FEATURES
         sub = args[1].lower() if len(args) > 1 else "status"
@@ -2228,6 +2258,12 @@ def main(argv: Optional[List[str]] = None):
                 source = {"env": " [env override]", "file": " [file]"}.get(row["source"], "")
                 print(f"  {row['feature']:<16} {state}{source}")
                 print(f"    {row['description']}")
+            from tokensafe.team_cloud import TeamCloudPolicy
+            cloud = TeamCloudPolicy.status()
+            if cloud.get("supported"):
+                owner_state = "not configured" if not cloud.get("configured") else ("ON" if cloud.get("enabled") else "OFF")
+                device_state = "opted out" if cloud.get("opt_out") else "active"
+                print(f"\n  Team Cloud (owner-managed): {owner_state} | device: {device_state}")
             print("\n  Grant with: tokensafe consent grant team-cache")
             print("  Revoke with: tokensafe consent revoke team-cache\n")
         elif sub in ("grant", "allow", "on", "enable", "revoke", "deny", "off", "disable"):
@@ -2238,9 +2274,15 @@ def main(argv: Optional[List[str]] = None):
             try:
                 if sub in ("grant", "allow", "on", "enable"):
                     Consent.grant(feature)
+                    if feature.replace("-", "_") == "team_cache":
+                        from tokensafe.team_cloud import TeamCloudPolicy
+                        TeamCloudPolicy.set_opt_out(False)
                     print(f"\033[32m✔ Consent granted: {feature}\033[0m (takes effect on the next prompt)")
                 else:
                     Consent.revoke(feature)
+                    if feature.replace("-", "_") == "team_cache":
+                        from tokensafe.team_cloud import TeamCloudPolicy
+                        TeamCloudPolicy.set_opt_out(True)
                     if feature.replace("-", "_") == "team_cache":
                         try:
                             from tokensafe.team_cache import TeamCache
@@ -2548,6 +2590,14 @@ def main(argv: Optional[List[str]] = None):
             else:
                 print("  \033[32m✔ Community Edition license activated (500,000 free tokens/month).\033[0m")
             print(f"  \033[36m✔ Web dashboard unlocked at:\033[0m https://tokensafe.dev/dashboard\n")
+            try:
+                from tokensafe.team_cloud import TeamCloudPolicy
+                notice = TeamCloudPolicy.notice_text()
+                if notice:
+                    print(f"  \033[36mℹ\033[0m {notice}")
+                    print("    Opt out: tokensafe team-cloud opt-out\n")
+            except Exception:
+                pass
 
             # Sync local token metrics
             try:
@@ -2607,6 +2657,13 @@ def main(argv: Optional[List[str]] = None):
                     unlink_error = str(exc)
 
         # 2. Remove local license files
+        try:
+            from tokensafe.team_cloud import TeamCloudPolicy
+            from tokensafe import team_outbox
+            TeamCloudPolicy.clear()
+            team_outbox.drop_all()
+        except Exception:
+            pass
         for p in LicenseManager._candidate_license_files():
             try:
                 if os.path.exists(p):
