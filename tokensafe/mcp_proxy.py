@@ -34,6 +34,7 @@ TAIL_LINES = 10
 DEFAULT_PROFILE_TOOLS = frozenset({
     "smart_read_file", "scoped_search", "apply_edits", "repo_map",
     "session_context", "oumv", "review_gatekeeper", "run_helper",
+    "edit_file", "delete_range", "move_range", "rename_symbol",
 })
 LEAN_PROFILE_TOOLS = frozenset({
     "smart_read_file", "scoped_search", "apply_edits", "repo_map", "oumv",

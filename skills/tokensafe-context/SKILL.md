@@ -24,7 +24,10 @@ coding agents. This skill is the working reference for its tools.
 | Third-party types | `smart_read_file(package_name, symbol)` for `.d.ts` |
 | Route → handler | `smart_read_file(endpoint='POST /api/orders')` |
 | Architecture / API surface / tree | `repo_map(view='graph'\|'api'\|'tree'\|'importers', project_path)` |
+| Edit one file, flat form | `edit_file(path, hunks, verify=...)` |
 | Edit one or many files | `apply_edits(edits=[...], verify=...)` |
+| Delete / move whole lines | `delete_range(path, start, end)` / `move_range(path, from, to, dest)` — no source text in the call |
+| Rename an identifier in one file | `rename_symbol(path, old, new)` — word boundaries, no source text |
 | Context, memory, anti-stuck | `session_context(action=...)` |
 | Live or static runtime | `oumv(action=...)` — full protocol in the `oumv-protocol` skill |
 | Rare utilities | `run_helper(action='sanitize'\|'guard'\|'diff'\|'deps'\|'web'\|'expand'\|'image'\|'compress'\|'dict'\|'bundle-probe'\|'compute'\|'review')` |
@@ -36,9 +39,11 @@ coding agents. This skill is the working reference for its tools.
    A 0-match or `partial` search means the root is wrong or too wide — fix the root, don't retry blindly.
 2. **Never re-read** an unchanged file or symbol in the same session. Reuse the earlier
    skeleton or `// [TokenSafe: Pointer Hit ...]`; `force_full=true` only after a compaction.
-3. **Never reprint** a whole file to change a few lines. `apply_edits` takes hunks from the
+3. **Never reprint** a whole file to change a few lines. `apply_edits`/`edit_file` take hunks from the
    slice header (`// --- Lx-Ly`), and a hunk may omit `target` and replace exactly those lines.
-   A repeated `target` is rejected with its occurrence lines — retry scoped to them.
+   A repeated `target` is rejected with its occurrence lines — retry scoped to them. For
+   delete/move/rename use `delete_range`/`move_range`/`rename_symbol`: they carry no source text,
+   so a JSON escaping slip cannot break the call.
 4. **`verify` is not optional by accident**: it defaults to the project-declared test command
    and returns the verdict in the same call, so do not run the suite again. Use
    `verify='off'` only for a suite you know is slow; `strict_verify=true` restores files on failure.

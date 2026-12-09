@@ -21,6 +21,10 @@ DEFAULT_TOOL_NAMES: Sequence[str] = (
     "oumv",
     "review_gatekeeper",
     "run_helper",
+    "edit_file",
+    "delete_range",
+    "move_range",
+    "rename_symbol",
 )
 
 # Tool output above this is truncated before it re-enters the model context.
@@ -33,6 +37,10 @@ _TOOL_KINDS = {
     "scoped_search": "search",
     "repo_map": "search",
     "apply_edits": "edit",
+    "edit_file": "edit",
+    "delete_range": "edit",
+    "move_range": "edit",
+    "rename_symbol": "edit",
     "run_helper": "other",
     "session_context": "other",
     "oumv": "other",

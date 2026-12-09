@@ -24,7 +24,7 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "read_file|view_file|run_command|write_file|edit_file|replace_file_content|multi_replace_file_content|find_by_name|grep_search|list_dir|mcp_[A-Za-z0-9_]*tokensafe[A-Za-z0-9_]*|session_context|scoped_search|smart_read_file|apply_edits|repo_map|run_helper|oumv|review_gatekeeper",
+        "matcher": "read_file|view_file|run_command|write_file|edit_file|replace_file_content|multi_replace_file_content|find_by_name|grep_search|list_dir|mcp_[A-Za-z0-9_]*tokensafe[A-Za-z0-9_]*|session_context|scoped_search|smart_read_file|apply_edits|edit_file|delete_range|move_range|rename_symbol|repo_map|run_helper|oumv|review_gatekeeper",
         "hooks": [
           {
             "type": "command",

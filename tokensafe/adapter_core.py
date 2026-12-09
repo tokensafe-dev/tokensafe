@@ -1092,6 +1092,10 @@ def canonical_tool_name(name: str) -> str:
     if t.lower() in (
         "apply_edits", "tokensafe:apply_edits", "mcp__tokensafe__apply_edits",
         "apply_patch", "applypatch",
+        "tokensafe:edit_file", "mcp__tokensafe__edit_file",
+        "delete_range", "tokensafe:delete_range", "mcp__tokensafe__delete_range",
+        "move_range", "tokensafe:move_range", "mcp__tokensafe__move_range",
+        "rename_symbol", "tokensafe:rename_symbol", "mcp__tokensafe__rename_symbol",
     ):
         return "batch_edit"
     if t.lower() in ("multi_replace_file_content", "multi_file_edit"):

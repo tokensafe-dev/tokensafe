@@ -1155,6 +1155,57 @@ FULL_TOOLS = [   {   'annotations': {'readOnlyHint': True},
                            'required': ['edits'],
                            'type': 'object'},
         'name': 'apply_edits'},
+ {'name': 'edit_file',
+  'annotations': {'readOnlyHint': False, 'destructiveHint': False},
+  'description': 'Single-file editor: the flat apply_edits form (path + hunks). Dense code as ONE '
+                 'hunk per call; on a JSON parse failure retry a line range with no target.',
+  'inputSchema': {'type': 'object',
+                  'properties': {'path': {'type': 'string'},
+                                 'hunks': {'type': 'array', 'items': {'type': 'object'}},
+                                 'root': {'type': 'string'},
+                                 'cwd': {'type': 'string'},
+                                 'verify': {'type': ['string', 'boolean']},
+                                 'dry_run': {'type': 'boolean'},
+                                 'strict_verify': {'type': 'boolean'},
+                                 'verify_timeout_sec': {'type': 'integer'}},
+                  'required': ['path', 'hunks']}},
+ {'name': 'delete_range',
+  'annotations': {'readOnlyHint': False, 'destructiveHint': True},
+  'description': 'Delete whole lines start..end (1-based, inclusive) without sending source text.',
+  'inputSchema': {'type': 'object',
+                  'properties': {'path': {'type': 'string'},
+                                 'start': {'type': 'integer'},
+                                 'end': {'type': 'integer'},
+                                 'root': {'type': 'string'},
+                                 'cwd': {'type': 'string'},
+                                 'verify': {'type': ['string', 'boolean']},
+                                 'dry_run': {'type': 'boolean'}},
+                  'required': ['path', 'start', 'end']}},
+ {'name': 'move_range',
+  'annotations': {'readOnlyHint': False, 'destructiveHint': True},
+  'description': 'Move whole lines from..to to sit before line dest in the same file.',
+  'inputSchema': {'type': 'object',
+                  'properties': {'path': {'type': 'string'},
+                                 'from': {'type': 'integer'},
+                                 'to': {'type': 'integer'},
+                                 'dest': {'type': 'integer'},
+                                 'root': {'type': 'string'},
+                                 'cwd': {'type': 'string'},
+                                 'verify': {'type': ['string', 'boolean']},
+                                 'dry_run': {'type': 'boolean'}},
+                  'required': ['path', 'from', 'to', 'dest']}},
+ {'name': 'rename_symbol',
+  'annotations': {'readOnlyHint': False, 'destructiveHint': False},
+  'description': 'Rename an identifier in ONE file by word boundaries; no source text in the payload.',
+  'inputSchema': {'type': 'object',
+                  'properties': {'path': {'type': 'string'},
+                                 'old': {'type': 'string'},
+                                 'new': {'type': 'string'},
+                                 'root': {'type': 'string'},
+                                 'cwd': {'type': 'string'},
+                                 'verify': {'type': ['string', 'boolean']},
+                                 'dry_run': {'type': 'boolean'}},
+                  'required': ['path', 'old', 'new']}},
     {   'annotations': {'readOnlyHint': True},
         'description': 'Concurrent multi-query search engine: executes up to 20 text, regex, glob, fuzzy, or '
                        'read-only git queries in ONE call (<70ms local) without paying per-command remote check latency.',
@@ -1398,6 +1449,66 @@ TOOLS = [{'name': 'smart_read_file',
                       }]}]},
                   ],
                   'required': ['edits']}},
+ {'name': 'edit_file',
+  'annotations': {'readOnlyHint': False, 'destructiveHint': False},
+  'description': 'Single-file editor: the flat apply_edits form (path + hunks). Send dense code '
+                 '(quotes/tabs/backslashes) as ONE hunk per call; if the host reports "could not be '
+                 'parsed as JSON", retry with start_line/end_line + replacement and no target. verify '
+                 'defaults to the project test command.',
+  'inputSchema': {'type': 'object',
+                  'properties': {'path': {'type': 'string'},
+                                 'hunks': {'type': 'array', 'items': {'type': 'object'}},
+                                 'root': {'type': 'string'},
+                                 'cwd': {'type': 'string'},
+                                 'verify': {'type': ['string', 'boolean']},
+                                 'dry_run': {'type': 'boolean'},
+                                 'strict_verify': {'type': 'boolean'},
+                                 'verify_timeout_sec': {'type': 'integer'}},
+                  'required': ['path', 'hunks']}},
+ {'name': 'delete_range',
+  'annotations': {'readOnlyHint': False, 'destructiveHint': True},
+  'description': 'Delete whole lines start..end (1-based, inclusive) without sending source text. '
+                 'end clamps to EOF; refuses to delete every line of the file. verify defaults to '
+                 'the project test command.',
+  'inputSchema': {'type': 'object',
+                  'properties': {'path': {'type': 'string'},
+                                 'start': {'type': 'integer'},
+                                 'end': {'type': 'integer'},
+                                 'root': {'type': 'string'},
+                                 'cwd': {'type': 'string'},
+                                 'verify': {'type': ['string', 'boolean']},
+                                 'dry_run': {'type': 'boolean'}},
+                  'required': ['path', 'start', 'end']}},
+ {'name': 'move_range',
+  'annotations': {'readOnlyHint': False, 'destructiveHint': True},
+  'description': 'Move whole lines from..to (1-based, inclusive) to sit before line dest in the '
+                 'same file, without sending source text. dest is a line in the ORIGINAL file; '
+                 'dest = line_count + 1 appends at EOF; dest inside the block is rejected. verify '
+                 'defaults to the project test command.',
+  'inputSchema': {'type': 'object',
+                  'properties': {'path': {'type': 'string'},
+                                 'from': {'type': 'integer'},
+                                 'to': {'type': 'integer'},
+                                 'dest': {'type': 'integer'},
+                                 'root': {'type': 'string'},
+                                 'cwd': {'type': 'string'},
+                                 'verify': {'type': ['string', 'boolean']},
+                                 'dry_run': {'type': 'boolean'}},
+                  'required': ['path', 'from', 'to', 'dest']}},
+ {'name': 'rename_symbol',
+  'annotations': {'readOnlyHint': False, 'destructiveHint': False},
+  'description': 'Rename an identifier in ONE file by boundaries (?<![\\w$])old(?![\\w$]), with no '
+                 'source text in the payload. Textual, not AST: it also rewrites strings/comments; '
+                 'verify defaults to the project test command.',
+  'inputSchema': {'type': 'object',
+                  'properties': {'path': {'type': 'string'},
+                                 'old': {'type': 'string'},
+                                 'new': {'type': 'string'},
+                                 'root': {'type': 'string'},
+                                 'cwd': {'type': 'string'},
+                                 'verify': {'type': ['string', 'boolean']},
+                                 'dry_run': {'type': 'boolean'}},
+                  'required': ['path', 'old', 'new']}},
  {'name': 'repo_map',
   'annotations': {'readOnlyHint': True},
   'description': "Structure without crawling: view='graph' (God Nodes), 'api' (exports) or 'tree' "
@@ -1621,6 +1732,14 @@ def _tighten_apply_edits_schema() -> None:
             "ambiguous. A target that misses gets a diff and the exact lines to retry on. "
             "The tool auto-scopes when the last read window contains exactly one occurrence."
         )
+        _density_rule = (
+            " Dense code (quotes/tabs/backslashes): send ONE hunk per call. Prefer "
+            "delete_range/move_range/rename_symbol for structural changes — they carry no "
+            "source text. If the host reports 'could not be parsed as JSON', retry with "
+            "start_line/end_line + replacement and no target."
+        )
+        if "Dense code" not in str(tool.get("description") or ""):
+            tool["description"] = str(tool.get("description") or "") + _density_rule
         hunks["items"]["properties"]["target"]["description"] = (
             "Exact text to replace. Omit it and give both start_line and end_line to "
             "replace exactly those lines"
@@ -1643,6 +1762,18 @@ def _tighten_apply_edits_schema() -> None:
                 "and a fix; set true only after force_full/expand recovered the text."
             ),
         }
+
+
+    for tool in FULL_TOOLS:
+        if tool.get("name") != "apply_edits":
+            continue
+        rule = (
+            " Dense code (quotes/tabs/backslashes): send ONE hunk per call; on a JSON "
+            "parse failure retry a line range with no target. Prefer delete_range/"
+            "move_range/rename_symbol — they carry no source text."
+        )
+        if "Dense code" not in str(tool.get("description") or ""):
+            tool["description"] = str(tool.get("description") or "") + rule
 
 
 _tighten_apply_edits_schema()
@@ -3860,6 +3991,48 @@ def _render_diff_read(
         f"(+{added}/-{removed}, {hunks} hunk{'s' if hunks != 1 else ''})\n"
     )
     return header + "\n".join(diff_lines), stats
+
+
+def _structural_edit_target(tool_name: str, args: dict):
+    """Resolve one file for the structural editors (same root rules as apply_edits)."""
+    raw_path = str(args.get("path") or "").strip()
+    if not raw_path:
+        return None, None, None, _input_error(
+            tool_name, "missing required 'path'",
+            fix="pass the file path, e.g. src/app.py",
+            example={"path": "src/app.py", "root": _workspace_root() or "/abs/repo"},
+        )
+    raw_cwd = args.get("root") or args.get("cwd")
+    active_ws = _workspace_root()
+    if raw_cwd and not os.path.isabs(str(raw_cwd)) and active_ws and os.path.isdir(os.path.join(active_ws, str(raw_cwd))):
+        raw_cwd = os.path.abspath(os.path.join(active_ws, str(raw_cwd)))
+    rebased, abs_base, abs_err = rebase_edits([{"path": raw_path}], cwd=raw_cwd)
+    if abs_err:
+        return None, None, None, _input_error(
+            tool_name, abs_err,
+            fix="pass `root`/`cwd` pointing to one repository root with a repo-relative path",
+            example={"root": active_ws or "/abs/repo", "path": "src/app.py"},
+        )
+    rel_path = str(rebased[0].get("path") or raw_path)
+    if abs_base:
+        cwd = abs_base
+    elif raw_cwd:
+        cwd = os.path.abspath(str(raw_cwd))
+    else:
+        cwd, err = _resolve_project_root(args)
+        if err or not cwd:
+            return None, None, None, _input_error(
+                tool_name, err or "unspecified project workspace cwd",
+                fix="pass `root` or `cwd` pointing to the repository root directory",
+                example={"root": "/abs/path/to/repo", "path": "src/app.py"},
+            )
+    if is_plugin_or_system_dir(cwd):
+        return None, None, None, _input_error(
+            tool_name, f"refusing to run {tool_name} in system root or plugin dir '{cwd}'",
+            fix="pass `root`/`cwd` pointing to your project repository",
+        )
+    abs_path = rel_path if os.path.isabs(rel_path) else os.path.join(cwd, rel_path)
+    return cwd, rel_path, abs_path, None
 
 
 def _dispatch_tool_call(name: str, args: dict) -> dict:
@@ -6321,6 +6494,75 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
             return {"content": [{"type": "text", "text": json.dumps(res, indent=2, ensure_ascii=False)}]}
         except Exception as e:
             return _fallback_error("oumv_cancel", f"failed to cancel OUMV request: {e}")
+
+    elif name in ("edit_file", "delete_range", "move_range", "rename_symbol"):
+        # Structural editors: no source text crosses the JSON boundary. The server
+        # reads the file, plans plain range hunks, and delegates to apply_edits so
+        # verify, the syntax gate, backups, rollback and the report are reused.
+        from tokensafe.batch_editor import plan_delete_range, plan_move_range, plan_rename_symbol
+
+        if name == "edit_file":
+            file_path = str(args.get("path") or "").strip()
+            hunks_in = args.get("hunks")
+            if not file_path:
+                return _input_error(
+                    "edit_file", "missing required 'path'",
+                    fix="pass the file path, e.g. src/app.py",
+                    example={"path": "src/app.py", "hunks": [{"start_line": 10, "end_line": 12, "replacement": ["new line"]}]},
+                )
+            if not isinstance(hunks_in, list) or not hunks_in:
+                return _input_error(
+                    "edit_file", "missing required 'hunks' list",
+                    fix="pass a non-empty list of {target, replacement} or {start_line, end_line, replacement}",
+                    example={"path": "src/app.py", "hunks": [{"target": "old", "replacement": "new"}]},
+                )
+            synthetic = {k: v for k, v in args.items() if k != "hunks"}
+            synthetic["edits"] = [{"path": file_path, "hunks": hunks_in}]
+            synthetic["allow_unread_range"] = True
+            return _dispatch_tool_call("apply_edits", synthetic)
+
+        cwd, rel_path, abs_path, err_resp = _structural_edit_target(name, args)
+        if err_resp:
+            return err_resp
+        try:
+            with open(abs_path, "rb") as fh:
+                source_text = fh.read().decode("utf-8")
+        except FileNotFoundError:
+            return _input_error(
+                name, f"file not found: {rel_path}",
+                fix="check the path relative to root",
+                example={"root": cwd, "path": rel_path},
+            )
+        except UnicodeDecodeError:
+            return _input_error(
+                name, "file is not valid UTF-8",
+                fix="convert it explicitly before editing; the editor never rewrites non-UTF-8 bytes",
+            )
+        except Exception as exc:
+            return _input_error(name, f"failed to read file: {exc}", fix="check the path and permissions")
+
+        if name == "delete_range":
+            hunks, plan_err = plan_delete_range(source_text, args.get("start"), args.get("end"))
+        elif name == "move_range":
+            hunks, plan_err = plan_move_range(source_text, args.get("from"), args.get("to"), args.get("dest"))
+        else:
+            hunks, plan_err = plan_rename_symbol(source_text, args.get("old"), args.get("new"))
+        if plan_err:
+            return _input_error(
+                name, plan_err,
+                fix="check the line numbers/identifier, or use apply_edits for a free-form edit",
+                example={"root": cwd, "path": rel_path},
+            )
+
+        synthetic = {
+            "edits": [{"path": rel_path, "hunks": hunks}],
+            "root": cwd,
+            "allow_unread_range": True,
+        }
+        for key in ("verify", "verify_timeout_sec", "strict_verify", "dry_run"):
+            if key in args:
+                synthetic[key] = args[key]
+        return _dispatch_tool_call("apply_edits", synthetic)
 
     elif name == "apply_edits":
         try:
