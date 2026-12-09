@@ -27,6 +27,13 @@ class _TempHome(unittest.TestCase):
         os.makedirs(os.environ["TOKENSAFE_DATA_DIR"], exist_ok=True)
         os.environ.pop("TOKENSAFE_TEAM_CACHE", None)
         os.environ.pop("TOKENSAFE_TEAM_CLOUD", None)
+        # Reset class-level transport state: a cooldown or miss cache warmed by
+        # an earlier module in the same worker turns the read into None.
+        TeamCache._cooldown_until = 0.0
+        TeamCache._cooldowns.clear()
+        TeamCache._miss_cache.clear()
+        self.addCleanup(TeamCache._cooldowns.clear)
+        self.addCleanup(TeamCache._miss_cache.clear)
         self._policy_patch = patch.object(
             TeamCloudPolicy, "get", return_value={"supported": False}
         )

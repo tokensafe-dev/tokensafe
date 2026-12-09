@@ -21,6 +21,14 @@ class TeamCacheBatchTest(unittest.TestCase):
         # test skip the batch path, so this suite is order-dependent.
         self._orig_consent = os.environ.get("TOKENSAFE_TEAM_CACHE")
         os.environ["TOKENSAFE_TEAM_CACHE"] = "1"
+        # Class-level cooldowns/misses survive across modules in one worker: an
+        # earlier failure would make the cloud-answers test skip the batch path
+        # (calls == 0) in the parallel and shuffled runs.
+        TeamCache._cooldown_until = 0.0
+        TeamCache._cooldowns.clear()
+        TeamCache._miss_cache.clear()
+        self.addCleanup(TeamCache._cooldowns.clear)
+        self.addCleanup(TeamCache._miss_cache.clear)
         # Serial discovery shares one process; a leaked owner policy from
         # another module must not turn this legacy-consent suite off.
         self._policy_patch = mock.patch.object(
