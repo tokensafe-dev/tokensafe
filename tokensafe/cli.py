@@ -1468,10 +1468,12 @@ def main(argv: Optional[List[str]] = None):
         if "--help" in args or "-h" in args:
             print(
                 "\n  tokensafe dev [path] [--port N] [--host H] [--open]\n"
-                "                 [--framework react|vue|solid|angular]\n"
+                "                 [--framework react|vue|solid|angular] [--detach|--status|--stop|--log]\n"
                 "\n  Starts the app's own Vite dev server with the tokensafe-ui OUMV bridge and\n"
                 "  leaves the repository untouched. Needs a Vite frontend: React, Vue, Solid,\n"
                 "  or Angular through @analogjs/vite-plugin-angular. Run it in the app directory.\n"
+                "\n  --detach starts it in the background and waits for the OUMV handshake;"
+                "\n  --status/--stop/--log manage that background server."
             )
             return
         target_dir = os.getcwd()
@@ -1479,6 +1481,8 @@ def main(argv: Optional[List[str]] = None):
         host_val: Optional[str] = None
         framework_val: Optional[str] = None
         open_browser = False
+        detach = False
+        lifecycle: Optional[str] = None
         unknown_flags: List[str] = []
         i = 1
         while i < len(args):
@@ -1508,6 +1512,10 @@ def main(argv: Optional[List[str]] = None):
                     host_val = "true"
             elif a == "--open":
                 open_browser = True
+            elif a == "--detach":
+                detach = True
+            elif a in ("--status", "--stop", "--log"):
+                lifecycle = a[2:]
             elif a.startswith("--framework="):
                 framework_val = a.split("=", 1)[1].strip().lower()
             elif a == "--framework":
@@ -1523,6 +1531,18 @@ def main(argv: Optional[List[str]] = None):
             i += 1
         if unknown_flags:
             print(f"⚠ Ignoring unsupported 'tokensafe dev' flag(s): {' '.join(unknown_flags)}")
+        if lifecycle:
+            from tokensafe import dev_supervisor
+            result = (dev_supervisor.stop(target_dir) if lifecycle == "stop"
+                      else dev_supervisor.log(target_dir) if lifecycle == "log"
+                      else dev_supervisor.status(target_dir))
+            if lifecycle == "log":
+                print(result.get("text") or "(no dev log yet)")
+            else:
+                state = "LIVE" if result.get("live") else ("RUNNING" if result.get("running") else "STOPPED")
+                extra = f" url={result.get('url')}" if result.get("url") else ""
+                print(f"{state}{extra} pid={result.get('pid') or 0} log={result.get('log')}")
+            return
         supported_frameworks = ("react", "vue", "solid", "angular")
         if framework_val is not None and framework_val not in supported_frameworks:
             print(
@@ -1569,6 +1589,37 @@ def main(argv: Optional[List[str]] = None):
             if os.path.isdir(nested_dir):
                 print(f"⚡ Using the {frontend.get('framework')} Vite frontend at {frontend_root}")
                 target_dir = nested_dir
+        if detach:
+            from tokensafe import dev_supervisor
+            extra: List[str] = []
+            if port_val:
+                extra += ["--port", str(port_val)]
+            if host_val:
+                extra += ["--host", host_val]
+            if open_browser:
+                extra.append("--open")
+            if framework_val:
+                extra += ["--framework", framework_val]
+            dev_supervisor.start(dev_root_arg, extra_args=extra, interpreter=sys.executable)
+            result = dev_supervisor.wait_live(dev_root_arg, timeout=20.0)
+            if result.get("live"):
+                print(f"✔ LIVE frontend={result.get('url') or result.get('live_ports')}")
+            elif result.get("running"):
+                print(f"⚠ Running, OUMV handshake not seen yet; log: {result.get('log')}")
+            else:
+                print(f"✗ Dev server exited; log: {result.get('log')}")
+                sys.exit(1)
+            try:
+                from tokensafe.metrics import MetricsTracker as _MetricsTracker
+                _MetricsTracker().record_event(
+                    session_id="tokensafe-dev", event_type="DEV_RUNTIME",
+                    original_tokens=0, optimized_tokens=0, measurement="estimated",
+                    details={"workspace": dev_root_arg, "live": bool(result.get("live")),
+                             "frontend": result.get("url") or "", "pid": result.get("pid")},
+                )
+            except Exception:
+                pass
+            return
         cmd, source = resolve_zero_footprint_vite_command(
             target_dir, port=port_val, host=host_val, open_browser=open_browser
         )

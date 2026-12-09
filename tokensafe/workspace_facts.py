@@ -13,6 +13,7 @@ from typing import Dict, Iterable, List, Optional, Sequence
 
 _CATALOG_DIRS = ("messages", "locales", "i18n", "translations")
 _OUMV_READY = re.compile(r"OUMV (?:SUPPORTED|ready)")
+_OUMV_LIVE = re.compile(r"runtime:\s*LIVE", re.IGNORECASE)
 
 
 def _roots(cwd: str, extra_roots: Optional[Iterable[str]]) -> List[str]:
@@ -35,17 +36,19 @@ def directive_facts(
 ) -> Dict[str, bool]:
     """Flags for `adapter_core.build_directives(**facts)`."""
     roots = _roots(cwd, extra_roots)
+    live = bool(_OUMV_LIVE.search(routing or ""))
     # A container of repos is multi-root in everything but the root count: its
     # brief routes per child, so every conditional bullet stays applicable.
     if len(roots) > 1 or "folder of" in (routing or "") or "other workspace roots" in (routing or ""):
-        return {"oumv": True, "multi_root": True, "catalogs": True}
+        return {"oumv": True, "multi_root": True, "catalogs": True, "live": live}
     catalogs = any(
         os.path.isdir(os.path.join(root, name))
         for root in roots
         for name in _CATALOG_DIRS
     )
     return {
-        "oumv": bool(_OUMV_READY.search(routing or "")),
+        "oumv": bool(_OUMV_READY.search(routing or "")) or live,
         "multi_root": False,
         "catalogs": catalogs,
+        "live": live,
     }

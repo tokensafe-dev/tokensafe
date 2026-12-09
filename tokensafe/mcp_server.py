@@ -3473,7 +3473,7 @@ def handle_tool_call(name: str, args: dict) -> dict:
     _HOST_BINDING_REASON.set(_bound_reason)
     try:
         result = _dispatch_tool_call(name, args)
-        if name == "smart_read_file" and isinstance(result, dict) and not result.get("isError"):
+        if name == "smart_read_file" and isinstance(result, dict) and not result.get("isError") and not result.get("_oumv_delegated"):
             content_parts = result.get("content") or []
             text_out = "".join(p.get("text", "") for p in content_parts if isinstance(p, dict))
             path = args.get("path") or args.get("file_path") or args.get("file") or ""
@@ -3618,6 +3618,92 @@ _OUMV_ACTIONS = {
     "build": "oumv_build",
     "cancel": "oumv_cancel",
 }
+def _oumv_primary_mode() -> str:
+    return (os.environ.get("TOKENSAFE_OUMV_PRIMARY", "").strip().lower() or "auto")
+
+
+def _oumv_workspace_from_args(args: Dict[str, Any]) -> str:
+    return str(args.get("root") or args.get("cwd") or "") or (_workspace_root() or "")
+
+
+def _oumv_live(workspace: str) -> bool:
+    try:
+        from tokensafe.oumv_gateway import OUMVGateway
+        return bool(OUMVGateway.get_live_ports(workspace))
+    except Exception:
+        return False
+
+
+def _oumv_supported_path(workspace: str, abs_path: str) -> bool:
+    try:
+        from tokensafe.retrofit import is_path_in_supported_oumv_scope
+        return bool(is_path_in_supported_oumv_scope(workspace, abs_path, use_cache=True))
+    except Exception:
+        return False
+
+
+def _oumv_graph_warm(workspace: str) -> bool:
+    try:
+        from tokensafe.graph_engine import GraphEngine
+        return bool(GraphEngine.is_warm(workspace))
+    except Exception:
+        return False
+
+
+def _oumv_warm_async(workspace: str) -> None:
+    try:
+        from tokensafe.graph_engine import GraphEngine
+        GraphEngine.warm_async(workspace)
+    except Exception:
+        pass
+
+
+def _oumv_brief_text(workspace: str, rel_path: str, symbol: str) -> str:
+    """Compact OUMV brief, or "" when it cannot replace the read."""
+    try:
+        from tokensafe.oumv_brief import build_brief
+        brief = build_brief(workspace, rel_path, symbol=symbol or None)
+        if not isinstance(brief, dict) or brief.get("error") or brief.get("targetResolved") is False:
+            return ""
+        text = json.dumps(brief, ensure_ascii=False)
+        if len(text.encode("utf-8")) > 16_000:
+            return ""
+        # Never hand the model an absolute checkout path from a delegated brief.
+        text = text.replace(os.path.realpath(workspace), ".")
+        return text
+    except Exception:
+        return ""
+
+
+def _oumv_observe_text(endpoint: str, workspace: str) -> str:
+    try:
+        from tokensafe.oumv_gateway import OUMVGateway
+        payload = OUMVGateway.observe(level="L3", target=endpoint, workspace_dir=workspace)
+        if not isinstance(payload, dict) or payload.get("error") or payload.get("runtimeError"):
+            return ""
+        if (payload.get("evidence") or {}).get("provenance") != "runtime":
+            return ""
+        text = json.dumps(payload, ensure_ascii=False)
+        return text if len(text.encode("utf-8")) <= 200_000 else ""
+    except Exception:
+        return ""
+
+
+def _oumv_record_delegated(tracker: Any, action: str, target: str,
+                           original: int, optimized: int, fallback: bool = False) -> None:
+    try:
+        tracker.record_event(
+            session_id=_mcp_session_id(),
+            event_type="OUMV_DELEGATED",
+            original_tokens=max(0, int(original or 0)),
+            optimized_tokens=max(0, int(optimized or 0)),
+            measurement="measured",
+            details={"action": action, "target": target[:160], "live": True, "fallback": bool(fallback)},
+        )
+    except Exception:
+        pass
+
+
 _HELPER_ACTIONS = {
     "sanitize": "sanitize_command",
     "guard": "guard_inspect",
@@ -4039,6 +4125,14 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
         if not endpoint_target:
             endpoint_target = str(symbol or "").strip()
         endpoint = route_index.parse_endpoint(endpoint_target) if endpoint_target else None
+        if endpoint and _oumv_primary_mode() != "off":
+            oumv_ws = _oumv_workspace_from_args(args)
+            if _oumv_live(oumv_ws):
+                observed = _oumv_observe_text(endpoint_target, oumv_ws)
+                if observed:
+                    _oumv_record_delegated(tracker, "observe", endpoint_target, 0, 0)
+                    return {"content": [{"type": "text", "text":
+                        f"// [TS: oumv observe L3 endpoint]\n{observed}"}], "_oumv_delegated": True}
         if endpoint:
             rendered = _render_endpoint_slice(endpoint, path, tracker, fallback_on_miss=bool(path))
             if rendered is not None:
@@ -4426,6 +4520,35 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
             is_loop, repeats, msg = LoopDetector.check_loop(_mcp_session_id(), "smart_read_file", args)
             if is_loop:
                 return {"isError": True, "content": [{"type": "text", "text": f"⚠️ {msg}"}]}
+
+        # OUMV-first on a supported stack with a live bridge: a compact brief
+        # replaces a whole-file/symbol read. Ranged, delta, quota and special
+        # reducers returned above; a cold graph is left to TokenSafe.
+        if (_oumv_primary_mode() != "off" and not force_full
+                and start_line is None and end_line is None
+                and inc_deps and eff_dep_mode == "signature"
+                and abs_path and os.path.isfile(abs_path)
+                and os.path.getsize(abs_path) <= 512 * 1024):
+            oumv_ws = _oumv_workspace_from_args(args)
+            if _oumv_live(oumv_ws) and _oumv_supported_path(oumv_ws, abs_path):
+                if not _oumv_graph_warm(oumv_ws):
+                    _oumv_warm_async(oumv_ws)
+                else:
+                    try:
+                        rel_path = os.path.relpath(os.path.realpath(abs_path), os.path.realpath(oumv_ws))
+                    except Exception:
+                        rel_path = os.path.basename(abs_path)
+                    brief_text = _oumv_brief_text(oumv_ws, rel_path, sym_clean)
+                    if brief_text:
+                        try:
+                            with open(abs_path, "r", encoding="utf-8", errors="replace") as _raw_handle:
+                                raw_tokens = count_tokens(_raw_handle.read())
+                        except Exception:
+                            raw_tokens = max(1, os.path.getsize(abs_path) // 4)
+                        brief_tokens = count_tokens(brief_text)
+                        _oumv_record_delegated(tracker, "brief", rel_path, raw_tokens, brief_tokens)
+                        return {"content": [{"type": "text", "text":
+                            f"// [TS: oumv brief {rel_path}]\n{brief_text}"}], "_oumv_delegated": True}
 
         # Explicit line range (handles single-bound start_line or end_line as well as both)
         if start_line is not None or end_line is not None:

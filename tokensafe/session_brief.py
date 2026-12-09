@@ -624,7 +624,10 @@ def build_workspace_brief(
                 if item.get("url") or item.get("status") in ("OK", "LIVE"):
                     live.append(f"{profile}={item.get('url') or item.get('name', 'live')}")
             if live:
-                entries.append((7, "- live runtimes: " + ", ".join(live) + " — inspect/verify via OUMV first"))
+                entries.append((2, "- runtime: LIVE " + ", ".join(live)
+                                + " — use oumv observe/understand/verify first; smart_read_file delegates on supported files"))
+            elif status.get("status") in ("STATIC_READY", "STATIC_ONLY"):
+                entries.append((2, "- runtime: STATIC — run `tokensafe dev --detach` to start the OUMV bridge for live observe/verify"))
         except Exception:
             pass
 

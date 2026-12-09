@@ -938,7 +938,7 @@ class CommandSanitizer:
             return None
 
         flags_str = (" " + " ".join(passthrough)) if passthrough else ""
-        return f"tokensafe dev{flags_str}", 500, "Routed Vite+React dev server through zero-footprint `tokensafe dev` for live OUMV", None
+        return f"tokensafe dev --detach{flags_str}", 500, "Routed Vite+React dev server through zero-footprint detached `tokensafe dev --detach` for live OUMV", None
 
     _MIN_REWRITE_TOKENS = 120
 

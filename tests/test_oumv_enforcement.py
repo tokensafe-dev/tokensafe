@@ -117,11 +117,11 @@ class TestOumvEnforcementAndMonorepo(unittest.TestCase):
         web_dir, _ = self._create_react_plus_node_monorepo()
         with patch.object(CommandSanitizer, "_tokensafe_ui_available", return_value=True):
             rewritten, _, reason = CommandSanitizer.sanitize("bun run dev --port=5175", cwd=web_dir)
-            self.assertEqual(rewritten, "tokensafe dev --port=5175")
+            self.assertEqual(rewritten, "tokensafe dev --detach --port=5175")
             self.assertIn("zero-footprint", reason.lower())
 
             vite_direct, _, _ = CommandSanitizer.sanitize("vite --host", cwd=web_dir)
-            self.assertEqual(vite_direct, "tokensafe dev --host")
+            self.assertEqual(vite_direct, "tokensafe dev --detach --host")
 
             # Space-separated port is normalized instead of becoming a directory
             spaced, _, _ = CommandSanitizer.sanitize("vite --port 5175", cwd=web_dir)
