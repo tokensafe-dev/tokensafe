@@ -677,14 +677,28 @@ def handle_review_event(payload: Dict[str, Any], token: Optional[str] = None) ->
     submitted_at = _iso_ts(review.get("submitted_at")) or int(time.time())
     head_sha = str((pr.get("head") or {}).get("sha") or "")
     store = _store_for(repo_full)
-    decision = store.find_decision(number, head_sha) or store.find_decision(number)
+    # The latest decision is only used to *compare* revisions: an approval may
+    # never authorize a head the evaluator did not see (same guard as the
+    # hosted GitHub/GitLab handlers).
+    decision = store.find_decision(number)
+    binding = {
+        "decision_id": str(decision.get("decision_id") or ""),
+        "head_sha": str(decision.get("head_sha") or ""),
+        "diff_hash": str(decision.get("diff_hash") or ""),
+        "tier": str(decision.get("tier") or ""),
+    } if decision else {}
+    store.record_pr_event(number, "review", {
+        "state": state,
+        "login": login,
+        "bot": user_type == "Bot",
+        "review_head_sha": head_sha,
+        **binding,
+    })
     if not decision:
-        store.record_pr_event(number, "review", {"state": state, "login": login, "bot": user_type == "Bot"})
         return {"ignored": True, "reason": "no decision for PR"}
 
     from tokensafe.review_outcomes import apply_review_event
 
-    store.record_pr_event(number, "review", {"state": state, "login": login, "bot": user_type == "Bot"})
     outcome = store.get_outcome(str(decision.get("decision_id") or ""))
     if outcome:
         outcome = apply_review_event(
@@ -702,8 +716,18 @@ def handle_review_event(payload: Dict[str, Any], token: Optional[str] = None) ->
         "pr": number,
         "state": state,
         "approver": login,
+        **binding,
     }
-    if state.upper() != "APPROVED" or str(decision.get("action") or "") != "request_approval":
+    if state.upper() != "APPROVED":
+        return result
+    if not head_sha or str(decision.get("head_sha") or "") != head_sha:
+        result.update({
+            "approval_source": "stale_revision",
+            "auto_merge": False,
+            "review_head_sha": head_sha,
+        })
+        return result
+    if str(decision.get("action") or "") != "request_approval":
         return result
 
     from tokensafe.review_owners import all_owners, approver_allowed, is_bot, parse_codeowners

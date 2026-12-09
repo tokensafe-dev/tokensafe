@@ -77,7 +77,7 @@ class ReviewGoldenCorpus(unittest.TestCase):
         cls.corpus = _load()
 
     def test_corpus_version(self) -> None:
-        self.assertEqual(self.corpus.get("version"), 1)
+        self.assertEqual(self.corpus.get("version"), 2)
 
     def test_actions_match_contract(self) -> None:
         for case in self.corpus["actions"]:
