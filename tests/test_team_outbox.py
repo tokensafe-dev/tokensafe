@@ -31,7 +31,7 @@ class _OutboxBase(unittest.TestCase):
     def setUp(self):
         self.home = tempfile.mkdtemp(prefix="ts_outbox_")
         self.addCleanup(shutil.rmtree, self.home, ignore_errors=True)
-        env = mock.patch.dict(os.environ, {"TOKENSAFE_HOME": self.home}, clear=False)
+        env = mock.patch.dict(os.environ, {"TOKENSAFE_HOME": self.home, "TOKENSAFE_TEAM_CACHE": "1"}, clear=False)
         env.start()
         self.addCleanup(env.stop)
         team_signing._registered.clear()

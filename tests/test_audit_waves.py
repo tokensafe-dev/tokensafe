@@ -348,7 +348,8 @@ class TestWave3IntelligenceMetricsAndCli(unittest.TestCase):
 
         TeamCache._clear_cooldown("https://api.tokensafe.dev", "get")
         TeamCache._clear_cooldown("https://api.tokensafe.dev", "put")
-        with patch.object(TeamCache, "_is_team_tier", return_value=(True, "TS2.key")), \
+        with patch.dict(os.environ, {"TOKENSAFE_TEAM_CACHE": "1"}), \
+             patch.object(TeamCache, "_is_team_tier", return_value=(True, "TS2.key")), \
              patch("urllib.request.urlopen") as mock_url:
             mock_resp = MagicMock()
             mock_resp.status = 200
@@ -364,7 +365,8 @@ class TestWave3IntelligenceMetricsAndCli(unittest.TestCase):
         # queued entry rather than on the immediate network call.
         fake_stripe = "sk_live_" + "1234567890abcdef12345678"
         queued = []
-        with patch.object(TeamCache, "_is_team_tier", return_value=(True, "TS2.key")), \
+        with patch.dict(os.environ, {"TOKENSAFE_TEAM_CACHE": "1"}), \
+             patch.object(TeamCache, "_is_team_tier", return_value=(True, "TS2.key")), \
              patch("tokensafe.team_policy.TeamPolicy.is_sync_allowed", return_value=True), \
              patch("tokensafe.team_outbox.enqueue",
                    side_effect=lambda payload: queued.append(payload) or True):

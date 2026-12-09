@@ -2190,6 +2190,14 @@ def main(argv: Optional[List[str]] = None):
                     print(f"\033[32m✔ Consent granted: {feature}\033[0m (takes effect on the next prompt)")
                 else:
                     Consent.revoke(feature)
+                    if feature.replace("-", "_") == "team_cache":
+                        try:
+                            from tokensafe.team_cache import TeamCache
+                            from tokensafe import team_outbox
+                            TeamCache.clear_local_state()
+                            team_outbox.drop_all()
+                        except Exception:
+                            pass
                     print(f"\033[32m✔ Consent revoked: {feature}\033[0m")
             except ValueError as exc:
                 print(f"\033[31mError: {exc}\033[0m")

@@ -176,6 +176,22 @@ def _signed_payloads(entries: List[Tuple[int, int, Dict[str, Any]]], cloud_url: 
     return payloads
 
 
+def drop_all() -> int:
+    """Drops every queued entry; used when team-cache consent is revoked."""
+    conn = _connect()
+    if conn is None:
+        return 0
+    try:
+        with conn:
+            count = conn.execute("SELECT COUNT(*) FROM outbox;").fetchone()[0]
+            conn.execute("DELETE FROM outbox;")
+        return int(count or 0)
+    except Exception:
+        return 0
+    finally:
+        conn.close()
+
+
 def flush(cloud_url: Optional[str] = None, lic_key: Optional[str] = None) -> Dict[str, int]:
     """Sends due entries in batches. Returns {sent, acked, retried, dropped}.
 
@@ -189,6 +205,9 @@ def flush(cloud_url: Optional[str] = None, lic_key: Optional[str] = None) -> Dic
 def _flush_locked(cloud_url: Optional[str] = None, lic_key: Optional[str] = None) -> Dict[str, int]:
     stats = {"sent": 0, "acked": 0, "retried": 0, "dropped": 0}
     from tokensafe.team_cache import TeamCache
+
+    if not TeamCache._consent_allowed():
+        return stats
 
     if not lic_key:
         is_team, resolved = TeamCache._is_team_tier()
