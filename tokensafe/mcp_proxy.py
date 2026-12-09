@@ -145,8 +145,11 @@ def compact_mcp_response(
                 new_result["tools"] = kept
                 modified = True
 
+    # Our own server already enforces the 8.6KB wire budget and keeps the
+    # requested symbol; folding its response again dropped the declaration
+    # the caller paid for (2026-12-08 paidz: TelegramStarsDto, 52KB → marker).
     content = result.get("content")
-    if isinstance(content, list):
+    if isinstance(content, list) and not toolsafe_server:
         new_content = []
         content_changed = False
         for block in content:

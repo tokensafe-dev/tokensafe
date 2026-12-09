@@ -115,7 +115,7 @@ class TestDeclaredEntryPoints(_Workspace):
         with mock.patch("tokensafe.project_commands._python_interpreter", return_value="python3"), \
              mock.patch("tokensafe.project_commands._python_module_available", return_value=False):
             resolved = resolve(self.ws, "test")
-        self.assertEqual(resolved.argv, ["python3", "-m", "unittest", "discover", "tests"])
+        self.assertEqual(resolved.argv, ["python3", "-m", "unittest", "discover", "-q", "-s", "tests", "-t", "."])
         self.assertEqual(resolved.source, "project")
         self.assertIn("unittest", resolved.note)
 
@@ -141,7 +141,7 @@ class TestDeclaredEntryPoints(_Workspace):
         with mock.patch("tokensafe.project_commands._python_interpreter", return_value="python3"), \
              mock.patch("tokensafe.project_commands._python_module_available", return_value=True):
             resolved = resolve(self.ws, "test")
-        self.assertEqual(resolved.argv, ["python3", "-m", "unittest", "discover", "tests"])
+        self.assertEqual(resolved.argv, ["python3", "-m", "unittest", "discover", "-q", "-s", "tests", "-t", "."])
 
     def test_composer_script(self):
         self._json("composer.json", {"scripts": {"test": "phpunit"}})

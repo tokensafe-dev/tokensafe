@@ -378,8 +378,11 @@ class TestOUMVGateway(unittest.TestCase):
 
             res = OUMVGateway.mutate(path=file_path, replacement="export const A = () => <span/>", expected_version=OUMVGateway._hash_version(full_path))
             self.assertTrue(res["success"])
-            # Honest reporting: TSX has no checker, must not imply validation
-            self.assertEqual(res["syntaxCheck"]["status"], "skipped")
+            # TSX is checked by tree-sitter when its grammar is installed;
+            # otherwise the guard must report skipped honestly.
+            from tokensafe.treesitter_backend import TreeSitterBackend
+            expected = "passed" if TreeSitterBackend.supports_ext(".tsx") else "skipped"
+            self.assertEqual(res["syntaxCheck"]["status"], expected)
 
     def _make_fullstack_fixture(self):
         backend_dir = os.path.join(self.test_dir, "backend")

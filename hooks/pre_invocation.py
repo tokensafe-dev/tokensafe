@@ -76,6 +76,28 @@ def _turn_end_is_final(last_end: dict) -> bool:
     return bool(reason) and reason not in ("NO_TOOL_CALL", "MAX_TOKEN_BUDGET_EXCEEDED")
 
 
+def _history_fold_min_pct() -> float:
+    """Minimum measured context use before a history digest is injected.
+
+    The digest is ADDED to the context; at low utilization it is pure cost
+    (the 2026-12-08 paidz session injected 25 digests at 16%). 0 disables
+    the gate."""
+    raw = os.environ.get("TOKENSAFE_HISTORY_FOLD_MIN_PCT", "").strip()
+    if not raw:
+        try:
+            from tokensafe.paths import resolve_data_dir
+            with open(os.path.join(resolve_data_dir(), "config.json"), "r", encoding="utf-8") as f:
+                cfg = json.load(f)
+            if isinstance(cfg, dict):
+                raw = str(cfg.get("history_fold_min_pct") or "").strip()
+        except Exception:
+            raw = ""
+    try:
+        return max(0.0, float(raw)) if raw else 50.0
+    except (TypeError, ValueError):
+        return 50.0
+
+
 def _should_record_turn_start(recent_events: dict, prompt_hash: str, invocation_num: int) -> bool:
     """True only when this PreInvocation opens a new user turn.
 
@@ -275,11 +297,34 @@ def _handle(payload: dict) -> dict:
 
     # 3. Multi-turn History Compaction (Paused when community quota is exceeded)
     #    Only inject into context on first fold or >= 1500 token delta so
-    #    intermediate turns do not churn prefix tokens unnecessarily.
+    #    intermediate turns do not churn prefix tokens unnecessarily. The
+    #    digest is additive: skip it while the measured context is small.
     folded_text = None
     fresh_fold = False
     orig_hist_tokens = 0
-    if not is_quota_exceeded and invocation_num >= 3 and transcript_path:
+    fold_allowed = True
+    _fold_min_pct = _history_fold_min_pct()
+    if _fold_min_pct > 0 and transcript_path:
+        try:
+            from tokensafe.agent import context as _ctx_kernel
+            _prior_mass = _ctx_kernel.measure_transcript(transcript_path)
+            _pre_budget = _ctx_kernel.estimate_budget(
+                tracker,
+                conversation_id,
+                model=_model_name(payload) or "",
+                history_tokens=_prior_mass,
+                transcript_path=transcript_path,
+            )
+            _used_pct = _pre_budget.get("used_pct")
+            if (
+                _pre_budget.get("measurement") == "measured"
+                and _used_pct is not None
+                and float(_used_pct) < _fold_min_pct
+            ):
+                fold_allowed = False
+        except Exception:
+            fold_allowed = True
+    if not is_quota_exceeded and invocation_num >= 3 and transcript_path and fold_allowed:
         from tokensafe.agent import context as kernel
         folded_text, orig_hist_tokens, folded_tokens, stats = kernel.fold_history(
             transcript_path, invocation_num

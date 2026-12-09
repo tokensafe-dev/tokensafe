@@ -24,7 +24,40 @@ _EXT_STRATEGY = {
     ".js": "node-check",
     ".mjs": "node-check",
     ".cjs": "node-check",
+    # Tree-sitter covers the languages node/AST cannot: TypeScript/TSX are the
+    # ones that cost a real repair loop (2026-12-08 paidz: 23 TS/TSX errors).
+    ".ts": "treesitter",
+    ".tsx": "treesitter",
+    ".jsx": "treesitter",
+    ".go": "treesitter",
+    ".rs": "treesitter",
+    ".java": "treesitter",
+    ".cs": "treesitter",
+    ".php": "treesitter",
+    ".kt": "treesitter",
+    ".swift": "treesitter",
+    ".rb": "treesitter",
+    ".c": "treesitter",
+    ".h": "treesitter",
+    ".cpp": "treesitter",
+    ".cc": "treesitter",
+    ".cxx": "treesitter",
+    ".hpp": "treesitter",
 }
+
+
+def _first_error_line(node) -> int:
+    """1-based line of the first ERROR/missing node, 0 when none."""
+    try:
+        if node.type == "ERROR" or getattr(node, "is_missing", False):
+            return int(node.start_point[0]) + 1
+        for child in node.children:
+            line = _first_error_line(child)
+            if line:
+                return line
+    except Exception:
+        return 0
+    return 0
 
 
 def check_syntax(abs_path: str, content: str) -> Dict[str, str]:
@@ -84,6 +117,28 @@ def check_syntax(abs_path: str, content: str) -> Dict[str, str]:
                 os.unlink(tmp_path)
             except OSError:
                 pass
+
+    if strategy == "treesitter":
+        try:
+            from tokensafe.treesitter_backend import TreeSitterBackend
+            parser = TreeSitterBackend.get_parser(ext)
+        except Exception:
+            parser = None
+        if parser is None:
+            return {"status": "skipped", "tool": "tree-sitter",
+                    "error": f"tree-sitter grammar for {ext or 'unknown extension'} unavailable"}
+        try:
+            tree = parser.parse(content.encode("utf-8", "replace"))
+        except Exception as e:  # noqa: BLE001 - guard must never raise
+            return {"status": "skipped", "tool": "tree-sitter", "error": str(e)}
+        if not getattr(tree.root_node, "has_error", False):
+            return {"status": "passed", "tool": "tree-sitter"}
+        line = _first_error_line(tree.root_node)
+        return {
+            "status": "failed",
+            "tool": "tree-sitter",
+            "error": f"line {line}: syntax error" if line else "syntax error",
+        }
 
     return {
         "status": "skipped",

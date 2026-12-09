@@ -4,14 +4,15 @@
 
 ### Fixed — honest footer, turn binding, read coverage (5.10.12)
 
-- **`Session` now shows its measured/estimated split.** The bound turn summary
-  computes `session_measured_tokens` and `session_estimated_tokens`; the footer
-  reads `Session 314,842 (10,112 measured + 304,730 est.)` and `Lifetime …
-  measured tokens`. In the 2026-12-08 Antigravity replay 96.8% of the old
-  `Session` number was estimated while `basis: measured` sat next to it.
+- **The footer shows measured and estimated, on one line.** It reads
+  `⚡ TokenSafe: +6,731 measured +107,492 est | 43 steps | Session 114,223
+  (6% measured) | Lifetime 16.35M measured`. A measured=0 turn no longer
+  prints a bare `+0`; the estimate is named next to it. In the 2026-12-08
+  Antigravity replay 96.8% of the old `Session` number was estimated while
+  `basis: measured` sat next to it.
 - **`basis` follows the money, not the event count.** A zero-value measured
   `TOOL_CALL` used to force `+0 tokens` while real estimated savings were
-  hidden; a scoped-search-only turn now renders `+~5,000 tokens`.
+  hidden; a scoped-search-only turn now renders `+0 measured +5,000 est`.
 - **`FOOTER_MISSING` is a final-Stop audit.** It no longer fires on every
   `PreInvocation` (102 duplicate rows in one replay), dedups per turn id, and
   uses the transcript's final assistant text: a served-but-not-printed footer
@@ -48,6 +49,14 @@
   keeps measured/estimated sums per conversation; `Session` no longer shrinks
   when old events are pruned.
 
+- **`steps` counts every host tool.** A zero-value `HOST_TOOL_CALL` is
+  recorded by the PostToolUse hook for non-MCP tools and added to
+  `MCP_TOOL_USED`; a deploy turn with 16 native calls no longer reports
+  "2 steps".
+- **History digests are gated by measured context.** No `HISTORY_FOLD` digest
+  below `history_fold_min_pct` (default 50%); the paidz replay injected 25
+  digests at 16% context.
+
 ### Changed
 
 - **SessionStart stops repeating the rules the host already has.** When the
@@ -79,6 +88,20 @@
   reference (~14.5 KB → ~6 KB), not a second copy of the protocol; the MCP
   reference lists all 8 tools (including `review_gatekeeper`) and the current
   action sets, and the CLI reference matches the installed commands.
+
+### Fixed — tool safety (5.11.0)
+
+- **Syntax gate before write.** `apply_edits` parses TS/TSX/JSX/Go/Rust/Java/
+  C#/PHP with tree-sitter (Python/JS as before) before any byte is written;
+  a broken replacement is rejected with its line even when `verify='off'`;
+  the report prints `syntax: passed|failed|skipped`.
+- **Paged ranges are expandable.** The continuation marker carries the stash
+  hash of the requested range; the omitted tail can be restored with
+  `run_helper(action="expand", hash=…)` instead of re-reading the file.
+- **Zero-Spill does not fold TokenSafe's own response.** The proxy skips body
+  folding for the TokenSafe server (its 8.6KB cap already applies), and a
+  requested symbol that cannot fit is named with its exact line range instead
+  of being dropped by a head/tail fold. `MCP_FOLD` records the estimated drop.
 
 ## 5.10.11
 

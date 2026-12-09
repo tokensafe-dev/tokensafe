@@ -190,9 +190,12 @@ class TestVerifyAutoSelectsTests(unittest.TestCase):
         self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="ts_verify_"))
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         # Test selection is under test here, not whether this machine has pytest.
-        pytest_present = patch("tokensafe.batch_editor._python_module_available", return_value=True)
+        pytest_present = patch("tokensafe.project_commands._python_module_available", return_value=True)
         pytest_present.start()
         self.addCleanup(pytest_present.stop)
+        batch_pytest_present = patch("tokensafe.batch_editor._python_module_available", return_value=True)
+        batch_pytest_present.start()
+        self.addCleanup(batch_pytest_present.stop)
         _write(os.path.join(self.tmp, "pyproject.toml"), "[project]\nname = 'demo'\n")
         _write(os.path.join(self.tmp, "pkg", "__init__.py"), "")
         _write(os.path.join(self.tmp, "pkg", "calc.py"), "def add(a, b):\n    return a + b\n")
