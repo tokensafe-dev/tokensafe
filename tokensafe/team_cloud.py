@@ -139,15 +139,12 @@ class TeamCloudPolicy:
                     }
                 data = json.loads(resp.read(_MAX_POLICY_BYTES).decode("utf-8"))
         except urllib.error.HTTPError as exc:
-            if exc.code == 404:
-                return {"supported": False, "reason": "legacy-api"}
-            return {
-                "supported": True,
-                "configured": True,
-                "enabled": False,
-                "reason": f"HTTP {exc.code}",
-                "source": "api",
-            }
+            if exc.code in (401, 403, 404):
+                # 404 is an older API without the policy endpoint. 401/403
+                # mean the bearer did not resolve, not that the owner disabled
+                # sharing; keep the legacy local-consent path.
+                return {"supported": False, "reason": f"HTTP {exc.code}"}
+            return None
         except Exception as exc:
             return None
         if not isinstance(data, dict):

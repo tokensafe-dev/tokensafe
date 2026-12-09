@@ -136,6 +136,13 @@ class TeamCloudPolicyTest(_TempHome):
             TeamCloudPolicy.get()
         self.assertEqual(urlopen.call_count, 1)
 
+    def test_auth_error_falls_back_to_local_consent(self):
+        self._activate_team()
+        with patch("tokensafe.team_cloud.urllib.request.urlopen", side_effect=__import__("urllib.error", fromlist=["HTTPError"]).HTTPError(
+                 "https://api.tokensafe.dev/api/team/cloud", 403, "Forbidden", {}, None)), \
+             patch("tokensafe.consent.Consent.team_cache_enabled", return_value=True):
+            self.assertTrue(TeamCloudPolicy.effective("team_cache"))
+
     def test_network_failure_without_cache_is_fail_closed(self):
         self._activate_team()
         with patch("tokensafe.team_cloud.urllib.request.urlopen",
