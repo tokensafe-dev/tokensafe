@@ -25,6 +25,16 @@
   `usd_model: saved_tokens_x_input_rate_upper_bound` and the export repeats it
   in the `pricing` block.
 
+### Fixed — the discovery test stopped assuming macOS (5.12.0)
+
+- `test_claude_desktop_gemini_and_project_configs_are_discovered` wrote the
+  macOS Claude Desktop config path on every OS, so the Ubuntu release job failed
+  after PyPI had already published and the npm job never ran. The fixture now
+  writes the path the implementation reads for this OS and skips on Windows,
+  where `APPDATA` points outside the temp HOME. npm 5.12.0 was backfilled from
+  the fixed `main` with a `workflow_dispatch` run of `release.yml`; the tag was
+  not moved.
+
 ### Added — the schema tax names who charges it (5.12.0)
 
 - **The Live Burn Guard warning lists the spenders.** `request.body.tools` used
