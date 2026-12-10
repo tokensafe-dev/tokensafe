@@ -3800,6 +3800,19 @@ def _oumv_primary_mode() -> str:
     return (os.environ.get("TOKENSAFE_OUMV_PRIMARY", "").strip().lower() or "auto")
 
 
+def _oumv_read_mode() -> str:
+    """How a file/symbol read may be served from the OUMV graph.
+
+    `static` (default) delegates when the stack is supported and the graph is
+    warm, live bridge or not: the protocol promised OUMV-first reads and the
+    2026-12-10 session showed 46 plain reads against 1 explicit oumv call
+    because delegation required a live dev server. `live` restores the old
+    gate; `off` disables read delegation entirely.
+    """
+    value = (os.environ.get("TOKENSAFE_OUMV_READ", "").strip().lower() or "static")
+    return value if value in ("static", "live", "off") else "static"
+
+
 def _oumv_workspace_from_args(args: Dict[str, Any]) -> str:
     return str(args.get("root") or args.get("cwd") or "") or (_workspace_root() or "")
 
@@ -3868,7 +3881,8 @@ def _oumv_observe_text(endpoint: str, workspace: str) -> str:
 
 
 def _oumv_record_delegated(tracker: Any, action: str, target: str,
-                           original: int, optimized: int, fallback: bool = False) -> None:
+                           original: int, optimized: int, fallback: bool = False,
+                           provenance: str = "static") -> None:
     try:
         tracker.record_event(
             session_id=_mcp_session_id(),
@@ -3876,7 +3890,9 @@ def _oumv_record_delegated(tracker: Any, action: str, target: str,
             original_tokens=max(0, int(original or 0)),
             optimized_tokens=max(0, int(optimized or 0)),
             measurement="measured",
-            details={"action": action, "target": target[:160], "live": True, "fallback": bool(fallback)},
+            details={"action": action, "target": target[:160],
+                     "live": provenance == "live", "provenance": provenance,
+                     "fallback": bool(fallback)},
         )
     except Exception:
         pass
@@ -4750,7 +4766,13 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                 and abs_path and os.path.isfile(abs_path)
                 and os.path.getsize(abs_path) <= 512 * 1024):
             oumv_ws = _oumv_workspace_from_args(args)
-            if _oumv_live(oumv_ws) and _oumv_supported_path(oumv_ws, abs_path):
+            read_mode = _oumv_read_mode()
+            supported = _oumv_supported_path(oumv_ws, abs_path)
+            live_bridge = _oumv_live(oumv_ws) if supported else False
+            warm = _oumv_graph_warm(oumv_ws) if supported else False
+            may_delegate = supported and read_mode != "off" and (
+                (read_mode == "live" and live_bridge) or (read_mode == "static" and warm))
+            if may_delegate:
                 if not _oumv_graph_warm(oumv_ws):
                     _oumv_warm_async(oumv_ws)
                 else:
@@ -4766,7 +4788,9 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                         except Exception:
                             raw_tokens = max(1, os.path.getsize(abs_path) // 4)
                         brief_tokens = count_tokens(brief_text)
-                        _oumv_record_delegated(tracker, "brief", rel_path, raw_tokens, brief_tokens)
+                        _oumv_record_delegated(
+                            tracker, "brief", rel_path, raw_tokens, brief_tokens,
+                            provenance="live" if live_bridge else "static")
                         return {"content": [{"type": "text", "text":
                             f"// [TS: oumv brief {rel_path}]\n{brief_text}"}], "_oumv_delegated": True}
 
@@ -6739,6 +6763,20 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                         if isinstance(_value, str) and ("\n" in _value or "\r" in _value):
                             multiline_fields += 1
 
+            # Snapshot the declared symbols of the edited files while the graph
+            # still describes the file before the write: a symbol that vanishes
+            # and keeps no references is dead code, and the importer/caller counts
+            # alone cannot show that.
+            _pre_symbols: Dict[str, set] = {}
+            try:
+                _warm_pre = GraphEngine.get_cached(cwd) if cwd else None
+                if _warm_pre is not None:
+                    for _edit in edits:
+                        _rel = str(_edit.get("path") or "")
+                        if _rel:
+                            _pre_symbols[_rel] = _warm_pre.symbol_names(_rel)
+            except Exception:
+                _pre_symbols = {}
             res = execute_batch_edits(
                 edits=edits,
                 best_effort=best_effort,
@@ -6988,13 +7026,23 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                             total_importers += int(counts.get("importers") or 0)
                             total_callers += int(counts.get("callers") or 0)
                             examples.extend(summary.get("importers") or [])
-                        if total_importers or total_callers:
-                            parts = []
-                            if total_importers:
-                                parts.append(f"{total_importers} importer(s)")
-                            if total_callers:
-                                parts.append(f"{total_callers} static caller(s)")
+                        if warm is not None:
+                            # Printed even at 0/0: silence now means "no graph",
+                            # not "no impact".
+                            parts = [f"{total_importers} importer(s)",
+                                     f"{total_callers} static caller(s)"]
+                            dead: List[str] = []
+                            for item in applied_files[:5]:
+                                rel_file = str(item.get("path") or "")
+                                before_syms = _pre_symbols.get(rel_file)
+                                if rel_file and before_syms:
+                                    for name in warm.unreferenced_symbols(rel_file, before_syms)[:3]:
+                                        if name not in dead:
+                                            dead.append(name)
                             impact_line = f"  ↳ oumv impact (static): {', '.join(parts)}"
+                            if dead:
+                                impact_line += (f"; removed {', '.join(dead)}: 0 references "
+                                                f"left (dead code candidate)")
                             if examples:
                                 impact_line += f" — e.g. {', '.join(sorted(set(examples))[:3])}"
                             target_file = str(applied_files[0].get("path") or "").strip()
@@ -7014,6 +7062,7 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                                     "files": [str(i.get("path")) for i in applied_files[:5]],
                                     "importers": total_importers,
                                     "callers": total_callers,
+                                    "dead_symbols": dead,
                                     "oumv_backed": True,
                                     "oumv_supported": oumv_supported,
                                 },

@@ -271,6 +271,42 @@ class TestApply(CatalogRepoMixin, unittest.TestCase):
         parsed = catalog_mod.load_locale(self.messages, "ru")
         self.assertEqual(parsed.entries["landing.hero.title1"].value, "Новая строка")
 
+    def test_add_inserts_a_new_key_after_the_anchor_line(self):
+        result = catalog_mod.apply(
+            self.messages, "ru", {"landing.hero.eyebrow": "Новый бейдж"},
+            add=True, after="landing.hero.title1",
+        )
+        self.assertEqual(result["refused"], {})
+        catalog_mod.clear_cache()
+        parsed = catalog_mod.load_locale(self.messages, "ru")
+        self.assertEqual(parsed.entries["landing.hero.eyebrow"].value, "Новый бейдж")
+        self.assertEqual(parsed.entries["landing.hero.title1"].value,
+                         "You pay for lines nobody reads.")
+        body = self._read()
+        self.assertIn("title1: 'You pay for lines nobody reads.',", body)
+        self.assertIn("eyebrow: 'Новый бейдж'", body)
+
+    def test_add_prefers_the_last_leaf_under_a_prefix_anchor(self):
+        result = catalog_mod.apply(
+            self.messages, "ru", {"landing.hero.eyebrow": "Бейдж"},
+            add=True, after="landing.hero",
+        )
+        self.assertEqual(result["refused"], {})
+        self.assertEqual(result["changed"][0]["anchor"], "landing.hero.deck")
+
+    def test_add_without_an_anchor_names_the_flag(self):
+        result = catalog_mod.apply(
+            self.messages, "ru", {"landing.hero.eyebrow": "x"}, add=True,
+        )
+        self.assertIn("--add --after", result["refused"]["landing.hero.eyebrow"])
+
+    def test_add_refuses_a_nested_path(self):
+        result = catalog_mod.apply(
+            self.messages, "ru", {"landing.hero.deep.key": "x"},
+            add=True, after="landing.hero.title1",
+        )
+        self.assertIn("flat key", result["refused"]["landing.hero.deep.key"])
+
     def test_refuses_a_locale_that_escapes_the_messages_dir(self):
         for locale in ("../outside", "..", "ru/../../x", ".hidden"):
             with self.assertRaises(ValueError):

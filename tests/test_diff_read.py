@@ -107,6 +107,18 @@ class _FakeGraph:
         }
 
 
+class _VanishingGraph(_FakeGraph):
+    def __init__(self):
+        self.snapshots = 0
+
+    def symbol_names(self, rel_path):
+        self.snapshots += 1
+        return {"run"} if self.snapshots == 1 else set()
+
+    def unreferenced_symbols(self, rel_path, before):
+        return ["run"] if "run" in (before or set()) else []
+
+
 class TestBlastRadiusHint(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
@@ -144,6 +156,15 @@ class TestBlastRadiusHint(unittest.TestCase):
         self.assertIn("oumv impact (static): 1 importer(s), 1 static caller(s)", text)
         self.assertIn("oumv(action='understand'", text)
         self.assertNotIn("repo_map(view='importers'", text)
+
+    def test_a_removed_symbol_with_no_callers_is_named(self):
+        # The importer/caller count cannot see that the edited symbol itself
+        # is gone; the pre-edit snapshot can.
+        with mock.patch.object(GraphEngine, "get_cached", return_value=_VanishingGraph()), \
+             mock.patch.object(AgentFirewall, "was_delivered", return_value=False):
+            result = handle_tool_call("apply_edits", self._edit())
+        text = result["content"][0]["text"]
+        self.assertIn("removed run: 0 references left (dead code candidate)", text)
 
     def test_no_graph_means_no_impact_line(self):
         with mock.patch.object(GraphEngine, "get_cached", return_value=None):

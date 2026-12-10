@@ -143,6 +143,16 @@ class TestOumvBrief(unittest.TestCase):
         self.assertIn("src/components/LegacyUsage.tsx", text_files)
         self.assertGreaterEqual(res["callSites"]["total"], 3)
 
+    def test_brief_reports_whether_a_live_runtime_is_reachable(self):
+        # The brief is always static; this field says whether a live dev server
+        # could answer a runtime question, instead of leaving the caller guessing.
+        from tokensafe.oumv_brief import build_brief
+        res = build_brief(self.root, "src/components/VipPresaleSheet.tsx")
+        self.assertEqual(res["runtime"], "STATIC")
+        with patch("tokensafe.oumv_brief._runtime_live", return_value=True):
+            live = build_brief(self.root, "src/components/VipPresaleSheet.tsx")
+        self.assertEqual(live["runtime"], "LIVE")
+
     def test_compact_brief_stays_under_the_transport_cap(self):
         from tokensafe.oumv_brief import build_brief
         compact = build_brief(self.root, "src/components/VipPresaleSheet.tsx")

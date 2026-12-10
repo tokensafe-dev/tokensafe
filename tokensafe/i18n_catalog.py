@@ -505,12 +505,71 @@ def _splice(text: str, replacements: List[Tuple[int, int, str]]) -> str:
     return out
 
 
+def _line_indent(text: str, pos: int) -> str:
+    start = text.rfind("\n", 0, pos) + 1
+    line = text[start:pos]
+    return line[: len(line) - len(line.lstrip())]
+
+
+def _anchor_leaf(catalog: Dict[str, Any], anchor: str):
+    """The leaf to insert after: the exact key, or the last leaf under a prefix."""
+    entries = catalog.entries
+    if anchor in entries:
+        return anchor, entries[anchor]
+    prefix = anchor.rstrip(".") + "."
+    leaves = [(path, entry) for path, entry in entries.items() if path.startswith(prefix)]
+    if not leaves:
+        return None, None
+    leaves.sort(key=lambda item: item[1].value_start)
+    return leaves[-1]
+
+
+def _plan_insert(catalog: Dict[str, Any], path: str, value: str, after: str,
+                 per_file: Dict[str, List[Tuple[int, int, str]]],
+                 changed: List[Dict[str, Any]]) -> str:
+    """Queue a new leaf key after an anchor line; returns a refusal reason or ''."""
+    if not after:
+        return "path not found in locale (pass --add --after <key> to create it)"
+    leaf = path.rsplit(".", 1)[-1]
+    if not leaf or "." in leaf or "[" in leaf:
+        return "add writes one flat key; nested objects are edited by hand"
+    anchor_path, anchor = _anchor_leaf(catalog, after)
+    if anchor is None:
+        return f"anchor not found: {after}"
+    parent = path.rsplit(".", 1)[0] if "." in path else ""
+    anchor_parent = anchor_path.rsplit(".", 1)[0] if "." in anchor_path else ""
+    if parent != anchor_parent:
+        return "add writes one flat key next to the anchor; nested objects are edited by hand"
+    relpath = catalog.owners.get(anchor_path)
+    if not relpath:
+        return "file not resolved"
+    text = catalog.texts.get(relpath) or ""
+    line_end = text.find("\n", anchor.value_end)
+    if line_end == -1:
+        line_end = len(text)
+    tail = text[anchor.value_end:line_end]
+    eol = "\r\n" if text[line_end - 1:line_end] == "\r" else "\n"
+    indent = _line_indent(text, anchor.value_start)
+    literal, _quote = _quote_and_escape(value, anchor.quote)
+    key_text = leaf if re.fullmatch(r"[A-Za-z_$][A-Za-z0-9_$]*", leaf) else f'"{leaf}"'
+    comma = "" if "," in tail else ","
+    injected = f"{comma}{eol}{indent}{key_text}: {literal},"
+    per_file.setdefault(relpath, []).append((line_end, line_end, injected))
+    changed.append({
+        "path": path, "file": relpath, "before": "(absent)", "after": value,
+        "action": "add", "anchor": anchor_path,
+    })
+    return ""
+
+
 def apply(
     messages_dir: str,
     locale: str,
     patch: Dict[str, str],
     base_locale: str = "en",
     dry_run: bool = False,
+    add: bool = False,
+    after: str = "",
 ) -> Dict[str, Any]:
     """Writes `{path: new_value}` into the locale, byte-preserving elsewhere."""
     catalog = load_locale(messages_dir, locale)
@@ -525,7 +584,19 @@ def apply(
             continue
         entry = catalog.entries.get(path)
         if entry is None:
-            refused[path] = "path not found in locale"
+            if add:
+                base_absent = base.entries.get(path)
+                if base_absent is not None and placeholders(base_absent.value) != placeholders(new_value):
+                    refused[path] = (
+                        f"placeholder mismatch: base={placeholders(base_absent.value)} "
+                        f"new={placeholders(new_value)}"
+                    )
+                    continue
+                refusal = _plan_insert(catalog, path, new_value, after, per_file, changed)
+                if refusal:
+                    refused[path] = refusal
+                continue
+            refused[path] = "path not found in locale (pass --add --after <key> to create it)"
             continue
         base_entry = base.entries.get(path)
         if base_entry is not None and placeholders(base_entry.value) != placeholders(new_value):
@@ -561,6 +632,19 @@ def apply(
             c["path"] for c in changed
             if c["file"] == relpath and after_map.get(c["path"]) != c["after"]
         ]
+        if not broken and any(
+            c.get("action") == "add" and c["file"] == relpath for c in changed
+        ):
+            # An insertion must not disturb a single existing value.
+            old_values = {
+                p: e.value for p, e in catalog.entries.items()
+                if catalog.owners.get(p) == relpath
+            }
+            regressed = sorted(p for p, v in old_values.items() if after_map.get(p) != v)
+            if regressed:
+                for path in regressed:
+                    refused[path] = f"refused: existing key would change: {path}"
+                broken = [c["path"] for c in changed if c["file"] == relpath]
         if broken:
             for path in broken:
                 refused[path] = "refused: value did not round-trip"
@@ -706,6 +790,8 @@ def run_command(messages_dir: str, command: str, flags: Dict[str, str]) -> Tuple
         if not isinstance(patch, dict) or not patch:
             raise ValueError("apply requires a JSON object of {path: value} via --patch")
         payload = apply(messages_dir, locale, patch, base,
-                        dry_run=str(flags.get("dry_run", "")).lower() in ("1", "true", "yes"))
+                        dry_run=str(flags.get("dry_run", "")).lower() in ("1", "true", "yes"),
+                        add=str(flags.get("add", "")).lower() in ("1", "true", "yes"),
+                        after=str(flags.get("after", "") or ""))
         return render_apply(payload), payload
     raise ValueError(f"unknown dict command: {command}")
