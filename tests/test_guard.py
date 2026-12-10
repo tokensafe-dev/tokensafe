@@ -319,6 +319,29 @@ class TestTokenSafeGuard(unittest.TestCase):
                 os.chdir(previous)
         self.assertFalse(res.blocked, "one existing file is not a directory crawl")
 
+    def test_build_output_and_temp_trees_are_not_source_searches(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "dist", "assets"), exist_ok=True)
+            for command in (
+                "rg foo dist/",
+                "grep -c gsap dist/assets/index.js",
+                "find /tmp -name '*.js'",
+                "rg foo /private/tmp/live-bundle.js",
+            ):
+                res = TokenSafeGuard.inspect_command(command, cwd=tmp)
+                self.assertFalse(res.blocked, command)
+
+    def test_source_search_is_still_blocked_and_names_the_query(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "src", "views"), exist_ok=True)
+            res = TokenSafeGuard.inspect_command("rg ArrowRight src/views", cwd=tmp)
+        self.assertTrue(res.blocked)
+        self.assertIn("scoped_search(query='ArrowRight'", res.reason)
+
     def test_raw_code_search_blocked(self):
         # 1. A code path that is not a single existing file stays blocked
         res = TokenSafeGuard.inspect_command('cd paidz-frontend && grep -n -C 15 "<LuckyWheelTab" src/views/StatsView.tsx')

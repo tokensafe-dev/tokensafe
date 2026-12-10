@@ -1762,6 +1762,22 @@ def _tighten_apply_edits_schema() -> None:
                 "and a fix; set true only after force_full/expand recovered the text."
             ),
         }
+        hunks["items"]["properties"]["allow_unread_range"] = {
+            "type": "boolean",
+            "description": (
+                "Same as the top-level flag, for one hunk. The error text names the "
+                "hunk that needs it."
+            ),
+        }
+        hunks["items"]["properties"]["replacement_file"] = {
+            "type": "string",
+            "description": (
+                "Path (absolute, or relative to cwd) to a UTF-8 file whose content is "
+                "used as `replacement`. Use it for code with quotes and backslashes: "
+                "the payload then carries no source text and cannot fail JSON parsing. "
+                "Cap 256 KB; write the file with Write first."
+            ),
+        }
 
 
     for tool in FULL_TOOLS:
@@ -1774,6 +1790,18 @@ def _tighten_apply_edits_schema() -> None:
         )
         if "Dense code" not in str(tool.get("description") or ""):
             tool["description"] = str(tool.get("description") or "") + rule
+        full_hunks = tool["inputSchema"]["properties"]["edits"]["items"]["properties"]["hunks"]
+        full_hunks["items"]["properties"]["replacement_file"] = {
+            "type": "string",
+            "description": (
+                "UTF-8 file whose content is used as `replacement` (cap 256 KB): "
+                "no source text in the payload, no JSON escaping."
+            ),
+        }
+        tool["inputSchema"]["properties"].setdefault("allow_unread_range", {
+            "type": "boolean",
+            "description": "Target-less hunks only: allow unreceived line ranges.",
+        })
 
 
 _tighten_apply_edits_schema()
@@ -3630,6 +3658,16 @@ def handle_tool_call(name: str, args: dict) -> dict:
             # path from the session root recorded worktree B's content under
             # worktree A's file and later served it there as a pointer hit.
             abs_path = _resolve_read_cache_path(path, args.get("root") or args.get("cwd")) if path else ""
+            if abs_path:
+                # Our own read is the newest "seen" state for this file. The
+                # PostToolUse snapshot only arrives on hosts that deliver MCP
+                # calls to the hook, so without this the next native Edit asked
+                # "changed on disk" after a read that had just happened.
+                try:
+                    from tokensafe.file_state import FileState
+                    FileState.record_seen(abs_path)
+                except Exception:
+                    pass
             if text_out and abs_path and not is_ranged and not is_quota_truncated:
                 active_ws = _workspace_root()
                 cur_hash = AgentFirewall._file_content_hash(abs_path)

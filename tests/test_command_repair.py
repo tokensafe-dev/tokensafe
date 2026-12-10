@@ -118,6 +118,7 @@ class CommandRepairHookIntegrationTest(unittest.TestCase):
         self.env.start()
         self.addCleanup(self.env.stop)
 
+    @patch.dict(os.environ, {"TOKENSAFE_COMMAND_REPAIR_AUTO": "0"})
     def test_zcode_pre_tool_use_denies_classes_1_to_3_and_allows_class_4(self):
         with patch("tokensafe.command_sanitizer.shutil.which", return_value=None), \
                 patch("tokensafe.command_sanitizer.sys.platform", "darwin"):
@@ -148,6 +149,19 @@ class CommandRepairHookIntegrationTest(unittest.TestCase):
             agent="zcode",
         )
         self.assertEqual(res4, {})
+
+    def test_zcode_pre_tool_use_substitutes_the_repaired_command(self):
+        # Classes 1-3 are deterministic rewrites: substituting the input costs
+        # no round trip, which the old deny-and-retry did on every piped build.
+        res = evaluate_cc_pre_tool_use(
+            {"tool_name": "Bash", "tool_input": {"command": "pytest tests/ | tail -5"}, "cwd": self.tmp},
+            agent="zcode",
+        )
+        out = res["hookSpecificOutput"]
+        self.assertEqual(out["permissionDecision"], "allow")
+        self.assertIn("set -o pipefail", out["updatedInput"]["command"])
+        self.assertIn("pytest tests/", out["updatedInput"]["command"])
+        self.assertNotIn("Retry with:", out["permissionDecisionReason"])
 
     def test_antigravity_hook_overwrites_even_with_zero_saved_tokens(self):
         payload = {

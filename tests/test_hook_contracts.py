@@ -576,6 +576,29 @@ class TestProtocolReminderFormat(unittest.TestCase):
             ))
             self.assertFalse(any("ephemeralMessage" in s for s in steps))
 
+    def test_zcode_posttooluse_counts_host_tools_as_steps(self):
+        from hooks import zcode_hook
+        calls = []
+
+        def _record(self, **kwargs):
+            calls.append((kwargs.get("event_type"), (kwargs.get("details") or {}).get("tool")))
+            return {}
+
+        with patch("tokensafe.metrics.MetricsTracker.record_event", _record):
+            zcode_hook.handle("PostToolUse", {
+                "toolCall": {"name": "Bash", "input": {"command": "ls"}},
+                "toolResponse": {"stdout": "ok", "exit_code": 0},
+                "conversationId": "conv_hooks",
+            })
+            zcode_hook.handle("PostToolUse", {
+                "toolCall": {"name": "mcp__tokensafe__scoped_search", "input": {"query": "x"}},
+                "toolResponse": {"content": "[]"},
+                "conversationId": "conv_hooks",
+            })
+        self.assertIn(("HOST_TOOL_CALL", "Bash"), calls)
+        self.assertNotIn("mcp__tokensafe__scoped_search",
+                         [t for e, t in calls if e == "HOST_TOOL_CALL"])
+
     def test_zcode_tool_response_and_empty_model_fallback(self):
         from hooks import zcode_hook
         raw = "\n".join(f"ok line {i}" for i in range(40)) + "\n==== 40 passed in 0.10s ===="

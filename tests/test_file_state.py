@@ -19,6 +19,7 @@ from tokensafe.file_state import (
     _load_state,
     check_stale,
     guard_enabled,
+    path_keys,
     record_seen,
 )
 
@@ -40,6 +41,18 @@ class TestFileState(unittest.TestCase):
         with open(p, "w", encoding="utf-8") as f:
             f.write(content)
         return p
+
+    def test_a_read_through_one_spelling_satisfies_the_other(self):
+        # macOS: /var is a symlink to /private/var. A read recorded under one
+        # spelling used to leave the other spelling unseen, so the next native
+        # Edit asked "changed on disk" right after a fresh read.
+        literal = "/var/tmp/tokensafe_alias_probe.py"
+        resolved = "/private/var/tmp/tokensafe_alias_probe.py"
+        if os.path.realpath("/var") == "/var":
+            self.skipTest("no /var -> /private/var symlink on this host")
+        keys = path_keys(literal)
+        self.assertIn(literal, keys)
+        self.assertIn(resolved, keys)
 
     def test_record_and_fresh_check(self):
         p = self._write("app.py", "print(1)")

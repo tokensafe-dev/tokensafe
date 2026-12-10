@@ -1248,14 +1248,19 @@ def evaluate_cc_pre_tool_use(payload: Dict[str, Any], agent: str) -> Dict[str, A
     tp = str(payload.get("transcript_path") or "")
     canon = canonical_tool_name(tool)
 
-    def _cc_decision(decision: str, reason: str) -> Dict[str, Any]:
-        return {
+    def _cc_decision(decision: str, reason: str, updated_input: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {
             "hookSpecificOutput": {
                 "hookEventName": "PreToolUse",
                 "permissionDecision": decision,
                 "permissionDecisionReason": reason,
             }
         }
+        if updated_input is not None:
+            # Hosts that support it substitute the input and run the tool, so a
+            # deterministic repair costs no round trip.
+            payload["hookSpecificOutput"]["updatedInput"] = updated_input
+        return payload
 
     # 1. Loop Detector Guard (all tools)
     try:
@@ -1327,6 +1332,12 @@ def evaluate_cc_pre_tool_use(payload: Dict[str, Any], agent: str) -> Dict[str, A
             from tokensafe.command_sanitizer import CommandSanitizer
             fixed_cmd, rep_reason, rep_class = CommandSanitizer.classify_repair(command, cwd=cwd)
             if fixed_cmd and rep_class in (1, 2, 3):
+                auto = os.environ.get("TOKENSAFE_COMMAND_REPAIR_AUTO", "1") != "0"
+                patched = dict(tool_input)
+                if "CommandLine" in patched:
+                    patched["CommandLine"] = fixed_cmd
+                if "command" in patched or "CommandLine" not in patched:
+                    patched["command"] = fixed_cmd
                 tracker = _get_tracker()
                 if tracker:
                     try:
@@ -1335,10 +1346,21 @@ def evaluate_cc_pre_tool_use(payload: Dict[str, Any], agent: str) -> Dict[str, A
                             event_type="COMMAND_REPAIR",
                             original_tokens=0,
                             optimized_tokens=0,
-                            details={"agent": agent, "rule_class": rep_class, "reason": rep_reason},
+                            details={"agent": agent, "rule_class": rep_class,
+                                     "reason": rep_reason,
+                                     "applied": "auto" if auto else "ask"},
                         )
                     except Exception:
                         pass
+                if auto:
+                    # Classes 1-3 are deterministic rewrites of the same
+                    # command (pipefail, pkill quoting, timeout), so substitute
+                    # the input instead of denying and burning a round trip.
+                    return _cc_decision(
+                        "allow",
+                        f"[TokenSafe Command Repair] {rep_reason}. The repaired command is already substituted.",
+                        patched,
+                    )
                 return _cc_decision(
                     "deny",
                     f"[TokenSafe Command Repair] {rep_reason}. Retry with: {fixed_cmd}",

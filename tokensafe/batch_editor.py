@@ -40,6 +40,7 @@ from tokensafe.secret_redactor import SecretRedactor
 from tokensafe.format_parsers.ansi import strip_ansi
 
 MAX_BATCH_FILES = 50
+MAX_REPLACEMENT_FILE_BYTES = 256 * 1024
 MAX_VERIFY_OUTPUT_CHARS = 4000
 # Payload caps: a single call that re-emits libraries is a rewrite in disguise.
 MAX_REPLACEMENT_CHARS = int(os.environ.get("TOKENSAFE_MAX_REPLACEMENT_CHARS", "200000") or 200000)
@@ -1190,8 +1191,14 @@ def _normalize_hunk_text(value: Any) -> Any:
     return value
 
 
-def _normalize_hunks(edits: List[Any]) -> None:
-    """In-place: joins array-form target/replacement into strings."""
+def _normalize_hunks(edits: List[Any], base_dir: str = "") -> Optional[str]:
+    """In-place: joins array-form target/replacement into strings.
+    
+    A hunk may also carry its replacement in a file (`replacement_file`) rather
+    than in the JSON payload. Code with quotes and backslashes is exactly what
+    killed five apply_edits calls on 2026-12-10 before they reached this
+    server, and a file needs no escaping at all.
+    """
     for edit in edits:
         if not isinstance(edit, dict):
             continue
@@ -1204,6 +1211,23 @@ def _normalize_hunks(edits: List[Any]) -> None:
             for key in ("target", "replacement"):
                 if isinstance(hunk.get(key), list):
                     hunk[key] = _normalize_hunk_text(hunk[key])
+            if hunk.get("replacement") is None and isinstance(
+                    hunk.get("replacement_file"), str):
+                rel = hunk["replacement_file"].strip()
+                if not rel:
+                    continue
+                path = rel if os.path.isabs(rel) else os.path.join(
+                    base_dir or os.getcwd(), rel)
+                try:
+                    with open(path, "r", encoding="utf-8", newline="") as handle:
+                        data = handle.read(MAX_REPLACEMENT_FILE_BYTES + 1)
+                except OSError as exc:
+                    return f"replacement_file '{rel}' is not readable: {exc}"
+                if len(data) > MAX_REPLACEMENT_FILE_BYTES:
+                    return (f"replacement_file '{rel}' is larger than "
+                            f"{MAX_REPLACEMENT_FILE_BYTES} bytes; split the edit.")
+                hunk["replacement"] = data
+    return None
 
 
 def _lock_targets(edits: Any, cwd: Optional[str]) -> List[str]:
@@ -1302,8 +1326,15 @@ def _execute_batch_edits_impl(
             "failed_files": []
         }
 
-    # Array-form hunk text is the JSON-safe envelope, not a second edit language.
-    _normalize_hunks(edits)
+    base_dir = os.path.abspath(cwd or os.getcwd())
+    norm_error = _normalize_hunks(edits, base_dir)
+    if norm_error:
+        return {
+            "success": False,
+            "error": norm_error,
+            "applied_files": [],
+            "failed_files": [],
+        }
 
     if len(edits) > MAX_BATCH_FILES:
         return {
@@ -1652,6 +1683,7 @@ def _execute_batch_edits_impl(
                 target is None
                 and read_coverage is not None
                 and not allow_unread_range
+                and not hunk.get("allow_unread_range")
                 and s_val is not None
                 and e_val is not None
                 # A small file is cheap enough that a blind range edit cannot
@@ -1669,7 +1701,8 @@ def _execute_batch_edits_impl(
                         "error": (
                             f"Hunk #{hunk_idx+1} replaces lines {s_val}-{e_val}, but only "
                             f"{covered_lines} of {requested} were delivered this session. "
-                            "Read the range first (smart_read_file) or pass allow_unread_range=true."
+                            "Read the range first (smart_read_file) or pass "
+                            "allow_unread_range=true (top level of the call or on this hunk)."
                         ),
                     })
                     file_failed = True
