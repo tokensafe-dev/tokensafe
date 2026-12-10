@@ -3,6 +3,7 @@ import tempfile
 import json
 import os
 import shutil
+import sys
 import time
 from unittest.mock import patch
 from tokensafe.environment_auditor import EnvironmentAuditor, RULE_FILE_LIMIT_BYTES
@@ -471,10 +472,19 @@ class TestDiscoveryV2(unittest.TestCase):
                 self.assertEqual([(r["name"], r["host"], r["disabled"]) for r in rows],
                                  [("prisma", "Codex CLI", False)])
 
+    @staticmethod
+    def _desktop_config_path(home: str) -> str:
+        """The implementation picks a platform path; the fixture must write the
+        one this OS reads, or the test only passes on the author's Mac."""
+        if sys.platform == "darwin":
+            return os.path.join(home, "Library", "Application Support", "Claude",
+                                "claude_desktop_config.json")
+        return os.path.join(home, ".config", "Claude", "claude_desktop_config.json")
+
+    @unittest.skipIf(os.name == "nt", "APPDATA points outside the temp HOME")
     def test_claude_desktop_gemini_and_project_configs_are_discovered(self):
         with tempfile.TemporaryDirectory() as home:
-            desktop = os.path.join(home, "Library", "Application Support", "Claude",
-                                   "claude_desktop_config.json")
+            desktop = self._desktop_config_path(home)
             gemini = os.path.join(home, ".gemini", "settings.json")
             project = os.path.join(home, "repo", ".mcp.json")
             os.makedirs(os.path.dirname(desktop))
