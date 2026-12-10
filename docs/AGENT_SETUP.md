@@ -30,7 +30,8 @@ slicing cannot help: every line is payload. Reviewing 12 locales by reading 19 f
 tokensafe dict lint     --locale ru --base en [--severity high|all] [--limit N] [--json]
 tokensafe dict coverage [--base en]
 tokensafe dict show     --locale ru --keys landing.hero.title1,landing.nav.home
-tokensafe dict apply    --locale ru --patch patch.json [--dry-run]
+tokensafe dict apply    --locale ru --patch @patch.json [--dry-run]
+tokensafe dict apply    --locale ru --patch @patch.json --add --after reviewGate.hero
 ```
 
 `lint` reports only suspect keys — `identical` (untranslated), `missing` (silently falls back to
