@@ -314,6 +314,32 @@ def _ensure_repo_config(path: str) -> Dict[str, Any]:
     return config
 
 
+def disable_mcp(name: str, host: str) -> Dict[str, Any]:
+    """Disables one MCP server in exactly one host config.
+
+    The host is mandatory here even though the auditor defaults it to "all":
+    a panel button is a one-click mutation, and a stale row must not silently
+    rewrite every host that happens to declare the same server name."""
+    name = str(name or "").strip()
+    host = str(host or "").strip()
+    if not name:
+        raise ValueError("name is required")
+    if not host:
+        raise ValueError("host is required")
+
+    from tokensafe.environment_auditor import EnvironmentAuditor
+
+    result = EnvironmentAuditor.disable_mcp(name, host=host)
+    data.invalidate()
+    return {
+        "ok": bool(result.get("success")),
+        "host": result.get("host") or host,
+        "backup_path": result.get("backup_path") or "",
+        "before": int(result.get("before") or 0),
+        "after": int(result.get("after") or 0),
+    }
+
+
 def set_permission(path: str, permission: str, enabled: bool) -> Dict[str, Any]:
     if permission not in _PERMISSIONS:
         raise ValueError(f"unknown permission: {permission}")

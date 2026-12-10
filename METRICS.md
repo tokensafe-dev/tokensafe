@@ -19,6 +19,25 @@ Both labels appear in every surface that aggregates savings:
 
 **Reports lead with the `measured` number.** Estimated (counterfactual) savings, and legacy rollup mass that predates the split (see rule 3), are shown on their own labelled lines and are never summed into the headline or its USD value. `total_saved_tokens` (all bases summed) survives only as an API field for compatibility; quote `total_saved_tokens_measured`.
 
+## Spend vs savings (5.12.0+)
+
+Two numbers that look alike and answer different questions:
+
+- **Savings** (`events.saved_tokens`) is the mass a tool did not put into the
+  context. It has no invoice: the `≈$` next to it multiplies saved tokens by the
+  Claude Sonnet input baseline ($3.00/M) and is labelled an approximation.
+- **Spend** (`usage_sessions`, `usage_turns`) is what the host actually sent and
+  was billed for. `tokensafe usage` and `tokensafe stats` price it through
+  `tokensafe/pricing.py`, separately for fresh input, cache reads, cache writes
+  and output, because those rates differ by roughly 10x. Cached input usually
+  dominates a long session, so a token-reduction percentage is not a
+  dollar-reduction percentage; only the spend line is denominated in money.
+
+A model missing from the price table contributes its tokens but no dollars, and
+the report says how many tokens were left unpriced. `data/pricing.json` overrides
+the built-in table without a release; `tokensafe prices` prints the merged one.
+
+
 ## Turn footer semantics (5.10.12+)
 
 `session_context(action='turn')` returns one footer and the fields behind it:

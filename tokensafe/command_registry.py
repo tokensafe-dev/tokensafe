@@ -118,6 +118,11 @@ COMMANDS: Tuple[Command, ...] = (
     _c("usage", "Per-session output, context and cache-miss report.",
        _ED, "tokensafe usage [--session ID] [--json] [--backfill] [--calibrate [--write]]",
        aliases=("output",)),
+    _c("prices", "Provider price table the spend report uses.",
+       _ED, "tokensafe prices [--json]",
+       aliases=("pricing",),
+       details="USD per 1M tokens for fresh, cache-read, cache-write and output. "
+               "Override any entry in data/pricing.json without a release."),
     _c("budget", "Context window headroom and Quality Score (S–F).",
        _ED, "tokensafe budget [MODEL] [--transcript=FILE.jsonl]",
        aliases=("quality", "score")),

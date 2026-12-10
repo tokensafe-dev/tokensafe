@@ -2,6 +2,67 @@
 
 ## Unreleased
 
+### Added — cache-aware spend report (5.12.0)
+
+- **Spend is priced per bucket, not by one flat rate.** `tokensafe/pricing.py`
+  holds the published fresh / cache-read / cache-write / output rates, with
+  `data/pricing.json` as an override and `priced: false` (no invented dollars)
+  for models it cannot price. `tokensafe usage`, `tokensafe stats` and
+  `session_context(action='metrics')` print an API-equivalent spend line.
+  The turn footer stays token-only on purpose: most users pay a subscription,
+  not an API invoice.
+- **Schema v10 stores cache writes and per-call rows.**
+  `usage_sessions.cache_write_tokens` plus `usage_turns` (one row per model
+  call) let a report price the session instead of applying a token ratio to a
+  flat rate. The migration is additive; older rows are priced from the session
+  totals through `miss_tokens` and the host's prompt convention.
+- **Codex and Antigravity report usage.** `usage_ledger` gained parsers for
+  Codex `token_count` events and Antigravity `PLANNER_RESPONSE`; both hosts were
+  skipped silently before, so their spend read as zero.
+- **Bench marks its dollar column as an upper bound.** `usd_saved` prices
+  replayed tokens at the input rate; tokens that would have been served from
+  the prompt cache bill at ~0.1x. Every scenario now carries
+  `usd_model: saved_tokens_x_input_rate_upper_bound` and the export repeats it
+  in the `pricing` block.
+
+### Added — the schema tax names who charges it (5.12.0)
+
+- **The Live Burn Guard warning lists the spenders.** `request.body.tools` used
+  to be stringified into one total and thrown away; it is now grouped by
+  `mcp__<server>__` (plugin servers kept whole), with the host-native tools in
+  their own bucket. The bullet says host-native plus the top three MCP servers,
+  because "host" is the one owner the user cannot disable.
+- **The scan survives a huge transcript line.** One long answer can fill the
+  20-line tail window by itself and hide every earlier request, which is why the
+  warning could silently read zero. The schema pass now looks back up to 2 MB,
+  pre-filtering on `"tools"` before parsing.
+- **Discovery covers the configs people actually use.** The auditor reads ZCode
+  `mcp.servers`, Codex TOML, Claude Desktop, Gemini CLI and the project
+  `.mcp.json`; schema tokens come from the cached `tools/list` bytes when they
+  exist and are labelled `estimated` when they fall back to the 25-token rule.
+- **Panel: per-server table with a scoped disable.** `GET /api/mcp` gives
+  tokens per turn, `$` per 100 turns at cached and cold rates, and last use.
+  Disable asks for confirmation, edits exactly one host's config atomically
+  with a `.backup` copy, and a second click is a no-op.
+  `tokensafe mcp disable|enable <name> [--host claude|codex|zcode|...]` uses the
+  same scope rules; display labels resolve from short aliases.
+
+### Added — a restore card after compaction (5.12.0)
+
+- **The post-compaction digest is now a card.** One ≤800-char block: goal, last
+  state, next focus, two recent decisions with their files, the preferred test
+  command, and at most two pointers into the dropped turns. Decisions come from
+  `session_context(action='remember')`; stale entries and `auto_stop` guesses
+  are skipped. The `COMPACTION_RECOVERY` event records the card size and how
+  many decisions it carried.
+- **Antigravity arms the fallback detector.** Its Stop hook never fed the usage
+  ledger, so the "context dropped by half" signal could not fire there; it does
+  now. Claude Code, ZCode and Kimi already delivered the digest through
+  `additionalContext`.
+- **The rule text points at the card** instead of "re-read everything after a
+  compaction": the next prompt carries the card, and anything it names is still
+  re-read with `force_full=true`.
+
 ### Fixed — footer truth, executing repair, scoped guards, no-escape edits (5.11.5)
 
 - **`steps` counts host tools on ZCode/Claude.** Only the Antigravity

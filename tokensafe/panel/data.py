@@ -12,7 +12,7 @@ from __future__ import annotations
 import os
 import threading
 import time
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from . import discovery
 
@@ -290,12 +290,175 @@ def overview() -> Dict[str, Any]:
             "versions": _cached("versions", 30.0, lambda: _safe(versions, {})),
             "stats": stats,
             "quality": quality,
+            # Read-only spend report: every bucket priced by tokensafe.pricing,
+            # with unpriced tokens still counted so a gap is visible.
+            "cost": _cached("cost", 30.0, lambda: _safe(lambda: tracker.get_cost_summary(), {})),
             "license": _cached("license", 30.0, lambda: _safe(lambda: _license(tracker), {})),
             "health": _cached("health", 30.0, lambda: _safe(lambda: _health(tracker), {})),
             "command_accuracy": stats.get("command_accuracy") or {},
         }
 
     return _cached("overview", 1.5, build)
+
+
+def _spend_model(tracker: Any) -> str:
+    """The newest model the ledger has seen, for pricing the schema tax.
+
+    Falling back to claude-sonnet is deliberate: it is the reference model the
+    panel's saved-token dollars already use, so two cards never disagree about
+    what a token costs without saying which model they priced."""
+    try:
+        for row in tracker.get_usage_rows():
+            model = str(row.get("model") or "").strip()
+            if model:
+                return model
+    except Exception:
+        pass
+    return "claude-sonnet"
+
+
+def _live_schema_map() -> Dict[str, Any]:
+    """Server -> declared schema size from the last real request body.
+
+    Cached longer than a poll: the tail read is cheap but not free, and a
+    session's declared tool set changes far less often than the page refreshes.
+    """
+
+    def build() -> Dict[str, Any]:
+        try:
+            from tokensafe.burn_monitor import collect_live_burn_snapshot
+
+            snapshot = collect_live_burn_snapshot(agent="auto") or {}
+            by_server = snapshot.get("tool_schema_by_server") or {}
+            if isinstance(by_server, dict) and by_server:
+                return {
+                    "by_server": by_server,
+                    "source": str(snapshot.get("tool_schema_source") or "live_request"),
+                }
+        except Exception:
+            pass
+        return {"by_server": {}, "source": ""}
+
+    return _cached("mcp_live_schema", 30.0, build)
+
+
+def _mcp_row(
+    name: str,
+    host: str,
+    config_path: str,
+    disabled: bool,
+    record: Dict[str, Any],
+    live: Dict[str, Any],
+    model: str,
+) -> Dict[str, Any]:
+    from tokensafe import pricing
+
+    name = str(name or "")
+    tokens = 0
+    tools = int(record.get("tool_count") or 0)
+    source = "estimated"
+    if not disabled:
+        live_entry = None
+        by_server = live.get("by_server") or {}
+        if isinstance(by_server, dict) and name in by_server and isinstance(by_server[name], dict):
+            live_entry = by_server[name]
+        elif isinstance(by_server, dict) and by_server:
+            # Plugin tools arrive as one owner (`plugin_<dir>_<server>`); match a
+            # configured server by the suffix rather than inventing the split.
+            matched = next(
+                (key for key in by_server
+                 if isinstance(key, str) and (key == name or key.endswith("_" + name))),
+                None,
+            )
+            if matched and isinstance(by_server.get(matched), dict):
+                live_entry = by_server[matched]
+        if live_entry:
+            tokens = int(live_entry.get("tokens") or 0)
+            tools = int(live_entry.get("tools") or tools)
+            source = "live"
+        elif record:
+            tokens = int(record.get("est_tokens_per_turn") or 0)
+
+    hundred = tokens * 100
+    cached = pricing.usd(model, 0, hundred, 0)
+    cold = pricing.usd(model, hundred, 0, 0)
+    return {
+        "name": name,
+        "host": host,
+        "config_path": config_path,
+        "tools": tools,
+        "tokens_per_turn": tokens,
+        "source": source,
+        "usd_per_100_turns_cached": float(cached.get("usd") or 0.0),
+        "usd_per_100_turns_cold": float(cold.get("usd") or 0.0),
+        "priced": bool(cold.get("priced")),
+        "used_recently": record.get("used_recently"),
+        "disabled": bool(disabled),
+    }
+
+
+def mcp_servers() -> Dict[str, Any]:
+    """Every declared MCP server, its per-turn rent and what turning it off saves.
+
+    Two sources are kept apart on purpose. A row from a real request body is
+    `live`; a row from the cached schema directory or the 5-tool placeholder is
+    `estimated`. The panel may only offer a disable action with the exact host,
+    because the same server name can live in several configs."""
+    from tokensafe.environment_auditor import EnvironmentAuditor
+    from tokensafe.metrics import MetricsTracker
+
+    def build() -> Dict[str, Any]:
+        tracker = MetricsTracker()
+        model = _spend_model(tracker)
+        audit = _safe(lambda: EnvironmentAuditor.audit(), {})
+        records = audit.get("servers") or {}
+        live = _live_schema_map()
+        rows: List[Dict[str, Any]] = []
+        seen = set()
+        for entry in _safe(lambda: EnvironmentAuditor.list_mcp_hosts(), []):
+            key = (entry.get("name"), entry.get("host"), entry.get("config_path"))
+            if key in seen:
+                continue
+            seen.add(key)
+            rows.append(_mcp_row(
+                str(entry.get("name") or ""),
+                str(entry.get("host") or ""),
+                str(entry.get("config_path") or ""),
+                bool(entry.get("disabled")),
+                records.get(str(entry.get("name") or "")) or {},
+                live,
+                model,
+            ))
+            rows[-1]["configurable"] = True
+        # A cached schema with no matching config still costs rent while the
+        # host has it loaded; show it rather than dropping it silently.
+        known = {row["name"] for row in rows}
+        for name, record in records.items():
+            if name in known:
+                continue
+            rows.append(_mcp_row(
+                name,
+                "schema cache",
+                os.path.join(EnvironmentAuditor.get_mcp_schemas_dir(), name),
+                bool(record.get("disabled")) or not record.get("active"),
+                record,
+                live,
+                model,
+            ))
+            # No host config file backs this row (a plugin manifest or a stale
+            # cache), so the panel must not offer an edit that cannot scope.
+            rows[-1]["configurable"] = False
+        rows.sort(key=lambda row: (row["disabled"], -row["tokens_per_turn"], row["name"].lower()))
+        total = sum(row["tokens_per_turn"] for row in rows if not row["disabled"])
+        return {
+            "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "model": model,
+            "schema_source": live.get("source") or "",
+            "total_tokens_per_turn": total,
+            "servers": rows,
+        }
+
+    return _cached("mcp_servers", 10.0, build)
 
 
 def config_snapshot() -> Dict[str, Any]:

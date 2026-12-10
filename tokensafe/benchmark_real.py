@@ -858,6 +858,13 @@ class RealRepoBenchmark:
             "saved_tokens": saved,
             "reduction_pct": reduction,
             "usd_saved": usd,
+            # The scenarios replay tokens, not provider billing, so `usd_saved`
+            # prices every saved token at the input rate. A token that would have
+            # been served from the prompt cache bills at ~0.1x, which makes this
+            # an upper bound rather than a forecast. The kv_cache scenario is the
+            # exception: it bills the hit portion at the cached rate itself.
+            "usd_model": "saved_tokens_x_input_rate_upper_bound",
+            "price_snapshot": self.reg.get("created"),
             "gates": gates,
         }
         if out["status"] == "gate_failed":
@@ -940,7 +947,10 @@ class RealRepoBenchmark:
             "version": self.reg.get("version"),
             "created": self.reg.get("created"),
             "methodology": self.reg.get("methodology"),
-            "pricing": self.pricing,
+            # `usd_saved` is a token replay priced at the input rate; real billing
+            # serves part of those tokens from cache at ~0.1x, so the dollar
+            # column is an upper bound. The kv_cache scenario bills hits itself.
+            "pricing": {**self.pricing, "usd_model": "saved_tokens_x_input_rate_upper_bound"},
             "results": results,
         }
 

@@ -11,6 +11,8 @@ const state = {
   overview: null,
   team: null,
   config: null,
+  mcp: null,
+  mcpPending: null,
   projects: [],
   commands: [],
   doctor: {},
@@ -206,6 +208,7 @@ function renderOverview() {
   renderHero(stats);
   renderWeek(stats);
   renderTax(quality);
+  renderCost(data.cost);
   renderSteps(stats);
   renderLicense(license, health);
   renderOumvAdoption(stats.oumv_adoption);
@@ -214,6 +217,7 @@ function renderOverview() {
 
   if (health.data_dir) $("#foot-data").textContent = shortPath(health.data_dir);
   renderNextSteps();
+  loadMcp();
 }
 
 /* Advice, not decoration: at most three concrete next moves, derived only from
@@ -484,6 +488,103 @@ function renderTax(quality) {
   $("#tax-note").textContent = hasGrade
     ? `Environment grade ${grade} · ${fmtPct(quality.headroom_pct)} window headroom (${quality.label || ""})`
     : "Static tax is measured locally. Headroom and grade appear after the host reports a prompt size for a session.";
+  renderTaxServers();
+}
+
+/* One row per (server, host): the host is part of the identity, because the
+   disable action edits exactly that config file and nothing else. */
+function renderTaxServers() {
+  const list = $("#tax-servers");
+  if (!list) return;
+  const payload = state.mcp || {};
+  const servers = payload.servers || [];
+  if (!servers.length) {
+    list.innerHTML = '<div><dt>No MCP servers configured</dt><dd>—</dd></div>';
+    return;
+  }
+  const model = payload.model ? `priced for ${payload.model}` : "list prices";
+  list.innerHTML = servers.slice(0, 10).map((server) => {
+    const name = esc(server.name || "");
+    const host = esc(server.host || "");
+    const tokens = Number(server.tokens_per_turn) || 0;
+    const source = server.source === "live" ? "live" : "est.";
+    const state_ = server.disabled
+      ? '<span class="dim">disabled</span>'
+      : `~${fmtTokens(tokens)}/turn <span class="dim">${source}</span>`;
+    const button = server.disabled || server.configurable === false
+      ? ""
+      : `<button class="btn quiet tiny" data-mcp-disable="${name}" data-host="${host}" title="${esc(model)}">Disable</button>`;
+    return `<div><dt>${name} <span class="dim">${host}</span></dt><dd>${state_}</dd>${button}</div>`;
+  }).join("");
+}
+
+function renderCost(cost) {
+  const data = cost || {};
+  $("#cost-usd").textContent = fmtUsd(data.usd_api_equiv);
+  $("#cost-basis").textContent = data.pricing_snapshot ? `list ${data.pricing_snapshot}` : "list prices";
+  $("#cost-fresh").textContent = fmtTokens(data.fresh || 0);
+  $("#cost-cached").textContent = fmtTokens(data.cache_read || 0);
+  $("#cost-output").textContent = fmtTokens(data.output || 0);
+  const unpriced = Number(data.unpriced_tokens) || 0;
+  $("#cost-note").textContent = unpriced
+    ? `Spend (API-equivalent at list prices). ${fmtTokens(unpriced)} tokens have no list price and are excluded from dollars.`
+    : `Spend (API-equivalent at list prices) · ${fmtPct(data.cache_hit_pct)} cache hit.`;
+}
+
+function openMcpDisable(name, host) {
+  const payload = state.mcp || {};
+  const server = (payload.servers || []).find(
+    (row) => row.name === name && row.host === host,
+  );
+  state.mcpPending = { name, host };
+  $("#mcp-title").textContent = `Disable ${name} on ${host}?`;
+  if (server && Number(server.tokens_per_turn) > 0) {
+    const hundred = Number(server.tokens_per_turn) * 100;
+    $("#mcp-impact").textContent =
+      `Saves ~${fmtTokens(server.tokens_per_turn)} tokens every turn (~${fmtTokens(hundred)} per 100 turns), ` +
+      `about ${fmtUsd(server.usd_per_100_turns_cached)} cached / ${fmtUsd(server.usd_per_100_turns_cold)} cold at list prices.`;
+    $("#mcp-path").textContent = `${server.config_path || ""} · ${server.tools || 0} tools`;
+  } else {
+    $("#mcp-impact").textContent = "This server is not currently charged any schema tokens; disabling it changes the config only.";
+    $("#mcp-path").textContent = (server && server.config_path) || "";
+  }
+  showOverlay("#mcp-layer");
+}
+
+async function confirmMcpDisable() {
+  const pending = state.mcpPending;
+  if (!pending) return;
+  const button = $("#mcp-disable-confirm");
+  button.disabled = true;
+  try {
+    const result = await api("/api/mcp/disable", {
+      method: "POST",
+      body: { name: pending.name, host: pending.host },
+    });
+    hideOverlay("#mcp-layer");
+    const backup = result.backup_path ? ` Backup: ${shortPath(result.backup_path)}` : "";
+    toast(result.ok
+      ? `${pending.name} disabled on ${pending.host}.${backup}`
+      : `Nothing changed for ${pending.name}.`, result.ok ? "ok" : "bad");
+    await Promise.all([loadMcp(), refreshAll()]);
+  } catch (err) {
+    toast(err.message, "bad");
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function loadMcp() {
+  if (state.mcpLoading) return;
+  state.mcpLoading = true;
+  try {
+    state.mcp = await api("/api/mcp");
+    renderTaxServers();
+  } catch {
+    // The tax card still renders from the audit; the per-server table is bonus.
+  } finally {
+    state.mcpLoading = false;
+  }
 }
 
 function renderOumvAdoption(adoption) {
@@ -1572,6 +1673,12 @@ function bindEvents() {
   });
   $("#check-update").addEventListener("click", checkUpdate);
   $("#settings-form").addEventListener("submit", saveSettings);
+  $("#mcp-disable-confirm").addEventListener("click", confirmMcpDisable);
+  $("#tax-servers").addEventListener("click", (event) => {
+    const button = event.target.closest("[data-mcp-disable]");
+    if (!button) return;
+    openMcpDisable(button.dataset.mcpDisable, button.dataset.host);
+  });
   $("#pf-save").addEventListener("click", submitPlatform);
   $$(".platform-tab").forEach((tab) => tab.addEventListener("click", () => setPlatformTab(tab.dataset.platform)));
 
@@ -1645,7 +1752,7 @@ function bindEvents() {
     if (repoBtn) handleRepoAction(repoBtn.dataset.repoAction, repoBtn.dataset.platform);
   });
 
-  ["#add-layer", "#drawer-layer", "#palette-layer", "#glossary-layer", "#platform-layer"].forEach((selector) => {
+  ["#add-layer", "#drawer-layer", "#palette-layer", "#glossary-layer", "#platform-layer", "#mcp-layer"].forEach((selector) => {
     const layer = $(selector);
     layer.addEventListener("click", (event) => {
       if (event.target === layer) hideOverlay(selector);
@@ -1682,6 +1789,7 @@ function bindEvents() {
     if (event.key === "Escape") {
       if (state.palette.open) { closePalette(); return; }
       if (!$("#glossary-layer").hidden) { hideOverlay("#glossary-layer"); return; }
+      if (!$("#mcp-layer").hidden) { hideOverlay("#mcp-layer"); return; }
       if (!$("#platform-layer").hidden) { hideOverlay("#platform-layer"); return; }
       if (!$("#add-layer").hidden) { hideOverlay("#add-layer"); return; }
       if (!$("#drawer-layer").hidden) { hideOverlay("#drawer-layer"); return; }

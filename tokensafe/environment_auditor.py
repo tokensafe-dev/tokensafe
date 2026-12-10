@@ -12,10 +12,12 @@ import json
 import hashlib
 import shlex
 import shutil
+import sys
 import time
 from typing import Dict, List, Any, Optional, Tuple
 
 from tokensafe.tokenizer import count_tokens
+from tokensafe import toml_mcp_config as toml_mcp
 
 EST_TOKENS_PER_TOOL = 25
 EST_TOKENS_PER_SKILL = 180
@@ -83,17 +85,59 @@ class EnvironmentAuditor:
     """Scans and audits static context overhead (MCP servers, skills, rules)."""
 
     @classmethod
-    def get_config_paths(cls) -> List[str]:
+    def get_config_files(cls) -> List[Dict[str, str]]:
+        """Every host config file this machine could read, with its host label.
+
+        Discovery used to know only Antigravity, Claude Code, Cursor, Kimi,
+        ZCode and Codex, so a Claude Desktop or Gemini CLI user saw a 0-token
+        tax. Paths and home are resolved at call time (never at import), which
+        keeps a temp HOME in tests authoritative. The host label is the literal
+        scope a disable must name: a server may exist in two hosts with
+        different settings, and editing "the one called github" everywhere is
+        how a panel click silently breaks a second tool.
+        """
         home = os.path.expanduser("~")
-        return [
-            os.path.join(home, ".gemini", "config", "mcp_config.json"),
-            os.path.join(home, ".gemini", "antigravity", "mcp_config.json"),
-            os.path.join(home, ".zcode", "cli", "config.json"),
-            os.path.join(home, ".claude.json"),
-            os.path.join(home, ".cursor", "mcp.json"),
-            os.path.join(home, ".kimi-code", "mcp.json"),
-            os.path.join(home, ".codex", "config.toml"),
+        if sys.platform == "darwin":
+            claude_desktop = os.path.join(
+                home, "Library", "Application Support", "Claude", "claude_desktop_config.json")
+        elif os.name == "nt":
+            claude_desktop = os.path.join(
+                os.environ.get("APPDATA") or os.path.join(home, "AppData", "Roaming"),
+                "Claude", "claude_desktop_config.json")
+        else:
+            claude_desktop = os.path.join(home, ".config", "Claude", "claude_desktop_config.json")
+
+        candidates: List[Tuple[str, str]] = [
+            ("Antigravity", os.path.join(home, ".gemini", "config", "mcp_config.json")),
+            ("Antigravity (legacy)", os.path.join(home, ".gemini", "antigravity", "mcp_config.json")),
+            ("Gemini CLI", os.path.join(home, ".gemini", "settings.json")),
+            ("ZCode", os.path.join(home, ".zcode", "cli", "config.json")),
+            ("Claude Code", os.path.join(home, ".claude.json")),
+            ("Claude Desktop", claude_desktop),
+            ("Cursor", os.path.join(home, ".cursor", "mcp.json")),
+            ("Kimi Code", os.path.join(home, ".kimi-code", "mcp.json")),
+            ("Codex CLI", os.path.join(home, ".codex", "config.toml")),
+            ("Project .mcp.json", os.path.join(os.getcwd(), ".mcp.json")),
         ]
+        try:
+            from tokensafe.mcp_config_manager import MCPConfigManager
+            candidates += [(name, path) for name, path in MCPConfigManager.CONFIG_CANDIDATES]
+        except Exception:
+            pass
+
+        files: List[Dict[str, str]] = []
+        seen = set()
+        for host, path in candidates:
+            key = os.path.normcase(os.path.abspath(path))
+            if key in seen:
+                continue
+            seen.add(key)
+            files.append({"host": host, "path": path})
+        return files
+
+    @classmethod
+    def get_config_paths(cls) -> List[str]:
+        return [entry["path"] for entry in cls.get_config_files()]
 
     @classmethod
     def get_mcp_schemas_dir(cls) -> str:
@@ -179,6 +223,54 @@ class EnvironmentAuditor:
         return disabled
 
     @classmethod
+    def _json_scopes(cls, data: Dict[str, Any]) -> List[Tuple[Dict[str, Any], str, Dict[str, Any]]]:
+        """(active servers, disabled key, parent table) for each JSON layout.
+
+        Claude/Cursor keep `mcpServers` at the root; ZCode nests them under
+        `mcp.servers`. Returning both lets discovery see every declared server
+        and a disable write back into exactly the table it read from."""
+        scopes: List[Tuple[Dict[str, Any], str, Dict[str, Any]]] = []
+        if isinstance(data.get("mcpServers"), dict):
+            scopes.append((data["mcpServers"], "disabledMcpServers", data))
+        nested = data.get("mcp")
+        if isinstance(nested, dict) and isinstance(nested.get("servers"), dict):
+            scopes.append((nested["servers"], "disabledServers", nested))
+        return scopes
+
+    @classmethod
+    def read_host_servers(cls, path: str) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        """(active, disabled) server definitions declared by one host config.
+
+        Malformed or non-object files answer an empty pair instead of raising:
+        discovery must not fail because one host has a hand-edited config."""
+        if toml_mcp.is_toml_path(path):
+            try:
+                text = toml_mcp.read_text(path)
+            except OSError:
+                return {}, {}
+            active = {entry["server_name"]: entry for entry in toml_mcp.list_servers(text)}
+            disabled = {
+                name: {"disabled": True}
+                for name in toml_mcp.disabled_server_names(text)
+            }
+            return active, disabled
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+        except (OSError, ValueError):
+            return {}, {}
+        if not isinstance(loaded, dict):
+            return {}, {}
+        active: Dict[str, Any] = {}
+        disabled: Dict[str, Any] = {}
+        for servers, disabled_key, parent in cls._json_scopes(loaded):
+            active.update(servers)
+            stored = parent.get(disabled_key)
+            if isinstance(stored, dict):
+                disabled.update(stored)
+        return active, disabled
+
+    @classmethod
     def get_configured_mcp_servers(cls) -> Dict[str, Any]:
         configured: Dict[str, Any] = {}
         # Merge EVERY present config file: both ~/.gemini/config and the
@@ -187,23 +279,8 @@ class EnvironmentAuditor:
         for p in cls.get_config_paths():
             if not os.path.isfile(p):
                 continue
-            if p.endswith(".toml"):
-                try:
-                    with open(p, "rb") as f:
-                        raw_bytes = f.read()
-                    parsed_toml, _ = _parse_codex_toml_servers(raw_bytes)
-                    if parsed_toml:
-                        configured.update(parsed_toml)
-                except Exception:
-                    continue
-                continue
-            try:
-                with open(p, "r", encoding="utf-8") as f:
-                    loaded = json.load(f)
-                if isinstance(loaded, dict) and isinstance(loaded.get("mcpServers"), dict):
-                    configured.update(loaded["mcpServers"])
-            except Exception:
-                continue
+            active, _disabled = cls.read_host_servers(p)
+            configured.update(active)
         # Plugin-declared servers (plugins/<name>/mcp_config.json) are loaded
         # by Antigravity together with the plugin — audit them too, unless the
         # plugin itself is disabled.
@@ -227,6 +304,38 @@ class EnvironmentAuditor:
                 except Exception:
                     continue
         return configured
+
+    @classmethod
+    def list_mcp_hosts(cls) -> List[Dict[str, Any]]:
+        """One row per (host, server) pair actually declared on disk.
+
+        Unlike `get_configured_mcp_servers` this keeps the host and the config
+        path, which the panel needs to render a disable button whose scope is
+        exact, and includes disabled entries so a disabled server is visible
+        instead of vanishing."""
+        rows: List[Dict[str, Any]] = []
+        for entry in cls.get_config_files():
+            path = entry["path"]
+            if not os.path.isfile(path):
+                continue
+            active, disabled = cls.read_host_servers(path)
+            for name, cfg in active.items():
+                rows.append({
+                    "name": str(name),
+                    "host": entry["host"],
+                    "config_path": path,
+                    "disabled": False,
+                    "definition": cfg,
+                })
+            for name in disabled:
+                rows.append({
+                    "name": str(name),
+                    "host": entry["host"],
+                    "config_path": path,
+                    "disabled": True,
+                    "definition": disabled[name],
+                })
+        return rows
 
     @classmethod
     def _load_rule_text(cls, path: str, depth: int = 1) -> str:
@@ -343,6 +452,78 @@ class EnvironmentAuditor:
             "over_budget": [p for p in per_file if p["budget_exceeded"]],
         }
 
+    @staticmethod
+    def _tool_owner(tool_name: str) -> str:
+        try:
+            from tokensafe.burn_monitor import tool_schema_owner
+            return tool_schema_owner(tool_name)
+        except Exception:
+            raw = str(tool_name or "")
+            return raw[5:].split("__", 1)[0] if raw.startswith("mcp__") else "host"
+
+    @staticmethod
+    def _match_owner_to_server(owner: str, names: List[str]) -> Optional[str]:
+        """Resolves a live tool prefix to a configured server name.
+
+        Plugin tools carry `plugin_<dir>_<server>` as one opaque owner, so an
+        exact hit is tried first and then the longest server name the owner
+        ends with. A wrong guess would attribute rent to the wrong server, so
+        host-native tools never match."""
+        if not owner or owner == "host":
+            return None
+        if owner in names:
+            return owner
+        for name in sorted(names, key=len, reverse=True):
+            if name and owner.endswith("_" + name):
+                return name
+        return None
+
+    @classmethod
+    def _recent_mcp_usage(cls, server_names: List[str]) -> Dict[str, Optional[str]]:
+        """Last TOOL_CALL timestamp per server, read-only from the metrics ledger.
+
+        The panel asks on every poll and the events table can hold thousands of
+        rows, so the scan is capped and opens the database read-only. A server
+        with no recorded call stays None: "never seen" is information, an
+        invented timestamp is not."""
+        result: Dict[str, Optional[str]] = {name: None for name in server_names}
+        # Resolve the canonical path without `resolve_data_dir()`, whose
+        # migration writes a sentinel: auditing must not mutate the data dir.
+        data_dir = os.environ.get("TOKENSAFE_DATA_DIR") or os.path.join(
+            os.path.expanduser("~"), ".tokensafe", "data")
+        db_path = os.environ.get("TOKENSAFE_DB_PATH") or os.path.join(data_dir, "metrics.db")
+        if not db_path or not os.path.isfile(db_path):
+            return result
+        import sqlite3
+        rows: List[Tuple[Any, Any]] = []
+        try:
+            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1.0)
+            try:
+                rows = conn.execute(
+                    "SELECT timestamp, details FROM events "
+                    "WHERE event_type = 'TOOL_CALL' AND details LIKE '%mcp__%' "
+                    "ORDER BY id DESC LIMIT 2000"
+                ).fetchall()
+            finally:
+                conn.close()
+        except Exception:
+            return result
+        for timestamp, details in rows:
+            try:
+                parsed = json.loads(details or "{}")
+            except (TypeError, ValueError):
+                continue
+            tool = str((parsed or {}).get("tool") or (parsed or {}).get("name") or "")
+            if "mcp__" not in tool:
+                continue
+            matched = cls._match_owner_to_server(cls._tool_owner(tool), server_names)
+            if not matched:
+                continue
+            stamp = str(timestamp or "")
+            if stamp and (result[matched] is None or stamp > result[matched]):
+                result[matched] = stamp
+        return result
+
     @classmethod
     def audit(cls, workspace_root: Optional[str] = None) -> Dict[str, Any]:
         """Audits all active MCP servers, skills and rules for context footprint."""
@@ -360,12 +541,22 @@ class EnvironmentAuditor:
                 is_disabled = entry.endswith(".disabled")
                 srv_name = entry[:-9] if is_disabled else entry
 
-                # Count tool schemas
+                # Count tool schemas. When the cached JSON exists its bytes are
+                # the real schema the host sent; a per-tool constant invented
+                # 25 tokens for a 4,000-byte inputSchema. The constant survives
+                # only as a labelled fallback for a server with no cache.
                 tool_files = [f for f in os.listdir(entry_path) if f.endswith(".json")]
                 tool_count = len(tool_files)
+                schema_bytes = 0
+                for filename in tool_files:
+                    try:
+                        schema_bytes += os.path.getsize(os.path.join(entry_path, filename))
+                    except OSError:
+                        continue
+                measured = schema_bytes > 0
 
                 is_active = (not is_disabled) and (srv_name in configured)
-                est_tokens = tool_count * EST_TOKENS_PER_TOOL
+                est_tokens = (schema_bytes // 4) if measured else tool_count * EST_TOKENS_PER_TOOL
 
                 servers[srv_name] = {
                     "name": srv_name,
@@ -373,6 +564,8 @@ class EnvironmentAuditor:
                     "disabled": is_disabled,
                     "tool_count": tool_count,
                     "est_tokens_per_turn": est_tokens,
+                    "schema_bytes": schema_bytes,
+                    "estimated": not measured,
                     "is_bloat": is_active and (tool_count >= CRITICAL_TOOL_COUNT_THRESHOLD)
                 }
 
@@ -391,8 +584,19 @@ class EnvironmentAuditor:
                     "disabled": False,
                     "tool_count": 5,  # default estimate
                     "est_tokens_per_turn": 5 * EST_TOKENS_PER_TOOL,
+                    "schema_bytes": 0,
+                    # No local cache: 5 tools x 25 is a placeholder, and the
+                    # panel must label it as one rather than print it as fact.
+                    "estimated": True,
                     "is_bloat": False
                 }
+
+        # 3. Which servers the host actually called recently. A server that is
+        # configured but never used is the cheapest one to turn off; no ledger
+        # row means None, never a made-up timestamp.
+        usage = cls._recent_mcp_usage(list(servers))
+        for srv_name, srv in servers.items():
+            srv["used_recently"] = usage.get(srv_name)
 
         # 2. Count skills (follow symlinked plugins/skills with cycle protection; skip disabled plugins)
         skills_count = 0
@@ -656,35 +860,160 @@ class EnvironmentAuditor:
         return "⚠️ **TokenSafe Bloat Alert**: " + " ".join(parts)
 
     @classmethod
-    def disable_mcp(cls, server_name: str) -> Dict[str, Any]:
-        """Disables an MCP server in mcp_config.json and renames its schema directory."""
+    def _target_config_files(cls, host: str) -> List[Dict[str, str]]:
+        """Existing config files in scope, labelled with their host.
+
+        `get_config_paths` (not `get_config_files`) supplies the paths so a
+        caller that narrows discovery — tests, doctor — keeps control. An empty
+        `host` means every host, which is exactly what the legacy CLI command
+        expressed; a named host that matches nothing is an error, because
+        silently editing a different file is worse than failing."""
+        labels = {
+            os.path.normcase(os.path.abspath(entry["path"])): entry["host"]
+            for entry in cls.get_config_files()
+        }
+        wanted = (host or "").strip()
+
+        def _norm(value: str) -> str:
+            return "".join(ch for ch in value.lower() if ch.isalnum())
+
+        # A CLI user types `--host codex`, not the display label "Codex CLI".
+        # Aliases are exact so "claude" can never fan out to Desktop as well.
+        aliases = {
+            "claude": "claudecode",
+            "claudecode": "claudecode",
+            "desktop": "claudedesktop",
+            "claudedesktop": "claudedesktop",
+            "codex": "codexcli",
+            "codexcli": "codexcli",
+            "gemini": "geminicli",
+            "geminicli": "geminicli",
+            "kimi": "kimicode",
+            "kimicode": "kimicode",
+            "project": "projectmcpjson",
+            "mcpjson": "projectmcpjson",
+        }
+        wanted_norm = aliases.get(_norm(wanted), _norm(wanted))
+
+        def _matches(label: str) -> bool:
+            label_norm = _norm(label)
+            if label_norm == wanted_norm:
+                return True
+            # The Antigravity pair (current + legacy path) is one product.
+            return wanted_norm == "antigravity" and label_norm.startswith("antigravity")
+
+        targets: List[Dict[str, str]] = []
+        for path in cls.get_config_paths():
+            if not os.path.isfile(path):
+                continue
+            label = labels.get(os.path.normcase(os.path.abspath(path)), os.path.basename(path))
+            if wanted and not _matches(label):
+                continue
+            targets.append({"host": label, "path": path})
+        if wanted and not targets:
+            raise ValueError(f"unknown host: {wanted}")
+        return targets
+
+    @classmethod
+    def _json_disable_servers(cls, data: Dict[str, Any], server_name: str) -> bool:
+        changed = False
+        for servers, disabled_key, parent in cls._json_scopes(data):
+            if server_name not in servers:
+                continue
+            stored = parent.get(disabled_key)
+            if not isinstance(stored, dict):
+                stored = {}
+                parent[disabled_key] = stored
+            stored[server_name] = servers.pop(server_name)
+            changed = True
+        return changed
+
+    @classmethod
+    def _json_enable_servers(cls, data: Dict[str, Any], server_name: str) -> bool:
+        scopes = cls._json_scopes(data)
+        if not scopes and isinstance(data.get("disabledMcpServers"), dict):
+            # A config that only ever carried the disabled map (a host that
+            # started empty): recreate the normal root container.
+            data["mcpServers"] = {}
+            scopes = cls._json_scopes(data)
+        changed = False
+        for servers, disabled_key, parent in scopes:
+            stored = parent.get(disabled_key)
+            if not isinstance(stored, dict) or server_name not in stored:
+                continue
+            servers[server_name] = stored.pop(server_name)
+            if not stored:
+                parent.pop(disabled_key, None)
+            changed = True
+        return changed
+
+    @classmethod
+    def _server_schema_tokens(cls, server_name: str) -> int:
+        """Best local estimate of one server's per-turn schema rent."""
+        schemas_dir = cls.get_mcp_schemas_dir()
+        for base in (server_name, f"{server_name}.disabled"):
+            path = os.path.join(schemas_dir, base)
+            if not os.path.isdir(path):
+                continue
+            try:
+                names = [n for n in os.listdir(path) if n.endswith(".json")]
+            except OSError:
+                names = []
+            total = 0
+            for name in names:
+                try:
+                    total += os.path.getsize(os.path.join(path, name))
+                except OSError:
+                    continue
+            if total:
+                return total // 4
+            if names:
+                return len(names) * EST_TOKENS_PER_TOOL
+        return 5 * EST_TOKENS_PER_TOOL
+
+    @classmethod
+    def disable_mcp(cls, server_name: str, host: str = "") -> Dict[str, Any]:
+        """Removes one server from its host config(s), reversibly.
+
+        `host` scopes the edit to one config file; the empty default means all
+        hosts and keeps `tokensafe mcp disable <name>` working. JSON keeps the
+        definition in the host's disabled map, TOML comments the table out
+        line-for-line, and both go through the installer's backup + atomic
+        write so a host never reloads a half-written config. A second call on
+        an already-disabled server writes nothing.
+        """
         server_name = server_name.strip()
         schemas_dir = cls.get_mcp_schemas_dir()
+        from tokensafe.installer import AgentInstaller
 
-        # 1. Update config files
-        modified = False
-        server_config = None
-        for p in cls.get_config_paths():
-            real_path = os.path.realpath(p)
-            if os.path.isfile(real_path):
-                try:
-                    with open(real_path, "r", encoding="utf-8") as f:
-                        data = json.load(f)
-                    if not isinstance(data, dict):
+        targets = cls._target_config_files(host)
+        changed_hosts: List[str] = []
+        backups: Dict[str, str] = {}
+        for target in targets:
+            path = target["path"]
+            try:
+                if toml_mcp.is_toml_path(path):
+                    text = toml_mcp.read_text(path)
+                    updated = toml_mcp.disable_server_text(text, server_name)
+                    if updated == text:
                         continue
-                    mcp_servers = data.get("mcpServers")
-                    if isinstance(mcp_servers, dict) and server_name in mcp_servers:
-                        server_config = mcp_servers.pop(server_name)
-                        if not isinstance(data.get("disabledMcpServers"), dict):
-                            data["disabledMcpServers"] = {}
-                        data["disabledMcpServers"][server_name] = server_config
-                        with open(real_path, "w", encoding="utf-8") as f:
-                            json.dump(data, f, indent=2)
-                        modified = True
-                except Exception:
-                    pass
+                    AgentInstaller._backup_config(path)
+                    AgentInstaller._atomic_write_text(path, updated)
+                else:
+                    with open(path, "r", encoding="utf-8") as f:
+                        data = json.load(f)
+                    if not isinstance(data, dict) or not cls._json_disable_servers(data, server_name):
+                        continue
+                    AgentInstaller._backup_config(path)
+                    AgentInstaller._atomic_write_json(path, data)
+            except (OSError, ValueError):
+                continue
+            changed_hosts.append(target["host"])
+            backup = f"{path}.backup"
+            if os.path.isfile(backup):
+                backups[target["host"]] = backup
 
-        # 2. Rename schema directory to .disabled
+        # 2. Rename the cached schema directory so a stale cache is not read back.
         active_dir = os.path.join(schemas_dir, server_name)
         disabled_dir = os.path.join(schemas_dir, f"{server_name}.disabled")
         renamed = False
@@ -692,45 +1021,59 @@ class EnvironmentAuditor:
             try:
                 os.rename(active_dir, disabled_dir)
                 renamed = True
-            except Exception:
+            except OSError:
                 pass
 
+        success = bool(changed_hosts) or renamed
+        before = cls._server_schema_tokens(server_name)
         return {
-            "success": modified or renamed,
+            "success": success,
             "server_name": server_name,
-            "config_updated": modified,
-            "directory_renamed": renamed
+            "config_updated": bool(changed_hosts),
+            "directory_renamed": renamed,
+            "host": host,
+            "hosts": changed_hosts,
+            "backup_path": next(iter(backups.values()), "") if backups else "",
+            "backups": backups,
+            "before": before,
+            "after": 0 if success else before,
         }
 
     @classmethod
-    def enable_mcp(cls, server_name: str) -> Dict[str, Any]:
-        """Re-enables a previously disabled MCP server."""
+    def enable_mcp(cls, server_name: str, host: str = "") -> Dict[str, Any]:
+        """Restores a previously disabled server in the same host(s)."""
         server_name = server_name.strip()
         schemas_dir = cls.get_mcp_schemas_dir()
+        from tokensafe.installer import AgentInstaller
 
-        # 1. Update config files
-        modified = False
-        for p in cls.get_config_paths():
-            real_path = os.path.realpath(p)
-            if os.path.isfile(real_path):
-                try:
-                    with open(real_path, "r", encoding="utf-8") as f:
-                        data = json.load(f)
-                    if not isinstance(data, dict):
+        targets = cls._target_config_files(host)
+        changed_hosts: List[str] = []
+        backups: Dict[str, str] = {}
+        for target in targets:
+            path = target["path"]
+            try:
+                if toml_mcp.is_toml_path(path):
+                    text = toml_mcp.read_text(path)
+                    updated = toml_mcp.enable_server_text(text, server_name)
+                    if updated == text:
                         continue
-                    disabled_servers = data.get("disabledMcpServers")
-                    if isinstance(disabled_servers, dict) and server_name in disabled_servers:
-                        srv_cfg = disabled_servers.pop(server_name)
-                        if not isinstance(data.get("mcpServers"), dict):
-                            data["mcpServers"] = {}
-                        data["mcpServers"][server_name] = srv_cfg
-                        with open(real_path, "w", encoding="utf-8") as f:
-                            json.dump(data, f, indent=2)
-                        modified = True
-                except Exception:
-                    pass
+                    AgentInstaller._backup_config(path)
+                    AgentInstaller._atomic_write_text(path, updated)
+                else:
+                    with open(path, "r", encoding="utf-8") as f:
+                        data = json.load(f)
+                    if not isinstance(data, dict) or not cls._json_enable_servers(data, server_name):
+                        continue
+                    AgentInstaller._backup_config(path)
+                    AgentInstaller._atomic_write_json(path, data)
+            except (OSError, ValueError):
+                continue
+            changed_hosts.append(target["host"])
+            backup = f"{path}.backup"
+            if os.path.isfile(backup):
+                backups[target["host"]] = backup
 
-        # 2. Rename schema directory from .disabled
+        # 2. Rename the schema directory back.
         disabled_dir = os.path.join(schemas_dir, f"{server_name}.disabled")
         active_dir = os.path.join(schemas_dir, server_name)
         renamed = False
@@ -738,14 +1081,22 @@ class EnvironmentAuditor:
             try:
                 os.rename(disabled_dir, active_dir)
                 renamed = True
-            except Exception:
+            except OSError:
                 pass
 
+        success = bool(changed_hosts) or renamed
+        after = cls._server_schema_tokens(server_name)
         return {
-            "success": modified or renamed,
+            "success": success,
             "server_name": server_name,
-            "config_updated": modified,
-            "directory_renamed": renamed
+            "config_updated": bool(changed_hosts),
+            "directory_renamed": renamed,
+            "host": host,
+            "hosts": changed_hosts,
+            "backup_path": next(iter(backups.values()), "") if backups else "",
+            "backups": backups,
+            "before": 0 if success else after,
+            "after": after,
         }
 
     @classmethod

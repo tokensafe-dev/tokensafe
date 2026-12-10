@@ -96,6 +96,18 @@
         <div><span>Rules</span><b id="tax-rules">—</b></div>
       </div>
       <p class="note" id="tax-note">Static tax is measured locally.</p>
+      <dl class="version-rows" id="tax-servers" aria-label="MCP servers by host"></dl>
+    </article>
+
+    <article class="card grade" data-reveal>
+      <div class="card-top"><span class="eyebrow">Spend · API-equivalent</span><span class="tag" id="cost-basis">list prices</span></div>
+      <p class="metric"><span id="cost-usd">$0.00</span><span class="metric-unit">measured usage</span></p>
+      <div class="mini-rows">
+        <div><span>Fresh input</span><b id="cost-fresh">—</b></div>
+        <div><span>Cache read</span><b id="cost-cached">—</b></div>
+        <div><span>Output</span><b id="cost-output">—</b></div>
+      </div>
+      <p class="note" id="cost-note">Spend (API-equivalent at list prices).</p>
     </article>
 
     <article class="card steps" data-reveal>
@@ -266,6 +278,20 @@
     </dl>
     <div class="modal-actions">
       <button class="btn primary" data-close>Got it</button>
+    </div>
+  </div>
+</div>
+
+<div class="overlay" id="mcp-layer" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="mcp-title">
+    <span class="eyebrow">MCP server</span>
+    <h3 id="mcp-title">Disable server</h3>
+    <p class="note" id="mcp-impact">—</p>
+    <p class="mono dim" id="mcp-path">—</p>
+    <p class="note dim">Only this host's config is edited. A backup is kept next to it.</p>
+    <div class="modal-actions">
+      <button class="btn ghost" data-close>Cancel</button>
+      <button class="btn danger" id="mcp-disable-confirm">Disable</button>
     </div>
   </div>
 </div>

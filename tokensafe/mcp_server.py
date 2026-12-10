@@ -5560,6 +5560,21 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                  f"{footer_audit.get('reminded', 0)} reminded\n")
         text += (f"- God Nodes: {graph.get('calls', 0)} calls / {graph.get('sessions', 0)} sessions vs "
                  f"smart_read_file: {smart.get('calls', 0)} calls / {smart.get('sessions', 0)} sessions\n")
+
+        # Spend is not savings: this prices what the hosts actually billed,
+        # fresh and cached tokens separately, so a token ratio never stands in
+        # for a dollar figure.
+        cost = tracker.get_cost_summary()
+        if cost.get("prompt_tokens"):
+            text += "\n## Spend (API-equivalent at list prices)\n"
+            text += (f"- prompt {cost['prompt_tokens']:,} tokens · cache hit {cost['cache_hit_pct']}% · "
+                     f"${cost['usd_api_equiv']:,.4f}\n")
+            text += (f"- fresh {cost['fresh']:,} · cached {cost['cache_read']:,} · "
+                     f"written {cost['cache_write']:,} · output {cost['output']:,}\n")
+            if cost.get("unpriced_tokens"):
+                text += (f"- {cost['unpriced_tokens']:,} tokens on models without a published price "
+                         f"(left unpriced on purpose)\n")
+            text += f"- price snapshot {cost['pricing_snapshot']}\n"
         return {"content": [{"type": "text", "text": text}]}
 
     elif name == "get_turn_savings":
