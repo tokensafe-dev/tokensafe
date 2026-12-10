@@ -1994,11 +1994,13 @@ class MetricsTracker:
         steps = 0
         token_tools = 0
         turn_events = 0
+        unbound_tools = 0
         session_saved = 0
         session_measured = 0
         session_estimated = 0
         session_known = False
         basis = "unknown"
+        window = "none"
         unknown_reason = ""
 
         if conv:
@@ -2017,6 +2019,23 @@ class MetricsTracker:
                     binding = "exact" if bound_exact else "prompt"
                     since = anchor["timestamp"]
                     anchor_root = str(self._event_row(anchor)["details"].get("root") or "")
+                    # Report what the user has not seen yet: the window starts at
+                    # the previous footer, not at TURN_START. A TURN_START can land
+                    # after the first calls of its own turn (PreInvocation fallback,
+                    # a superseded prompt, a mid-turn Stop), and anchoring on it
+                    # silently dropped those calls. The first footer of a
+                    # conversation still starts at its TURN_START.
+                    window_id = int(anchor["id"])
+                    window = "turn"
+                    last_footer = cursor.execute(
+                        "SELECT id, timestamp FROM events WHERE event_type = 'FOOTER_SERVED'"
+                        " AND (conversation_id = ? OR (conversation_id IS NULL AND session_id = ?))"
+                        " ORDER BY id DESC LIMIT 1",
+                        (conv, conv),
+                    ).fetchone()
+                    if last_footer is not None:
+                        window_id = int(last_footer["id"])
+                        window = "since_last_footer"
                     cursor.execute(
                         "SELECT COALESCE(SUM(CASE WHEN measurement <> 'invalid' THEN 1 ELSE 0 END), 0) AS events,"
                         " COALESCE(SUM(CASE WHEN measurement = 'measured' THEN saved_tokens ELSE 0 END), 0) AS measured_saved,"
@@ -2033,7 +2052,7 @@ class MetricsTracker:
                         " AND NOT (event_type IN ('MCP_TOOL_USED','TOOL_CALL')"
                         "          AND details LIKE '%\"tool\": \"session_context\"%')"
                         " AND (conversation_id = ? OR (conversation_id IS NULL AND session_id = ?))",
-                        (int(anchor["id"]), conv, conv),
+                        (window_id, conv, conv),
                     )
                     row = cursor.fetchone()
                     turn_events = int(row["events"] or 0)
@@ -2042,6 +2061,22 @@ class MetricsTracker:
                     token_tools = max(int(row["mcp_uses"] or 0), int(row["mcp_tool_calls"] or 0))
                     host_steps = max(int(row["host_calls"] or 0), int(row["command_filters"] or 0))
                     steps = host_steps + token_tools
+                    if turn_events == 0 and token_tools == 0:
+                        # A missing PreToolUse marker for an MCP tool (older
+                        # hooks.json did not match mcp__tokensafe__*) leaves the
+                        # call with no conversation_id, so the bound window above
+                        # sees nothing. Count those calls as unbound instead of
+                        # claiming "no calls this turn".
+                        urow = cursor.execute(
+                            "SELECT COUNT(*) AS n FROM events WHERE id > ?"
+                            " AND measurement <> 'invalid'"
+                            " AND conversation_id IS NULL"
+                            " AND session_id LIKE 'mcp%'"
+                            " AND event_type IN ('MCP_TOOL_USED','TOOL_CALL')"
+                            " AND NOT (details LIKE '%\"tool\": \"session_context\"%')",
+                            (window_id,),
+                        ).fetchone()
+                        unbound_tools = int(urow["n"] or 0) if urow else 0
                     # Basis follows the money, not the event count: a measured
                     # zero-value TOOL_CALL used to force "+0 tokens" while the
                     # real estimated savings sat in estimated_saved.
@@ -2055,6 +2090,8 @@ class MetricsTracker:
                         # zero measured shadowing real estimated savings, which
                         # the branch above now wins.
                         basis = "measured"
+                    elif unbound_tools > 0:
+                        basis = "partial"
                     elif boundary_known:
                         basis = "none"
                     try:
@@ -2101,6 +2138,12 @@ class MetricsTracker:
                 f"no TURN_START for conversation '{conv}' in the metrics DB; "
                 "the turn boundary is unknown (the footer says so)."
             )
+        elif turn_events == 0 and unbound_tools > 0:
+            note = (
+                f"the TURN_START is known, but {unbound_tools} TokenSafe call(s) in this window "
+                "were recorded without a conversation marker; the footer says unbound, not zero. "
+                "Run `tokensafe repair` so the MCP PreToolUse matcher is installed."
+            )
         elif turn_events == 0:
             note = (
                 "the TURN_START is known and no TokenSafe event followed it; "
@@ -2108,6 +2151,9 @@ class MetricsTracker:
             )
         else:
             note = "quote saved_tokens/steps/total_measured_tokens; Session is hook + MCP for this conversation"
+        if window == "since_last_footer":
+            note += (" window=since_last_footer: the TURN_START landed after the first calls of "
+                     "this turn, so the footer counts everything since the previous one.")
         if binding == "prompt":
             note += (" binding=prompt: the per-call marker was missing; the single live prompt "
                      "marker for this workspace was used.")
@@ -2121,10 +2167,15 @@ class MetricsTracker:
             unknown_reason = "no_turn_start"
         elif binding == "unknown":
             unknown_reason = binding_reason or "ambiguous_windows"
+        elif basis == "partial":
+            unknown_reason = "unbound_events"
         if not boundary_known:
             turn_label = "turn boundary unknown"
-            if unknown_reason:
-                turn_label += f" ({unknown_reason})"
+        elif turn_saved == 0 and turn_saved_estimated == 0 and token_tools == 0 and unbound_tools > 0:
+            plural = "" if unbound_tools == 1 else "s"
+            turn_label = f"{unbound_tools} unbound call{plural} | savings unavailable"
+        elif turn_saved == 0 and turn_saved_estimated == 0 and token_tools == 0:
+            turn_label = f"no TokenSafe calls this turn | {steps} steps"
         elif turn_saved == 0 and turn_saved_estimated == 0 and token_tools == 0:
             turn_label = f"no TokenSafe calls this turn | {steps} steps"
         else:
@@ -2182,6 +2233,8 @@ class MetricsTracker:
             "steps": steps,
             "token_tools": token_tools,
             "turn_events": turn_events,
+            "unbound_tools": unbound_tools,
+            "window": window,
             "total_measured_tokens": total_measured,
             "session_saved_tokens": session_saved,
             "session_measured_tokens": session_measured,

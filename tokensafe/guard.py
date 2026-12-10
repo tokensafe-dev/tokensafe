@@ -729,7 +729,7 @@ class TokenSafeGuard:
                     )
 
         # 5. Raw Code Search Interception (Enforce TokenSafe MCP tools over terminal grep/find)
-        code_search_err = cls._check_raw_code_search(cmd)
+        code_search_err = cls._check_raw_code_search(cmd, cwd)
         if code_search_err:
             return GuardResult(
                 blocked=True,
@@ -786,8 +786,31 @@ class TokenSafeGuard:
                     )
         return None
 
+    # Build output, dependency and temp trees are artifacts, not the code graph:
+    # searching them is not "reading source instead of the graph", and blocking
+    # it cost three round trips on 2026-12-10 (dist/assets, /tmp/live-bundle.js).
+    NON_SOURCE_DIRS = ("dist", "build", "out", ".next", "coverage", "target",
+                       "vendor", "node_modules", "__pycache__", ".venv", "venv",
+                       ".cache", ".git")
+    TEMP_ROOTS = ("/tmp", "/private/tmp", "/var/tmp", "/private/var/folders")
+
     @classmethod
-    def _has_code_target_in_args(cls, cmd_tok: str, cmd_args: List[str]) -> bool:
+    def _is_non_source_path(cls, path: str, cwd: str = "") -> bool:
+        """True when a grep/rg/find target is build output, a dependency tree or temp."""
+        raw = str(path or "").strip().strip("'\"")
+        if not raw:
+            return False
+        expanded = os.path.expandvars(os.path.expanduser(raw))
+        absolute = expanded if os.path.isabs(expanded) else os.path.join(cwd or os.getcwd(), expanded)
+        absolute = os.path.normpath(absolute)
+        for root in cls.TEMP_ROOTS:
+            if absolute == root or absolute.startswith(root + os.sep):
+                return True
+        parts = [p for p in absolute.split(os.sep) if p]
+        return any(p in cls.NON_SOURCE_DIRS for p in parts)
+
+    @classmethod
+    def _has_code_target_in_args(cls, cmd_tok: str, cmd_args: List[str], cwd: str = "") -> bool:
         """Separates grep/rg/find pattern vs path args so grep 'app' server.log is not flagged."""
         positionals: List[str] = []
         skip_next = False
@@ -811,6 +834,8 @@ class TokenSafeGuard:
             path_args = positionals
 
         for p in path_args:
+            if cls._is_non_source_path(p, cwd):
+                continue
             if cls._mentions_code_ext(p.lower()):
                 return True
             segs = [s for s in re.split(r"[/\\]", p.strip("\"'")) if s]
@@ -819,7 +844,7 @@ class TokenSafeGuard:
         return False
 
     @classmethod
-    def _check_raw_code_search(cls, cmd: str) -> Optional[str]:
+    def _check_raw_code_search(cls, cmd: str, cwd: str = "") -> Optional[str]:
         """
         Detects unconstrained terminal code searches (grep/rg/find targeting source files).
         Quote-aware splitting catches piped bypasses (rg foo src/ | head) while
@@ -876,6 +901,12 @@ class TokenSafeGuard:
                     # are what the MCP search replaces.
                     positionals = [a for a in effective_args if not a.startswith("-")]
                     path_args = positionals[1:] if positionals else []
+                    search_root = cwd or os.getcwd()
+                    # Artifacts are not the code graph: rg foo dist/ is allowed.
+                    if path_args and all(
+                        cls._is_non_source_path(p, search_root) for p in path_args
+                    ):
+                        continue
                     is_recursive_grep = (cmd_tok in ("grep", "egrep") or is_git_grep) and any(
                         (a.startswith("-") and not a.startswith("--") and ("r" in a or "R" in a)) or a == "--recursive"
                         for a in effective_args
@@ -884,18 +915,23 @@ class TokenSafeGuard:
                     # A flag value (`-C 15`) is a positional too: judge by the one
                     # positional that resolves to an existing file.
                     existing_files = [
-                        p for p in path_args if os.path.isfile(os.path.join(os.getcwd(), p))
+                        p for p in path_args if os.path.isfile(os.path.join(search_root, p))
                     ]
                     single_file = (
                         len(existing_files) == 1
                         and not is_recursive_grep
                         and not any(ch in existing_files[0] for ch in "*?[")
-                        and not any(os.path.isdir(os.path.join(os.getcwd(), p)) for p in path_args)
+                        and not any(os.path.isdir(os.path.join(search_root, p)) for p in path_args)
                     )
                     if single_file:
                         continue
-                    has_code_ext = any(cls._mentions_code_ext(p) for p in path_args)
-                    has_code_dir = cls._has_code_target_in_args("grep" if is_git_grep else cmd_tok, effective_args)
+                    has_code_ext = any(
+                        cls._mentions_code_ext(p)
+                        for p in path_args
+                        if not cls._is_non_source_path(p, search_root)
+                    )
+                    has_code_dir = cls._has_code_target_in_args(
+                        "grep" if is_git_grep else cmd_tok, effective_args, search_root)
                     # git grep without a single-file target is a repo-wide search.
                     if has_code_ext or has_code_dir or is_recursive_grep or is_rg or is_git_grep:
                         return cls._raw_search_blocked(sub_cmd)
@@ -907,13 +943,24 @@ class TokenSafeGuard:
                         not a.startswith("-") for a in cmd_args
                     ):
                         continue
+                    fd_paths = [a for a in cmd_args if not a.startswith("-")][1:]
+                    if fd_paths and all(
+                        cls._is_non_source_path(a, cwd or os.getcwd()) for a in fd_paths
+                    ):
+                        continue
                     return cls._raw_search_blocked(sub_cmd)
 
                 elif cmd_tok == "find":
                     # Whole extension only: a substring test took `.js` in
                     # `package.json`, `.c` in `.cfg` and `.h` in `.html` for code.
+                    find_roots = [a for a in cmd_args if not a.startswith("-")][:1]
+                    if find_roots and all(
+                        cls._is_non_source_path(a, cwd or os.getcwd()) for a in find_roots
+                    ):
+                        continue
                     has_code_ext = cls._mentions_code_ext(sub_cmd)
-                    has_code_dir = cls._has_code_target_in_args(cmd_tok, cmd_args) or bool(cls._CODE_DIR_RE.search(sub_cmd))
+                    has_code_dir = cls._has_code_target_in_args(
+                        cmd_tok, cmd_args, cwd or os.getcwd()) or bool(cls._CODE_DIR_RE.search(sub_cmd))
                     is_root_file_crawl = any(a in (".", "./") for a in cmd_args[:2]) and ("-type" in cmd_args and "f" in cmd_args)
                     if has_code_ext or has_code_dir or is_root_file_crawl:
                         return (
@@ -925,9 +972,22 @@ class TokenSafeGuard:
         return None
 
     @staticmethod
-    def _raw_search_blocked(command: str) -> str:
+    def _search_reroute_hint(command: str) -> str:
+        """The same search as a ready-to-paste scoped_search call."""
+        tokens = [t for t in re.split(r"\s+", command.strip()) if t]
+        for i, token in enumerate(tokens):
+            if token.rsplit("/", 1)[-1] in ("grep", "egrep", "rg", "ripgrep", "ag", "ack"):
+                rest = [a for a in tokens[i + 1:] if not a.startswith("-")]
+                if rest:
+                    return f"scoped_search(query={rest[0]!r}, path='.')"
+        return "scoped_search(query='<pattern>', path='.')"
+
+    @classmethod
+    def _raw_search_blocked(cls, command: str) -> str:
+        hint = cls._search_reroute_hint(command)
         return (
             f"Raw terminal code search blocked: '{command}'. "
+            f"Same query through MCP: {hint}\n"
             f"TokenSafe Protocol mandates using MCP tools to prevent context window bloat:\n"
             f"• To search keywords, symbols, or configs: call 'tokensafe:scoped_search(query, scope)'\n"
             f"• To inspect definitions/symbols in a file: call 'tokensafe:smart_read_file(path, symbol)'\n"

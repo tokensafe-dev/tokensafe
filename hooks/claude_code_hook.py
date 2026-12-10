@@ -426,6 +426,27 @@ def handle(event: str, payload: dict, agent: str = AGENT) -> dict:
             note_mcp_tool_used(tool, session_id=session_id, agent=agent)
         except Exception:
             pass
+        # `steps` counts real host work: without a zero-value HOST_TOOL_CALL a
+        # turn that only ran Bash reported "0 steps" on ZCode/Claude. MCP tools
+        # are already counted by MCP_TOOL_USED, so they are skipped here (same
+        # rule as the Antigravity PostToolUse hook).
+        try:
+            from tokensafe.protocol_enforcement import normalize_mcp_tool
+            mcp_tool = normalize_mcp_tool(tool)
+        except Exception:
+            mcp_tool = ""
+        if not mcp_tool and tool and tool != "session_context" and session_id:
+            try:
+                from tokensafe.metrics import MetricsTracker
+                MetricsTracker().record_event(
+                    session_id=session_id,
+                    event_type="HOST_TOOL_CALL",
+                    original_tokens=0,
+                    optimized_tokens=0,
+                    details={"tool": tool, "agent": agent},
+                )
+            except Exception:
+                pass
         compacted, orig, new = None, 0, 0
         try:
             from tokensafe.command_sanitizer import CommandSanitizer

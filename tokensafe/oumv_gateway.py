@@ -1649,7 +1649,8 @@ class OUMVGateway:
             try:
                 from tokensafe.team_cache import TeamCache
                 from tokensafe.tokenizer import count_tokens
-                clean = {k: v for k, v in result.items() if k not in ("workspace", "timestamp")}
+                clean = {k: v for k, v in result.items()
+                         if k not in ("workspace", "timestamp", "runtime")}
                 payload = json.dumps(clean, ensure_ascii=False)
                 if len(payload.encode("utf-8")) <= 262_144:
                     saved = 0

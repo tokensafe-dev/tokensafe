@@ -55,10 +55,10 @@ TOKENSAFE_DIRECTIVES = (
     "• Prohibited File Edits: NEVER use 'sed -i', 'perl -i', or stream editors to modify source files, and NEVER suppress errors with '2>/dev/null'. Use apply_edits for multi-hunk/multi-file edits; 'edit_file' for single exact-string replacements.\n"
     "• OUMV (use it when the SessionStart routing brief marks this workspace OUMV-supported): when the file/symbol is known, call oumv(action='brief', target='<file|symbol>') before a first file read; call oumv(action='status') only when the root/stack is unknown. A DISCONNECTED live runtime does not mean OUMV is unavailable: brief/observe/understand/graph/index work offline. Call oumv(action='understand', query='impact', target='<file>') before edits. Read actions work offline via the static graph; verify/mutate/preview/build need Solo or higher. Stacks without an adapter (Nest/Hono/Koa, Svelte, Go/Echo; Flask/Django mount explicitly as WSGI) use repo_map/smart_read_file/scoped_search.\n"
     "• Proof-of-Savings Footer: on tool-using turns call session_context(action='turn') last and append its footer verbatim; never print \"MCP not attached\" unless session_context is absent from your advertised tool list.\n"
-    "• OUMV LIVE: a live runtime bridge is active; for routes/components/state call oumv(action='observe'|'understand') before reading files, and oumv(action='verify') after edits. smart_read_file delegates supported file/symbol reads to oumv brief.\n"
+    "• OUMV LIVE: a live runtime bridge is active; for routes/components/state call oumv(action='observe'|'understand') before reading files, and oumv(action='verify') after edits. A supported file/symbol read is served from the OUMV brief while the graph is warm (TOKENSAFE_OUMV_READ=static|live|off; static is the default).\n"
     "• Multi-Root Sessions: the OUMV routing brief is classified PER workspace root (hosts that report several folders get every root listed). A single-root verdict never describes another repo — before editing a repo outside the listed roots, call 'oumv' with workspace_dir='<that repo>'; never conclude 'OUMV is unavailable' from one root's line. For ANY tool call outside the session root pass root='<absolute repo>' (scoped_search/smart_read_file/repo_map/apply_edits accept it; session_context(action='turn') too); a 0-match or partial search means the root is wrong or too wide — re-run with the correct root/narrower project_path before concluding. The 'tokensafe:<tool>' spelling is shorthand, NOT a callable name; call the exact MCP tool name from your tool list.\n"
     "• Cross-Session Memory: For prior-session context or why a choice was made, query 'session_context(action=\"recall_transcript\", query=...)' (or drill down with id='<session>:<index>') and 'session_context(action=\"recall\")'; record lasting architectural decisions/preferences via 'session_context(action=\"remember\", kind=\"decision\"|\"preference\", text=..., files=[...])' and check 'mistakes' before retrying failed approaches.\n"
-    "• String Catalogs (i18n): NEVER read a whole messages/<locale>/*.ts catalog, and never spawn one subagent per locale that each re-reads the English files. Run 'tokensafe dict lint --locale <l> --base en' (MCP: run_helper(action='dict', command='lint --locale <l>')) to get only the suspect keys, then patch them with 'tokensafe dict apply --locale <l> --patch patch.json' (add --dry-run first). smart_read_file on a catalog returns a digest by design; 'dict show --keys a.b' returns exact values."
+    "• String Catalogs (i18n): NEVER read a whole messages/<locale>/*.ts catalog, and never spawn one subagent per locale that each re-reads the English files. Run 'tokensafe dict lint --locale <l> --base en' (MCP: run_helper(action='dict', command='lint --locale <l>')) to get only the suspect keys, then patch them with 'tokensafe dict apply --locale <l> --patch @patch.json' (add --dry-run first; --add --after <key> creates a new flat key). smart_read_file on a catalog returns a digest by design; 'dict show --keys a.b' returns exact values."
 )
 
 # Long bullets that only matter when the workspace has that surface. The
@@ -1248,14 +1248,19 @@ def evaluate_cc_pre_tool_use(payload: Dict[str, Any], agent: str) -> Dict[str, A
     tp = str(payload.get("transcript_path") or "")
     canon = canonical_tool_name(tool)
 
-    def _cc_decision(decision: str, reason: str) -> Dict[str, Any]:
-        return {
+    def _cc_decision(decision: str, reason: str, updated_input: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {
             "hookSpecificOutput": {
                 "hookEventName": "PreToolUse",
                 "permissionDecision": decision,
                 "permissionDecisionReason": reason,
             }
         }
+        if updated_input is not None:
+            # Hosts that support it substitute the input and run the tool, so a
+            # deterministic repair costs no round trip.
+            payload["hookSpecificOutput"]["updatedInput"] = updated_input
+        return payload
 
     # 1. Loop Detector Guard (all tools)
     try:
@@ -1327,6 +1332,12 @@ def evaluate_cc_pre_tool_use(payload: Dict[str, Any], agent: str) -> Dict[str, A
             from tokensafe.command_sanitizer import CommandSanitizer
             fixed_cmd, rep_reason, rep_class = CommandSanitizer.classify_repair(command, cwd=cwd)
             if fixed_cmd and rep_class in (1, 2, 3):
+                auto = os.environ.get("TOKENSAFE_COMMAND_REPAIR_AUTO", "1") != "0"
+                patched = dict(tool_input)
+                if "CommandLine" in patched:
+                    patched["CommandLine"] = fixed_cmd
+                if "command" in patched or "CommandLine" not in patched:
+                    patched["command"] = fixed_cmd
                 tracker = _get_tracker()
                 if tracker:
                     try:
@@ -1335,10 +1346,21 @@ def evaluate_cc_pre_tool_use(payload: Dict[str, Any], agent: str) -> Dict[str, A
                             event_type="COMMAND_REPAIR",
                             original_tokens=0,
                             optimized_tokens=0,
-                            details={"agent": agent, "rule_class": rep_class, "reason": rep_reason},
+                            details={"agent": agent, "rule_class": rep_class,
+                                     "reason": rep_reason,
+                                     "applied": "auto" if auto else "ask"},
                         )
                     except Exception:
                         pass
+                if auto:
+                    # Classes 1-3 are deterministic rewrites of the same
+                    # command (pipefail, pkill quoting, timeout), so substitute
+                    # the input instead of denying and burning a round trip.
+                    return _cc_decision(
+                        "allow",
+                        f"[TokenSafe Command Repair] {rep_reason}. The repaired command is already substituted.",
+                        patched,
+                    )
                 return _cc_decision(
                     "deny",
                     f"[TokenSafe Command Repair] {rep_reason}. Retry with: {fixed_cmd}",

@@ -94,6 +94,48 @@ class HostSessionBindingTest(unittest.TestCase):
         self.assertEqual(turn["turn_events"], 0)
         self.assertIn("no TokenSafe calls this turn", turn["footer"])
 
+    def test_unbound_mcp_calls_make_the_footer_partial_not_zero(self):
+        # Older hooks.json had no PreToolUse matcher for mcp__tokensafe__*, so
+        # the call was recorded with no conversation_id and the bound window
+        # stayed empty. The footer must say "unbound", not "no calls".
+        tracker = self._tracker()
+        record_turn_start(tracker, "convD", root=self.root, agent="zcode", prompt_hash="d")
+        tracker.record_event("mcp:zcode", "TOOL_CALL", 0, 0,
+                             measurement="estimated", conversation_id="",
+                             details={"tool": "scoped_search"})
+        tracker.record_event("mcp:zcode", "TOOL_CALL", 0, 0,
+                             measurement="estimated", conversation_id="",
+                             details={"tool": "apply_edits"})
+        turn = tracker.get_turn_summary(root=self.root, session_id="mcp:zcode",
+                                        conversation_id="convD")
+        self.assertEqual(turn["unbound_tools"], 2)
+        self.assertEqual(turn["basis"], "partial")
+        self.assertEqual(turn["unknown_reason"], "unbound_events")
+        self.assertIn("2 unbound calls", turn["footer"])
+        self.assertNotIn("no TokenSafe calls this turn", turn["footer"])
+        self.assertIn("unbound", turn["note"])
+
+    def test_a_late_turn_start_does_not_swallow_the_calls_before_it(self):
+        # The PreInvocation fallback writes TURN_START after the first calls of
+        # the turn. Anchoring on it dropped them and the footer read "no calls";
+        # the window starts at the previous footer instead.
+        tracker = self._tracker()
+        record_turn_start(tracker, "convF", root=self.root, agent="zcode", prompt_hash="f")
+        tracker.record_event("mcp:zcode", "TOOL_CALL", 0, 0, measurement="measured",
+                             conversation_id="convF", details={"tool": "scoped_search"})
+        tracker.get_turn_summary(root=self.root, session_id="mcp:zcode", conversation_id="convF")
+        tracker.record_event("mcp:zcode", "FOOTER_SERVED", 0, 0, measurement="estimated",
+                             conversation_id="convF", details={"action": "turn"})
+        # late anchor: this TURN_START lands after the call below is made
+        record_turn_start(tracker, "convF", root=self.root, agent="zcode", prompt_hash="f2")
+        tracker.record_event("mcp:zcode", "TOOL_CALL", 0, 0, measurement="measured",
+                             conversation_id="convF", details={"tool": "apply_edits"})
+        turn = tracker.get_turn_summary(root=self.root, session_id="mcp:zcode",
+                                        conversation_id="convF")
+        self.assertEqual(turn["window"], "since_last_footer")
+        self.assertEqual(turn["token_tools"], 1)
+        self.assertIn("window=since_last_footer", turn["note"])
+
     def test_tool_marker_matches_normalized_name_and_args(self):
         record_tool_call("convA", self.root, "antigravity",
                          "mcp_tokensafe_tokensafe_smart_read_file",

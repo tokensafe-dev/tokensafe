@@ -187,6 +187,9 @@ class TestPreToolUseAllAgents(unittest.TestCase):
         cc_data = json.load(open(os.path.join(fake_home, ".claude", "settings.json")))
         cc_matchers = {e.get("matcher") for e in cc_data["hooks"]["PreToolUse"]}
         self.assertIn("Read", cc_matchers)
+        # TokenSafe's own MCP tools need their own matcher: without it their
+        # TOOL_CALL rows carry no conversation_id and a bound turn looks empty.
+        self.assertIn("mcp__tokensafe__.*", cc_matchers)
 
         kimi_toml = open(os.path.join(fake_home, ".kimi-code", "config.toml")).read()
         self.assertIn('matcher = "Edit"', kimi_toml)

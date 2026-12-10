@@ -75,6 +75,37 @@ class DelegationTest(_TempRepo):
         self.assertEqual(brief.call_count, 0)
         self.assertIn("demo", res["content"][0]["text"])
 
+    def test_static_graph_without_a_bridge_serves_the_brief(self):
+        # The protocol promised OUMV-first reads; requiring a live dev server
+        # made that promise dead (0 of 46 reads delegated on 2026-12-10).
+        with patch("tokensafe.mcp_server._oumv_live", return_value=False), \
+             patch("tokensafe.mcp_server._oumv_supported_path", return_value=True), \
+             patch("tokensafe.mcp_server._oumv_graph_warm", return_value=True), \
+             patch.dict(os.environ, {"TOKENSAFE_OUMV_READ": "static"}), \
+             patch("tokensafe.mcp_server._oumv_brief_text",
+                   return_value='{"target":"app.ts","targetResolved":true}'):
+            res = self._call()
+        self.assertTrue(res.get("_oumv_delegated"))
+        self.assertIn("// [TS: oumv brief app.ts]", res["content"][0]["text"])
+
+    def test_read_mode_live_keeps_the_bridge_gate(self):
+        with patch("tokensafe.mcp_server._oumv_live", return_value=False), \
+             patch("tokensafe.mcp_server._oumv_supported_path", return_value=True), \
+             patch("tokensafe.mcp_server._oumv_graph_warm", return_value=True), \
+             patch.dict(os.environ, {"TOKENSAFE_OUMV_READ": "live"}), \
+             patch("tokensafe.mcp_server._oumv_brief_text") as brief:
+            res = self._call()
+        self.assertFalse(res.get("_oumv_delegated"))
+        self.assertEqual(brief.call_count, 0)
+
+    def test_read_mode_off_disables_delegation(self):
+        p1, p2, p3 = self._live()
+        with p1, p2, p3, patch.dict(os.environ, {"TOKENSAFE_OUMV_READ": "off"}), \
+             patch("tokensafe.mcp_server._oumv_brief_text") as brief:
+            res = self._call()
+        self.assertFalse(res.get("_oumv_delegated"))
+        self.assertEqual(brief.call_count, 0)
+
     def test_ranged_read_bypasses_delegation(self):
         p1, p2, p3 = self._live()
         with p1, p2, p3, patch("tokensafe.mcp_server._oumv_brief_text") as brief:

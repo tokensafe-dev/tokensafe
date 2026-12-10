@@ -405,6 +405,15 @@ def _compact_brief(brief: Dict[str, Any]) -> Dict[str, Any]:
     return brief
 
 
+def _runtime_live(workspace: str) -> bool:
+    """Cheap liveness probe: a trusted descriptor whose port is listening."""
+    try:
+        from tokensafe.oumv_gateway import OUMVGateway
+        return bool(OUMVGateway.get_live_ports(workspace))
+    except Exception:
+        return False
+
+
 def build_brief(workspace: str, target: str, symbol: Optional[str] = None,
                 verbose: bool = False) -> Dict[str, Any]:
     """Builds the single-call brief for one file or symbol."""
@@ -441,6 +450,9 @@ def build_brief(workspace: str, target: str, symbol: Optional[str] = None,
     # with symbols of another.
     with graph.snapshot():
         brief = _build_brief_from_graph(graph, raw, symbol, evidence)
+    # The brief is static either way; this says whether a live dev server was
+    # reachable, so the caller knows a runtime-confirmed answer exists.
+    brief["runtime"] = "LIVE" if _runtime_live(workspace) else "STATIC"
     return brief if verbose else _compact_brief(brief)
 
 

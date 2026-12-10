@@ -53,14 +53,14 @@ class TestMultilineHint(unittest.TestCase):
         with open(self.path, "w", encoding="utf-8") as handle:
             handle.write("a\nb\nc\n")
 
-    def _dispatch(self, hunk, **extra):
+    def _dispatch(self, hunk, path="app.py", **extra):
         from unittest.mock import MagicMock
 
         tracker = MagicMock()
         args = {
             "root": self.ws,
             "verify": "off",
-            "edits": [{"path": "app.py", "hunks": [hunk]}],
+            "edits": [{"path": path, "hunks": [hunk]}],
         }
         args.update(extra)
         with mock.patch("tokensafe.mcp_server._get_safe_tracker", return_value=tracker):
@@ -88,6 +88,39 @@ class TestMultilineHint(unittest.TestCase):
         self.assertIn("Applied", text)
         self.assertNotIn("hint:", text)
         self.assertNotIn("APPLY_EDITS_MULTILINE_STRING", events)
+
+
+    def test_replacement_file_carries_dense_code_without_escaping(self):
+        # Code with quotes and backslashes is what killed five calls on
+        # 2026-12-10 before they reached the server: the payload now carries a
+        # path, not the source text.
+        snippet = os.path.join(self.ws, "snippet.txt")
+        with open(snippet, "w", encoding="utf-8") as handle:
+            handle.write('say("a\\"b")  # back\\slash\n')
+        text, _ = self._dispatch(
+            {"start_line": 2, "end_line": 2, "replacement_file": "snippet.txt"},
+            allow_unread_range=True,
+        )
+        self.assertIn("Applied", text)
+        with open(self.path, encoding="utf-8") as handle:
+            self.assertIn('say("a\\"b")', handle.read())
+
+    def test_hunk_level_allow_unread_range_is_honoured(self):
+        with open(os.path.join(self.ws, "big.py"), "w", encoding="utf-8") as handle:
+            handle.write("".join(f"line{i}\n" for i in range(1, 121)))
+        text, _ = self._dispatch(
+            {"start_line": 100, "end_line": 101, "replacement": ["X", "Y"],
+             "allow_unread_range": True},
+            path="big.py",
+        )
+        self.assertIn("Applied", text)
+
+    def test_a_missing_replacement_file_is_named(self):
+        text, _ = self._dispatch(
+            {"start_line": 1, "end_line": 1, "replacement_file": "nope.txt"},
+            allow_unread_range=True,
+        )
+        self.assertIn("replacement_file 'nope.txt' is not readable", text)
 
 
 if __name__ == "__main__":

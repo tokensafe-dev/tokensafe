@@ -1664,12 +1664,15 @@ def main(argv: Optional[List[str]] = None):
                 "\n  tokensafe dict lint --locale ru [--base en] [--severity high|all] [--limit N] [--json]"
                 "\n  tokensafe dict coverage [--base en] [--json]"
                 "\n  tokensafe dict show --locale ru --keys a.b,c.d [--json]"
-                "\n  tokensafe dict apply --locale ru --patch patch.json [--dry-run]"
+                "\n  tokensafe dict apply --locale ru --patch @patch.json [--dry-run]"
+                "\n  tokensafe dict apply --locale ru --patch @patch.json --add --after reviewGate.hero"
                 "\n"
                 "\n  Lint lists only suspect keys — untranslated, missing, orphan, placeholder"
                 "\n  drift, English leakage, brand loss, length outliers, calque smells."
                 "\n  apply writes values back in place: formatting, comments and key order"
-                "\n  are preserved byte-for-byte. --root picks the project (default: cwd).\n"
+                "\n  are preserved byte-for-byte. --patch takes @file (a path) or inline JSON."
+                "\n  --add --after <key> inserts a NEW flat key after that key's line."
+                "\n  --root picks the project (default: cwd).\n"
             )
             return
 
@@ -1686,6 +1689,8 @@ def main(argv: Optional[List[str]] = None):
             "severity": _dflag("--severity", "all"),
             "limit": _dflag("--limit", "0"),
             "dry_run": "1" if "--dry-run" in args else _dflag("--dry-run"),
+            "add": "1" if "--add" in args else "",
+            "after": _dflag("--after"),
         }
         try:
             text, payload = _dict.run_command(messages_dir, sub, flags)

@@ -79,7 +79,7 @@ need Solo+. Supported stacks, wire methods and error codes: see the `oumv-protoc
 Never read a whole `messages/<locale>/*.ts` or `locales/*.json` catalog, and never fan out one
 subagent per locale. `run_helper(action='dict', command='lint --locale <l> --base en')` returns
 only the suspect keys (untranslated, missing, orphan, placeholder drift, English leakage);
-write back with `dict apply --locale <l> --patch patch.json` after `--dry-run` — it is
+write back with `dict apply --locale <l> --patch @patch.json` after `--dry-run` — it is
 byte-preserving. `dict show --keys a.b` returns exact values.
 
 ## References

@@ -2964,6 +2964,45 @@ class CodeGraph:
             "provenance": "static",
         }
 
+    def _repo_rel_name(self, rel_path: str) -> str:
+        raw = (rel_path or "").strip().replace("\\", "/")
+        if os.path.isabs(raw):
+            try:
+                raw = os.path.relpath(raw, self.root_dir)
+            except ValueError:
+                pass
+        raw = os.path.normpath(raw).replace("\\", "/")
+        while raw.startswith("./"):
+            raw = raw[2:]
+        return raw.lstrip("/")
+
+    def symbol_names(self, rel_path: str) -> set:
+        """Bare symbol names declared by one file (warm graph, no scan)."""
+        raw = self._repo_rel_name(rel_path)
+        return {
+            str(key).split("::")[-1].split(".")[-1]
+            for key in self.file_symbols.get(raw, [])
+        }
+
+    def unreferenced_symbols(self, rel_path: str, before: set) -> List[str]:
+        """Names that existed before an edit and have no references left now.
+
+        Called after the edited file is re-indexed: a symbol whose declaration
+        disappeared and whose call edges are gone is dead code, which no
+        importer/caller count on the file can show.
+        """
+        raw = self._repo_rel_name(rel_path)
+        gone = sorted(set(before or set()) - self.symbol_names(rel_path))
+        dead: List[str] = []
+        for name in gone:
+            external = [
+                caller for caller in self.rev_edges.get(f"call:{name}", set())
+                if isinstance(caller, str) and caller.split("::")[0] != raw
+            ]
+            if not external:
+                dead.append(name)
+        return dead
+
     def get_import_neighborhood(self, rel_path: str, limit: int = 40) -> Dict[str, Any]:
         """Direct importers and imported files for one file (file-level edges).
 

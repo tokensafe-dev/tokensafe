@@ -2,6 +2,53 @@
 
 ## Unreleased
 
+### Fixed — footer truth, executing repair, scoped guards, no-escape edits (5.11.5)
+
+- **`steps` counts host tools on ZCode/Claude.** Only the Antigravity
+  PostToolUse hook wrote a zero-value `HOST_TOOL_CALL`, so a turn that ran
+  `Bash` and MCP tools printed `no TokenSafe calls this turn | 0 steps`.
+  The Claude/ZCode hook records one per non-MCP host tool now.
+- **The footer window starts at the previous footer.** A `TURN_START` can land
+  after the first calls of its own turn (PreInvocation fallback, superseded
+  prompt, mid-turn Stop); anchoring on it dropped those calls. Calls recorded
+  without a conversation marker are reported as `N unbound calls`
+  (`basis=partial`) instead of zero.
+- **MCP tools get a PreToolUse matcher.** Without `mcp__tokensafe__.*` their
+  `TOOL_CALL` rows carried no `conversation_id`, so a bound window looked
+  empty.
+- **Command Repair executes classes 1-3.** `set -o pipefail`, `pkill` quoting
+  and `timeout` rewrites are returned as `updatedInput` and run, instead of a
+  deny plus a retry. `TOKENSAFE_COMMAND_REPAIR_AUTO=0` restores the deny;
+  class 4 (pytest to `tokensafe tests`) still denies because it changes the
+  tool.
+- **Raw-search guard scoped to real source.** Relative targets resolve against
+  the command's cwd (not the hook's), and `dist/`, `build/`, `out/`,
+  `node_modules/`, caches and temp roots are allowed: `rg foo dist/` and
+  `find /tmp -name '*.js'` are artifact inspection. Source trees stay blocked
+  and the block now names the exact `scoped_search` call.
+- **`apply_edits` without escaped source text.** A hunk may take its text from
+  `replacement_file` (UTF-8, 256 KB cap): five calls on 2026-12-10 died as
+  "could not be parsed as JSON" before the server saw them. `allow_unread_range`
+  is accepted per hunk as well as at the top level.
+- **`smart_read_file` records `FileState`.** A read satisfies the stale-edit
+  check even where PostToolUse does not deliver MCP calls.
+
+### Added — dict --add, static OUMV reads, dead-code hint (5.11.5)
+
+- **`dict apply --add --after <key>`** inserts a new flat key after the
+  anchor's line, byte-preserving, with the same round-trip check. Adding keys
+  across 15 locales no longer needs hand edits. `--patch` is documented as
+  `@file`, the only form that ever worked.
+- **OUMV reads without a live bridge.** `TOKENSAFE_OUMV_READ` (`static` by
+  default, `live`/`off` available) serves a supported file/symbol from the
+  graph brief when the graph is warm; the old gate required a live dev server
+  and produced 46 plain reads against 1 `oumv` call. The brief carries
+  `runtime: LIVE|STATIC` (excluded from the TeamCache body).
+- **Dead-code hint after an edit.** The impact annotation always prints now
+  (`0 importer(s), 0 static caller(s)` means "no impact", not "no graph") and
+  names symbols that the edit removed and that keep no references:
+  `removed X: 0 references left (dead code candidate)`.
+
 ### Added — client bundle leaks, IAP paths, quoted critic findings (2026-12-09)
 
 - **Client-bundled env names are blocked.** `NEXT_PUBLIC_`, `VITE_`,
