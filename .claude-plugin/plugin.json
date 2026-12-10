@@ -1,6 +1,6 @@
 {
   "name": "tokensafe",
-  "version": "5.11.5",
+  "version": "5.11.6",
   "description": "Local runtime firewall and zero-loss context optimizer for AI coding agents: enforced tool-output compaction, symbol/AST slicing, post-compaction recovery, and measured savings.",
   "author": {
     "name": "TokenSafe",
