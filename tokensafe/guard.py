@@ -792,7 +792,7 @@ class TokenSafeGuard:
     NON_SOURCE_DIRS = ("dist", "build", "out", ".next", "coverage", "target",
                        "vendor", "node_modules", "__pycache__", ".venv", "venv",
                        ".cache", ".git")
-    TEMP_ROOTS = ("/tmp", "/private/tmp", "/var/tmp", "/private/var/folders")
+    TEMP_ROOTS = ("/tmp", "/private/tmp", "/var/tmp", "/var/folders", "/private/var/folders")
 
     @classmethod
     def _is_non_source_path(cls, path: str, cwd: str = "") -> bool:
@@ -801,11 +801,19 @@ class TokenSafeGuard:
         if not raw:
             return False
         expanded = os.path.expandvars(os.path.expanduser(raw))
-        absolute = expanded if os.path.isabs(expanded) else os.path.join(cwd or os.getcwd(), expanded)
+        base = os.path.normpath(cwd or os.getcwd())
+        absolute = expanded if os.path.isabs(expanded) else os.path.join(base, expanded)
         absolute = os.path.normpath(absolute)
-        for root in cls.TEMP_ROOTS:
-            if absolute == root or absolute.startswith(root + os.sep):
-                return True
+        # A repo that itself lives under /tmp is still source: the temp
+        # exemption only applies to targets outside the workspace searched.
+        try:
+            inside_workspace = os.path.commonpath([absolute, base]) == base
+        except ValueError:
+            inside_workspace = False
+        if not inside_workspace:
+            for root in cls.TEMP_ROOTS:
+                if absolute == root or absolute.startswith(root + os.sep):
+                    return True
         parts = [p for p in absolute.split(os.sep) if p]
         return any(p in cls.NON_SOURCE_DIRS for p in parts)
 
