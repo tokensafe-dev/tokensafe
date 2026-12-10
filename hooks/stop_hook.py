@@ -85,8 +85,8 @@ def main():
             pass
 
         # 1c. Cross-session handoff extraction on idle/turn end.
+        stop_tp = str(payload.get("transcriptPath") or payload.get("transcript_path") or "")
         try:
-            stop_tp = str(payload.get("transcriptPath") or payload.get("transcript_path") or "")
             if stop_tp and (fully_idle or termination_reason):
                 from tokensafe.session_handoff import extract_and_save
                 extract_and_save(
@@ -95,6 +95,17 @@ def main():
                     agent="antigravity",
                     cwd=workspace,
                 )
+        except Exception:
+            pass
+
+        # 1d. Incremental usage ledger: reads only the bytes appended since the
+        # last Stop. Its prompt-shrink detector arms the one-shot compaction
+        # recovery marker, and this hook is Antigravity's only Stop signal —
+        # without this call the context-drop fallback could never fire there.
+        try:
+            if stop_tp:
+                from tokensafe.usage_ledger import update_from_transcript
+                update_from_transcript(stop_tp, "antigravity", conversation_id, tracker=tracker)
         except Exception:
             pass
 

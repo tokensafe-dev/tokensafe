@@ -337,6 +337,9 @@ class PanelHandler(BaseHTTPRequestHandler):
             if parts[1:] == ["config"]:
                 self._send_json(200, data.config_snapshot())
                 return
+            if parts[1:] == ["mcp"]:
+                self._send_json(200, data.mcp_servers())
+                return
             if len(parts) == 4 and parts[1] == "projects" and parts[3] == "oumv":
                 project = self._project(parts[2])
                 if project:
@@ -380,6 +383,13 @@ class PanelHandler(BaseHTTPRequestHandler):
             return
 
         try:
+            if parts[1:] == ["mcp", "disable"]:
+                result = actions.disable_mcp(
+                    str(body.get("name") or ""),
+                    str(body.get("host") or ""),
+                )
+                self._send_json(200, result)
+                return
             if parts[1:] == ["projects"]:
                 path = str(body.get("path") or "").strip()
                 if not path:

@@ -3,8 +3,16 @@ import tempfile
 import json
 import os
 import shutil
+import time
 from unittest.mock import patch
 from tokensafe.environment_auditor import EnvironmentAuditor, RULE_FILE_LIMIT_BYTES
+from tokensafe.burn_monitor import (
+    collect_live_burn_snapshot,
+    evaluate_burn_warnings,
+    group_tool_schemas,
+    tool_schema_owner,
+)
+from tokensafe import toml_mcp_config as toml_mcp
 
 class TestEnvironmentAuditor(unittest.TestCase):
     def setUp(self):
@@ -350,6 +358,287 @@ class TestWindowsAntigravityPluginAudit(unittest.TestCase):
             ]
             self.assertEqual(win_issues_after, [])
             self.assertTrue(audit_after["servers"]["tokensafe"]["active"])
+
+
+class TestSchemaTaxGrouping(unittest.TestCase):
+    """Every declared tool schema belongs to a server; the total alone cannot
+    answer which server to turn off."""
+
+    TOOLS = [
+        {"name": "mcp__alpha__one", "description": "a" * 400, "input_schema": {"type": "object"}},
+        {"name": "mcp__alpha__two", "description": "b" * 400, "input_schema": {"type": "object"}},
+        {"name": "mcp__beta__one", "description": "c" * 40, "input_schema": {"type": "object"}},
+        {"name": "mcp__plugin_documents_documents__read", "description": "d" * 40, "input_schema": {}},
+        {"name": "read_file", "description": "e" * 40, "input_schema": {}},
+    ]
+
+    def test_owner_prefixes(self):
+        self.assertEqual(tool_schema_owner("mcp__alpha__one"), "alpha")
+        self.assertEqual(
+            tool_schema_owner("mcp__plugin_documents_documents__read"),
+            "plugin_documents_documents",
+        )
+        self.assertEqual(tool_schema_owner("read_file"), "host")
+
+    def test_grouping_attributes_tokens_per_server(self):
+        grouped = group_tool_schemas(self.TOOLS)
+        self.assertEqual(grouped["alpha"]["tools"], 2)
+        self.assertGreater(grouped["alpha"]["tokens"], grouped["beta"]["tokens"])
+        self.assertEqual(grouped["plugin_documents_documents"]["tools"], 1)
+        self.assertEqual(grouped["host"]["tools"], 1)
+        self.assertEqual(
+            sum(entry["tokens"] for entry in grouped.values()),
+            sum(entry["tokens"] for entry in group_tool_schemas(self.TOOLS).values()),
+        )
+
+    def test_warning_names_top_servers(self):
+        snapshot = {
+            "agent": "zcode",
+            "tool_schema_tokens": 15000,
+            "tool_schema_by_server": group_tool_schemas(self.TOOLS),
+        }
+        warnings = [w for w in evaluate_burn_warnings(snapshot) if w["code"] == "tool_schema_bloat"]
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("`alpha`", warnings[0]["message"])
+        self.assertIn("15,000", warnings[0]["message"])
+
+    def test_live_rollout_snapshot_carries_grouping(self):
+        with tempfile.TemporaryDirectory() as home:
+            rollout = os.path.join(home, ".zcode", "cli", "rollout")
+            os.makedirs(rollout)
+            path = os.path.join(rollout, "model-io-live.jsonl")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(json.dumps({
+                    "startedAt": "2026-12-10T10:00:00Z",
+                    "model": {"modelId": "glm-5.3"},
+                    "request": {"body": {"tools": self.TOOLS}},
+                    "response": {"usage": {"inputTokens": 1000, "cacheReadTokens": 10,
+                                           "outputTokens": 10}},
+                }) + "\n")
+            os.utime(path, (time.time(), time.time()))
+
+            snapshot = collect_live_burn_snapshot(agent="zcode", home_dir=home)
+            self.assertIsNotNone(snapshot)
+            self.assertEqual(snapshot["tool_schema_source"], "live_request")
+            self.assertEqual(snapshot["tool_schema_by_server"]["alpha"]["tools"], 2)
+            self.assertGreater(
+                snapshot["tool_schema_tokens"],
+                snapshot["tool_schema_by_server"]["alpha"]["tokens"],
+            )
+
+
+class TestDiscoveryV2(unittest.TestCase):
+    """The audit must see every host that keeps MCP servers, including the
+    nested ZCode layout and Codex TOML."""
+
+    def test_zcode_nested_mcp_servers_discovery_and_roundtrip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = os.path.join(tmp, "config.json")
+            with open(cfg, "w", encoding="utf-8") as f:
+                json.dump({"mcp": {"servers": {"zed": {"command": "echo"}}}}, f)
+
+            with patch.object(EnvironmentAuditor, "get_config_paths", return_value=[cfg]), \
+                 patch.object(EnvironmentAuditor, "get_mcp_schemas_dir",
+                              return_value=os.path.join(tmp, "mcp")), \
+                 patch.object(EnvironmentAuditor, "get_plugins_dir", return_value=os.path.join(tmp, "no_plugins")):
+                self.assertIn("zed", EnvironmentAuditor.get_configured_mcp_servers())
+
+                res = EnvironmentAuditor.disable_mcp("zed")
+                self.assertTrue(res["success"])
+                with open(cfg, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                self.assertNotIn("zed", data["mcp"]["servers"])
+                self.assertIn("zed", data["mcp"]["disabledServers"])
+                self.assertNotIn("zed", EnvironmentAuditor.get_configured_mcp_servers())
+
+                self.assertTrue(EnvironmentAuditor.enable_mcp("zed")["success"])
+                with open(cfg, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                self.assertIn("zed", data["mcp"]["servers"])
+                self.assertNotIn("disabledServers", data["mcp"])
+
+    def test_codex_toml_discovery_with_host_label(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = os.path.join(tmp, "config.toml")
+            with open(cfg, "w", encoding="utf-8") as f:
+                f.write('[mcp_servers.prisma]\ncommand = "npx"\n')
+            host = {"host": "Codex CLI", "path": cfg}
+            with patch.object(EnvironmentAuditor, "get_config_files", return_value=[host]), \
+                 patch.object(EnvironmentAuditor, "get_config_paths", return_value=[cfg]), \
+                 patch.object(EnvironmentAuditor, "get_plugins_dir", return_value=os.path.join(tmp, "no_plugins")):
+                self.assertIn("prisma", EnvironmentAuditor.get_configured_mcp_servers())
+                rows = EnvironmentAuditor.list_mcp_hosts()
+                self.assertEqual([(r["name"], r["host"], r["disabled"]) for r in rows],
+                                 [("prisma", "Codex CLI", False)])
+
+    def test_claude_desktop_gemini_and_project_configs_are_discovered(self):
+        with tempfile.TemporaryDirectory() as home:
+            desktop = os.path.join(home, "Library", "Application Support", "Claude",
+                                   "claude_desktop_config.json")
+            gemini = os.path.join(home, ".gemini", "settings.json")
+            project = os.path.join(home, "repo", ".mcp.json")
+            os.makedirs(os.path.dirname(desktop))
+            os.makedirs(os.path.dirname(gemini))
+            os.makedirs(os.path.dirname(project))
+            for path, name in ((desktop, "desktop-srv"), (gemini, "gemini-srv"), (project, "proj-srv")):
+                with open(path, "w", encoding="utf-8") as f:
+                    json.dump({"mcpServers": {name: {"command": "echo"}}}, f)
+
+            with patch.dict(os.environ, {"HOME": home}), \
+                 patch("os.getcwd", return_value=os.path.dirname(project)), \
+                 patch("tokensafe.mcp_config_manager.CONFIG_CANDIDATES", []), \
+                 patch.object(EnvironmentAuditor, "get_plugins_dir", return_value=os.path.join(home, "no_plugins")):
+                hosts = {entry["host"]: entry["path"] for entry in EnvironmentAuditor.get_config_files()}
+                self.assertEqual(hosts.get("Claude Desktop"), desktop)
+                self.assertEqual(hosts.get("Gemini CLI"), gemini)
+                self.assertEqual(hosts.get("Project .mcp.json"), project)
+                configured = EnvironmentAuditor.get_configured_mcp_servers()
+                self.assertIn("desktop-srv", configured)
+                self.assertIn("gemini-srv", configured)
+                self.assertIn("proj-srv", configured)
+
+
+class TestHostScopedDisableV2(unittest.TestCase):
+    """Disable edits exactly one host, backs it up, and is idempotent."""
+
+    def _json_host(self, tmp):
+        path = os.path.join(tmp, "host.json")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"mcpServers": {"srv": {"command": "echo"}, "other": {"command": "echo"}}}, f)
+        return path
+
+    def test_json_backup_and_noop_second_disable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = self._json_host(tmp)
+            schemas = os.path.join(tmp, "mcp")
+            file_entry = {"host": "Test Host", "path": cfg}
+            with patch.object(EnvironmentAuditor, "get_config_files", return_value=[file_entry]), \
+                 patch.object(EnvironmentAuditor, "get_config_paths", return_value=[cfg]), \
+                 patch.object(EnvironmentAuditor, "get_mcp_schemas_dir", return_value=schemas):
+                first = EnvironmentAuditor.disable_mcp("srv", host="Test Host")
+                self.assertTrue(first["success"])
+                self.assertEqual(first["hosts"], ["Test Host"])
+                self.assertTrue(os.path.isfile(first["backup_path"]))
+                with open(first["backup_path"], "r", encoding="utf-8") as f:
+                    backup = json.load(f)
+                self.assertIn("srv", backup["mcpServers"])
+
+                with open(cfg, "rb") as f:
+                    disabled_bytes = f.read()
+                second = EnvironmentAuditor.disable_mcp("srv", host="Test Host")
+                self.assertFalse(second["success"])
+                self.assertFalse(second["config_updated"])
+                with open(cfg, "rb") as f:
+                    self.assertEqual(f.read(), disabled_bytes)
+
+                enabled = EnvironmentAuditor.enable_mcp("srv", host="Test Host")
+                self.assertTrue(enabled["success"])
+                with open(cfg, "r", encoding="utf-8") as f:
+                    restored = json.load(f)
+                self.assertIn("srv", restored["mcpServers"])
+                self.assertNotIn("disabledMcpServers", restored)
+
+    def test_cli_alias_resolves_to_the_display_label(self):
+        """`--host claude` must mean Claude Code and must not fan out to Desktop."""
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = self._json_host(tmp)
+            file_entry = {"host": "Claude Code", "path": cfg}
+            with patch.object(EnvironmentAuditor, "get_config_files", return_value=[file_entry]), \
+                 patch.object(EnvironmentAuditor, "get_config_paths", return_value=[cfg]), \
+                 patch.object(EnvironmentAuditor, "get_mcp_schemas_dir", return_value=os.path.join(tmp, "mcp")):
+                res = EnvironmentAuditor.disable_mcp("srv", host="claude")
+                self.assertTrue(res["success"])
+                self.assertEqual(res["hosts"], ["Claude Code"])
+
+    def test_toml_roundtrip_is_byte_exact_and_idempotent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = os.path.join(tmp, "config.toml")
+            original = (
+                '# keep this comment\n[mcp_servers.prisma]\ncommand = "npx"\n'
+                'args = ["-y", "prisma"]\n\n[mcp_servers.other]\ncommand = "uvx"\n'
+            )
+            with open(cfg, "w", encoding="utf-8") as f:
+                f.write(original)
+            file_entry = {"host": "Codex CLI", "path": cfg}
+            with patch.object(EnvironmentAuditor, "get_config_files", return_value=[file_entry]), \
+                 patch.object(EnvironmentAuditor, "get_config_paths", return_value=[cfg]), \
+                 patch.object(EnvironmentAuditor, "get_mcp_schemas_dir", return_value=os.path.join(tmp, "mcp")):
+                first = EnvironmentAuditor.disable_mcp("prisma", host="Codex CLI")
+                self.assertTrue(first["success"])
+                self.assertTrue(os.path.isfile(first["backup_path"]))
+                with open(cfg, "r", encoding="utf-8") as f:
+                    disabled_text = f.read()
+                self.assertIn(toml_mcp.DISABLE_PREFIX + "[mcp_servers.prisma]", disabled_text)
+                self.assertIn("[mcp_servers.other]", disabled_text)
+                self.assertNotIn("prisma", EnvironmentAuditor.get_configured_mcp_servers())
+
+                with open(cfg, "rb") as f:
+                    disabled_bytes = f.read()
+                self.assertFalse(EnvironmentAuditor.disable_mcp("prisma", host="Codex CLI")["success"])
+                with open(cfg, "rb") as f:
+                    self.assertEqual(f.read(), disabled_bytes)
+
+                self.assertTrue(EnvironmentAuditor.enable_mcp("prisma", host="Codex CLI")["success"])
+                with open(cfg, "r", encoding="utf-8") as f:
+                    self.assertEqual(f.read(), original)
+
+    def test_unknown_host_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = self._json_host(tmp)
+            with patch.object(EnvironmentAuditor, "get_config_files", return_value=[]), \
+                 patch.object(EnvironmentAuditor, "get_config_paths", return_value=[cfg]), \
+                 patch.object(EnvironmentAuditor, "get_mcp_schemas_dir", return_value=os.path.join(tmp, "mcp")):
+                with self.assertRaises(ValueError):
+                    EnvironmentAuditor.disable_mcp("srv", host="Other Host")
+                with open(cfg, "r", encoding="utf-8") as f:
+                    self.assertIn("srv", json.load(f)["mcpServers"])
+
+
+class TestMeasuredSchemaTokens(unittest.TestCase):
+    def test_schema_directory_bytes_beat_the_per_tool_constant(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            schemas = os.path.join(tmp, "mcp")
+            srv = os.path.join(schemas, "big")
+            os.makedirs(srv)
+            payload = json.dumps({"name": "x", "input_schema": {"type": "object"}})
+            for index in range(3):
+                with open(os.path.join(srv, f"tool_{index}.json"), "w", encoding="utf-8") as f:
+                    f.write(payload)
+            cfg = os.path.join(tmp, "cfg.json")
+            with open(cfg, "w", encoding="utf-8") as f:
+                json.dump({"mcpServers": {"big": {"command": "echo"}}}, f)
+            with patch.object(EnvironmentAuditor, "get_config_paths", return_value=[cfg]), \
+                 patch.object(EnvironmentAuditor, "get_mcp_schemas_dir", return_value=schemas), \
+                 patch.object(EnvironmentAuditor, "get_skills_dirs", return_value=[]), \
+                 patch.object(EnvironmentAuditor, "get_plugins_dir", return_value=os.path.join(tmp, "none")):
+                report = EnvironmentAuditor.audit()
+            record = report["servers"]["big"]
+            self.assertFalse(record["estimated"])
+            self.assertEqual(
+                record["est_tokens_per_turn"],
+                sum(os.path.getsize(os.path.join(srv, f"tool_{i}.json")) for i in range(3)) // 4,
+            )
+            self.assertEqual(report["total_tools"], 3)
+
+
+class TestRecentUsage(unittest.TestCase):
+    def test_tool_call_events_map_to_servers_and_missing_stays_none(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = os.path.join(tmp, "data")
+            os.makedirs(data_dir)
+            with patch.dict(os.environ, {"TOKENSAFE_DATA_DIR": data_dir}):
+                from tokensafe.metrics import MetricsTracker
+                tracker = MetricsTracker()
+                tracker.record_event("s1", "TOOL_CALL", 10, 10, {"tool": "mcp__alpha__one"})
+                tracker.record_event(
+                    "s1", "TOOL_CALL", 10, 10,
+                    {"tool": "mcp__plugin_documents_documents__read"},
+                )
+                tracker.close()
+                usage = EnvironmentAuditor._recent_mcp_usage(["alpha", "documents", "beta"])
+            self.assertIsNotNone(usage["alpha"])
+            self.assertIsNotNone(usage["documents"])
+            self.assertIsNone(usage["beta"])
 
 
 if __name__ == "__main__":

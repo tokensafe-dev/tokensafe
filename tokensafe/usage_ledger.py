@@ -30,6 +30,13 @@ def _int(value: Any) -> int:
         return 0
 
 
+def _model_name(value: Any) -> str:
+    """Model ids arrive as a string or as the host's `{modelId, providerId}` dict."""
+    if isinstance(value, dict):
+        value = value.get("modelId") or value.get("model") or value.get("name") or ""
+    return str(value or "")
+
+
 def _parse_zcode(line: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """ZCode `model-io-*.jsonl`: usage sits on the response object."""
     resp = line.get("response")
@@ -41,21 +48,24 @@ def _parse_zcode(line: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     out = _int(usage.get("outputTokens") or usage.get("output_tokens"))
     inp = _int(usage.get("inputTokens") or usage.get("input_tokens"))
     cache = _int(usage.get("cacheReadTokens") or usage.get("cacheReadInputTokens"))
+    write = _int(usage.get("cacheWriteTokens") or usage.get("cacheCreationInputTokens"))
     if not (out or inp or cache):
         return None
     req = line.get("request") if isinstance(line.get("request"), dict) else {}
-    # ZCode reports the whole prompt in inputTokens; cacheReadTokens is the
-    # cached subset, so the uncached rest is what the provider bills at full price.
+    # ZCode reports the whole prompt in inputTokens; the cache fields are the
+    # cached subsets, so the rest is what the provider bills at full price.
     return {
         "input": inp,
         "cache_read": cache,
+        "cache_write": write,
         "context": inp,
-        "miss": max(0, inp - cache),
+        "miss": max(0, inp - cache - write),
         "output": out,
         "reasoning_chars": len(str(resp.get("reasoningText") or "")),
         "visible_chars": len(str(resp.get("text") or "")),
         "tool_calls": len(resp.get("toolCalls") or []),
-        "model": str(line.get("model") or resp.get("model") or req.get("model") or ""),
+        "model": _model_name(line.get("model") or resp.get("model") or req.get("model")),
+        "ts": str(line.get("timestamp") or line.get("ts") or ""),
     }
 
 
@@ -94,6 +104,7 @@ def _parse_claude_like(line: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     return {
         "input": inp,
         "cache_read": cache,
+        "cache_write": cache_write,
         "context": inp + cache + cache_write,
         "miss": inp,
         "output": out,
@@ -101,6 +112,64 @@ def _parse_claude_like(line: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         "visible_chars": visible,
         "tool_calls": tools,
         "model": str(msg.get("model") or line.get("model") or ""),
+        "ts": str(line.get("timestamp") or ""),
+    }
+
+
+def _parse_codex(line: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Codex rollout: usage sits on `event_msg` records of type `token_count`."""
+    payload = line.get("payload") if isinstance(line.get("payload"), dict) else {}
+    if str(payload.get("type") or "") != "token_count":
+        return None
+    info = payload.get("info") if isinstance(payload.get("info"), dict) else {}
+    usage = info.get("last_token_usage") if isinstance(info.get("last_token_usage"), dict) else {}
+    if not usage:
+        return None
+    total_in = _int(usage.get("input_tokens"))
+    cache = _int(usage.get("cached_input_tokens"))
+    out = _int(usage.get("output_tokens"))
+    if not (total_in or out):
+        return None
+    # Codex reports the whole prompt in input_tokens and the cached subset next
+    # to it, the same convention as ZCode.
+    return {
+        "input": total_in,
+        "cache_read": cache,
+        "cache_write": 0,
+        "context": total_in,
+        "miss": max(0, total_in - cache),
+        "output": out,
+        "reasoning_chars": 0,
+        "visible_chars": 0,
+        "tool_calls": 0,
+        "model": str(payload.get("model") or line.get("model") or ""),
+        "ts": str(line.get("timestamp") or ""),
+    }
+
+
+def _parse_antigravity(line: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Antigravity: one `PLANNER_RESPONSE` record per model call."""
+    if str(line.get("type") or "") != "PLANNER_RESPONSE":
+        return None
+    inp = _int(line.get("input_tokens"))
+    cache = _int(line.get("cache_read_tokens"))
+    write = _int(line.get("cache_creation_input_tokens"))
+    out = _int(line.get("output_tokens"))
+    if not (inp or cache or out):
+        return None
+    # Antigravity's input_tokens is the uncached part; the context is their sum.
+    return {
+        "input": inp,
+        "cache_read": cache,
+        "cache_write": write,
+        "context": inp + cache + write,
+        "miss": inp,
+        "output": out,
+        "reasoning_chars": 0,
+        "visible_chars": 0,
+        "tool_calls": 0,
+        "model": str(line.get("model") or ""),
+        "ts": str(line.get("timestamp") or ""),
     }
 
 
@@ -110,6 +179,10 @@ def _parser_for(agent: str):
         return _parse_zcode
     if key in _CLAUDE_LIKE:
         return _parse_claude_like
+    if key == "codex":
+        return _parse_codex
+    if key in ("antigravity", "gemini"):
+        return _parse_antigravity
     return None
 
 
@@ -137,10 +210,12 @@ def update_from_transcript(
     tracker = tracker or MetricsTracker()
     prev = tracker.get_usage_session(session_id) or {}
     offset = _int(prev.get("offset"))
+    rotated = False
     if size < offset:
         # Transcript was rotated or rewritten: start the counters over.
         offset = 0
         prev = {}
+        rotated = True
 
     try:
         with open(transcript_path, "rb") as fh:
@@ -161,6 +236,7 @@ def update_from_transcript(
         "tool_calls": _int(prev.get("tool_calls")),
         "input_tokens": _int(prev.get("input_tokens")),
         "cache_read_tokens": _int(prev.get("cache_read_tokens")),
+        "cache_write_tokens": _int(prev.get("cache_write_tokens")),
         "output_tokens": _int(prev.get("output_tokens")),
         "reasoning_chars": _int(prev.get("reasoning_chars")),
         "visible_chars": _int(prev.get("visible_chars")),
@@ -171,6 +247,7 @@ def update_from_transcript(
         "miss_events": _int(prev.get("miss_events")),
     }
     model = str(prev.get("model") or "")
+    turn_rows: List[Dict[str, Any]] = []
 
     for raw in body.splitlines():
         if not raw.strip():
@@ -188,7 +265,19 @@ def update_from_transcript(
         totals["tool_calls"] += parsed["tool_calls"]
         totals["input_tokens"] += parsed["input"]
         totals["cache_read_tokens"] += parsed["cache_read"]
+        totals["cache_write_tokens"] += _int(parsed.get("cache_write"))
         totals["output_tokens"] += parsed["output"]
+        # One row per model call: the session totals above cannot be split by
+        # model or turn, and the spend report needs both buckets and model.
+        turn_rows.append({
+            "turn_index": totals["llm_turns"] - 1,
+            "ts": str(parsed.get("ts") or ""),
+            "model": str(parsed.get("model") or model or ""),
+            "fresh": _int(parsed.get("miss")),
+            "cache_read": _int(parsed.get("cache_read")),
+            "cache_write": _int(parsed.get("cache_write")),
+            "output": _int(parsed.get("output")),
+        })
         totals["reasoning_chars"] += parsed["reasoning_chars"]
         totals["visible_chars"] += parsed["visible_chars"]
         context = _int(parsed.get("context"))
@@ -229,6 +318,7 @@ def update_from_transcript(
         tool_calls=totals["tool_calls"],
         input_tokens=totals["input_tokens"],
         cache_read_tokens=totals["cache_read_tokens"],
+        cache_write_tokens=totals["cache_write_tokens"],
         output_tokens=totals["output_tokens"],
         reasoning_chars=totals["reasoning_chars"],
         visible_chars=totals["visible_chars"],
@@ -239,6 +329,12 @@ def update_from_transcript(
         miss_tokens=totals["miss_tokens"],
         miss_events=totals["miss_events"],
     )
+    if rotated:
+        # The transcript was rewritten from the start: per-turn rows from the
+        # old file no longer describe this session.
+        tracker.clear_usage_turns(session_id)
+    if turn_rows:
+        tracker.record_usage_turns(session_id, agent, turn_rows)
     return {
         "session_id": session_id,
         "agent": agent,

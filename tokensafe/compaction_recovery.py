@@ -5,13 +5,21 @@ other hosts only reveal the event as a prompt shrink in their transcript. Both
 paths land here:
 
 * ``mark_pending`` writes a short-lived per-session marker;
-* ``build_digest`` reuses the history compactor's orientation digest and adds
-  ranked pointers to the turns the compaction dropped;
+* ``build_digest`` reuses the history compactor's orientation digest, adds the
+  project's standing decisions and ranked pointers to the dropped turns;
 * ``consume_digest`` returns the digest once and clears the marker.
 
-The digest is deliberately tiny (<= ~1.4 KB): five one-line pointers plus the
-three-line orientation digest. Full turns stay in the transcript and are
-expandable with ``tokensafe recall --id <session>:<index>``.
+Two sizes share one renderer:
+
+* ``budget="card"`` (what every hook injects) is the *post-compaction restore
+  card*: header, a one-line resume instruction, goal/last state/next focus, up
+  to two project decisions, the known-good run command and two pointer lines —
+  all within ``CARD_MAX_CHARS`` (800 chars, ~200 tokens);
+* ``budget="full"`` is the older, explicit-caller digest (1400 chars, five
+  pointers) kept for CLI/backwards callers.
+
+Full turns stay in the transcript and are expandable with
+``tokensafe recall --id <session>:<index>``.
 """
 
 from __future__ import annotations
@@ -29,6 +37,17 @@ DEFAULT_MAX_CHARS = 1400
 MAX_POINTERS = 5
 POINTER_CHARS = 130
 
+# The injected restore card: ~200 tokens instead of the old 1.4 KB digest.
+CARD_MAX_CHARS = 800
+CARD_MAX_POINTERS = 2
+CARD_DECISIONS = 2
+CARD_DECISION_CHARS = 220
+CARD_HEADER = "[TokenSafe Post-Compaction Restore]"
+CARD_FIRST_LINE = (
+    "Card for the next prompt: resume, do not re-read folded files unless named below."
+)
+DEFAULT_GOAL = "resume the current task"
+
 
 def _marker_dir() -> str:
     return os.path.join(resolve_data_dir(), "compaction_pending")
@@ -44,6 +63,7 @@ def mark_pending(
     transcript_path: str = "",
     agent: str = "",
     reason: str = "",
+    cwd: str = "",
 ) -> None:
     """Arm a one-shot recovery digest for the session (best-effort)."""
     if not session_id:
@@ -57,6 +77,7 @@ def mark_pending(
             "transcript_path": str(transcript_path or ""),
             "agent": str(agent or ""),
             "reason": str(reason or ""),
+            "cwd": str(cwd or ""),
             "pending_since_ms": int(time.time() * 1000),
         }
         write_text_atomic(_marker_path(session_id), json.dumps(payload) + "\n")
@@ -229,12 +250,133 @@ def _snippet(text: str, limit: int = POINTER_CHARS) -> str:
     return clean
 
 
-def build_digest(
+def _project_root(records: Sequence[Dict[str, Any]], cwd: str = "") -> str:
+    """Workspace root for project memory, derived the way the hooks record it.
+
+    Hosts store ``cwd``/``workspacePaths`` on transcript records; an explicit
+    ``cwd`` (hook payload or the session map) always wins when it exists.
+    """
+    candidates: List[str] = []
+    if str(cwd or "").strip():
+        candidates.append(str(cwd).strip())
+    for rec in reversed(records):
+        if not isinstance(rec, dict):
+            continue
+        if len(candidates) >= 8:
+            break
+        for key in ("cwd", "workspace", "workspacePath", "projectPath"):
+            value = rec.get(key)
+            if isinstance(value, str) and value.strip():
+                candidates.append(value.strip())
+                break
+        for key in ("workspacePaths", "workspaces", "roots"):
+            value = rec.get(key)
+            if isinstance(value, list) and value and isinstance(value[0], str) and value[0].strip():
+                candidates.append(value[0].strip())
+                break
+    for candidate in candidates:
+        try:
+            root = os.path.realpath(os.path.abspath(candidate))
+        except Exception:
+            continue
+        if os.path.isdir(root):
+            return root
+    return ""
+
+
+def _normalized(text: str) -> str:
+    return " ".join(str(text or "").lower().split())
+
+
+def _duplicates_goal(text: str, goal: str) -> bool:
+    """A decision that merely restates the orientation goal adds no information."""
+    norm_text, norm_goal = _normalized(text), _normalized(goal)
+    if not norm_text or not norm_goal:
+        return False
+    if norm_text == norm_goal:
+        return True
+    if len(norm_text) < 24:
+        return False
+    return norm_text in norm_goal or norm_goal in norm_text
+
+
+def _project_recall(root: str, query: str) -> Dict[str, Any]:
+    """Ranked project memory for the card's root; empty on any failure."""
+    if not root:
+        return {}
+    try:
+        from tokensafe.project_memory import ProjectMemory
+
+        return ProjectMemory(root).recall(query, limit=3)
+    except Exception:
+        return {}
+
+
+def _decision_lines(
+    recalled: Dict[str, Any],
+    goal: str,
+) -> tuple:
+    """Up to two non-stale decision lines (manual first), total <= 220 chars."""
+    lines: List[str] = []
+    used = 0
+    for entry in recalled.get("decisions") or []:
+        if not isinstance(entry, dict):
+            continue
+        if str(entry.get("kind") or "decision") != "decision":
+            continue
+        # recall() flags staleness for the entries it returns; trust it.
+        if entry.get("stale"):
+            continue
+        text = " ".join(str(entry.get("text") or "").split())
+        if not text or _duplicates_goal(text, goal):
+            continue
+        files = [str(item) for item in (entry.get("files") or []) if str(item or "").strip()][:3]
+        line = f"- {text}" + (f" (files: {', '.join(files)})" if files else "")
+        room = CARD_DECISION_CHARS - used
+        if room <= 8:
+            break
+        if len(line) > room:
+            line = line[: room - 1] + "…"
+        lines.append(line)
+        used += len(line) + 1
+        if len(lines) >= CARD_DECISIONS:
+            break
+    return lines, len(lines)
+
+
+def _run_line(recalled: Dict[str, Any]) -> str:
+    """The known-good test/build command, one line."""
+    preferred = recalled.get("preferred") if isinstance(recalled.get("preferred"), dict) else {}
+    command = str((preferred or {}).get("test") or (preferred or {}).get("build") or "")
+    if not command:
+        for entry in recalled.get("commands") or []:
+            if not isinstance(entry, dict):
+                continue
+            if str(entry.get("kind") or "") in ("test", "build") and int(entry.get("ok") or 0) > 0:
+                command = str(entry.get("cmd") or "")
+                if command:
+                    break
+    command = " ".join(command.split())[:120]
+    return f"Run: {command}" if command else ""
+
+
+def _build_digest(
     transcript_path: str,
     agent: str = "",
     max_chars: int = DEFAULT_MAX_CHARS,
-) -> Optional[str]:
-    """Orientation digest + pointers to the turns the last compaction dropped."""
+    budget: str = "full",
+    cwd: str = "",
+) -> Optional[tuple]:
+    """``(text, stats)`` for the recovery digest, or None when there is nothing.
+
+    ``budget="card"`` is the hook-injected restore card; ``"full"`` keeps the
+    older explicit-caller shape (wider char budget, five pointers).
+    """
+    card = str(budget or "").strip().lower() == "card"
+    if card:
+        max_chars = min(max(1, int(max_chars or CARD_MAX_CHARS)), CARD_MAX_CHARS)
+    pointer_limit = CARD_MAX_POINTERS if card else MAX_POINTERS
+
     if not transcript_path or not os.path.exists(transcript_path):
         return None
     from tokensafe.transcript_recall import read_records, rank_turns, turns_from_records
@@ -264,6 +406,9 @@ def build_digest(
         candidates = turns[-40:]
 
     orientation = _orientation(records)
+    if boundary is None and not orientation:
+        # No compaction event and no orientation to restore: nothing to say.
+        return None
     goal = str(orientation.get("active_goal") or "")
     focus = str(orientation.get("next_focus") or "")
     last_user = ""
@@ -281,30 +426,72 @@ def build_digest(
     # survive.
     query = " ".join(part for part in (goal, focus, first_user[:400], last_user[:400]) if part)
 
-    ranked = rank_turns(query, candidates, limit=MAX_POINTERS) if candidates else []
-    lines: List[str] = ["[TokenSafe Post-Compaction Recovery]"]
+    ranked = rank_turns(query, candidates, limit=pointer_limit) if candidates else []
+    if not orientation and not ranked:
+        return None
+
+    root = _project_root(records, cwd)
+    recalled = _project_recall(root, query)
+    decision_lines, decisions_count = _decision_lines(recalled, goal)
+    run_line = _run_line(recalled)
+
+    lines: List[str] = [CARD_HEADER, CARD_FIRST_LINE]
     if orientation:
-        lines.append(f"Goal: {goal or 'resume the current task'}")
+        lines.append(f"Goal: {goal or DEFAULT_GOAL}")
         lines.append(f"Last state: {orientation.get('last_state') or 'previous turns folded'}")
         lines.append(f"Next focus: {focus or 'continue without re-reading folded files'}")
+    lines.extend(decision_lines)
+    if run_line:
+        lines.append(run_line)
+
+    pointers = 0
     if ranked:
         lines.append("Dropped context (expand one with tokensafe recall --id <session>:<index>):")
-        for _score, turn in ranked:
+        used = sum(len(part) + 1 for part in lines)
+        for _score, turn in ranked[:pointer_limit]:
             line = f"- [{turn.role} #{turn.index}] {_snippet(turn.text or turn.tool_text)} (id {turn.key})"
-            if sum(len(part) + 1 for part in lines) + len(line) > max_chars - 40:
+            if used + len(line) + 1 > max_chars:
                 break
             lines.append(line)
-    elif not orientation:
-        return None
-    return "\n".join(lines)[:max_chars]
+            used += len(line) + 1
+            pointers += 1
+
+    text = "\n".join(lines)[:max_chars]
+    return text, {
+        "decisions": decisions_count,
+        "pointers": pointers,
+        "root": root,
+        "goal": goal,
+        "budget": "card" if card else "full",
+    }
+
+
+def build_digest(
+    transcript_path: str,
+    agent: str = "",
+    max_chars: int = DEFAULT_MAX_CHARS,
+    budget: str = "full",
+    cwd: str = "",
+) -> Optional[str]:
+    """Orientation + project decisions + pointers to the turns the compaction dropped.
+
+    Old positional callers (``build_digest(path, agent, max_chars)``) keep the
+    full 1400-char shape; hooks call with ``budget="card"`` for the 800-char
+    restore card.
+    """
+    built = _build_digest(
+        transcript_path, agent=agent, max_chars=max_chars, budget=budget, cwd=cwd
+    )
+    return built[0] if built else None
 
 
 def consume_digest(
     session_id: str,
     transcript_path: str = "",
     agent: str = "",
+    cwd: str = "",
 ) -> Optional[str]:
-    """Build the digest for a pending compaction once, then clear the marker."""
+    """Build the restore card for a pending compaction once, then clear the marker."""
     marker = take_pending(session_id)
     if marker is None:
         # One-shot: a PostCompact that repeats (or fires without PreCompact)
@@ -313,23 +500,39 @@ def consume_digest(
     path = str(marker.get("transcript_path") or transcript_path or "")
     if not path:
         return None
-    digest = build_digest(path, str((marker or {}).get("agent") or agent or ""))
-    if digest:
+    root = str(cwd or marker.get("cwd") or "")
+    if not root:
+        # Every hook path calls remember_session(..., cwd) before this point.
         try:
-            from tokensafe.metrics import MetricsTracker
+            from tokensafe.transcript_recall import lookup_session
 
-            tracker = MetricsTracker()
-            tracker.record_event(
-                session_id=session_id,
-                event_type="COMPACTION_RECOVERY",
-                original_tokens=0,
-                optimized_tokens=0,
-                details={
-                    "agent": (marker or {}).get("agent") or agent,
-                    "reason": (marker or {}).get("reason") or "",
-                    "chars": len(digest),
-                },
-            )
+            info = lookup_session(session_id) or {}
+            root = str(info.get("cwd") or "")
         except Exception:
-            pass
+            root = ""
+    built = _build_digest(path, agent=str(marker.get("agent") or agent or ""), budget="card", cwd=root)
+    if not built:
+        return None
+    digest, stats = built
+    if not digest:
+        return None
+    try:
+        from tokensafe.metrics import MetricsTracker
+
+        tracker = MetricsTracker()
+        tracker.record_event(
+            session_id=session_id,
+            event_type="COMPACTION_RECOVERY",
+            original_tokens=0,
+            optimized_tokens=0,
+            details={
+                "agent": (marker or {}).get("agent") or agent,
+                "reason": (marker or {}).get("reason") or "",
+                "chars": len(digest),
+                "decisions": int(stats.get("decisions") or 0),
+                "tokens_est": len(digest) // 4,
+            },
+        )
+    except Exception:
+        pass
     return digest

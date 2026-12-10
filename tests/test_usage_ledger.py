@@ -11,7 +11,14 @@ from tokensafe.metrics import MetricsTracker
 from tokensafe.usage_ledger import update_from_transcript
 
 
-def _zcode_line(output=100, input_tokens=1000, cache=500, text="hello", reasoning="", tools=1):
+def _zcode_line(output=100, input_tokens=1000, cache=500, text="hello", reasoning="", tools=1, cache_write=0):
+    usage = {
+        "inputTokens": input_tokens,
+        "cacheReadTokens": cache,
+        "outputTokens": output,
+    }
+    if cache_write:
+        usage["cacheWriteTokens"] = cache_write
     return json.dumps(
         {
             "request": {"model": "deepseek-flash"},
@@ -20,11 +27,7 @@ def _zcode_line(output=100, input_tokens=1000, cache=500, text="hello", reasonin
                 "text": text,
                 "reasoningText": reasoning,
                 "toolCalls": [{"id": str(i)} for i in range(tools)],
-                "usage": {
-                    "inputTokens": input_tokens,
-                    "cacheReadTokens": cache,
-                    "outputTokens": output,
-                },
+                "usage": usage,
             },
         }
     )
@@ -106,8 +109,65 @@ class TestUsageLedger(unittest.TestCase):
 
     def test_unsupported_host_is_not_recorded(self):
         self._append(_zcode_line())
-        self.assertIsNone(update_from_transcript(self.path, "antigravity", "s3"))
+        self.assertIsNone(update_from_transcript(self.path, "cursor", "s3"))
         self.assertIsNone(MetricsTracker().get_usage_session("s3"))
+
+    def test_cache_write_is_stored_and_priced(self):
+        """Cache creation bills at its own rate: dropping the bucket would
+        understate the session cost by the whole write premium."""
+        self._append(_zcode_line(output=10, input_tokens=10_000, cache=6_000, cache_write=3_000))
+        row = update_from_transcript(self.path, "zcode", "s8")
+        self.assertEqual(row["cache_write_tokens"], 3_000)
+        self.assertEqual(row["miss_tokens"], 1_000)
+        self.assertEqual(MetricsTracker().get_usage_session("s8")["cache_write_tokens"], 3_000)
+        cost = MetricsTracker().get_cost_summary()
+        expected = (1_000 * 0.27 + 6_000 * 0.07 + 3_000 * 0.27 + 10 * 1.10) / 1_000_000
+        self.assertAlmostEqual(cost["usd_api_equiv"], expected, places=6)
+        self.assertEqual(cost["cache_hit_pct"], 60.0)
+
+    def test_codex_token_count_rows(self):
+        line = json.dumps({
+            "payload": {
+                "type": "token_count",
+                "model": "gpt-5",
+                "info": {"last_token_usage": {
+                    "input_tokens": 10_000,
+                    "cached_input_tokens": 8_000,
+                    "output_tokens": 400,
+                }},
+            }
+        })
+        self._append(line)
+        row = update_from_transcript(self.path, "codex", "s9")
+        self.assertEqual(row["miss_tokens"], 2_000)
+        self.assertEqual(row["cache_read_tokens"], 8_000)
+        self.assertEqual(row["output_tokens"], 400)
+        turns = MetricsTracker().get_usage_turns("s9")
+        self.assertEqual(len(turns), 1)
+        self.assertEqual(turns[0]["fresh_tokens"], 2_000)
+
+    def test_antigravity_planner_response(self):
+        self._append(json.dumps({
+            "type": "PLANNER_RESPONSE",
+            "input_tokens": 2_000,
+            "cache_read_tokens": 48_000,
+            "output_tokens": 300,
+        }))
+        row = update_from_transcript(self.path, "antigravity", "s10")
+        self.assertEqual(row["miss_tokens"], 2_000)
+        self.assertEqual(row["cache_read_tokens"], 48_000)
+        self.assertEqual(row["last_context_tokens"], 50_000)
+
+    def test_per_turn_rows_are_idempotent_and_priced(self):
+        self._append(_zcode_line(output=10), _zcode_line(output=20))
+        update_from_transcript(self.path, "zcode", "s11")
+        # Re-running the same bytes is a no-op; the rows keep their indexes.
+        update_from_transcript(self.path, "zcode", "s11")
+        turns = MetricsTracker().get_usage_turns("s11")
+        self.assertEqual(len(turns), 2)
+        self.assertEqual([t["turn_index"] for t in turns], [0, 1])
+        cost = MetricsTracker().get_cost_summary()
+        self.assertEqual(cost["output"], 30)
 
     def test_partial_tail_is_counted_once_when_completed(self):
         with open(self.path, "w", encoding="utf-8") as handle:

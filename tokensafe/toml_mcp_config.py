@@ -331,6 +331,80 @@ def read_text(path: str) -> str:
         return handle.read()
 
 
+# ---------------------------------------------------------------------------
+# Disable / enable
+# ---------------------------------------------------------------------------
+
+# A disabled table is its own lines echoed behind this prefix. Commenting the
+# block (instead of deleting it) is what makes `enable` byte-exact: nothing is
+# reformatted, so a later enable restores the file exactly as the user wrote it.
+DISABLE_PREFIX = "# tokensafe:disabled "
+
+
+def _server_block_end(lines: Sequence[str], start: int, server_name: str) -> int:
+    """Last line (exclusive) of `[mcp_servers.<name>]` plus its subtables.
+
+    `.env`, `.http_headers` and friends belong to the server; leaving them live
+    while the header is commented would attach them to whatever table precedes.
+    The block stops at the next table that is not a subtable of this server."""
+    end = len(lines)
+    for section in iter_sections("\n".join(lines)):
+        if section.header_index <= start:
+            continue
+        if len(section.path) >= 2 and section.path[0] == "mcp_servers" and section.path[1] == server_name:
+            continue
+        end = section.header_index
+        break
+    return end
+
+
+def disabled_server_names(text: str) -> List[str]:
+    """Servers whose table is currently commented out by TokenSafe."""
+    names: List[str] = []
+    for line in text.splitlines():
+        if not line.startswith(DISABLE_PREFIX):
+            continue
+        match = _TABLE_RE.match(line[len(DISABLE_PREFIX):])
+        if not match:
+            continue
+        path = _split_table_path(match.group("path"))
+        if len(path) == 2 and path[0] == "mcp_servers" and path[1] not in names:
+            names.append(path[1])
+    return names
+
+
+def disable_server_text(text: str, server_name: str) -> str:
+    """Comments out one server table, keeping every line for `enable`."""
+    section = find_section(text, server_name)
+    if section is None:
+        return text
+    lines = text.splitlines()
+    end = _server_block_end(lines, section.header_index, server_name)
+    marked = [DISABLE_PREFIX + line for line in lines[section.header_index:end]]
+    lines[section.header_index:end] = marked
+    return "\n".join(lines) + ("\n" if text.endswith("\n") else "")
+
+
+def enable_server_text(text: str, server_name: str) -> str:
+    """Restores a table commented out by `disable_server_text`, byte for byte."""
+    lines = text.splitlines()
+    for idx, line in enumerate(lines):
+        if not line.startswith(DISABLE_PREFIX):
+            continue
+        match = _TABLE_RE.match(line[len(DISABLE_PREFIX):])
+        if not match:
+            continue
+        path = _split_table_path(match.group("path"))
+        if len(path) != 2 or path[0] != "mcp_servers" or path[1] != server_name:
+            continue
+        end = idx
+        while end < len(lines) and lines[end].startswith(DISABLE_PREFIX):
+            end += 1
+        lines[idx:end] = [marked[len(DISABLE_PREFIX):] for marked in lines[idx:end]]
+        return "\n".join(lines) + ("\n" if text.endswith("\n") else "")
+    return text
+
+
 def write_text(path: str, text: str) -> None:
     """Atomic write with a one-time `.bak.tokensafe` backup."""
     backup = f"{path}.bak.tokensafe"

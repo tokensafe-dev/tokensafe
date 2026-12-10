@@ -155,6 +155,54 @@ def evaluate_fold_roi(
     }
 
 
+_MCP_TOOL_RE = re.compile(r"^mcp__(?P<owner>[^_].*?)__(?P<tool>.+)$")
+
+
+def tool_schema_owner(tool_name: str) -> str:
+    """The server that pays for a declared tool schema.
+
+    Hosts namespace MCP tools as ``mcp__<server>__<tool>`` and plugin tools as
+    ``mcp__plugin_<plugin>_<server>__<tool>``. Plugin and server names both
+    contain underscores, so the last ``__`` split is the only reliable
+    separator; the owner is kept whole (``plugin_documents_documents``) instead
+    of guessing where the plugin name ends. Everything host-native lands in the
+    ``host`` bucket: its schema is rent too, just not a server's."""
+    raw = str(tool_name or "").strip()
+    match = _MCP_TOOL_RE.match(raw)
+    if match:
+        owner = match.group("owner").strip()
+        if owner:
+            return owner
+    if raw.startswith("mcp__"):
+        # Degenerate `mcp__solo` (no second `__`): keep what follows the prefix.
+        tail = raw[len("mcp__"):].strip()
+        if tail:
+            return tail
+    return "host"
+
+
+def group_tool_schemas(tools: Any) -> Dict[str, Dict[str, int]]:
+    """Splits a declared ``request.body.tools`` array by owning server.
+
+    The whole array used to be stringified for one total, which answered "how
+    much" but never "who". Per-tool serialisation keeps every token attributed
+    to the server whose schema it is, so a warning can name the top spenders."""
+    grouped: Dict[str, Dict[str, int]] = {}
+    if not isinstance(tools, list):
+        return grouped
+    for tool in tools:
+        name = tool.get("name") if isinstance(tool, dict) else ""
+        owner = tool_schema_owner(str(name or ""))
+        try:
+            tokens = len(json.dumps(tool, ensure_ascii=False)) // 4
+        except (TypeError, ValueError):
+            tokens = 0
+        entry = grouped.setdefault(owner, {"tools": 0, "tokens": 0})
+        entry["tools"] += 1
+        entry["tokens"] += tokens
+    return grouped
+
+
 def _read_tail_lines(path: str, max_bytes: int = 65536) -> List[str]:
     """Reads up to the last `max_bytes` of a file safely and fast."""
     try:
@@ -231,6 +279,7 @@ def _scan_zcode_tail(home: str, session_id: str = "", explicit_path: str = "",
     model_switches = 0
     zero_usage = 0
     tool_schema_tokens = 0
+    tool_schema_by_server: Dict[str, Dict[str, int]] = {}
     turns = 0
     prev_ts: Optional[float] = None
     max_gap_s = 0.0
@@ -280,7 +329,27 @@ def _scan_zcode_tail(home: str, session_id: str = "", explicit_path: str = "",
         last_text_chars = len(resp.get("text") or "")
         req_body = (obj.get("request") or {}).get("body") or {}
         if isinstance(req_body, dict) and isinstance(req_body.get("tools"), list) and not tool_schema_tokens:
-            tool_schema_tokens = len(json.dumps(req_body["tools"], ensure_ascii=False)) // 4
+            tool_schema_by_server = group_tool_schemas(req_body["tools"])
+            tool_schema_tokens = sum(entry["tokens"] for entry in tool_schema_by_server.values())
+
+    if not tool_schema_tokens:
+        # One turn can append a single multi-megabyte JSON line (a long answer
+        # with tool results), which fills the 20-line window on its own and
+        # hides every earlier request. Look further back, but only at lines
+        # that mention `tools` before paying for a json.loads.
+        for ln in reversed(_read_tail_lines(best_path, max_bytes=2_000_000)):
+            if '"tools"' not in ln:
+                continue
+            try:
+                obj = json.loads(ln)
+            except Exception:
+                continue
+            req_body = (obj.get("request") or {}).get("body") or {}
+            tools = req_body.get("tools") if isinstance(req_body, dict) else None
+            if isinstance(tools, list) and tools:
+                tool_schema_by_server = group_tool_schemas(tools)
+                tool_schema_tokens = sum(entry["tokens"] for entry in tool_schema_by_server.values())
+                break
 
     # Check recent ZCode daily log for 1302/1308/1310 rate limits
     rate_limit_hits: Dict[str, int] = {}
@@ -309,6 +378,10 @@ def _scan_zcode_tail(home: str, session_id: str = "", explicit_path: str = "",
         "reasoning_chars": last_reason_chars,
         "visible_chars": last_text_chars,
         "tool_schema_tokens": tool_schema_tokens,
+        "tool_schema_by_server": tool_schema_by_server,
+        # Names the provenance: these counts came from a real request body, not
+        # from the static config estimate the environment auditor falls back to.
+        "tool_schema_source": "live_request" if tool_schema_by_server else "",
         "active_parallel_sessions": active_parallel,
         "rate_limit_hits": rate_limit_hits,
         "max_gap_seconds": round(max_gap_s, 1),
@@ -670,12 +743,29 @@ def evaluate_burn_warnings(
         })
 
     if tool_tok >= 15000:
+        message = f"Declared tool schemas add ~{tool_tok:,} tokens on every turn"
+        by_server = snapshot.get("tool_schema_by_server") or {}
+        if isinstance(by_server, dict) and by_server:
+            host_tokens = int((by_server.get("host") or {}).get("tokens") or 0)
+            top = sorted(
+                ((str(name), int(entry.get("tokens") or 0)) for name, entry in by_server.items()
+                 if isinstance(entry, dict) and name != "host"),
+                key=lambda item: item[1],
+                reverse=True,
+            )[:3]
+            named = ", ".join(f"`{name}` ~{tokens:,}" for name, tokens in top if tokens > 0)
+            parts = []
+            if host_tokens:
+                # The host's own tools cannot be disabled; naming them first
+                # would send the user looking for a setting that does not exist.
+                parts.append(f"host-native ~{host_tokens:,}")
+            if named:
+                parts.append("MCP: " + named)
+            if parts:
+                message += f" ({' + '.join(parts)})"
         warnings.append({
             "code": "tool_schema_bloat",
-            "message": (
-                f"Declared tool schemas add ~{tool_tok:,} tokens on every turn. "
-                f"Disable unused MCP servers to cut baseline burn."
-            ),
+            "message": message + ". Disable unused MCP servers to cut baseline burn.",
         })
 
     if rl_hits:

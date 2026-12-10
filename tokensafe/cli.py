@@ -628,6 +628,23 @@ def main(argv: Optional[List[str]] = None):
         else:
             print(result.get("text") or result.get("reason") or "(no results)")
 
+    elif command in ("prices", "pricing"):
+        # One source of truth for the site and for anyone auditing a spend
+        # report: the same table `tokensafe usage` prices with.
+        from tokensafe import pricing as _pricing
+        table = _pricing.table()
+        if "--json" in args:
+            print(json.dumps({"snapshot": _pricing.snapshot(), "models": table}, indent=2, ensure_ascii=False))
+            return
+        print("\n\033[1m\033[36m⚡ PRICE TABLE (USD per 1M tokens) ⚡\033[0m\n")
+        print(f"  {'model match':<20} {'fresh':>8} {'cached':>8} {'write':>8} {'output':>8}")
+        for name, rates in sorted(table.items()):
+            print(
+                f"  {name:<20} {rates['input_miss']:>8.2f} {rates['input_hit']:>8.2f} "
+                f"{rates['input_write']:>8.2f} {rates['output']:>8.2f}"
+            )
+        print(f"\n  Snapshot: {_pricing.snapshot()} · file: {_pricing.config_path()}\n")
+
     elif command in ("usage", "output"):
         # MetricsTracker is imported at module level on purpose: a function-local
         # import would shadow it for the whole main() and break earlier branches
@@ -688,6 +705,11 @@ def main(argv: Optional[List[str]] = None):
                 cache_label = f"{cache_pct}%" if cache_pct is not None else "unknown"
                 print(f"  Context:             last {last_ctx:,} · peak {peak:,} · compactions {comps}")
                 print(f"  Cache:               read {cache_read:,} ({cache_label}) · miss {miss:,} · miss events {miss_events}")
+                cache_write = int(row.get("cache_write_tokens") or 0)
+                from tokensafe import pricing as _pricing
+                spend = _pricing.usd(row.get("model") or "", miss, cache_read, out, cache_write)
+                spend_note = "" if spend["priced"] else " · model not in the price table, tokens only"
+                print(f"  Spend (API list):    ${spend['usd']:.4f}{spend_note}")
                 print(f"  Output / call:       {round(out / turns, 1) if turns else 'unknown'}")
                 print(f"  Output / tool call:  {round(out / tools, 1) if tools else 'unknown'}")
                 print(f"  Reasoning share:     {f'{share}%' if share is not None else 'unknown'}\n")
@@ -706,6 +728,20 @@ def main(argv: Optional[List[str]] = None):
                     print(f"  Tool calls:          {u['tool_calls']:,}")
                     print(f"  Output / tool call:  {u['output_per_tool_call']}")
                     print(f"  Reasoning share:     {u['reasoning_share_pct']}%")
+                    cost = tracker.get_cost_summary()
+                    if cost.get("prompt_tokens"):
+                        print(
+                            f"  Spend (API list):    ${cost['usd_api_equiv']:,.4f} · "
+                            f"cache hit {cost['cache_hit_pct']}% · snapshot {cost['pricing_snapshot']}"
+                        )
+                        print(
+                            f"    fresh {cost['fresh']:,} · cached {cost['cache_read']:,} · "
+                            f"written {cost['cache_write']:,} · output {cost['output']:,}"
+                        )
+                        if cost.get("unpriced_tokens"):
+                            print(
+                                f"    {cost['unpriced_tokens']:,} tokens on models without a published price"
+                            )
                     top = u.get("top") or []
                     if top:
                         print("\n  Top sessions:")
@@ -729,6 +765,17 @@ def main(argv: Optional[List[str]] = None):
         except Exception:
             pass
         print(dashboard.render_terminal())
+        try:
+            cost = tracker.get_cost_summary()
+        except Exception:
+            cost = {}
+        if cost.get("prompt_tokens"):
+            print(
+                f"\n  \033[2mSpend (API-equivalent, list prices):\033[0m "
+                f"${cost['usd_api_equiv']:,.4f} · fresh {cost['fresh']:,} · "
+                f"cached {cost['cache_read']:,} · written {cost['cache_write']:,} · "
+                f"output {cost['output']:,} · cache hit {cost['cache_hit_pct']}%"
+            )
         adoption = tracker.get_tool_adoption()
         graph = adoption.get("god_nodes") or {}
         smart = adoption.get("smart_read_file") or {}
@@ -1946,24 +1993,37 @@ def main(argv: Optional[List[str]] = None):
 
     elif command == "mcp":
         subcmd = args[1] if len(args) > 1 else "serve"
+
+        def _host_arg() -> str:
+            """`--host codex` scopes the toggle to one client's config."""
+            if "--host" in args:
+                idx = args.index("--host")
+                if idx + 1 < len(args):
+                    return str(args[idx + 1]).strip()
+            return ""
+
         if subcmd in ("disable", "off", "rm"):
             if len(args) < 3:
-                print("Usage: tokensafe mcp disable <server_name>")
+                print("Usage: tokensafe mcp disable <server_name> [--host <claude|zcode|codex|cursor|antigravity|desktop>]")
                 sys.exit(1)
             target = args[2].strip()
             from tokensafe.environment_auditor import EnvironmentAuditor
-            res = EnvironmentAuditor.disable_mcp(target)
+            res = EnvironmentAuditor.disable_mcp(target, _host_arg())
             if res["success"]:
-                print(f"\n\033[32m✔ MCP server '{target}' disabled successfully. Removed from active turn overhead.\033[0m\n")
+                hosts = ", ".join(res.get("hosts") or []) or (_host_arg() or "all hosts")
+                print(f"\n\033[32m✔ MCP server '{target}' disabled in {hosts}. Removed from active turn overhead.\033[0m")
+                if res.get("backup_path"):
+                    print(f"  Backup: {res['backup_path']}")
+                print()
             else:
                 print(f"\n\033[31m✖ Server '{target}' not found or already disabled.\033[0m\n")
         elif subcmd in ("enable", "on", "add"):
             if len(args) < 3:
-                print("Usage: tokensafe mcp enable <server_name>")
+                print("Usage: tokensafe mcp enable <server_name> [--host <host>]")
                 sys.exit(1)
             target = args[2].strip()
             from tokensafe.environment_auditor import EnvironmentAuditor
-            res = EnvironmentAuditor.enable_mcp(target)
+            res = EnvironmentAuditor.enable_mcp(target, _host_arg())
             if res["success"]:
                 print(f"\n\033[32m✔ MCP server '{target}' re-enabled successfully.\033[0m\n")
             else:

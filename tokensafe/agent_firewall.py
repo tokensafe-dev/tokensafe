@@ -263,7 +263,9 @@ class AgentFirewall:
                     f"// [TokenSafe Subagent Firewall: Pointer Hit for '{os.path.basename(abs_path)}{sym_label}' "
                     f"(unchanged, sha256:{short_hash}, mtime={mtime_iso}, version={st.st_mtime_ns}:{st.st_size}) "
                     f"— reuse the content returned earlier in this session; "
-                    f"if you are a fresh subagent or your context was compacted, re-call smart_read_file with force_full=true]\n"
+                    f"if you are a fresh subagent or your context was compacted "
+                    f"(next prompt: restore card — goal, decisions, pointers), "
+                    f"re-read anything it names with force_full=true]\n"
                 )
                 opt_tokens = count_tokens(payload)
             else:
