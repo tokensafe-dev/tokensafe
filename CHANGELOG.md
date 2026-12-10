@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Fixed — the stale-MCP warning offers the plain host restart (unreleased)
+
+- `STALE_MCP_SERVER` used to end with "run `tokensafe repair --restart-mcp` and
+  restart the host", so the only offered action was the CLI command even for an
+  *unregistered* server, which `--restart-mcp` cannot stop (its stale-only pass
+  skips unregistered PIDs; the host restart is what kills that child). All three
+  branches now read "restart the host, or run `tokensafe repair --restart-mcp`
+  and then restart the host".
+
 ### Added — cache-aware spend report (5.12.0)
 
 - **Spend is priced per bucket, not by one flat rate.** `tokensafe/pricing.py`
