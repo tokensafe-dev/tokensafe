@@ -1254,18 +1254,18 @@ class EnvironmentAuditor:
             if reason == "unregistered":
                 description = (
                     "running TokenSafe MCP server is not registered with this install; "
-                    "run `tokensafe repair --restart-mcp` and restart the host"
+                    "restart the host, or run `tokensafe repair --restart-mcp` and then restart the host"
                 )
             elif reason == "path":
                 description = (
                     f"running MCP server is v{version or '?'} from '{package_root or 'unknown'}', "
                     f"but the host link/CLI root is '{stable_root or expected_root}'; "
-                    "run `tokensafe repair --restart-mcp` and restart the host"
+                    "restart the host, or run `tokensafe repair --restart-mcp` and then restart the host"
                 )
             elif version and current_version and version != current_version:
                 description = (
                     f"running MCP server is v{version}, installed v{current_version}; "
-                    "run `tokensafe repair --restart-mcp` and restart the host"
+                    "restart the host, or run `tokensafe repair --restart-mcp` and then restart the host"
                 )
             else:
                 continue
