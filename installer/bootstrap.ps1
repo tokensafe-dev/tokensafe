@@ -130,8 +130,8 @@ function Test-Cryptography {
 
 function Install-Cryptography {
     param([string]$Python)
-    Write-Step "Installing cryptography>=42.0 into $Python"
-    $code = Invoke-Native -File $Python -Arguments @('-m', 'pip', 'install', '--quiet', '--disable-pip-version-check', 'cryptography>=42.0')
+    Write-Step "Installing cryptography>=49.0.0 into $Python"
+    $code = Invoke-Native -File $Python -Arguments @('-m', 'pip', 'install', '--quiet', '--disable-pip-version-check', 'cryptography>=49.0.0')
     if (Test-Cryptography -Python $Python) { return $true }
     Write-Step "pip exited with $code and cryptography is still missing; trying a private venv"
     # A locked-down interpreter (PEP 668, read-only Store install) gets a venv.
@@ -141,7 +141,7 @@ function Install-Cryptography {
     }
     $venvPython = Join-Path $venv 'Scripts\python.exe'
     if (Test-Path $venvPython) {
-        Invoke-Native -File $venvPython -Arguments @('-m', 'pip', 'install', '--quiet', '--disable-pip-version-check', 'cryptography>=42.0') | Out-Null
+        Invoke-Native -File $venvPython -Arguments @('-m', 'pip', 'install', '--quiet', '--disable-pip-version-check', 'cryptography>=49.0.0') | Out-Null
         if (Test-Cryptography -Python $venvPython) {
             $Script:Python = $venvPython
             return $true
@@ -325,7 +325,7 @@ try {
         if (Test-Cryptography -Python $base) {
             Write-Step 'cryptography already importable'
         } elseif (-not (Install-Cryptography -Python $base)) {
-            throw "Could not install cryptography into $base. Fix: `"$base`" -m pip install cryptography>=42.0"
+            throw "Could not install cryptography into $base. Fix: `"$base`" -m pip install cryptography>=49.0.0"
         }
     } else {
         Write-Step 'No CPython 3.10+ found; provisioning the pinned build'

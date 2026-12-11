@@ -156,7 +156,7 @@ jobs:
       - name: Install only the required runtime dependency
         run: |
           python -m pip install --upgrade pip
-          pip install 'cryptography>=42.0'
+          pip install 'cryptography>=49.0.0'
       - name: Run the fallback-sensitive suites
         run: |
           python -m unittest tests.test_treesitter_fallback \

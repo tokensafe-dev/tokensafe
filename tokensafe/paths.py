@@ -60,11 +60,28 @@ def resolve_data_dir() -> str:
     return canonical
 
 
+def _ensure_private_dir(path: str) -> None:
+    """Creates ``path`` if needed and pins it to user-only (0700) permissions.
+
+    Caches, metrics and delivery snapshots live here; the default 0755 umask
+    would let other local users list and read them on a shared machine.
+    """
+    os.makedirs(path, exist_ok=True)
+    if os.name == "nt":
+        return
+    try:
+        if os.stat(path).st_mode & 0o077:
+            os.chmod(path, 0o700)
+    except OSError:
+        pass
+
+
 def _migrate_into(target: str) -> None:
     """One-time copy-if-absent carry-over from legacy and plugin directories.
 
     Uses a sentinel marker (.migrated) once checked, and SQLite's online
     backup API for metrics.db so active WAL transactions are never truncated."""
+    _ensure_private_dir(target)
     sentinel = os.path.join(target, ".migrated")
     if os.path.isfile(sentinel):
         return
@@ -74,14 +91,12 @@ def _migrate_into(target: str) -> None:
     sources = [s for s in sources if os.path.isdir(s)]
     if not sources:
         try:
-            os.makedirs(target, exist_ok=True)
             with open(sentinel, "w", encoding="utf-8") as f:
                 f.write("1")
         except Exception:
             pass
         return
     try:
-        os.makedirs(target, exist_ok=True)
         for source in sources:
             if os.path.abspath(source) == os.path.abspath(target):
                 continue
@@ -206,7 +221,7 @@ def save_active_workspace(path: str) -> None:
     try:
         import threading
         data_dir = resolve_data_dir()
-        os.makedirs(data_dir, exist_ok=True)
+        _ensure_private_dir(data_dir)
         marker = os.path.join(data_dir, ".active_workspace")
         tmp_marker = f"{marker}.tmp.{os.getpid()}.{threading.get_ident()}"
         with open(tmp_marker, "w", encoding="utf-8") as f:

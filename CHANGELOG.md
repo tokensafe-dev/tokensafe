@@ -2,7 +2,25 @@
 
 ## Unreleased
 
-### Fixed — the stale-MCP warning offers the plain host restart (unreleased)
+### Security — dependency floors close five cryptography and five Pillow advisories (5.12.1)
+
+- `cryptography>=49.0.0` and `Pillow>=13.0.0` replace the previous `>=42.0`
+  and `>=10.0.0` floors in `pyproject.toml`, `requirements.txt`, the npm
+  launcher, the pinned runtime manifest and both installers. The lowest
+  version satisfying the old floors carried five cryptography advisories
+  (CVE-2026-69249, GHSA-537c-gmf6-5ccf, CVE-2026-34073, CVE-2026-26007,
+  CVE-2024-12797) and five Pillow ones (CVE-2026-128066, CVE-2026-128067,
+  CVE-2026-96778, CVE-2026-96644, CVE-2026-96642).
+- Pillow 13 needs Python 3.11+, so a 3.10 install skips it (the marker keeps
+  that install resolvable); macOS keeps the `sips` fallback.
+- `~/.tokensafe/data` is created and retuned to 0700, so caches, metrics and
+  delivery snapshots stay unreadable to other local users.
+- `compress_prompt` now discloses its two paths: the regex compiler runs
+  locally after secret redaction, and only an explicitly configured
+  self-hosted BYOK provider (paid tier, `TOKENSAFE_SELF_HOSTED=1`) receives a
+  long prompt.
+
+### Fixed — the stale-MCP warning offers the plain host restart (5.12.1)
 
 - `STALE_MCP_SERVER` used to end with "run `tokensafe repair --restart-mcp` and
   restart the host", so the only offered action was the CLI command even for an

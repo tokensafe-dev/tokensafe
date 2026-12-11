@@ -663,7 +663,10 @@ FULL_TOOLS = [   {   'annotations': {'readOnlyHint': True},
                            'type': 'object'},
         'name': 'get_api_surface'},
     {   'annotations': {'readOnlyHint': True},
-        'description': 'Compresses a verbose developer prompt into an ultra-dense TOCP S-Expression locally.',
+        'description': 'Compresses a verbose developer prompt into an ultra-dense TOCP S-Expression. Runs '
+                       'locally with the regex compiler after secret redaction; only in a self-hosted '
+                       'deployment (TOKENSAFE_SELF_HOSTED=1, paid tier, BYOK key configured) may a '
+                       'long prompt also be distilled by that provider.',
         'inputSchema': {   'properties': {   'prompt': {   'description': 'Natural language request from developer',
                                                            'type': 'string'}},
                            'required': ['prompt'],

@@ -18,8 +18,8 @@ The sign-off adds `Signed-off-by: Your Name <you@example.com>`; PRs without it a
 
 ## 🎯 Core Philosophy & Guidelines
 
-1. **Minimal Runtime Dependencies (`cryptography>=42.0` required, AST grammars optional)**:
-   - Core AST, proxy, MCP, guard, and SQLite modules run strictly on the Python standard library; `cryptography>=42.0` (`pyproject.toml` / `requirements.txt`) is the single *required* runtime dependency for Ed25519/RS256 cryptographic verification.
+1. **Minimal Runtime Dependencies (`cryptography>=49.0.0` required, AST grammars optional)**:
+   - Core AST, proxy, MCP, guard, and SQLite modules run strictly on the Python standard library; `cryptography>=49.0.0` (`pyproject.toml` / `requirements.txt`) is the single *required* runtime dependency for Ed25519/RS256 cryptographic verification.
    - `tree-sitter` plus grammar wheels and `Pillow` are optional accelerators. `tokensafe/treesitter_backend.py` and `tokensafe/image_downscale.py` must keep their stdlib fallbacks working when those packages are absent.
    - Do not add other third-party runtime dependencies without approval.
 2. **Deterministic Token Economy**:

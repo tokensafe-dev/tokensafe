@@ -50,7 +50,7 @@ def _load_ed25519_module():
         return ed25519
     except ImportError as exc:
         raise RuntimeError(
-            "TokenSafe requires 'cryptography>=42.0'. Install it via: pip install 'cryptography>=42.0'"
+            "TokenSafe requires 'cryptography>=49.0.0'. Install it via: pip install 'cryptography>=49.0.0'"
         ) from exc
 
 

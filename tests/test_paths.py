@@ -56,6 +56,21 @@ class TestMigration(unittest.TestCase):
             else:
                 os.environ[key] = val
 
+    @unittest.skipIf(os.name == "nt", "POSIX permission bits")
+    def test_existing_canonical_dir_is_pinned_private(self):
+        """A 0755 data dir from an older install becomes 0700 on the next call,
+        even when the migration sentinel already exists."""
+        os.environ.pop("TOKENSAFE_DATA_DIR", None)
+        os.environ.pop("PLUGIN_DATA", None)
+        with tempfile.TemporaryDirectory() as tmp:
+            target = os.path.join(tmp, "data")
+            os.makedirs(target)
+            os.chmod(target, 0o755)
+            open(os.path.join(target, ".migrated"), "w", encoding="utf-8").close()
+            with patch.object(paths, "user_data_dir", return_value=target):
+                paths.resolve_data_dir()
+            self.assertEqual(os.stat(target).st_mode & 0o777, 0o700)
+
     def test_migrates_from_legacy_repo_data(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo = os.path.join(tmp, "repo")
