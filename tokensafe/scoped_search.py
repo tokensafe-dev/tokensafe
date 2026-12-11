@@ -62,6 +62,58 @@ CONFIG_FILENAMES = {
 class ScopedSearch:
     """Safe, bounded search engine replacing terminal grep/find."""
 
+    _GITIGNORE_CACHE: Dict[str, Tuple[float, set]] = {}
+
+    @classmethod
+    def _gitignored(cls, root_dir: str) -> set:
+        """Relative paths git reports as ignored (one `git ls-files` per root).
+
+        The Python walkers honoured only the hardcoded IGNORED_DIRS list, so a
+        `.gitignore`d file was still searched (2026-12-11 audit) while the
+        ripgrep path, which honours it natively, was not — two answers for the
+        same query. Best effort: no git, no repo or a timeout means an empty
+        set and the old behaviour.
+        """
+        key = os.path.abspath(root_dir)
+        try:
+            stamp = os.stat(key).st_mtime
+        except OSError:
+            return set()
+        cached = cls._GITIGNORE_CACHE.get(key)
+        if cached and cached[0] == stamp:
+            return cached[1]
+        ignored: set = set()
+        try:
+            import shutil
+            import subprocess
+            git = shutil.which("git")
+            if git and os.path.isdir(os.path.join(key, ".git")):
+                proc = subprocess.run(
+                    [git, "-C", key, "ls-files", "--others", "--ignored",
+                     "--exclude-standard", "--directory"],
+                    capture_output=True, text=True, timeout=4,
+                )
+                if proc.returncode == 0:
+                    ignored = {line.strip().rstrip("/").replace("\\", "/")
+                               for line in proc.stdout.splitlines() if line.strip()}
+        except Exception:
+            ignored = set()
+        if len(cls._GITIGNORE_CACHE) > 32:
+            cls._GITIGNORE_CACHE.clear()
+        cls._GITIGNORE_CACHE[key] = (stamp, ignored)
+        return ignored
+
+    @classmethod
+    def _is_gitignored(cls, rel_path: str, ignored: set) -> bool:
+        """True when git reports this relative path (or a parent) as ignored."""
+        if not ignored:
+            return False
+        parts = rel_path.split("/")
+        for depth in range(1, len(parts) + 1):
+            if "/".join(parts[:depth]) in ignored:
+                return True
+        return False
+
     @classmethod
     def is_match_file(cls, filename: str, rel_path: str, scope: str) -> bool:
         """Determines if a file matches the target search scope."""
@@ -78,6 +130,16 @@ class ScopedSearch:
         elif scope == "config":
             return lower_base in CONFIG_FILENAMES or ext in CONFIG_EXTENSIONS
         elif scope == "all":
+            return True
+        elif scope == "ext":
+            # Named scopes used to fall through to the extension rule below, so
+            # "ext" meant the literal extension ".ext" and "subfolder" meant
+            # ".subfolder": both scanned nothing and reported a clean zero
+            # (2026-12-11 audit).
+            return ext in CODE_EXTENSIONS
+        elif scope == "subfolder":
+            # "the directory asked for, not its parents": every file the walker
+            # reaches under that path already satisfies it.
             return True
         elif "*" in scope or "?" in scope:
             return fnmatch.fnmatch(lower_base, scope) or fnmatch.fnmatch(rel_path.lower(), scope)
@@ -556,6 +618,7 @@ class ScopedSearch:
         max_scanned_files = 2500
         timed_out = False
         stopped_reason = "complete"
+        ignored_paths = cls._gitignored(root_dir)
 
         for dirpath, dirnames, filenames in os.walk(root_dir):
             check_cancelled()  # cooperative: stops a cancelled/timed-out tools/call
@@ -586,6 +649,8 @@ class ScopedSearch:
                 rel_path = os.path.relpath(full_path, root_dir).replace("\\", "/")
 
                 if not cls.is_match_file(fname, rel_path, scope):
+                    continue
+                if ignored_paths and cls._is_gitignored(rel_path, ignored_paths):
                     continue
 
                 # Skip non-regular files (FIFOs/pipes/devices), >1MB files, and binary files (NUL byte probe)

@@ -4359,6 +4359,20 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
             name = "batch_search"
         elif mode in ("glob", "fuzzy", "git"):
             q = args.get("query") or args.get("pattern") or args.get("regex") or ""
+            if mode == "git":
+                # `query` doubles as the git command line here, and a plain search
+                # term ("apply_discount") then parsed as subcommand "apply_discount"
+                # and was refused by the read-only allowlist — the mode could never
+                # run (2026-12-11 audit).
+                from tokensafe.batch_search import _is_git_command_safe
+                safe, reason, _tokens = _is_git_command_safe(str(q))
+                if not safe:
+                    return _input_error(
+                        "scoped_search",
+                        f"mode='git' takes a read-only git command in `query`, not a search term: {reason}",
+                        fix="pass a command such as log -S'apply_discount' --oneline, diff, show, blame or status",
+                        example={"query": "log -S'apply_discount' --oneline", "mode": "git"},
+                    )
             q_spec = {
                 "pattern": q,
                 "type": mode,
