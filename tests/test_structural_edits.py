@@ -274,7 +274,12 @@ class RejectPolicyTest(unittest.TestCase):
             self.assertIn(name, full)
         self.assertTrue(compact["delete_range"]["annotations"]["destructiveHint"])
         self.assertTrue(compact["move_range"]["annotations"]["destructiveHint"])
-        self.assertFalse(compact["rename_symbol"]["annotations"]["destructiveHint"])
+        # A rename rewrites identifiers in place: destructiveHint=false would claim
+        # additive-only, which the spec does not allow for an overwrite.
+        self.assertTrue(compact["rename_symbol"]["annotations"]["destructiveHint"])
+        for name in ("apply_edits", "edit_file", "rename_symbol", "delete_range", "move_range"):
+            # Top-level title is the spec field (annotations.title is deprecated).
+            self.assertTrue(compact[name].get("title"), name)
 
     def test_bare_edit_file_stays_a_host_native_name(self):
         # The host's own `edit_file` must not be counted as a TokenSafe MCP call.

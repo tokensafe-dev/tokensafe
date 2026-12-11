@@ -1391,6 +1391,7 @@ TOOLS = [{'name': 'smart_read_file',
                                  'regex': {'type': 'string',
                                            'description': "Alias for query; regex mode when mode/use_regex is omitted"},
                                  'mode': {'type': 'string',
+                                          'enum': ['auto', 'text', 'regex', 'glob', 'fuzzy', 'git'],
                                           'description': 'auto|text|regex|glob|fuzzy|git'},
                                  'scope': {'type': 'string',
                                            'description': "code|config|all|ext|subfolder"},
@@ -1425,16 +1426,10 @@ TOOLS = [{'name': 'smart_read_file',
                                                        }}}}}},
  {'name': 'apply_edits',
   'annotations': {'readOnlyHint': False, 'destructiveHint': False},
-  'description': 'Edits source in place. Payload rule, in order of preference: (1) a block you can '
-                 'address by line - pass start_line+end_line+replacement as an ARRAY OF LINES, no target; '
-                 '(2) a short anchor - target and replacement as arrays of lines (a string replacement '
-                 'is deprecated and is rejected from 5.15); '
-                 '(3) more than ~25 lines of code or heavy quotes/tabs/backslashes - split into several '
-                 'calls, ONE hunk each. Never paste dense code into one JSON string: the host parser fails '
-                 'on the escapes, leaving the whole call unparseable, before the call reaches TokenSafe. The '
-                 'edit and its verify verdict come back in one call. '
-                 'Shape: edits=[{path, hunks:[{target, replacement}]}], or {start_line, end_line, replacement} '
-                 'for a block addressed by line.',
+  'description': 'Edits source in place and returns the verify verdict in the same call. '
+                 'Shape: edits=[{path, hunks:[{target, replacement}]}] or a {start_line, end_line, '
+                 'replacement} block; send replacement as arrays of lines, never a string. '
+                 'The hunk rules are on `hunks`.',
   'inputSchema': {'type': 'object',
                   'properties': {'edits': {'type': 'array',
                                            'maxItems': 50,
@@ -1616,15 +1611,12 @@ TOOLS = [{'name': 'smart_read_file',
                                  'workspace_dir': {'type': 'string'}}}},
  {'name': 'oumv',
   'annotations': {'readOnlyHint': False},
-  'description': "Call this FIRST on an OUMV-supported stack (React/Vue/Solid/Angular+Vite, Go Gin/Chi/net-http, "
-                 "FastAPI/Starlette/Flask/Django, Express/Fastify/Next.js, Elysia, ASP.NET Core, Spring Boot, "
-                 "Laravel/Symfony): 'brief' (target= file|symbol) or 'observe' L0-L4 instead of a first "
-                 "read; use 'status' only when the root/stack is unknown; 'understand' (query='impact') "
-                 "before edits. A DISCONNECTED live runtime is not unavailable: reads work offline via the "
-                 "static graph. Other actions: 'verify' (verify_action=), "
-                 "'mutate' (OCC edit, expectedVersion=), 'graph', 'index' (query, kinds?, limit?), 'preview' "
-                 "(batch= dry-run), 'build' (timeout_ms=), 'cancel' (requestId=). Reads work offline via the "
-                 "static graph; writes need Solo+ (read-only on guest/free).",
+  'description': "Model-aware runtime graph for the stacks listed in the OUMV brief (React/Vue/Solid/Angular, "
+                 "Go Gin/Chi, FastAPI/Starlette/Flask/Django, Express/Fastify/Next.js, Elysia, ASP.NET Core, "
+                 "Spring Boot, Laravel/Symfony). 'brief' and 'observe' answer structure without a first read; "
+                 "'understand' answers an impact query (query='impact'); 'mutate' is an OCC edit "
+                 "(expectedVersion=). Reads work offline through the static graph when the live runtime is "
+                 "disconnected; writes need Solo+ (read-only on guest/free).",
   'inputSchema': {'type': 'object',
                   'properties': {'action': {'type': 'string',
                                             'enum': ['status',
@@ -1699,22 +1691,18 @@ TOOLS = [{'name': 'smart_read_file',
                                             'description': 'Output format (default json)'}}}},
  {'name': 'run_helper',
   'annotations': {'readOnlyHint': False},
-  'description': "Utilities: 'sanitize','guard','diff','deps','web','expand','image','compress','dict','bundle-probe',"
-                 "'compute','review' (Team Risk Router & pre-PR gate).",
+  'description': "Utilities: 'guard' (shell/code safety), 'review' (pre-PR gate), 'web' (fetch a page), "
+                 "'compute' (restricted Python over repo files), 'sanitize' (a command), 'diff' (a patch), "
+                 "'expand' (restore a folded block).",
   'inputSchema': {'type': 'object',
                   'properties': {'action': {'type': 'string',
-                                            'enum': ['sanitize',
-                                                     'guard',
-                                                     'diff',
-                                                     'deps',
+                                            'enum': ['guard',
+                                                     'review',
                                                      'web',
-                                                     'expand',
-                                                     'image',
-                                                     'compress',
-                                                     'dict',
-                                                     'bundle-probe',
                                                      'compute',
-                                                     'review']},
+                                                     'sanitize',
+                                                     'diff',
+                                                     'expand']},
                                  'command': {'type': 'string'},
                                  'code': {'type': 'string'},
                                  'program': {'type': 'string',
@@ -1784,11 +1772,12 @@ def _tighten_apply_edits_schema() -> None:
             "Replacement hunks. Each item is an object with `replacement` and either "
             "`target` (exact text) or both `start_line`+`end_line` (replaces exactly those "
             "lines: the cheapest edit, no old text to emit); never place a bare "
-            "`{end_line: N}` object in this array. Copy start_line/end_line from the read "
-            "slice header (`// --- Lx-Ly`): a target that occurs more than once is rejected "
-            "with the occurrence lines and a scoped retry, and a ranged hunk is never "
-            "ambiguous. A target that misses gets a diff and the exact lines to retry on. "
-            "The tool auto-scopes when the last read window contains exactly one occurrence."
+            "`{end_line: N}` object in this array. Send `replacement` as an array of lines: "
+            "the string form is deprecated and is rejected from 5.15. Copy start_line/end_line "
+            "from the read slice header (`// --- Lx-Ly`): a target that occurs more than once "
+            "is rejected with the occurrence lines and a scoped retry, and a ranged hunk is "
+            "never ambiguous. A target that misses gets a diff and the exact lines to retry "
+            "on. The tool auto-scopes when the last read window contains exactly one occurrence."
         )
         _density_rule = (
             " Dense code (quotes/tabs/backslashes): send ONE hunk per call. Prefer "
@@ -1884,6 +1873,84 @@ def _tighten_run_helper_schema() -> None:
 
 
 _tighten_run_helper_schema()
+
+
+# Human labels for the tool picker. The MCP review criteria want a `title` on
+# every tool, and a host shows it instead of the snake_case name.
+_TOOL_TITLES = {
+    "smart_read_file": "Read file skeleton",
+    "smart_bundle": "Read several symbols",
+    "get_architecture_graph": "Architecture graph",
+    "get_api_surface": "API surface",
+    "compress_prompt": "Compress prompt",
+    "context_budget": "Context budget",
+    "compact_conversation": "Compact conversation",
+    "sanitize_command": "Sanitize command",
+    "slice_diff": "Slice diff",
+    "get_token_savings_metrics": "Savings metrics",
+    "get_turn_savings": "Turn savings",
+    "get_import_neighborhood": "Import neighborhood",
+    "guard_inspect": "Guard inspect",
+    "list_dir": "List directory",
+    "scoped_search": "Search code",
+    "expand_ref": "Expand reference",
+    "read_web_page": "Read web page",
+    "query_dependency": "Query dependency",
+    "slice_external_type": "Slice external type",
+    "optimize_image": "Optimize image",
+    "prune_superseded": "Prune superseded reads",
+    "get_mistakes": "Mistakes ledger",
+    "apply_edits": "Apply edits",
+    "edit_file": "Edit one file",
+    "delete_range": "Delete lines",
+    "move_range": "Move lines",
+    "rename_symbol": "Rename symbol",
+    "batch_search": "Batch search",
+    "review_gatekeeper": "Review gatekeeper",
+    "repo_map": "Repository map",
+    "session_context": "Session context",
+    "oumv": "OUMV runtime graph",
+    "oumv_status": "OUMV status",
+    "oumv_observe": "OUMV observe",
+    "oumv_understand": "OUMV understand",
+    "oumv_mutate": "OUMV mutate",
+    "oumv_verify": "OUMV verify",
+    "oumv_graph": "OUMV graph",
+    "run_helper": "Run helper",
+}
+# Tools that overwrite or delete what the user already has. The spec reads
+# destructiveHint=false as "additive only", so a tool that rewrites lines or
+# renames identifiers is destructive even though it keeps a backup.
+_DESTRUCTIVE_TOOLS = frozenset({
+    "apply_edits", "edit_file", "delete_range", "move_range", "rename_symbol",
+})
+
+
+def _label_and_annotate_tools() -> None:
+    """Give every advertised tool a title and a spec-accurate destructiveHint.
+
+    Idempotent: FULL_TOOLS also holds the legacy names, and the loop below appends
+    TOOLS to it, so a tool can be visited twice.
+    """
+    for tool in list(TOOLS) + list(FULL_TOOLS):
+        name = tool.get("name")
+        title = _TOOL_TITLES.get(name)
+        if not title:
+            continue
+        # Top-level `title` is the spec's field (annotations.title is deprecated
+        # since 2025-06-18); a host renders it instead of the snake_case name.
+        if "title" not in tool:
+            tool["title"] = title
+        annotations = tool.setdefault("annotations", {})
+        if name in _DESTRUCTIVE_TOOLS:
+            annotations["destructiveHint"] = True
+        elif "destructiveHint" not in annotations:
+            # Read-only tools are additive by definition; the rest write without
+            # deleting, which is exactly what false means.
+            annotations["destructiveHint"] = False
+
+
+_label_and_annotate_tools()
 
 # The full profile is the legacy-compatible surface, so it has to be a superset
 # of the default one: a host that reconnects with TOKENSAFE_MCP_PROFILE=full
@@ -4139,7 +4206,7 @@ def _structural_edit_target(tool_name: str, args: dict):
         # (bare filenames and absolute paths happened to work). Resolve the
         # root from the workspace only.
         root_args = {k: v for k, v in args.items()
-                     if k not in ("path", "file", "filename", "target_file")}
+                     if k not in ("path", "file", "filename", "target_file", "directory")}
         cwd, err = _resolve_project_root(root_args)
         if err or not cwd:
             return None, None, None, _input_error(
@@ -4391,7 +4458,8 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
             return _input_error(
                 "run_helper",
                 f"unknown action '{action}'",
-                fix="pass a valid action: sanitize|guard|diff|deps|web|expand|image|compress|dict|bundle-probe|compute|review",
+                fix="pass a valid action: guard|review|web|compute|sanitize|diff|expand "
+                    "(the niche ones — dict, image, compress, bundle-probe, deps — are callable by name but not advertised)",
                 example={"action": "guard", "command": "ls -la"},
             )
         name = _HELPER_ACTIONS[action]
@@ -6957,7 +7025,7 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                 # (a FILE), never a project directory: _resolve_project_root would
                 # take its dirname and resolve `src/app.py` as `src/src/app.py`.
                 root_args = {k: v for k, v in args.items()
-                             if k not in ("path", "file", "filename", "target_file")}
+                             if k not in ("path", "file", "filename", "target_file", "directory")}
                 cwd, err = _resolve_project_root(root_args)
                 if err or not cwd:
                     return _input_error(
@@ -9390,7 +9458,10 @@ def _initialize_result(params: dict) -> dict:
         pass
     req_version = str(params.get("protocolVersion") or "")
     supported_versions = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
-    negotiated_version = req_version if req_version in supported_versions else "2025-06-18"
+    # An unknown or missing version gets the NEWEST one we speak, not a fixed
+    # middle value: the spec asks the server to reply with the latest version it
+    # supports, and 2025-06-18 made a 2026-era client negotiate downwards.
+    negotiated_version = req_version if req_version in supported_versions else supported_versions[-1]
     result: Dict[str, Any] = {
         "protocolVersion": negotiated_version,
         "capabilities": {"tools": {}},
