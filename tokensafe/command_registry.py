@@ -133,9 +133,10 @@ COMMANDS: Tuple[Command, ...] = (
        aliases=("transcript-recall",),
        details="--id <session>:<index> drills into one stored turn. Needs prior transcripts."),
     _c("memory", "Project memory: what was decided, and why.",
-       _ED, "tokensafe memory [add|list|pending|confirm|drop|prune] [--json]",
+       _ED, "tokensafe memory [add|list|pending|confirm|drop|prune|stats] [--json]",
        details="add \"<text>\" --why \"reason\" writes it verbatim as the user; "
                "pending lists agent candidates and confirm/drop resolves one by id; "
+               "stats reports corpus size, acceptance and repeats (the baseline before sync); "
                "prune --noise [--yes] drops fragments and metadata written by older "
                "extractors (dry-run by default)."),
     _c("compact", "Fold a long transcript into a consolidated state ledger.",

@@ -36,6 +36,7 @@ PENDING_TTL_DAYS = 7
 _KINDS = ("decision", "note", "preference")
 _SOURCES = ("manual", "auto_stop")
 _AUTHORS = ("user", "agent")
+_STAT_KEYS = ("constraints", "confirmed", "dropped", "repeats")
 
 # Shapes the keyword extractor used to store: marketing prose, browser
 # accessibility snapshots, step metadata, and the agent's own sentences
@@ -74,6 +75,7 @@ def _empty() -> Dict[str, Any]:
         "pending": [],
         "preferences": {},
         "commands": [],
+        "stats": {key: 0 for key in _STAT_KEYS},
     }
 
 
@@ -148,6 +150,43 @@ def _command_kind(cmd: str) -> str:
     return "other"
 
 
+def _stats_from_data(data: Dict[str, Any], days: int) -> Dict[str, Any]:
+    """Corpus size, acceptance and repeats — the numbers a sync must move."""
+    cutoff = time.time() - max(1, int(days or 30)) * 86400
+    pending_cutoff = time.time() - PENDING_TTL_DAYS * 86400
+
+    def _visible_recent(rows: Any) -> List[Dict[str, Any]]:
+        return [
+            entry for entry in rows or []
+            if isinstance(entry, dict)
+            and float(entry.get("ts") or 0.0) >= cutoff
+            and not is_noise_text(entry.get("text", ""))
+        ]
+
+    decisions = _visible_recent(data.get("decisions"))
+    counters = data.get("stats") if isinstance(data.get("stats"), dict) else {}
+    confirmed = int(counters.get("confirmed") or 0)
+    dropped = int(counters.get("dropped") or 0)
+    decided = confirmed + dropped
+    pending = [
+        entry for entry in data.get("pending") or []
+        if isinstance(entry, dict) and float(entry.get("ts") or 0.0) >= pending_cutoff
+    ]
+    return {
+        "constraints": sum(1 for entry in decisions if entry.get("author") == "user"),
+        "agent_decisions": sum(1 for entry in decisions if entry.get("author") != "user"),
+        "pending": len(pending),
+        "confirmed": confirmed,
+        "dropped": dropped,
+        "acceptance_pct": round(100.0 * confirmed / decided) if decided else None,
+        "repeats": int(counters.get("repeats") or 0),
+        "noise_hidden": sum(
+            1 for entry in data.get("decisions") or []
+            if isinstance(entry, dict) and is_noise_text(entry.get("text", ""))
+        ),
+    }
+
+
 class ProjectMemory:
     """Read-modify-write memory for one workspace root."""
 
@@ -177,6 +216,15 @@ class ProjectMemory:
             for entry in base[bucket]:
                 if isinstance(entry, dict) and entry.get("author") not in _AUTHORS:
                     entry["author"] = "agent"
+        raw_stats = data.get("stats")
+        stats = {key: 0 for key in _STAT_KEYS}
+        if isinstance(raw_stats, dict):
+            for key in _STAT_KEYS:
+                try:
+                    stats[key] = int(raw_stats.get(key) or 0)
+                except (TypeError, ValueError):
+                    pass
+        base["stats"] = stats
         return base
 
     def _save(self, data: Dict[str, Any]) -> None:
@@ -193,6 +241,7 @@ class ProjectMemory:
         source: str = "manual",
         author: str = "agent",
         why: str = "",
+        confirmed_from: str = "",
     ) -> Dict[str, Any]:
         kind = (kind or "decision").strip().lower()
         if kind not in _KINDS:
@@ -231,6 +280,8 @@ class ProjectMemory:
                     entry["files"] = normalized_files
                 if reason and not entry.get("why"):
                     entry["why"] = reason
+                if who == "user" and kind == "decision":
+                    data["stats"]["repeats"] += 1
                 self._save(data)
                 return entry
         entry: Dict[str, Any] = {
@@ -244,6 +295,10 @@ class ProjectMemory:
         }
         if reason:
             entry["why"] = reason
+        if confirmed_from:
+            entry["confirmed_from"] = str(confirmed_from)[:16]
+        if who == "user" and kind == "decision":
+            data["stats"]["constraints"] += 1
         data[bucket].insert(0, entry)
         if kind == "decision":
             manual_entries = [e for e in data[bucket] if e.get("source", "manual") != "auto_stop"][:MAX_DECISIONS]
@@ -310,6 +365,7 @@ class ProjectMemory:
         if not chosen:
             return None
         data["pending"] = [e for e in data["pending"] if str(e.get("id")) != target]
+        data["stats"]["confirmed"] += 1
         self._save(data)
         return self.remember(
             "decision",
@@ -317,6 +373,7 @@ class ProjectMemory:
             files=chosen.get("files"),
             source="manual",
             author="agent",
+            confirmed_from="pending",
         )
 
     def drop(self, entry_id: str) -> bool:
@@ -328,6 +385,7 @@ class ProjectMemory:
         if len(kept) == len(data["pending"]):
             return False
         data["pending"] = kept
+        data["stats"]["dropped"] += 1
         self._save(data)
         return True
 
@@ -335,6 +393,10 @@ class ProjectMemory:
         """Stored rows minus fragments/metadata written by older extractors."""
         data = self.load()
         return [e for e in data.get(bucket) or [] if not is_noise_text(e.get("text", ""))]
+
+    def stats(self, days: int = 30) -> Dict[str, Any]:
+        """Corpus and acceptance numbers for this project (read-only)."""
+        return _stats_from_data(self.load(), days)
 
     def record_command(
         self,
@@ -541,6 +603,33 @@ class ProjectMemory:
             parts.append(f"{len(pending)} pending")
         text = "Project memory: " + "; ".join(parts)
         return text[:max_chars]
+
+
+def all_projects_stats(days: int = 30) -> Dict[str, Any]:
+    """Aggregate every project's memory counters without touching them."""
+    base = os.path.join(resolve_data_dir(), "projects")
+    try:
+        names = sorted(os.listdir(base))
+    except OSError:
+        names = []
+    projects: Dict[str, Dict[str, Any]] = {}
+    for name in names:
+        path = os.path.join(base, name, "memory.json")
+        if not os.path.isfile(path):
+            continue
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                data = json.load(handle)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        projects[name] = _stats_from_data(data, days)
+    keys = ("constraints", "agent_decisions", "pending", "confirmed", "dropped", "repeats", "noise_hidden")
+    totals = {key: sum(int(row.get(key) or 0) for row in projects.values()) for key in keys}
+    decided = totals["confirmed"] + totals["dropped"]
+    totals["acceptance_pct"] = round(100.0 * totals["confirmed"] / decided) if decided else None
+    return {"days": days, "projects": len(projects), "totals": totals, "by_project": projects}
 
 
 def memory_summary(root: str = ".", max_chars: int = 300) -> str:

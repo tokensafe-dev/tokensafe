@@ -43,6 +43,12 @@ class TestCLIDispatch(unittest.TestCase):
             self.assertIn("confirmed", out.getvalue())
             self.assertEqual(len(ProjectMemory(ws).visible_entries("decisions")), 2)
 
+            out = io.StringIO()
+            with patch("sys.stdout", out):
+                main(["memory", "stats", "--days", "30", "--root", ws])
+            self.assertIn("user constraint(s)", out.getvalue())
+            self.assertIn("acceptance", out.getvalue())
+
     def test_oumv_status_accepts_workspace_dir_in_both_forms(self):
         """`oumv status --workspace_dir <repo>` must answer for that repo: the
         routing brief and the apply_edits nudge both point at the flag."""

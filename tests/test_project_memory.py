@@ -191,6 +191,22 @@ class ProjectMemoryTest(unittest.TestCase):
         summary = ProjectMemory(self.ws).summary(max_chars=300)
         self.assertIn("prefs:", summary)
 
+    def test_stats_counts_constraints_acceptance_and_repeats(self):
+        self.memory.remember("decision", "Never use BM25 for Russian prompts", source="auto_stop", author="user")
+        self.memory.remember("decision", "Never use BM25 for Russian prompts", source="auto_stop", author="user")
+        self.memory.remember("decision", "Use optimistic retries for rotation", source="auto_stop", author="agent")
+        candidate = self.memory.add_pending("Serialize rotation with a per-user lock")
+        self.memory.confirm(candidate["id"])
+        dropped = self.memory.add_pending("Keep the API contract stable for clients")
+        self.memory.drop(dropped["id"])
+        stats = self.memory.stats(days=30)
+        self.assertEqual(stats["constraints"], 1)
+        self.assertEqual(stats["agent_decisions"], 2)
+        self.assertEqual(stats["confirmed"], 1)
+        self.assertEqual(stats["dropped"], 1)
+        self.assertEqual(stats["acceptance_pct"], 50)
+        self.assertEqual(stats["repeats"], 1)
+
     def test_brief_shows_one_pending_candidate(self):
         with open(os.path.join(self.ws, "package.json"), "w", encoding="utf-8") as handle:
             handle.write('{"dependencies": {"react": "^18.0.0", "vite": "^5.0.0"}}')
