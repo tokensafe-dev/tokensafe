@@ -137,8 +137,8 @@ COMMANDS: Tuple[Command, ...] = (
        details="add \"<text>\" --why \"reason\" writes it verbatim as the user; "
                "pending lists agent candidates and confirm/drop resolves one by id; "
                "stats reports corpus size, acceptance and repeats (the baseline before sync); "
-               "prune --noise [--yes] drops fragments and metadata written by older "
-               "extractors (dry-run by default)."),
+               "prune --noise [--yes] [--all] drops fragments and metadata written by older "
+               "extractors (dry-run by default; --all covers every project)."),
     _c("compact", "Fold a long transcript into a consolidated state ledger.",
        _ED, "tokensafe compact <transcript.jsonl>", aliases=("fold",),
        details="Requires at least four steps and ~1k tokens of history."),

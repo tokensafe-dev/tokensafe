@@ -207,6 +207,32 @@ class ProjectMemoryTest(unittest.TestCase):
         self.assertEqual(stats["acceptance_pct"], 50)
         self.assertEqual(stats["repeats"], 1)
 
+    def test_prune_all_projects_covers_every_root(self):
+        from tokensafe.project_memory import prune_all_projects
+
+        other = tempfile.mkdtemp(prefix="tokensafe_memory_ws2_")
+        self.addCleanup(shutil.rmtree, other, ignore_errors=True)
+        self.memory.remember("decision", "Keep fixtures additive and isolated per test")
+        ProjectMemory(other).remember("decision", "First window timeout is twenty seconds flat")
+        for root in (self.ws, other):
+            path = memory_path(root)
+            with open(path, "r", encoding="utf-8") as handle:
+                data = json.load(handle)
+            data["decisions"].insert(0, {
+                "id": "legacy",
+                "kind": "decision",
+                "source": "auto_stop",
+                "text": "- CTA [expanded] [ref=e1]",
+                "files": [],
+                "ts": 1.0,
+            })
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump(data, handle)
+        report = prune_all_projects(dry_run=False)
+        self.assertEqual(report["removed"], 2)
+        self.assertEqual(report["projects"], 2)
+        self.assertEqual(len(ProjectMemory(other).visible_entries("decisions")), 1)
+
     def test_brief_shows_one_pending_candidate(self):
         with open(os.path.join(self.ws, "package.json"), "w", encoding="utf-8") as handle:
             handle.write('{"dependencies": {"react": "^18.0.0", "vite": "^5.0.0"}}')

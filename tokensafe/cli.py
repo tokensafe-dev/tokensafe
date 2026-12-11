@@ -796,6 +796,20 @@ def main(argv: Optional[List[str]] = None):
             print(f"dropped {positional[0]}")
             return
         if action == "prune":
+            if "--all" in args:
+                from tokensafe.project_memory import prune_all_projects
+
+                report = prune_all_projects(dry_run=dry_run)
+                if as_json:
+                    print(json.dumps(report, indent=2, ensure_ascii=False))
+                    return
+                mode = "dry-run" if dry_run else "removed"
+                print(f"memory prune --all ({mode}): {report['removed']} noise row(s) in {report['projects']} project(s)")
+                for name, row in sorted(report["by_project"].items()):
+                    print(f"  {name[:12]}: {row['removed']}")
+                if dry_run and report["removed"]:
+                    print("rerun with --yes to delete these rows")
+                return
             result = memory.prune_noise(dry_run=dry_run)
             if as_json:
                 print(json.dumps(result, indent=2, ensure_ascii=False))

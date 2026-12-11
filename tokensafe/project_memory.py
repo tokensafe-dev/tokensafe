@@ -150,6 +150,28 @@ def _command_kind(cmd: str) -> str:
     return "other"
 
 
+def _prune_data(data: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Drop noise rows and expired candidates in place; return what was dropped."""
+    dropped: List[Dict[str, Any]] = []
+    for bucket in ("decisions", "notes"):
+        keep: List[Dict[str, Any]] = []
+        for entry in data.get(bucket) or []:
+            if isinstance(entry, dict) and is_noise_text(entry.get("text", "")):
+                dropped.append(entry)
+            else:
+                keep.append(entry)
+        data[bucket] = keep
+    cutoff = time.time() - PENDING_TTL_DAYS * 86400
+    pending: List[Dict[str, Any]] = []
+    for entry in data.get("pending") or []:
+        if isinstance(entry, dict) and float(entry.get("ts") or 0.0) < cutoff:
+            dropped.append(entry)
+        else:
+            pending.append(entry)
+    data["pending"] = pending
+    return dropped
+
+
 def _stats_from_data(data: Dict[str, Any], days: int) -> Dict[str, Any]:
     """Corpus size, acceptance and repeats — the numbers a sync must move."""
     cutoff = time.time() - max(1, int(days or 30)) * 86400
@@ -538,32 +560,13 @@ class ProjectMemory:
     def prune_noise(self, dry_run: bool = False) -> Dict[str, Any]:
         """Drop rows the noise predicate rejects, plus expired candidates."""
         data = self.load()
-        dropped: List[Dict[str, Any]] = []
-
-        def _split(rows: List[Dict[str, Any]]) -> tuple:
-            keep: List[Dict[str, Any]] = []
-            gone: List[Dict[str, Any]] = []
-            for entry in rows:
-                (gone if is_noise_text(entry.get("text", "")) else keep).append(entry)
-            return keep, gone
-
-        decisions, gone_decisions = _split(data["decisions"])
-        notes, gone_notes = _split(data["notes"])
-        dropped.extend(gone_decisions)
-        dropped.extend(gone_notes)
-        cutoff = time.time() - PENDING_TTL_DAYS * 86400
-        expired = [e for e in data["pending"] if float(e.get("ts") or 0.0) < cutoff]
-        dropped.extend(expired)
-        if not dry_run:
-            data["decisions"] = decisions
-            data["notes"] = notes
-            data["pending"] = [e for e in data["pending"] if float(e.get("ts") or 0.0) >= cutoff]
-            if dropped:
-                self._save(data)
+        dropped = _prune_data(data)
+        if dropped and not dry_run:
+            self._save(data)
         return {
             "removed": len(dropped),
-            "decisions_kept": len(decisions),
-            "notes_kept": len(notes),
+            "decisions_kept": len(data["decisions"]),
+            "notes_kept": len(data["notes"]),
             "samples": [str(e.get("text", ""))[:160] for e in dropped[:5]],
         }
 
@@ -630,6 +633,38 @@ def all_projects_stats(days: int = 30) -> Dict[str, Any]:
     decided = totals["confirmed"] + totals["dropped"]
     totals["acceptance_pct"] = round(100.0 * totals["confirmed"] / decided) if decided else None
     return {"days": days, "projects": len(projects), "totals": totals, "by_project": projects}
+
+
+def prune_all_projects(dry_run: bool = False) -> Dict[str, Any]:
+    """Prune every project's memory.json without needing each root path."""
+    base = os.path.join(resolve_data_dir(), "projects")
+    try:
+        names = sorted(os.listdir(base))
+    except OSError:
+        names = []
+    by_project: Dict[str, Dict[str, Any]] = {}
+    total = 0
+    for name in names:
+        path = os.path.join(base, name, "memory.json")
+        if not os.path.isfile(path):
+            continue
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                data = json.load(handle)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        dropped = _prune_data(data)
+        if dropped and not dry_run:
+            write_text_atomic(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+        if dropped:
+            by_project[name] = {
+                "removed": len(dropped),
+                "samples": [str(e.get("text", ""))[:100] for e in dropped[:2]],
+            }
+            total += len(dropped)
+    return {"dry_run": dry_run, "projects": len(by_project), "removed": total, "by_project": by_project}
 
 
 def memory_summary(root: str = ".", max_chars: int = 300) -> str:
