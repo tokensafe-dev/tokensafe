@@ -1,6 +1,6 @@
 # TokenSafe runtime dependencies.
 #
-# Required: `cryptography>=42.0` (Ed25519 client signing/verification, fail-closed
+# Required: `cryptography>=49.0.0` (Ed25519 client signing/verification, fail-closed
 # RS256 verification of Clerk session tokens, MCP Registry DNS key loading).
 # Everything below it is optional at runtime: tree-sitter grammars power the AST
 # backend (tokensafe/treesitter_backend.py is skipped and stdlib heuristics take over
@@ -8,7 +8,7 @@
 # to `sips`). They stay in the default install so `pip install tokensafe` ships
 # the full tool. The npm launcher installs the same set; when no CPython 3.10+
 # exists it provisions a pinned runtime from bin/python-runtime.json.
-cryptography>=42.0
+cryptography>=49.0.0
 
 # Tree-sitter AST & code intelligence engines (pre-compiled binary wheels)
 tree-sitter>=0.23
@@ -26,5 +26,6 @@ tree-sitter-cpp
 tree-sitter-ruby
 tree-sitter-swift
 
-# Vision optimization (Pillow for universal cross-platform image downscaling)
-Pillow>=10.0.0
+# Vision optimization (Pillow 13+ on Python 3.11+; 3.10 installs skip it and
+# macOS keeps the `sips` fallback)
+Pillow>=13.0.0; python_version >= "3.11"

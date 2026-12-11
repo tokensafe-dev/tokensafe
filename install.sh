@@ -136,8 +136,8 @@ ts_bootstrap_dependencies() {
         return 0
     fi
 
-    echo "  Installing required dependency: cryptography>=42.0..."
-    if output=$("${python}" -m pip install --user --quiet --disable-pip-version-check "cryptography>=42.0" 2>&1) \
+    echo "  Installing required dependency: cryptography>=49.0.0..."
+    if output=$("${python}" -m pip install --user --quiet --disable-pip-version-check "cryptography>=49.0.0" 2>&1) \
         && ts_has_cryptography "${python}"; then
         return 0
     fi
@@ -145,7 +145,7 @@ ts_bootstrap_dependencies() {
     if output=$("${python}" -m venv "${venv_dir}" 2>&1); then
         venv_py=$(ts_venv_python "${venv_dir}")
         if [ -n "${venv_py}" ] \
-            && output=$("${venv_py}" -m pip install --quiet --disable-pip-version-check "cryptography>=42.0" 2>&1) \
+            && output=$("${venv_py}" -m pip install --quiet --disable-pip-version-check "cryptography>=49.0.0" 2>&1) \
             && ts_has_cryptography "${venv_py}"; then
             TS_PYTHON="${venv_py}"
             return 0
@@ -155,7 +155,7 @@ ts_bootstrap_dependencies() {
         echo "  Debian/Ubuntu ship venv separately: sudo apt-get install python3-venv"
     fi
 
-    echo "✖ Could not install 'cryptography>=42.0' with ${python}."
+    echo "✖ Could not install 'cryptography>=49.0.0' with ${python}."
     if ! "${python}" -m pip --version >/dev/null 2>&1; then
         echo "  That interpreter has no pip. Fix: \"${python}\" -m ensurepip --upgrade"
     fi
@@ -163,7 +163,7 @@ ts_bootstrap_dependencies() {
         printf '%s\n' "${output}" | tail -n 3 | sed 's/^/     /'
     fi
     echo "  Then re-run this installer, or install the dependency yourself:"
-    echo "     \"${python}\" -m pip install 'cryptography>=42.0'"
+    echo "     \"${python}\" -m pip install 'cryptography>=49.0.0'"
     return 1
 }
 

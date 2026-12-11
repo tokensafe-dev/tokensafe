@@ -44,8 +44,9 @@ classifiers = [
 # (tree-sitter grammars -> tokensafe/treesitter_backend.py stdlib fallback,
 # Pillow -> macOS sips), but stays in the default install so
 # `pip install tokensafe` ships the complete tool.
+# Pillow 13 requires Python 3.11+, so a 3.10 install skips it (macOS keeps sips).
 dependencies = [
-    "cryptography>=42.0",
+    "cryptography>=49.0.0",
     "tree-sitter>=0.23",
     "tree-sitter-python",
     "tree-sitter-javascript",
@@ -60,7 +61,7 @@ dependencies = [
     "tree-sitter-cpp",
     "tree-sitter-ruby",
     "tree-sitter-swift",
-    "Pillow>=10.0.0",
+    "Pillow>=13.0.0; python_version >= \"3.11\"",
 ]
 
 [project.urls]
