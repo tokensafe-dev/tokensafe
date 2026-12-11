@@ -25,6 +25,10 @@
 - The brief now renders notes and preferences (previously a file holding only
   preferences produced an empty line) and shows a pending candidate with the exact
   confirm command.
+- `tokensafe memory stats` reports the numbers a machine-to-machine sync must move:
+  corpus size by author, pending candidates, confirm/drop acceptance and repeated
+  constraints, plus noise still hidden. The counters live in `memory.json`, so they
+  travel with the store and can be summed after a merge.
 
 ### Added — `tokensafe eval`: turns, bytes, schema tax, verify time (5.14.0)
 

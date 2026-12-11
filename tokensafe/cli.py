@@ -723,6 +723,7 @@ def main(argv: Optional[List[str]] = None):
         as_json = "--json" in args
         dry_run = "--dry-run" in args or not ("--yes" in args or "--force" in args)
         limit = 20
+        stats_days = 30
         idx = 1
         while idx < len(args):
             arg = args[idx]
@@ -730,7 +731,7 @@ def main(argv: Optional[List[str]] = None):
             key = arg
             if arg.startswith("--") and "=" in arg:
                 key, value = arg.split("=", 1)
-            if key in ("--root", "--kind", "--why", "--files", "--limit") and not value and idx + 1 < len(args):
+            if key in ("--root", "--kind", "--why", "--files", "--limit", "--days") and not value and idx + 1 < len(args):
                 value = args[idx + 1]
                 idx += 1
             if key == "--root":
@@ -746,10 +747,15 @@ def main(argv: Optional[List[str]] = None):
                     limit = int(value)
                 except ValueError:
                     pass
+            elif key == "--days":
+                try:
+                    stats_days = int(value)
+                except ValueError:
+                    pass
             elif not arg.startswith("-"):
                 positional.append(arg)
             idx += 1
-        if positional and positional[0] in ("add", "list", "pending", "confirm", "drop", "prune"):
+        if positional and positional[0] in ("add", "list", "pending", "confirm", "drop", "prune", "stats"):
             action = positional.pop(0)
         memory = ProjectMemory(root)
 
@@ -800,6 +806,25 @@ def main(argv: Optional[List[str]] = None):
                 print(f"  - {sample}")
             if dry_run and result["removed"]:
                 print("rerun with --yes to delete these rows")
+            return
+        if action == "stats":
+            from tokensafe.project_memory import all_projects_stats
+
+            report = all_projects_stats(days=stats_days)
+            current = memory.stats(days=stats_days)
+            report["current"] = current
+            if as_json:
+                print(json.dumps(report, indent=2, ensure_ascii=False))
+                return
+            totals = report["totals"]
+            accept = "n/a" if totals["acceptance_pct"] is None else f"{totals['acceptance_pct']}%"
+            print(f"memory stats ({report['days']}d): {totals['constraints']} user constraint(s) · "
+                  f"{totals['agent_decisions']} agent decision(s) · {totals['pending']} pending")
+            print(f"  confirmed {totals['confirmed']} / dropped {totals['dropped']} → acceptance {accept} · "
+                  f"repeats {totals['repeats']} · noise hidden {totals['noise_hidden']}")
+            print(f"  projects with memory: {report['projects']} · this project: "
+                  f"{current['constraints']} constraint(s), {current['pending']} pending")
+            print("  targets before sync: acceptance >= 50%, repeats < 10% of constraints")
             return
         if action == "pending":
             pending = memory.pending()
