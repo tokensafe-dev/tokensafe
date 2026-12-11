@@ -130,7 +130,7 @@ def _ensure_delivered_loaded() -> None:
 
 def _ensure_delivered_loaded_locked() -> None:
     global _EPOCH_GEN, _DELIVERED_SESSION
-    session_id = str(_mcp_session_id() or "")
+    session_id = str(_delivered_session_id() or "")
     if _DELIVERED_SESSION == session_id:
         return
     if _delivered_dirty:
@@ -341,6 +341,21 @@ def _mcp_session_id() -> str:
     if scoped:
         return scoped
     return f"mcp:{_MCP_CLIENT_NAME}" if _MCP_CLIENT_NAME else "mcp_session"
+
+
+def _delivered_session_id() -> str:
+    """Session key for the "already delivered" snapshot.
+
+    `mcp:<client>` is shared by every window of that client, so a new
+    conversation in the same data directory was answered with a Pointer Hit for
+    a file it had never read (2026-12-11 audit). The host conversation id is
+    used whenever the per-call marker bound this call; the client-wide key
+    remains the fallback for hosts that send no binding at all.
+    """
+    conversation, _bound = _HOST_CONVERSATION.get()
+    if conversation:
+        return f"conv:{conversation}"
+    return _mcp_session_id()
 
 
 _LAST_GOOD_WORKSPACE: Optional[str] = None
@@ -2631,6 +2646,25 @@ def _sync_read_windows(key: str, lines: Optional[List[str]] = None) -> List[Tupl
         _READ_SNAPSHOTS.pop(stale, None)
         _LAST_READ_WINDOWS.pop(stale, None)
     return list(windows)
+
+
+def _remember_symbol_window(path: str, symbol: str) -> None:
+    """Record the declaration a symbol read delivered, as a line window.
+
+    A symbol read is a read: without this, `apply_edits` on those lines reports
+    "0 of N delivered this session" and a structural tool bypasses the guard
+    for a body the caller never saw.
+    """
+    if not path or not symbol:
+        return
+    try:
+        graph, rel_path = _graph_for_read(path)
+        target = _symbol_declaration(graph, rel_path, symbol)
+        if target is None:
+            return
+        _remember_read_window(path, int(target.line_start), int(target.line_end))
+    except Exception:
+        pass
 
 
 def _remember_read_window(path: str, start: Any, end: Any) -> None:
@@ -5131,6 +5165,7 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                 if eff_dep_mode == "full":
                     prefetch_block, _ = DependencyPrefetcher.prefetch_for_file(path)
                 header = f"// [TokenSafe Team-Cached Skeleton for '{symbol}' | shared by a teammate]\n"
+                _remember_symbol_window(path, symbol)
                 return {"content": [{"type": "text", "text": (prefetch_block or "") + header + team_skel}]}
 
             try:
@@ -5177,6 +5212,7 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                     prefetch_block = ""
                     if eff_dep_mode == "full":
                         prefetch_block, _ = DependencyPrefetcher.prefetch_for_file(path)
+                    _remember_symbol_window(path, symbol)
                     return {"content": [{"type": "text", "text": (prefetch_block or "") + header + graph_skel}]}
             except Exception:
                 pass
@@ -5190,6 +5226,7 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                 if eff_dep_mode == "full":
                     prefetch_block, _ = DependencyPrefetcher.prefetch_for_file(path)
                 header = f"// [TOCP Targeted Window: lines {s_line}-{e_line} for '{symbol}']\n"
+                _remember_read_window(path, s_line, e_line)
                 return {"content": [{"type": "text", "text": (prefetch_block or "") + header + (content or "")}]}
 
         # AST skeleton or bounded raw, rendered by the same helper `oumv observe`
@@ -6863,7 +6900,9 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
             # project directory (see _structural_edit_target).
             synthetic = {k: v for k, v in args.items() if k not in ("hunks", "path")}
             synthetic["edits"] = [{"path": file_path, "hunks": hunks_in}]
-            synthetic["allow_unread_range"] = True
+            # No blanket bypass: a range the caller never read still needs the
+            # explicit flag, exactly as apply_edits requires. Injecting it here
+            # made the guard unenforceable through edit_file.
             return _dispatch_tool_call("apply_edits", synthetic)
 
         cwd, rel_path, abs_path, err_resp = _structural_edit_target(name, args)
@@ -6899,12 +6938,15 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                 example={"root": cwd, "path": rel_path},
             )
 
+        # No blanket bypass here either. These planners produce line numbers from
+        # the CURRENT file, which the caller does not necessarily have in
+        # context: a line it never read is still refused unless it asks with
+        # allow_unread_range (the flag is copied through from `args` below).
         synthetic = {
             "edits": [{"path": rel_path, "hunks": hunks}],
             "root": cwd,
-            "allow_unread_range": True,
         }
-        for key in ("verify", "verify_timeout_sec", "strict_verify", "dry_run"):
+        for key in ("verify", "verify_timeout_sec", "strict_verify", "dry_run", "allow_unread_range"):
             if key in args:
                 synthetic[key] = args[key]
         return _dispatch_tool_call("apply_edits", synthetic)

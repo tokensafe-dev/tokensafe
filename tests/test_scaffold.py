@@ -9,7 +9,11 @@ import shutil
 import tempfile
 from unittest.mock import patch
 
-from tokensafe.scaffold import ProjectScaffolder
+from tokensafe.scaffold import (
+    DEFAULT_FRONTEND_PACKAGE_JSON,
+    DEFAULT_VITE_CONFIG,
+    ProjectScaffolder,
+)
 from tokensafe.cli import main as cli_main
 
 
@@ -103,6 +107,13 @@ class TestProjectScaffolder(unittest.TestCase):
         finally:
             os.chdir(orig_cwd)
 
+    def test_generated_vite_config_never_exposes_the_dev_server(self):
+        """An exposed dev server is the precondition for CVE-2026-140097."""
+        self.assertNotIn("host", DEFAULT_VITE_CONFIG)
+        self.assertIn("port: 5173", DEFAULT_VITE_CONFIG)
 
-if __name__ == "__main__":
+    def test_generated_vite_spec_is_patched(self):
+        spec = DEFAULT_FRONTEND_PACKAGE_JSON["devDependencies"]["vite"]
+        version = tuple(int(p) for p in spec.lstrip("^").split("."))
+        self.assertGreaterEqual(version, (6, 4, 6))
     unittest.main()

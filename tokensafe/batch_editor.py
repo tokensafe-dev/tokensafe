@@ -42,6 +42,11 @@ from tokensafe.format_parsers.ansi import strip_ansi
 MAX_BATCH_FILES = 50
 MAX_REPLACEMENT_FILE_BYTES = 256 * 1024
 MAX_VERIFY_OUTPUT_CHARS = 4000
+# Below these sizes a read can never have been paged, so a target-less range hunk
+# needs no prior read. The byte bound matches the MCP response budget, the line
+# bound keeps the historical "this file is cheap" case working.
+_UNREAD_GUARD_MIN_LINES = int(os.environ.get("TOKENSAFE_UNREAD_GUARD_LINES", "80") or 80)
+_UNREAD_GUARD_MIN_BYTES = int(os.environ.get("TOKENSAFE_UNREAD_GUARD_BYTES", "8000") or 8000)
 # Payload caps: a single call that re-emits libraries is a rewrite in disguise.
 MAX_REPLACEMENT_CHARS = int(os.environ.get("TOKENSAFE_MAX_REPLACEMENT_CHARS", "200000") or 200000)
 MAX_HUNKS_PER_FILE = int(os.environ.get("TOKENSAFE_MAX_HUNKS_PER_FILE", "200") or 200)
@@ -1713,6 +1718,12 @@ def _execute_batch_edits_impl(
             # region the model never received: the 2026-12-08 paidz replay edited
             # lines 785-792 after response-budget paging had stopped at 749, and
             # the repair cost an hour. `allow_unread_range` is the explicit exit.
+            #
+            # The guard applies when the file is big enough that a read could
+            # have been paged — in lines or in bytes, the reason the guard
+            # exists. A file that always fits one response needs no prior read,
+            # and the old fixed `> 80 lines` rule left a 120-line file unguarded
+            # while blocking a 24-byte one (2026-12-11 audit).
             if (
                 target is None
                 and read_coverage is not None
@@ -1720,9 +1731,8 @@ def _execute_batch_edits_impl(
                 and not hunk.get("allow_unread_range")
                 and s_val is not None
                 and e_val is not None
-                # A small file is cheap enough that a blind range edit cannot
-                # hide a 250-line hole; the guard targets bot.ts-sized files.
-                and original_line_count > 80
+                and (original_line_count > _UNREAD_GUARD_MIN_LINES
+                     or len(original_text.encode("utf-8", "replace")) > _UNREAD_GUARD_MIN_BYTES)
             ):
                 try:
                     covered, requested = read_coverage(abs_path, s_val, e_val)
