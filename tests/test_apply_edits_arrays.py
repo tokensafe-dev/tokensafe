@@ -98,6 +98,8 @@ class ApplyEditsArraysTest(unittest.TestCase):
             self.assertEqual(hunk_props[field]["items"], {"type": "string"})
         self.assertIn("arrays of lines", tool["description"])
         self.assertIn("unparseable", tool["description"])
+        # 5.14.1 still accepts the string; the schema says it is on its way out.
+        self.assertIn("a string replacement is deprecated and is rejected from 5.15", tool["description"])
 
     def test_line_arrays_join_and_strings_pass_through(self):
         self.assertEqual(_normalize_hunk_text(["a", "b"]), "a\nb")

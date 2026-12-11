@@ -1,0 +1,215 @@
+"""Verify verdict cache: a PASS is reused while nothing it covers has changed.
+
+`apply_edits(verify=...)` spawns the project's test command on every edit. On a
+tsc/vitest repo that is seconds per edit (tsc --noEmit on tokensafe-site: 7.84 s),
+and most edits do not change what the command would say: a comment, a docstring,
+a rename that the suite does not touch.
+
+A verdict is stored only when the command PASSED — a failure is the thing the
+agent is about to fix, so caching it would hide the fix. The key covers
+
+* the real base directory and the resolved argv (a different command is a
+  different verdict),
+* the sha256 of every edited file's new content (already computed by the writer
+  as ``applied_files_info[].version``),
+* a digest of the graph's ``(mtime, size)`` manifest for the rest of the tree,
+  when a graph is warm — cheap, and it catches "another file changed too".
+
+The reuse is never silent: the caller gets ``reused: True`` with ``age_seconds``
+and the measured ``duration_seconds``, so "passed" cannot be read as "just ran".
+
+Off with ``TOKENSAFE_VERIFY_CACHE=0``; TTL 10 minutes.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import time
+from typing import Any, Dict, List, Optional
+
+TTL_SECONDS = 600
+MAX_ENTRIES = 64
+SLOW_SECONDS = 3.0
+_CACHE_NAME = "verify_cache.json"
+
+
+def enabled() -> bool:
+    raw = os.environ.get("TOKENSAFE_VERIFY_CACHE", "").strip().lower()
+    return raw not in ("0", "false", "no", "off")
+
+
+def _path() -> str:
+    from tokensafe.paths import resolve_data_dir
+
+    return os.path.join(resolve_data_dir(), _CACHE_NAME)
+
+
+def _command_key(real_base: str, argv: List[str]) -> str:
+    joined = "\x00".join([os.path.realpath(real_base)] + [str(a) for a in argv])
+    return hashlib.sha256(joined.encode("utf-8", errors="replace")).hexdigest()[:24]
+
+
+def tree_stamp(root: str) -> str:
+    """Digest of the graph's (mtime, size) manifest, or '' when no graph is warm."""
+    try:
+        from tokensafe.graph_engine import GraphEngine
+
+        graph = GraphEngine.get_cached(root)
+        stats = getattr(graph, "file_stats", None) if graph is not None else None
+        if not isinstance(stats, dict) or not stats:
+            return ""
+        digest = hashlib.sha256()
+        for rel in sorted(stats):
+            entry = stats[rel]
+            try:
+                mtime, size = entry[0], entry[1]
+            except Exception:
+                continue
+            digest.update(f"{rel}\x00{mtime}\x00{size}\n".encode("utf-8", errors="replace"))
+        return digest.hexdigest()[:24]
+    except Exception:
+        return ""
+
+
+def key_for(real_base: str, argv: List[str], applied_files_info: List[Dict[str, Any]]) -> str:
+    """Verdict key: command + edited file hashes + tree digest."""
+    files = []
+    for info in applied_files_info or []:
+        if not isinstance(info, dict):
+            continue
+        files.append((str(info.get("path") or ""), str(info.get("version") or "")))
+    files.sort()
+    payload = "\x00".join(
+        [
+            _command_key(real_base, argv),
+            tree_stamp(real_base),
+            "\n".join(f"{rel}\x01{sha}" for rel, sha in files),
+        ]
+    )
+    return hashlib.sha256(payload.encode("utf-8", errors="replace")).hexdigest()[:32]
+
+
+def _locked_state():
+    """Yields (data, save) with the cache file locked; yields None when unlocked."""
+    from tokensafe.bounded_flock import lock_file, unlock_file
+
+    path = _path()
+    try:
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        handle = open(path + ".lock", "a+")
+    except OSError:
+        return None
+    kind = ""
+    try:
+        kind = lock_file(handle, 1.0)
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            if not isinstance(data, dict):
+                data = {}
+        except Exception:
+            data = {}
+        data.setdefault("version", 1)
+        data.setdefault("entries", {})
+        data.setdefault("commands", {})
+
+        def save() -> None:
+            now = time.time()
+            entries = {
+                k: v
+                for k, v in (data.get("entries") or {}).items()
+                if isinstance(v, dict) and now - float(v.get("ts") or 0) <= TTL_SECONDS
+            }
+            if len(entries) > MAX_ENTRIES:
+                newest = sorted(entries.items(), key=lambda kv: float(kv[1].get("ts") or 0))
+                entries = dict(newest[-MAX_ENTRIES:])
+            data["entries"] = entries
+            tmp = f"{path}.{os.getpid()}.tmp"
+            try:
+                with open(tmp, "w", encoding="utf-8") as fh:
+                    json.dump(data, fh)
+                os.replace(tmp, path)
+            except OSError:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+
+        return data, save
+    finally:
+        if kind:
+            unlock_file(handle, kind)
+        try:
+            handle.close()
+        except Exception:
+            pass
+
+
+def lookup(key: Optional[str]) -> Optional[Dict[str, Any]]:
+    if not key or not enabled():
+        return None
+    state = _locked_state()
+    if not state:
+        return None
+    data, _save = state
+    entry = (data.get("entries") or {}).get(key)
+    if not isinstance(entry, dict):
+        return None
+    age = time.time() - float(entry.get("ts") or 0)
+    if age > TTL_SECONDS:
+        return None
+    return {
+        "age_seconds": int(max(0, age)),
+        "duration_seconds": round(float(entry.get("duration_seconds") or 0.0), 2),
+    }
+
+
+def store(key: Optional[str], duration_seconds: float) -> None:
+    """Stores a PASS under ``key`` (a failure must never be stored)."""
+    if not key or not enabled():
+        return
+    state = _locked_state()
+    if not state:
+        return
+    data, save = state
+    data.setdefault("entries", {})[key] = {
+        "ts": time.time(),
+        "duration_seconds": round(float(duration_seconds or 0.0), 2),
+    }
+    save()
+
+
+def note_command(real_base: str, argv: List[str], duration_seconds: float) -> None:
+    """Remembers how long the command takes, so the next call can warn about cost."""
+    if not enabled() or not argv:
+        return
+    state = _locked_state()
+    if not state:
+        return
+    data, save = state
+    data.setdefault("commands", {})[_command_key(real_base, argv)] = {
+        "ts": time.time(),
+        "duration_seconds": round(float(duration_seconds or 0.0), 2),
+    }
+    save()
+
+
+def slow_hint(real_base: str, argv: List[str], duration_seconds: Optional[float] = None) -> Optional[float]:
+    """Last measured duration when it is slow enough to warn about, else None."""
+    if not enabled() or not argv:
+        return None
+    observed = 0.0
+    try:
+        state = _locked_state()
+        if state:
+            data, _save = state
+            entry = (data.get("commands") or {}).get(_command_key(real_base, argv))
+            if isinstance(entry, dict):
+                observed = float(entry.get("duration_seconds") or 0.0)
+    except Exception:
+        observed = 0.0
+    if duration_seconds is not None:
+        observed = max(observed, float(duration_seconds or 0.0))
+    return observed if observed >= SLOW_SECONDS else None

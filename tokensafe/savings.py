@@ -65,8 +65,15 @@ def build_savings_report(tracker: Optional[MetricsTracker] = None) -> Dict[str, 
             "measurement": event.get("measurement") or "measured",
         }
 
+    # Counts per event type, so a marker such as STRING_REPLACEMENT or PARSE_DROP
+    # is readable from `tokensafe stats --json` without opening the database.
+    events = {
+        str(name): int((entry or {}).get("count") or 0)
+        for name, entry in (summary.get("breakdown") or {}).items()
+    }
     return {
         "source": "canonical",
+        "events": events,
         "data_dir": resolve_data_dir(),
         "db_path": tracker.db_path,
         "total_events": int(summary.get("total_events", 0)),

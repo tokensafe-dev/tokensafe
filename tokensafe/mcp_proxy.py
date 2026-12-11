@@ -138,7 +138,10 @@ def compact_mcp_response(
     new_result: Optional[Dict[str, Any]] = None
 
     if toolsafe_server and isinstance(result.get("tools"), list):
-        profile = os.environ.get("TOKENSAFE_MCP_PROFILE", "").strip().lower()
+        # TOKENSAFE_TOOL_PROFILE is an alias of TOKENSAFE_MCP_PROFILE (mcp_server._tool_profile).
+        profile = (
+            os.environ.get("TOKENSAFE_MCP_PROFILE") or os.environ.get("TOKENSAFE_TOOL_PROFILE") or ""
+        ).strip().lower()
         if profile != "full":
             kept = _filter_tools_list(result["tools"], profile)
             if len(kept) != len(result["tools"]):

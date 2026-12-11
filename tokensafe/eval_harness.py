@@ -15,7 +15,8 @@ Tasks are JSON: a prompt, a repo, and an oracle of regex checks against
 ``tokensafe.bench.driver.run_agent`` — the same loop ``bench-oumv`` uses — so
 the numbers are comparable and the model client is already retried/budgeted.
 
-Artifacts land in ``resolve_data_dir()/eval`` so a run never dirties the tree.
+Artifacts land in ``resolve_data_dir()/eval`` so a run never dirties the tree;
+``--publish`` copies the newest report into ``docs/eval/`` on request.
 """
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -58,23 +60,6 @@ _TOOL_WRITE_FILE = {
             "type": "object",
             "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
             "required": ["path", "content"],
-        },
-    },
-}
-
-_TOOL_EDIT_HUNKS = {
-    "type": "function",
-    "function": {
-        "name": "edit_hunks",
-        "description": "Replaces exact text inside a file (TokenSafe apply_edits, verify off).",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "path": {"type": "string"},
-                "old": {"type": "string"},
-                "new": {"type": "string"},
-            },
-            "required": ["path", "old", "new"],
         },
     },
 }
@@ -121,49 +106,52 @@ _TOOL_PLAIN_GREP = {
     },
 }
 
-_TOOL_SEARCH = {
-    "type": "function",
-    "function": {
-        "name": "scoped_search",
-        "description": "TokenSafe search: query + scope, ranked results with file:line.",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "query": {"type": "string"},
-                "path": {"type": "string"},
-                "max_results": {"type": "integer"},
-                "include": {"type": "string"},
-            },
-            "required": ["query"],
-        },
-    },
-}
-
-_TOOL_READ = {
-    "type": "function",
-    "function": {
-        "name": "smart_read_file",
-        "description": "TokenSafe read: AST skeleton of a file, or a symbol/line slice.",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "path": {"type": "string"},
-                "symbol": {"type": "string"},
-                "start_line": {"type": "integer"},
-                "end_line": {"type": "integer"},
-            },
-            "required": ["path"],
-        },
-    },
-}
-
-# Thresholds from the implementation plan; a run either clears a gate or not.
+# Budgets from the implementation plan: a run is under one or over it, and over
+# names the work. Both are targets the shipped surface has to reach — the
+# schema one is over by a wide margin today, which is the finding, not a reason
+# to raise it. Cost is a comparison, built per TokenSafe arm in summarize().
+# "Bytes per tool call" is a column, not a gate: the old absolute budget of
+# 8,800 equalled TokenSafe's own per-response wire cap and could not trip, and a
+# comparison with plain says nothing on edit-only tasks, where an apply_edits
+# answer carries the verify verdict and a plain write answers in a few bytes.
 GATES = (
-    ("verify_share_of_wall", 0.20, "testd (resident tsc/vitest/pytest worker)"),
-    ("replay_share", 0.50, "DAG pipeline (one call, several dependent steps)"),
-    ("schema_share_of_input", 0.15, "schema consolidation (one explore tool)"),
-    ("median_bytes_per_call", 8_800, "compress tool output, not add tools"),
+    ('verify_share_of_wall', 0.20, 'testd (resident tsc/vitest/pytest worker)'),
+    ('schema_share_of_input', 0.15, 'schema consolidation (one explore tool)'),
 )
+_GATE_METRIC = {
+    'verify_share_of_wall': 'mean_verify_share_of_wall',
+    'schema_share_of_input': 'mean_schema_share_of_input',
+}
+# Comparison gates: each TokenSafe arm against plain in the same repo.
+_COMPARISONS = (
+    ('cost_per_solved', 'cost_per_solved', 'USD per solved task',
+     'costs more per solved task than plain: find out why before shipping'),
+)
+
+# `plain` is the read/grep baseline. The TokenSafe arms are the product's real
+# tool profiles (`default` = 12 schemas, `lean` = 6); `default+skel` is opt-in
+# and makes every search deliver the top hits' skeletons.
+ARMS = ('plain', 'default', 'lean', 'default+skel')
+
+
+def _as_function_tools(schemas: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """MCP tool definitions in the provider's function-calling shape.
+
+    A host converts `inputSchema` before the model sees a tool. Sent as-is the
+    list is refused by the provider (`tools[0]: missing field type`), and the
+    schema share would count a shape the model never receives.
+    """
+    return [
+        {
+            "type": "function",
+            "function": {
+                "name": tool["name"],
+                "description": str(tool.get("description") or ""),
+                "parameters": tool.get("inputSchema") or {"type": "object", "properties": {}},
+            },
+        }
+        for tool in schemas
+    ]
 
 
 def load_tasks(path: str) -> List[Dict[str, Any]]:
@@ -190,6 +178,19 @@ def load_tasks(path: str) -> List[Dict[str, Any]]:
             if "name" not in check or "regex" not in check:
                 raise ValueError(f"{task['id']}: every check needs 'name' and 'regex'")
             re.compile(check["regex"])
+        if task.get("fixture_dir"):
+            # A fixture too large to inline lives as real files next to the
+            # tasks file; it is read here, so the runner sees only `fixture`.
+            folder = os.path.join(os.path.dirname(os.path.abspath(path)), task["fixture_dir"])
+            if not os.path.isdir(folder):
+                raise ValueError(f"{task['id']}: fixture_dir is not a directory: {task['fixture_dir']}")
+            fixture = dict(task.get("fixture") or {})
+            for base, dirs, files in os.walk(folder):
+                dirs[:] = [d for d in dirs if not d.startswith((".", "__pycache__"))]
+                for name in sorted(files):
+                    with open(os.path.join(base, name), encoding="utf-8") as handle:
+                        fixture[os.path.relpath(os.path.join(base, name), folder).replace(os.sep, "/")] = handle.read()
+            task["fixture"] = fixture
     return tasks
 
 
@@ -213,6 +214,10 @@ def _run_tests(workspace: str, command: str = "") -> Dict[str, Any]:
     return {"rc": rc, "output": output[-1500:]}
 
 
+def _tests_as_text(outcome: Dict[str, Any]) -> str:
+    return f"exit code: {outcome['rc']}\n{outcome['output']}"
+
+
 def _text_of(result: Any) -> str:
     if isinstance(result, dict):
         blocks = result.get("content") or []
@@ -220,20 +225,63 @@ def _text_of(result: Any) -> str:
     return str(result or "")
 
 
+def _profile_tools(root: str, workspace: str, profile: str, test_cmd: str = "",
+                   skeletons: bool = False):
+    # The real MCP surface for a profile, dispatched through handle_tool_call, so
+    # the schema share the report prints is the product's, not a harness stub.
+    from tokensafe.mcp_server import TOOLS, _LEAN_TOOL_NAMES, handle_tool_call
+
+    schemas = [item for item in TOOLS if profile != "lean" or item["name"] in _LEAN_TOOL_NAMES]
+    registry: Dict[str, Callable[..., Any]] = {}
+
+    def _dispatch(name: str):
+        def call(**kwargs):
+            args = dict(kwargs)
+            args.setdefault("root", root)
+            # apply_edits keeps the product's inline verify, as a session has it:
+            # the edit and its verdict come back in one call, and a repeated
+            # verdict may come from the cache. Forcing verify off made the arm
+            # pay a separate run_tests turn and hid both.
+            if skeletons and name == "scoped_search":
+                # The `default+skel` arm: what the surface costs when every search
+                # also delivers the top hits' skeletons.
+                args.setdefault("include", "skeleton")
+            return _text_of(handle_tool_call(name, args))
+
+        return call
+
+    for item in schemas:
+        registry[item["name"]] = _dispatch(item["name"])
+
+    def write_answer(content: str, **_ignored: Any) -> Dict[str, Any]:
+        with open(os.path.join(workspace, ANSWER_FILE), "w", encoding="utf-8") as handle:
+            handle.write(content or "")
+        return {"ok": True}
+
+    def run_tests(**_ignored: Any) -> str:
+        return _tests_as_text(_run_tests(workspace, test_cmd))
+
+    registry["write_answer"] = write_answer
+    registry["run_tests"] = run_tests
+    return schemas, registry
+
+
 def _plain_tools(root: str, workspace: str, test_cmd: str = "") -> Dict[str, Callable[..., Any]]:
-    def read_file(path: str, **_ignored: Any) -> Dict[str, Any]:
+    # Plain answers in text too, so neither arm pays for JSON-escaping what a
+    # host would deliver as the tool's text.
+    def read_file(path: str, **_ignored: Any) -> str:
         target = path if os.path.isabs(path) else os.path.join(root, path)
         try:
             with open(target, "r", encoding="utf-8", errors="replace") as handle:
-                return {"path": path, "text": handle.read(65_536)}
+                return handle.read(65_536)
         except OSError as exc:
-            return {"error": str(exc)}
+            return f"error: {exc}"
 
-    def grep(pattern: str, max_results: int = 100, **_ignored: Any) -> Dict[str, Any]:
+    def grep(pattern: str, max_results: int = 100, **_ignored: Any) -> str:
         try:
             regex = re.compile(pattern)
         except re.error as exc:
-            return {"error": f"bad regex: {exc}"}
+            return f"error: bad regex: {exc}"
         matches: List[str] = []
         for base, dirs, files in os.walk(root):
             dirs[:] = [d for d in dirs if not d.startswith((".", "node_modules", "__pycache__"))]
@@ -252,7 +300,7 @@ def _plain_tools(root: str, workspace: str, test_cmd: str = "") -> Dict[str, Cal
                                     break
                 except OSError:
                     continue
-        return {"matches": matches, "count": len(matches)}
+        return "\n".join(matches) if matches else "no matches"
 
     def write_answer(content: str, **_ignored: Any) -> Dict[str, Any]:
         with open(os.path.join(workspace, ANSWER_FILE), "w", encoding="utf-8") as handle:
@@ -266,8 +314,8 @@ def _plain_tools(root: str, workspace: str, test_cmd: str = "") -> Dict[str, Cal
             handle.write(content or "")
         return {"ok": True, "bytes": len(content or "")}
 
-    def run_tests(**_ignored: Any) -> Dict[str, Any]:
-        return _run_tests(workspace, test_cmd)
+    def run_tests(**_ignored: Any) -> str:
+        return _tests_as_text(_run_tests(workspace, test_cmd))
 
     return {
         "read_file": read_file,
@@ -277,61 +325,6 @@ def _plain_tools(root: str, workspace: str, test_cmd: str = "") -> Dict[str, Cal
         "run_tests": run_tests,
     }
 
-
-def _tokensafe_tools(root: str, workspace: str, experimental: bool, test_cmd: str = "") -> Dict[str, Callable[..., Any]]:
-    from tokensafe.mcp_server import handle_tool_call
-
-    def scoped_search(query: str, path: str = "", max_results: int = 10,
-                      include: str = "", **_ignored: Any) -> str:
-        args: Dict[str, Any] = {"query": query, "root": root, "max_results": max_results,
-                                "scope": "code"}
-        if path:
-            args["path"] = path
-        if experimental:
-            args["include"] = include or "skeleton"
-            args["skeleton_top"] = 3
-        return _text_of(handle_tool_call("scoped_search", args))
-
-    def smart_read_file(path: str, symbol: str = "", start_line: Optional[int] = None,
-                        end_line: Optional[int] = None, **_ignored: Any) -> str:
-        args: Dict[str, Any] = {"path": path, "root": root}
-        if symbol:
-            args["symbol"] = symbol
-        if start_line is not None:
-            args["start_line"] = start_line
-        if end_line is not None:
-            args["end_line"] = end_line
-        return _text_of(handle_tool_call("smart_read_file", args))
-
-    def write_answer(content: str, **_ignored: Any) -> Dict[str, Any]:
-        with open(os.path.join(workspace, ANSWER_FILE), "w", encoding="utf-8") as handle:
-            handle.write(content or "")
-        return {"ok": True, "bytes": len(content or "")}
-
-    def edit_hunks(path: str, old: str, new: str, **_ignored: Any) -> str:
-        return _text_of(
-            handle_tool_call(
-                "apply_edits",
-                {
-                    "edits": [
-                        {"path": path, "hunks": [{"target": old, "replacement": new}]}
-                    ],
-                    "root": workspace,
-                    "verify": "off",
-                },
-            )
-        )
-
-    def run_tests(**_ignored: Any) -> Dict[str, Any]:
-        return _run_tests(workspace, test_cmd)
-
-    return {
-        "scoped_search": scoped_search,
-        "smart_read_file": smart_read_file,
-        "write_answer": write_answer,
-        "edit_hunks": edit_hunks,
-        "run_tests": run_tests,
-    }
 
 
 def _timed(registry: Dict[str, Callable[..., Any]], timings: Dict[str, float]) -> Dict[str, Callable[..., Any]]:
@@ -373,12 +366,13 @@ def evaluate_answer(answer_text: str, oracle: List[Dict[str, Any]]) -> Tuple[int
 
 def _derive(result: Dict[str, Any], task: Dict[str, Any], wall_s: float,
             timings: Dict[str, float], schema_tokens: int, solved: bool,
-            oracle_passed: int) -> Dict[str, Any]:
+            oracle_passed: int, verify: Optional[Dict[str, float]] = None) -> Dict[str, Any]:
     usage = result.get("usage") or {}
     steps = result.get("steps") or []
     total_cost = float(usage.get("usd") or 0.0)
     input_tokens = int(usage.get("input_tokens") or 0)
     calls = int(usage.get("calls") or 0)
+    verify = verify or {}
 
     # Every call after the first re-sends the conversation: that replay is what a
     # batch or a compound tool removes.
@@ -391,8 +385,12 @@ def _derive(result: Dict[str, Any], task: Dict[str, Any], wall_s: float,
         int(chars) for step in steps for chars in (step.get("result_chars") or [])
     )
     tool_calls = sum(len(step.get("tools") or []) for step in steps)
+    # Verify time is whatever ran the suite: the explicit run_tests tool, and
+    # the inline verify inside apply_edits. A reused verdict costs no run.
+    verify_ms = timings.get("run_tests", 0.0) + float(verify.get("ran_s") or 0.0) * 1000.0
     return {
-        "task": task["id"],
+        'task': task['id'],
+        'smoke': bool(task.get('smoke')),
         "solved": solved,
         "oracle_passed": oracle_passed,
         "oracle_total": len(task["oracle"]),
@@ -401,13 +399,15 @@ def _derive(result: Dict[str, Any], task: Dict[str, Any], wall_s: float,
         "tokens": usage,
         "cost_usd": total_cost,
         "replay_tokens": replay_tokens,
-        "replay_share": round(replay_share, 4),
+        'replay_share': round(min(1.0, replay_share), 4),
         "schema_tokens": schema_tokens,
-        "schema_share_of_input": round(schema_share, 4),
+        'schema_share_of_input': round(min(1.0, schema_share), 4),
         "wall_s": round(wall_s, 2),
         "tool_ms": round(tool_ms, 1),
         "tool_ms_by_name": {name: round(ms, 1) for name, ms in timings.items()},
-        "verify_share_of_wall": round(timings.get("run_tests", 0.0) / wall_ms, 4),
+        'verify_share_of_wall': round(min(1.0, verify_ms / wall_ms), 4),
+        'inline_verify_runs': int(verify.get('ran') or 0),
+        'verify_reused': int(verify.get('reused') or 0),
         "bytes_returned": bytes_returned,
         "bytes_per_call": round(bytes_returned / max(1, tool_calls), 1),
     }
@@ -437,11 +437,65 @@ class _ChatSpy:
         return message, usage
 
 
+class _VerifyMeter:
+    """Counts the inline verify inside apply_edits: real runs and reused verdicts.
+
+    batch_editor reaches the cache through the module, so wrapping the two
+    entry points sees every run (``note_command``) and every hit (``lookup``).
+    The call is synchronous here, so a plain swap is enough.
+    """
+
+    def __init__(self, stats: Dict[str, float]):
+        self.stats = stats
+
+    def __enter__(self):
+        from tokensafe import verify_cache
+
+        self._module = verify_cache
+        self._note, self._lookup = verify_cache.note_command, verify_cache.lookup
+        stats = self.stats
+
+        def note(base, argv, duration):
+            stats["ran_s"] += float(duration or 0.0)
+            stats["ran"] += 1
+            return self._note(base, argv, duration)
+
+        def lookup(key):
+            hit = self._lookup(key)
+            if hit:
+                stats["reused"] += 1
+            return hit
+
+        verify_cache.note_command, verify_cache.lookup = note, lookup
+        return self
+
+    def __exit__(self, *exc):
+        self._module.note_command, self._module.lookup = self._note, self._lookup
+        return False
+
+
 def run_task(client: Any, task: Dict[str, Any], arm: str, root: str,
              max_steps: int, budget_usd: float) -> Dict[str, Any]:
+    return _in_scratch_data_dir(
+        lambda: _run_task_scratch(client, task, arm, root, max_steps, budget_usd)
+    )
+
+
+def _run_task_scratch(client: Any, task: Dict[str, Any], arm: str, root: str,
+                      max_steps: int, budget_usd: float) -> Dict[str, Any]:
+    workspace = tempfile.mkdtemp(prefix=f"ts_eval_{task['id']}_")
+    try:
+        return _run_task_in(client, task, arm, root, max_steps, budget_usd, workspace)
+    finally:
+        # One scratch directory per (task, arm, run): it must not outlive the run.
+        TEST_STATE.pop(workspace, None)
+        shutil.rmtree(workspace, ignore_errors=True)
+
+
+def _run_task_in(client: Any, task: Dict[str, Any], arm: str, root: str, max_steps: int,
+                 budget_usd: float, workspace: str) -> Dict[str, Any]:
     from tokensafe.bench.driver import run_agent
 
-    workspace = tempfile.mkdtemp(prefix=f"ts_eval_{task['id']}_")
     timings: Dict[str, float] = {}
     for rel, body in (task.get("fixture") or {}).items():
         target = os.path.join(workspace, rel)
@@ -452,18 +506,20 @@ def run_task(client: Any, task: Dict[str, Any], arm: str, root: str,
     editable = task.get("kind") == "edit"
     # A fixture task lives in its own workspace, not in the repo under test.
     project_root = workspace if (editable or task.get("fixture")) else root
+    if arm not in ARMS:
+        raise ValueError(f"unknown arm {arm!r}; arms are {', '.join(ARMS)}")
     if arm == "plain":
         registry = _plain_tools(project_root, workspace, test_cmd)
         tools = [_TOOL_PLAIN_READ, _TOOL_PLAIN_GREP, _TOOL_WRITE]
         if editable:
             tools += [_TOOL_WRITE_FILE, _TOOL_RUN_TESTS]
     else:
-        registry = _tokensafe_tools(
-            project_root, workspace, experimental=(arm == "tokensafe+exp"), test_cmd=test_cmd
-        )
-        tools = [_TOOL_SEARCH, _TOOL_READ, _TOOL_WRITE]
+        profile = "lean" if arm == "lean" else "default"
+        profile_schemas, registry = _profile_tools(
+            project_root, workspace, profile, test_cmd, skeletons=arm.endswith("+skel"))
+        tools = _as_function_tools(profile_schemas) + [_TOOL_WRITE]
         if editable:
-            tools += [_TOOL_EDIT_HUNKS, _TOOL_RUN_TESTS]
+            tools += [_TOOL_RUN_TESTS]
     registry = _timed(registry, timings)
 
     answer_path = os.path.join(workspace, ANSWER_FILE)
@@ -482,19 +538,25 @@ def run_task(client: Any, task: Dict[str, Any], arm: str, root: str,
     schema_tokens = count_tokens(json.dumps(tools, ensure_ascii=False))
     sink: Dict[str, str] = {"last": ""}
     spy = _ChatSpy(client, sink)
+    verify_meter: Dict[str, float] = {"ran_s": 0.0, "ran": 0, "reused": 0}
     started = time.perf_counter()
     try:
-        result = run_agent(
-            spy,
-            SYSTEM_PROMPT,
-            task["prompt"],
-            tools,
-            registry,
-            max_steps=max_steps,
-            budget_usd=budget_usd,
-            after_step=after_step,
-            stop_when_solved=False,
-        )
+        with _VerifyMeter(verify_meter):
+            result = run_agent(
+                spy,
+                SYSTEM_PROMPT,
+                task["prompt"],
+                tools,
+                registry,
+                max_steps=max_steps,
+                budget_usd=budget_usd,
+                after_step=after_step,
+                stop_when_solved=False,
+                # What a host delivers: the tool's text itself, and a whole file
+                # when a whole file was read.
+                max_result_chars=64 * 1024,
+                text_results=True,
+            )
     except Exception as exc:  # budget/network: report, do not lose the run
         result = {"usage": {}, "steps": [], "error": f"{type(exc).__name__}: {exc}"}
     wall_s = time.perf_counter() - started
@@ -507,8 +569,12 @@ def run_task(client: Any, task: Dict[str, Any], arm: str, root: str,
     if not answer.strip():
         answer = sink.get("last", "")
     if editable:
-        verify_state = TEST_STATE.get(workspace) or {}
-        solved = bool(verify_state.get("ok"))
+        # The oracle is the suite itself, run once here. Whichever tool the
+        # agent used to see a verdict (inline verify or run_tests), the score
+        # comes from the files it left behind. The plain arm has no inline
+        # verify, so this is the same rule for every arm.
+        solved = _run_tests(workspace, test_cmd)["rc"] == 0
+        TEST_STATE.pop(workspace, None)
         passed = len(task["oracle"]) if solved else 0
         failed = [] if solved else ["tests still failing"]
     else:
@@ -522,6 +588,7 @@ def run_task(client: Any, task: Dict[str, Any], arm: str, root: str,
         schema_tokens,
         solved,
         passed,
+        verify=verify_meter,
     )
     row["arm"] = arm
     row["failed_checks"] = failed
@@ -530,67 +597,213 @@ def run_task(client: Any, task: Dict[str, Any], arm: str, root: str,
     return row
 
 
+def _repo_of(row: Dict[str, Any]) -> str:
+    return str(row.get("repo") or "")
+
+
 def summarize(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """Mean per arm, plus which of the plan's gates the data clears."""
+    """Mean per (repo, arm), plus which of the plan's budgets the run is under."""
+    repos = sorted({_repo_of(row) for row in rows if row.get("repo")})
+    multi = len(repos) > 1
+
+    def column(arm: str, repo: str) -> str:
+        return f"{repo}:{arm}" if multi else arm
+
     by_arm: Dict[str, Dict[str, Any]] = {}
-    for arm in sorted({row["arm"] for row in rows}):
-        subset = [row for row in rows if row["arm"] == arm]
-        count = max(1, len(subset))
-        bytes_list = sorted(row["bytes_returned"] for row in subset)
+    # First-appearance order, so the table reads in the order the arms were asked for.
+    for repo, arm in dict.fromkeys((_repo_of(row), row["arm"]) for row in rows):
+        subset = [
+            row for row in rows
+            if row["arm"] == arm and _repo_of(row) == repo and not row.get("smoke")
+        ]
+        if not subset:
+            # Smoke rows only: a column of zeros would read as a result.
+            continue
+        # A run that ended in an error (provider, budget, network) has zeros
+        # where its numbers would be; averaged in, it makes an arm look cheap.
+        scored = [row for row in subset if not row.get("error")]
+        count = max(1, len(scored))
+        bytes_list = sorted(row["bytes_returned"] for row in scored)
         median_bytes = bytes_list[len(bytes_list) // 2] if bytes_list else 0
-        per_call = sorted(row.get("bytes_per_call", 0.0) for row in subset)
+        per_call = sorted(row.get("bytes_per_call", 0.0) for row in scored)
         median_per_call = per_call[len(per_call) // 2] if per_call else 0.0
-        by_arm[arm] = {
+        solved_count = sum(1 for row in scored if row["solved"])
+        by_arm[column(arm, repo)] = {
+            "arm": arm,
+            "repo": repo,
             "runs": len(subset),
-            "solved": sum(1 for row in subset if row["solved"]),
-            "mean_steps": round(sum(row["steps"] for row in subset) / count, 2),
-            "mean_tool_calls": round(sum(row["tool_calls"] for row in subset) / count, 2),
-            "mean_replay_share": round(sum(row["replay_share"] for row in subset) / count, 4),
+            "errored": len(subset) - len(scored),
+            "solved": solved_count,
+            "mean_steps": round(sum(row["steps"] for row in scored) / count, 2),
+            "mean_tool_calls": round(sum(row["tool_calls"] for row in scored) / count, 2),
+            "mean_replay_share": round(sum(row["replay_share"] for row in scored) / count, 4),
             "mean_schema_share_of_input": round(
-                sum(row["schema_share_of_input"] for row in subset) / count, 4
+                sum(row["schema_share_of_input"] for row in scored) / count, 4
             ),
             "mean_verify_share_of_wall": round(
-                sum(row["verify_share_of_wall"] for row in subset) / count, 4
+                sum(row["verify_share_of_wall"] for row in scored) / count, 4
             ),
             "median_bytes_returned": median_bytes,
             "median_bytes_per_call": median_per_call,
-            "mean_usd": round(sum(row["cost_usd"] for row in subset) / count, 6),
-            "mean_wall_s": round(sum(row["wall_s"] for row in subset) / count, 2),
-            "mean_tool_ms": round(sum(row["tool_ms"] for row in subset) / count, 1),
+            "mean_usd": round(sum(row["cost_usd"] for row in scored) / count, 6),
+            "mean_wall_s": round(sum(row["wall_s"] for row in scored) / count, 2),
+            "mean_tool_ms": round(sum(row["tool_ms"] for row in scored) / count, 1),
+            "inline_verify_runs": sum(int(row.get("inline_verify_runs") or 0) for row in scored),
+            "verify_reused": sum(int(row.get("verify_reused") or 0) for row in scored),
+            "cost_per_solved": (
+                round(sum(row["cost_usd"] for row in scored) / solved_count, 6)
+                if solved_count
+                else None
+            ),
+            "turns_per_solved": (
+                round(sum(row["steps"] for row in scored) / solved_count, 2)
+                if solved_count
+                else None
+            ),
         }
-    worst = max(by_arm.values(), key=lambda item: item["mean_usd"]) if by_arm else {}
-    notes = {
-        "replay_share": "structural: any multi-turn loop approaches 1.0, so compare arms instead of the threshold",
-        "verify_share_of_wall": "unmeasured when no task edits files (nothing ran verify)",
-    }
-    gates = []
-    for key, threshold, action in GATES:
-        value = (
-            worst.get("mean_verify_share_of_wall")
-            if key == "verify_share_of_wall"
-            else worst.get("mean_replay_share")
-            if key == "replay_share"
-            else worst.get("mean_schema_share_of_input")
-            if key == "schema_share_of_input"
-            else worst.get("median_bytes_per_call")
-        )
-        if value is None:
-            continue
-        gates.append(
-            {
+
+    # The budgets describe the shipped surface, so each is read off the worst
+    # shipped TokenSafe arm: plain is the baseline and `default+skel` is an
+    # experiment, so neither decides them.
+    candidates = [item for item in by_arm.values() if item["arm"] in ("default", "lean")]
+    if not candidates:
+        candidates = [item for item in by_arm.values() if item["arm"] != "plain"]
+    if not candidates:
+        candidates = list(by_arm.values())
+    gates: List[Dict[str, Any]] = []
+    # Nothing completed, nothing measured: zeros must not read as "under the budget".
+    if any(item["runs"] - item["errored"] for item in candidates):
+        for key, threshold, action in GATES:
+            value = max((item.get(_GATE_METRIC[key]) or 0.0) for item in candidates)
+            gate: Dict[str, Any] = {
                 "metric": key,
                 "value": value,
                 "threshold": threshold,
-                "clear": value > threshold,
+                "ok": value <= threshold,
                 "action": action,
-                "note": notes.get(key, ""),
+                "note": "",
             }
+            if key == "verify_share_of_wall" and not value:
+                gate["note"] = "unmeasured: no task ran a verify command"
+            gates.append(gate)
+    # Comparisons, not budgets: each TokenSafe arm against plain in the same
+    # repo. An arm with nothing completed has no number to compare.
+    for name, item in by_arm.items():
+        if item["arm"] == "plain" or item["errored"]:
+            continue
+        base = by_arm.get(column("plain", item["repo"])) or {}
+        if base.get("errored"):
+            continue
+        for metric, key, unit, action in _COMPARISONS:
+            if item.get(key) is None or base.get(key) is None:
+                continue
+            gates.append(
+                {
+                    "metric": f"{metric}[{name}]",
+                    "value": item[key],
+                    "threshold": base[key],
+                    "ok": item[key] <= base[key],
+                    "action": action,
+                    "note": f"plain = {base[key]} {unit}",
+                }
+            )
+    scored = [row for row in rows if not row.get("smoke") and not row.get("error")]
+    errored = [row for row in rows if not row.get("smoke") and row.get("error")]
+    smoke = [row for row in rows if row.get("smoke")]
+    return {
+        "arms": by_arm,
+        "gates": gates,
+        "repos": repos,
+        "completed_runs": len(scored),
+        "errored_runs": len(errored),
+        "smoke_runs": len(smoke),
+        "smoke_errored": sum(1 for row in smoke if row.get("error")),
+    }
+
+
+def gate_verdict(report: Dict[str, Any]) -> Dict[str, List[str]]:
+    """What a release may ship on, and what only a person can decide.
+
+    A blocking line means the measurement cannot be trusted or the shipped
+    surface solved none of its own tasks. Everything else — a budget that is
+    over, an arm costlier than plain, some runs unsolved — is reported with its
+    number as a warning: on the small example tasks the twelve-tool surface is
+    a pure cost, so "costlier than plain" is a finding to read, not a stop.
+    """
+    blocking: List[str] = []
+    warnings: List[str] = []
+    arms = report.get("arms") or {}
+    runs = sum(int(item.get("runs") or 0) for item in arms.values())
+    completed = int(report.get("completed_runs") or 0)
+    errored = int(report.get("errored_runs") or 0)
+    smoke = int(report.get("smoke_runs") or 0)
+    smoke_errored = int(report.get("smoke_errored") or 0)
+    if not runs:
+        # Smoke tasks are run but never scored: a report of only those decides nothing.
+        blocking.append("only smoke tasks ran: nothing to score" if smoke else "no task ran")
+    elif not completed:
+        blocking.append(f"no run completed ({errored} errored) — nothing was measured")
+    elif errored:
+        blocking.append(
+            f"{errored} of {runs} runs did not complete — the measurement is incomplete"
         )
-    return {"arms": by_arm, "gates": gates}
+    first_error = next(
+        (str(row.get("error")) for row in (report.get("rows") or []) if row.get("error")), ""
+    )
+    if first_error:
+        warnings.append(f"first error: {first_error[:200]}")
+    if smoke_errored:
+        warnings.append(f"{smoke_errored} of {smoke} smoke runs did not complete")
+    for gate in report.get("gates") or []:
+        if not gate.get("ok"):
+            warnings.append(
+                f"{gate['metric']} = {gate['value']} over {gate['threshold']}: {gate['action']}"
+            )
+    if completed:
+        for name, item in arms.items():
+            if item.get("arm") == "plain":
+                continue
+            if not item.get("solved") and item.get("runs"):
+                line = f"{name} solved 0 of {item['runs']}"
+                # An experimental arm is reported; only a shipped arm can stop a release.
+                (blocking if item.get("arm") in ("default", "lean") else warnings).append(line)
+            elif item.get("solved", 0) < item.get("runs", 0):
+                warnings.append(f"{name} solved {item['solved']} of {item['runs']}")
+    return {"blocking": blocking, "warnings": warnings}
 
 
 def render_markdown(report: Dict[str, Any]) -> str:
     lines = ["# TokenSafe eval", ""]
+    for key, label in (("generated_at", "generated"), ("model", "model"), ("runs_per_task", "runs per task")):
+        if report.get(key) not in (None, ""):
+            lines.append(f"- {label}: {report[key]}")
+    repos = report.get("repos") or []
+    if repos:
+        lines.append("- repos: " + ", ".join(repos))
+    rows = report.get("rows") or []
+    task_ids = {str(row.get("task")) for row in rows}
+    if task_ids:
+        smoke_ids = {str(row.get("task")) for row in rows if row.get("smoke")}
+        lines.append(
+            f"- tasks: {len(task_ids)} ({len(smoke_ids)} smoke, run but kept out of this table)"
+        )
+    smoke_rows = [row for row in rows if row.get("smoke")]
+    if smoke_rows:
+        solved = sum(1 for row in smoke_rows if row.get("solved"))
+        lines.append(f"- smoke runs: {solved}/{len(smoke_rows)} solved (not scored)")
+    lines.append("")
+    if "completed_runs" in report:
+        banner = ""
+        if report.get("completed_runs"):
+            pass
+        elif sum(int(item.get("runs") or 0) for item in (report.get("arms") or {}).values()):
+            banner = "**No scored run completed — nothing was measured. The zeros below are not a result.**"
+        elif smoke_rows:
+            banner = "**Only smoke tasks ran: nothing to score.**"
+        else:
+            banner = "**No run completed — nothing was measured.**"
+        if banner:
+            lines[2:2] = [banner, ""]
     arms = report.get("arms") or {}
     if arms:
         header = "| metric | " + " | ".join(arms) + " |"
@@ -598,16 +811,19 @@ def render_markdown(report: Dict[str, Any]) -> str:
         lines.append("| --- | " + " | ".join("---" for _ in arms) + " |")
         fields = [
             ("runs", "runs"),
+            ("errored", "errored"),
             ("solved", "solved"),
             ("mean_steps", "mean steps"),
             ("mean_tool_calls", "mean tool calls"),
             ("mean_replay_share", "replay share of input"),
             ("mean_schema_share_of_input", "schema share of input"),
             ("mean_verify_share_of_wall", "verify share of wall"),
-            ("median_bytes_returned", "median bytes returned"),
-            ("median_bytes_per_call", "median bytes per tool call"),
-            ("mean_usd", "mean USD"),
-            ("mean_wall_s", "mean wall s"),
+            ('median_bytes_per_call', 'median bytes per tool call'),
+            ('mean_usd', 'mean USD'),
+            ('cost_per_solved', 'USD per solved task'),
+            ('turns_per_solved', 'turns per solved task'),
+            ('mean_wall_s', 'mean wall s'),
+            ('verify_reused', 'verify verdicts reused'),
         ]
         for key, label in fields:
             cells = [str(arm.get(key, "")) for arm in arms.values()]
@@ -617,32 +833,84 @@ def render_markdown(report: Dict[str, Any]) -> str:
     if gates:
         lines.append("## Gates")
         lines.append("")
+        lines.append("Each is a budget: the run is under it or over it, and over names the work.")
+        lines.append("")
         for gate in gates:
-            mark = "clears" if gate["clear"] else "below"
+            ok = bool(gate.get("ok"))
+            tail = "under the budget, no work needed" if ok else gate["action"]
             lines.append(
-                f"- `{gate['metric']}` = {gate['value']} (threshold {gate['threshold']}) — "
-                f"{mark}: {gate['action'] if gate['clear'] else 'no work needed'}"
+                f"- {'ok' if ok else 'OVER'}: `{gate['metric']}` = {gate['value']} "
+                f"(threshold {gate['threshold']}) — {tail}"
                 + (f" ({gate['note']})" if gate.get("note") else "")
             )
+    elif "completed_runs" in report:
+        lines.append("## Gates")
+        lines.append("")
+        lines.append("Not evaluated: no run completed, so there is nothing to compare with a budget.")
+    verdict = report.get("verdict") or {}
+    if verdict.get("blocking") or verdict.get("warnings"):
+        lines.append("")
+        lines.append("## Verdict")
+        lines.append("")
+        for line in verdict.get("blocking") or []:
+            lines.append(f"- BLOCKS: {line}")
+        for line in verdict.get("warnings") or []:
+            lines.append(f"- review: {line}")
     return "\n".join(lines) + "\n"
 
 
+def _in_scratch_data_dir(run: Callable[[], Any]) -> Any:
+    """Runs `run` under a throwaway TOKENSAFE_DATA_DIR.
+
+    Eval traffic is not a user's savings. Without this, every tool call of
+    every arm lands in the real metrics database, and telemetry syncs it. A
+    verify cache or config the run writes is dropped with the directory.
+    """
+    saved = os.environ.get("TOKENSAFE_DATA_DIR")
+    scratch = tempfile.mkdtemp(prefix="ts_eval_state_")
+    os.environ["TOKENSAFE_DATA_DIR"] = scratch
+    try:
+        return run()
+    finally:
+        if saved is None:
+            os.environ.pop("TOKENSAFE_DATA_DIR", None)
+        else:
+            os.environ["TOKENSAFE_DATA_DIR"] = saved
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
 def run_matrix(tasks: List[Dict[str, Any]], arms: List[str], root: str, client: Any,
-               runs: int = 1, max_steps: int = 12, budget_usd: float = 0.5) -> Dict[str, Any]:
-    rows: List[Dict[str, Any]] = []
-    for task in tasks:
-        for arm in arms:
-            for _ in range(max(1, runs)):
-                rows.append(run_task(client, task, arm, root, max_steps, budget_usd))
+               runs: int = 1, max_steps: int = 12, budget_usd: float = 0.5,
+               repos: Optional[List[str]] = None) -> Dict[str, Any]:
+    targets = list(dict.fromkeys(os.path.abspath(item) for item in (repos or [root])))
+    # One budget for the whole run, split across repos, so -N targets cannot
+    # silently multiply the spend.
+    per_target_budget = max(0.01, float(budget_usd) / max(1, len(targets)))
+    # The report names a repo by its folder, not by a machine's absolute path:
+    # docs/eval/latest.json is published from it.
+    names = [os.path.basename(target.rstrip(os.sep)) or target for target in targets]
+    labels = [name if names.count(name) == 1 else target for name, target in zip(names, targets)]
+    def _run_all() -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = []
+        for target, label in zip(targets, labels):
+            for task in tasks:
+                for arm in arms:
+                    for _ in range(max(1, runs)):
+                        row = run_task(client, task, arm, target, max_steps, per_target_budget)
+                        row["repo"] = label
+                        out.append(row)
+        return out
+
+    rows = _run_all()
     report = {
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
-        "repo": root,
+        "repo": labels[0] if len(labels) == 1 else labels,
         "model": getattr(client, "model", "unknown"),
-        "arms": arms,
         "runs_per_task": max(1, runs),
         "rows": rows,
     }
     report.update(summarize(rows))
+    report["verdict"] = gate_verdict(report)
     return report
 
 
@@ -652,10 +920,32 @@ def write_artifacts(report: Dict[str, Any]) -> Dict[str, str]:
     folder = os.path.join(resolve_data_dir(), "eval")
     os.makedirs(folder, exist_ok=True)
     stamp = time.strftime("%Y%m%d-%H%M%S")
-    json_path = os.path.join(folder, f"eval-{stamp}.json")
-    md_path = os.path.join(folder, f"eval-{stamp}.md")
+    repos = report.get("repos") or []
+    slug = "multi" if len(repos) > 1 else (repos[0] if repos else "local")
+    json_path = os.path.join(folder, f"eval-{stamp}-{slug}.json")
+    md_path = os.path.join(folder, f"eval-{stamp}-{slug}.md")
     with open(json_path, "w", encoding="utf-8") as handle:
         json.dump(report, handle, ensure_ascii=False, indent=2)
     with open(md_path, "w", encoding="utf-8") as handle:
         handle.write(render_markdown(report))
     return {"json": json_path, "markdown": md_path}
+
+
+def publish(report: Dict[str, Any], target_dir: str = "") -> Dict[str, str]:
+    # Copies the newest report into docs/eval/ so it can be reviewed in a PR.
+    # Writing into the site repo is deliberately not done from here.
+    if target_dir:
+        folder = target_dir
+    else:
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        if not os.path.isdir(os.path.join(repo_root, 'docs')):
+            raise ValueError('--publish needs a repo checkout; pass --publish-dir DIR instead')
+        folder = os.path.join(repo_root, 'docs', 'eval')
+    os.makedirs(folder, exist_ok=True)
+    json_path = os.path.join(folder, 'latest.json')
+    md_path = os.path.join(folder, 'latest.md')
+    with open(json_path, 'w', encoding='utf-8') as handle:
+        json.dump(report, handle, ensure_ascii=False, indent=2)
+    with open(md_path, 'w', encoding='utf-8') as handle:
+        handle.write(render_markdown(report))
+    return {'json': json_path, 'markdown': md_path}

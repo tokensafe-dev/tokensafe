@@ -88,16 +88,17 @@ class TestBatchLimits(unittest.TestCase):
         self.assertEqual(mode, 0o644)
 
     def test_wide_hunk_is_metered_not_warned(self):
-        replacement = "\n".join(f"def fn_{i}():\n    return {i + 100}" for i in range(40))
+        replacement = [line for i in range(40) for line in (f'def fn_{i}():', f'    return {i + 100}')]
         result = execute_batch_edits(
-            [{"path": "app.py", "hunks": [{"target": "def fn_0():\n    return 0", "replacement": replacement}]}],
+            [{'path': 'app.py', 'hunks': [{'target': ['def fn_0():', '    return 0'], 'replacement': replacement}]}],
             cwd=self.tmp,
         )
-        self.assertTrue(result["success"])
+        self.assertTrue(result['success'])
         # Metered, never warned: the old warning pushed wide hunks away right
-        # after the write guard denied the same rewrite.
-        self.assertEqual(result["warnings"], [])
-        self.assertEqual(result["wide_rewrites"], 1)
+        # after the write guard denied the same rewrite. The array form is the
+        # one that carries no deprecation note.
+        self.assertEqual(result['warnings'], [])
+        self.assertEqual(result['wide_rewrites'], 1)
 
 
 if __name__ == "__main__":

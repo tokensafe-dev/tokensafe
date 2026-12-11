@@ -1317,16 +1317,27 @@ FULL_TOOLS = [   {   'annotations': {'readOnlyHint': True},
                                  'test_cmd': {'type': 'string'},
                                  'format': {'type': 'string', 'enum': ['json', 'markdown']}}}}]
 
-# Compact MCP surface (default): 8 consolidated tools (~2.2k tok vs ~6.0k tok for 31 schemas).
-# All 31 legacy tool names remain callable in _dispatch_tool_call for backward compatibility.
-# Set TOKENSAFE_MCP_PROFILE=full to expose FULL_TOOLS in tools/list, or =lean for the
-# six tools a code session uses: read / search / edit / map / oumv / footer.
+# Compact MCP surface (default): 12 consolidated tools. Every one is re-sent in
+# every request, so the surface is a per-call rent: ~6.0k tokens of schema for
+# these 12, ~4.1k for the lean 6, against ~0.4k for a plain read/grep agent
+# (measured 2026-12-11; `tokensafe eval` prints `schema_tokens` per arm).
+# Every legacy tool name remains callable in _dispatch_tool_call for backward
+# compatibility. Set TOKENSAFE_MCP_PROFILE=full to expose FULL_TOOLS in
+# tools/list, or =lean for the six tools a code session uses:
+# read / search / edit / map / oumv / footer.
 # session_context is not optional: hiding it made lean users print
 # "MCP not attached" even though the tool was callable by name.
 _LEAN_TOOL_NAMES = frozenset({"smart_read_file", "scoped_search", "apply_edits", "repo_map", "oumv", "session_context"})
-# Slim tool surface: 7 tools, every enum kept, prose and unused optional
-# parameters dropped (the runtime still accepts them). ~35% smaller than the
-# previous literal: this schema is re-sent in every request of every session.
+
+
+def _tool_profile() -> str:
+    """`""` (default), `lean` or `full`. TOKENSAFE_TOOL_PROFILE is an alias."""
+    return (
+        os.environ.get("TOKENSAFE_MCP_PROFILE") or os.environ.get("TOKENSAFE_TOOL_PROFILE") or ""
+    ).strip().lower()
+# The same surface, slimmed: every enum kept, prose and unused optional
+# parameters dropped (the runtime still accepts them). This schema is re-sent
+# in every request of every session.
 TOOLS = [{'name': 'smart_read_file',
   'annotations': {'readOnlyHint': True},
   'description': 'AST-skeleton reader. endpoint="POST /api/x" resolves route→handler body + path + lines + version in one call; '
@@ -1367,7 +1378,8 @@ TOOLS = [{'name': 'smart_read_file',
                             {'required': ['targets']}]}},
  {'name': 'scoped_search',
   'annotations': {'readOnlyHint': True},
-  'description': 'Search replacing grep/find: query+scope, or queries=[{query|pattern,type,path,glob}] batch (max 20).',
+  'description': 'Search replacing grep/find: query+scope, or queries=[{query|pattern,type,path,glob}] batch (max 20). '
+                 'include="skeleton" only when you will read that hit file next: otherwise it duplicates the payload you are about to fetch.',
   'inputSchema': {'type': 'object',
                   'properties': {'query': {'type': 'string'},
                                  'pattern': {'type': 'string',
@@ -1412,7 +1424,8 @@ TOOLS = [{'name': 'smart_read_file',
   'annotations': {'readOnlyHint': False, 'destructiveHint': False},
   'description': 'Edits source in place. Payload rule, in order of preference: (1) a block you can '
                  'address by line - pass start_line+end_line+replacement as an ARRAY OF LINES, no target; '
-                 '(2) a short anchor - target and replacement as arrays of lines; '
+                 '(2) a short anchor - target and replacement as arrays of lines (a string replacement '
+                 'is deprecated and is rejected from 5.15); '
                  '(3) more than ~25 lines of code or heavy quotes/tabs/backslashes - split into several '
                  'calls, ONE hunk each. Never paste dense code into one JSON string: the host parser fails '
                  'on the escapes, leaving the whole call unparseable, before the call reaches TokenSafe. The '
@@ -1865,17 +1878,14 @@ def _tighten_run_helper_schema() -> None:
 
 _tighten_run_helper_schema()
 
-# The full profile is the legacy-compatible surface; it must still expose the
-# turn-footer tool, or a host that reconnects with TOKENSAFE_MCP_PROFILE=full
-# makes the documented footer uncallable (`unknown tool: session_context`).
-if not any(tool.get("name") == "session_context" for tool in FULL_TOOLS):
-    FULL_TOOLS.append(next(tool for tool in TOOLS if tool.get("name") == "session_context"))
-
-# Full-profile hosts otherwise see only the six legacy oumv_* entries (no
-# brief/index/preview). The consolidated tool is the one the rules and the
-# routing brief actually name.
-if not any(tool.get("name") == "oumv" for tool in FULL_TOOLS):
-    FULL_TOOLS.append(next(tool for tool in TOOLS if tool.get("name") == "oumv"))
+# The full profile is the legacy-compatible surface, so it has to be a superset
+# of the default one: a host that reconnects with TOKENSAFE_MCP_PROFILE=full
+# would otherwise lose a consolidated tool and make the documented call fail
+# (`unknown tool: session_context` once; `repo_map` and `run_helper` were
+# missing from the list the same way until 5.14.1).
+for _tool in TOOLS:
+    if not any(existing.get("name") == _tool["name"] for existing in FULL_TOOLS):
+        FULL_TOOLS.append(_tool)
 
 def format_file_size(size_bytes: int) -> str:
     if size_bytes < 1024:
@@ -6949,12 +6959,15 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
             # array hunks into joined strings: the hint describes the caller's
             # payload shape, not the engine's internal representation.
             multiline_fields = 0
+            string_replacements = 0
             for _edit in (edits or []) if isinstance(edits, list) else []:
                 if not isinstance(_edit, dict):
                     continue
                 for _hunk in (_edit.get("hunks") or []):
                     if not isinstance(_hunk, dict):
                         continue
+                    if isinstance(_hunk.get("replacement"), str):
+                        string_replacements += 1
                     for _key in ("target", "replacement"):
                         _value = _hunk.get(_key)
                         if isinstance(_value, str) and ("\n" in _value or "\r" in _value):
@@ -7168,10 +7181,30 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                         f"({detail}{v.get('note') or 'no verdict'})"
                     )
                 else:
-                    status_sym = "✔ PASS" if v.get("passed") else "✖ FAIL"
+                    status_sym = '✔ PASS' if v.get('passed') else '✖ FAIL'
+                    if v.get('reused'):
+                        status_sym = '✔ PASS (reused)'
                     lines.append(f"\nInline Verify ({v.get('command')}{origin_note}): {status_sym} (exit {v.get('exit_code')}, {v.get('duration_seconds', 0)}s)")
-                    if v.get("note"):
+                    if v.get("reused"):
+                        _age = int(v.get('age_seconds') or 0)
+                        _when = 'just now' if _age < 60 else f'{_age // 60} min ago'
+                        lines.append(
+                            f"  ↳ verdict reused: nothing it covers changed since {_when} "
+                            f"(saved {v.get('duration_seconds', 0)}s; TOKENSAFE_VERIFY_CACHE=0 re-runs it)"
+                        )
+                    elif v.get("note"):
                         lines.append(f"  ↳ {v['note']}")
+                if v.get('slow_seconds'):
+                    try:
+                        tracker.record_event(
+                            session_id=_mcp_session_id(),
+                            event_type='VERIFY_SLOW',
+                            original_tokens=0,
+                            optimized_tokens=0,
+                            details={'seconds': v.get('slow_seconds')},
+                        )
+                    except Exception:
+                        pass
                 if verify_implicit:
                     lines.append("  ↳ verify ran by default (verify='auto'); pass verify='off' to skip it")
                 if v.get("output"):
@@ -7289,6 +7322,17 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                 except Exception:
                     pass
 
+            if string_replacements:
+                try:
+                    tracker.record_event(
+                        session_id=_mcp_session_id(),
+                        event_type='STRING_REPLACEMENT',
+                        original_tokens=0,
+                        optimized_tokens=0,
+                        details={'hunks': string_replacements},
+                    )
+                except Exception:
+                    pass
             out_msg = {"content": [{"type": "text", "text": "\n".join(lines)}]}
             if applied_files:
                 # Dashboards must see batch edits: without this the batch editor is
@@ -9497,7 +9541,7 @@ def run_mcp_server():
                     response["result"] = _initialize_result(params)
                 elif method == "tools/list":
                     _TOOLS_LISTED = True
-                    profile = os.environ.get("TOKENSAFE_MCP_PROFILE", "").strip().lower()
+                    profile = _tool_profile()
                     if profile == "full":
                         advertised = FULL_TOOLS
                     elif profile == "lean":

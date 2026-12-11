@@ -81,6 +81,10 @@ the built-in table without a release; `tokensafe prices` prints the merged one.
 | `TOOL_CALL` | measured | Zero-value bookkeeping marker written once per MCP tool invocation; the proof-of-savings footer's step count. Excluded from the recent-events table. |
 | `TURN_START` | measured | Zero-value bookkeeping marker written by the UserPromptSubmit hook; events after it are the current turn's savings. Excluded from the recent-events table. |
 | `ROLLUP_LIFETIME` | estimated | Pruned historical events of mixed provenance, conservatively labelled |
+| `PARSE_DROP` | measured | Zero-value marker: `apply_edits` arrived with empty arguments because the host could not parse the payload (nothing reached the server, no file was touched). The count is the host-parser failure rate. |
+| `STRING_REPLACEMENT` | measured | Zero-value marker: a hunk carried `replacement` as a string instead of an array of lines (`details.hunks`). That is the form the host parser cannot always read; it is deprecated in 5.14.1 and rejected from 5.15. |
+| `APPLY_EDITS_MULTILINE_STRING` | measured | Zero-value marker: a string field contained a raw newline (`details.fields`). Same failure class as above, narrower. |
+| `VERIFY_SLOW` | measured | Zero-value marker: the project's verify command took longer than the slow threshold, so the response tells the caller the verdict will be reused while files stay unchanged. |
 
 ## Rules we hold ourselves to
 

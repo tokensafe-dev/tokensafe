@@ -24,6 +24,16 @@ The sign-off adds `Signed-off-by: Your Name <you@example.com>`; PRs without it a
    - Do not add other third-party runtime dependencies without approval.
 2. **Deterministic Token Economy**:
    - Every modification to compactor, slicer, or AST skeletonizer must be benchmarked for token savings and verified for zero code semantics loss.
+   - Anything that changes what a tool returns or how many turns a task takes ships with a measured eval:
+     `tokensafe eval --tasks docs/eval-tasks.example.json --repo . --arms plain,default --runs 2`
+     (`--arms plain,default,lean` compares tool profiles; `--publish` writes `docs/eval/latest.json|md`,
+     and only for a run that completed). The TokenSafe arms send the product's real schemas, so the
+     schema rent is in the number: ~6,000 tokens per model call for the 12-tool surface against ~360
+     for the plain arm.
+     `TOKENSAFE_EVAL_GATE=1 python3 scripts/release.py release` runs it during a release and stops
+     there when the measurement cannot be trusted or the default arm solves none of its tasks; every
+     other finding is printed as a `review` line. It needs a funded `DEEPSEEK_API_KEY`; without one
+     the step prints "skipped".
 3. **Comprehensive Unit Tests**:
    - Every new feature, hook, or bug fix must include corresponding tests under `tests/`.
 

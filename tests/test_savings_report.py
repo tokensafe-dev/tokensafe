@@ -25,6 +25,18 @@ class TestSavingsReport(unittest.TestCase):
         import shutil
         shutil.rmtree(self.data_dir, ignore_errors=True)
 
+    def test_marker_events_are_counted_per_type(self):
+        # The 5.14.1 metric has to be readable where a person looks for it.
+        tracker = MetricsTracker()
+        tracker.record_event(session_id="t1", event_type="STRING_REPLACEMENT",
+                             original_tokens=0, optimized_tokens=0, details={"hunks": 1},
+                             measurement="measured")
+        tracker.record_event(session_id="t1", event_type="STRING_REPLACEMENT",
+                             original_tokens=0, optimized_tokens=0, details={"hunks": 2},
+                             measurement="measured")
+        report = build_savings_report(tracker)
+        self.assertEqual(report["events"]["STRING_REPLACEMENT"], 2)
+
     def test_report_uses_canonical_data_dir(self):
         tracker = MetricsTracker()
         tracker.record_event(

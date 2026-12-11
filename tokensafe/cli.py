@@ -1992,11 +1992,27 @@ def main(argv: Optional[List[str]] = None):
 
     elif command == "eval":
         from tokensafe.eval_harness import (
+            ARMS,
             load_tasks,
+            publish,
             render_markdown,
             run_matrix,
             write_artifacts,
         )
+
+        def _eval_usage() -> str:
+            return (
+                "\n  tokensafe eval --tasks FILE [--repo DIR]... [--repos a,b]"
+                "\n              [--arms plain,default,lean,default+skel] [--runs N] [--max-steps N]"
+                "\n              [--budget USD] [--model M] [--publish [--publish-dir DIR]] [--json] [--dry-run]"
+                "\n"
+                "\n  FILE is JSON: {\"tasks\": [{\"id\", \"prompt\", \"oracle\": [{\"name\", \"regex\"}]}]}."
+                "\n  The agent writes one fact per line to ANSWER.md; the oracle checks those lines."
+                "\n  Arms are the real tool profiles: plain (read/grep baseline), default (12 tools),"
+                "\n  lean (6), default+skel (search also delivers skeletons)."
+                "\n  The report carries turns, replayed tokens, bytes returned, schema share and"
+                "\n  verify time, then says which of the plan's budgets the run is under.\n"
+            )
 
         def _flag(name: str, default: str = "") -> str:
             for i, arg in enumerate(args):
@@ -2008,44 +2024,74 @@ def main(argv: Optional[List[str]] = None):
 
         tasks_path = _flag("--tasks")
         if not tasks_path or not os.path.exists(tasks_path):
-            print(
-                "\n  tokensafe eval --tasks FILE [--repo DIR] [--arms plain,tokensafe,tokensafe+exp]"
-                "\n              [--runs N] [--max-steps N] [--budget USD] [--model M] [--json] [--dry-run]"
-                "\n"
-                "\n  FILE is JSON: {\"tasks\": [{\"id\", \"prompt\", \"oracle\": [{\"name\", \"regex\"}]}]}."
-                "\n  The agent writes one fact per line to ANSWER.md; the oracle checks those lines."
-                "\n  The report carries turns, replayed tokens, bytes returned, schema share and"
-                "\n  verify time, then says which of the plan's gates the run clears.\n"
-            )
+            print(_eval_usage())
             sys.exit(1)
         try:
             tasks = load_tasks(tasks_path)
         except (ValueError, json.JSONDecodeError) as exc:
             print(f"\n  eval: {exc}\n")
             sys.exit(1)
-        repo = os.path.abspath(_flag("--repo") or os.getcwd())
-        arms = [part.strip() for part in (_flag("--arms") or "plain,tokensafe").split(",") if part.strip()]
+        repos: List[str] = []
+        for _i, _arg in enumerate(args):
+            if _arg == '--repo' and _i + 1 < len(args):
+                repos.append(args[_i + 1])
+            elif _arg.startswith('--repo='):
+                repos.append(_arg.split('=', 1)[1])
+        _listed = _flag('--repos')
+        if _listed:
+            repos.extend(part.strip() for part in _listed.split(',') if part.strip())
+        targets = [os.path.abspath(item) for item in dict.fromkeys(repos)] or [os.getcwd()]
+        missing = [item for item in targets if not os.path.isdir(item)]
+        if missing:
+            print(f"\n  eval: --repo is not a directory: {', '.join(missing)}\n")
+            sys.exit(1)
+        repo = targets[0]
+        arms = [part.strip() for part in (_flag('--arms') or 'plain,default').split(',') if part.strip()]
+        # A misspelled arm must not silently become `default` and spend the budget.
+        unknown = [part for part in dict.fromkeys(arms) if part not in ARMS]
+        if unknown or not arms:
+            print(f"\n  eval: unknown arm(s) {', '.join(unknown)}; arms are {', '.join(ARMS)}\n")
+            sys.exit(1)
+        arms = list(dict.fromkeys(arms))
         runs = max(1, int(_flag("--runs", "1") or 1))
         max_steps = max(1, int(_flag("--max-steps", "12") or 12))
         budget = float(_flag("--budget", "0.5") or 0.5)
         model = _flag("--model") or os.environ.get("TOKENSAFE_EVAL_MODEL", "deepseek-chat")
         if "--dry-run" in args:
             print(json.dumps({"tasks": [task["id"] for task in tasks], "arms": arms,
-                              "repo": repo, "runs": runs, "max_steps": max_steps,
+                              "repos": targets, "runs": runs, "max_steps": max_steps,
                               "model": model}, indent=2))
             return
         from tokensafe.bench.driver import DeepSeekClient
 
         report = run_matrix(
             tasks, arms, repo, DeepSeekClient(model=model), runs=runs,
-            max_steps=max_steps, budget_usd=budget,
+            max_steps=max_steps, budget_usd=budget, repos=targets,
         )
         paths = write_artifacts(report)
-        if "--json" in args:
+        verdict = report["verdict"]
+        published = None
+        if '--publish' in args:
+            if verdict["blocking"]:
+                # A report that cannot be trusted must not become the published baseline.
+                print("  not published: the run has a blocking finding (see the verdict)",
+                      file=sys.stderr)
+            else:
+                published = publish(report, _flag('--publish-dir'))
+        if '--json' in args:
+            # stdout carries the report alone: scripts/release.py parses it whole.
             print(json.dumps(report, indent=2, ensure_ascii=False))
+            for line in verdict["blocking"]:
+                print(f"  ✘ eval: {line}", file=sys.stderr)
+            for line in verdict["warnings"]:
+                print(f"  ⚠ eval: {line}", file=sys.stderr)
         else:
             print(render_markdown(report))
             print(f"\n  artifacts: {paths['json']}\n             {paths['markdown']}")
+            if published:
+                print(f"  published: {published['json']}\n             {published['markdown']}")
+        if verdict["blocking"]:
+            sys.exit(1)
 
     elif command in ("bench-oumv", "bench_oumv"):
         # Measured, agent-driven benchmark (DeepSeek by default): real oracle,
