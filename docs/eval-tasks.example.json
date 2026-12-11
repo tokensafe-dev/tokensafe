@@ -1,0 +1,43 @@
+{
+  "_comment": "Example tasks for `tokensafe eval --tasks data/eval-tasks.example.json --repo <this repo>`. Prompts are written so the agent writes one fact per line to ANSWER.md; each oracle regex is checked against that file, case-insensitively.",
+  "tasks": [
+    {
+      "id": "find-command-runner",
+      "prompt": "Which function runs the command behind `tokensafe wrap`? Write its name and the file that defines it, one per line.",
+      "oracle": [
+        {"name": "function", "regex": "_run_wrapped_command"},
+        {"name": "file", "regex": "cli\\.py"}
+      ]
+    },
+    {
+      "id": "web-cache-ttl",
+      "prompt": "Find the constant that decides how long a fetched web page stays cached. Write how many hours it is, and the value in seconds, one fact per line.",
+      "oracle": [
+        {"name": "hours", "regex": "72"},
+        {"name": "seconds", "regex": "259200|172800|72 *[*] *3600"}
+      ]
+    },
+    {
+      "id": "fix-off-by-one",
+      "kind": "edit",
+      "prompt": "tests/test_slice.py fails: slice_tail must return the last n items. Fix the source in pkg/slice.py, then run the tests yourself until they pass.",
+      "verify_cmd": "{python} -m unittest discover -s tests -q",
+      "fixture": {
+        "pkg/__init__.py": "",
+        "pkg/slice.py": "def slice_tail(items, n):\n    return items[-n:-1]\n",
+        "tests/test_slice.py": "import unittest\n\nfrom pkg.slice import slice_tail\n\n\nclass TestSlice(unittest.TestCase):\n    def test_last_two(self):\n        self.assertEqual(slice_tail([1, 2, 3, 4], 2), [3, 4])\n"
+      }
+    },
+    {
+      "id": "fix-clamp",
+      "kind": "edit",
+      "prompt": "tests/test_clamp.py fails: clamp must leave an in-range value unchanged. Fix the source in pkg/clamp.py, then run the tests yourself until they pass.",
+      "verify_cmd": "{python} -m unittest discover -s tests -q",
+      "fixture": {
+        "pkg/__init__.py": "",
+        "pkg/clamp.py": "def clamp(value, low, high):\n    if value < low:\n        return low\n    if value > high:\n        return high\n    return low\n",
+        "tests/test_clamp.py": "import unittest\n\nfrom pkg.clamp import clamp\n\n\nclass TestClamp(unittest.TestCase):\n    def test_in_range_is_unchanged(self):\n        self.assertEqual(clamp(5, 1, 10), 5)\n\n    def test_bounds(self):\n        self.assertEqual(clamp(-1, 0, 10), 0)\n        self.assertEqual(clamp(99, 0, 10), 10)\n"
+      }
+    }
+  ]
+}

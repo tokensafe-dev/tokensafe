@@ -234,12 +234,17 @@ COMMANDS: Tuple[Command, ...] = (
        aliases=("run-agent", "run_agent")),
     _c("acp", "ACP agent server over stdio (Zed, JetBrains, Neovim, Emacs).",
        _SX, "tokensafe acp [--print-command]"),
+    _c("benchmark", "Zero-loss benchmark suite over simulated scenarios.",
+       _SX, "tokensafe benchmark [--real [--repo=KEY | --here]]", aliases=("bench",)),
+    _c("eval", "Measured agent eval: turns, bytes, schema tax, verify time.",
+       _SX, "tokensafe eval --tasks FILE [--repo DIR] [--arms A,B] [--runs N] [--json]",
+       details="Flags: --max-steps N, --budget USD, --model M, --dry-run. "
+               "Tasks are JSON with a prompt and oracle regexes checked against ANSWER.md; "
+               "the report carries turns, replayed tokens, bytes, schema share and verify time."),
+
     _c("bench-oumv", "Measured agent benchmark for the Sextant runtime.",
        _SX, "tokensafe bench-oumv [--target go|react] [--tasks all] [--runs N] [--dry-run] [--mechanics]",
        aliases=("bench_oumv",)),
-    _c("benchmark", "Zero-loss benchmark suite over simulated scenarios.",
-       _SX, "tokensafe benchmark [--real [--repo=KEY | --here]]", aliases=("bench",)),
-
     # ----------------------------------------------------------------- review
     _c("review", "Gate pull requests by risk: Tier 0/1/2 routing and a brief.",
        _RV, "tokensafe review <subcommand> [--project PATH] [--base REF] [--head REF] [--json]",

@@ -26,8 +26,8 @@ tokensafe guard "<command>"   # Pre-flight check command safety (rm, secrets, gr
 tokensafe guard audit [path]  # Recursively audit project files for security violations
 tokensafe doctor              # Audit MCP tool overhead and the static token tax
 tokensafe expand-ref <hash>   # Restore original raw content of any folded block by its 8-char hash
-tokensafe wrap "<cmd>"        # Run noisy command with compact output folding (e.g. bun/python/jest tests, git commit hooks, tsc, builds)
-tokensafe web <url>           # Fetch web page/docs and print clean compact Markdown
+tokensafe wrap "<cmd>"        # Run noisy command with compact output folding; --timeout SEC kills the process group
+tokensafe web <url>           # Fetch a page as Markdown; --section T | --lines A-B | --query T read one part of it
 tokensafe optimize-image <img># Downscale oversized screenshot to max 1024px (-50-75% vision tokens)
 tokensafe prune-superseded <t># Prune outdated intermediate reads from conversation transcript
 tokensafe mistakes [list]     # Inspect persistent dead-ends, git reverts & anti-stuck prompt guard

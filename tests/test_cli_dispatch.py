@@ -241,9 +241,16 @@ class TestCLIDev(unittest.TestCase):
 
     def test_tests_json_and_one_line_verdict_preserve_returncode(self):
         from types import SimpleNamespace
-        fake_proc = SimpleNamespace(returncode=1, stdout="", stderr="Ran 12 tests in 0.45s\n\nFAILED (failures=1)\n")
+        fake_proc = SimpleNamespace(
+            returncode=1,
+            stdout="",
+            stderr="Ran 12 tests in 0.45s\n\nFAILED (failures=1)\n",
+            status="exited",
+            orphaned=False,
+            pgid=None,
+        )
         fake_out = io.StringIO()
-        with patch("tokensafe.cli.subprocess.run", return_value=fake_proc):
+        with patch("tokensafe.proc_run.run_cancellable", return_value=fake_proc):
             with patch("sys.stdout", fake_out):
                 with self.assertRaises(SystemExit) as cm:
                     main(["tests", "--json"])
@@ -257,9 +264,16 @@ class TestCLIDev(unittest.TestCase):
     def test_run_wrapped_command_propagates_nonzero_rc(self):
         from types import SimpleNamespace
         from tokensafe.cli import _run_wrapped_command
-        fake_proc = SimpleNamespace(returncode=2, stdout="Ran 4 tests in 0.1s\nOK\n", stderr="")
+        fake_proc = SimpleNamespace(
+            returncode=2,
+            stdout="Ran 4 tests in 0.1s\nOK\n",
+            stderr="",
+            status="exited",
+            orphaned=False,
+            pgid=None,
+        )
         fake_out = io.StringIO()
-        with patch("tokensafe.cli.subprocess.run", return_value=fake_proc):
+        with patch("tokensafe.proc_run.run_cancellable", return_value=fake_proc):
             with patch("sys.stdout", fake_out):
                 rc = _run_wrapped_command("pytest -q", emit_json=True)
         self.assertEqual(rc, 2)

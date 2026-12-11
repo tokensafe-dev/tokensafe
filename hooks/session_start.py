@@ -158,6 +158,16 @@ def main():
         from tokensafe.paths import is_project_root, is_plugin_or_system_dir
         if explicit_root and os.path.isdir(explicit_root) and not is_plugin_or_system_dir(explicit_root):
             extra = []
+            # The FTS index is otherwise built by the first search (seconds) and a
+            # cold graph crawl does not fit the hook's 10 s budget: warm both after
+            # this hook returns, in a detached child.
+            try:
+                from tokensafe.startup_warm import warm_async
+
+                if declared_workspace or is_project_root(explicit_root):
+                    warm_async(explicit_root)
+            except Exception:
+                pass
             if declared_workspace or is_project_root(explicit_root):
                 from tokensafe.graph_engine import GraphEngine
                 # A warm index answers without a rescan; only a repo that has never

@@ -151,6 +151,15 @@ def handle(event: str, payload: dict, agent: str = AGENT) -> dict:
             from tokensafe.paths import is_project_root
             start_cwd = str(payload.get("cwd") or os.getcwd())
             if is_project_root(start_cwd):
+                # The FTS index is otherwise built by the first search (seconds) and a
+                # cold graph crawl does not fit the hook's budget: warm both after
+                # this hook returns, in a detached child.
+                try:
+                    from tokensafe.startup_warm import warm_async
+
+                    warm_async(start_cwd)
+                except Exception:
+                    pass
                 from tokensafe.graph_engine import GraphEngine
                 # A warm index answers without a rescan; only a repo that has
                 # never been indexed pays the one-time crawl (the banner is the product).
