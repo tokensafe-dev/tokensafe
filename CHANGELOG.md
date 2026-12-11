@@ -2,6 +2,119 @@
 
 ## Unreleased
 
+### Changed — a verify verdict is reused while nothing changed (5.14.1)
+
+- `apply_edits(verify=...)` caches a PASS under the command, the edited files'
+  content hashes and a digest of the tree's (mtime, size) manifest, with a
+  10-minute TTL. The response says so — `Inline Verify … ✔ PASS (reused)` plus
+  `verdict reused: nothing it covers changed since just now (saved 7.84s)` — so
+  "passed" can never be read as "just ran". A failure is never cached, because
+  it is the thing the agent is about to fix. `TOKENSAFE_VERIFY_CACHE=0` disables
+  it.
+- When the project's verify command measured above 3 s, the response adds
+  `this verify takes ~7.8 s; the verdict is reused while files stay unchanged`
+  and records `VERIFY_SLOW`. That is the signal that decides the resident
+  worker, which stays deferred until the eval measures it on a slow repo.
+
+### Changed — `replacement` as a string is deprecated (5.14.1)
+
+- A hunk may still send `replacement` as one string, but the response now
+  carries `replacement as a string is deprecated: send an array of lines (the
+  string form is rejected from 5.15)` and the use is counted as
+  `STRING_REPLACEMENT`. The string form is the one the host parser rejects
+  before TokenSafe sees the call (12-14 % of `apply_edits` calls), so 5.15
+  rejects it in our validation. `replacement_file` stays supported: it reads a
+  file and never travels through JSON.
+
+### Changed — `tokensafe eval` measures the real tool surface (5.14.1)
+
+- Arms are `plain`, `default`, `lean` and the opt-in `default+skel`. The
+  TokenSafe arms declare the product's own schemas, in the function-calling
+  shape a host sends, and run through `handle_tool_call`. Tool answers reach
+  the model as the tool's text, not a JSON-quoted copy, and a whole-file read is
+  no longer cut to 6,000 characters, which made it look as small as a slice.
+- What that shows: the twelve-tool surface is ~6,000 tokens of schema on every
+  model call, the six-tool `lean` one ~4,100, against ~360 for the plain
+  read/grep agent. The 5.14.0 stub arms did not carry that rent, so their
+  "TokenSafe is cheaper" was flattered. `docs/AGENT_SETUP.md` said ~2,200 and
+  ~1,268; it now carries the measured figures.
+- The report leads with `cost_per_solved` and `turns_per_solved`; `replay_share`
+  stays a diagnostic column (any multi-turn loop approaches 1.0) and is no
+  longer a gate. Read-only tasks carry `"smoke": true` and stay out of the
+  summary and gates: decisions come from the edit tasks, whose oracle is the
+  test suite.
+- Two budgets remain — verify share of wall (20 %) and schema share of input
+  (15 %) — and one question is asked of each TokenSafe arm against plain: does
+  it cost less per solved task. Bytes per tool call is a column, not a gate:
+  the old absolute budget of 8,800 equalled TokenSafe's own per-response wire
+  cap and could not trip, and a comparison with plain says nothing on edit-only
+  tasks, where an `apply_edits` answer carries the verify verdict and a plain
+  write answers in a few bytes. Each gate prints one way:
+  `ok: … under the budget` or `OVER: … <the work it names>`; it used to print
+  "clears" for a value over the threshold. A run that ends in an error is
+  counted under `errored` and left out of the means, because its zeros made an
+  arm look cheap. When nothing completes, the report says "nothing was
+  measured", evaluates no gate, exits 1 and refuses `--publish`.
+- A misspelled arm is refused before the provider is called; it used to run as
+  `default` and spend the budget.
+- The TokenSafe arms run the product's own inline verify: the edit and its
+  verdict come back in one call, as in a session. The harness used to force
+  `verify="off"` and count only its own `run_tests`, which charged the arm a
+  separate turn and hid both the inline verdict and the cache.
+  `verify_share_of_wall` now includes those runs, and the report counts reused
+  verdicts. The suite itself scores an edit, whichever tool the agent used to
+  see a verdict.
+- Eval traffic no longer lands in the user's metrics: each run works under a
+  throwaway data directory, so its tool calls, verify cache and config are not
+  savings and are not synced.
+- A task can load its fixture from real files next to the tasks file
+  (`fixture_dir`). `fix-loyalty-discount` uses it: the failing test does not
+  say which file is wrong, so the agent has to search and read. The other two
+  edit tasks are one-line fixes and measure the floor.
+- `tokensafe stats --json` prints an `events` section with the count per event
+  type, so `STRING_REPLACEMENT` is readable there.
+- `TOKENSAFE_TOOL_PROFILE` is accepted as an alias of `TOKENSAFE_MCP_PROFILE`.
+- Several repos: `--repo` repeats, `--repos a,b` splits one budget across the
+  targets, the table has one column per (repo, arm), and a repo is named by its
+  folder rather than by an absolute path. `--publish` writes
+  `docs/eval/latest.json|md` for review and never writes into the site repo.
+  The site does not read this report yet: `public/bench/bench.json` has a
+  different shape, and wiring it is a separate task.
+- `TOKENSAFE_EVAL_GATE=1 python3 scripts/release.py release` runs the eval
+  before the bump and stops the release on the harness verdict: a measurement
+  that cannot be trusted, or a shipped arm that solves none of its tasks. A
+  budget that is over, an arm costlier than plain or a few unsolved runs are
+  printed as `review` lines — on the small example tasks the twelve-tool
+  surface is a pure cost, so "costlier than plain" is a finding to read, not a
+  stop. A report without a verdict stops the release too; an empty parse used
+  to read as a pass. Without `DEEPSEEK_API_KEY` the step says "skipped".
+- Measured run (`docs/eval/latest.md`, `deepseek-chat`, 2 runs per task, $0.20
+  for 30 runs): every arm solved all six scored runs, and TokenSafe costs more
+  — $0.0041 (`default`) and $0.0034 (`lean`) per solved task against $0.0018
+  for plain, at 6.2 / 6.5 turns against 5.7. On the one task that needs reading
+  (`fix-loyalty-discount`) TokenSafe returns about half per tool call (752 and
+  684 bytes against 1,586) and still spends 1.5–2 turns more: the fixture is
+  too small for reading to pay for the surface. On the two real lookups
+  (smoke, 2 runs each — a signal, not a measurement) it returns 1.7–2.2 KB per
+  call against plain's 9–18 KB, and cost 45–50 % less on one and −13 % / +2 %
+  on the other. `lean` cost less than `default` on four of the five tasks.
+  At this sample size a difference under about 2× is run-to-run noise: plain's
+  cost on the same lookup moved from $0.0137 to $0.0215 between two runs of
+  this release. The inline verify ran on every TokenSafe edit and no verdict
+  was reused (one edit per run); verify is 1–2 % of wall here.
+- The `scoped_search` description now says `include="skeleton"` is only worth it
+  when the next step reads that hit file: the measured run showed it regressing
+  (4/6 vs 6/6 solved, +1.8x bytes) when it prefetched content the agent re-read
+  anyway.
+
+### Fixed — the `full` profile is a superset of the default one (5.14.1)
+
+- `TOKENSAFE_MCP_PROFILE=full` advertised 35 names and did not include two
+  consolidated tools the default profile has, `repo_map` and `run_helper`, so a
+  host that reconnected with `full` could not call them by name. The list is
+  now built to contain every default tool (37 names).
+
+
 ### Fixed — memory: the "why" was never captured (5.14.0)
 
 - `session_context(action='remember')` had never been called: the rule only said
@@ -39,8 +152,9 @@
   tool/verify milliseconds. Tasks are JSON (`prompt` plus oracle regexes checked
   against an `ANSWER.md` the agent writes — an answer given in chat still counts,
   so an arm is judged on its tools, not on the model calling `write_answer`).
-  `docs/eval-tasks.example.json` is a working three-task example. Artifacts land
-  in `<data>/eval/`, never in the tree. The report ends with the plan's gates:
+  `docs/eval-tasks.example.json` is a working example. Artifacts land in
+  `<data>/eval/`; from 5.14.1 `--publish` copies a report into `docs/eval/`.
+  The report ends with the plan's budgets:
   verify share > 20 % means build the resident `testd`, replay share > 50 % means
   build the DAG pipeline, schema share > 15 % means consolidate tools, median
   bytes per tool call > 8 800 means compress output instead of adding tools.

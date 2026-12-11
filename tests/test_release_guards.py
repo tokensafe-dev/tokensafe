@@ -1,8 +1,11 @@
-"""Release guard: only version-owned files may be dirty before packaging."""
+"""Release guards: only version-owned files may be dirty before packaging, and
+the measured eval gate reads the harness verdict instead of guessing."""
 
 import importlib.util
+import json
 import os
 import unittest
+from unittest.mock import patch
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SPEC = importlib.util.spec_from_file_location("release_script", os.path.join(REPO, "scripts", "release.py"))
@@ -29,6 +32,46 @@ class DirtyGuardTest(unittest.TestCase):
     def test_rename_reports_the_destination(self):
         status = "R  old.py -> new.py\n"
         self.assertEqual(release._unexpected_dirty(status, []), ["R  old.py -> new.py"])
+
+
+class EvalGateTest(unittest.TestCase):
+    """The gate reads the harness verdict; nothing here reaches a provider."""
+
+    def _gate(self, out, code=0):
+        with patch.dict(os.environ, {"DEEPSEEK_API_KEY": "test-key"}), \
+             patch.object(release, "_sh", return_value=(code, out)):
+            return release.run_eval_gate()
+
+    def test_without_a_key_the_step_says_it_skipped(self):
+        with patch.dict(os.environ, {"DEEPSEEK_API_KEY": ""}), patch.object(release, "_sh") as run:
+            self.assertTrue(release.run_eval_gate())
+            run.assert_not_called()
+
+    def test_a_clean_run_passes_with_stderr_after_the_report(self):
+        # _sh hands back stdout + stderr: the report is parsed, the rest is left alone.
+        self.assertTrue(self._gate(json.dumps({"verdict": {"blocking": [], "warnings": []}}) + "  noise\n"))
+
+    def test_warnings_are_printed_and_do_not_stop_the_release(self):
+        report = {"verdict": {"blocking": [], "warnings": [
+            "schema_share_of_input = 0.9 over 0.15: schema consolidation"]}}
+        self.assertTrue(self._gate(json.dumps(report)))
+
+    def test_a_blocking_finding_stops_the_release(self):
+        report = {"verdict": {"blocking": ["no run completed (8 errored) — nothing was measured"],
+                              "warnings": []}}
+        self.assertFalse(self._gate(json.dumps(report)))
+
+    def test_a_report_without_a_verdict_never_reads_as_a_pass(self):
+        # An empty parse used to fall through to "eval gate ran".
+        self.assertFalse(self._gate("", code=1))
+        self.assertFalse(self._gate("not json at all"))
+        self.assertFalse(self._gate(json.dumps({"arms": {"default": {"solved": 0}}})))
+
+    def test_the_release_pipeline_runs_the_gate_when_asked(self):
+        with open(os.path.join(REPO, "scripts", "release.py"), encoding="utf-8") as handle:
+            source = handle.read()
+        self.assertIn("if not run_eval_gate():", source)
+        self.assertIn("'TOKENSAFE_EVAL_GATE'", source)
 
 
 if __name__ == "__main__":

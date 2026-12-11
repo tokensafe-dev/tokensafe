@@ -497,6 +497,7 @@ def config_snapshot() -> Dict[str, Any]:
         ("TOKENSAFE_VERIFY_DEFAULT", "verify_default"),
 
         ("TOKENSAFE_MCP_PROFILE", ""),
+        ("TOKENSAFE_TOOL_PROFILE", ""),  # alias of TOKENSAFE_MCP_PROFILE
         ("TOKENSAFE_DATA_DIR", ""),
     ):
         value = os.environ.get(var, "")

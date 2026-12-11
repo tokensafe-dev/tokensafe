@@ -1,8 +1,9 @@
 {
-  "_comment": "Example tasks for `tokensafe eval --tasks data/eval-tasks.example.json --repo <this repo>`. Prompts are written so the agent writes one fact per line to ANSWER.md; each oracle regex is checked against that file, case-insensitively.",
+  "_comment": "Example tasks for `tokensafe eval --tasks docs/eval-tasks.example.json --repo <this repo>`. `smoke` tasks are read-only, stay out of the arm summary and the gates, and decisions come from the edit tasks whose oracle is the test suite. Read prompts ask for one fact per line in ANSWER.md (an answer given in chat counts too). `fix-off-by-one` and `fix-clamp` are one-line fixes in a tiny fixture: they measure the fixed cost of a tool surface, not a saving. `fix-loyalty-discount` does not say which file is wrong, so the agent has to search and read (`fixture_dir` loads real files next to this file). A fixture this size still cannot show a saving on a large repository; that needs a bigger target.",
   "tasks": [
     {
       "id": "find-command-runner",
+      "smoke": true,
       "prompt": "Which function runs the command behind `tokensafe wrap`? Write its name and the file that defines it, one per line.",
       "oracle": [
         {"name": "function", "regex": "_run_wrapped_command"},
@@ -11,6 +12,7 @@
     },
     {
       "id": "web-cache-ttl",
+      "smoke": true,
       "prompt": "Find the constant that decides how long a fetched web page stays cached. Write how many hours it is, and the value in seconds, one fact per line.",
       "oracle": [
         {"name": "hours", "regex": "72"},
@@ -38,6 +40,14 @@
         "pkg/clamp.py": "def clamp(value, low, high):\n    if value < low:\n        return low\n    if value > high:\n        return high\n    return low\n",
         "tests/test_clamp.py": "import unittest\n\nfrom pkg.clamp import clamp\n\n\nclass TestClamp(unittest.TestCase):\n    def test_in_range_is_unchanged(self):\n        self.assertEqual(clamp(5, 1, 10), 5)\n\n    def test_bounds(self):\n        self.assertEqual(clamp(-1, 0, 10), 0)\n        self.assertEqual(clamp(99, 0, 10), 10)\n"
       }
+    },
+    {
+      "id": "fix-loyalty-discount",
+      "kind": "edit",
+      "prompt": "tests/test_checkout.py fails: a gold customer is charged the wrong total. The bug is somewhere in the `shop` package and the test does not say where. Find it, fix the source, then run the tests until they pass.",
+      "verify_cmd": "{python} -m unittest discover -s tests -q",
+      "fixture_dir": "eval-fixtures/shop-bug",
+      "oracle": []
     }
   ]
 }

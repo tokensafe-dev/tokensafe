@@ -119,11 +119,17 @@ class TestMCPServer(unittest.TestCase):
             self.assertTrue(len(matching["description"]) > 10)
             self.assertEqual(matching["inputSchema"]["type"], "object")
 
-    def test_full_profile_still_advertises_the_footer_tool(self):
+    def test_full_profile_is_a_superset_of_the_default_one(self):
+        """A host that reconnects with TOKENSAFE_MCP_PROFILE=full must not lose a
+        consolidated tool: `repo_map` and `run_helper` were missing from the list."""
         from tokensafe.mcp_server import FULL_TOOLS
-        self.assertIn("session_context", [tool["name"] for tool in FULL_TOOLS])
-        self.assertIn("oumv", [tool["name"] for tool in FULL_TOOLS])
-        self.assertEqual(len(FULL_TOOLS), 35)
+        full_names = [tool["name"] for tool in FULL_TOOLS]
+        self.assertIn("session_context", full_names)
+        self.assertIn("oumv", full_names)
+        self.assertEqual(len(full_names), 37)
+        self.assertEqual(len(set(full_names)), len(full_names))
+        for tool in TOOLS:
+            self.assertIn(tool["name"], full_names)
 
     def test_verify_default_falls_back_to_panel_config(self):
         """Env wins; when it is unset, data/config.json `verify_default` decides
@@ -177,7 +183,10 @@ class TestMCPServer(unittest.TestCase):
              patch("sys.stdout", fake_out):
             run_mcp_server()
         resp = json.loads(fake_out.getvalue().strip())
-        self.assertEqual(len(resp["result"]["tools"]), 35)
+        listed = [tool["name"] for tool in resp["result"]["tools"]]
+        self.assertEqual(len(listed), 37)
+        self.assertIn("repo_map", listed)
+        self.assertIn("run_helper", listed)
 
     def test_compress_prompt_mcp(self):
         res = handle_tool_call("compress_prompt", {"prompt": "Слушай, перепиши функцию get_balance в wallet.ts"})

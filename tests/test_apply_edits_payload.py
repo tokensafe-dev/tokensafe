@@ -74,11 +74,18 @@ class TestMultilineHint(unittest.TestCase):
         self.assertIn("arrays of lines", text)
         self.assertIn("start_line+end_line", text)
         self.assertIn("APPLY_EDITS_MULTILINE_STRING", events)
+        # 5.14.1: a string replacement still applies, but says it is deprecated
+        # and is counted; the array form does neither.
+        self.assertIn("deprecated: send an array of lines", text)
+        self.assertIn("rejected from 5.15", text)
+        self.assertIn("STRING_REPLACEMENT", events)
 
     def test_arrays_do_not_trigger_the_hint(self):
         text, events = self._dispatch({"target": ["a", "b"], "replacement": ["a", "B"]})
         self.assertNotIn("hint:", text)
         self.assertNotIn("APPLY_EDITS_MULTILINE_STRING", events)
+        self.assertNotIn("deprecated: send an array of lines", text)
+        self.assertNotIn("STRING_REPLACEMENT", events)
 
     def test_a_targetless_range_hunk_is_accepted_without_a_hint(self):
         text, events = self._dispatch(

@@ -115,6 +115,15 @@ class TestMCPProxy(unittest.TestCase):
                 full = compact_mcp_response(resp, toolsafe_server=True)
                 self.assertEqual(full, resp)
 
+            # TOKENSAFE_TOOL_PROFILE is an alias; the canonical name wins when both are set.
+            with patch.dict(os.environ, {"TOKENSAFE_TOOL_PROFILE": "lean"}, clear=False):
+                aliased = compact_mcp_response(resp, toolsafe_server=True)
+                self.assertEqual({t["name"] for t in aliased["result"]["tools"]},
+                                 {"smart_read_file", "scoped_search", "apply_edits", "repo_map",
+                                  "oumv", "session_context"})
+            with patch.dict(os.environ, {"TOKENSAFE_MCP_PROFILE": "full",
+                                         "TOKENSAFE_TOOL_PROFILE": "lean"}, clear=False):
+                self.assertEqual(compact_mcp_response(resp, toolsafe_server=True), resp)
     def test_profile_tool_lists_match_mcp_server(self):
         from tokensafe import mcp_proxy, mcp_server
         declared = {t["name"] for t in mcp_server.TOOLS}

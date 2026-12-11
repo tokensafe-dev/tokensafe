@@ -244,10 +244,12 @@ COMMANDS: Tuple[Command, ...] = (
     _c("benchmark", "Zero-loss benchmark suite over simulated scenarios.",
        _SX, "tokensafe benchmark [--real [--repo=KEY | --here]]", aliases=("bench",)),
     _c("eval", "Measured agent eval: turns, bytes, schema tax, verify time.",
-       _SX, "tokensafe eval --tasks FILE [--repo DIR] [--arms A,B] [--runs N] [--json]",
-       details="Flags: --max-steps N, --budget USD, --model M, --dry-run. "
-               "Tasks are JSON with a prompt and oracle regexes checked against ANSWER.md; "
-               "the report carries turns, replayed tokens, bytes, schema share and verify time."),
+       _SX, "tokensafe eval --tasks FILE [--repo DIR ...] [--arms A,B] [--publish]",
+       details="Flags: --repos A,B, --max-steps N, --budget USD, --model M, --json, --dry-run, "
+               "--publish-dir DIR. Arms: plain (read/grep baseline), default, lean (the real MCP "
+               "profiles), default+skel. Tasks are JSON with a prompt and oracle regexes checked "
+               "against ANSWER.md; the report carries turns, per-call bytes, schema share, verify "
+               "time and cost per solved task, and exits 1 when no run completed."),
 
     _c("bench-oumv", "Measured agent benchmark for the Sextant runtime.",
        _SX, "tokensafe bench-oumv [--target go|react] [--tasks all] [--runs N] [--dry-run] [--mechanics]",

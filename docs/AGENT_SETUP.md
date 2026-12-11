@@ -2,18 +2,26 @@
 
 ## Tool-surface profiles (`TOKENSAFE_MCP_PROFILE`)
 
-Every advertised tool is re-sent in **every** request, so an unused tool is a per-step tax
-(the twelve-tool surface costs ~2,200 tokens per request, the five-tool `lean` one ~1,268).
+Every advertised tool is re-sent in **every** request, so an unused tool is a per-call tax.
+Measured with TokenSafe's own `count_tokens` on 2026-12-11, in the function-calling shape a
+host sends: the twelve-tool surface costs ~6,000 tokens per request, the six-tool `lean` one
+~4,100, a plain read/grep/write agent ~360 (`tokensafe eval` prints `schema_tokens` per arm).
 
 | Profile | Tools | Use |
 | :--- | :--- | :--- |
 | *(default)* | 12 consolidated | mixed work: also `session_context` (budget/compact/prune/remember/recall/recall_transcript) and `run_helper` (sanitize/guard/web/…) |
-| `lean` | `smart_read_file`, `scoped_search`, `apply_edits`, `repo_map`, `oumv` | a coding session that only reads, searches and edits — recommended default for bug-fix work |
-| `full` | 35 names (12 consolidated + 23 legacy) | debugging an older integration; not for everyday use |
+| `lean` | `smart_read_file`, `scoped_search`, `apply_edits`, `repo_map`, `oumv`, `session_context` | a coding session that only reads, searches and edits — recommended default for bug-fix work |
+| `full` | 37 names (12 consolidated + 25 legacy) | debugging an older integration; not for everyday use |
 
 Every legacy tool name stays callable at runtime regardless of the profile; the profile only
 changes what the model is shown. Set it in the MCP server's environment
-(`TOKENSAFE_MCP_PROFILE=lean`).
+(`TOKENSAFE_MCP_PROFILE=lean`; `TOKENSAFE_TOOL_PROFILE` is accepted as an alias). To re-measure a profile:
+
+```
+python3 -c "import json, tokensafe.mcp_server as m; from tokensafe.tokenizer import count_tokens; \
+print(count_tokens(json.dumps([{'type': 'function', 'function': {'name': t['name'], \
+'description': t['description'], 'parameters': t['inputSchema']}} for t in m.TOOLS])))"
+```
 
 
 Quick start lives in the [README](../README.md). This page is the full integration reference: what `tokensafe setup` configures per agent, how lifecycle hooks work, and how to connect the cloud MCP endpoint.

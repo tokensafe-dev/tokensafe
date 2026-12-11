@@ -245,8 +245,15 @@ def run_agent(
     budget_usd: float = 1.0,
     after_step: Optional[Callable[[int], Tuple[Optional[int], List[str], str]]] = None,
     stop_when_solved: bool = True,
+    max_result_chars: int = 6000,
+    text_results: bool = False,
 ) -> Dict[str, Any]:
-    """Runs one tool loop. Returns messages-independent accounting + step log."""
+    """Runs one tool loop. Returns messages-independent accounting + step log.
+
+    `max_result_chars` and `text_results` are the eval harness's: a 6,000-char
+    cap makes a whole-file read look as small as a slice, and an MCP host hands
+    the model the text block itself instead of a JSON-quoted string.
+    """
     usage = Usage()
     steps: List[StepRecord] = []
     tool_counts: Dict[str, int] = {}
@@ -290,7 +297,10 @@ def run_agent(
                 result = fn(**args) if fn else {"error": f"unknown tool {name}"}
             except Exception as exc:  # tool errors are observations, not crashes
                 result = {"error": f"{type(exc).__name__}: {exc}"}
-            content = json.dumps(result, ensure_ascii=False)[:6000]
+            content = (
+                result if text_results and isinstance(result, str)
+                else json.dumps(result, ensure_ascii=False)
+            )[:max_result_chars]
             tool_counts[name] = tool_counts.get(name, 0) + 1
             tool_chars[name] = tool_chars.get(name, 0) + len(content)
             record.result_chars.append(len(content))

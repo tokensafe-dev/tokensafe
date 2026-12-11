@@ -1178,6 +1178,16 @@ def detect_verify_command(base_dir: str, files: Optional[List[str]] = None) -> O
     return _resolve_test_command(base_dir, files)[0]
 
 
+STRING_REPLACEMENT_WARNING = (
+    'replacement as a string is deprecated: send an array of lines '
+    '(the string form is rejected from 5.15)'
+)
+
+# 5.14.1 warns; 5.15 flips this to 'reject' (the rejection path and its test
+# already exist, so the release is a one-line default change).
+STRING_REPLACEMENT_POLICY = "warn"
+
+
 def _normalize_hunk_text(value: Any) -> Any:
     """Accepts a string or an array of lines for a hunk field.
 
@@ -1191,7 +1201,11 @@ def _normalize_hunk_text(value: Any) -> Any:
     return value
 
 
-def _normalize_hunks(edits: List[Any], base_dir: str = "") -> Optional[str]:
+def _normalize_hunks(
+    edits: List[Any],
+    base_dir: str = "",
+    warnings: Optional[List[Dict[str, str]]] = None,
+) -> Optional[str]:
     """In-place: joins array-form target/replacement into strings.
     
     A hunk may also carry its replacement in a file (`replacement_file`) rather
@@ -1199,6 +1213,7 @@ def _normalize_hunks(edits: List[Any], base_dir: str = "") -> Optional[str]:
     killed five apply_edits calls on 2026-12-10 before they reached this
     server, and a file needs no escaping at all.
     """
+    seen_string_paths: set = set()
     for edit in edits:
         if not isinstance(edit, dict):
             continue
@@ -1208,6 +1223,24 @@ def _normalize_hunks(edits: List[Any], base_dir: str = "") -> Optional[str]:
         for hunk in hunks:
             if not isinstance(hunk, dict):
                 continue
+            if isinstance(hunk.get("replacement"), str):
+                rel = str(edit.get("path") or "")
+                if STRING_REPLACEMENT_POLICY == "reject":
+                    return (
+                        f"{rel}: `replacement` must be an array of lines, not a string. "
+                        "A dense string cannot be escaped reliably by the host parser and is "
+                        "rejected since 5.15: send start_line/end_line + replacement as an array "
+                        "of lines, split the hunk, or pass replacement_file with a path."
+                    )
+                if warnings is not None and rel not in seen_string_paths:
+                    seen_string_paths.add(rel)
+                    warnings.append(
+                        {
+                            "message": STRING_REPLACEMENT_WARNING,
+                            "path": rel,
+                            "code": "STRING_REPLACEMENT",
+                        }
+                    )
             for key in ("target", "replacement"):
                 if isinstance(hunk.get(key), list):
                     hunk[key] = _normalize_hunk_text(hunk[key])
@@ -1327,7 +1360,8 @@ def _execute_batch_edits_impl(
         }
 
     base_dir = os.path.abspath(cwd or os.getcwd())
-    norm_error = _normalize_hunks(edits, base_dir)
+    shape_warnings: List[Dict[str, str]] = []
+    norm_error = _normalize_hunks(edits, base_dir, shape_warnings)
     if norm_error:
         return {
             "success": False,
@@ -1393,7 +1427,7 @@ def _execute_batch_edits_impl(
     # Pre-validation & secret check
     prepared_files: Dict[str, Dict[str, Any]] = {}
     failed_files: List[Dict[str, Any]] = []
-    warnings: List[Dict[str, str]] = []
+    warnings: List[Dict[str, str]] = list(shape_warnings)
     wide_rewrite_count = 0
     total_payload_chars = 0
 
@@ -2048,7 +2082,29 @@ def _execute_batch_edits_impl(
             result["verify"]["rolled_back"] = True
 
     # Execute inline verify command if requested and at least one byte actually changed
+    _verify_cache_hit = None
+    _verify_cache_key = None
     if verified_argv and applied_files_info and not dry_run and total_changed_hunks > 0:
+        try:
+            from tokensafe import verify_cache
+
+            _verify_cache_key = verify_cache.key_for(real_base, verified_argv, applied_files_info)
+            _verify_cache_hit = verify_cache.lookup(_verify_cache_key)
+        except Exception:
+            _verify_cache_hit = None
+    if _verify_cache_hit is not None:
+        result['verify'] = {
+            'command': str(verify).strip(),
+            'passed': True,
+            'exit_code': 0,
+            'duration_seconds': _verify_cache_hit.get('duration_seconds', 0.0),
+            'reused': True,
+            'age_seconds': _verify_cache_hit.get('age_seconds', 0),
+            'output': '',
+        }
+        if auto_run_note:
+            result['verify']['note'] = auto_run_note
+    elif verified_argv and applied_files_info and not dry_run and total_changed_hunks > 0:
         cmd_str = str(verify).strip()
         t0 = time.time()
         try:
@@ -2096,6 +2152,24 @@ def _execute_batch_edits_impl(
             # Exit 5 is pytest's (and Python 3.12+ unittest's) "no tests ran":
             # nothing was verified, which is not the same as a red suite, so the
             # edit is reported unverified and never rolled back for it.
+            try:
+                from tokensafe import verify_cache
+
+                verify_cache.note_command(real_base, verified_argv, elapsed)
+                if proc.returncode == 0:
+                    verify_cache.store(_verify_cache_key, elapsed)
+                _slow = verify_cache.slow_hint(real_base, verified_argv, elapsed)
+                if _slow:
+                    result['verify']['slow_seconds'] = _slow
+                    _note = result['verify'].get('note') or ''
+                    result['verify']['note'] = '; '.join(
+                        part for part in (
+                            _note,
+                            f'this verify takes ~{_slow:g} s; the verdict is reused while files stay unchanged',
+                        ) if part
+                    )
+            except Exception:
+                pass
             missing = _verify_runner_missing(verified_argv, proc.returncode, raw_out)
             if proc.returncode == 5 and (_is_pytest_argv(verified_argv) or _is_unittest_argv(verified_argv)):
                 result["verify"]["passed"] = None

@@ -750,6 +750,47 @@ def wait_for_prod_version(version: str, attempts: int = 12, delay: int = 15) -> 
     return False
 
 
+def run_eval_gate() -> bool:
+    """The measured eval as a release step; False stops the release.
+
+    The harness owns the rule (`eval_harness.gate_verdict`): a measurement that
+    cannot be trusted blocks, anything else is printed for the person running
+    the release. A report without a verdict did not come from the harness, so
+    it blocks too: an empty parse used to read as a pass.
+    """
+    print('── Phase 1a: measured eval gate')
+    if not os.environ.get('DEEPSEEK_API_KEY', '').strip():
+        print('  ⚠ eval gate skipped (no DEEPSEEK_API_KEY)')
+        return True
+    gate_cmd = [
+        sys.executable, '-m', 'tokensafe.cli', 'eval',
+        '--tasks', 'docs/eval-tasks.example.json',
+        '--repo', PROJECT_ROOT, '--arms', 'plain,default',
+        '--runs', '2', '--budget', '0.10', '--json',
+    ]
+    code, out = _sh(gate_cmd, timeout=900)
+    # stdout is the report, stderr the verdict lines; parse the first JSON
+    # document and let the rest be.
+    try:
+        gate_report, _ = json.JSONDecoder().raw_decode(out[out.index('{'):])
+    except Exception:
+        gate_report = {}
+    verdict = gate_report.get('verdict')
+    if not isinstance(verdict, dict):
+        print(out[-1500:])
+        print('❌ Eval gate produced no verdict. Aborting.')
+        return False
+    for line in verdict.get('blocking') or []:
+        print(f'  ✘ {line}')
+    for line in verdict.get('warnings') or []:
+        print(f'  ⚠ {line}')
+    if code != 0 or verdict.get('blocking'):
+        print('❌ Eval gate failed. Aborting.')
+        return False
+    print('  ✔ eval gate ran\n')
+    return True
+
+
 def run_release(target: str, otp: Optional[str] = None, no_bump: bool = False, skip_cloud: bool = False):
     """Full release pipeline. Every phase is idempotent: re-running after a
     failure or an interactive gate (npm OTP) resumes where it stopped."""
@@ -851,7 +892,14 @@ def run_release(target: str, otp: Optional[str] = None, no_bump: bool = False, s
             print(f"   {p}")
         print("❌ Version inconsistency after bump. Aborting.")
         sys.exit(1)
-    print(f"  ✔ tests green, v{next_v} consistent across all files\n")
+    print("  ✔ tests green, v{0} consistent across all files\n".format(next_v))
+
+    # Phase 1a: measured eval gate (opt-in). It costs real API spend, so it runs
+    # only when asked for; without a key the step says so instead of failing.
+    if os.environ.get('TOKENSAFE_EVAL_GATE', '').strip() in ('1', 'true', 'yes'):
+        if not run_eval_gate():
+            sys.exit(1)
+
 
     # Phase 1b: only version-owned files may be dirty. build_packages()
     # packages the WORKING TREE, so an edit made while Phase 1 ran would ship
