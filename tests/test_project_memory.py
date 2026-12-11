@@ -180,7 +180,11 @@ class ProjectMemoryTest(unittest.TestCase):
         target = os.path.join(self.ws, "pkg", "auth.py")
         os.makedirs(os.path.dirname(target), exist_ok=True)
         open(target, "w", encoding="utf-8").close()
-        self.memory.remember("decision", "Rotate refresh tokens in one place", files=[target, "/etc/hosts"])
+        outside_dir = tempfile.mkdtemp(prefix="tokensafe_memory_outside_")
+        self.addCleanup(shutil.rmtree, outside_dir, ignore_errors=True)
+        outside = os.path.join(outside_dir, "hosts")
+        open(outside, "w", encoding="utf-8").close()
+        self.memory.remember("decision", "Rotate refresh tokens in one place", files=[target, outside])
         files = self.memory.load()["decisions"][0]["files"]
         self.assertEqual(files, ["pkg/auth.py", "hosts"])
 
