@@ -39,6 +39,9 @@
         },
         "rename_symbol": {
           "eager": true
+        },
+        "review_gatekeeper": {
+          "eager": true
         }
       }
     }

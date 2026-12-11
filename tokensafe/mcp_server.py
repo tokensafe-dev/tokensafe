@@ -1051,7 +1051,7 @@ FULL_TOOLS = [   {   'annotations': {'readOnlyHint': True},
                                              'workspace_dir': {'type': 'string'}},
                            'type': 'object'},
         'name': 'oumv_graph'},
-    {   'annotations': {'readOnlyHint': False, 'destructiveHint': False},
+    {   'annotations': {'readOnlyHint': False, 'destructiveHint': True},
         'description': 'Atomic or best-effort multi-hunk and multi-file code editor (up to 50 files) with optional '
                        'inline verification command (e.g. npm test, pytest). Multi-line target/replacement MUST be '
                        'arrays of lines — a raw newline inside a JSON string makes the call unparseable; for a big '
@@ -1169,7 +1169,7 @@ FULL_TOOLS = [   {   'annotations': {'readOnlyHint': True},
                            'type': 'object'},
         'name': 'apply_edits'},
  {'name': 'edit_file',
-  'annotations': {'readOnlyHint': False, 'destructiveHint': False},
+  'annotations': {'readOnlyHint': False, 'destructiveHint': True},
   'description': 'Single-file editor: the flat apply_edits form (path + hunks). Dense code as ONE '
                  'hunk per call; on a JSON parse failure retry a line range with no target.',
   'inputSchema': {'type': 'object',
@@ -1208,7 +1208,7 @@ FULL_TOOLS = [   {   'annotations': {'readOnlyHint': True},
                                  'dry_run': {'type': 'boolean'}},
                   'required': ['path', 'from', 'to', 'dest']}},
  {'name': 'rename_symbol',
-  'annotations': {'readOnlyHint': False, 'destructiveHint': False},
+  'annotations': {'readOnlyHint': False, 'destructiveHint': True},
   'description': 'Rename a NAME in ONE file (an identifier matching [A-Za-z_$][A-Za-z0-9_$]*); no source '
                  'text in the payload. Version strings and prose are refused — use apply_edits replace_all.',
   'inputSchema': {'type': 'object',
@@ -1425,7 +1425,7 @@ TOOLS = [{'name': 'smart_read_file',
                                                            'output_mode': {'type': 'string'}
                                                        }}}}}},
  {'name': 'apply_edits',
-  'annotations': {'readOnlyHint': False, 'destructiveHint': False},
+  'annotations': {'readOnlyHint': False, 'destructiveHint': True},
   'description': 'Edits source in place and returns the verify verdict in the same call. '
                  'Shape: edits=[{path, hunks:[{target, replacement}]}] or a {start_line, end_line, '
                  'replacement} block; send replacement as arrays of lines, never a string. '
@@ -1484,7 +1484,7 @@ TOOLS = [{'name': 'smart_read_file',
                   ],
                   'required': ['edits']}},
  {'name': 'edit_file',
-  'annotations': {'readOnlyHint': False, 'destructiveHint': False},
+  'annotations': {'readOnlyHint': False, 'destructiveHint': True},
   'description': 'Single-file editor: the flat apply_edits form (path + hunks). Send dense code '
                  '(quotes/tabs/backslashes) as ONE hunk per call; if the host reports "could not be '
                  'parsed as JSON", retry with start_line/end_line + replacement and no target. verify '
@@ -1530,7 +1530,7 @@ TOOLS = [{'name': 'smart_read_file',
                                  'dry_run': {'type': 'boolean'}},
                   'required': ['path', 'from', 'to', 'dest']}},
  {'name': 'rename_symbol',
-  'annotations': {'readOnlyHint': False, 'destructiveHint': False},
+  'annotations': {'readOnlyHint': False, 'destructiveHint': True},
   'description': 'Rename a NAME in ONE file: a Python/JS identifier matching [A-Za-z_$][A-Za-z0-9_$]* '
                  '(foo, _bar, $x, Type.Method is NOT one). Not for version strings, prose or paths — '
                  'use apply_edits with replace_all for those. Boundary-aware (?<![\\w$])old(?![\\w$]), no '
