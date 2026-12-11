@@ -146,6 +146,31 @@ _VERIFY_JS_FORBIDDEN_FLAGS = frozenset({
 })
 _VERIFY_JS_FORBIDDEN_FLAG_PREFIXES = ("--require=", "--import=", "--loader=", "--package=", "--preload=")
 _DISALLOWED_SYSTEM_DIRS = frozenset({"/etc", "/usr", "/bin", "/sbin", "/System", "/private/etc"})
+# Path segments that hold tool state, not project code. Editing them corrupts a
+# repository (`.git/hooks` executes on the next git command) or TokenSafe itself.
+_VCS_STATE_SEGMENTS = frozenset({".git", ".hg", ".svn", "_darcs", ".tokensafe", ".gitmodules"})
+
+
+def _rel_segments(path: str, base: str) -> List[str]:
+    try:
+        rel = os.path.relpath(path, base)
+    except ValueError:
+        return []
+    if rel.startswith(".."):
+        return []
+    return [part for part in rel.replace("\\", "/").split("/") if part and part != "."]
+
+
+def _vcs_segment(path: str, base: str) -> str:
+    for part in _rel_segments(path, base):
+        if part in _VCS_STATE_SEGMENTS:
+            return part
+    return ""
+
+
+def _vcs_or_service_path(path: str, base: str) -> bool:
+    """True for a path inside version-control or TokenSafe service state."""
+    return bool(_vcs_segment(path, base))
 
 
 def _has_unquoted_shell_operators(cmd_str: str) -> bool:
@@ -1482,6 +1507,18 @@ def _execute_batch_edits_impl(
             continue
         abs_path = real_target
 
+        # Version-control and service state are never the agent's to edit. A hunk
+        # rewrote <repo>/.git/HEAD in the 2026-12-11 audit, which breaks or
+        # hijacks the repository (a planted hook runs on the next git command).
+        # Realpath is already applied, so a symlink cannot launder the path.
+        if _vcs_or_service_path(real_target, real_base):
+            failed_files.append({
+                "path": rel_path,
+                "error": ("Refusing to edit version-control or service state "
+                          f"('{_vcs_segment(real_target, real_base)}/'); edit project files instead."),
+            })
+            continue
+
         # The OUMV policy file is the user's, not the agent's: an agent that could
         # rewrite it could grant itself every permission it denies.
         from tokensafe import oumv_home
@@ -1943,9 +1980,14 @@ def _execute_batch_edits_impl(
         write_aborted = False
         for abs_p, p_info in prepared_files.items():
             try:
-                if p_info["hunk_count"] == 0 and not p_info["is_create"]:
+                if (p_info["hunk_count"] == 0 and not p_info["is_create"]
+                        and not p_info.get("allow_overwrite")):
                     # Pure no-op batch entry: report it, but never rewrite identical
                     # bytes (that would bump mtime/inode and invalidate readers).
+                    # `create` + `overwrite: true` on an existing file is NOT a
+                    # no-op: its whole purpose is to replace the content, and the
+                    # old check reported "Applied 1 file(s)" while writing nothing
+                    # (2026-12-11 audit).
                     noop_info = {
                         "path": p_info["rel_path"],
                         "hunks": 0,
