@@ -23,16 +23,38 @@ from typing import Any, Dict, List, Optional
 from tokensafe.atomic_io import write_text_atomic
 from tokensafe.paths import resolve_data_dir
 
-MEMORY_SCHEMA_VERSION = 1
+MEMORY_SCHEMA_VERSION = 2
 MAX_DECISIONS = 100
 MAX_AUTO_DECISIONS = 30
 MAX_NOTES = 100
 MAX_COMMANDS = 50
 MAX_TEXT_CHARS = 2000
 MAX_COMMAND_CHARS = 200
+MAX_PENDING = 5
+PENDING_TTL_DAYS = 7
 
 _KINDS = ("decision", "note", "preference")
 _SOURCES = ("manual", "auto_stop")
+_AUTHORS = ("user", "agent")
+
+# Shapes the keyword extractor used to store: marketing prose, browser
+# accessibility snapshots, step metadata, and the agent's own sentences
+# about the memory tool. They are rejected on write and hidden on read.
+_NOISE_TOKENS = (
+    "[ref=",
+    "[expanded]",
+    "[cursor=",
+    "system-reminder",
+    "task-notification",
+    "local-command-caveat",
+    "file://",
+    "artifact uri",
+    "session_context(",
+    'action="',
+    "action='",
+)
+_META_PREFIXES = ("created at:", "completed at:", "step_index", "[{", "comments on ")
+MAX_NOISE_FREE_CHARS = 600
 
 
 def project_key(root: str) -> str:
@@ -49,6 +71,7 @@ def _empty() -> Dict[str, Any]:
         "updated_at": 0.0,
         "decisions": [],
         "notes": [],
+        "pending": [],
         "preferences": {},
         "commands": [],
     }
@@ -62,6 +85,50 @@ def _redact(text: str) -> str:
         return cleaned
     except Exception:
         return text
+
+
+def is_noise_text(text: str) -> bool:
+    """True when text is a fragment, metadata, or machine output — never a decision.
+
+    Applied on write (auto extraction) and on read (``visible_entries``), so rows
+    stored by older versions stop reaching the brief without deleting data.
+    """
+    clean = " ".join(str(text or "").split()).strip()
+    if len(clean.split()) < 5:
+        return True
+    lowered = clean.lower()
+    if lowered.startswith("..."):
+        return True
+    if any(token in lowered for token in _NOISE_TOKENS):
+        return True
+    if lowered[:40].startswith(_META_PREFIXES) or clean[:1] in "{<[":
+        return True
+    if len(clean) > MAX_NOISE_FREE_CHARS and not any(ch in clean for ch in ".!?"):
+        return True
+    return False
+
+
+def _normalize_files(root: str, files: Optional[List[str]]) -> List[str]:
+    """Relative paths for everything inside the workspace, basenames outside.
+
+    An absolute path from another machine breaks staleness checks and would be
+    meaningless after a memory sync, so it never reaches the store.
+    """
+    out: List[str] = []
+    root_real = os.path.realpath(str(root or "."))
+    for raw in files or []:
+        rel = str(raw or "").strip()
+        if not rel:
+            continue
+        if os.path.isabs(rel):
+            real = os.path.realpath(rel)
+            try:
+                inside = os.path.commonpath([root_real, real]) == root_real
+            except ValueError:
+                inside = False
+            rel = os.path.relpath(real, root_real) if inside else os.path.basename(real)
+        out.append(rel[:200])
+    return out[:20]
 
 
 def _command_kind(cmd: str) -> str:
@@ -101,11 +168,15 @@ class ProjectMemory:
         for key, value in data.items():
             if key in base:
                 base[key] = value
-        for key in ("decisions", "notes", "commands"):
+        for key in ("decisions", "notes", "commands", "pending"):
             if not isinstance(base[key], list):
                 base[key] = []
         if not isinstance(base["preferences"], dict):
             base["preferences"] = {}
+        for bucket in ("decisions", "notes", "pending"):
+            for entry in base[bucket]:
+                if isinstance(entry, dict) and entry.get("author") not in _AUTHORS:
+                    entry["author"] = "agent"
         return base
 
     def _save(self, data: Dict[str, Any]) -> None:
@@ -120,6 +191,8 @@ class ProjectMemory:
         text: str,
         files: Optional[List[str]] = None,
         source: str = "manual",
+        author: str = "agent",
+        why: str = "",
     ) -> Dict[str, Any]:
         kind = (kind or "decision").strip().lower()
         if kind not in _KINDS:
@@ -127,9 +200,13 @@ class ProjectMemory:
         src = (source or "manual").strip().lower()
         if src not in _SOURCES:
             src = "manual"
+        who = (author or "agent").strip().lower()
+        if who not in _AUTHORS:
+            who = "agent"
         cleaned = _redact(str(text or "").strip())[:MAX_TEXT_CHARS]
         if not cleaned:
             raise ValueError("memory text is empty")
+        reason = _redact(str(why or "").strip())[:600]
         data = self.load()
         now = time.time()
         if kind == "preference":
@@ -142,23 +219,31 @@ class ProjectMemory:
 
         bucket = "decisions" if kind == "decision" else "notes"
         normalized = " ".join(cleaned.split()).lower()
+        normalized_files = _normalize_files(self.root, files)
         for entry in data[bucket]:
             if " ".join(str(entry.get("text", "")).split()).lower() == normalized:
                 entry["ts"] = now
                 if src == "manual" or not entry.get("source"):
                     entry["source"] = src
-                if files and not entry.get("files"):
-                    entry["files"] = [str(f) for f in files][:20]
+                if who == "user":
+                    entry["author"] = "user"
+                if normalized_files and not entry.get("files"):
+                    entry["files"] = normalized_files
+                if reason and not entry.get("why"):
+                    entry["why"] = reason
                 self._save(data)
                 return entry
-        entry = {
+        entry: Dict[str, Any] = {
             "id": uuid.uuid4().hex[:12],
             "kind": kind,
             "source": src,
+            "author": who,
             "text": cleaned,
-            "files": [str(f) for f in (files or [])][:20],
+            "files": normalized_files,
             "ts": now,
         }
+        if reason:
+            entry["why"] = reason
         data[bucket].insert(0, entry)
         if kind == "decision":
             manual_entries = [e for e in data[bucket] if e.get("source", "manual") != "auto_stop"][:MAX_DECISIONS]
@@ -170,6 +255,86 @@ class ProjectMemory:
             del data[bucket][MAX_NOTES:]
         self._save(data)
         return entry
+
+    def add_pending(
+        self,
+        text: str,
+        files: Optional[List[str]] = None,
+        reason: str = "agent",
+        source: str = "auto_stop",
+    ) -> Optional[Dict[str, Any]]:
+        """Queue a guess for the human; it never becomes a decision silently."""
+        cleaned = _redact(str(text or "").strip())[:MAX_TEXT_CHARS]
+        if is_noise_text(cleaned):
+            return None
+        data = self.load()
+        normalized = " ".join(cleaned.split()).lower()
+        for entry in data["decisions"]:
+            if " ".join(str(entry.get("text", "")).split()).lower() == normalized:
+                return None
+        for entry in data["pending"]:
+            if " ".join(str(entry.get("text", "")).split()).lower() == normalized:
+                entry["ts"] = time.time()
+                self._save(data)
+                return entry
+        now = time.time()
+        cutoff = now - PENDING_TTL_DAYS * 86400
+        kept = [e for e in data["pending"] if float(e.get("ts") or 0.0) >= cutoff]
+        entry: Dict[str, Any] = {
+            "id": uuid.uuid4().hex[:8],
+            "kind": "decision",
+            "source": source if source in _SOURCES else "auto_stop",
+            "author": "agent",
+            "reason": str(reason or "agent")[:32],
+            "text": cleaned,
+            "files": _normalize_files(self.root, files),
+            "ts": now,
+        }
+        kept.insert(0, entry)
+        data["pending"] = kept[:MAX_PENDING]
+        self._save(data)
+        return entry
+
+    def pending(self) -> List[Dict[str, Any]]:
+        """Non-expired candidates, newest first."""
+        cutoff = time.time() - PENDING_TTL_DAYS * 86400
+        return [dict(e) for e in self.load()["pending"] if float(e.get("ts") or 0.0) >= cutoff]
+
+    def confirm(self, entry_id: str) -> Optional[Dict[str, Any]]:
+        """Promote a candidate after the human said yes."""
+        target = str(entry_id or "").strip()
+        if not target:
+            return None
+        data = self.load()
+        chosen = next((e for e in data["pending"] if str(e.get("id")) == target), None)
+        if not chosen:
+            return None
+        data["pending"] = [e for e in data["pending"] if str(e.get("id")) != target]
+        self._save(data)
+        return self.remember(
+            "decision",
+            str(chosen.get("text") or ""),
+            files=chosen.get("files"),
+            source="manual",
+            author="agent",
+        )
+
+    def drop(self, entry_id: str) -> bool:
+        target = str(entry_id or "").strip()
+        if not target:
+            return False
+        data = self.load()
+        kept = [e for e in data["pending"] if str(e.get("id")) != target]
+        if len(kept) == len(data["pending"]):
+            return False
+        data["pending"] = kept
+        self._save(data)
+        return True
+
+    def visible_entries(self, bucket: str = "decisions") -> List[Dict[str, Any]]:
+        """Stored rows minus fragments/metadata written by older extractors."""
+        data = self.load()
+        return [e for e in data.get(bucket) or [] if not is_noise_text(e.get("text", ""))]
 
     def record_command(
         self,
@@ -225,7 +390,7 @@ class ProjectMemory:
             return False
         data = self.load()
         removed = False
-        for bucket in ("decisions", "notes"):
+        for bucket in ("decisions", "notes", "pending"):
             kept = [entry for entry in data[bucket] if str(entry.get("id")) != target]
             removed = removed or len(kept) != len(data[bucket])
             data[bucket] = kept
@@ -259,16 +424,25 @@ class ProjectMemory:
         tokens = [token for token in str(query or "").lower().split() if token]
 
         def _score(entry: Dict[str, Any]) -> tuple:
+            user_rank = 1 if entry.get("author") == "user" else 0
             manual_rank = 1 if entry.get("source", "manual") != "auto_stop" else 0
             fresh_rank = 0 if self.is_stale(entry) else 1
             if not tokens:
-                return (manual_rank, fresh_rank, float(entry.get("ts") or 0.0))
+                return (user_rank, manual_rank, fresh_rank, float(entry.get("ts") or 0.0))
             haystack = (str(entry.get("text", "")) + " " + " ".join(entry.get("files") or [])).lower()
             hits = sum(1 for token in tokens if token in haystack)
-            return (hits, manual_rank, fresh_rank, float(entry.get("ts") or 0.0))
+            return (hits, user_rank, manual_rank, fresh_rank, float(entry.get("ts") or 0.0))
 
-        decisions = sorted(data["decisions"], key=_score, reverse=True)
-        notes = sorted(data["notes"], key=_score, reverse=True)
+        decisions = sorted(
+            [e for e in data["decisions"] if not is_noise_text(e.get("text", ""))],
+            key=_score,
+            reverse=True,
+        )
+        notes = sorted(
+            [e for e in data["notes"] if not is_noise_text(e.get("text", ""))],
+            key=_score,
+            reverse=True,
+        )
         if tokens:
             decisions = [entry for entry in decisions if _score(entry)[0] > 0]
             notes = [entry for entry in notes if _score(entry)[0] > 0]
@@ -281,6 +455,7 @@ class ProjectMemory:
             "query": query,
             "decisions": decisions[:limit],
             "notes": notes[:limit],
+            "pending": self.pending(),
             "preferences": data["preferences"],
             "commands": data["commands"][:limit],
             "preferred": {
@@ -298,26 +473,72 @@ class ProjectMemory:
         best = candidates[0]
         return str(best.get("cmd")) if best.get("ok", 0) else None
 
+    def prune_noise(self, dry_run: bool = False) -> Dict[str, Any]:
+        """Drop rows the noise predicate rejects, plus expired candidates."""
+        data = self.load()
+        dropped: List[Dict[str, Any]] = []
+
+        def _split(rows: List[Dict[str, Any]]) -> tuple:
+            keep: List[Dict[str, Any]] = []
+            gone: List[Dict[str, Any]] = []
+            for entry in rows:
+                (gone if is_noise_text(entry.get("text", "")) else keep).append(entry)
+            return keep, gone
+
+        decisions, gone_decisions = _split(data["decisions"])
+        notes, gone_notes = _split(data["notes"])
+        dropped.extend(gone_decisions)
+        dropped.extend(gone_notes)
+        cutoff = time.time() - PENDING_TTL_DAYS * 86400
+        expired = [e for e in data["pending"] if float(e.get("ts") or 0.0) < cutoff]
+        dropped.extend(expired)
+        if not dry_run:
+            data["decisions"] = decisions
+            data["notes"] = notes
+            data["pending"] = [e for e in data["pending"] if float(e.get("ts") or 0.0) >= cutoff]
+            if dropped:
+                self._save(data)
+        return {
+            "removed": len(dropped),
+            "decisions_kept": len(decisions),
+            "notes_kept": len(notes),
+            "samples": [str(e.get("text", ""))[:160] for e in dropped[:5]],
+        }
+
     def summary(self, max_chars: int = 300) -> str:
         data = self.load()
-        if not data["decisions"] and not data["notes"] and not data["commands"]:
+        decisions = [e for e in data["decisions"] if not is_noise_text(e.get("text", ""))]
+        notes = [e for e in data["notes"] if not is_noise_text(e.get("text", ""))]
+        pending = self.pending()
+        if not decisions and not notes and not data["preferences"] and not data["commands"] and not pending:
             return ""
         parts = []
-        if data["decisions"]:
-            parts.append(f"{len(data['decisions'])} decision(s)")
+        if decisions:
+            parts.append(f"{len(decisions)} decision(s)")
+        if notes:
+            parts.append(f"{len(notes)} note(s)")
         test_cmd = self.preferred_command("test", data=data)
         if test_cmd:
             parts.append(f"test: {test_cmd}")
         build_cmd = self.preferred_command("build", data=data)
         if build_cmd:
             parts.append(f"build: {build_cmd}")
-        if data["decisions"]:
+        if decisions:
             ordered = sorted(
-                data["decisions"],
-                key=lambda e: (1 if e.get("source", "manual") != "auto_stop" else 0, float(e.get("ts") or 0.0)),
+                decisions,
+                key=lambda e: (
+                    1 if e.get("author") == "user" else 0,
+                    1 if e.get("source", "manual") != "auto_stop" else 0,
+                    float(e.get("ts") or 0.0),
+                ),
                 reverse=True,
             )
             parts.append(f"latest: {str(ordered[0].get('text', ''))[:80]}")
+        if data["preferences"]:
+            pref_items = list(data["preferences"].items())[:2]
+            parts.append("prefs: " + ", ".join(f"{k}={v}" for k, v in pref_items))
+        if pending:
+            parts.append(f"{len(pending)} pending")
         text = "Project memory: " + "; ".join(parts)
         return text[:max_chars]
 

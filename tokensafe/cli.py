@@ -712,6 +712,119 @@ def main(argv: Optional[List[str]] = None):
         else:
             print(result.get("text") or result.get("reason") or "(no results)")
 
+    elif command == "memory":
+        # Deterministic memory writes: the user's own words, no agent in the loop.
+        from tokensafe.project_memory import ProjectMemory
+
+        action = "list"
+        root = os.getcwd()
+        positional: list = []
+        kind, why, files = "decision", "", []
+        as_json = "--json" in args
+        dry_run = "--dry-run" in args or not ("--yes" in args or "--force" in args)
+        limit = 20
+        idx = 1
+        while idx < len(args):
+            arg = args[idx]
+            value = ""
+            key = arg
+            if arg.startswith("--") and "=" in arg:
+                key, value = arg.split("=", 1)
+            if key in ("--root", "--kind", "--why", "--files", "--limit") and not value and idx + 1 < len(args):
+                value = args[idx + 1]
+                idx += 1
+            if key == "--root":
+                root = value or root
+            elif key == "--kind":
+                kind = (value or kind).strip().lower()
+            elif key == "--why":
+                why = value
+            elif key == "--files":
+                files = [part.strip() for part in value.split(",") if part.strip()]
+            elif key == "--limit":
+                try:
+                    limit = int(value)
+                except ValueError:
+                    pass
+            elif not arg.startswith("-"):
+                positional.append(arg)
+            idx += 1
+        if positional and positional[0] in ("add", "list", "pending", "confirm", "drop", "prune"):
+            action = positional.pop(0)
+        memory = ProjectMemory(root)
+
+        def _row(entry: dict) -> str:
+            age = "now"
+            try:
+                seconds = max(0, int(time.time() - float(entry.get("ts") or 0.0)))
+                age = f"{seconds // 3600}h" if seconds >= 3600 else f"{seconds // 60}m"
+            except (TypeError, ValueError):
+                pass
+            who = "user" if entry.get("author") == "user" else str(entry.get("source") or "manual")
+            return f"  {str(entry.get('id')):<12} {who:<10} {age:<5} {' '.join(str(entry.get('text') or '').split())[:100]}"
+
+        if action == "add":
+            text = " ".join(positional).strip()
+            if not text:
+                print("usage: tokensafe memory add \"<text>\" [--why \"reason\"] [--files a,b] [--kind decision]")
+                sys.exit(2)
+            entry = memory.remember(kind, text, files=files, source="manual", author="user", why=why)
+            print(f"stored {entry.get('id')} ({entry.get('kind')}, author=user): {' '.join(str(entry.get('text') or '').split())[:120]}")
+            return
+        if action == "confirm":
+            if not positional:
+                print("usage: tokensafe memory confirm <id>"); sys.exit(2)
+            entry = memory.confirm(positional[0])
+            if not entry:
+                print(f"no pending entry {positional[0]}")
+                sys.exit(1)
+            print(f"confirmed {positional[0]}")
+            return
+        if action == "drop":
+            if not positional:
+                print("usage: tokensafe memory drop <id>"); sys.exit(2)
+            dropped = memory.drop(positional[0])
+            if not dropped:
+                print(f"no pending entry {positional[0]}")
+                sys.exit(1)
+            print(f"dropped {positional[0]}")
+            return
+        if action == "prune":
+            result = memory.prune_noise(dry_run=dry_run)
+            if as_json:
+                print(json.dumps(result, indent=2, ensure_ascii=False))
+                return
+            mode = "dry-run" if dry_run else "removed"
+            print(f"memory prune ({mode}): {result['removed']} noise row(s) · kept {result['decisions_kept']} decision(s), {result['notes_kept']} note(s)")
+            for sample in result["samples"]:
+                print(f"  - {sample}")
+            if dry_run and result["removed"]:
+                print("rerun with --yes to delete these rows")
+            return
+        if action == "pending":
+            pending = memory.pending()
+            if as_json:
+                print(json.dumps({"root": root, "pending": pending}, indent=2, ensure_ascii=False))
+                return
+            if not pending:
+                print("no pending decisions")
+                return
+            print(f"{len(pending)} pending decision(s):")
+            for entry in pending:
+                print(_row(entry))
+                print(f"               tokensafe memory confirm {entry.get('id')}  |  tokensafe memory drop {entry.get('id')}")
+            return
+        if as_json:
+            print(json.dumps(memory.recall("", limit=limit), indent=2, ensure_ascii=False))
+            return
+        decisions = memory.visible_entries("decisions")[:limit]
+        if not decisions:
+            print("no stored decisions (all rows hidden as noise; try tokensafe memory prune --noise)")
+            return
+        print(f"{len(decisions)} decision(s):")
+        for entry in decisions:
+            print(_row(entry))
+
     elif command in ("prices", "pricing"):
         # One source of truth for the site and for anyone auditing a spend
         # report: the same table `tokensafe usage` prices with.

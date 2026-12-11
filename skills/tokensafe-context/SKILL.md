@@ -62,7 +62,13 @@ coding agents. This skill is the working reference for its tools.
   history into a ledger plus a 3-line orientation digest. `action='prune'` drops superseded reads.
 - `action='mistakes'` before retrying a dead end, `action='recall'` /
   `action='recall_transcript'` (`id='<session>:<index>'` to drill down) for prior-session context,
-  `action='remember'` for lasting decisions/preferences, `action='metrics'` for savings.
+  `action='metrics'` for savings.
+- `action='remember'` at the moment the user rejects an approach or states a constraint
+  («не надо», «instead of», «because»): `text='chose X because Y'`, `why='the rejected option'`.
+  Store the user's reason, not your own prose — agent guesses are queued as `memory pending`
+  and reach decisions only after `tokensafe memory confirm <id>` (`drop <id>` rejects).
+  `tokensafe memory add` writes verbatim; `tokensafe memory prune --noise` hides legacy
+  fragments written by older extractors (dry-run first, `--yes` deletes).
 
 ## OUMV (runtime introspection and verification)
 

@@ -1570,6 +1570,11 @@ TOOLS = [{'name': 'smart_read_file',
                                  'files': {'type': 'array',
                                            'items': {'type': 'string'},
                                            'description': 'remember: files this decision touches'},
+                                 'why': {'type': 'string',
+                                          'description': 'remember: the reason behind a decision (what was rejected and why)'},
+                                 'author': {'type': 'string',
+                                            'enum': ['user', 'agent'],
+                                            'description': 'remember: who stated it; user outranks agent in recall'},
                                  'id': {'type': 'string',
                                         'description': 'forget: entry id; recall_transcript: <session>:<index> drill-down'},
                                  'hash': {'type': 'string',
@@ -3389,6 +3394,8 @@ def _project_memory_action(action: str, args: dict) -> dict:
                 str(args.get("kind") or "decision"),
                 text,
                 files=args.get("files") if isinstance(args.get("files"), list) else None,
+                author=str(args.get("author") or "agent"),
+                why=str(args.get("why") or ""),
             )
         except ValueError as exc:
             return _input_error(
