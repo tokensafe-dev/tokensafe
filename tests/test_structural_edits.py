@@ -50,6 +50,25 @@ class PlannersTest(unittest.TestCase):
         self.assertIsNone(err)
         self.assertEqual(literal[0]["replacement"], "a$b-x = a$b")
 
+    def test_the_schema_states_the_constraint_instead_of_only_in_the_error(self):
+        """A model pays a call to learn this from the error; the schema must say it.
+
+        On 2026-12-11 seven rename_symbol calls were spent renaming a version
+        string (5.15.0 -> 5.14.1): `old`/`new` were bare `{'type': 'string'}`,
+        the [A-Za-z_$] rule lived only in the rejection text.
+        """
+        from tokensafe.mcp_server import FULL_TOOLS, TOOLS
+        for tools in (TOOLS, FULL_TOOLS):
+            tool = next(item for item in tools if item["name"] == "rename_symbol")
+            props = tool["inputSchema"]["properties"]
+            for field in ("old", "new"):
+                self.assertIn("[A-Za-z_$]", props[field]["description"], field)
+            self.assertIn("apply_edits", tool["description"])
+            self.assertIn("ersion strings", tool["description"])
+            self.assertEqual(sorted(props), ["cwd", "dry_run", "new", "old", "path", "root", "verify"])
+        # And the rejection still explains the same rule.
+        self.assertIn("[A-Za-z_$][A-Za-z0-9_$]*", plan_rename_symbol("x\n", "5.15.0", "5.14.1")[1])
+
 
 class HandlerTest(unittest.TestCase):
     def setUp(self):
