@@ -129,7 +129,8 @@ def _normalize_files(root: str, files: Optional[List[str]]) -> List[str]:
             except ValueError:
                 inside = False
             rel = os.path.relpath(real, root_real) if inside else os.path.basename(real)
-        out.append(rel[:200])
+        # Forward slashes keep a synced path readable on the other OS.
+        out.append(rel.replace(os.sep, "/")[:200])
     return out[:20]
 
 
