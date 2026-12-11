@@ -4130,12 +4130,22 @@ def _structural_edit_target(tool_name: str, args: dict):
     elif raw_cwd:
         cwd = os.path.abspath(str(raw_cwd))
     else:
-        cwd, err = _resolve_project_root(args)
+        # `path` here is the FILE being edited, never a project directory.
+        # _resolve_project_root treats a top-level `path` as the project and
+        # converts a file to its dirname, so passing it through made the root
+        # the file's own directory and applied the relative path twice
+        # (<root>/src/src/app.py): rename_symbol/move_range/delete_range/
+        # edit_file failed with "file not found" for any path with a directory
+        # (bare filenames and absolute paths happened to work). Resolve the
+        # root from the workspace only.
+        root_args = {k: v for k, v in args.items()
+                     if k not in ("path", "file", "filename", "target_file")}
+        cwd, err = _resolve_project_root(root_args)
         if err or not cwd:
             return None, None, None, _input_error(
                 tool_name, err or "unspecified project workspace cwd",
                 fix="pass `root` or `cwd` pointing to the repository root directory",
-                example={"root": "/abs/path/to/repo", "path": "src/app.py"},
+                example={"root": _workspace_root() or "/abs/path/to/repo", "path": "src/app.py"},
             )
     if is_plugin_or_system_dir(cwd):
         return None, None, None, _input_error(
@@ -6769,7 +6779,9 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                     fix="pass a non-empty list of {target, replacement} or {start_line, end_line, replacement}",
                     example={"path": "src/app.py", "hunks": [{"target": "old", "replacement": "new"}]},
                 )
-            synthetic = {k: v for k, v in args.items() if k != "hunks"}
+            # `path` stays out: apply_edits would read a top-level path as the
+            # project directory (see _structural_edit_target).
+            synthetic = {k: v for k, v in args.items() if k not in ("hunks", "path")}
             synthetic["edits"] = [{"path": file_path, "hunks": hunks_in}]
             synthetic["allow_unread_range"] = True
             return _dispatch_tool_call("apply_edits", synthetic)
@@ -6784,7 +6796,7 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
             return _input_error(
                 name, f"file not found: {rel_path}",
                 fix="check the path relative to root",
-                example={"root": cwd, "path": rel_path},
+                example={"root": _workspace_root() or cwd, "path": rel_path},
             )
         except UnicodeDecodeError:
             return _input_error(
@@ -6941,7 +6953,12 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
             elif raw_cwd:
                 cwd = os.path.abspath(str(raw_cwd))
             else:
-                cwd, err = _resolve_project_root(args)
+                # The top-level `path` of this tool is the single-file shorthand
+                # (a FILE), never a project directory: _resolve_project_root would
+                # take its dirname and resolve `src/app.py` as `src/src/app.py`.
+                root_args = {k: v for k, v in args.items()
+                             if k not in ("path", "file", "filename", "target_file")}
+                cwd, err = _resolve_project_root(root_args)
                 if err or not cwd:
                     return _input_error(
                         "apply_edits",
