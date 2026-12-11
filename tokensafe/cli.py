@@ -819,7 +819,11 @@ def main(argv: Optional[List[str]] = None):
             return
         decisions = memory.visible_entries("decisions")[:limit]
         if not decisions:
-            print("no stored decisions (all rows hidden as noise; try tokensafe memory prune --noise)")
+            hidden = len(memory.load()["decisions"])
+            if hidden:
+                print(f"no stored decisions ({hidden} hidden as noise; run tokensafe memory prune --noise)")
+            else:
+                print("no stored decisions")
             return
         print(f"{len(decisions)} decision(s):")
         for entry in decisions:
