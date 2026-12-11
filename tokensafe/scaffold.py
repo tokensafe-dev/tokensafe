@@ -27,7 +27,7 @@ DEFAULT_FRONTEND_PACKAGE_JSON = {
     },
     "devDependencies": {
         "typescript": "^5.7.2",
-        "vite": "^6.0.7"
+        "vite": "^6.4.6"
     }
 }
 
@@ -54,10 +54,14 @@ DEFAULT_TSCONFIG = {
 
 DEFAULT_VITE_CONFIG = """import { defineConfig } from 'vite';
 
+// Loopback only (Vite's default). Do NOT set `host: true` here: an exposed dev
+// server is the precondition for CVE-2026-140097 (RCE via the
+// __vite-browser-external virtual module) and CVE-2026-39363 (arbitrary file
+// read over the HMR WebSocket). Opt in per run instead: `vite --host` or
+// `tokensafe dev --host`.
 export default defineConfig({
   server: {
     port: 5173,
-    host: true,
   },
 });
 """
@@ -517,7 +521,7 @@ class ProjectScaffolder:
             "dependencies": {"react": "^18.3.1", "react-dom": "^18.3.1"},
             "devDependencies": {
                 "@vitejs/plugin-react": "^4.3.1",
-                "vite": "^5.4.0",
+                "vite": "^6.4.6",
                 "tokensafe-ui": "^0.1.22",
             },
         })
@@ -564,7 +568,7 @@ createRoot(document.getElementById('root')!).render(<App />);
             "dependencies": {"vue": "^3.4.0"},
             "devDependencies": {
                 "@vitejs/plugin-vue": "^5.1.0",
-                "vite": "^5.4.0",
+                "vite": "^6.4.6",
                 "tokensafe-ui": "^0.1.22",
             },
         })
