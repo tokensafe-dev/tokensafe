@@ -23,9 +23,6 @@ if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
 from tokensafe.metrics import MetricsTracker
-from tokensafe.dashboard import Dashboard, render_bar
-from tokensafe.compactor import PromptCompactor
-from tokensafe.tokenizer import count_tokens
 from tokensafe import oumv_policy
 from tokensafe import command_registry
 # Warm the process-wide SSL context on the main thread before any lazily
@@ -129,16 +126,97 @@ def _parse_test_verdict(raw: str, returncode: int, duration_s: float) -> Tuple[O
     verdict = f"Ran {count_str} · {status_word} · {dur_s:.1f}s · rc={returncode}"
     return ran_n, dur_s, verdict
 
-def _run_wrapped_command(sub_cmd: str, emit_json: bool = False, profile: str = "") -> int:
+def _wrap_timeout() -> float:
+    raw = os.environ.get("TOKENSAFE_WRAP_TIMEOUT", "").strip()
+    try:
+        return max(0.0, float(raw)) if raw else 0.0
+    except ValueError:
+        return 0.0
+
+
+def _wrap_pipe_grace() -> float:
+    from tokensafe.proc_run import DEFAULT_PIPE_GRACE_SEC
+
+    raw = os.environ.get("TOKENSAFE_PIPE_GRACE", "").strip()
+    try:
+        return max(0.0, float(raw)) if raw else DEFAULT_PIPE_GRACE_SEC
+    except ValueError:
+        return DEFAULT_PIPE_GRACE_SEC
+
+
+def _pop_timeout_flag(arg_words: List[str]) -> Tuple[Optional[float], List[str]]:
+    """Removes ``--timeout N`` / ``--timeout=N`` and returns the limit, if given."""
+    rest: List[str] = []
+    limit: Optional[float] = None
+    index = 0
+    while index < len(arg_words):
+        word = arg_words[index]
+        if word == "--timeout" and index + 1 < len(arg_words):
+            try:
+                limit = max(0.0, float(arg_words[index + 1]))
+            except ValueError:
+                pass
+            index += 2
+            continue
+        if word.startswith("--timeout="):
+            try:
+                limit = max(0.0, float(word.split("=", 1)[1]))
+            except ValueError:
+                pass
+            index += 1
+            continue
+        rest.append(word)
+        index += 1
+    return limit, rest
+
+
+def _wrap_note(proc, limit: float) -> str:
+    """One line that explains a run the process ended, not the command."""
+    if proc.status == "timeout":
+        when = f" after {limit:g}s" if limit else ""
+        return f"[TokenSafe: timed out{when}; killed the process group]"
+    if proc.status == "cancelled":
+        return "[TokenSafe: cancelled by the host; killed the process group]"
+    if proc.orphaned:
+        where = f" (process group {proc.pgid})" if proc.pgid else ""
+        return (
+            "[TokenSafe: the command exited, but a background child it started is "
+            f"still running and may keep writing{where}]"
+        )
+    return ""
+
+
+def _emit_wrapped(text: str, note: str) -> None:
+    if note:
+        print(text.rstrip("\n"))
+        print(note)
+    else:
+        print(text)
+
+
+def _run_wrapped_command(
+    sub_cmd: str, emit_json: bool = False, profile: str = "", timeout: Optional[float] = None
+) -> int:
     """Runs a shell command and prints its compacted output.
 
     Shared by `tokensafe wrap` and the installed-package path of `tokensafe
     tests`; returns the child's exit code instead of exiting so the caller can
     choose how to surface it.
+
+    The command runs in its own process group and is read through files, not
+    pipes: when the command exits but something it started keeps the output
+    open (a dev server, a watcher), the caller still gets everything written so
+    far plus one note, instead of blocking until the agent host times the call
+    out.
     """
     started = time.monotonic()
+    limit = _wrap_timeout() if timeout is None else max(0.0, float(timeout))
     try:
-        proc = subprocess.run(sub_cmd, shell=True, capture_output=True, text=True)
+        from tokensafe.proc_run import run_cancellable
+
+        proc = run_cancellable(
+            sub_cmd, shell=True, timeout=limit, pipe_grace=_wrap_pipe_grace()
+        )
         raw = (proc.stdout or "") + (proc.stderr or "")
     except Exception as e:
         if emit_json:
@@ -147,16 +225,23 @@ def _run_wrapped_command(sub_cmd: str, emit_json: bool = False, profile: str = "
             print(f"Error running command: {e}")
         return 1
     elapsed = time.monotonic() - started
-    ran_n, dur_s, verdict = _parse_test_verdict(raw, proc.returncode, elapsed)
+    rc = proc.returncode
+    if rc is None:
+        rc = 124 if proc.status == "timeout" else 130
+    ran_n, dur_s, verdict = _parse_test_verdict(raw, rc, elapsed)
+    note = _wrap_note(proc, limit)
     if emit_json:
         print(json.dumps({
-            "ok": proc.returncode == 0,
+            "ok": rc == 0,
             "ran": ran_n,
             "duration_seconds": round(dur_s, 3),
-            "rc": proc.returncode,
+            "rc": rc,
             "verdict": verdict,
+            "status": proc.status,
+            "orphaned": bool(proc.orphaned),
+            "note": note,
         }))
-        return proc.returncode
+        return rc
 
     from tokensafe.format_parsers.ansi import strip_ansi
     from tokensafe.test_parsers import TestOutputParser
@@ -176,10 +261,9 @@ def _run_wrapped_command(sub_cmd: str, emit_json: bool = False, profile: str = "
     try:
         from tokensafe.format_parsers.blender import BlenderLogReducer
         if profile == "blender" or BlenderLogReducer.detect(sub_cmd, raw):
-            compacted_blender, was_blender = BlenderLogReducer.reduce(raw, proc.returncode)
+            compacted_blender, was_blender = BlenderLogReducer.reduce(raw, rc)
             if was_blender:
-                print(compacted_blender)
-                rc = proc.returncode
+                _emit_wrapped(compacted_blender, note)
                 if (
                     profile == "blender"
                     and rc == 0
@@ -193,21 +277,21 @@ def _run_wrapped_command(sub_cmd: str, emit_json: bool = False, profile: str = "
 
     compacted, was_test = TestOutputParser.compact(raw)
     if was_test:
-        print(compacted)
-        return proc.returncode
+        _emit_wrapped(compacted, note)
+        return rc
 
-    compacted_build, was_build = BuildOutputParser.compact(raw, exit_code=proc.returncode, cmd=sub_cmd)
+    compacted_build, was_build = BuildOutputParser.compact(raw, exit_code=rc, cmd=sub_cmd)
     if was_build:
-        print(compacted_build)
-        return proc.returncode
+        _emit_wrapped(compacted_build, note)
+        return rc
 
     # Container build reducer (docker build, docker compose build)
     try:
         from tokensafe.format_parsers.docker_k8s import ContainerAndK8sReducer
         compacted_docker, was_docker = ContainerAndK8sReducer.reduce_docker_build(raw)
         if was_docker:
-            print(compacted_docker)
-            return proc.returncode
+            _emit_wrapped(compacted_docker, note)
+            return rc
     except Exception:
         pass
 
@@ -217,20 +301,20 @@ def _run_wrapped_command(sub_cmd: str, emit_json: bool = False, profile: str = "
         if JSONLogReducer.is_ndjson_log(raw):
             compacted_logs, was_logs = JSONLogReducer.reduce(raw)
             if was_logs:
-                print(compacted_logs)
-                return proc.returncode
+                _emit_wrapped(compacted_logs, note)
+                return rc
     except Exception:
         pass
 
     lines = raw.splitlines()
     if len(lines) > 40:
-        from tokensafe.output_fold import fold_lines
+        from tokensafe.output_fold import fold_lines, fold_runs
         _, marker = stash_block(raw, source="wrap")
-        folded = "\n".join(fold_lines(lines) + [marker])
-        print(folded)
+        folded = "\n".join(fold_lines(fold_runs(lines)) + [marker])
+        _emit_wrapped(folded, note)
     else:
-        print(raw)
-    return proc.returncode
+        _emit_wrapped(raw, note)
+    return rc
 
 
 def _print_help():
@@ -757,6 +841,7 @@ def main(argv: Optional[List[str]] = None):
             from tokensafe.savings import build_savings_report
             print(json.dumps(build_savings_report(), indent=2, ensure_ascii=False))
             return
+        from tokensafe.dashboard import Dashboard
         tracker = MetricsTracker()
         dashboard = Dashboard(tracker)
         try:
@@ -1749,6 +1834,63 @@ def main(argv: Optional[List[str]] = None):
         else:
             print(text)
 
+    elif command == "eval":
+        from tokensafe.eval_harness import (
+            load_tasks,
+            render_markdown,
+            run_matrix,
+            write_artifacts,
+        )
+
+        def _flag(name: str, default: str = "") -> str:
+            for i, arg in enumerate(args):
+                if arg == name and i + 1 < len(args):
+                    return args[i + 1]
+                if arg.startswith(name + "="):
+                    return arg.split("=", 1)[1]
+            return default
+
+        tasks_path = _flag("--tasks")
+        if not tasks_path or not os.path.exists(tasks_path):
+            print(
+                "\n  tokensafe eval --tasks FILE [--repo DIR] [--arms plain,tokensafe,tokensafe+exp]"
+                "\n              [--runs N] [--max-steps N] [--budget USD] [--model M] [--json] [--dry-run]"
+                "\n"
+                "\n  FILE is JSON: {\"tasks\": [{\"id\", \"prompt\", \"oracle\": [{\"name\", \"regex\"}]}]}."
+                "\n  The agent writes one fact per line to ANSWER.md; the oracle checks those lines."
+                "\n  The report carries turns, replayed tokens, bytes returned, schema share and"
+                "\n  verify time, then says which of the plan's gates the run clears.\n"
+            )
+            sys.exit(1)
+        try:
+            tasks = load_tasks(tasks_path)
+        except (ValueError, json.JSONDecodeError) as exc:
+            print(f"\n  eval: {exc}\n")
+            sys.exit(1)
+        repo = os.path.abspath(_flag("--repo") or os.getcwd())
+        arms = [part.strip() for part in (_flag("--arms") or "plain,tokensafe").split(",") if part.strip()]
+        runs = max(1, int(_flag("--runs", "1") or 1))
+        max_steps = max(1, int(_flag("--max-steps", "12") or 12))
+        budget = float(_flag("--budget", "0.5") or 0.5)
+        model = _flag("--model") or os.environ.get("TOKENSAFE_EVAL_MODEL", "deepseek-chat")
+        if "--dry-run" in args:
+            print(json.dumps({"tasks": [task["id"] for task in tasks], "arms": arms,
+                              "repo": repo, "runs": runs, "max_steps": max_steps,
+                              "model": model}, indent=2))
+            return
+        from tokensafe.bench.driver import DeepSeekClient
+
+        report = run_matrix(
+            tasks, arms, repo, DeepSeekClient(model=model), runs=runs,
+            max_steps=max_steps, budget_usd=budget,
+        )
+        paths = write_artifacts(report)
+        if "--json" in args:
+            print(json.dumps(report, indent=2, ensure_ascii=False))
+        else:
+            print(render_markdown(report))
+            print(f"\n  artifacts: {paths['json']}\n             {paths['markdown']}")
+
     elif command in ("bench-oumv", "bench_oumv"):
         # Measured, agent-driven benchmark (DeepSeek by default): real oracle,
         # provider-side token accounting, hard budget cap.
@@ -2405,11 +2547,37 @@ def main(argv: Optional[List[str]] = None):
 
     elif command in ("web", "fetch", "url"):
         if len(args) < 2:
-            print("Usage: tokensafe web <url>")
+            print("Usage: tokensafe web <url> [--section TITLE | --lines A-B | --query TERMS]")
             sys.exit(1)
         url = args[1].strip()
+        section = query = lines = None
+        ri = 2
+        while ri < len(args):
+            rarg = args[ri]
+            rnext = args[ri + 1] if ri + 1 < len(args) else None
+            if rarg == "--section" and rnext is not None:
+                section = rnext
+                ri += 2
+                continue
+            if rarg == "--query" and rnext is not None:
+                query = rnext
+                ri += 2
+                continue
+            if rarg == "--lines" and rnext is not None:
+                lines = rnext
+                ri += 2
+                continue
+            if rarg.startswith("--query="):
+                query = rarg.split("=", 1)[1]
+            elif rarg.startswith("--section="):
+                section = rarg.split("=", 1)[1]
+            elif rarg.startswith("--lines="):
+                lines = rarg.split("=", 1)[1]
+            ri += 1
         from tokensafe.web_reader import WebReader
-        md, ok, err = WebReader.fetch_url(url)
+        md, ok, err = WebReader.read_view(
+            url, section=section, lines=lines, query=query, budget_bytes=8_800
+        )
         if not ok:
             print(f"\033[31mError: {err}\033[0m")
             sys.exit(1)
@@ -2894,6 +3062,7 @@ def main(argv: Optional[List[str]] = None):
             print("\nSet environment variable or add to data/config.json to activate.\n")
 
     elif command in ("markdown", "md", "export"):
+        from tokensafe.dashboard import Dashboard
         print(Dashboard(MetricsTracker()).render_markdown())
 
     elif command == "test":
@@ -2901,6 +3070,8 @@ def main(argv: Optional[List[str]] = None):
             print("Usage: tokensafe test \"<prompt text>\"")
             sys.exit(1)
         raw_prompt = " ".join(args[1:])
+        from tokensafe.compactor import PromptCompactor
+        from tokensafe.dashboard import render_bar
         res = PromptCompactor.compact(raw_prompt)
 
         print("\n\033[1m\033[36m⚡ TOKEN COMPRESSION TEST ⚡\033[0m\n")
@@ -2916,24 +3087,25 @@ def main(argv: Optional[List[str]] = None):
         print(f"\033[1mTokens Saved:\033[0m     \033[32m\033[1m+{res['saved_tokens']} tokens\033[0m ({render_bar(res['reduction_pct'])})\n")
 
     elif command == "wrap":
-        words = list(args[1:])
+        limit, words = _pop_timeout_flag(list(args[1:]))
         profile = ""
         if len(words) >= 2 and words[0] == "--profile":
             profile = words[1]
             words = words[2:]
         if not words:
-            print("Usage: tokensafe wrap [--profile blender] <command>")
+            print("Usage: tokensafe wrap [--profile blender] [--timeout SEC] <command>")
             sys.exit(1)
-        sys.exit(_run_wrapped_command(" ".join(words), profile=profile))
+        sys.exit(_run_wrapped_command(" ".join(words), profile=profile, timeout=limit))
 
     elif command in ("tests", "testsuite", "unittest"):
         want_json = "--json" in args
+        limit, plain_args = _pop_timeout_flag([a for a in args[1:] if a != "--json"])
         tests_dir = os.path.join(PROJECT_ROOT, "tests")
         if not os.path.isdir(tests_dir):
             # Installed package: `tests` is documented as `tokensafe tests [cmd]`,
             # so run the project's own suite instead of refusing (the engine
             # checkout path below still runs THIS repo's unittest suite).
-            raw_args = [a for a in args[1:] if a != "--json"]
+            raw_args = list(plain_args)
             explicit = " ".join(raw_args).strip() if raw_args and not raw_args[0].startswith("-") else ""
             if not explicit:
                 from tokensafe.batch_editor import detect_verify_command
@@ -2948,7 +3120,11 @@ def main(argv: Optional[List[str]] = None):
                 explicit = shlex.join(detected)
                 if not want_json:
                     print(f"⚡ Detected project test command: {explicit}")
-            sys.exit(_run_wrapped_command(explicit, emit_json=True) if want_json else _run_wrapped_command(explicit))
+            sys.exit(
+                _run_wrapped_command(explicit, emit_json=True, timeout=limit)
+                if want_json
+                else _run_wrapped_command(explicit, timeout=limit)
+            )
         verbose = "--verbose" in args or "-v" in args
         full_tb = "--traceback" in args or "-tb" in args
         launcher = next((a for a in args[1:] if not a.startswith("-")), "unittest")
@@ -2982,7 +3158,11 @@ def main(argv: Optional[List[str]] = None):
             print(f"\n⚡ Running the unit test suite ({launcher})...")
         started = time.monotonic()
         try:
-            proc = subprocess.run(cmd, cwd=PROJECT_ROOT, capture_output=True, text=True)
+            from tokensafe.proc_run import run_cancellable
+
+            proc = run_cancellable(
+                cmd, cwd=PROJECT_ROOT, timeout=limit, pipe_grace=_wrap_pipe_grace()
+            )
         except FileNotFoundError:
             msg = f"Launcher '{launcher}' is not available — install it (e.g. pip install pytest) and retry."
             if want_json:
@@ -2992,16 +3172,23 @@ def main(argv: Optional[List[str]] = None):
             sys.exit(1)
         elapsed = time.monotonic() - started
         raw = (proc.stdout or "") + (proc.stderr or "")
-        ran_n, dur_s, verdict_line = _parse_test_verdict(raw, proc.returncode, elapsed)
+        rc = proc.returncode
+        if rc is None:
+            rc = 124 if proc.status == "timeout" else 130
+        ran_n, dur_s, verdict_line = _parse_test_verdict(raw, rc, elapsed)
+        note = _wrap_note(proc, limit)
         if want_json:
             payload: Dict[str, Any] = {
-                "ok": proc.returncode == 0,
+                "ok": rc == 0,
                 "ran": ran_n,
                 "duration_seconds": round(dur_s, 3),
-                "rc": proc.returncode,
+                "rc": rc,
                 "verdict": verdict_line,
+                "status": proc.status,
+                "orphaned": bool(proc.orphaned),
+                "note": note,
             }
-            if proc.returncode != 0:
+            if rc != 0:
                 payload["output"] = raw[-4000:]
             print(json.dumps(payload))
         elif verbose or (launcher == "unittest" and use_parallel):
@@ -3016,7 +3203,9 @@ def main(argv: Optional[List[str]] = None):
         else:
             print(summarize_unittest_output(raw, full_traceback=full_tb))
             print(verdict_line)
-        sys.exit(proc.returncode)
+        if note:
+            print(note)
+        sys.exit(rc)
 
     elif command == "redact":
         from tokensafe.secret_redactor import SecretRedactor

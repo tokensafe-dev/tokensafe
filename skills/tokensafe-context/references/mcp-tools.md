@@ -15,6 +15,12 @@ Exposed via Model Context Protocol (stdio JSON-RPC 2.0) as **12 tools** (legacy 
 | `tokensafe:run_helper` | `action="sanitize"`\|`"guard"`\|`"diff"`\|`"deps"`\|`"web"`\|`"expand"`\|`"image"`\|`"compress"`\|`"dict"`\|`"bundle-probe"`\|`"compute"`\|`"review"`. | Unified utility surface |
 | `tokensafe:review_gatekeeper` | Risk Router (Tier 0/1/2) + pre-PR gate: guard, secrets, syntax, tests, CI; `base`, `head`, `staged`, `test_cmd`, `format`. | One-screen merge verdict |
 
+`scoped_search(include="skeleton", skeleton_top=3)` appends the skeletons of the top hit files
+and records them as delivered, so the follow-up `smart_read_file` answers with a pointer instead
+of the body. Both web surfaces (`read_web_page` and `run_helper(action="web")`) accept
+`section`, `lines`, `query`, and `urls` (up to 8 pages in parallel); over the response budget
+a page comes back as a heading map with line ranges rather than a blind cut.
+
 ---
 
 ## Agent Workflows

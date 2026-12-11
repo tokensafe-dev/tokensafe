@@ -25,7 +25,7 @@ class TestsDelegationTest(unittest.TestCase):
         self.calls = []
         self.runner = patch.object(
             cli, "_run_wrapped_command",
-            side_effect=lambda cmd: self.calls.append(cmd) or 0,
+            side_effect=lambda cmd, **kwargs: self.calls.append(cmd) or 0,
         )
         self.runner.start()
         self.addCleanup(self.runner.stop)
@@ -65,10 +65,17 @@ class TestsDelegationTest(unittest.TestCase):
 
     def test_engine_checkout_path_is_unchanged(self):
         os.makedirs(os.path.join(self.pkg_root, "tests"), exist_ok=True)
-        with patch("tokensafe.cli.subprocess.run") as run:
-            run.return_value.returncode = 0
-            run.return_value.stdout = "ok"
-            run.return_value.stderr = ""
+        from types import SimpleNamespace
+
+        fake = SimpleNamespace(
+            returncode=0,
+            stdout="ok",
+            stderr="",
+            status="exited",
+            orphaned=False,
+            pgid=None,
+        )
+        with patch("tokensafe.proc_run.run_cancellable", return_value=fake) as run:
             with patch("sys.stdout", io.StringIO()):
                 with self.assertRaises(SystemExit) as cm:
                     cli.main(["tests", "pytest"])

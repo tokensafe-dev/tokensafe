@@ -10,6 +10,7 @@ Fetches web pages (documentation, API references, articles) and strips clutter:
 
 import os
 import re
+import math
 import socket
 import ipaddress
 import urllib.request
@@ -269,6 +270,32 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         if not WebReader.is_safe_url(newurl):
             raise urllib.error.HTTPError(newurl, code, "TokenSafe: redirect to a non-public URL blocked", headers, fp)
         return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _parse_line_span(value):
+    """Accepts ``"10-40"``, ``"10:40"``, ``"10"`` and returns ``(start, end)``."""
+    if value is None:
+        return None
+    text = str(value).strip().replace(":", "-")
+    if not text:
+        return None
+    parts = [part for part in text.split("-") if part.strip().isdigit()]
+    if not parts:
+        return None
+    try:
+        start = int(parts[0])
+        end = int(parts[1]) if len(parts) > 1 else start + 120
+    except (TypeError, ValueError):
+        return None
+    return (max(1, start), max(start, end))
+
+
+def _fit_bytes(text: str, limit: int) -> str:
+    """UTF-8 boundary-safe cut so a byte budget never splits a character."""
+    raw = text.encode("utf-8", errors="replace")
+    if len(raw) <= limit:
+        return text
+    return raw[: max(0, limit - 40)].decode("utf-8", errors="ignore")
 
 
 class WebReader:
@@ -665,6 +692,219 @@ class WebReader:
         except Exception as e:
             cls.last_tier = "error"
             return "", False, f"Fetch error: {e}"
+
+    _MAP_MAX_BYTES = 8_800
+    _MAP_SKIP_PREFIXES = ("[TokenSafe Web Extract", "[TokenSafe folded:")
+
+    @classmethod
+    def _web_sections(cls, markdown: str):
+        """Heading/section map of a page body, without TokenSafe's own markers."""
+        from tokensafe.ingress_staging import split_sections
+
+        sections = []
+        for section in split_sections(markdown):
+            title = (section.title or "").strip()
+            body = (section.text or "").lstrip()
+            if title.startswith(cls._MAP_SKIP_PREFIXES) or body.startswith("[TokenSafe folded:"):
+                continue
+            sections.append(section)
+        return sections
+
+    @classmethod
+    def render_map(cls, markdown: str, url: str, budget_bytes: int = _MAP_MAX_BYTES) -> str:
+        """Structural map: one line per heading with its line range, plus a jump hint."""
+        sections = cls._web_sections(markdown)
+        total_lines = markdown.count("\n") + 1
+        size = len(markdown.encode("utf-8", errors="replace"))
+        header = f"[TokenSafe web map: {url} · {total_lines} lines · {size} B]\n"
+        entries = []
+        for section in sections:
+            if not (section.title or "").strip():
+                continue
+            label = section.title or " ".join(section.text.split())[:60]
+            entries.append(f"L{section.start_line}-{section.end_line} {label}".rstrip())
+        if not entries:
+            # A page without headings has no map to give: hand back the head of
+            # the body plus the way to narrow it, so the caller is not forced
+            # into a blind full fetch.
+            flat_header = f"[TokenSafe web: {url} · {total_lines} lines · {size} B · no headings]"
+            flat_hint = '[jump: same call with lines=A-B or query="<terms>"]'
+            room = max(0, budget_bytes - len(flat_header.encode()) - len(flat_hint.encode()) - 60)
+            rows = markdown.splitlines()
+            kept_rows, used_rows = [], 0
+            for row in rows:
+                cost = len(row.encode("utf-8", errors="replace")) + 1
+                if used_rows + cost > room:
+                    break
+                kept_rows.append(row)
+                used_rows += cost
+            tail = f"… +{len(rows) - len(kept_rows)} more lines" if len(kept_rows) < len(rows) else ""
+            parts = [flat_header, flat_hint, "\n".join(kept_rows)]
+            if tail:
+                parts.append(tail)
+            return _fit_bytes("\n".join(parts), budget_bytes)
+        first = sections[0].title if sections and sections[0].title else ""
+        if first:
+            hint = (
+                f'[jump: same call with section="{first[:40]}" '
+                'or lines=A-B or query="<terms>"]'
+            )
+        else:
+            hint = '[jump: same call with lines=A-B or query="<terms>"]'
+        body_limit = max(0, budget_bytes - len(header.encode()) - len(hint.encode()) - 60)
+        kept, used = [], 0
+        for entry in entries:
+            cost = len(entry.encode("utf-8", errors="replace")) + 1
+            if used + cost > body_limit:
+                break
+            kept.append(entry)
+            used += cost
+        omitted = len(entries) - len(kept)
+        # The jump hint comes before the body: a truncation may eat entries,
+        # never the one line that tells the caller how to narrow the read.
+        rows = [header.rstrip("\n"), hint]
+        rows.extend(kept)
+        if omitted > 0:
+            rows.append(f"… +{omitted} more sections (narrow with query= or lines=)")
+        if not kept:
+            rows.append("[no headings survived the budget: request lines=A-B]")
+        return _fit_bytes("\n".join(rows), budget_bytes)
+
+    @classmethod
+    def find_section(cls, markdown: str, wanted):
+        """Finds a section by index, exact title, title substring, then body substring."""
+        sections = cls._web_sections(markdown)
+        text = str(wanted or "").strip()
+        if not sections or not text:
+            return None
+        if text.isdigit():
+            index = int(text)
+            for section in sections:
+                if section.index == index:
+                    return section
+            return None
+        lowered = text.lower()
+        for section in sections:
+            if (section.title or "").strip().lower() == lowered:
+                return section
+        for section in sections:
+            if lowered in (section.title or "").lower():
+                return section
+        for section in sections:
+            if lowered in section.text.lower():
+                return section
+        return None
+
+    @classmethod
+    def rank_sections(cls, markdown: str, query: str, limit: int = 3):
+        """BM25-lite ranking over the page's own sections (no index, no extra state)."""
+        from tokensafe.transcript_recall import tokenize
+
+        terms = tokenize(query or "")
+        sections = cls._web_sections(markdown)
+        if not terms or not sections:
+            return []
+        docs = [tokenize((section.title or "") + "\n" + section.text) for section in sections]
+        total = len(docs)
+        average = sum(len(doc) for doc in docs) / max(1, total)
+        document_freq = {term: sum(1 for doc in docs if term in doc) for term in terms}
+        scored = []
+        for section, doc in zip(sections, docs):
+            norm = 1.2 * (0.25 + 0.75 * (len(doc) / average if average else 1.0))
+            score = 0.0
+            for term in terms:
+                freq = doc.count(term)
+                if not freq:
+                    continue
+                df = document_freq.get(term, 0)
+                idf = math.log(1.0 + (total - df + 0.5) / (df + 0.5))
+                score += idf * (freq * 2.2) / (freq + norm)
+            if score > 0:
+                scored.append((score, section))
+        scored.sort(key=lambda item: (-item[0], item[1].start_line))
+        return [section for _, section in scored[: max(1, limit)]]
+
+    @classmethod
+    def read_view(
+        cls,
+        url: str,
+        *,
+        force_refresh: bool = False,
+        section: Optional[str] = None,
+        lines: Optional[str] = None,
+        query: Optional[str] = None,
+        budget_bytes: int = _MAP_MAX_BYTES,
+        timeout: float = 8.0,
+    ):
+        """Returns ``(text, ok, err)`` for the body, a section, a line range or a query.
+
+        Above the byte budget the answer is a structural map instead of a blind
+        head+tail cut: the caller re-calls with ``section``, ``lines`` or ``query``
+        and pays for the one section it needs. ``cls.last_view`` records which of
+        them answered ("body", "map", "section", "lines", "query").
+        """
+        content, ok, err = cls.fetch_url(url, timeout=timeout, force_refresh=force_refresh)
+        if not ok:
+            cls.last_view = "error"
+            return content, False, err
+
+        if section:
+            found = cls.find_section(content, section)
+            cls.last_view = "section"
+            if found is None:
+                return (
+                    f"[TokenSafe: no section matching {section!r}]\n\n"
+                    + cls.render_map(content, url, budget_bytes),
+                    True,
+                    None,
+                )
+            head = f"[TokenSafe web: {found.title or 'section'} L{found.start_line}-{found.end_line}]\n\n"
+            return _fit_bytes(head + found.text, budget_bytes), True, None
+
+        span = _parse_line_span(lines)
+        if span is not None:
+            cls.last_view = "lines"
+            rows = content.splitlines()
+            total = len(rows)
+            start = max(1, span[0])
+            end = min(total, span[1])
+            if start > total:
+                return f"[TokenSafe: line {start} is past the end ({total} lines)]", True, None
+            header = f"[TokenSafe web: {url} L{start}-{end} of {total}]\n\n"
+            text = header + "\n".join(rows[start - 1 : end])
+            if span[1] > total:
+                text += f"\n\n[TokenSafe: requested through L{span[1]}; the page ends at L{total}]"
+            return _fit_bytes(text, budget_bytes), True, None
+
+        if query:
+            picks = cls.rank_sections(content, query, limit=3)
+            cls.last_view = "query"
+            if not picks:
+                return (
+                    f"[TokenSafe: no section matches {query!r}]\n\n"
+                    + cls.render_map(content, url, budget_bytes),
+                    True,
+                    None,
+                )
+            parts = [f"[TokenSafe web: top {len(picks)} section(s) for {query!r}]"]
+            remaining = budget_bytes - len(parts[0].encode("utf-8"))
+            for picked in picks:
+                block = (
+                    f"\n\n## {picked.title or 'section'} (L{picked.start_line}-{picked.end_line})\n"
+                    f"{picked.text}"
+                )
+                cost = len(block.encode("utf-8", errors="replace"))
+                if cost > remaining:
+                    break
+                parts.append(block)
+                remaining -= cost
+            return _fit_bytes("".join(parts), budget_bytes), True, None
+
+        if len(content.encode("utf-8", errors="replace")) <= budget_bytes:
+            cls.last_view = "body"
+            return content, True, None
+        cls.last_view = "map"
+        return cls.render_map(content, url, budget_bytes), True, None
 
     @classmethod
     def fetch_raw(

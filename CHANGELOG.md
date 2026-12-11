@@ -2,6 +2,71 @@
 
 ## Unreleased
 
+### Added — `tokensafe eval`: turns, bytes, schema tax, verify time (5.14.0)
+
+- `tokensafe eval --tasks FILE --repo DIR --arms plain,tokensafe,tokensafe+exp`
+  runs each task through the `bench-oumv` agent loop and reports what a decision
+  needs: model round-trips, replayed prompt tokens (the share of the bill caused
+  by extra turns), bytes per tool call, declared-schema share of input, and
+  tool/verify milliseconds. Tasks are JSON (`prompt` plus oracle regexes checked
+  against an `ANSWER.md` the agent writes — an answer given in chat still counts,
+  so an arm is judged on its tools, not on the model calling `write_answer`).
+  `docs/eval-tasks.example.json` is a working three-task example. Artifacts land
+  in `<data>/eval/`, never in the tree. The report ends with the plan's gates:
+  verify share > 20 % means build the resident `testd`, replay share > 50 % means
+  build the DAG pipeline, schema share > 15 % means consolidate tools, median
+  bytes per tool call > 8 800 means compress output instead of adding tools.
+
+### Fixed — generic folding keeps every error (5.14.0)
+
+- `fold_lines` capped the kept error lines at half the budget, so a log with 200
+  errors dropped 180 of them: the agent fixed one and found the next only on the
+  following turn. Errors now claim the budget first and are capped only at 400,
+  with the overflow stated (`... [N more error lines, see expand_ref] ...`).
+- `fold_runs` collapses runs before the budget is applied: consecutive
+  build/compile progress lines (> 4), passing-test lines (> 5) and exact
+  duplicates (> 2) become one counted line. Error and warning lines are never
+  folded, and short runs stay verbatim.
+
+### Added — one-call web reads and search skeletons (5.13.0)
+
+- **`read_web_page` answers with a structural map instead of a blind cut.** A page
+  over the response budget returns `L120-L168 Title` lines for every heading plus a
+  jump hint; `section=`, `lines="120-168"` and `query=` read the one part you need
+  from the same cache entry (BM25 over the page's own sections). Measured on
+  `doc.rust-lang.org/std/string/struct.String.html`: 210,361 B → 8,713 B map,
+  `--query`/`--lines` warm in ~20 ms. `tokensafe web` takes the same three flags;
+  `run_helper(action="web", urls=[...])` fetches up to 8 URLs in parallel and
+  splits the budget between them.
+- **`scoped_search(include="skeleton")` appends the skeleton of the top hit files**
+  (3 by default, `skeleton_top` 1-5) and records exactly that text as delivered, so
+  the follow-up `smart_read_file` answers with a pointer instead of the body: one
+  call instead of search-then-read. Hits stay byte-identical; skeletons are dropped
+  first when the response budget is tight.
+
+### Fixed — a background child can no longer hang `wrap`/`tests` (5.13.0)
+
+- `_run_wrapped_command` used `subprocess.run(capture_output=True)` with no timeout,
+  so a test that left a server holding stdout blocked until the agent host timed the
+  tool call out (25-60 s). The command now runs in its own process group with its
+  output captured in files, not pipes: the call returns as soon as the command
+  exits, keeps every byte already written, and says so — `[TokenSafe: the command
+  exited, but a background child it started is still running ...]`. `--timeout SEC`
+  (or `TOKENSAFE_WRAP_TIMEOUT`) adds a hard limit that kills the group and returns
+  124. The engine-checkout `tests` path uses the same runner instead of its own
+  un-timed `subprocess.run`.
+
+### Changed — cold start (5.13.0)
+
+- **Importing `tokensafe` no longer imports the version checker** (urllib, ssl,
+  flock): `__version__` resolves on demand (PEP 562). `tokensafe --version` drops
+  from 120-150 ms to 80-90 ms on the development machine.
+- **SessionStart warms the graph and the FTS index in a detached child.** The FTS
+  index used to be built by the first `scoped_search` (2.7 s on a 1.9k-file repo);
+  it is now built after the hook returns, and that first search answers in ~0.1 s.
+  Opt out with `TOKENSAFE_STARTUP_WARM=0`; a root is warmed at most once per 15
+  minutes.
+
 ### Security — dependency floors close five cryptography and five Pillow advisories (5.12.1)
 
 - `cryptography>=49.0.0` and `Pillow>=13.0.0` replace the previous `>=42.0`
