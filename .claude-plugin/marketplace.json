@@ -9,7 +9,7 @@
       "name": "tokensafe",
       "source": "./",
       "description": "Enforced context optimization for Claude Code: blocking guards, PostToolUse output compaction, symbol/AST slicing, post-compaction recovery, and measured savings.",
-      "version": "5.12.1"
+      "version": "5.14.0"
     }
   ]
 }
