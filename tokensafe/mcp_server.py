@@ -2897,11 +2897,18 @@ def _symbol_scope(graph: Any, rel_path: str, symbol: str, code: str) -> Dict[str
     decls: List[Tuple[str, int, int]] = []          # every declaration in this file
     matched_here = False
     elsewhere: Optional[Tuple[str, int, int, str]] = None
+    # The graph keys methods as `path::Class::method` while callers write
+    # `Class.method`; comparing the raw halves made every method read fall
+    # through to the text probe, which answered with the body of whichever
+    # function merely mentioned the name. Normalise both sides once.
+    wanted = _symbol_norm(symbol)
+    bare = wanted.rsplit(".", 1)[-1]
     for key, sym in getattr(graph, "symbols", {}).items():
-        qualified = key.split("::", 1)[-1]
-        matches = sym.name == symbol or qualified == symbol or qualified.endswith("." + symbol)
+        qualified = _symbol_norm(key.split("::", 1)[-1])
+        matches = (sym.name == bare or qualified == wanted
+                   or qualified.endswith("." + bare))
         if sym.file_path == rel_path:
-            decls.append((sym.name, sym.line_start, sym.line_end))
+            decls.append((qualified or sym.name, sym.line_start, sym.line_end))
             matched_here = matched_here or matches
         elif matches and elsewhere is None:
             elsewhere = (sym.file_path, sym.line_start, sym.line_end, sym.name)
@@ -5160,6 +5167,11 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                         dep_label = "Full body + 1-hop dependencies"
                     else:
                         dep_label = "Full body + 1-hop signature deps"
+                    # Never claim a body the renderer did not keep: the audit
+                    # measured "Full body" on answers that had none.
+                    _missing = _declaration_missing_note(path, symbol, graph_skel)
+                    if _missing:
+                        dep_label = _missing
                     header = f"// [TokenSafe Graph-Guided Skeleton for '{symbol}' | {dep_label}]\n"
                     _team_skeleton_prewarm(path, symbol, graph_skel, saved, dep_mode=eff_dep_mode)
                     prefetch_block = ""
@@ -7801,13 +7813,198 @@ def _drop_slice_prelude(text: str) -> str:
     return "\n".join(kept)
 
 
+def _symbol_norm(value: Any) -> str:
+    """`Class::method` and `Class.method` are the same target."""
+    return str(value or "").strip().replace("::", ".")
+
+
+def _symbol_declaration(graph: Any, rel_path: str, symbol: str) -> Optional[Any]:
+    """The declaration `symbol` names in this file, dotted names included.
+
+    The graph stores methods as `path::Class::method` with `name="method"`, so a
+    caller's `Class.method` never matched `sym.name` and the read fell through to
+    the text probe — which answered with the body of whichever function merely
+    mentioned the name first.
+    """
+    wanted = _symbol_norm(symbol)
+    bare = wanted.rsplit(".", 1)[-1]
+    exact: List[Any] = []
+    by_name: List[Any] = []
+    for key, sym in getattr(graph, "symbols", {}).items():
+        if getattr(sym, "file_path", None) != rel_path:
+            continue
+        qualified = _symbol_norm(key.split("::", 1)[-1])
+        if qualified == wanted:
+            exact.append(sym)
+        elif getattr(sym, "name", "") == bare or qualified.endswith("." + bare):
+            by_name.append(sym)
+    pool = exact or by_name
+    if not pool:
+        return None
+    # A class and its method can share a bare name: the longest span is the
+    # declaration the caller asked for (a class holds its methods).
+    return max(pool, key=lambda sym: sym.line_end - sym.line_start)
+
+
+_DECL_LINE_RE = (
+    re.compile(r"^\s*(?:async\s+)?def\s+{name}\s*\("),
+    re.compile(r"^\s*class\s+{name}\s*[\(:]"),
+    re.compile(r"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s+{name}\s*\("),
+    re.compile(r"^\s*func\s+(?:\([^)]*\)\s*)?{name}\s*\("),
+    re.compile(r"^\s*(?:export\s+)?(?:const|let|var)\s+{name}\s*[:=]"),
+)
+
+
+def _declaration_matchers(name: str) -> List["re.Pattern[str]"]:
+    return [re.compile(pattern.pattern.replace("{name}", re.escape(name)), pattern.flags)
+            for pattern in _DECL_LINE_RE]
+
+
+def _enclosed_by_owner(lines: List[str], idx: int, indent: int,
+                       owner_lines: List[Tuple[int, int]]) -> bool:
+    """True when the line at `idx` sits inside the class `owner_lines` names.
+
+    Take the nearest preceding class of the same name whose indent is smaller
+    than the member's; if another class at the same or a smaller indent opens
+    after it, the member belongs to that one instead.
+    """
+    candidates = [(pos, ind) for pos, ind in owner_lines if pos < idx and ind < indent]
+    if not candidates:
+        return False
+    owner_idx = candidates[-1][0]
+    for probe in range(owner_idx + 1, idx):
+        line = lines[probe]
+        if not line.strip():
+            continue
+        probe_indent = len(line) - len(line.lstrip())
+        if probe_indent < indent and re.match(r"\s*(class|def)\s+\w+", line):
+            return False
+    return True
+
+
+def _rendered_block_end(lines: List[str], start: int, start_indent: int) -> int:
+    """Index (exclusive) of the last line belonging to the declaration at `start`.
+
+    A declaration ends before the next top-level statement. Indentation alone is
+    not enough: a body line (`    step_4()`) has the same indent as a nested
+    `def` inside it, and a literal that never closes a brace would run the block
+    to EOF.
+    """
+    for idx in range(start + 1, min(len(lines), start + 800)):
+        line = lines[idx]
+        if not line.strip():
+            continue
+        indent = len(line) - len(line.lstrip())
+        if indent < start_indent or (indent == start_indent and _TOP_LEVEL_RE.match(line)):
+            return idx
+    return min(len(lines), start + 800)
+
+
+_TOP_LEVEL_RE = re.compile(
+    r"\s*(?:(?:async\s+)?def\s|class\s|@|#|(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s|"
+    r"func\s|(?:export\s+)?(?:const|let|var|type|interface|struct|enum)\s|"
+    r"(?:pub\s+)?(?:fn|impl|struct|enum|mod)\s|[A-Z_][A-Z0-9_]*\s*=|import\s|from\s|\}|\)|\])"
+)
+
+
+def _find_rendered_declaration(text: str, name: str,
+                               owner: Optional[str] = None) -> Optional[Tuple[int, int]]:
+    """Character span of `name`'s declaration in already-rendered text.
+
+    Rendered text is `ast.unparse` output or a brace skeleton, so the source
+    file's own lines are not reliably present: quotes are normalised, comments
+    vanish, signatures wrap. This matches the declaration by its shape instead,
+    which is what makes the fold keep the body it was asked for.
+    """
+    lines = text.split("\n")
+    matchers = _declaration_matchers(name)
+    offsets: List[int] = []
+    pos = 0
+    for line in lines:
+        offsets.append(pos)
+        pos += len(line) + 1
+    owner_line: Optional[int] = None
+    owner_re = re.compile(rf"^(\s*)class\s+{re.escape(owner)}\b") if owner else None
+    owner_lines: List[Tuple[int, int]] = []   # (line index, class indent)
+    if owner_re is not None:
+        for idx, line in enumerate(lines):
+            match = owner_re.match(line)
+            if match:
+                owner_lines.append((idx, len(match.group(1))))
+        owner_line = owner_lines[0][0] if owner_lines else None
+    best: Optional[Tuple[int, int]] = None
+    for idx, line in enumerate(lines):
+        if not any(matcher.match(line) for matcher in matchers):
+            continue
+        start_indent = len(line) - len(line.lstrip())
+        if owner and not _enclosed_by_owner(lines, idx, start_indent, owner_lines):
+            # A member only counts inside its own class. Without the class in
+            # the rendered text there is no anchor, and answering with the
+            # first `__init__` in the file is how a method read returned
+            # another class's body (2026-12-11 audit).
+            continue
+        end = _rendered_block_end(lines, idx, start_indent)
+        span = (offsets[idx], offsets[min(end, len(lines)) - 1] + len(lines[min(end, len(lines)) - 1]))
+        if best is None or (span[1] - span[0]) > (best[1] - best[0]):
+            best = span
+        if not owner:
+            return span
+    return best
+
+
+def _verbatim_symbol_block(path: str, symbol: str) -> Tuple[str, int, int]:
+    """The declaration's own source lines — the guarantee when a fold is needed.
+
+    Whatever a renderer did to the text, this is always the body the caller
+    asked for, so a fold can never answer with an unrelated head/tail.
+    """
+    try:
+        graph, rel_path = _graph_for_read(path)
+        target = _symbol_declaration(graph, rel_path, symbol)
+        if target is None:
+            return "", 0, 0
+        with open(path, "r", encoding="utf-8", errors="replace") as handle:
+            source = handle.read().splitlines()
+        first = max(1, int(getattr(target, "line_start", 1) or 1))
+        last = min(len(source), int(getattr(target, "line_end", first) or first))
+        if last < first:
+            return "", 0, 0
+        return "\n".join(source[first - 1:last]), first, last
+    except Exception:
+        return "", 0, 0
+
+
+def _declaration_missing_note(path: str, symbol: str, rendered: str) -> str:
+    """Label for a skeleton whose body the renderer did not keep, else "".
+
+    `Full body` was printed even when the declaration had been folded away, so
+    the caller had no way to tell an answer from a stub.
+    """
+    try:
+        graph, rel_path = _graph_for_read(path)
+        target = _symbol_declaration(graph, rel_path, symbol)
+        if target is None:
+            return "no such declaration in this file"
+        name = str(getattr(target, "name", "") or _symbol_norm(symbol).rsplit(".", 1)[-1])
+        owner = _symbol_norm(symbol).rsplit(".", 1)[0] if "." in _symbol_norm(symbol) else None
+        if _find_rendered_declaration(rendered, name, owner if owner != name else None):
+            return ""
+        first, last = int(getattr(target, "line_start", 0) or 0), int(getattr(target, "line_end", 0) or 0)
+        return (f"declaration folded by this renderer; read lines {first}-{last} "
+                f"with start_line/end_line for the body")
+    except Exception:
+        return ""
+
+
 def _focus_source_block(text: str, tool_args: Optional[Dict[str, Any]]) -> Optional[Tuple[int, int]]:
     """Character span of the requested symbol's body inside a rendered read result.
 
-    `smart_read_file(dep_mode="full")` renders the file in source order, so the
-    requested declaration can sit between a long prelude and the file tail. A
-    plain head/tail fold drops exactly the block the caller paid for; this finds
-    it by its source lines so the fold can keep it.
+    The rendered text is `ast.unparse` output (Python) or a brace skeleton, so
+    matching the source file's first/last line — what this used to do — failed
+    whenever a quote, comment or line wrap differed, and the head/tail fold then
+    dropped exactly the declaration the caller paid for. Resolution now goes
+    through the graph (dotted methods included) and locates the declaration by
+    its shape in the rendered text.
     """
     if not isinstance(tool_args, dict):
         return None
@@ -7816,35 +8013,17 @@ def _focus_source_block(text: str, tool_args: Optional[Dict[str, Any]]) -> Optio
     if not isinstance(path, str) or not isinstance(symbol, str) or not path or not symbol:
         return None
     try:
-        from tokensafe.graph_engine import GraphEngine
         graph, rel_path = _graph_for_read(path)
-        candidates = [
-            sym for sym in graph.symbols.values()
-            if getattr(sym, "file_path", None) == rel_path
-            and getattr(sym, "name", "") == symbol
-        ]
-        if not candidates:
+        target = _symbol_declaration(graph, rel_path, symbol)
+        if target is None:
             return None
-        target = max(candidates, key=lambda sym: sym.line_end - sym.line_start)
-        with open(path, "r", encoding="utf-8", errors="replace") as handle:
-            source = handle.read().splitlines()
-        block = source[max(0, target.line_start - 1): target.line_end]
-        first = next((line for line in block if line.strip()), None)
-        last = next((line for line in reversed(block) if line.strip()), None)
-        if not first or not last:
-            return None
-        start = text.find(first)
-        if start < 0:
-            start = text.find(first.strip())
-        if start < 0:
-            return None
-        end = text.find(last, start)
-        if end < 0:
-            return None
-        return start, end + len(last)
+        bare = str(getattr(target, "name", "") or _symbol_norm(symbol).rsplit(".", 1)[-1])
+        owner = _symbol_norm(symbol).rsplit(".", 1)[0] if "." in _symbol_norm(symbol) else None
+        if owner == bare:
+            owner = None
+        return _find_rendered_declaration(text, bare, owner)
     except Exception:
         return None
-
 
 _JSON_TOP_KEYS = (
     "target", "targetResolved", "targetKind", "symbol", "file", "exports",
@@ -8003,6 +8182,31 @@ def _fold_text_for_guard(
             _candidate = _note + footer
             if _wire_bytes(_candidate) <= limit_bytes:
                 return _candidate
+
+        else:
+            # The renderer's text could not be anchored (an unusual dialect, a
+            # stashed prelude, a symbol resolved through a text probe). Answer
+            # with the declaration's own source lines: a fold must never hand
+            # back a head/tail that omits the requested body, which is what the
+            # 2026-12-11 audit measured on 55 % of engine symbols.
+            _sym = str((tool_args or {}).get("symbol") or "").strip()
+            _path = str((tool_args or {}).get("path") or "").strip()
+            if _sym and _path:
+                verbatim, first_line, last_line = _verbatim_symbol_block(_path, _sym)
+                if verbatim:
+                    note = (f"\n... [skeleton folded; requested {_sym} (lines "
+                            f"{first_line}-{last_line}) returned verbatim — "
+                            f"the rest is in the stash below] ...\n")
+                    candidate = note.lstrip() + verbatim + footer
+                    if _wire_bytes(candidate) <= limit_bytes:
+                        return candidate
+                    # Still too large: keep the head of the declaration rather
+                    # than the head of the unrelated module prelude.
+                    room = budget - _wire_bytes(note) - _wire_bytes(footer)
+                    head = _fit_prefix(verbatim, max(1, room))
+                    candidate = note.lstrip() + head + footer
+                    if _wire_bytes(candidate) <= limit_bytes:
+                        return candidate
 
     # A raw line slice keeps its order: fill the budget from the top and cut
     # at the end. Head+tail once answered 51 ranged reads with a hole in the

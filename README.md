@@ -35,6 +35,10 @@
 
 ---
 
+> **Name note.** TokenSafe here means LLM tokens: the engine cuts what an AI coding agent reads. It is unrelated to [`ampactor-labs/tokensafe`](https://github.com/ampactor-labs/tokensafe), a Solana token-safety analyzer that shares the name.
+>
+> **Two guides for the errors people search most:** [Cursor rate limited by model provider](https://tokensafe.dev/blog/cursor-rate-limited-by-model-provider) and [how to check the context window in Antigravity](https://tokensafe.dev/blog/antigravity-context-window-optimization).
+
 ## What's New in 5.x
 
 TokenSafe 4.0 is a major architecture release designed for **Zero Mid-Day Lockouts, 3-Second Turn Latency, Exact Code Context (Zero Loss), and Developer Flow**:
