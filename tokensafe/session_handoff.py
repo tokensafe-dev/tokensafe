@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -177,13 +178,41 @@ def _snippet_around(text: str, start: int, end: int, limit: int) -> str:
 
 
 def _memory_worthy(text: str) -> bool:
-    """A stored decision must read like a sentence, not metadata or code."""
-    clean = " ".join(str(text or "").split()).strip("... ")
-    if len(clean.split()) < 5:
-        return False
-    if _is_metadata_noise(clean) or clean[:1] in "{<[":
-        return False
-    return True
+    """Delegates to the one noise predicate shared with project memory."""
+    from tokensafe.project_memory import is_noise_text
+
+    return not is_noise_text(text)
+
+
+def _extract_user_constraints(turns: Sequence[Any]) -> List[Dict[str, str]]:
+    """The human's constraints — the only place a real "why" can come from.
+
+    Assistant prose explains which shape was chosen; the user's rejection or
+    rule is why it was chosen at all. One per session, stored verbatim.
+    """
+    from tokensafe.transcript_recall import _CONSTRAINT_RE
+
+    found: List[Dict[str, str]] = []
+    for turn in turns:
+        if not getattr(turn, "is_constraint", False):
+            continue
+        text = " ".join(_user_request_text(str(getattr(turn, "text", "") or "")).split()).strip()
+        if len(text.split()) < 5 or not _CONSTRAINT_RE.search(text):
+            continue
+        if not _memory_worthy(text):
+            continue
+        found.append({"text": _clip(text, 300), "id": str(getattr(turn, "key", "") or "")})
+    return found[-1:]
+
+
+def _user_request_text(text: str) -> str:
+    """Antigravity wraps user input in <USER_REQUEST>; store the inner words only.
+
+    The surrounding <ADDITIONAL_METADATA> block carries harness text that can
+    match a constraint keyword without the human saying anything.
+    """
+    match = re.search(r"<USER_REQUEST>(.*?)</USER_REQUEST>", text, re.DOTALL | re.IGNORECASE)
+    return match.group(1) if match else text
 
 
 def _extract_highlights(turns: Sequence[Any]) -> Tuple[List[Dict[str, str]], List[Dict[str, str]], List[Dict[str, str]]]:
@@ -300,6 +329,7 @@ def extract_and_save(
     next_focus = _clip(orientation.get("next_focus") or "", 140)
     files_edited = _collect_edited_files(records, root)
     decisions, open_todos, resolved_errors = _extract_highlights(turns)
+    constraints = _extract_user_constraints(turns)
 
     if not any((goal, files_edited, decisions, open_todos, next_focus)):
         return None
@@ -329,23 +359,23 @@ def extract_and_save(
     data["handoffs"] = kept
     _save(store_path, data)
 
-    if decisions:
-        # Only sentence-like, non-metadata decisions reach project memory; the
-        # handoff itself still keeps the raw shortlist for the brief.
-        worthy = [item for item in decisions if _memory_worthy(item["text"])][:1]
-        if worthy:
-            try:
-                mem = ProjectMemory(root)
-                file_list = [str(item.get("path") or "") for item in files_edited[:5] if item.get("path")]
-                for dec in worthy:
-                    mem.remember(
-                        "decision",
-                        dec["text"],
-                        files=file_list,
-                        source="auto_stop",
-                    )
-            except Exception:
-                pass
+    try:
+        mem = ProjectMemory(root)
+        file_list = [str(item.get("path") or "") for item in files_edited[:5] if item.get("path")]
+        # A user constraint is a real "why": verbatim, one per session.
+        for item in constraints:
+            mem.remember(
+                "decision",
+                item["text"],
+                files=file_list,
+                source="auto_stop",
+                author="user",
+            )
+        # The agent's own reading is queued for confirmation, never auto-stored.
+        for item in [d for d in decisions if _memory_worthy(d["text"])][:1]:
+            mem.add_pending(item["text"], files=file_list, reason="assistant")
+    except Exception:
+        pass
 
     return handoff
 

@@ -2,6 +2,30 @@
 
 ## Unreleased
 
+### Fixed — memory: the "why" was never captured (5.14.0)
+
+- `session_context(action='remember')` had never been called: the rule only said
+  "`remember` for lasting decisions", which is not observable at call time. The rule
+  and the session directive now name the trigger — when the user rejects an approach
+  or states a constraint — and `tokensafe memory add|pending|confirm|drop` makes the
+  write deterministic.
+- Auto-extraction read only assistant prose, so the store held the model's
+  explanation instead of the user's reason: marketing copy, browser snapshots
+  (`[ref=e16]`), step metadata, and the agent's own sentences about the tool.
+  User turns with constraint patterns are now the memory source, verbatim and once
+  per session; assistant guesses go to a `pending` queue that the brief surfaces
+  one line at a time.
+- One noise predicate (`project_memory.is_noise_text`) replaces the two weaker
+  filters, and `visible_entries()` hides legacy rows from the brief, recall and the
+  restore card without deleting them. `tokensafe memory prune --noise` reports them
+  (dry-run) and `--yes` deletes.
+- Memory rows gain `author` (user outranks agent in recall) and an optional `why`;
+  referenced files are stored relative to the workspace so staleness and a future
+  machine-to-machine sync do not inherit another machine's absolute paths.
+- The brief now renders notes and preferences (previously a file holding only
+  preferences produced an empty line) and shows a pending candidate with the exact
+  confirm command.
+
 ### Added — `tokensafe eval`: turns, bytes, schema tax, verify time (5.14.0)
 
 - `tokensafe eval --tasks FILE --repo DIR --arms plain,tokensafe,tokensafe+exp`

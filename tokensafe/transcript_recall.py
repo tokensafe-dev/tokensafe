@@ -41,6 +41,20 @@ _STOPWORDS = {
 _ERROR_RE = re.compile(r"\b(traceback|assertionerror|exception|error|failed|failure|panic|fatal)\b", re.IGNORECASE)
 _DECISION_RE = re.compile(r"\b(decided|decision|chose|chosen|opted|instead of|approach|trade.?off|root cause)\b", re.IGNORECASE)
 _TODO_RE = re.compile(r"\b(todo|next step|pending|remaining|follow.?up|left to do|unresolved)\b", re.IGNORECASE)
+_CONSTRAINT_RE = re.compile(
+    r"(?:\bне (?:надо|будем|используем|делаем|нужно)\b|\bвместо\b|"
+    r"\bрешили\b|\bделаем так\b|\bотказались\b|\binstead of\b|"
+    r"\bdo not\b|\bdon'?t use\b|\bwe decided\b|\bwe chose\b|\blet'?s not\b|"
+    r"\bnever use\b|\brather than\b)",
+    re.IGNORECASE,
+)
+_TOOL_RESULT_TYPES = (
+    "tool_result",
+    "tool_response",
+    "function_response",
+    "tool-output",
+    "tool_output",
+)
 _NOISE_RE = re.compile(r"(system-reminder|task-notification|local-command-caveat|protocolVersion)", re.IGNORECASE)
 _META_NOISE_RE = re.compile(r"^\s*(created at:|completed at:|step_index|[\[{])", re.IGNORECASE)
 _USER_ROLES = ("user", "human", "user_input", "user_explicit", "user_request")
@@ -63,6 +77,8 @@ class Turn:
     is_error: bool = False
     is_decision: bool = False
     is_todo: bool = False
+    is_constraint: bool = False
+    has_tool_result: bool = False
     uuid: str = ""
 
     def searchable(self) -> str:
@@ -251,6 +267,35 @@ def iter_turns(path: str, agent: str = "", max_turns: int = MAX_TURNS) -> Iterat
     yield from turns_from_records(read_records(path), path, agent, max_turns)
 
 
+def _has_tool_result(rec: Dict[str, Any]) -> bool:
+    """True when the record carries tool output rather than a human message.
+
+    Claude-style transcripts mark tool results with ``role: "user"``, so without
+    this check a log excerpt would look like a user constraint.
+    """
+    if str(rec.get("type") or "").strip().lower() in _TOOL_RESULT_TYPES:
+        return True
+    for key in ("tool_result", "tool_response", "function_response"):
+        if rec.get(key):
+            return True
+    message = rec.get("message") if isinstance(rec.get("message"), dict) else {}
+    for holder in (message, rec):
+        content = holder.get("content")
+        for item in content if isinstance(content, list) else []:
+            if isinstance(item, dict):
+                kind = str(item.get("type") or item.get("kind") or "").strip().lower()
+                if kind in _TOOL_RESULT_TYPES:
+                    return True
+    parts = rec.get("parts")
+    if isinstance(parts, list):
+        for item in parts:
+            if isinstance(item, dict):
+                kind = str(item.get("type") or item.get("kind") or "").strip().lower()
+                if kind in _TOOL_RESULT_TYPES:
+                    return True
+    return False
+
+
 def turns_from_records(
     records: Sequence[Dict[str, Any]],
     path: str,
@@ -287,6 +332,14 @@ def turns_from_records(
         # read file bodies match the same words without saying anything.
         prose = bool(text) and not _META_NOISE_RE.match(text[:48])
         assistant = role == "assistant"
+        has_tool_result = _has_tool_result(rec)
+        is_constraint = bool(
+            role == "user"
+            and prose
+            and not has_tool_result
+            and len(text.split()) >= 5
+            and _CONSTRAINT_RE.search(text)
+        )
         turn = Turn(
             key=f"{session}:{produced}",
             session=session,
@@ -301,6 +354,8 @@ def turns_from_records(
             is_error=bool(_ERROR_RE.search(blob)),
             is_decision=bool(assistant and prose and _DECISION_RE.search(text)),
             is_todo=bool(assistant and prose and _TODO_RE.search(text)),
+            is_constraint=is_constraint,
+            has_tool_result=has_tool_result,
             uuid=uuid,
         )
         produced += 1

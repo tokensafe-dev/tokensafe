@@ -469,6 +469,26 @@ def _child_verdict(container: str, child: str, deadline: float) -> tuple:
     return (2 if ready else 4, f"- {name}: {parts} → {tail}")
 
 
+def _pending_line(root: str, max_chars: int = 150) -> str:
+    """One confirmable candidate; the id is enough to accept or drop it."""
+    try:
+        from tokensafe.project_memory import ProjectMemory
+
+        pending = ProjectMemory(root).pending()
+    except Exception:
+        return ""
+    if not pending:
+        return ""
+    item = pending[0]
+    entry_id = str(item.get("id") or "")
+    text = " ".join(str(item.get("text") or "").split())[:70]
+    more = f" (+{len(pending) - 1} more)" if len(pending) > 1 else ""
+    line = f"memory pending: {entry_id} \"{text}\"{more} — tokensafe memory confirm {entry_id}"
+    if len(line) > max_chars:
+        line = f"memory pending: {entry_id} — tokensafe memory confirm {entry_id}"
+    return line[:max_chars]
+
+
 def _memory_and_handoff_lines(primary: str, roots: Sequence[str]) -> List[str]:
     """Compact memory + latest handoff lines without creating files on disk."""
     lines: List[str] = []
@@ -483,6 +503,9 @@ def _memory_and_handoff_lines(primary: str, roots: Sequence[str]) -> List[str]:
             if mem_line:
                 prefix = "" if root == primary else f"[{os.path.basename(root)}] "
                 lines.append(f"- {prefix}{mem_line}")
+                pending_line = _pending_line(root)
+                if pending_line:
+                    lines.append(f"- {prefix}{pending_line}")
                 break
         except Exception:
             pass

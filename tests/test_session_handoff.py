@@ -89,7 +89,7 @@ class SessionHandoffTest(unittest.TestCase):
         with open(os.path.join(self.ws, "package.json"), "w", encoding="utf-8") as fh:
             fh.write('{"dependencies": {"react": "^18.0.0", "vite": "^5.0.0"}}')
 
-    def test_extract_and_save_persists_handoff_redacts_secrets_and_syncs_auto_decision(self):
+    def test_extract_and_save_persists_handoff_redacts_secrets_and_queues_auto_decision(self):
         tp = os.path.join(self.data, "session-one.jsonl")
         secret = "AKIA" + "1" * 16
         _write_jsonl(tp, _sample_records(self.ws, secret=secret))
@@ -107,8 +107,14 @@ class SessionHandoffTest(unittest.TestCase):
         self.assertNotIn(secret, raw)
 
         recalled = ProjectMemory(self.ws).recall("per-user lock")
-        self.assertEqual(len(recalled["decisions"]), 1)
-        self.assertEqual(recalled["decisions"][0]["source"], "auto_stop")
+        # The agent's own reading is a candidate; it becomes a decision only
+        # after the human confirms it.
+        self.assertEqual(recalled["decisions"], [])
+        self.assertEqual(len(recalled["pending"]), 1)
+        self.assertIn("per-user lock", recalled["pending"][0]["text"])
+        confirmed = ProjectMemory(self.ws).confirm(recalled["pending"][0]["id"])
+        self.assertEqual(confirmed["kind"], "decision")
+        self.assertEqual(ProjectMemory(self.ws).recall("per-user lock")["pending"], [])
 
         # Unchanged transcript short-circuits cleanly.
         again = extract_and_save("session-one", tp, agent="claude_code", cwd=self.ws)
@@ -406,7 +412,7 @@ class RealTranscriptHeuristicsTest(unittest.TestCase):
         self.assertEqual(reason, "files modified")
         self.assertIn("files modified", handoff_summary(self.ws, max_chars=350))
 
-    def test_metadata_and_user_turns_do_not_become_decisions_or_memory(self):
+    def test_metadata_is_ignored_the_user_reason_is_kept_and_agent_guesses_wait(self):
         _tp, handoff = self._handoff(_antigravity_records(self.ws))
         texts = [item["text"] for item in handoff["decisions"]]
         self.assertTrue(any("per-user lock" in text for text in texts))
@@ -416,10 +422,85 @@ class RealTranscriptHeuristicsTest(unittest.TestCase):
 
         mem = ProjectMemory(self.ws)
         self.assertFalse(any("Created At" in d["text"] for d in mem.load()["decisions"]))
-        recalled = mem.recall()
-        self.assertEqual(len(recalled["decisions"]), 1)
-        self.assertEqual(recalled["decisions"][0]["source"], "auto_stop")
+        decisions = mem.visible_entries("decisions")
+        self.assertEqual(len(decisions), 1)
+        self.assertEqual(decisions[0]["author"], "user")
+        self.assertIn("cross-session memory to the engine", decisions[0]["text"])
+        pending = mem.pending()
+        self.assertEqual(len(pending), 1)
+        self.assertIn("per-user lock", pending[0]["text"])
         self.assertNotIn("Created At", mem.summary(max_chars=260))
+
+    def test_russian_constraint_is_stored_verbatim_as_the_user_reason(self):
+        records = [
+            {
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "content": "Не используем bm25 для транскриптов, потому что он не находит русские синонимы.",
+            },
+            {
+                "step_index": 1,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "I will keep BM25 for handoffs instead of adding embeddings.",
+            },
+        ]
+        _tp, handoff = self._handoff(records)
+        self.assertIsNotNone(handoff)
+        decisions = ProjectMemory(self.ws).visible_entries("decisions")
+        self.assertEqual(len(decisions), 1)
+        self.assertEqual(decisions[0]["author"], "user")
+        self.assertIn("не находит русские синонимы", decisions[0]["text"])
+
+    def test_wrapped_user_request_is_stored_without_harness_metadata(self):
+        records = [
+            {
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "content": (
+                    "<USER_REQUEST>\nНе надо добавлять эмбеддинги, потому что корпус маленький.\n</USER_REQUEST>\n"
+                    "<ADDITIONAL_METADATA>\nDo not mention this.\n</ADDITIONAL_METADATA>"
+                ),
+            },
+        ]
+        _tp, handoff = self._handoff(records)
+        self.assertIsNotNone(handoff)
+        decisions = ProjectMemory(self.ws).visible_entries("decisions")
+        self.assertEqual(len(decisions), 1)
+        self.assertIn("корпус маленький", decisions[0]["text"])
+        self.assertNotIn("ADDITIONAL_METADATA", decisions[0]["text"])
+        self.assertNotIn("Do not mention", decisions[0]["text"])
+
+    def test_tool_result_disguised_as_a_user_turn_is_not_a_constraint(self):
+        records = [
+            {
+                "type": "user",
+                "message": {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "content": "Не используем retry, потому что вчера от него отказались.",
+                        }
+                    ],
+                },
+            },
+            {
+                "type": "assistant",
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "Noted: retries stay off instead of backoff."}],
+                },
+            },
+        ]
+        _tp, handoff = self._handoff(records)
+        self.assertIsNotNone(handoff)
+        self.assertEqual(ProjectMemory(self.ws).visible_entries("decisions"), [])
 
     def test_transcript_project_wins_over_hook_cwd(self):
         with open(os.path.join(self.other_ws, "svc.py"), "w", encoding="utf-8") as fh:

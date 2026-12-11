@@ -97,10 +97,14 @@ class CrossToolDedupTest(unittest.TestCase):
             "kind": "decision",
             "text": "The Go API is the contract",
             "files": ["pkg/config/config.go"],
+            "why": "the gateway already parses it",
+            "author": "user",
             "workspace_dir": self.ws,
         })
         stored = json.loads(raw["content"][0]["text"])
         self.assertTrue(stored.get("ok"), stored)
+        self.assertEqual(stored["entry"]["author"], "user")
+        self.assertEqual(stored["entry"]["why"], "the gateway already parses it")
 
         raw = mcp.handle_tool_call("session_context", {
             "action": "recall",
@@ -110,6 +114,7 @@ class CrossToolDedupTest(unittest.TestCase):
         recalled = json.loads(raw["content"][0]["text"])
         self.assertEqual(len(recalled["decisions"]), 1)
         self.assertIn("contract", recalled["decisions"][0]["text"])
+        self.assertEqual(recalled["decisions"][0]["author"], "user")
 
         raw = mcp.handle_tool_call("session_context", {
             "action": "forget",
