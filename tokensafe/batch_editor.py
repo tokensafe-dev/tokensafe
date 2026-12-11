@@ -2300,7 +2300,9 @@ def plan_delete_range(text: str, start: Any, end: Any):
     if s_val == 1 and e_val >= total:
         return None, ("refusing to delete every line of the file; use apply_edits with "
                       "overwrite/create, or a narrower range")
-    return [{"start_line": s_val, "end_line": e_val, "replacement": ""}], None
+    # Array of lines, not a string: the string form is rejected from 5.15, and a
+    # planner has no reason to emit the deprecated shape.
+    return [{"start_line": s_val, "end_line": e_val, "replacement": []}], None
 
 
 def plan_move_range(text: str, from_line: Any, to_line: Any, dest: Any):
@@ -2333,11 +2335,12 @@ def plan_move_range(text: str, from_line: Any, to_line: Any, dest: Any):
         # Insert before line dest by re-emitting that line after the block: the
         # engine rejects start_line > end_line, so an empty-span hunk is not an option.
         insert = {"start_line": d_val, "end_line": d_val,
-                  "replacement": "\n".join(block + [lines[d_val - 1]])}
+                  "replacement": block + [lines[d_val - 1]]}
     else:
         insert = {"start_line": total, "end_line": total,
-                  "replacement": "\n".join([lines[total - 1]] + block)}
-    return [{"start_line": f_val, "end_line": t_val, "replacement": ""}, insert], None
+                  "replacement": [lines[total - 1]] + block}
+    # Arrays of lines in every hunk: `replacement` as a string is rejected from 5.15.
+    return [{"start_line": f_val, "end_line": t_val, "replacement": []}, insert], None
 
 
 def plan_rename_symbol(text: str, old: Any, new: Any):
@@ -2359,12 +2362,13 @@ def plan_rename_symbol(text: str, old: Any, new: Any):
         changed.append((index, pattern.sub(lambda _m: new_s, line)))
     if not changed:
         return None, f"no identifier-boundary occurrences of '{old_s}'"
+    # Arrays of lines in both shapes: `replacement` as a string is rejected from 5.15.
     if len(changed) <= _STRUCTURAL_MAX_HUNKS:
-        hunks = [{"start_line": i + 1, "end_line": i + 1, "replacement": line}
+        hunks = [{"start_line": i + 1, "end_line": i + 1, "replacement": [line]}
                  for i, line in changed]
     else:
         first, last = changed[0][0], changed[-1][0]
         replaced = {i: line for i, line in changed}
         block = [replaced.get(i, lines[i]) for i in range(first, last + 1)]
-        hunks = [{"start_line": first + 1, "end_line": last + 1, "replacement": "\n".join(block)}]
+        hunks = [{"start_line": first + 1, "end_line": last + 1, "replacement": block}]
     return hunks, None

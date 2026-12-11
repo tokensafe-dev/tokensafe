@@ -11,36 +11,59 @@ class PlannersTest(unittest.TestCase):
     def test_delete_range_clamps_refuses_all_and_inverts(self):
         hunks, err = plan_delete_range("a\nb\nc\nd\n", 2, 99)
         self.assertIsNone(err)
-        self.assertEqual(hunks, [{"start_line": 2, "end_line": 4, "replacement": ""}])
+        self.assertEqual(hunks, [{"start_line": 2, "end_line": 4, "replacement": []}])
         # Deleting every line is a truncation, not an edit.
         self.assertIsNone(plan_delete_range("a\nb\n", 1, 2)[0])
         self.assertIn("every line", plan_delete_range("a\nb\n", 1, 2)[1])
         self.assertIn("Inverted", plan_delete_range("a\nb\nc\n", 3, 2)[1])
         self.assertIn("outside file length", plan_delete_range("a\n", 5, 6)[1])
 
+    def test_planners_emit_arrays_of_lines_not_strings(self):
+        """`replacement` as a string is rejected from 5.15; a planner must not emit it.
+
+        Under STRING_REPLACEMENT_POLICY='reject' every structural tool failed on
+        every call, because plan_delete_range/plan_move_range/plan_rename_symbol
+        joined their hunks into one string (found 2026-12-11).
+        """
+        for hunks, err in (
+            plan_delete_range("a\nb\nc\n", 2, 2),
+            plan_move_range("a\nb\nc\nd\n", 1, 2, 4),
+            plan_rename_symbol("foo foobar\nx = foo()\n", "foo", "bar"),
+        ):
+            self.assertIsNone(err)
+            for hunk in hunks:
+                self.assertIsInstance(hunk["replacement"], list, hunk)
+                for line in hunk["replacement"]:
+                    self.assertIsInstance(line, str, hunk)
+        # The block path of rename_symbol (>150 changed lines) is an array too.
+        wide = "\n".join(f"foo_{i} = foo" for i in range(200)) + "\n"
+        hunks, err = plan_rename_symbol(wide, "foo", "bar")
+        self.assertIsNone(err)
+        self.assertIsInstance(hunks[0]["replacement"], list)
+
     def test_move_range_down_up_and_inside(self):
         text = "a\nb\nc\nd\ne\n"
         down, err = plan_move_range(text, 1, 2, 5)
         self.assertIsNone(err)
-        self.assertEqual(down[0], {"start_line": 1, "end_line": 2, "replacement": ""})
-        self.assertEqual(down[1]["replacement"], "a\nb\ne")
+        self.assertEqual(down[0], {"start_line": 1, "end_line": 2, "replacement": []})
+        self.assertEqual(down[1]["replacement"], ["a", "b", "e"])
         up, err = plan_move_range(text, 4, 5, 1)
         self.assertIsNone(err)
-        self.assertEqual(up[1]["replacement"], "d\ne\na")
+        self.assertEqual(up[1]["replacement"], ["d", "e", "a"])
         inside, err = plan_move_range(text, 2, 3, 3)
         self.assertIsNone(inside)
         self.assertIn("outside the moved block", err)
         # Appending after EOF replaces the last line (the engine rejects inverted ranges).
         tail, err = plan_move_range(text, 1, 1, 6)
         self.assertIsNone(err)
-        self.assertEqual(tail[1], {"start_line": 5, "end_line": 5, "replacement": "e\na"})
+        self.assertEqual(tail[1], {"start_line": 5, "end_line": 5, "replacement": ["e", "a"]})
 
     def test_rename_symbol_boundaries_and_rejects(self):
         hunks, err = plan_rename_symbol("foo foobar\nx = foo()\n", "foo", "bar")
         self.assertIsNone(err)
         self.assertEqual(len(hunks), 2)
-        self.assertEqual(hunks[0]["replacement"], "bar foobar")
-        self.assertEqual(hunks[1]["replacement"], "x = bar()")
+        self.assertEqual(hunks[0]["replacement"], ["bar foobar"])
+        self.assertEqual(hunks[1]["replacement"], ["x = bar()"])
         self.assertIsNone(plan_rename_symbol("x = bar()\n", "foo", "bar")[0])
         self.assertIn("no identifier-boundary", plan_rename_symbol("x\n", "foo", "bar")[1])
         self.assertIn("identifier-shaped", plan_rename_symbol("x\n", "foo bar", "baz")[1])
@@ -48,7 +71,7 @@ class PlannersTest(unittest.TestCase):
         # A replacement containing regex metacharacters is inserted literally.
         literal, err = plan_rename_symbol("foo-x = foo\n", "foo", "a$b")
         self.assertIsNone(err)
-        self.assertEqual(literal[0]["replacement"], "a$b-x = a$b")
+        self.assertEqual(literal[0]["replacement"], ["a$b-x = a$b"])
 
     def test_the_schema_states_the_constraint_instead_of_only_in_the_error(self):
         """A model pays a call to learn this from the error; the schema must say it.
@@ -124,6 +147,125 @@ class HandlerTest(unittest.TestCase):
         self.assertTrue(res.get("isError"))
         self.assertIn("refusing to delete every line", text)
 
+
+class SubdirectoryPathTest(unittest.TestCase):
+    """A relative path with a directory must resolve from the workspace root.
+
+    `_resolve_project_root` reads a top-level `path` as the project directory and
+    converts a file to its dirname, so the editors resolved `<root>/src/app.py`
+    as `<root>/src/src/app.py` and failed with "file not found" (2026-12-11).
+    HandlerTest above never caught it: its file sits in the root, and the bare
+    filename happened to work.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = self.tmp.name
+        self.rel = os.path.join("src", "deep", "app.py")
+        self.path = os.path.join(self.root, self.rel)
+        os.makedirs(os.path.dirname(self.path))
+        self._write("alpha\nbravo\ncharlie\ndelta\n")
+        # A host spawns the MCP server with cwd in the workspace root. That is
+        # what let the bug hide: _resolve_project_root then returned the file's
+        # dirname as the root instead of this one, and the doubled path failed.
+        original = os.getcwd()
+        os.chdir(self.root)
+        self.addCleanup(os.chdir, original)
+
+    def _write(self, body):
+        with open(self.path, "w", encoding="utf-8") as fh:
+            fh.write(body)
+
+    def _read(self):
+        with open(self.path, encoding="utf-8") as fh:
+            return fh.read()
+
+    def call(self, name, root=False, **args):
+        """root=False exercises the path the bug hit: workspace resolution only.
+
+        Default True would hide the defect, because an explicit root bypasses
+        _resolve_project_root entirely.
+        """
+        payload = {"verify": "off"}
+        if root:
+            payload["root"] = self.root
+        payload.update(args)
+        res = m.handle_tool_call(name, payload)
+        text = res["content"][0]["text"] if isinstance(res.get("content"), list) else str(res)
+        return res, text
+
+    def test_every_editor_accepts_a_relative_path_with_a_directory(self):
+        cases = (
+            ("delete_range", {"start": 2, "end": 3}, "alpha\ndelta\n"),
+            ("move_range", {"from": 4, "to": 4, "dest": 1}, "delta\nalpha\nbravo\ncharlie\n"),
+            ("rename_symbol", {"old": "alpha", "new": "omega"}, "omega\nbravo\ncharlie\ndelta\n"),
+            ("edit_file", {"hunks": [{"start_line": 1, "end_line": 1, "replacement": ["ALPHA"]}]},
+             "ALPHA\nbravo\ncharlie\ndelta\n"),
+        )
+        for name, args, expected in cases:
+            for explicit_root in (False, True):
+                self._write("alpha\nbravo\ncharlie\ndelta\n")
+                res, text = self.call(name, root=explicit_root, path=self.rel, **args)
+                self.assertFalse(res.get("isError"), f"{name} (root={explicit_root}): {text}")
+                self.assertEqual(self._read(), expected, f"{name} (root={explicit_root})")
+
+    def test_apply_edits_top_level_path_shorthand_accepts_a_directory(self):
+        res, text = self.call(
+            "apply_edits", path=self.rel,
+            edits=[{"hunks": [{"target": ["bravo"], "replacement": ["BRAVO"]}]}],
+        )
+        self.assertFalse(res.get("isError"), text)
+        self.assertEqual(self._read(), "alpha\nBRAVO\ncharlie\ndelta\n")
+    def test_the_retry_hint_names_the_workspace_root_not_the_file_directory(self):
+        res, text = self.call("delete_range", path=os.path.join("src", "nope.md"), start=1, end=1)
+        self.assertTrue(res.get("isError"))
+        self.assertIn("file not found", text)
+        # The hint must not send the caller back to <root>/src, which cannot work.
+        self.assertNotIn(os.path.join(self.root, "src") + '", "path"', text)
+
+
+class RejectPolicyTest(unittest.TestCase):
+    """The structural tools must survive STRING_REPLACEMENT_POLICY='reject' (5.15).
+
+    Only the string form was covered before, so the planners could have shipped
+    a policy flip that broke all three tools on every call.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = os.path.join(self.tmp.name, "notes.md")
+        self._write("alpha\nbravo\ncharlie\ndelta\n")
+
+    def _write(self, body):
+        with open(self.path, "w", encoding="utf-8") as fh:
+            fh.write(body)
+
+    def _read(self):
+        with open(self.path, encoding="utf-8") as fh:
+            return fh.read()
+
+    def test_planners_apply_under_reject(self):
+        from unittest.mock import patch
+
+        from tokensafe import batch_editor
+
+        cases = (
+            ("delete_range", {"start": 2, "end": 3}, "alpha\ndelta\n"),
+            ("move_range", {"from": 4, "to": 4, "dest": 1}, "delta\nalpha\nbravo\ncharlie\n"),
+            ("rename_symbol", {"old": "alpha", "new": "omega"}, "omega\nbravo\ncharlie\ndelta\n"),
+        )
+        for name, args, expected in cases:
+            self._write("alpha\nbravo\ncharlie\ndelta\n")
+            with patch.object(batch_editor, "STRING_REPLACEMENT_POLICY", "reject"):
+                res = m.handle_tool_call(name, dict({"path": "notes.md", "root": self.tmp.name,
+                                                     "verify": "off"}, **args))
+            text = res["content"][0]["text"]
+            self.assertFalse(res.get("isError"), f"{name} under reject: {text}")
+            self.assertEqual(self._read(), expected, name)
+            self.assertNotIn("deprecated", text, name)
+
     def test_schemas_are_advertised_in_both_profiles(self):
         compact = {tool["name"]: tool for tool in m.TOOLS}
         full = {tool["name"]: tool for tool in m.FULL_TOOLS}
@@ -132,7 +274,12 @@ class HandlerTest(unittest.TestCase):
             self.assertIn(name, full)
         self.assertTrue(compact["delete_range"]["annotations"]["destructiveHint"])
         self.assertTrue(compact["move_range"]["annotations"]["destructiveHint"])
-        self.assertFalse(compact["rename_symbol"]["annotations"]["destructiveHint"])
+        # A rename rewrites identifiers in place: destructiveHint=false would claim
+        # additive-only, which the spec does not allow for an overwrite.
+        self.assertTrue(compact["rename_symbol"]["annotations"]["destructiveHint"])
+        for name in ("apply_edits", "edit_file", "rename_symbol", "delete_range", "move_range"):
+            # Top-level title is the spec field (annotations.title is deprecated).
+            self.assertTrue(compact[name].get("title"), name)
 
     def test_bare_edit_file_stays_a_host_native_name(self):
         # The host's own `edit_file` must not be counted as a TokenSafe MCP call.

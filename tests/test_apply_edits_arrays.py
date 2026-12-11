@@ -97,9 +97,15 @@ class ApplyEditsArraysTest(unittest.TestCase):
             self.assertEqual(hunk_props[field]["type"], ["string", "array"])
             self.assertEqual(hunk_props[field]["items"], {"type": "string"})
         self.assertIn("arrays of lines", tool["description"])
-        self.assertIn("unparseable", tool["description"])
-        # 5.14.1 still accepts the string; the schema says it is on its way out.
-        self.assertIn("a string replacement is deprecated and is rejected from 5.15", tool["description"])
+        self.assertIn("never a string", tool["description"])
+        # The 5.15 rejection rule lives on the parameter description now; the
+        # tool description only has to point at the array form (2026-12-11: the
+        # retry rule was repeated three times and the schema tax was cut).
+        hunks = tool["inputSchema"]["properties"]["edits"]["items"]["properties"]["hunks"]
+        self.assertIn("rejected from 5.15", hunks["description"])
+        # The JSON-parse-failure recipe stays once, in the tool description
+        # (appended by _tighten_apply_edits_schema), not on the parameter too.
+        self.assertIn("could not be parsed as JSON", tool["description"])
 
     def test_line_arrays_join_and_strings_pass_through(self):
         self.assertEqual(_normalize_hunk_text(["a", "b"]), "a\nb")
