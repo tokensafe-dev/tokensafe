@@ -49,11 +49,15 @@ model to call `session_context(action='budget')` before a large task: they say
 the harness warns at the fold threshold, and `budget` is for a figure on demand.
 `MANDATORY` is gone from the pointer rule.
 
-A shortened, reason-first rule text is staged in `docs/rule-v2-candidate.md`.
-It is not installed until `tokensafe eval` compares `default+rule@shipped` with
-`default+rule@v2` and shows it is not worse in solved tasks, model calls or cost
-per solved task — that run needs a working DeepSeek key; the one on this machine
-answers `401 Authentication Fails`.
+The rule text itself is now the measured v2: a "what → when → why" rewrite,
+5,585 chars / 1,473 tokens against 5,774 / 1,547, installed after the eval
+gate ran on `deepseek-chat` (5 runs × 3 scored tasks per arm): both texts
+solved 15/15; v2 used **8.13 model calls per solved task against 8.93
+(−9.0 %)** and **$0.006663 against $0.007219 per solved task (−7.7 %)**.
+Output tokens per solved task came out +4.3 % (927.5 against 889.0), which is
+inside the noise band — the difference is 39 tokens with a standard error of
+114 over 15 runs per arm (z = 0.34). The per-task split and the command are in
+`docs/rule-v2-candidate.md`; every string the tests pin survived.
 
 ### Added — where a heavy request's tokens actually go
 

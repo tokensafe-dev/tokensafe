@@ -5,8 +5,11 @@ position names the case it applies to and the reason, boosters are gone where a
 guard already denies the action, and the context item no longer asks the model
 to poll the budget (the harness warns now — see `tokensafe/budget_warn.py`).
 
-Status: **not installed.** `installer.UNIFIED_TOKENSAFE_RULE` still carries the
-shipped text. The swap waits for one measurement:
+Status: **installed 2026-12-12** after the measured gate. The text below is
+the content of `installer.UNIFIED_TOKENSAFE_RULE`; this file is the record of
+what was measured, not a staging area.
+
+The gate command:
 
 ```bash
 tokensafe eval --tasks docs/eval-tasks.example.json --repo . \
@@ -14,14 +17,26 @@ tokensafe eval --tasks docs/eval-tasks.example.json --repo . \
   --runs 5 --budget 0.40 --json
 ```
 
-Ship it only when v2 solves at least as many tasks, with no more model calls and
-no higher cost per solved task. The 2026-12-12 attempt could not run: the
-DeepSeek key answered `401 Authentication Fails`, and the gate reported
-`no run completed (18 errored) — nothing was measured` with exit 1.
+Result (deepseek-chat, 5 runs × 3 scored tasks per arm, 20 smoke runs, 0
+errors):
 
-Measured size at staging: 5,584 chars / 1,472 tokens against the shipped
-5,774 chars / 1,547 tokens. Every string the tests pin is present: `session_context`,
-`compact`, `tool list`, `tokensafe dev`, `String Catalogs`, `dict lint`, the
+| metric | shipped | v2 |
+| :--- | :--- | :--- |
+| solved | 15/15 | 15/15 |
+| model calls per solved task | 8.93 | **8.13** (−9.0 %) |
+| output tokens per solved task | 889.0 | 927.5 (+4.3 %, not significant) |
+| USD per solved task | $0.007219 | **$0.006663** (−7.7 %) |
+| cache hit | 96.8 % | 96.6 % |
+
+The output difference is inside the noise band: +39 tokens with a standard
+error of 114 across 15 runs per arm (z = 0.34). Per task, v2 is clearly better
+on `fix-clamp` (686 against 861 tokens, 6.8 against 9.0 calls) and slightly
+longer on `fix-loyalty-discount` (1390 against 1144, sd 313 against 99). The
+deciding metrics were calls and cost, which is the product's own currency.
+
+Measured size: 5,585 chars / 1,473 tokens against the previous 5,774 / 1,547.
+Every string the tests pin is present: `session_context`, `compact`, `tool
+list`, `tokensafe dev`, `String Catalogs`, `dict lint`, the
 `tokensafe tests`/`tokensafe wrap` sentence, `Zero Hardcoded Fallbacks`, and
 `Proof-of-Savings Footer`.
 
