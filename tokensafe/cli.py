@@ -2428,7 +2428,7 @@ def main(argv: Optional[List[str]] = None):
                         "set its base URL to the proxy and add `tokensafe proxy route add --model …`."
                     )
             hb = st.get("heartbeat_age_seconds")
-            print(f"  Last traffic: {f'{hb}s ago' if hb is not None else 'no heartbeat yet'}\n")
+            print(f"  Heartbeat:         {f'{hb}s ago' if hb is not None else 'no heartbeat yet'}\n")
             return
         port_arg = None
         for pi, parg in enumerate(args[1:], start=1):
