@@ -593,11 +593,16 @@ function renderOumvAdoption(adoption) {
   if (!share) return;
   const pct = (value) => (value == null ? "—" : `${(value * 100).toFixed(1)}%`);
   share.textContent = pct(data.oumv_call_share);
-  $("#oumv-tag").textContent = data.tool_calls ? `${fmtInt(data.oumv_calls)} / ${fmtInt(data.tool_calls)}` : "no data";
-  $("#oumv-calls").textContent = data.tool_calls ? `${fmtInt(data.oumv_calls)} / ${fmtInt(data.tool_calls)}` : "—";
+  // The share divides by calls made where an adapter exists, so the counts
+  // beside it must use the same denominator or the card reads as a mismatch.
+  const inScope = `${fmtInt(data.oumv_calls_in_oumv_scope)} / ${fmtInt(data.tool_calls_in_oumv_scope)}`;
+  $("#oumv-tag").textContent = data.tool_calls ? inScope : "no data";
+  $("#oumv-calls").textContent = data.tool_calls ? inScope : "—";
   $("#oumv-follow").textContent = data.supported_edit_sessions ? pct(data.oumv_followthrough) : "—";
   $("#oumv-backed").textContent = data.supported_edits ? `${fmtInt(data.oumv_backed_edits)} / ${fmtInt(data.supported_edits)}` : "—";
-  $("#oumv-note").textContent = data.note || "Edits with static graph impact.";
+  $("#oumv-note").textContent = data.tool_calls_no_adapter
+    ? `${fmtInt(data.tool_calls_no_adapter)} calls in workspaces without an OUMV adapter (excluded)`
+    : (data.note || "Edits with static graph impact.");
 }
 
 function renderCommandAccuracy(acc) {
