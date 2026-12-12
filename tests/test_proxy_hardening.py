@@ -191,11 +191,19 @@ class TestProxyLogRotation(unittest.TestCase):
 
 
 class TestStreamUsage(unittest.TestCase):
-    def test_generic_servers_are_not_sent_stream_options_by_default(self):
-        self.assertNotIn("generic", proxy_mod.STREAM_USAGE_PROVIDERS)
+    def test_an_unknown_openai_compatible_server_is_asked_by_default(self):
+        self.assertIn("generic", proxy_mod.STREAM_USAGE_PROVIDERS)
         payload = {"stream": True}
-        self.assertFalse(proxy_mod._ensure_stream_usage(payload, "generic"))
-        self.assertNotIn("stream_options", payload)
+        self.assertTrue(proxy_mod._ensure_stream_usage(payload, "generic"))
+        self.assertEqual(payload["stream_options"], {"include_usage": True})
+
+    def test_the_escape_hatch_drops_only_generic(self):
+        # A server that answers 400 on the unknown field: disable it there and
+        # the known providers keep being asked.
+        with patch.dict(os.environ, {"TOKENSAFE_STREAM_USAGE_GENERIC": "0"}, clear=False):
+            providers = proxy_mod._stream_usage_providers()
+        self.assertNotIn("generic", providers)
+        self.assertEqual(providers, frozenset({"openai", "deepseek", "gemini"}))
 
     def test_a_known_provider_is_asked_for_the_usage_chunk(self):
         payload = {"stream": True}

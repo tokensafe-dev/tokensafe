@@ -25,9 +25,11 @@ the way a model route already was. Secret redaction now walks tool-call
 arguments, the Anthropic `system` field, tool descriptions and plain string
 content parts — a secret in a shell command used to reach the provider in
 clear. An `x-api-key` client is no longer stripped of its key on the
-OpenAI-dialect branch. `stream_options.include_usage` is asked of the known
-providers only: an arbitrary OpenAI-compatible server may reject the field
-with a 400, and `TOKENSAFE_STREAM_USAGE_GENERIC=1` opts such a server in.
+OpenAI-dialect branch. `stream_options.include_usage` is still asked of an
+unknown OpenAI-compatible server — without the usage chunk the cold-cache
+detector is blind exactly where it matters — with
+`TOKENSAFE_STREAM_USAGE_GENERIC=0` as the escape hatch for a server that
+rejects the field.
 
 ### Added — the proxy shares one artifact with the team: the architecture banner
 
