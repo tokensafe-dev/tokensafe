@@ -7,7 +7,7 @@ somewhere TokenSafe never sees.
 | Layer | What it covers | How it reaches the agent |
 |---|---|---|
 | **MCP + hooks + rules** | the `tokensafe:` tools, lifecycle hooks, global rules, skills | MCP server entry in the host's config; no network path involved |
-| **Proxy** (`127.0.0.1:8765`) | tool-result ledger, catalog and aged-thinking folds, ingress staging, effort clamp, epoch governor, cold-tool pruning, cache normalisation, model routing | the agent's model base URL (or provider entry) points at the proxy |
+| **Proxy** (`127.0.0.1:8765`) | tool-result ledger, catalog and aged-thinking folds, ingress staging, effort clamp, epoch governor, cold-tool pruning, cache normalisation, model routing, architecture banner, OUMV brief, anti-stuck guard (Team Memory) | the agent's model base URL (or provider entry) points at the proxy |
 
 Everything below is about the second layer.
 
@@ -175,6 +175,51 @@ curl -s localhost:8765/api/status | python3 -m json.tool
 The repo-level allow-list in `.tokensafe/team.json` applies unchanged: a repo
 that does not share `ARCH_INDEX` publishes nothing, while a team hit still
 saves the cold crawl.
+
+## Team Memory: the dead-ends a proxied session can see
+
+`TEAM_MISTAKE` used to be reachable only through MCP and the hooks, so a
+session behind the proxy never heard what this repository had already cost
+somebody — the same repo taught an agent different lessons depending on how it
+reached us. The proxy now injects the same guard the SessionStart hook and MCP
+`initialize` send:
+
+```text
+[TokenSafe Anti-Stuck Guard: Prior Dead-Ends to Avoid]:
+• src/cache.py: rewriting the key broke the warm path
+• team: one teammate already tried the same migration
+```
+
+- **Local dead-ends are always injected.** They are this machine's own ledger
+  (`<repo>/.tokensafe/mistakes.jsonl`); sharing consent has nothing to do with
+  them.
+- **The team half needs the same three gates as the Team Cache** — the proxy
+  switch, consent, a Team license — plus the repo binding, the 30-day age limit
+  and the signing policy in `.tokensafe/team.json`.
+  `TOKENSAFE_PROXY_TEAM_MEMORY=0` keeps the proxy out of it while MCP carries on.
+- **The proxy never records a mistake.** Deciding that a failure was a dead end
+  takes the agent's own judgement, and the proxy only sees a request stream.
+- The block is capped at ~220 tokens, memoized for a minute, and skipped when
+  the system prompt already carries its marker, so it does not double up with
+  the hook that put it there.
+
+## What "parity with MCP" means here
+
+The goal is that a proxied session is not worse off than an MCP-connected one
+**for context saving**. The proxy is not a stand-in for the tool surface, and
+three things can never be equal:
+
+| MCP tool | Why the proxy cannot replace it |
+|---|---|
+| `apply_edits` and the other writers | the proxy rewrites requests, never the repository |
+| `expand`, `dict`, `compute`, `run_helper` | the agent calls a tool; the proxy only sees what the model sent |
+| `review_gatekeeper`, `session_context(action='budget')` | both answer a question the agent asks, not a request it sends |
+
+What the layers do share is the material an agent needs **before** it acts: the
+architecture banner, the OUMV routing brief, the anti-stuck guard from Team
+Memory, and the Team Cache lookups behind them. Hooks, MCP `initialize` and the
+proxy build those from one source each — same text, same verdict, whichever
+path the traffic took.
 
 ## Diagnosing "the proxy is up but nothing reaches it"
 

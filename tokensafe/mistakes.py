@@ -374,14 +374,15 @@ class MistakesLedger:
     def get_guard_prompt(
         cls,
         project_root: Optional[str] = None,
-        max_items: int = 3
+        max_items: int = 3,
+        include_team: bool = True,
     ) -> Optional[str]:
         """
         Generates a compact (<100 tokens) prompt guard from recent active local and team mistakes.
         Injectable into system instructions or PreInvocation hooks.
         """
         local_mistakes = cls.list_mistakes(project_root=project_root, active_only=True)
-        team_mistakes = cls.get_team_mistakes(project_root=project_root)
+        team_mistakes = cls.get_team_mistakes(project_root=project_root) if include_team else []
         if not local_mistakes and not team_mistakes:
             return None
 

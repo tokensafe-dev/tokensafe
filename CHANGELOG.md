@@ -55,6 +55,20 @@ instead of the single literal `proxy_session`, and the streaming usage tail is
 parsed for every dialect rather than only when a translator is in play — a
 passthrough stream was invisible to the cache telemetry.
 
+### Added — Team Memory reaches a proxied session
+
+`TEAM_MISTAKE` was readable only through MCP and the hooks, so a session
+behind the proxy never heard which dead-ends this repository had already cost
+somebody — one repo, two different sets of lessons. The proxy now injects the
+same anti-stuck guard the SessionStart hook and MCP `initialize` send: local
+dead-ends always, team-shared ones behind the Team Cache gates plus the repo
+binding, 30-day age and signing policy that already govern them.
+`TOKENSAFE_PROXY_TEAM_MEMORY=0` keeps the proxy out of the team half without
+touching MCP. Read-only on purpose — a dead-end is a judgement the agent
+makes, and the proxy only sees a request stream. The block is capped at ~220
+tokens, memoized for a minute, and skipped when the system prompt already
+carries its marker, so it does not double up with the hook.
+
 ### Fixed — `replacement_file` no longer deletes what it should replace
 
 A hunk that names `replacement_file` and also sends the schema-required
