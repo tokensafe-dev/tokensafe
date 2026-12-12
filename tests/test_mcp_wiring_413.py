@@ -63,6 +63,9 @@ class TestMcpWiring(unittest.TestCase):
 
     def test_oumv_brief_through_the_consolidated_tool(self):
         from tokensafe import mcp_server
+        # brief answers {status: warming} on a cold graph (c4feccc).
+        from tokensafe.graph_engine import GraphEngine
+        GraphEngine.get_instance(self.root)
         res = mcp_server.handle_tool_call("oumv", {
             "action": "brief",
             "target": "src/components/Sheet.tsx",

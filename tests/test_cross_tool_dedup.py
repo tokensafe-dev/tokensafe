@@ -64,6 +64,9 @@ class CrossToolDedupTest(unittest.TestCase):
 
     def test_brief_never_creates_a_body_pointer(self):
         path = self._write("big.py", _large_module())
+        # brief answers {status: warming} on a cold graph (c4feccc); warm it the
+        # way a workspace that the agent has already opened would be.
+        GraphEngine.get_instance(self.ws)
         raw = mcp.handle_tool_call("oumv", {
             "action": "brief",
             "path": path,
