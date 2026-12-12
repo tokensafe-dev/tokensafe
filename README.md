@@ -696,6 +696,16 @@ The daemon keeps the proxy alive on `127.0.0.1:8765`, `on` rewires agents only a
 | ZCode (Z.ai Code) | ✅ auto (`tokensafe proxy on`) | Adds a TokenSafe clone of every enabled provider in `~/.zcode/v2/config.json`, so any profile you switch to still goes through `127.0.0.1:8765`; `tokensafe proxy off` restores them. Restart the app afterwards |
 | Codex CLI | ❌ | stdio MCP + AGENTS.md (no proxy transport) |
 
+**Custom providers go through the proxy by model name.** A provider the host defines itself (ZCode's "custom provider", an aggregator, a self-hosted gateway) can keep its API key encrypted, so the installer cannot fingerprint it and cannot clone it. Point that provider's base URL at `http://127.0.0.1:8765` and map the model to its upstream — the request keeps your own key, TokenSafe only sees the traffic:
+
+```bash
+tokensafe proxy route add --model deepseek-chat --upstream https://api.deepseek.com/v1
+tokensafe proxy route list
+tokensafe proxy route remove --model deepseek-chat
+```
+
+The match is on the exact model id sent by the host. A wired proxy that has no route for a request **answers 502 with the command to fix it** instead of forwarding to the default upstream (`TOKENSAFE_ALLOW_UNROUTED=1` restores the old fallback). `tokensafe proxy status` prints the wired providers, the model routes and the age of the last proxied request, and warns when the daemon is up but nothing has reached it — that state means the agent you are using is not pointed at the proxy.
+
 What runs where:
 
 - **Proxy-only (A/B/D)**: Tool Result Ledger (folds aged tool results in-flight, `TOKENSAFE_TOOL_LEDGER=0` to disable), session-stable cold-tool pruning (opt-in: `TOKENSAFE_TOOL_PRUNING=1`, `TOKENSAFE_TOOL_PRUNE_KEEP`, `TOKENSAFE_TOOL_PRUNE_ALLOWLIST`), managed-cloud history distillation (paid, opt-in: `TOKENSAFE_HISTORY_DISTILL=1`).
