@@ -2294,13 +2294,22 @@ class AgentInstaller:
             return (False, f"could not back up Cursor's state store: {e}")
         cls._remember_wiring_value("cursor", "openAIBaseUrl", state.get("openAIBaseUrl"))
         cls._remember_wiring_value("cursor", "useOpenAIKey", state.get("useOpenAIKey"))
+        # Only the base URL is ours to set. `useOpenAIKey` decides whether the app
+        # talks to OpenAI with YOUR key at all, and the key itself lives in
+        # safeStorage where a shell cannot write it: flipping the switch here would
+        # point a working subscription setup at a key that is not there. The user
+        # turns it on in Settings → Models, together with pasting the key.
+        uses_own_key = state.get("useOpenAIKey") is True
         state["openAIBaseUrl"] = want
-        state["useOpenAIKey"] = True
         if not cls._write_cursor_state(db_path, state):
             return (False, "could not write Cursor's model state — " + cls._cursor_manual_step())
         verified = cls._read_cursor_state(db_path) or {}
         if str(verified.get("openAIBaseUrl") or "").rstrip("/") != want:
             return (False, "Cursor did not keep the new base URL — " + cls._cursor_manual_step())
+        if not uses_own_key:
+            return (True, f"Cursor base URL set to {want}, but the app still uses its bundled models — "
+                          f"turn on Settings → Models → Use OpenAI API Key and paste your key once; "
+                          f"only that traffic reaches the proxy")
         return (True, f"Cursor wired: openAIBaseUrl = {want} "
                       f"(restart Cursor; it sends your own OpenAI key, which the proxy forwards — "
                       f"add a route for each model: tokensafe proxy route add --model <id> --upstream <base>)")
