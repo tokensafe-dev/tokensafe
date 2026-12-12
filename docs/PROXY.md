@@ -87,16 +87,19 @@ serves both.
 - **Proxy** (Layer 2): Cursor keeps its model override in the Electron state
   store — the `applicationUser` blob in
   `User/globalStorage/state.vscdb` (`openAIBaseUrl` + `useOpenAIKey`), not in
-  `settings.json`. `on` writes those two fields, keeping everything else in the
-  blob untouched, after copying the file to `state.vscdb.tokensafe-backup` and
-  reading the value back to confirm. It refuses while the app is running (the
-  app holds the store open and would overwrite the change) and falls back to the
-  exact UI step if the store is unreadable.
+  `settings.json`. `on` writes **only** `openAIBaseUrl`, after copying the file
+  to `state.vscdb.tokensafe-backup` and reading the value back to confirm. It
+  refuses while the app is running (the app holds the store open and would
+  overwrite the change) and falls back to the exact UI step if the store is
+  unreadable.
 
-Two limits worth knowing: the **API key lives in safeStorage** and cannot be
-written from a shell — paste it once in Settings → Models; and Cursor's bundled
-models are routed through Cursor's own backend, so only "use your own OpenAI key"
-traffic can be proxied. `proxy off` restores the previous base URL.
+Two limits worth knowing. **The switch is yours**: `useOpenAIKey` decides whether
+the app talks to OpenAI with your key at all, and the key itself lives in
+safeStorage where a shell cannot write it — so TokenSafe never flips that switch.
+Turn on Settings → Models → **Use OpenAI API Key** and paste the key once; until
+then the base URL is in place but the app keeps using its bundled models, which
+go through Cursor's own backend and cannot be proxied. `proxy off` restores the
+previous base URL.
 
 ### Cline / Roo Code, Aider — manual
 

@@ -66,10 +66,21 @@ class TestCursorWiring(unittest.TestCase):
         self.assertTrue(ok, message)
         state = self._state()
         self.assertEqual(state["openAIBaseUrl"], "http://127.0.0.1:8765/v1")
-        self.assertTrue(state["useOpenAIKey"])
+        # The app's own switch is not ours to flip: without a pasted key it would
+        # point a working subscription setup at a key that is not there.
+        self.assertFalse(state["useOpenAIKey"])
+        self.assertIn("Use OpenAI API Key", message)
         self.assertEqual(state["userAddedModels"], ["gpt-4o"])
         self.assertEqual(state["unrelated"], {"keep": True})
         self.assertTrue(os.path.exists(self.db + ".tokensafe-backup"))
+
+    def test_a_setup_that_already_uses_its_own_key_is_reported_as_wired(self):
+        self._write_state({"openAIBaseUrl": "https://api.openai.com/v1",
+                           "useOpenAIKey": True})
+        ok, message = AgentInstaller._wire_cursor_provider()
+        self.assertTrue(ok, message)
+        self.assertTrue(self._state()["useOpenAIKey"])
+        self.assertIn("Cursor wired", message)
 
     def test_a_second_run_does_not_touch_the_store(self):
         AgentInstaller._wire_cursor_provider()

@@ -694,7 +694,7 @@ tokensafe proxy off     # rollback: removes every wiring it added (previous valu
 | Claude Code | ✅ | ✅ auto — `ANTHROPIC_BASE_URL=http://127.0.0.1:8765` in `~/.claude/settings.json` |
 | ZCode | ✅ | ✅ auto — a TokenSafe clone of every enabled provider, plus a model route per custom provider |
 | Codex CLI | ✅ | ✅ auto — a labelled `[model_providers.tokensafe]` block in `~/.codex/config.toml` (`wire_api = "responses"`), `model_provider = "tokensafe"`, and a route for the configured model |
-| Cursor / Grok Build | ✅ (one shared `.cursor/mcp.json`; Grok Build is the same app) | ✅ auto while the app is closed: `openAIBaseUrl` + `useOpenAIKey` in its state store. It uses **your own** OpenAI key (paste it once in Settings → Models); Cursor's bundled models go through Cursor's backend and cannot be proxied |
+| Cursor / Grok Build | ✅ (one shared `.cursor/mcp.json`; Grok Build is the same app) | ✅ auto while the app is closed: the base URL is written into its state store. It only matters once you turn on **Use OpenAI API Key** and paste your key once in Settings → Models — TokenSafe sets the URL, never that switch, because a key it cannot see would break a working setup. Cursor's bundled models go through Cursor's backend and cannot be proxied |
 | Cline / Roo Code, Aider | ✅ | ⚠️ manual: OpenAI-compatible base URL `http://127.0.0.1:8765/v1` |
 | Windsurf, Copilot, Claude Desktop | ✅ | ❌ subscription auth, no base-URL override |
 | Antigravity | ✅ (plugin, hooks, rules) | ❌ model traffic goes through your Google account |
