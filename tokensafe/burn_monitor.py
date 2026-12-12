@@ -157,6 +157,12 @@ def evaluate_fold_roi(
 
 _MCP_TOOL_RE = re.compile(r"^mcp__(?P<owner>[^_].*?)__(?P<tool>.+)$")
 
+# The schema warning fires on money: at a high cache hit rate a big schema can
+# be cheap and a small one on an expensive model can be the real rent. An
+# unpriced model has no money figure, so a token floor stays as the fallback.
+DEFAULT_TOOL_SCHEMA_MIN_USD = 0.50
+_UNPRICED_SCHEMA_TOKEN_FLOOR = 15000
+
 
 def tool_schema_owner(tool_name: str) -> str:
     """The server that pays for a declared tool schema.
@@ -197,12 +203,33 @@ def group_tool_schemas(tools: Any) -> Dict[str, Dict[str, int]]:
             tokens = len(json.dumps(tool, ensure_ascii=False)) // 4
         except (TypeError, ValueError):
             tokens = 0
-        entry = grouped.setdefault(owner, {"tools": 0, "tokens": 0})
+        entry = grouped.setdefault(owner, {"tools": 0, "tokens": 0, "names": []})
         entry["tools"] += 1
         entry["tokens"] += tokens
+        # Bare names let the warn stage spot one tool declared by two servers.
+        match = _MCP_TOOL_RE.match(str(name or ""))
+        bare = match.group("tool") if match else str(name or "")
+        if bare and len(entry["names"]) < 64:
+            entry["names"].append(bare)
     return grouped
 
 
+def duplicate_tool_names(by_server: Any) -> Dict[str, List[str]]:
+    """Tool names declared by more than one MCP server, mapped to their owners.
+
+    Two servers declaring `search` cost the schema twice and leave the model
+    guessing which description it should follow."""
+    seen: Dict[str, List[str]] = {}
+    if not isinstance(by_server, dict):
+        return {}
+    for owner, entry in by_server.items():
+        if owner == "host" or not isinstance(entry, dict):
+            continue
+        for name in entry.get("names") or []:
+            owners = seen.setdefault(str(name), [])
+            if str(owner) not in owners:
+                owners.append(str(owner))
+    return {name: owners for name, owners in seen.items() if len(owners) > 1}
 def _read_tail_lines(path: str, max_bytes: int = 65536) -> List[str]:
     """Reads up to the last `max_bytes` of a file safely and fast."""
     try:
@@ -654,6 +681,31 @@ def _context_handoff_threshold() -> int:
         return 300000
 
 
+def _tool_schema_min_usd() -> float:
+    """The money per 1,000 model calls above which the schema rent is flagged."""
+    raw = os.environ.get("TOKENSAFE_TOOL_SCHEMA_MIN_USD", "")
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_TOOL_SCHEMA_MIN_USD
+    return max(0.0, value)
+
+
+def _schema_rent_usd(snapshot: Dict[str, Any], tool_tok: int) -> Optional[float]:
+    """What the declared schemas cost per 1,000 model calls at the cache price.
+
+    None means the figure is unknown: the model has no published price."""
+    if int(tool_tok or 0) <= 0:
+        return None
+    try:
+        from tokensafe.pricing import usd
+        priced = usd(str(snapshot.get("model") or ""), input_miss_tokens=0,
+                     cache_hit_tokens=int(tool_tok) * 1000, output_tokens=0)
+    except Exception:
+        return None
+    return float(priced["usd"]) if priced.get("priced") else None
+
+
 def evaluate_burn_warnings(
     snapshot: Optional[Dict[str, Any]],
     now: Optional[datetime.datetime] = None,
@@ -766,7 +818,13 @@ def evaluate_burn_warnings(
             ),
         })
 
-    if tool_tok >= 15000:
+    schema_usd = _schema_rent_usd(snapshot, tool_tok)
+    # The trigger is money per 1,000 model calls, not a token sum: at a high
+    # cache hit rate a big schema can be cheap. An unpriced model has no money
+    # figure, so the token floor is the one signal that still works there.
+    over_money = schema_usd is not None and schema_usd >= _tool_schema_min_usd()
+    over_tokens = schema_usd is None and tool_tok >= _UNPRICED_SCHEMA_TOKEN_FLOOR
+    if over_money or over_tokens:
         message = f"Declared tool schemas add ~{tool_tok:,} tokens on every turn"
         by_server = snapshot.get("tool_schema_by_server") or {}
         if isinstance(by_server, dict) and by_server:
@@ -787,22 +845,32 @@ def evaluate_burn_warnings(
                 parts.append("MCP: " + named)
             if parts:
                 message += f" ({' + '.join(parts)})"
-        # A raw token figure reads as huge while the money behind it may not be:
-        # at a high cache hit rate the schema is billed at the cache price, so
-        # name the money per 1,000 calls before asking anyone to disable a server.
-        try:
-            from tokensafe.pricing import usd as _price
-            _priced = _price(str(snapshot.get("model") or ""),
-                             input_miss_tokens=0, cache_hit_tokens=tool_tok * 1000,
-                             output_tokens=0)
-            if _priced.get("priced"):
-                message += (f"; at the cache-priced read that is ~${_priced['usd']:.2f} "
-                            f"per 1,000 model calls")
-        except Exception:
-            pass
+        if schema_usd is not None:
+            message += (f" — ~${schema_usd:.2f} per 1,000 model calls at the cache-priced "
+                        f"read (limit ${_tool_schema_min_usd():.2f}; TOKENSAFE_TOOL_SCHEMA_MIN_USD)")
+        else:
+            message += (f" — the model has no published price, so the "
+                        f"{_UNPRICED_SCHEMA_TOKEN_FLOOR:,}-token floor decides this warning "
+                        "(TOKENSAFE_TOOL_SCHEMA_MIN_USD applies once it is priced)")
         warnings.append({
             "code": "tool_schema_bloat",
             "message": message + ". Disable unused MCP servers to cut baseline burn.",
+        })
+
+    duplicates = duplicate_tool_names(snapshot.get("tool_schema_by_server") or {})
+    if duplicates:
+        sample = ", ".join(
+            f"`{name}` ({' + '.join(owners)})"
+            for name, owners in sorted(duplicates.items())[:3])
+        more = len(duplicates) - 3
+        warnings.append({
+            "code": "duplicate_tool_names",
+            "message": (
+                f"The same tool name is declared by more than one server: {sample}"
+                + (f" and {more} more" if more > 0 else "")
+                + ". The schema is paid twice and the model has to guess which "
+                "description applies; keep one of them."
+            ),
         })
 
     heavy_at = _heavy_input_threshold()

@@ -31,9 +31,14 @@
   `🧠 Context Budget` warning Antigravity had, from one shared helper
   (`tokensafe/budget_warn.py`): measured figures only, one warning per
   (turn, band).
-- The Live Burn Guard prices the schema rent: next to the token sum it now says
-  what the declared schemas cost per 1,000 model calls at the cache-priced read,
-  so disabling a server is a decision about money rather than a token figure.
+- The Live Burn Guard prices the schema rent and warns on the money: the
+  `tool_schema_bloat` trigger is cost per 1,000 model calls at the cache-priced
+  read (`TOKENSAFE_TOOL_SCHEMA_MIN_USD`, default $0.50), not a 15,000-token sum —
+  the same schema is ~$0.28 per 1,000 calls on a cheap model and ~$1.20 on an
+  expensive one. A model without a published price keeps a token floor
+  (15,000) as the only signal still available. It also names one tool declared
+  by two servers (`duplicate_tool_names`): that schema is paid twice and the
+  model has to guess which description applies.
 
 ### Changed — the budget poll moved from the rule to the harness
 
