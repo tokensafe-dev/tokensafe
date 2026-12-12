@@ -28,8 +28,10 @@
   finding in model calls or a stale reference, not in bytes. Read-only: no rule
   file is rewritten, and nothing leaves the machine.
 - The Claude Code family hook (ZCode, Claude, Kimi) gets the same measured
-  `🧠 Context Budget` warning Antigravity had, from one shared helper
   (`tokensafe/budget_warn.py`): measured figures only, one warning per
+  (turn, band). The helper passes the agent name to the transcript parser:
+  `auto` answered a 190k-token turn with a 69-token text estimate and never
+  crossed a band, so the host's hook now names the agent it runs under.
   (turn, band).
 - The Live Burn Guard prices the schema rent and warns on the money: the
   `tool_schema_bloat` trigger is cost per 1,000 model calls at the cache-priced

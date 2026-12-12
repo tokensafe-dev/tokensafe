@@ -6,9 +6,14 @@ budget signal, which is why the protocol rule told the model to poll
 """
 
 import os
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, PROJECT_ROOT)
 
 from tokensafe.adapter_core import record_turn_start
 from tokensafe.budget_warn import budget_warning
@@ -137,6 +142,88 @@ class BudgetWarningHookTest(unittest.TestCase):
             })
         context = (event.get("hookSpecificOutput") or {}).get("additionalContext") or ""
         self.assertNotIn("Context Budget", context)
+
+
+class AgentHintTest(unittest.TestCase):
+    """The warning must read the provider usage, which needs the agent name."""
+
+    def test_the_agent_reaches_the_estimator(self):
+        seen = {}
+
+        def fake(*args, **kwargs):
+            seen.update(kwargs)
+            return {"measurement": "unknown"}
+
+        tracker = _tracker_for_env()
+        with patch("tokensafe.agent.context.estimate_budget", side_effect=fake):
+            budget_warning(tracker, "convA", agent="claude_code")
+        self.assertEqual(seen.get("agent"), "claude_code")
+
+    def test_an_unknown_agent_falls_back_to_auto(self):
+        seen = {}
+
+        def fake(*args, **kwargs):
+            seen.update(kwargs)
+            return {"measurement": "unknown"}
+
+        tracker = _tracker_for_env()
+        with patch("tokensafe.agent.context.estimate_budget", side_effect=fake):
+            budget_warning(tracker, "convA", agent="some-host")
+        self.assertEqual(seen.get("agent"), "auto")
+
+    def test_the_kernel_forwards_the_agent_to_the_governor(self):
+        seen = {}
+
+        def fake(*args, **kwargs):
+            seen.update(kwargs)
+            return {}
+
+        from tokensafe.agent import context as kernel
+        with patch("tokensafe.governor.ContextBudget.estimate", side_effect=fake):
+            kernel.estimate_budget(_tracker_for_env(), "convA", agent="zcode")
+        self.assertEqual(seen.get("agent"), "zcode")
+
+
+def _tracker_for_env():
+    tmp = tempfile.mkdtemp(prefix="ts_budget_hint_")
+    os.makedirs(os.path.join(tmp, "data"), exist_ok=True)
+    os.environ["TOKENSAFE_DATA_DIR"] = os.path.join(tmp, "data")
+    return MetricsTracker(db_path=os.path.join(tmp, "metrics.db"))
+
+
+class HookIntegrationTest(unittest.TestCase):
+    """The hook's real stdin contract must carry the warning."""
+
+    def test_the_hook_reads_the_provider_usage(self):
+        import json as _json
+        import subprocess
+        import sys
+
+        tmp = tempfile.mkdtemp(prefix="ts_budget_hook_int_")
+        os.makedirs(os.path.join(tmp, "data"), exist_ok=True)
+        transcript = os.path.join(tmp, "transcript.jsonl")
+        with open(transcript, "w", encoding="utf-8") as handle:
+            handle.write(_json.dumps({"type": "user", "message": {"role": "user", "content": "fix"}}) + "\n")
+            handle.write(_json.dumps({"type": "assistant", "message": {
+                "role": "assistant", "model": "claude-sonnet",
+                "usage": {"input_tokens": 180000, "cache_read_input_tokens": 10000,
+                           "output_tokens": 20},
+                "content": [{"type": "text", "text": "ok"}]}}) + "\n")
+        payload = {"hook_event_name": "UserPromptSubmit", "prompt": "fix the test",
+                   "session_id": "budget_hook_int", "cwd": tmp, "transcript_path": transcript}
+        env = dict(os.environ, TOKENSAFE_DATA_DIR=os.path.join(tmp, "data"),
+                   TOKENSAFE_DB_PATH=os.path.join(tmp, "metrics.db"),
+                   TOKENSAFE_TELEMETRY_DISABLED="1")
+        proc = subprocess.run(
+            [sys.executable, "hooks/claude_code_hook.py"],
+            input=_json.dumps(payload), capture_output=True, text=True,
+            cwd=PROJECT_ROOT, env=env, timeout=120,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        data = _json.loads(proc.stdout or "{}")
+        context = (data.get("hookSpecificOutput") or {}).get("additionalContext") or ""
+        self.assertIn("Context Budget", context)
+        self.assertIn("190,000", context)
 
 
 if __name__ == "__main__":

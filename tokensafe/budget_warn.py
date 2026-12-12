@@ -16,15 +16,25 @@ from typing import Any, Dict
 
 _EVENT = "BUDGET_WARNING"
 
+# Agents whose transcript parser knows where the provider's usage block is.
+_KNOWN_AGENTS = ("claude_code", "claude", "kimi", "kimi_code", "zcode")
+
 
 def budget_warning(tracker: Any, session_id: str, *, model: str = "",
-                   history_tokens: int = 0, transcript_path: str = "") -> Dict[str, Any]:
+                   history_tokens: int = 0, transcript_path: str = "",
+                   agent: str = "auto") -> Dict[str, Any]:
     """The warning for this step as {"text", "band", "budget_pct"}, or {}.
 
     Records the BUDGET_WARNING event itself, so both hooks share one dedupe.
+    `agent` selects the transcript parser: `auto` guesses, and a guess can fall
+    back to a text estimate that never crosses the band — the host's own hook
+    knows which agent it runs under, so it passes the name.
     """
     if tracker is None or not session_id:
         return {}
+    hint = (agent or "auto").strip().lower()
+    if hint not in _KNOWN_AGENTS:
+        hint = "auto"
     try:
         from tokensafe.agent import context as kernel
         budget = kernel.estimate_budget(
@@ -33,6 +43,7 @@ def budget_warning(tracker: Any, session_id: str, *, model: str = "",
             model=model,
             history_tokens=history_tokens,
             transcript_path=transcript_path,
+            agent=hint,
         )
     except Exception:
         return {}
@@ -82,6 +93,7 @@ def budget_warning(tracker: Any, session_id: str, *, model: str = "",
                 "band": band,
                 "turn_id": turn_id,
                 "measurement": budget.get("measurement"),
+                "agent": hint,
             },
         )
     except Exception:

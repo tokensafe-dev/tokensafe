@@ -45,14 +45,20 @@ def estimate_budget(
     model: str = "",
     history_tokens: int = 0,
     transcript_path: str = "",
+    agent: str = "auto",
 ) -> Dict[str, Any]:
-    """Context Budget HUD, shared by hooks and the in-loop governor."""
+    """Context Budget HUD, shared by hooks and the in-loop governor.
+
+    `agent` names the transcript parser to use: `auto` guesses, and a guess can
+    fall back to a text estimate that never crosses a band, so a host hook
+    passes the name it knows."""
     return ContextBudget.estimate(
         tracker,
         session_id=session_id,
         model=model,
         history_tokens=history_tokens,
         transcript_path=transcript_path,
+        agent=agent or "auto",
     )
 
 

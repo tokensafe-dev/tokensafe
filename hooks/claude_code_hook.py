@@ -270,6 +270,7 @@ def handle(event: str, payload: dict, agent: str = AGENT) -> dict:
                 model=str(payload.get("model") or payload.get("modelName") or ""),
                 history_tokens=_history,
                 transcript_path=transcript_path,
+                agent=agent,
             )
             if _warn.get("text"):
                 parts.append(_warn["text"])
