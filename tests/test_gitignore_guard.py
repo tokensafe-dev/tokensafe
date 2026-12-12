@@ -5,6 +5,8 @@ Tests for TokenSafe gitignore registration and project clean working tree.
 import os
 import tempfile
 import unittest
+from unittest.mock import patch
+
 from tokensafe.paths import ensure_tokensafe_gitignore
 from tokensafe.fts_index import _resolve_fts_db_path
 
@@ -36,13 +38,19 @@ class TestGitignoreGuard(unittest.TestCase):
             self.assertIn(".tokensafe/", root_content)
 
     def test_resolve_fts_db_path_stays_in_global_cache(self):
-        with tempfile.TemporaryDirectory() as tmp_dir:
+        # The global cache is whatever `resolve_data_dir()` says it is, and a
+        # shuffled run can leave `TOKENSAFE_DATA_DIR` pointing at another module's
+        # temp dir. Pin it, so the assertion is about the project tree and not
+        # about the default `~/.tokensafe` spelling of the path.
+        with tempfile.TemporaryDirectory() as project_dir, \
+                tempfile.TemporaryDirectory() as data_dir, \
+                patch.dict(os.environ, {"TOKENSAFE_DATA_DIR": data_dir}):
             # Even if .tokensafe exists in project, fts.db must NOT be created inside it
-            os.makedirs(os.path.join(tmp_dir, ".tokensafe"), exist_ok=True)
-            db_path = _resolve_fts_db_path(tmp_dir)
-            self.assertFalse(db_path.startswith(tmp_dir))
+            os.makedirs(os.path.join(project_dir, ".tokensafe"), exist_ok=True)
+            db_path = _resolve_fts_db_path(project_dir)
+            self.assertFalse(db_path.startswith(project_dir))
+            self.assertTrue(db_path.startswith(data_dir), db_path)
             self.assertIn("index", db_path)
-            self.assertIn(".tokensafe", db_path)
 
 
 if __name__ == "__main__":

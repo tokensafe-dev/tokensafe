@@ -1258,6 +1258,20 @@ class TestContextBudgetHUD(unittest.TestCase):
         self.addCleanup(os.environ.pop, "TOKENSAFE_TELEMETRY_DISABLED", None)
         os.environ.pop("TOKENSAFE_CONTEXT_WINDOW", None)
         self.addCleanup(os.environ.pop, "TOKENSAFE_CONTEXT_WINDOW", None)
+        # A shuffled run can leave `TOKENSAFE_DATA_DIR` pointing at a temp dir an
+        # earlier module already deleted. The hook resolves its state there, never
+        # reaches the events DB and answers `{}` instead of the warning — which
+        # read as a product bug in CI. Pin it for the subprocess, restore after.
+        previous_data_dir = os.environ.get("TOKENSAFE_DATA_DIR")
+        os.environ["TOKENSAFE_DATA_DIR"] = self._tmp
+
+        def _restore_data_dir():
+            if previous_data_dir is None:
+                os.environ.pop("TOKENSAFE_DATA_DIR", None)
+            else:
+                os.environ["TOKENSAFE_DATA_DIR"] = previous_data_dir
+
+        self.addCleanup(_restore_data_dir)
         from tokensafe.metrics import MetricsTracker
         self.tracker = MetricsTracker()
 
