@@ -119,5 +119,82 @@ class TestProxyStatusTraffic(_RoutesFile):
         self.assertGreater(status["traffic_age_seconds"], 6 * 3600)
 
 
+class TestAutoModelRoutes(_RoutesFile):
+    """A host-defined provider has no readable key, but its base URL and model
+    ids are plain in `provider_config.json` — enough to route it automatically."""
+
+    def setUp(self):
+        super().setUp()
+        self.provider_config = os.path.join(self._tmp.name, "provider_config.json")
+        self._provider_patch = patch.object(
+            AgentInstaller, "ZCODE_PROVIDER_CONFIG", self.provider_config
+        )
+        self._provider_patch.start()
+        self.addCleanup(self._provider_patch.stop)
+
+    def _write(self, rules):
+        with open(self.provider_config, "w", encoding="utf-8") as f:
+            json.dump({"schemaVersion": 1,
+                       "config": {"providerConfigRules": {"providerRules": rules}}}, f)
+
+    def test_routes_every_provider_that_names_its_upstream(self):
+        self._write([
+            {"providerId": "new-provider-3",
+             "config": {"api": {"type": "anthropic-messages",
+                                "baseUrl": "https://api.runcomputer.id/v1"},
+                        "modelOrder": ["deepseek-v4.1-flash-1017"],
+                        "personalModelIds": []}},
+            {"providerId": "deepseek",
+             "config": {"api": {"baseUrl": "https://api.deepseek.com/v1"},
+                        "modelOrder": ["deepseek-chat", "deepseek-reasoner"]}},
+        ])
+        added, notes = AgentInstaller.auto_model_routes()
+        self.assertEqual(added, 3)
+        self.assertEqual(notes, [])
+        self.assertEqual(AgentInstaller.list_model_routes(), {
+            "deepseek-v4.1-flash-1017": "https://api.runcomputer.id/v1",
+            "deepseek-chat": "https://api.deepseek.com/v1",
+            "deepseek-reasoner": "https://api.deepseek.com/v1",
+        })
+
+    def test_personal_model_ids_win_over_the_full_order(self):
+        self._write([{"providerId": "p",
+                      "config": {"api": {"baseUrl": "https://gw.example.com/v1"},
+                                 "modelOrder": ["a", "b", "c"],
+                                 "personalModelIds": ["c"]}}])
+        AgentInstaller.auto_model_routes()
+        self.assertEqual(list(AgentInstaller.list_model_routes()), ["c"])
+
+    def test_a_provider_already_on_the_proxy_and_a_missing_base_url_are_reported(self):
+        self._write([
+            {"providerId": "already",
+             "config": {"api": {"baseUrl": AgentInstaller.PROXY_BASE_URL}, "modelOrder": ["glm"]}},
+            {"providerId": "account:zai", "config": {"modelOrder": ["GLM-5.3"]}},
+            {"providerId": "no-models", "config": {"api": {"baseUrl": "https://x.example/v1"}}},
+        ])
+        added, notes = AgentInstaller.auto_model_routes()
+        self.assertEqual(added, 0)
+        self.assertEqual(AgentInstaller.list_model_routes(), {})
+        joined = " | ".join(notes)
+        self.assertIn("already: already points at the proxy", joined)
+        self.assertIn("account:zai: no base URL", joined)
+        self.assertIn("no-models: no models declared", joined)
+
+    def test_a_second_run_changes_nothing_but_keeps_the_routes(self):
+        self._write([{"providerId": "p",
+                      "config": {"api": {"baseUrl": "https://gw.example.com/v1"},
+                                 "modelOrder": ["m1", "m2"]}}])
+        AgentInstaller.auto_model_routes()
+        before = AgentInstaller.list_model_routes()
+        AgentInstaller.auto_model_routes()
+        self.assertEqual(AgentInstaller.list_model_routes(), before)
+
+    def test_a_missing_or_broken_file_is_not_a_crash(self):
+        self.assertEqual(AgentInstaller.auto_model_routes(), (0, []))
+        with open(self.provider_config, "w", encoding="utf-8") as f:
+            f.write("{not json")
+        self.assertEqual(AgentInstaller.auto_model_routes(), (0, []))
+
+
 if __name__ == "__main__":
     unittest.main()
