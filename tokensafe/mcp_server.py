@@ -1712,11 +1712,9 @@ TOOLS = [{'name': 'smart_read_file',
                                             'description': 'Output format (default json)'}}}},
  {'name': 'run_helper',
   'annotations': {'readOnlyHint': False},
-  'description': "Utilities: 'guard' (protocol + destructive-command checks on a shell command; it is not a sandbox "
-                 "and does not vet every credential or download), 'review' (pre-PR gate), 'web' (fetch a page), "
-                 "'compute' (restricted Python over repo files), 'sanitize' (a command), 'diff' (a patch), "
-                 "'expand' (restore a folded block), 'deps' (a lockfile's version for one package), "
-                 "'compress' (compact a request or tool output), 'dict' (message catalogs).",
+  'description': "Utilities. 'guard' checks a command against the protocol and destructive patterns; it is not a "
+                 "sandbox and does not vet every credential or download. Others: 'review', 'web', 'compute', "
+                 "'sanitize', 'diff', 'expand', 'deps', 'compress', 'dict'.",
   'inputSchema': {'type': 'object',
                   'properties': {'action': {'type': 'string',
                                             'enum': ['guard',
@@ -1727,9 +1725,9 @@ TOOLS = [{'name': 'smart_read_file',
                                                      'diff',
                                                      'expand']},
                                  'command': {'type': 'string',
-                                             'description': 'sanitize/guard: the shell command to check; compress: text to compact'},
+                                             'description': 'sanitize/guard/compress: shell command or text'},
                                  'code': {'type': 'string',
-                                          'description': 'compress: source or tool output to compact (prompt is a request)'},
+                                          'description': 'compress: source or tool output'},
                                  'program': {'type': 'string',
                                              'description': ("compute: restricted Python source. INPUT = "
                                                              "{\"root\": abs, \"files\": [{\"path\", \"text\"}]}; "
@@ -1744,14 +1742,14 @@ TOOLS = [{'name': 'smart_read_file',
                                  'max_result_bytes': {'type': 'integer',
                                                       'description': 'compute: JSON result cap (default 64 KiB)'},
                                  'file_path': {'type': 'string',
-                                               'description': 'image: the image file; dict/diff: project file'},
+                                               'description': 'image/dict/diff: target file'},
                                  'diff': {'type': 'string',
-                                          'description': 'diff: the raw patch text to slice'},
+                                          'description': 'diff: raw patch text'},
 
                                  'package_name': {'type': 'string',
-                                                  'description': 'deps: the package whose version you want (required by deps)'},
+                                                  'description': 'deps: required; package to look up'},
                                  'lockfile_path': {'type': 'string',
-                                                   'description': 'deps: explicit lockfile; default: found from root/cwd'},
+                                                   'description': 'deps: explicit lockfile (default: from root)'},
 
                                  'url': {'type': 'string',
                                          'description': 'web: URL to fetch (or urls: list of URLs)'},
@@ -1765,7 +1763,7 @@ TOOLS = [{'name': 'smart_read_file',
                                  'query': {'type': 'string',
                                            'description': 'web: rank page sections against these terms (BM25)'},
                                  'hash': {'type': 'string',
-                                          'description': 'expand: the 8-char handle from a fold marker'},
+                                          'description': 'expand: fold-marker handle'},
 
                                  'offset': {'type': 'integer',
                                             'minimum': 0,
@@ -1774,11 +1772,11 @@ TOOLS = [{'name': 'smart_read_file',
                                            'minimum': 1,
                                            'description': 'expand: max lines per page (omit: as many as fit one response)'},
                                  'image_path': {'type': 'string',
-                                                'description': 'image: path to downscale'},
+                                                'description': 'image: file to downscale'},
                                  'max_edge': {'type': 'integer',
-                                              'description': 'image: max pixel edge after downscale (default 1024)'},
+                                              'description': 'image: max edge in px (1024)'},
                                  'prompt': {'type': 'string',
-                                            'description': 'compress: the natural-language request to compact'},
+                                            'description': 'compress: request text'},
 
                                  'expect': {'type': 'array',
                                             'items': {'type': 'string'},
@@ -8065,20 +8063,27 @@ def _drop_slice_prelude(text: str) -> str:
     The skeleton header is kept (it names the symbol and version); only the
     dependency bodies/signatures between it and the target are removed, so folding
     a long result keeps the declaration the caller asked for.
+
+    Only the header region is scanned — the marker line and the comment lines
+    that follow it. The first version matched the phrase anywhere in the text,
+    so asking for `_drop_slice_prelude` itself (whose body contains that exact
+    string literal) removed its own first statement and twenty lines after it.
     """
     lines = text.split("\n")
     kept: List[str] = []
     i = 0
     while i < len(lines):
         line = lines[i]
-        if "1-hop external dependencies" in line.lower():
+        stripped = line.strip()
+        in_header = not stripped or stripped.startswith(("#", "//"))
+        if in_header and "1-hop external dependencies" in line.lower():
             i += 1
             while i < len(lines):
-                stripped = lines[i].strip()
-                if stripped == "":
+                nxt = lines[i].strip()
+                if nxt == "":
                     i += 1
                     break
-                if stripped.startswith(("#", "//", "-", "import ", "from ")):
+                if nxt.startswith(("#", "//", "-", "import ", "from ")):
                     i += 1
                     continue
                 break
