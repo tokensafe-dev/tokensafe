@@ -21,6 +21,7 @@ from tokensafe.win_paths import quote_hook_command
 import signal
 import subprocess
 import time
+from urllib.parse import urlparse
 from typing import Dict, List, Any, Optional, Tuple
 
 RESET = "\033[0m"
@@ -1639,6 +1640,17 @@ class AgentInstaller:
         return "__models__"
 
     @classmethod
+    def _is_proxy_url(cls, url: str) -> bool:
+        """True when this URL points back at the proxy daemon itself."""
+        try:
+            parsed = urlparse(str(url or "").strip())
+            host = (parsed.hostname or "").lower()
+            port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        except Exception:
+            return False
+        return host in ("localhost", "127.0.0.1", "::1") and port == cls.PROXY_PORT
+
+    @classmethod
     def register_model_route(cls, model: str, upstream_url: str) -> Tuple[bool, str]:
         """Routes one model name to a provider base URL.
 
@@ -1652,6 +1664,8 @@ class AgentInstaller:
             return (False, "model and upstream URL are both required")
         if not url.startswith(("http://", "https://")):
             return (False, f"upstream must be an http(s) URL: {url}")
+        if cls._is_proxy_url(url):
+            return (False, f"upstream is the proxy itself ({url}) — that would loop; use the provider's real base URL")
         path = cls._proxy_routes_path()
         try:
             os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -1762,8 +1776,12 @@ class AgentInstaller:
             if not base_url:
                 notes.append(f"{provider}: no base URL in provider_config.json — add a route by hand")
                 continue
-            if base_url == cls.PROXY_BASE_URL.rstrip("/"):
-                notes.append(f"{provider}: already points at the proxy")
+            if cls._is_proxy_url(base_url):
+                hint = f"tokensafe proxy route add --model {models[0]} --upstream <real base URL>"
+                notes.append(
+                    f"{provider}: base URL is the proxy — its traffic needs a route to "
+                    f"the real upstream: {hint}"
+                )
                 continue
             for model in models:
                 ok, _msg = cls.register_model_route(model, base_url)

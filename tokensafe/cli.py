@@ -2376,10 +2376,22 @@ def main(argv: Optional[List[str]] = None):
             from tokensafe.installer import AgentInstaller
             report = AgentInstaller.proxy_on()
             d, w = report["daemon"], report["wiring"]
+            z = report.get("wiring_zcode")
+            # Same step install/update run: a custom provider's key is encrypted,
+            # so the model name is the only handle that can route it here.
+            routes_added, route_notes = AgentInstaller.auto_model_routes()
             print(f"\n\033[1m\033[36m⚡ TOKENSAFE PROXY SETUP ⚡\033[0m\n")
             print(f"  Daemon:    {'✔ ' + d['message'] if d['ok'] else '✖ ' + d['message']}")
             print(f"  Health:    {'✔ proxy answering on 127.0.0.1:8765' if report['health'] else '✖ not reachable'}")
             print(f"  Wiring:    {'✔ ' + w['message'] if w['ok'] else '✖ ' + w['message']}")
+            if z:
+                print(f"  ZCode:     {'✔ ' + z['message'] if z['ok'] else '✖ ' + z['message']}")
+            if routes_added:
+                print(f"  Routes:    ✔ {routes_added} model route(s) registered for ZCode custom providers")
+            elif route_notes:
+                print("  Routes:    ○ nothing to add")
+            for note in route_notes:
+                print(f"             {note}")
             if report["manual_steps"]:
                 print("  Manual (not auto-wirable):")
                 for step in report["manual_steps"]:
