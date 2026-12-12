@@ -3048,7 +3048,9 @@ def main(argv: Optional[List[str]] = None):
             # Sync local token metrics
             try:
                 from tokensafe.telemetry_sync import TelemetrySync
-                sync_res = TelemetrySync.sync(license_key=lic_key, timeout=3.0)
+                # 15 s covers a 100-event batch (3.3-4.2 s measured); the old 3 s
+                # never completed one and left the dashboard empty.
+                sync_res = TelemetrySync.sync(license_key=lic_key, timeout=15.0)
                 if sync_res.get("success") and sync_res.get("synced_events", 0) > 0:
                     print(f"  \033[36m✔ Synced {sync_res['synced_events']:,} optimization events to your cloud dashboard.\033[0m\n")
             except Exception:
@@ -3147,7 +3149,8 @@ def main(argv: Optional[List[str]] = None):
             # Automatically sync existing local token metrics to newly activated license
             try:
                 from tokensafe.telemetry_sync import TelemetrySync
-                sync_res = TelemetrySync.sync(license_key=key, timeout=3.0)
+                # Same 100-event batch budget as the login path above.
+                sync_res = TelemetrySync.sync(license_key=key, timeout=15.0)
                 if sync_res.get("success") and sync_res.get("synced_events", 0) > 0:
                     print(f"  \033[36m✔ Synced {sync_res['synced_events']:,} past optimization events to cloud dashboard.\033[0m")
             except Exception:
