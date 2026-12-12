@@ -910,7 +910,13 @@ if __name__ == "__main__":
 
     worker_marker = f"worker:{os.getpid()}"
     try:
-        res = TelemetrySync.sync(timeout=2.5 if is_bg else 10.0, verbose=not is_bg)
+        # A 100-event batch takes seconds against the hosted API: every event
+        # that carries savings is also written to live_events, one round trip
+        # each (measured 2026-12-12: 3.3-4.2 s per 100 events vs 0.5 s for a
+        # batch that publishes nothing). The old 2.5 s worker budget timed out
+        # on every tick and the backlog never drained. The worker is detached,
+        # so a longer read budget costs no user-facing time.
+        res = TelemetrySync.sync(timeout=15.0 if is_bg else 30.0, verbose=not is_bg)
         if not is_bg:
             print(json.dumps(res, indent=2))
     finally:

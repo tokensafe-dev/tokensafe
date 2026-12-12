@@ -524,5 +524,58 @@ class TestTelemetryLicenseGate(unittest.TestCase):
         self.assertEqual(TelemetrySync.get_sync_status()["license_state"], "invalid")
 
 
+class TestSyncTimeoutBudget(unittest.TestCase):
+    """The sync timeout must fit one full batch, not one round of a small one.
+
+    A 100-event batch answered by the hosted API takes 3.3-4.2 s (measured
+    2026-12-12) because every event with savings is also written to
+    live_events, one round trip each. The detached worker ran with a 2.5 s
+    budget, so every tick died with "read operation timed out" and 426
+    failures accumulated behind an empty dashboard while local metrics
+    looked healthy."""
+
+    @staticmethod
+    def _script_timeouts(path):
+        """Returns the (background, foreground) budgets of the module entry point."""
+        import ast
+        import pathlib
+
+        tree = ast.parse(pathlib.Path(path).read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+                continue
+            if node.func.attr != "sync":
+                continue
+            for word in node.keywords:
+                if word.arg == "timeout" and isinstance(word.value, ast.IfExp):
+                    return word.value.body.value, word.value.orelse.value
+        raise AssertionError("no conditional sync timeout found")
+
+    def test_worker_budget_covers_a_full_batch(self):
+        worker, foreground = self._script_timeouts(ts_mod.__file__)
+        self.assertGreaterEqual(worker, 10.0, "detached worker must allow > 4 s per batch")
+        self.assertGreaterEqual(foreground, 20.0)
+
+    def test_activation_syncs_share_the_batch_budget(self):
+        import ast
+        import pathlib
+
+        cli_path = os.path.join(os.path.dirname(os.path.abspath(ts_mod.__file__)), "cli.py")
+        tree = ast.parse(pathlib.Path(cli_path).read_text(encoding="utf-8"))
+        budgets = []
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+                continue
+            if node.func.attr != "sync":
+                continue
+            kwargs = {word.arg: word.value for word in node.keywords}
+            if "license_key" not in kwargs or "timeout" not in kwargs:
+                continue
+            budgets.append(kwargs["timeout"].value)
+        self.assertTrue(budgets, "expected the login/activate sync call sites")
+        for budget in budgets:
+            self.assertGreaterEqual(budget, 10.0, "activation sync must fit a full batch")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -567,6 +567,27 @@ for synthetic events.
   requested symbol that cannot fit is named with its exact line range instead
   of being dropped by a head/tail fold. `MCP_FOLD` records the estimated drop.
 
+### Fixed — telemetry drains its queue again
+
+**The background worker's budget now fits a batch.** Hooks spawn
+`python -m tokensafe.telemetry_sync --background`, which granted 2.5 s per
+request; a 100-event batch against the hosted API takes 3.3–4.2 s, so every
+tick ended in "Network error during sync: The read operation timed out". One
+machine carried 426 consecutive failures (last success 2026-12-10) and 7 560
+pending events: local metrics looked healthy while the dashboard stayed flat.
+The worker now allows 15 s — it is a detached process, so nothing user-facing
+waits — the module entry point 30 s, and `tokensafe login` /
+`tokensafe activate` share the same 15 s budget instead of 3 s.
+
+**Where the seconds actually go (measured).** A 100-event sync POST takes
+3.3–4.2 s, but a batch whose events carry no savings takes ~0.5 s: the cost
+is one `live_events` round trip per published event in the API's live bus,
+not the SQL pipeline (2.7–5.8 ms for 100 events against a local SQLite copy).
+Licensed and anonymous batches time the same, so this was a client budget
+problem either way. `tests/test_telemetry_sync.py::TestSyncTimeoutBudget`
+parses the engine and CLI files and fails if any sync budget drops below one
+full batch.
+
 ## 5.10.11
 
 ### Fixed
