@@ -756,6 +756,20 @@ class TestCliEndToEnd(unittest.TestCase):
         with open(os.path.join(self.publish_dir, "latest.md"), encoding="utf-8") as handle:
             self.assertIn("| solved | 1 |", handle.read())
 
+    def test_a_rule_variant_is_named_by_the_flag(self):
+        variant = os.path.join(tempfile.mkdtemp(prefix="ts_eval_rule_cli_"), "v2.txt")
+        with open(variant, "w", encoding="utf-8") as handle:
+            handle.write("RULE TEXT v2")
+        env = dict(os.environ, DEEPSEEK_API_KEY="test-key", TOKENSAFE_TELEMETRY_DISABLED="1")
+        proc = subprocess.run(
+            [sys.executable, "-m", "tokensafe.cli", "eval", "--tasks", self.tasks,
+             "--repo", self.repo, "--arms", "default+rule@v2",
+             "--rule", f"v2={variant}", "--dry-run"],
+            cwd=PROJECT_ROOT, env=env, capture_output=True, text=True, timeout=120,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("v2", json.loads(proc.stdout)["rules"])
+
     def test_a_misspelled_arm_stops_before_the_provider_is_called(self):
         _ProviderStub.status = 200
         _ProviderStub.requests = []

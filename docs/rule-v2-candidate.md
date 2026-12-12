@@ -10,7 +10,7 @@ shipped text. The swap waits for one measurement:
 
 ```bash
 tokensafe eval --tasks docs/eval-tasks.example.json --repo . \
-  --arms default+rule@shipped,default+rule@v2 --rule docs/rule-v2-candidate.txt \
+  --arms default+rule@shipped,default+rule@v2 --rule v2=docs/rule-v2-candidate.txt \
   --runs 5 --budget 0.40 --json
 ```
 

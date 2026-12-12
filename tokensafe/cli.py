@@ -2070,17 +2070,23 @@ def main(argv: Optional[List[str]] = None):
         for _i, _arg in enumerate(args):
             if _arg == '--rule' and _i + 1 < len(args):
                 rule_paths.append(args[_i + 1])
-            elif _arg.startswith('--rule='):
-                rule_paths.append(_arg.split('=', 1)[1])
         rules: Dict[str, str] = {}
-        for _path in rule_paths:
+        for _spec in rule_paths:
+            # `--rule NAME=PATH` names a variant; a bare path is named by its stem.
+            _name = ""
+            _path = _spec
+            if "=" in _spec:
+                _candidate_name, _candidate_path = _spec.split("=", 1)
+                if _candidate_name.strip() and _candidate_path.strip():
+                    _name, _path = _candidate_name.strip(), _candidate_path.strip()
             try:
                 with open(_path, "r", encoding="utf-8") as _handle:
                     _text = _handle.read()
             except OSError as _exc:
                 print(f"\n  eval: --rule is not readable: {_exc}\n")
                 sys.exit(1)
-            _name = os.path.splitext(os.path.basename(_path))[0]
+            if not _name:
+                _name = os.path.splitext(os.path.basename(_path))[0]
             rules.setdefault(_name, _text)
         if rules:
             # `+rule` without a name means the first --rule file; `@shipped`
