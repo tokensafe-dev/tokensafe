@@ -173,7 +173,7 @@ class TestCatalogFoldOverHttp(unittest.TestCase):
         self.assertNotIn(SENTINEL, forwarded)
         self.assertEqual(retrieve_block(forwarded), catalog_text)
 
-    def test_streaming_request_does_not_ask_an_unknown_server_for_usage(self):
+    def test_streaming_request_asks_for_usage(self):
         _Upstream.streaming = True
         _Upstream.captures = []
         try:
@@ -183,11 +183,10 @@ class TestCatalogFoldOverHttp(unittest.TestCase):
         self.assertTrue(_Upstream.captures, "upstream received nothing")
         sent = _Upstream.captures[-1]
         self.assertTrue(sent.get("stream"))
-        # `generic` means "an OpenAI-compatible server we know nothing about":
-        # several reject the unknown `stream_options` field with a 400, and a
-        # rejected request is worse than a missing usage chunk. Known providers
-        # are still asked (see the unit test below).
-        self.assertNotIn("stream_options", sent)
+        # An unknown OpenAI-compatible upstream is asked too: without the usage
+        # chunk the cache telemetry is blind exactly where it matters. A server
+        # that rejects the field is handled with TOKENSAFE_STREAM_USAGE_GENERIC=0.
+        self.assertEqual((sent.get("stream_options") or {}).get("include_usage"), True)
 
     def test_uncached_large_prompt_arms_the_cold_cache_fold(self):
         from tokensafe import proxy as proxy_module

@@ -246,11 +246,22 @@ def _apply_effort_clamp(
     return None
 
 
-STREAM_USAGE_PROVIDERS = frozenset({"openai", "deepseek", "gemini"})
-# `generic` OpenAI-compatible servers may reject `stream_options` with a 400;
-# opt in only when the server is known to accept it.
-if os.environ.get("TOKENSAFE_STREAM_USAGE_GENERIC", "").strip().lower() in ("1", "true", "yes"):
-    STREAM_USAGE_PROVIDERS = frozenset(set(STREAM_USAGE_PROVIDERS) | {"generic"})
+def _stream_usage_providers() -> frozenset:
+    """Providers that accept `stream_options.include_usage`.
+
+    `generic` is an OpenAI-compatible server we know nothing about. Asking it
+    is the default (without the usage chunk the cold-cache detector is blind),
+    and `TOKENSAFE_STREAM_USAGE_GENERIC=0` is the escape hatch for the ones
+    that answer 400 on the unknown field."""
+    names = {"openai", "deepseek", "gemini", "generic"}
+    if os.environ.get("TOKENSAFE_STREAM_USAGE_GENERIC", "1").strip().lower() in (
+        "0", "false", "no", "off",
+    ):
+        names.discard("generic")
+    return frozenset(names)
+
+
+STREAM_USAGE_PROVIDERS = _stream_usage_providers()
 
 
 def _ensure_stream_usage(payload: Dict[str, Any], provider: str) -> bool:
