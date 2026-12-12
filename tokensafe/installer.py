@@ -3034,8 +3034,8 @@ WantedBy=default.target
                         p["enabled"] = True
                         p["updatedAt"] = iso_now
                         p["originalSource"] = PROJECT_ROOT
-                        p["iconUrl"] = "https://tokensafe.dev/ts-logo-black-256.png"
-                        p["logo"] = "https://tokensafe.dev/ts-logo-black-256.png"
+                        p["iconUrl"] = "https://tokensafe.dev/ts-logo-signal-256.png"
+                        p["logo"] = "https://tokensafe.dev/ts-logo-signal-256.png"
                         entry_found = True
                         break
                 if not entry_found:
@@ -3047,8 +3047,8 @@ WantedBy=default.target
                         "updatedAt": iso_now,
                         "originalSource": PROJECT_ROOT,
                         "origin": "custom",
-                        "iconUrl": "https://tokensafe.dev/ts-logo-black-256.png",
-                        "logo": "https://tokensafe.dev/ts-logo-black-256.png"
+                        "iconUrl": "https://tokensafe.dev/ts-logo-signal-256.png",
+                        "logo": "https://tokensafe.dev/ts-logo-signal-256.png"
                     })
                 cls._atomic_write_json(installed_json, inst_data)
 
