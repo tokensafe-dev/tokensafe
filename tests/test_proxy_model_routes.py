@@ -92,6 +92,14 @@ class TestMisrouteGuard(_RoutesFile):
         # A routed request is forwarded.
         self.assertEqual(proxy_mod.unrouted_reason("https://api.deepseek.com/v1", "k", "deepseek-chat"), "")
 
+    def test_a_route_that_points_at_the_proxy_is_treated_as_absent(self):
+        # Hand-written or stale: the upstream is this daemon, so forwarding would
+        # recurse until the sockets run out. The guard must answer instead.
+        with open(self.routes_path, "w", encoding="utf-8") as f:
+            json.dump({proxy_mod.MODEL_ROUTES_KEY: {"loop": "http://127.0.0.1:8765/v1"}}, f)
+        self.assertEqual(proxy_mod._apply_route_override("anything", "", "loop"), "")
+        self.assertIn("no upstream route", proxy_mod.unrouted_reason("", "k", "loop"))
+
     def test_an_unwired_proxy_keeps_the_old_behaviour(self):
         # No routes at all: a manual `tokensafe proxy` with config keys.
         self.assertEqual(proxy_mod.unrouted_reason("", "k", "m"), "")
@@ -176,9 +184,28 @@ class TestAutoModelRoutes(_RoutesFile):
         self.assertEqual(added, 0)
         self.assertEqual(AgentInstaller.list_model_routes(), {})
         joined = " | ".join(notes)
-        self.assertIn("already: already points at the proxy", joined)
+        self.assertIn("already: base URL is the proxy", joined)
+        self.assertIn("proxy route add --model glm --upstream <real base URL>", joined)
         self.assertIn("account:zai: no base URL", joined)
         self.assertIn("no-models: no models declared", joined)
+
+    def test_a_proxy_base_url_with_a_path_is_still_the_proxy(self):
+        # Anthropic-shaped providers carry a path (…:8765/anthropic); the host and
+        # port are what decide that the upstream is the proxy, not the string.
+        self._write([{"providerId": "deepseek",
+                      "config": {"api": {"type": "anthropic-messages",
+                                         "baseUrl": AgentInstaller.PROXY_BASE_URL + "/anthropic"},
+                                 "modelOrder": ["deepseek-chat"]}}])
+        added, notes = AgentInstaller.auto_model_routes()
+        self.assertEqual(added, 0)
+        self.assertEqual(AgentInstaller.list_model_routes(), {})
+        self.assertIn("route to the real upstream", " ".join(notes))
+
+    def test_a_route_that_names_the_proxy_itself_is_refused(self):
+        ok, msg = AgentInstaller.register_model_route("deepseek-chat", AgentInstaller.PROXY_BASE_URL)
+        self.assertFalse(ok)
+        self.assertIn("would loop", msg)
+        self.assertEqual(AgentInstaller.list_model_routes(), {})
 
     def test_a_second_run_changes_nothing_but_keeps_the_routes(self):
         self._write([{"providerId": "p",
@@ -194,6 +221,35 @@ class TestAutoModelRoutes(_RoutesFile):
         with open(self.provider_config, "w", encoding="utf-8") as f:
             f.write("{not json")
         self.assertEqual(AgentInstaller.auto_model_routes(), (0, []))
+
+
+class TestProxyOnRegistersRoutes(unittest.TestCase):
+    """`proxy on` is the path a user takes after adding a provider by hand, so it
+    must leave the same routes behind as install/update do."""
+
+    def test_cli_proxy_on_registers_model_routes(self):
+        import contextlib
+        import io
+
+        from tokensafe import cli
+
+        report = {
+            "daemon": {"ok": True, "message": "launchd daemon installed"},
+            "wiring": {"ok": True, "message": "claude wired"},
+            "wiring_zcode": {"ok": True, "message": "ZCode wired"},
+            "health": True,
+            "manual_steps": [],
+        }
+        with patch.object(AgentInstaller, "proxy_on", return_value=report), \
+                patch.object(AgentInstaller, "auto_model_routes",
+                             return_value=(1, ["p: no base URL"])) as routes:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                cli.main(["proxy", "on"])
+        routes.assert_called_once()
+        text = out.getvalue()
+        self.assertIn("1 model route(s) registered", text)
+        self.assertIn("no base URL", text)
 
 
 if __name__ == "__main__":

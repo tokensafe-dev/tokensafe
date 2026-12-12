@@ -112,7 +112,8 @@ class RepairModeTest(unittest.TestCase):
              patch.object(AgentInstaller, "_refresh_global_rules", return_value={"changed": [], "errors": {}}), \
              patch.object(AgentInstaller, "_write_wiring_state"), \
              patch.object(AgentInstaller, "_ensure_tokensafe_ui_global"), \
-             patch.object(AgentInstaller, "_looks_like_project", return_value=False):
+             patch.object(AgentInstaller, "_looks_like_project", return_value=False), \
+             patch.object(AgentInstaller, "_ensure_proxy_default"):
             AgentInstaller.install_all()
         install_root.assert_called_once()
 

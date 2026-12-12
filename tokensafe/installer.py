@@ -21,6 +21,7 @@ from tokensafe.win_paths import quote_hook_command
 import signal
 import subprocess
 import time
+from urllib.parse import urlparse
 from typing import Dict, List, Any, Optional, Tuple
 
 RESET = "\033[0m"
@@ -1639,6 +1640,17 @@ class AgentInstaller:
         return "__models__"
 
     @classmethod
+    def _is_proxy_url(cls, url: str) -> bool:
+        """True when this URL points back at the proxy daemon itself."""
+        try:
+            parsed = urlparse(str(url or "").strip())
+            host = (parsed.hostname or "").lower()
+            port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        except Exception:
+            return False
+        return host in ("localhost", "127.0.0.1", "::1") and port == cls.PROXY_PORT
+
+    @classmethod
     def register_model_route(cls, model: str, upstream_url: str) -> Tuple[bool, str]:
         """Routes one model name to a provider base URL.
 
@@ -1652,6 +1664,8 @@ class AgentInstaller:
             return (False, "model and upstream URL are both required")
         if not url.startswith(("http://", "https://")):
             return (False, f"upstream must be an http(s) URL: {url}")
+        if cls._is_proxy_url(url):
+            return (False, f"upstream is the proxy itself ({url}) — that would loop; use the provider's real base URL")
         path = cls._proxy_routes_path()
         try:
             os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -1762,8 +1776,12 @@ class AgentInstaller:
             if not base_url:
                 notes.append(f"{provider}: no base URL in provider_config.json — add a route by hand")
                 continue
-            if base_url == cls.PROXY_BASE_URL.rstrip("/"):
-                notes.append(f"{provider}: already points at the proxy")
+            if cls._is_proxy_url(base_url):
+                hint = f"tokensafe proxy route add --model {models[0]} --upstream <real base URL>"
+                notes.append(
+                    f"{provider}: base URL is the proxy — its traffic needs a route to "
+                    f"the real upstream: {hint}"
+                )
                 continue
             for model in models:
                 ok, _msg = cls.register_model_route(model, base_url)
@@ -2125,6 +2143,11 @@ WantedBy=default.target
         return wired
 
     @classmethod
+    def _proxy_daemon_supported(cls) -> bool:
+        """launchd (macOS) and systemd (Linux) are the only backends that exist."""
+        return sys.platform == "darwin" or sys.platform.startswith("linux")
+
+    @classmethod
     def _ensure_proxy_default(cls, context: str = "install", fresh_bin: Optional[str] = None) -> None:
         """Ultimate default-on proxy assertion for install/update flows: TokenSafe
         is the primary LLM route for every wire-able agent. Daemon is installed and
@@ -2134,6 +2157,17 @@ WantedBy=default.target
         try:
             if os.environ.get("TOKENSAFE_PROXY_DISABLED", "").strip().lower() in ("1", "true", "yes"):
                 print(f"  {DIM}ℹ TokenSafe proxy left off (TOKENSAFE_PROXY_DISABLED is set). Enable anytime: tokensafe proxy on{RESET}")
+                return
+            if not cls._proxy_daemon_supported():
+                # Nothing keeps the proxy up on this OS, so pointing an agent at
+                # 127.0.0.1:8765 would only break it: register the routes (a file
+                # that is harmless until something listens) and say what to run.
+                added, notes = cls.auto_model_routes()
+                if added:
+                    print(f"  {GREEN}✔{RESET} Proxy model routes: {added} registered for ZCode custom providers")
+                for note in notes:
+                    print(f"    {DIM}{note}{RESET}")
+                print(f"  {DIM}ℹ TokenSafe proxy has no background service on this OS — start it with `tokensafe proxy`{RESET}")
                 return
             if fresh_bin:
                 # Re-assert via the freshly upgraded binary so the daemon plist
@@ -3770,6 +3804,12 @@ WantedBy=default.target
             proj_res = {"created_rules": []}
         else:
             proj_res = cls.install_project(cwd) if cls._looks_like_project(cwd) else {"created_rules": []}
+        # The proxy is the default route for every wire-able agent. Every install
+        # entry point funnels through here — `install --all`, `--all-detected`,
+        # a non-TTY install, and the .exe bootstrapper's silent Provision — so the
+        # daemon, the provider clones and the model routes for custom providers
+        # are re-claimed wherever an install happens, not only in the wizard.
+        cls._ensure_proxy_default("install")
         return {
             "agents": results,
             "project_rules": proj_res.get("created_rules", []),
@@ -4381,6 +4421,41 @@ WantedBy=default.target
         return candidates[0] if candidates else None
 
     @classmethod
+    def _reclaim_after_exe_update(cls, restart_mcp: bool = True) -> List[str]:
+        """Re-claims the proxy with the freshly installed engine after a silent Setup.
+
+        The Inno installer replaces the tree and provisions the Python runtime,
+        but its postinstall console is `skipifsilent`: an unattended update runs
+        no agent wiring at all. `repair` covers MCP/hooks/rules, and `proxy on`
+        covers the rest — daemon on the new code, provider clones and the model
+        routes for custom providers. Without it an .exe update leaves the old
+        daemon serving and custom providers unrouted.
+        """
+        from tokensafe import install_hygiene
+
+        ran: List[str] = []
+        bin_dir = install_hygiene.canonical_bin_dir()
+        if not bin_dir:
+            return ran
+        cmd = os.path.join(bin_dir, "tokensafe.cmd")
+        steps = []
+        # Default-on like every other install path, but never over the brake that
+        # promises to leave the machine untouched.
+        if os.environ.get("TOKENSAFE_PROXY_DISABLED", "").strip().lower() not in ("1", "true", "yes"):
+            steps.append(("proxy on", ["proxy", "on"], 600))
+        if restart_mcp:
+            steps.append(("MCP restart", ["repair", "--restart-mcp"], 300))
+        for label, args, timeout in steps:
+            try:
+                subprocess.run([cmd, *args], capture_output=True, text=True, timeout=timeout)
+                ran.append(label)
+            except Exception as exc:
+                print(f"  {YELLOW}⚠{RESET} {label} failed: {exc}")
+        if ran:
+            print(f"  {GREEN}✔{RESET} Re-claimed with the new engine: {', '.join(ran)}")
+        return ran
+
+    @classmethod
     def self_update(cls, yes: bool = False, restart_mcp: bool = True):
         """
         One-click self update for TokenSafe:
@@ -4405,16 +4480,7 @@ WantedBy=default.target
                     print(f"  {GREEN}✔{RESET} TokenSafe v{result.get('version')} is already current.")
                 elif result.get("ok") and action == "installed":
                     print(f"  {GREEN}✔{RESET} TokenSafe v{result.get('version')} installed.")
-                    if restart_mcp:
-                        bin_dir = install_hygiene.canonical_bin_dir()
-                        if bin_dir:
-                            try:
-                                subprocess.run(
-                                    [os.path.join(bin_dir, "tokensafe.cmd"), "repair", "--restart-mcp"],
-                                    capture_output=True, text=True, timeout=300,
-                                )
-                            except Exception:
-                                pass
+                    cls._reclaim_after_exe_update(restart_mcp=restart_mcp)
                     print(f"  {CYAN}→{RESET} Restart your agent host to load the new engine.")
                     sys.exit(0)
                 elif action == "declined":

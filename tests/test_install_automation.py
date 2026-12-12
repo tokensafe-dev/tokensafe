@@ -13,10 +13,53 @@ class InstallAutomationTest(unittest.TestCase):
              patch.object(installer.AgentInstaller, "_ensure_tokensafe_ui_global", return_value={}), \
              patch.object(installer.AgentInstaller, "_refresh_global_rules", return_value={"changed": [], "current": [], "errors": {}, "version": "x"}), \
              patch.object(installer.AgentInstaller, "_write_wiring_state", return_value=None), \
+             patch.object(installer.AgentInstaller, "_ensure_proxy_default"), \
              patch.object(installer.AgentInstaller, "install_project") as project:
             result = installer.AgentInstaller.install_all(force=False)
         project.assert_not_called()
         self.assertEqual(result["project_rules"], [])
+
+    def test_install_all_asserts_the_proxy_for_every_entry_point(self):
+        """`install --all`, `--all-detected` (the .exe bootstrapper's Provision)
+        and a non-TTY install all funnel through install_all; the proxy assertion
+        used to live only in run_interactive, so those paths wired the agents and
+        left the daemon unwired and custom providers unrouted."""
+        with patch("os.getcwd", return_value=installer.PROJECT_ROOT), \
+             patch.object(installer.AgentInstaller, "detect_available_agents", return_value={}), \
+             patch.object(installer.AgentInstaller, "_ensure_tokensafe_ui_global", return_value={}), \
+             patch.object(installer.AgentInstaller, "_refresh_global_rules", return_value={"changed": [], "current": [], "errors": {}, "version": "x"}), \
+             patch.object(installer.AgentInstaller, "_write_wiring_state", return_value=None), \
+             patch.object(installer.AgentInstaller, "_ensure_proxy_default") as proxy:
+            installer.AgentInstaller.install_all(force=True)
+        proxy.assert_called_once_with("install")
+
+
+class ProxyAssertionPlatformTest(unittest.TestCase):
+    """`install_all` asserts the proxy on every path now, so the assertion has to
+    stay honest on an OS where nothing can keep the daemon alive."""
+
+    def test_an_os_without_a_daemon_backend_registers_routes_and_wires_nobody(self):
+        with patch.object(installer.AgentInstaller, "_proxy_daemon_supported", return_value=False), \
+             patch.object(installer.AgentInstaller, "proxy_on") as proxy_on, \
+             patch.object(installer.AgentInstaller, "wire_proxy_config") as wired, \
+             patch.object(installer.AgentInstaller, "_wire_zcode_provider") as zcode, \
+             patch.object(installer.AgentInstaller, "auto_model_routes",
+                          return_value=(1, ["p: no base URL"])) as routes:
+            installer.AgentInstaller._ensure_proxy_default("install")
+        proxy_on.assert_not_called()
+        wired.assert_not_called()
+        zcode.assert_not_called()
+        routes.assert_called_once()
+
+    def test_a_supported_platform_installs_the_daemon_and_claims_the_agents(self):
+        with patch.object(installer.AgentInstaller, "_proxy_daemon_supported", return_value=True), \
+             patch.object(installer.AgentInstaller, "proxy_on", return_value={}) as proxy_on, \
+             patch.object(installer.AgentInstaller, "wire_proxy_config", return_value=(True, "ok")), \
+             patch.object(installer.AgentInstaller, "_wire_zcode_provider", return_value=(True, "ok")), \
+             patch.object(installer.AgentInstaller, "auto_model_routes", return_value=(0, [])), \
+             patch.object(installer.AgentInstaller, "_wait_proxy_health", return_value=True):
+            installer.AgentInstaller._ensure_proxy_default("install")
+        proxy_on.assert_called_once()
 
 
 class DoctorFixProjectRulesTest(unittest.TestCase):
