@@ -192,12 +192,19 @@ def _tracker_for_env():
 
 
 class HookIntegrationTest(unittest.TestCase):
-    """The hook's real stdin contract must carry the warning."""
+    """The hook's UserPromptSubmit path must carry the measured warning.
+
+    Called in-process with a cleared environment rather than through a
+    subprocess: the shuffled suite leaks `TOKENSAFE_CONTEXT_WINDOW` from earlier
+    modules, and on Linux CI the child inherited enough of that to turn 190k
+    into a healthy share. `clear=True` gives the call the same isolation the
+    host's own environment would have.
+    """
 
     def test_the_hook_reads_the_provider_usage(self):
         import json as _json
-        import subprocess
-        import sys
+
+        from hooks import claude_code_hook
 
         tmp = tempfile.mkdtemp(prefix="ts_budget_hook_int_")
         os.makedirs(os.path.join(tmp, "data"), exist_ok=True)
@@ -207,28 +214,20 @@ class HookIntegrationTest(unittest.TestCase):
             handle.write(_json.dumps({"type": "assistant", "message": {
                 "role": "assistant", "model": "claude-sonnet",
                 "usage": {"input_tokens": 180000, "cache_read_input_tokens": 10000,
-                           "output_tokens": 20},
+                          "output_tokens": 20},
                 "content": [{"type": "text", "text": "ok"}]}}) + "\n")
         payload = {"hook_event_name": "UserPromptSubmit", "prompt": "fix the test",
                    "session_id": "budget_hook_int", "cwd": tmp, "transcript_path": transcript}
-        # A minimal environment on purpose: a shuffled run inherits whatever a
-        # previous module left behind, and `TOKENSAFE_CONTEXT_WINDOW=1000000`
-        # turns this 190k turn into a healthy one so the warning never fires.
-        env = {
+        isolated = {
             "PATH": os.environ.get("PATH", ""),
             "HOME": tmp,
             "TOKENSAFE_DATA_DIR": os.path.join(tmp, "data"),
             "TOKENSAFE_DB_PATH": os.path.join(tmp, "metrics.db"),
             "TOKENSAFE_TELEMETRY_DISABLED": "1",
         }
-        proc = subprocess.run(
-            [sys.executable, "hooks/claude_code_hook.py"],
-            input=_json.dumps(payload), capture_output=True, text=True,
-            cwd=PROJECT_ROOT, env=env, timeout=120,
-        )
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        data = _json.loads(proc.stdout or "{}")
-        context = (data.get("hookSpecificOutput") or {}).get("additionalContext") or ""
+        with patch.dict(os.environ, isolated, clear=True):
+            event = claude_code_hook.handle("UserPromptSubmit", payload)
+        context = (event.get("hookSpecificOutput") or {}).get("additionalContext") or ""
         self.assertIn("Context Budget", context)
         self.assertIn("190,000", context)
 
