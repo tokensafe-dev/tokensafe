@@ -13,10 +13,25 @@ class InstallAutomationTest(unittest.TestCase):
              patch.object(installer.AgentInstaller, "_ensure_tokensafe_ui_global", return_value={}), \
              patch.object(installer.AgentInstaller, "_refresh_global_rules", return_value={"changed": [], "current": [], "errors": {}, "version": "x"}), \
              patch.object(installer.AgentInstaller, "_write_wiring_state", return_value=None), \
+             patch.object(installer.AgentInstaller, "_ensure_proxy_default"), \
              patch.object(installer.AgentInstaller, "install_project") as project:
             result = installer.AgentInstaller.install_all(force=False)
         project.assert_not_called()
         self.assertEqual(result["project_rules"], [])
+
+    def test_install_all_asserts_the_proxy_for_every_entry_point(self):
+        """`install --all`, `--all-detected` (the .exe bootstrapper's Provision)
+        and a non-TTY install all funnel through install_all; the proxy assertion
+        used to live only in run_interactive, so those paths wired the agents and
+        left the daemon unwired and custom providers unrouted."""
+        with patch("os.getcwd", return_value=installer.PROJECT_ROOT), \
+             patch.object(installer.AgentInstaller, "detect_available_agents", return_value={}), \
+             patch.object(installer.AgentInstaller, "_ensure_tokensafe_ui_global", return_value={}), \
+             patch.object(installer.AgentInstaller, "_refresh_global_rules", return_value={"changed": [], "current": [], "errors": {}, "version": "x"}), \
+             patch.object(installer.AgentInstaller, "_write_wiring_state", return_value=None), \
+             patch.object(installer.AgentInstaller, "_ensure_proxy_default") as proxy:
+            installer.AgentInstaller.install_all(force=True)
+        proxy.assert_called_once_with("install")
 
 
 class DoctorFixProjectRulesTest(unittest.TestCase):

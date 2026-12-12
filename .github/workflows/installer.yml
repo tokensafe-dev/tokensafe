@@ -88,6 +88,10 @@ jobs:
         # on a fresh home and from a checkout it must not touch HKCU PATH (the
         # 5.9.2 bug: the build directory was prepended and the uninstall
         # assertion failed, so the release shipped without TokenSafe-Setup.exe).
+        # The proxy is default-on inside install_all; this job tests PATH/marker
+        # only, and Windows has no daemon backend yet.
+        env:
+          TOKENSAFE_PROXY_DISABLED: '1'
         run: |
           $ErrorActionPreference = 'Stop'
           $tsHome = Join-Path $env:RUNNER_TEMP 'ts-home-repair'
