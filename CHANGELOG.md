@@ -2,6 +2,89 @@
 
 ## Unreleased
 
+### Fixed — the 2026-12-11 MCP tool audit
+
+Eleven defects found by driving every tool on an isolated stand and measuring
+1 630 symbols in the 40 largest engine modules. Version and tag are not bumped
+by this entry.
+
+**`smart_read_file(path, symbol)` no longer drops the body it was asked for.**
+The response carried "Full body" while the declaration was missing or cut for
+55 % of the measured symbols. `_focus_source_block` matched the raw source's
+first/last line against `ast.unparse` output, where quotes, comments and wraps
+differ, so it returned None and the generic head/tail fold removed exactly the
+requested function. Resolution now goes through the graph and anchors the
+declaration by its shape in the rendered text; a fold that cannot anchor it
+returns the declaration's own source lines verbatim, and a header says
+"declaration folded by this renderer; read lines X-Y" when the body really is
+absent. `::` and `.` qualified names are compared as one form, so
+`Class.method` resolves to its own class instead of the first textual hit.
+Measured: mis-slice 55 % → 0.4 % on the same sample.
+`tests/test_read_symbol_fidelity.py` and `test_read_fold_budget.py` pin it.
+
+**Pointers follow the conversation, and every editor enforces read coverage.**
+The delivered snapshot keyed on `mcp:<client>`, shared by every window, so a new
+conversation inherited pointers for files it never read; it now keys on the
+bound conversation. A symbol read records the declaration's line window.
+`edit_file`/`delete_range`/`move_range`/`rename_symbol` injected
+`allow_unread_range: True` into their synthetic payload, which made the guard
+unenforceable through four of five editors. The guard's threshold is now "a read
+could have been paged" (80 lines or 8 KB) instead of 80 lines only, so a large
+file is guarded and a 4-line file needs no prior read.
+
+**Edits cannot touch version-control state, and `create` + `overwrite` writes.**
+A hunk rewrote `.git/HEAD`; `.git`/`.hg`/`.svn`/`.tokensafe` paths are now
+refused on the realpath, so a symlink cannot launder them. `create` with
+`overwrite: true` on an existing file answered "Applied 1 file(s)" and wrote
+nothing, because the write loop treats any zero-hunk entry as a no-op.
+
+**`scoped_search` modes match their names.** `mode='git'` passed the search term
+as the git command line, so the first token failed the read-only allowlist and
+the mode could never run; the command is validated up front and a search term is
+refused with the contract. `scope='ext'` and `'subfolder'` became the literal
+extensions `.ext`/`.subfolder` and scanned nothing; they mean source extensions
+and the requested directory. The Python walkers now honour `.gitignore` like the
+ripgrep path already did.
+
+**`repo_map` names its targets.** A folder of repositories was accepted as one
+project root and crawled every child until the tool timeout (9 repos, 59 s); it
+now names the repositories and shows a working call. `depth=0`/`-1` were
+clamped to 1 in silence; a non-integer was swallowed. Both are errors now.
+
+**`run_helper` reads what it documents.** `compress` took `code`/`command` in
+the schema but only read `prompt`, so compacting source returned the empty
+PASS_THROUGH payload. `deps` never consulted `root`/`cwd`, so a lockfile
+relative to the named project resolved against the session workspace. The
+`guard` description promised "shell/code safety"; it is a protocol and
+destructive-command check, not a sandbox, and now says so.
+
+**`session_context` explains itself.** `budget` passed `transcript_path` straight
+through, so a directory, a missing file and no argument gave the identical
+payload with no hint that the number was an estimate. `turn` reported the
+version the importing module saw on disk rather than the engine the serving
+process loaded. `prune` without a transcript failed with a bare "missing
+required" the schema never mentioned.
+
+**`oumv` answers a cold graph.** `brief`/`index` built the graph inside the call
+and ran past the 30 s tool timeout on a cold repo while the warm `graph` action
+answered in 77 ms; they answer `{status: warming, retry: …}` and warm in the
+background. `mutate` on a directory reached the writer and failed as
+`[Errno 21] Is a directory: .tokensafe_atomic_xxx`; it is refused before
+anything is written.
+
+**A paused tool is an error, not empty data.** `smart_bundle` and the API
+surface map returned `isError: false` with only a quota banner when the monthly
+limit was reached, which reads as "no data" and invites a retry. They return
+`isError: true` plus `structuredContent.error = "quota_exceeded"`. Tools that can
+still degrade (a capped search, the raw diff, the first 250 lines of a read)
+keep answering normally.
+
+Schemas now document the parameters that were bare (`run_helper.code`,
+`command`, `package_name`, `lockfile_path`, `diff`, `hash`, `image_path`,
+`max_edge`, `prompt`; `session_context.transcript_path`, `model`;
+`repo_map.depth` with `minimum: 1`). `METRICS.md` states what `measured` means
+for synthetic events.
+
 ### Changed — a verify verdict is reused while nothing changed (5.14.1)
 
 - `apply_edits(verify=...)` caches a PASS under the command, the edited files'

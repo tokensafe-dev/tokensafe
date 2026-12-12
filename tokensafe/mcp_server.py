@@ -1573,7 +1573,9 @@ TOOLS = [{'name': 'smart_read_file',
                                  'path': {'type': 'string'},
                                  'root': {'type': 'string',
                                           'description': 'Workspace root for relative paths (default: session root)'},
-                                 'depth': {'type': 'integer'}}}},
+                                 'depth': {'type': 'integer',
+                                           'minimum': 1,
+                                           'description': 'tree: levels to list (1 = directories only, 2 = include files)'}}}},
  {'name': 'session_context',
   'annotations': {'readOnlyHint': False},
   'description': "Context hygiene: 'budget' (score S-F), 'compact' (fold transcript), 'prune' (drop "
@@ -1587,8 +1589,12 @@ TOOLS = [{'name': 'smart_read_file',
                                             'enum': ['budget', 'compact', 'prune', 'mistakes', 'metrics',
                                                      'turn', 'remember', 'recall', 'forget',
                                                      'recall_transcript', 'ingress_show', 'ingress_stats']},
-                                 'model': {'type': 'string'},
-                                 'transcript_path': {'type': 'string'},
+                                 'model': {'type': 'string',
+                                           'description': 'budget: model name, for its window size'},
+                                 'transcript_path': {'type': 'string',
+                                                     'description': ('budget/compact/prune: the host transcript file. '
+                                                                     'Required by prune; a directory or a missing path '
+                                                                     'is reported, and budget then falls back to an estimate')},
                                  'root': {'type': 'string',
                                           'description': "turn: workspace root for the footer (default: MCP "
                                                          "server root; pass it when the server cwd is another repo)"},
@@ -1720,8 +1726,10 @@ TOOLS = [{'name': 'smart_read_file',
                                                      'sanitize',
                                                      'diff',
                                                      'expand']},
-                                 'command': {'type': 'string'},
-                                 'code': {'type': 'string'},
+                                 'command': {'type': 'string',
+                                             'description': 'sanitize/guard: the shell command to check; compress: text to compact'},
+                                 'code': {'type': 'string',
+                                          'description': 'compress: source or tool output to compact (prompt is a request)'},
                                  'program': {'type': 'string',
                                              'description': ("compute: restricted Python source. INPUT = "
                                                              "{\"root\": abs, \"files\": [{\"path\", \"text\"}]}; "
@@ -1735,10 +1743,16 @@ TOOLS = [{'name': 'smart_read_file',
                                                            "their contents arrive in INPUT[\"files\"]")},
                                  'max_result_bytes': {'type': 'integer',
                                                       'description': 'compute: JSON result cap (default 64 KiB)'},
-                                 'file_path': {'type': 'string'},
-                                 'diff': {'type': 'string'},
-                                 'package_name': {'type': 'string'},
-                                 'lockfile_path': {'type': 'string'},
+                                 'file_path': {'type': 'string',
+                                               'description': 'image: the image file; dict/diff: project file'},
+                                 'diff': {'type': 'string',
+                                          'description': 'diff: the raw patch text to slice'},
+
+                                 'package_name': {'type': 'string',
+                                                  'description': 'deps: the package whose version you want (required by deps)'},
+                                 'lockfile_path': {'type': 'string',
+                                                   'description': 'deps: explicit lockfile; default: found from root/cwd'},
+
                                  'url': {'type': 'string',
                                          'description': 'web: URL to fetch (or urls: list of URLs)'},
                                  'urls': {'type': 'array',
@@ -1750,16 +1764,22 @@ TOOLS = [{'name': 'smart_read_file',
                                            'description': 'web: line range to read, e.g. "100-140"'},
                                  'query': {'type': 'string',
                                            'description': 'web: rank page sections against these terms (BM25)'},
-                                 'hash': {'type': 'string'},
+                                 'hash': {'type': 'string',
+                                          'description': 'expand: the 8-char handle from a fold marker'},
+
                                  'offset': {'type': 'integer',
                                             'minimum': 0,
                                             'description': 'expand: 0-based line offset for paging a large restore'},
                                  'limit': {'type': 'integer',
                                            'minimum': 1,
                                            'description': 'expand: max lines per page (omit: as many as fit one response)'},
-                                 'image_path': {'type': 'string'},
-                                 'max_edge': {'type': 'integer'},
-                                 'prompt': {'type': 'string'},
+                                 'image_path': {'type': 'string',
+                                                'description': 'image: path to downscale'},
+                                 'max_edge': {'type': 'integer',
+                                              'description': 'image: max pixel edge after downscale (default 1024)'},
+                                 'prompt': {'type': 'string',
+                                            'description': 'compress: the natural-language request to compact'},
+
                                  'expect': {'type': 'array',
                                             'items': {'type': 'string'},
                                             'description': 'bundle-probe: strings that must be present'},
@@ -4090,6 +4110,24 @@ def _oumv_cold_graph_response(tool: str, workspace: str, detail: str) -> dict:
     }
     return {"content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}],
             "isError": False, "_oumv_warming": True}
+
+
+def _oumv_await_warm(workspace: str, seconds: float = 2.5) -> bool:
+    """Give a cold graph a short chance to finish before answering "warming".
+
+    A small or medium repo builds its graph well inside the tool budget, so
+    short-circuiting every cold graph to "warming" turned a working answer into
+    a retry loop. Only a repo that cannot finish in the window is asked to
+    retry; the build continues in the background either way.
+    """
+    import time as _time
+    deadline = _time.monotonic() + max(0.0, float(seconds))
+    _oumv_warm_async(workspace)
+    while _time.monotonic() < deadline:
+        if _oumv_graph_warm(workspace):
+            return True
+        _time.sleep(0.05)
+    return _oumv_graph_warm(workspace)
 
 
 def _oumv_graph_warm(workspace: str) -> bool:
@@ -6917,9 +6955,9 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
             ws, ws_err = _oumv_workspace_arg(args)
             if ws_err:
                 return _fallback_error("oumv_brief", ws_err)
-            if ws and not _oumv_graph_warm(ws):
+            if ws and not _oumv_graph_warm(ws) and not _oumv_await_warm(ws):
                 return _oumv_cold_graph_response("brief", ws,
-                                                 "the static graph for this workspace is not built yet")
+                                                 "the static graph for this workspace is still being built")
             res = OUMVGateway.brief(target=tgt, symbol=sym, workspace_dir=ws, path=raw_path,
                                     verbose=bool(args.get("verbose")))
             # Deliberately do NOT seed the read cache: brief returns signatures,
@@ -7011,9 +7049,9 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                 return _fallback_error("oumv_index", ws_err)
             if not q:
                 return _fallback_error("oumv_index", "missing required 'query' (symbol name or substring)")
-            if ws and not _oumv_graph_warm(ws):
+            if ws and not _oumv_graph_warm(ws) and not _oumv_await_warm(ws):
                 return _oumv_cold_graph_response("index", ws,
-                                                 "the symbol index for this workspace is not built yet")
+                                                 "the symbol index for this workspace is still being built")
             res = OUMVGateway.index(query=q, kinds=kinds, limit=limit, workspace_dir=ws)
             return {"content": [{"type": "text", "text": json.dumps(res, indent=2, ensure_ascii=False)}]}
         except Exception as e:

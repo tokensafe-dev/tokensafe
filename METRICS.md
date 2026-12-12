@@ -19,6 +19,26 @@ Both labels appear in every surface that aggregates savings:
 
 **Reports lead with the `measured` number.** Estimated (counterfactual) savings, and legacy rollup mass that predates the split (see rule 3), are shown on their own labelled lines and are never summed into the headline or its USD value. `total_saved_tokens` (all bases summed) survives only as an API field for compatibility; quote `total_saved_tokens_measured`.
 
+### What `measured` does and does not mean
+
+For a read, a range slice or a guarded command the counterfactual is the same
+artefact at full size, so `measured` is literally metered I/O: the bytes the
+model received versus the bytes the same call would have produced.
+
+For `GRAPH_SKELETON`, `SCOPED_SEARCH`, `BATCH_EDIT`, `DIR_LIST` and the other
+synthetic events the "original" is **not** bytes that were metered in the same
+request — it is the size of the material the tool replaced (the whole file, the
+whole tree, the raw matches). They stay in the `measured` bucket because the
+delivered payload is a fact and the baseline is the same repository, not a
+guess about a model's alternative behaviour, but the delta is a **counterfactual
+of the replaced work**, not a byte-for-byte measurement of one request. Read
+them as "this much material did not enter the prompt", not as "this request was
+metered to be smaller".
+
+The distinction matters when the two are compared across tools: a `measured`
+token from `scoped_search` and a `measured` token from a range slice are not
+the same unit of evidence.
+
 ## Spend vs savings (5.12.0+)
 
 Two numbers that look alike and answer different questions:

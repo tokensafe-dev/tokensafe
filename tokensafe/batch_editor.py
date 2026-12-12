@@ -1507,6 +1507,14 @@ def _execute_batch_edits_impl(
             continue
         abs_path = real_target
 
+        # The OUMV policy file is the user's, not the agent's: an agent that could
+        # rewrite it could grant itself every permission it denies. Checked before
+        # the VCS guard so its own, more specific refusal is what the caller sees.
+        from tokensafe import oumv_home
+        if oumv_home.is_policy_config_path(abs_path):
+            failed_files.append({"path": rel_path, "error": oumv_home.policy_edit_refusal(abs_path)})
+            continue
+
         # Version-control and service state are never the agent's to edit. A hunk
         # rewrote <repo>/.git/HEAD in the 2026-12-11 audit, which breaks or
         # hijacks the repository (a planted hook runs on the next git command).
@@ -1517,13 +1525,6 @@ def _execute_batch_edits_impl(
                 "error": ("Refusing to edit version-control or service state "
                           f"('{_vcs_segment(real_target, real_base)}/'); edit project files instead."),
             })
-            continue
-
-        # The OUMV policy file is the user's, not the agent's: an agent that could
-        # rewrite it could grant itself every permission it denies.
-        from tokensafe import oumv_home
-        if oumv_home.is_policy_config_path(abs_path):
-            failed_files.append({"path": rel_path, "error": oumv_home.policy_edit_refusal(abs_path)})
             continue
 
         # File creation vs hunk modification

@@ -48,7 +48,7 @@ class ColdGraphTest(_Base):
         self.assertEqual(payload["status"], "warming")
         self.assertEqual(payload["action"], "brief")
         self.assertIn("retry", payload)
-        warm.assert_called_once()
+        self.assertTrue(warm.called)
 
     def test_a_cold_index_answers_warming(self):
         with patch.object(mcp, "_oumv_graph_warm", return_value=False), \
@@ -56,13 +56,25 @@ class ColdGraphTest(_Base):
             is_error, text = self.call(action="index", query="handler", workspace_dir=self.ws)
         self.assertFalse(is_error, text)
         self.assertEqual(json.loads(text)["status"], "warming")
-        warm.assert_called_once()
+        self.assertTrue(warm.called)
 
     def test_a_warm_graph_is_not_short_circuited(self):
         with patch.object(mcp, "_oumv_graph_warm", return_value=True), \
                 patch.object(mcp, "_oumv_warm_async") as warm:
             self.call(action="index", query="handler", workspace_dir=self.ws)
         warm.assert_not_called()
+
+    def test_a_small_repo_finishes_inside_the_wait(self):
+        """A repo that builds quickly must answer, not bounce the caller."""
+        calls = {"n": 0}
+
+        def warm_up(_workspace):
+            calls["n"] += 1
+
+        with patch.object(mcp, "_oumv_graph_warm", side_effect=[False, True]) as cold, \
+                patch.object(mcp, "_oumv_warm_async", side_effect=warm_up):
+            self.assertTrue(mcp._oumv_await_warm(self.ws, seconds=1.0))
+        self.assertTrue(cold.called)
 
 
 class MutateDirectoryTest(_Base):

@@ -107,3 +107,9 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+    # Skip interpreter finalization: a worker thread may still be inside
+    # OpenSSL, and OPENSSL_cleanup under it is a SIGSEGV (see
+    # tokensafe/hook_exit.py). The response is already flushed.
+    from tokensafe.hook_exit import exit_hook
+    exit_hook(0)
+
