@@ -215,7 +215,7 @@ class TestBooleanVerifyAlias(_Workspace):
             self.skipTest("make is not available")
         self._write("target.py", "value = 1\n")
         self._write("Makefile", "test:\n\t@true\n")
-        self.edits = [{"path": "target.py", "hunks": [{"target": "value = 1", "replacement": "value = 2"}]}]
+        self.edits = [{"path": "target.py", "hunks": [{"target": "value = 1", "replacement": ["value = 2"]}]}]
 
     def _dispatch(self, **extra):
         from tokensafe import mcp_server

@@ -65,7 +65,7 @@ class MetricsHonestyTest(unittest.TestCase):
                 "cwd": self.tmp,
                 "verify": "off",
                 "edits": [{"path": "a.txt", "hunks": [
-                    {"target": "a", "replacement": "b", "start_line": 1, "end_line": 1},
+                    {"target": "a", "replacement": ["b"], "start_line": 1, "end_line": 1},
                 ]}],
             },
         )

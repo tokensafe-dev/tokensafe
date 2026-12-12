@@ -39,7 +39,7 @@ class _TmpCase(unittest.TestCase):
 class TestMismatchDiagnosis(_TmpCase):
     def test_miss_names_the_block_the_kind_and_the_exits_without_echoing_it(self):
         _rel, target = _css_file(self.tmp)
-        result = self._run({"target": target, "replacement": "REPL"})
+        result = self._run({"target": target, "replacement": ["REPL"]})
         self.assertFalse(result["success"])
         error = result["failed_files"][0]["error"]
         self.assertIn("closest block is lines 2-51 (whitespace_only, 1 line(s) differ)", error)
@@ -54,7 +54,7 @@ class TestMismatchDiagnosis(_TmpCase):
 
     def test_content_difference_offers_no_whitespace_exit(self):
         _rel, target = _css_file(self.tmp)
-        result = self._run({"target": target.replace(".rule-7", ".rule-seven"), "replacement": "REPL"})
+        result = self._run({"target": target.replace(".rule-7", ".rule-seven"), "replacement": ["REPL"]})
         error = result["failed_files"][0]["error"]
         self.assertIn("content_differs, 3 line(s) differ", error)
         self.assertIn("-.rule-seven { color: red; }", error)
@@ -65,7 +65,7 @@ class TestMismatchDiagnosis(_TmpCase):
         path = os.path.join(self.tmp, "index.css")
         with open(path, "w", encoding="utf-8") as handle:
             handle.write("\n".join(f".old-{i} {{}}" for i in range(60)) + "\n")
-        result = self._run({"target": "\n".join(f".new-{i} {{}}" for i in range(60)), "replacement": "x"})
+        result = self._run({"target": "\n".join(f".new-{i} {{}}" for i in range(60)), "replacement": ["x"]})
         error = result["failed_files"][0]["error"]
         self.assertIn("... 100 more differing line(s)", error)
         self.assertLess(len(error), 1500)
@@ -74,7 +74,7 @@ class TestMismatchDiagnosis(_TmpCase):
 class TestTargetLessRangeHunk(_TmpCase):
     def test_replaces_exactly_the_named_lines_and_reports_them(self):
         _rel, _target = _css_file(self.tmp)
-        result = self._run({"start_line": 2, "end_line": 51, "replacement": "REPL"})
+        result = self._run({"start_line": 2, "end_line": 51, "replacement": ["REPL"]})
         self.assertTrue(result["success"], result)
         # A replacement without a trailing newline still lands on its own line.
         self.assertEqual(self._text("index.css").split("\n")[:3], [".a { x: 1; }", "REPL", ".z { y: 2; }"])
@@ -83,7 +83,7 @@ class TestTargetLessRangeHunk(_TmpCase):
 
     def test_needs_both_bounds(self):
         _rel, _target = _css_file(self.tmp)
-        for hunk in ({"replacement": "REPL"}, {"start_line": 2, "replacement": "REPL"}):
+        for hunk in ({"replacement": ["REPL"]}, {"start_line": 2, "replacement": ["REPL"]}):
             result = self._run(hunk)
             self.assertFalse(result["success"])
             self.assertIn("either 'target' or both 'start_line' and 'end_line'", result["failed_files"][0]["error"])
@@ -92,7 +92,7 @@ class TestTargetLessRangeHunk(_TmpCase):
         path = os.path.join(self.tmp, "index.css")
         with open(path, "w", encoding="utf-8") as handle:
             handle.write("one\ntwo\nthree\n")
-        result = self._run({"start_line": 2, "end_line": 2, "replacement": ""})
+        result = self._run({"start_line": 2, "end_line": 2, "replacement": [""]})
         self.assertTrue(result["success"], result)
         self.assertEqual(self._text("index.css"), "one\nthree\n")
 
@@ -100,7 +100,7 @@ class TestTargetLessRangeHunk(_TmpCase):
         path = os.path.join(self.tmp, "index.css")
         with open(path, "w", encoding="utf-8") as handle:
             handle.write("one\ntwo\nthree")
-        result = self._run({"start_line": 3, "end_line": 3, "replacement": "THREE"})
+        result = self._run({"start_line": 3, "end_line": 3, "replacement": ["THREE"]})
         self.assertTrue(result["success"], result)
         self.assertEqual(self._text("index.css"), "one\ntwo\nTHREE")
 
@@ -108,7 +108,7 @@ class TestTargetLessRangeHunk(_TmpCase):
         path = os.path.join(self.tmp, "index.css")
         with open(path, "wb") as handle:
             handle.write(b"one\r\ntwo\r\nthree\r\n")
-        result = self._run({"start_line": 2, "end_line": 2, "replacement": "TWO"})
+        result = self._run({"start_line": 2, "end_line": 2, "replacement": ["TWO"]})
         self.assertTrue(result["success"], result)
         with open(path, "rb") as handle:
             self.assertEqual(handle.read(), b"one\r\nTWO\r\nthree\r\n")
@@ -117,7 +117,7 @@ class TestTargetLessRangeHunk(_TmpCase):
 class TestMatchWhitespace(_TmpCase):
     def test_applies_at_the_unique_block_that_differs_in_whitespace_only(self):
         _rel, target = _css_file(self.tmp)
-        result = self._run({"target": target, "replacement": "REPL", "match_whitespace": True})
+        result = self._run({"target": target, "replacement": ["REPL"], "match_whitespace": True})
         self.assertTrue(result["success"], result)
         self.assertEqual(self._text("index.css").split("\n")[:3], [".a { x: 1; }", "REPL", ".z { y: 2; }"])
 
@@ -125,7 +125,7 @@ class TestMatchWhitespace(_TmpCase):
         _rel, target = _css_file(self.tmp)
         result = self._run({
             "target": target.replace(".rule-7", ".rule-seven"),
-            "replacement": "REPL",
+            "replacement": ["REPL"],
             "match_whitespace": True,
         })
         self.assertFalse(result["success"])
@@ -135,7 +135,7 @@ class TestMatchWhitespace(_TmpCase):
         path = os.path.join(self.tmp, "index.css")
         with open(path, "w", encoding="utf-8") as handle:
             handle.write("def f():\n    x  = 1\n\ndef g():\n  x  = 1\n")
-        result = self._run({"target": "x = 1", "replacement": "x = 2", "match_whitespace": True})
+        result = self._run({"target": "x = 1", "replacement": ["x = 2"], "match_whitespace": True})
         self.assertFalse(result["success"])
         self.assertIn("near lines 2, 5", result["failed_files"][0]["error"])
 
@@ -144,7 +144,7 @@ class TestMatchWhitespace(_TmpCase):
         with open(path, "w", encoding="utf-8") as handle:
             handle.write("def f():\n    x  = 1\n\ndef g():\n  x  = 1\n")
         result = self._run({
-            "target": "x = 1", "replacement": "x = 2",
+            "target": "x = 1", "replacement": ["x = 2"],
             "match_whitespace": True, "start_line": 4, "end_line": 5,
         })
         self.assertTrue(result["success"], result)

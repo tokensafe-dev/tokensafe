@@ -75,7 +75,7 @@ class ApplyEditsHunkWindowTest(unittest.TestCase):
         result = self.apply(
             {
                 "target": target,
-                "replacement": "  const lock = await redis.set(key, \"2\", \"NX\");\n",
+                "replacement": ["  const lock = await redis.set(key, \"2\", \"NX\");", ""],
                 "start_line": 2,
                 "end_line": 4,
             }
@@ -89,7 +89,7 @@ class ApplyEditsHunkWindowTest(unittest.TestCase):
         result = self.apply(
             {
                 "target": "  return true;\n",
-                "replacement": "  return ok;\n",
+                "replacement": ["  return ok;", ""],
                 "start_line": 9,
                 "end_line": 11,
             }
@@ -102,7 +102,7 @@ class ApplyEditsHunkWindowTest(unittest.TestCase):
         result = self.apply(
             {
                 "target": "  return value();\n",
-                "replacement": "  return other();\n",
+                "replacement": ["  return other();", ""],
                 "start_line": 2,
                 "end_line": 4,
             }
@@ -119,7 +119,7 @@ class ApplyEditsHunkWindowTest(unittest.TestCase):
         result = self.apply(
             {
                 "target": "  return valuez();\n",
-                "replacement": "  return other();\n",
+                "replacement": ["  return other();", ""],
                 "start_line": 2,
                 "end_line": 4,
             }

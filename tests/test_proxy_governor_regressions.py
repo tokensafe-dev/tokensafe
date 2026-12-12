@@ -160,7 +160,7 @@ class TestReadWindowsFollowEdits(unittest.TestCase):
         lines[3:3] = [f"inserted_{i} = {i}" for i in range(30)]
         with open(self.path, "w", encoding="utf-8") as fh:
             fh.write("\n".join(lines) + "\n")
-        edits = [{"path": "a.py", "hunks": [{"target": "    return None", "replacement": "    return 1"}]}]
+        edits = [{"path": "a.py", "hunks": [{"target": "    return None", "replacement": ["    return 1"]}]}]
         scoped, notes = self.m._autoscope_edits(edits, self.ws)
         hunk = scoped[0]["hunks"][0]
         self.assertEqual((hunk["start_line"], hunk["end_line"]), (54, 55))

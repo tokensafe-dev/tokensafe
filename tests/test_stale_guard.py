@@ -121,7 +121,7 @@ class TestClaudeCodeStaleGuard(unittest.TestCase):
         res = handle_tool_call("apply_edits", {
             "root": self._proj,
             "path": "app.py",
-            "edits": [{"hunks": [{"target": "print(1)", "replacement": "print(2)"}]}],
+            "edits": [{"hunks": [{"target": "print(1)", "replacement": ["print(2)"]}]}],
             "verify": "off",
         })
         self.assertNotIn("isError", res, res["content"][0]["text"])

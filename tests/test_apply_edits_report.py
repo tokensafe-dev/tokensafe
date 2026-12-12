@@ -74,7 +74,7 @@ class ApplyEditsReportTest(unittest.TestCase):
         # lines it actually replaced, so the edit is never silent.
         payload = self._apply([{
             "path": "app.py",
-            "hunks": [{"start_line": 2, "end_line": 3, "replacement": "    return 7"}],
+            "hunks": [{"start_line": 2, "end_line": 3, "replacement": ["    return 7"]}],
         }])
         self.assertTrue(payload.get("success"), payload)
         applied = payload["applied_files"][0]
@@ -86,7 +86,7 @@ class ApplyEditsReportTest(unittest.TestCase):
             "path": "app.py",
             "hunks": [{
                 "target": "    return 2",
-                "replacement": "    return 20",
+                "replacement": ["    return 20"],
                 "start_line": 1,
                 "end_line": 2,
             }],
@@ -101,7 +101,7 @@ class ApplyEditsReportTest(unittest.TestCase):
     def test_dry_run_reports_the_version_it_would_write(self):
         payload = self._apply([{
             "path": "app.py",
-            "hunks": [{"target": "    return 1", "replacement": "    return 10"}],
+            "hunks": [{"target": "    return 1", "replacement": ["    return 10"]}],
         }], dry_run=True)
         info = payload["applied_files"][0]
         self.assertTrue(info.get("dry_run"))

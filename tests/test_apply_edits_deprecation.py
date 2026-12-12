@@ -66,8 +66,13 @@ class TestStringReplacementDeprecation(unittest.TestCase):
         return "".join(block.get("text", "") for block in result["content"]), calls
 
     def test_string_form_applies_with_a_visible_deprecation_note(self):
+        # This test IS about the 5.14.1 warning, so it asks for that policy
+        # explicitly instead of depending on the default staying "warn".
+        from tokensafe import batch_editor
+
         self._write("def f():\n    return 1\n")
-        text, calls = self._apply("    return 2")
+        with patch.object(batch_editor, "STRING_REPLACEMENT_POLICY", "warn"):
+            text, calls = self._apply("    return 2")
         self.assertIn("deprecated: send an array of lines", text)
         self.assertIn("rejected from 5.15", text)
         self.assertIn("STRING_REPLACEMENT", calls)
@@ -95,6 +100,53 @@ class TestStringReplacementDeprecation(unittest.TestCase):
         self.assertIn("must be an array of lines", result["error"])
         self.assertIn("replacement_file", result["error"])
         self.assertIn("return 1", self._read())
+
+    def test_the_array_form_applies_under_the_strict_policy(self):
+        """The flip must reject the string form and nothing else.
+
+        Without this, "reject" could be shipping a policy that also breaks the
+        documented array shape — the failure mode the planners had.
+        """
+        from tokensafe import batch_editor
+
+        self._write("def f():\n    return 1\n")
+        with patch.object(batch_editor, "STRING_REPLACEMENT_POLICY", "reject"):
+            result = execute_batch_edits(
+                [{"path": "app.py", "hunks": [{"target": "return 1", "replacement": ["    return 3"]}]}],
+                cwd=self._tmp.name,
+            )
+        self.assertTrue(result["success"], result)
+        self.assertIn("return 3", self._read())
+        self.assertNotIn("STRING_REPLACEMENT", result.get("warnings") or [])
+
+    def test_the_env_switch_selects_the_policy(self):
+        """`TOKENSAFE_STRING_REPLACEMENT_POLICY=reject` is how the suite proves
+        the 5.15 flip safe before it lands; an unset value must stay 'warn'.
+
+        Each probe runs in a fresh interpreter: reloading batch_editor in this
+        process leaves stale class references in every module that imported from
+        it and breaks unrelated tests.
+        """
+        import os
+        import subprocess
+        import sys
+
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        probe = "import tokensafe.batch_editor as b; print(b.STRING_REPLACEMENT_POLICY)"
+
+        def policy_with(value):
+            env = dict(os.environ)
+            env.pop("TOKENSAFE_STRING_REPLACEMENT_POLICY", None)
+            if value is not None:
+                env["TOKENSAFE_STRING_REPLACEMENT_POLICY"] = value
+            env["PYTHONPATH"] = root + os.pathsep + env.get("PYTHONPATH", "")
+            out = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, env=env, cwd=root)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            return out.stdout.strip()
+
+        self.assertEqual(policy_with("reject"), "reject")
+        self.assertEqual(policy_with("WARN"), "warn")
+        self.assertEqual(policy_with(None), "warn")
 
 
 if __name__ == "__main__":

@@ -209,7 +209,7 @@ class TestAcpServer(unittest.TestCase):
             [StreamEvent("tool_call", tool_call=ToolCall(
                 "c1",
                 "apply_edits",
-                {"path": "app.py", "hunks": [{"target": "NEEDLE_ACP", "replacement": "CHANGED"}]},
+                {"path": "app.py", "hunks": [{"target": "NEEDLE_ACP", "replacement": ["CHANGED"]}]},
             )),
              StreamEvent("done", stop_reason="tool_calls")],
             [StreamEvent("text", text="the edit was refused"), StreamEvent("done", stop_reason="end_turn")],

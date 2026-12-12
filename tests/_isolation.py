@@ -119,6 +119,11 @@ def isolate() -> None:
     # Product code can tell it is running under test (used to skip network and
     # wall-clock dependent paths instead of relying on machine state).
     os.environ["TOKENSAFE_TESTS"] = "1"
+    # The string-replacement policy is a feature flag the suite honours on
+    # purpose: `TOKENSAFE_STRING_REPLACEMENT_POLICY=reject` runs every test
+    # against the 5.15 policy, which is how the flip is proven safe before it
+    # lands. Default stays 'warn' so an unset shell changes nothing.
+    os.environ.setdefault("TOKENSAFE_STRING_REPLACEMENT_POLICY", "warn")
 
     for key, value in (
         ("GIT_AUTHOR_NAME", "tokensafe-tests"),

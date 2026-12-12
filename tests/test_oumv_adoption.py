@@ -82,7 +82,7 @@ class OumvAdoptionTest(unittest.TestCase):
                 "path": "src/a.ts",
                 "hunks": [{
                     "target": "export function foo() { return 1; }",
-                    "replacement": "export function foo() { return 2; }",
+                    "replacement": ["export function foo() { return 2; }"],
                 }],
             }],
         })
@@ -122,7 +122,7 @@ class OumvAdoptionTest(unittest.TestCase):
                 "path": "src/a.ts",
                 "hunks": [{
                     "target": "export function foo() { return 1; }",
-                    "replacement": "export function foo() { return 2; }",
+                    "replacement": ["export function foo() { return 2; }"],
                 }],
             }],
         })

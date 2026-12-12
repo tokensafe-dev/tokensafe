@@ -59,8 +59,8 @@ class ApplyEditsLineDriftTest(unittest.TestCase):
         # x = 1 lives on line 3 and line 5; hunk 1 removes lines 1-2.
         self.write("a\nb\nx = 1\nc\nx = 1\n")
         result = self.apply([
-            {"target": "a\nb\n", "replacement": "", "start_line": 1, "end_line": 2},
-            {"target": "x = 1", "replacement": "x = 2", "start_line": 3, "end_line": 3},
+            {"target": "a\nb\n", "replacement": [""], "start_line": 1, "end_line": 2},
+            {"target": "x = 1", "replacement": ["x = 2"], "start_line": 3, "end_line": 3},
         ])
         self.ok_text(result)
         # The original line 3 changed; the occurrence that was on line 5 survived.
@@ -74,10 +74,10 @@ class ApplyEditsLineDriftTest(unittest.TestCase):
                 "cwd": self.tmp,
                 "edits": [
                     {"path": "app.txt", "hunks": [
-                        {"target": "a\nb\n", "replacement": "", "start_line": 1, "end_line": 2},
+                        {"target": "a\nb\n", "replacement": [""], "start_line": 1, "end_line": 2},
                     ]},
                     {"path": "app.txt", "hunks": [
-                        {"target": "x = 1", "replacement": "x = 2", "start_line": 3, "end_line": 3},
+                        {"target": "x = 1", "replacement": ["x = 2"], "start_line": 3, "end_line": 3},
                     ]},
                 ],
             },
@@ -90,7 +90,7 @@ class ApplyEditsLineDriftTest(unittest.TestCase):
         result = self.apply([
             {
                 "target": "keep me\n",
-                "replacement": "kept\n",
+                "replacement": ["kept", ""],
                 "start_line": 1,
                 "end_line": 2,
             },
@@ -104,7 +104,7 @@ class ApplyEditsLineDriftTest(unittest.TestCase):
         # splitlines() would split "b\x0cc" into two lines and shift line 3 to "c".
         self.write("a\nb\x0cc\nx = 1\nx = 1\n")
         result = self.apply([
-            {"target": "x = 1", "replacement": "x = 2", "start_line": 3, "end_line": 3},
+            {"target": "x = 1", "replacement": ["x = 2"], "start_line": 3, "end_line": 3},
         ])
         self.ok_text(result)
         self.assertEqual(self.read(), "a\nb\x0cc\nx = 2\nx = 1\n")

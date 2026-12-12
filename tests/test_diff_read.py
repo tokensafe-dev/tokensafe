@@ -141,7 +141,7 @@ class TestBlastRadiusHint(unittest.TestCase):
             "edits": [{
                 "hunks": [{
                     "target": "    return 1\n",
-                    "replacement": "    return 2\n",
+                    "replacement": ["    return 2", ""],
                 }],
             }],
             "verify": "off",

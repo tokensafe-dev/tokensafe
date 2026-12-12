@@ -251,7 +251,7 @@ class TestVerifyAutoSelectsTests(unittest.TestCase):
         self.assertEqual(detect_verify_command(node, files=["src/a.ts"]), ["npm", "test", "--silent"])
 
     def test_unmapped_edit_is_reported_unverified_not_failed(self):
-        edits = [{"path": "pkg/orphan.py", "hunks": [{"target": "VALUE = 1", "replacement": "VALUE = 2"}]}]
+        edits = [{"path": "pkg/orphan.py", "hunks": [{"target": "VALUE = 1", "replacement": ["VALUE = 2"]}]}]
         res = execute_batch_edits(edits=edits, verify="auto", cwd=self.tmp)
         self.assertTrue(res["success"])
         self.assertIsNone(res["verify"]["passed"])
@@ -267,7 +267,7 @@ class TestVerifyAutoSelectsTests(unittest.TestCase):
             self.skipTest("pytest not installed")
         # An explicit command that collects nothing: pytest exits 5.
         _write(os.path.join(self.tmp, "tests", "test_empty.py"), "VALUE = 0\n")
-        edits = [{"path": "pkg/orphan.py", "hunks": [{"target": "VALUE = 1", "replacement": "VALUE = 3"}]}]
+        edits = [{"path": "pkg/orphan.py", "hunks": [{"target": "VALUE = 1", "replacement": ["VALUE = 3"]}]}]
         res = execute_batch_edits(
             edits=edits,
             verify="python3 -m pytest -q tests/test_empty.py",
@@ -293,7 +293,7 @@ class TestVerifyAutoSelectsTests(unittest.TestCase):
             calls.append(list(argv))
             return ProcResult("exited", 5, "no tests ran in 0.01s\n", "", 0.01, 0)
 
-        edits = [{"path": "pkg/calc.py", "hunks": [{"target": "return a + b", "replacement": "return (a + b)"}]}]
+        edits = [{"path": "pkg/calc.py", "hunks": [{"target": "return a + b", "replacement": ["return (a + b)"]}]}]
         with patch("tokensafe.proc_run.run_cancellable", side_effect=fake_run):
             res = execute_batch_edits(edits=edits, verify="auto", strict_verify=True, cwd=self.tmp)
         self.assertEqual(calls, [["python3", "-m", "pytest", "-q", "tests/test_calc.py"]])
@@ -310,7 +310,7 @@ class TestVerifyAutoSelectsTests(unittest.TestCase):
         def fake_run(argv, **kwargs):
             return ProcResult("exited", 1, "1 failed\n", "", 0.01, 0)
 
-        edits = [{"path": "pkg/calc.py", "hunks": [{"target": "return a + b", "replacement": "return a - b"}]}]
+        edits = [{"path": "pkg/calc.py", "hunks": [{"target": "return a + b", "replacement": ["return a - b"]}]}]
         with patch("tokensafe.proc_run.run_cancellable", side_effect=fake_run):
             res = execute_batch_edits(edits=edits, verify="auto", cwd=self.tmp)
         self.assertFalse(res["success"])
@@ -320,7 +320,7 @@ class TestVerifyAutoSelectsTests(unittest.TestCase):
         if sys.version_info < (3, 12):
             self.skipTest("unittest exits 5 for no tests only on Python 3.12+")
         os.makedirs(os.path.join(self.tmp, "empty_tests"), exist_ok=True)
-        edits = [{"path": "pkg/orphan.py", "hunks": [{"target": "VALUE = 1", "replacement": "VALUE = 5"}]}]
+        edits = [{"path": "pkg/orphan.py", "hunks": [{"target": "VALUE = 1", "replacement": ["VALUE = 5"]}]}]
         res = execute_batch_edits(
             edits=edits,
             verify="python3 -m unittest discover -s empty_tests",
@@ -336,14 +336,14 @@ class TestVerifyAutoSelectsTests(unittest.TestCase):
             import pytest  # noqa: F401
         except ImportError:
             self.skipTest("pytest not installed")
-        edits = [{"path": "pkg/calc.py", "hunks": [{"target": "return a + b", "replacement": "return b + a"}]}]
+        edits = [{"path": "pkg/calc.py", "hunks": [{"target": "return a + b", "replacement": ["return b + a"]}]}]
         res = execute_batch_edits(edits=edits, verify="auto", cwd=self.tmp)
         self.assertTrue(res["success"], res.get("verify"))
         self.assertTrue(res["verify"]["passed"], res["verify"].get("output"))
         self.assertIn("tests/test_calc.py", res["verify"]["command"])
 
     def test_mcp_render_marks_an_unverified_edit(self):
-        edits = [{"path": "pkg/orphan.py", "hunks": [{"target": "VALUE = 1", "replacement": "VALUE = 4"}]}]
+        edits = [{"path": "pkg/orphan.py", "hunks": [{"target": "VALUE = 1", "replacement": ["VALUE = 4"]}]}]
         with patch.object(mcp, "_mcp_session_id", return_value="regress-verify"), \
                 patch.dict(os.environ, {"TOKENSAFE_DATA_DIR": os.path.join(self.tmp, "data")}):
             res = mcp.handle_tool_call("apply_edits", {"edits": edits, "verify": "auto", "cwd": self.tmp})

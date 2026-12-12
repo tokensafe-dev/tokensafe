@@ -42,7 +42,7 @@ class TestVerifyDefaultSemantics(unittest.TestCase):
             handle.write(SLOW_TEST)
 
     def _edit(self):
-        return [{"path": "target.py", "hunks": [{"target": "value = 1", "replacement": "value = 2"}]}]
+        return [{"path": "target.py", "hunks": [{"target": "value = 1", "replacement": ["value = 2"]}]}]
 
     def test_a_failed_verify_keeps_the_edits_by_default(self):
         res = execute_batch_edits(

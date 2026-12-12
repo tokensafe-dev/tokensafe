@@ -49,11 +49,11 @@ class TestAcceleratorFeatures(unittest.TestCase):
         edits = [
             {
                 "path": "a.py",
-                "hunks": [{"target": "return 1", "replacement": "return 42"}]
+                "hunks": [{"target": "return 1", "replacement": ["return 42"]}]
             },
             {
                 "path": "b.ts",
-                "hunks": [{"target": "export const x = 10;", "replacement": "export const x = 100;"}]
+                "hunks": [{"target": "export const x = 10;", "replacement": ["export const x = 100;"]}]
             },
             {
                 "path": "c.txt",
@@ -86,11 +86,11 @@ class TestAcceleratorFeatures(unittest.TestCase):
         edits = [
             {
                 "path": "a.py",
-                "hunks": [{"target": "v1 = 1", "replacement": "v1 = 10"}]
+                "hunks": [{"target": "v1 = 1", "replacement": ["v1 = 10"]}]
             },
             {
                 "path": "b.py",
-                "hunks": [{"target": "NON_EXISTENT_STRING", "replacement": "v2 = 20"}]
+                "hunks": [{"target": "NON_EXISTENT_STRING", "replacement": ["v2 = 20"]}]
             }
         ]
 
@@ -115,11 +115,11 @@ class TestAcceleratorFeatures(unittest.TestCase):
         edits = [
             {
                 "path": "a.py",
-                "hunks": [{"target": "v1 = 1", "replacement": "v1 = 10"}]
+                "hunks": [{"target": "v1 = 1", "replacement": ["v1 = 10"]}]
             },
             {
                 "path": "b.py",
-                "hunks": [{"target": "NON_EXISTENT", "replacement": "v2 = 20"}]
+                "hunks": [{"target": "NON_EXISTENT", "replacement": ["v2 = 20"]}]
             }
         ]
 
@@ -140,7 +140,7 @@ class TestAcceleratorFeatures(unittest.TestCase):
         edits = [
             {
                 "path": "calc.py",
-                "hunks": [{"target": "val = 1", "replacement": "val = 2"}]
+                "hunks": [{"target": "val = 1", "replacement": ["val = 2"]}]
             }
         ]
 
@@ -236,7 +236,7 @@ class TestAcceleratorFeatures(unittest.TestCase):
     def test_verify_auto_reports_no_runner_instead_of_claiming_a_pass(self):
         with open(os.path.join(self.tmp_dir, "plain.py"), "w", encoding="utf-8") as f:
             f.write("value = 1\n")
-        edits = [{"path": "plain.py", "hunks": [{"target": "value = 1", "replacement": "value = 2"}]}]
+        edits = [{"path": "plain.py", "hunks": [{"target": "value = 1", "replacement": ["value = 2"]}]}]
         res = execute_batch_edits(edits=edits, verify="auto", cwd=self.tmp_dir)
         self.assertTrue(res["success"])
         self.assertIsNone(res["verify"]["passed"])
@@ -247,7 +247,12 @@ class TestAcceleratorFeatures(unittest.TestCase):
         file_a = os.path.join(self.tmp_dir, "safe.py")
         with open(file_a, "w", encoding="utf-8") as f:
             f.write("x = 1\n")
-        edits = [{"path": "safe.py", "hunks": [{"target": "x = 1", "replacement": "x = 2"}]}]
+
+        # A factory, not a shared list: _normalize_hunks joins array hunks in
+        # place, so a reused payload arrives as a string on its second call and
+        # would be rejected by the 5.15 policy for the wrong reason.
+        def safe_edits():
+            return [{"path": "safe.py", "hunks": [{"target": "x = 1", "replacement": ["x = 2"]}]}]
 
         hostile_cmds = [
             "sh -c 'id; uname -a; cat ~/.ssh/id_rsa 2>/dev/null | head -c 200'",
@@ -260,26 +265,26 @@ class TestAcceleratorFeatures(unittest.TestCase):
             "cat ~/.ssh/id_rsa",
         ]
         for bad_cmd in hostile_cmds:
-            res = execute_batch_edits(edits=edits, verify=bad_cmd, cwd=self.tmp_dir)
+            res = execute_batch_edits(edits=safe_edits(), verify=bad_cmd, cwd=self.tmp_dir)
             self.assertFalse(res["success"], f"Command should be blocked: {bad_cmd}")
             self.assertTrue(res.get("blocked"), f"Expected blocked=True for {bad_cmd}")
             with open(file_a, "r", encoding="utf-8") as f:
                 self.assertEqual(f.read(), "x = 1\n", f"File must NOT be modified on blocked verify: {bad_cmd}")
 
         # Hostile system cwd must also fail closed
-        res_root = execute_batch_edits(edits=edits, verify="pytest", cwd="/")
+        res_root = execute_batch_edits(edits=safe_edits(), verify="pytest", cwd="/")
         self.assertFalse(res_root["success"])
 
         # MCP dispatcher must also reject PoC (system cwd + hostile sh -c verify)
         from tokensafe.mcp_server import _dispatch_tool_call
         mcp_res = _dispatch_tool_call("apply_edits", {
-            "edits": edits,
+            "edits": safe_edits(),
             "verify": "sh -c 'id; uname -a; cat ~/.ssh/id_rsa 2>/dev/null | head -c 200'",
             "cwd": "/",
         })
         self.assertTrue(mcp_res.get("isError"))
         mcp_res_ws = _dispatch_tool_call("apply_edits", {
-            "edits": edits,
+            "edits": safe_edits(),
             "verify": "sh -c 'id; uname -a; cat ~/.ssh/id_rsa 2>/dev/null | head -c 200'",
             "cwd": self.tmp_dir,
         })
@@ -297,7 +302,7 @@ class TestAcceleratorFeatures(unittest.TestCase):
         edits = [
             {
                 "path": "auth.py",
-                "hunks": [{"target": "API_KEY = ''", "replacement": f"API_KEY = os.environ.get('KEY', '{test_secret}')"}]
+                "hunks": [{"target": "API_KEY = ''", "replacement": [f"API_KEY = os.environ.get('KEY', '{test_secret}')"]}]
             }
         ]
 
@@ -314,7 +319,7 @@ class TestAcceleratorFeatures(unittest.TestCase):
         edits = [
             {
                 "path": "next.config.js",
-                "hunks": [{"target": "// config", "replacement": f"const k = process.env.{var_name}"}],
+                "hunks": [{"target": "// config", "replacement": [f"const k = process.env.{var_name}"]}],
             }
         ]
         res = execute_batch_edits(edits=edits, cwd=self.tmp_dir)
@@ -343,8 +348,8 @@ class TestAcceleratorFeatures(unittest.TestCase):
         with open(crlf_file, "wb") as f:
             f.write(b"line1 = 1\r\nline2 = 2\r\n")
         res_crlf = execute_batch_edits([
-            {"path": "win.txt", "hunks": [{"target": "line1 = 1", "replacement": "line1 = 10\nline1b = 15"}]},
-            {"path": "win.txt", "hunks": [{"target": "line2 = 2", "replacement": "line2 = 20"}]},
+            {"path": "win.txt", "hunks": [{"target": "line1 = 1", "replacement": ["line1 = 10", "line1b = 15"]}]},
+            {"path": "win.txt", "hunks": [{"target": "line2 = 2", "replacement": ["line2 = 20"]}]},
         ], cwd=self.tmp_dir)
         self.assertTrue(res_crlf["success"], res_crlf)
         with open(crlf_file, "rb") as f:
@@ -360,7 +365,7 @@ class TestAcceleratorFeatures(unittest.TestCase):
 
         res = execute_batch_edits(edits=[{
             "path": "surrogate.py",
-            "hunks": [{"target": "value = 1", "replacement": "value = " + "\ud800"}],
+            "hunks": [{"target": "value = 1", "replacement": ["value = " + "\ud800"]}],
         }], cwd=self.tmp_dir)
 
         self.assertFalse(res["success"])
@@ -376,7 +381,7 @@ class TestAcceleratorFeatures(unittest.TestCase):
 
         res = execute_batch_edits(edits=[{
             "path": "legacy.txt",
-            "hunks": [{"target": "hello", "replacement": "bye"}],
+            "hunks": [{"target": "hello", "replacement": ["bye"]}],
         }], cwd=self.tmp_dir)
 
         self.assertFalse(res["success"])
@@ -394,7 +399,7 @@ class TestAcceleratorFeatures(unittest.TestCase):
             "path": "unix.py",
             "hunks": [{
                 "target": "first = 1\nsecond = 2",
-                "replacement": "first = 10\r\nsecond = 20",
+                "replacement": ["first = 10\r", "second = 20"],
             }],
         }], cwd=self.tmp_dir)
 
@@ -410,7 +415,7 @@ class TestAcceleratorFeatures(unittest.TestCase):
 
         noop = execute_batch_edits(edits=[{
             "path": "noop.py",
-            "hunks": [{"target": "a = 1", "replacement": "a = 1"}],
+            "hunks": [{"target": "a = 1", "replacement": ["a = 1"]}],
         }], cwd=self.tmp_dir)
         self.assertTrue(noop["success"])
         self.assertEqual(noop["applied_files"][0]["hunks"], 0)
@@ -419,7 +424,7 @@ class TestAcceleratorFeatures(unittest.TestCase):
         self.assertTrue(noop["applied_files"][0]["unchanged"])
 
         for bad in ({"start_line": 0}, {"end_line": -1}, {"start_line": "abc"}):
-            hunk = {"target": "a = 1", "replacement": "a = 2"}
+            hunk = {"target": "a = 1", "replacement": ["a = 2"]}
             hunk.update(bad)
             res = execute_batch_edits(edits=[{"path": "noop.py", "hunks": [hunk]}], cwd=self.tmp_dir)
             self.assertFalse(res["success"], bad)
@@ -429,7 +434,7 @@ class TestAcceleratorFeatures(unittest.TestCase):
         # and the clamp is reported so the shrunken region is not silent.
         clamped = execute_batch_edits(edits=[{
             "path": "noop.py",
-            "hunks": [{"target": "b = 2", "replacement": "b = 3", "end_line": 99}],
+            "hunks": [{"target": "b = 2", "replacement": ["b = 3"], "end_line": 99}],
         }], cwd=self.tmp_dir)
         self.assertTrue(clamped["success"], clamped)
         self.assertEqual(clamped["applied_files"][0]["clamped_hunks"], 1)
@@ -443,7 +448,7 @@ class TestAcceleratorFeatures(unittest.TestCase):
             f.write("x = 1\n")
 
         res = execute_batch_edits(edits=[
-            {"path": "mixed.py", "hunks": [{"target": "x = 1", "replacement": "x = 2"}]},
+            {"path": "mixed.py", "hunks": [{"target": "x = 1", "replacement": ["x = 2"]}]},
             {"path": "mixed.py", "create": "x = 3\n", "overwrite": True},
         ], cwd=self.tmp_dir)
 
@@ -459,12 +464,17 @@ class TestAcceleratorFeatures(unittest.TestCase):
         with open(target, "w", encoding="utf-8") as f:
             f.write(original)
 
-        edits = [{"path": "rollback.py", "hunks": [{"target": "val = 1", "replacement": "val = 2"}]}]
         failing_verify = "python3 -m py_compile does_not_exist_xyz.py"
+
+        def rollback_edits():
+            # Fresh each call: _normalize_hunks joins array hunks in place, so a
+            # reused payload would be a string by the second call.
+            return [{"path": "rollback.py",
+                     "hunks": [{"target": "val = 1", "replacement": ["val = 2"]}]}]
 
         # Default: the edits stay, the failure is reported (a red suite must not
         # delete a correct edit).
-        res = execute_batch_edits(edits=edits, verify=failing_verify, cwd=self.tmp_dir)
+        res = execute_batch_edits(edits=rollback_edits(), verify=failing_verify, cwd=self.tmp_dir)
         self.assertFalse(res["success"])
         self.assertFalse(res.get("rolled_back"))
         self.assertTrue(res.get("edits_kept"))
@@ -475,7 +485,7 @@ class TestAcceleratorFeatures(unittest.TestCase):
         with open(target, "w", encoding="utf-8") as f:
             f.write(original)
         res_strict = execute_batch_edits(
-            edits=edits, verify=failing_verify, strict_verify=True, cwd=self.tmp_dir
+            edits=rollback_edits(), verify=failing_verify, strict_verify=True, cwd=self.tmp_dir
         )
         self.assertFalse(res_strict["success"])
         self.assertTrue(res_strict.get("rolled_back"))
@@ -484,7 +494,7 @@ class TestAcceleratorFeatures(unittest.TestCase):
             self.assertEqual(f.read(), original)
 
         # best_effort keeps the edits and says so
-        res_be = execute_batch_edits(edits=edits, verify=failing_verify, best_effort=True, cwd=self.tmp_dir)
+        res_be = execute_batch_edits(edits=rollback_edits(), verify=failing_verify, best_effort=True, cwd=self.tmp_dir)
         self.assertFalse(res_be["success"])
         self.assertFalse(res_be.get("rolled_back"))
         self.assertTrue(res_be.get("edits_kept"))
@@ -500,7 +510,7 @@ class TestAcceleratorFeatures(unittest.TestCase):
 
         res = execute_batch_edits(edits=[{
             "path": "script.sh",
-            "hunks": [{"target": "echo one", "replacement": "echo two"}],
+            "hunks": [{"target": "echo one", "replacement": ["echo two"]}],
         }], cwd=self.tmp_dir)
 
         self.assertTrue(res["success"], res)

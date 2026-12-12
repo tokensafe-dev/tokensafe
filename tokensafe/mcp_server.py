@@ -7125,7 +7125,7 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                 return _input_error(
                     "edit_file", "missing required 'hunks' list",
                     fix="pass a non-empty list of {target, replacement} or {start_line, end_line, replacement}",
-                    example={"path": "src/app.py", "hunks": [{"target": "old", "replacement": "new"}]},
+                    example={"path": "src/app.py", "hunks": [{"target": "old", "replacement": ["new"]}]},
                 )
             # `path` stays out: apply_edits would read a top-level path as the
             # project directory (see _structural_edit_target).
@@ -7214,7 +7214,7 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                     "apply_edits",
                     "missing required 'edits' list",
                     fix="pass a non-empty `edits` array of {path, hunks:[{target, replacement}]} objects",
-                    example={"edits": [{"path": "src/app.py", "hunks": [{"target": "old", "replacement": "new"}]}]},
+                    example={"edits": [{"path": "src/app.py", "hunks": [{"target": "old", "replacement": ["new"]}]}]},
                 )
             # Single-file shorthand: a top-level `path` fills every edit that omits one.
             # ZCode validates tool input against this schema before dispatch, so rejecting
@@ -7251,7 +7251,7 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                             example={
                                 "root": suggested_root,
                                 "path": "src/app.py",
-                                "edits": [{"path": "src/app.py", "hunks": [{"target": "old", "replacement": "new"}]}],
+                                "edits": [{"path": "src/app.py", "hunks": [{"target": "old", "replacement": ["new"]}]}],
                             },
                         )
             best_effort = bool(args.get("best_effort", False))
@@ -7299,7 +7299,7 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                     "apply_edits",
                     abs_err,
                     fix="pass `root`/`cwd` pointing to one repository root with repo-relative paths inside it",
-                    example={"root": active_ws or "/abs/repo", "edits": [{"path": "src/app.py", "hunks": [{"target": "old", "replacement": "new"}]}]},
+                    example={"root": active_ws or "/abs/repo", "edits": [{"path": "src/app.py", "hunks": [{"target": "old", "replacement": ["new"]}]}]},
                 )
             if abs_base:
                 cwd = abs_base

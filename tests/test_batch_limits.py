@@ -58,8 +58,8 @@ class TestBatchLimits(unittest.TestCase):
                 [{
                     "path": "app.py",
                     "hunks": [
-                        {"target": "def fn_0():\n    return 0", "replacement": "def fn_0():\n    return 100"},
-                        {"target": "def fn_1():\n    return 1", "replacement": "def fn_1():\n    return 101"},
+                        {"target": "def fn_0():\n    return 0", "replacement": ["def fn_0():", "    return 100"]},
+                        {"target": "def fn_1():\n    return 1", "replacement": ["def fn_1():", "    return 101"]},
                     ],
                 }],
                 cwd=self.tmp,
@@ -72,7 +72,7 @@ class TestBatchLimits(unittest.TestCase):
             result = execute_batch_edits(
                 [{
                     "path": "app.py",
-                    "hunks": [{"target": "def fn_0():\n    return 0", "replacement": "def fn_0():\n    return 9"}],
+                    "hunks": [{"target": "def fn_0():\n    return 0", "replacement": ["def fn_0():", "    return 9"]}],
                 }],
                 cwd=self.tmp,
             )

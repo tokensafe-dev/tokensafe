@@ -84,7 +84,7 @@ class TranscriptRegressionsTest(_ServerCase):
         stdin, out, _thread = self.serve()
         call = _call(1, "apply_edits", {
             "root": self.site, "verify": "off",
-            "edits": [{"path": "index.css", "hunks": [{"target": "\n".join(rules), "replacement": "REPL"}]}],
+            "edits": [{"path": "index.css", "hunks": [{"target": "\n".join(rules), "replacement": ["REPL"]}]}],
         })
         first = self._ask(stdin, out, call)["result"]["content"][0]["text"]
         self.assertIn("whitespace_only", first)
@@ -99,7 +99,7 @@ class TranscriptRegressionsTest(_ServerCase):
         # The exit the diagnosis named lands on the first try.
         reply = self._ask(stdin, out, _call(3, "apply_edits", {
             "root": self.site, "verify": "off",
-            "edits": [{"path": "index.css", "hunks": [{"start_line": 1, "end_line": 50, "replacement": "REPL"}]}],
+            "edits": [{"path": "index.css", "hunks": [{"start_line": 1, "end_line": 50, "replacement": ["REPL"]}]}],
         }))
         self.assertNotIn("isError", reply["result"], reply)
         with open(path) as handle:

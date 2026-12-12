@@ -48,7 +48,7 @@ class _Workspace(unittest.TestCase):
         _write(os.path.join(self.ws, "pkg", "mod.py"), "X = 1\n")
 
     def _edit(self):
-        return [{"path": "pkg/mod.py", "hunks": [{"target": "X = 1", "replacement": "X = 2"}]}]
+        return [{"path": "pkg/mod.py", "hunks": [{"target": "X = 1", "replacement": ["X = 2"]}]}]
 
 
 class TestAutoVerifyRunnerChoice(_Workspace):

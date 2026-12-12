@@ -196,17 +196,20 @@ class SubdirectoryPathTest(unittest.TestCase):
         return res, text
 
     def test_every_editor_accepts_a_relative_path_with_a_directory(self):
+        # Each iteration builds a FRESH payload: _normalize_hunks joins arrays in
+        # place, so reusing one dict sends a string on the second pass and only
+        # a strict policy notices.
         cases = (
-            ("delete_range", {"start": 2, "end": 3}, "alpha\ndelta\n"),
-            ("move_range", {"from": 4, "to": 4, "dest": 1}, "delta\nalpha\nbravo\ncharlie\n"),
-            ("rename_symbol", {"old": "alpha", "new": "omega"}, "omega\nbravo\ncharlie\ndelta\n"),
-            ("edit_file", {"hunks": [{"start_line": 1, "end_line": 1, "replacement": ["ALPHA"]}]},
+            ("delete_range", lambda: {"start": 2, "end": 3}, "alpha\ndelta\n"),
+            ("move_range", lambda: {"from": 4, "to": 4, "dest": 1}, "delta\nalpha\nbravo\ncharlie\n"),
+            ("rename_symbol", lambda: {"old": "alpha", "new": "omega"}, "omega\nbravo\ncharlie\ndelta\n"),
+            ("edit_file", lambda: {"hunks": [{"start_line": 1, "end_line": 1, "replacement": ["ALPHA"]}]},
              "ALPHA\nbravo\ncharlie\ndelta\n"),
         )
-        for name, args, expected in cases:
+        for name, make_args, expected in cases:
             for explicit_root in (False, True):
                 self._write("alpha\nbravo\ncharlie\ndelta\n")
-                res, text = self.call(name, root=explicit_root, path=self.rel, **args)
+                res, text = self.call(name, root=explicit_root, path=self.rel, **make_args())
                 self.assertFalse(res.get("isError"), f"{name} (root={explicit_root}): {text}")
                 self.assertEqual(self._read(), expected, f"{name} (root={explicit_root})")
 
