@@ -4048,6 +4048,26 @@ def _oumv_supported_path(workspace: str, abs_path: str) -> bool:
         return False
 
 
+def _oumv_cold_graph_response(tool: str, workspace: str, detail: str) -> dict:
+    """Answer while the graph is still being built, instead of timing out.
+
+    `brief`/`index` build the graph synchronously inside the call. On a cold
+    repo that ran past the 30 s tool timeout while the warm `graph` action
+    answered in 77 ms (2026-12-11 audit). Warming runs in the background and the
+    caller retries, which is one cheap round trip instead of a dead call.
+    """
+    _oumv_warm_async(workspace)
+    payload = {
+        "workspace": workspace,
+        "status": "warming",
+        "action": tool,
+        "retry": f"call the same action again in a few seconds; indexing {os.path.basename(workspace)} in the background",
+        "detail": detail,
+    }
+    return {"content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}],
+            "isError": False, "_oumv_warming": True}
+
+
 def _oumv_graph_warm(workspace: str) -> bool:
     try:
         from tokensafe.graph_engine import GraphEngine
@@ -6873,6 +6893,9 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
             ws, ws_err = _oumv_workspace_arg(args)
             if ws_err:
                 return _fallback_error("oumv_brief", ws_err)
+            if ws and not _oumv_graph_warm(ws):
+                return _oumv_cold_graph_response("brief", ws,
+                                                 "the static graph for this workspace is not built yet")
             res = OUMVGateway.brief(target=tgt, symbol=sym, workspace_dir=ws, path=raw_path,
                                     verbose=bool(args.get("verbose")))
             # Deliberately do NOT seed the read cache: brief returns signatures,
@@ -6964,6 +6987,9 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                 return _fallback_error("oumv_index", ws_err)
             if not q:
                 return _fallback_error("oumv_index", "missing required 'query' (symbol name or substring)")
+            if ws and not _oumv_graph_warm(ws):
+                return _oumv_cold_graph_response("index", ws,
+                                                 "the symbol index for this workspace is not built yet")
             res = OUMVGateway.index(query=q, kinds=kinds, limit=limit, workspace_dir=ws)
             return {"content": [{"type": "text", "text": json.dumps(res, indent=2, ensure_ascii=False)}]}
         except Exception as e:
