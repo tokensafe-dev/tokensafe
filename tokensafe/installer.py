@@ -3788,6 +3788,12 @@ WantedBy=default.target
             proj_res = {"created_rules": []}
         else:
             proj_res = cls.install_project(cwd) if cls._looks_like_project(cwd) else {"created_rules": []}
+        # The proxy is the default route for every wire-able agent. Every install
+        # entry point funnels through here — `install --all`, `--all-detected`,
+        # a non-TTY install, and the .exe bootstrapper's silent Provision — so the
+        # daemon, the provider clones and the model routes for custom providers
+        # are re-claimed wherever an install happens, not only in the wizard.
+        cls._ensure_proxy_default("install")
         return {
             "agents": results,
             "project_rules": proj_res.get("created_rules", []),
@@ -4399,6 +4405,41 @@ WantedBy=default.target
         return candidates[0] if candidates else None
 
     @classmethod
+    def _reclaim_after_exe_update(cls, restart_mcp: bool = True) -> List[str]:
+        """Re-claims the proxy with the freshly installed engine after a silent Setup.
+
+        The Inno installer replaces the tree and provisions the Python runtime,
+        but its postinstall console is `skipifsilent`: an unattended update runs
+        no agent wiring at all. `repair` covers MCP/hooks/rules, and `proxy on`
+        covers the rest — daemon on the new code, provider clones and the model
+        routes for custom providers. Without it an .exe update leaves the old
+        daemon serving and custom providers unrouted.
+        """
+        from tokensafe import install_hygiene
+
+        ran: List[str] = []
+        bin_dir = install_hygiene.canonical_bin_dir()
+        if not bin_dir:
+            return ran
+        cmd = os.path.join(bin_dir, "tokensafe.cmd")
+        steps = []
+        # Default-on like every other install path, but never over the brake that
+        # promises to leave the machine untouched.
+        if os.environ.get("TOKENSAFE_PROXY_DISABLED", "").strip().lower() not in ("1", "true", "yes"):
+            steps.append(("proxy on", ["proxy", "on"], 600))
+        if restart_mcp:
+            steps.append(("MCP restart", ["repair", "--restart-mcp"], 300))
+        for label, args, timeout in steps:
+            try:
+                subprocess.run([cmd, *args], capture_output=True, text=True, timeout=timeout)
+                ran.append(label)
+            except Exception as exc:
+                print(f"  {YELLOW}⚠{RESET} {label} failed: {exc}")
+        if ran:
+            print(f"  {GREEN}✔{RESET} Re-claimed with the new engine: {', '.join(ran)}")
+        return ran
+
+    @classmethod
     def self_update(cls, yes: bool = False, restart_mcp: bool = True):
         """
         One-click self update for TokenSafe:
@@ -4423,16 +4464,7 @@ WantedBy=default.target
                     print(f"  {GREEN}✔{RESET} TokenSafe v{result.get('version')} is already current.")
                 elif result.get("ok") and action == "installed":
                     print(f"  {GREEN}✔{RESET} TokenSafe v{result.get('version')} installed.")
-                    if restart_mcp:
-                        bin_dir = install_hygiene.canonical_bin_dir()
-                        if bin_dir:
-                            try:
-                                subprocess.run(
-                                    [os.path.join(bin_dir, "tokensafe.cmd"), "repair", "--restart-mcp"],
-                                    capture_output=True, text=True, timeout=300,
-                                )
-                            except Exception:
-                                pass
+                    cls._reclaim_after_exe_update(restart_mcp=restart_mcp)
                     print(f"  {CYAN}→{RESET} Restart your agent host to load the new engine.")
                     sys.exit(0)
                 elif action == "declined":

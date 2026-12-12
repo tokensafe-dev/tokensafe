@@ -284,5 +284,41 @@ class SetupDownloadsTest(unittest.TestCase):
                                                                    "ts_no_such_dir")), [])
 
 
+class SilentExeUpdateReclaimsTheProxyTest(unittest.TestCase):
+    """A silent Setup replaces the tree and provisions Python, then skips its
+    interactive postinstall console (skipifsilent). `repair` covers MCP, hooks
+    and rules; without `proxy on` the daemon kept the old engine and custom
+    providers got no model routes, so `tokensafe update` did that part itself."""
+
+    def _run(self, restart_mcp=True, bin_dir=None):
+        calls = []
+
+        def fake_run(args, **kwargs):
+            calls.append(args)
+            return type("P", (), {"returncode": 0})()
+
+        with patch.object(hygiene, "canonical_bin_dir", return_value=bin_dir), \
+                patch.dict(os.environ, {"TOKENSAFE_PROXY_DISABLED": ""}), \
+                patch("tokensafe.installer.subprocess.run", side_effect=fake_run):
+            from tokensafe.installer import AgentInstaller
+            ran = AgentInstaller._reclaim_after_exe_update(restart_mcp=restart_mcp)
+        return ran, calls
+
+    def test_proxy_on_runs_before_the_mcp_restart(self):
+        ran, calls = self._run(bin_dir=os.path.join("C:", "app", "bin"))
+        self.assertEqual(ran, ["proxy on", "MCP restart"])
+        self.assertEqual([c[1:] for c in calls], [["proxy", "on"], ["repair", "--restart-mcp"]])
+        self.assertTrue(calls[0][0].endswith(os.path.join("bin", "tokensafe.cmd")))
+
+    def test_no_restart_flag_keeps_the_proxy_step_only(self):
+        ran, calls = self._run(restart_mcp=False, bin_dir=os.path.join("C:", "app", "bin"))
+        self.assertEqual(ran, ["proxy on"])
+        self.assertEqual(len(calls), 1)
+
+    def test_no_bin_dir_is_not_a_crash(self):
+        ran, calls = self._run(bin_dir="")
+        self.assertEqual((ran, calls), ([], []))
+
+
 if __name__ == "__main__":
     unittest.main()
