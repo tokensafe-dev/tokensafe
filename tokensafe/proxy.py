@@ -1492,6 +1492,24 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
         target_symbol = None
         if messages and not is_quota_exceeded and messages[-1].get("role") == "user":
             msg = messages[-1]
+            # Anthropic messages carry a block list; the prompt text lives in the
+            # text blocks and must be staged in place, leaving tool_result blocks
+            # untouched. Only a plain string was handled, so long prompts from
+            # Claude Code and ZCode were never staged at all.
+            raw_prompt, _set_prompt = unwrap_user_prompt(msg)
+            if _set_prompt is None:
+                raw_prompt = ""
+            block_list = None
+            block_index = None
+            if isinstance(msg.get("content"), list):
+                block_list = msg["content"]
+                block_index = next(
+                    (i for i, b in enumerate(block_list)
+                     if isinstance(b, dict) and b.get("type") == "text"),
+                    None,
+                )
+                if block_index is not None:
+                    msg["content"] = raw_prompt
             if isinstance(msg.get("content"), str):
                 raw_user = msg["content"]
                 staged = None
@@ -1548,9 +1566,18 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                         except Exception:
                             pass
                     target_symbol = compaction.get("symbol")
+            if block_list is not None and block_index is not None and isinstance(msg.get("content"), str):
+                new_block = dict(block_list[block_index])
+                new_block["text"] = msg["content"]
+                block_list[block_index] = new_block
+                msg["content"] = block_list
 
         # 3. Automatic Architecture Awareness & OUMV Capability Matrix (deterministic
         #    across turns for the active workspace so KV-cache prefixes stay identical).
+        #    Two request shapes carry the system prompt differently: OpenAI puts it in
+        #    messages[0] with role "system", Anthropic keeps it in a top-level
+        #    `system` field (string or block list). Only the first was handled, so
+        #    Claude Code and ZCode — both Anthropic-shaped — never received it.
         if messages and not is_quota_exceeded:
             try:
                 from tokensafe.paths import get_active_workspace
@@ -1560,15 +1587,16 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                     graph = GraphEngine.get_instance(ws_root)
                     banner = graph.format_topology_banner()
                     oumv_brief = format_oumv_workspace_brief(ws_root, include_live=False)
-                    first_msg = messages[0]
-                    if isinstance(first_msg.get("content"), str) and first_msg.get("role") == "system":
-                        blocks = []
-                        if banner and "[TokenSafe Architecture" not in first_msg["content"]:
+
+                    def _wanted(existing: str) -> List[str]:
+                        blocks: List[str] = []
+                        if banner and "[TokenSafe Architecture" not in existing:
                             blocks.append(banner)
-                        if oumv_brief and "[TokenSafe OUMV Workspace Matrix" not in first_msg["content"]:
+                        if oumv_brief and "[TokenSafe OUMV Workspace Matrix" not in existing:
                             blocks.append(oumv_brief)
-                        if blocks:
-                            first_msg["content"] = "\n".join(blocks) + "\n" + first_msg["content"]
+                        return blocks
+
+                    prepend_system_context(payload, messages, _wanted)
             except Exception:
                 pass
 
@@ -2142,6 +2170,68 @@ def has_any_route() -> bool:
             continue
         if isinstance(value, dict) and value.get("upstream_url"):
             return True
+    return False
+
+
+def unwrap_user_prompt(message: Any):
+    """(text, setter) for a user message in either request shape.
+
+    OpenAI keeps the prompt in `content` as a string; Anthropic sends a block
+    list where the prompt is one `text` block among `tool_result` blocks. Returns
+    ("", None) when there is nothing to work on, so callers can skip the stage.
+    """
+    if not isinstance(message, dict):
+        return "", None
+    content = message.get("content")
+    if isinstance(content, str):
+        return content, lambda text: message.__setitem__("content", text)
+    if isinstance(content, list):
+        index = next(
+            (i for i, block in enumerate(content)
+             if isinstance(block, dict) and block.get("type") == "text"),
+            None,
+        )
+        if index is None:
+            return "", None
+
+        def _set(text: str) -> None:
+            blocks = list(message.get("content") or [])
+            block = dict(blocks[index])
+            block["text"] = text
+            blocks[index] = block
+            message["content"] = blocks
+
+        return str(content[index].get("text") or ""), _set
+    return "", None
+
+
+def prepend_system_context(payload: Dict[str, Any], messages: List[Any], build) -> bool:
+    """Prepends text to the system prompt in either shape; True when it applied.
+
+    `build(existing_text)` returns the blocks to prepend and is given whatever
+    system text is already there, so a marker check keeps the call idempotent.
+    OpenAI: `messages[0]` with role "system". Anthropic: a top-level `system`
+    field, a string or a block list. Only the first shape used to be handled, so
+    Claude Code and ZCode never received the workspace context at all.
+    """
+    first = messages[0] if messages and isinstance(messages[0], dict) else {}
+    if first.get("role") == "system" and isinstance(first.get("content"), str):
+        blocks = build(first["content"])
+        if blocks:
+            first["content"] = "\n".join(blocks) + "\n" + first["content"]
+        return True
+    system = payload.get("system")
+    if isinstance(system, str):
+        blocks = build(system)
+        if blocks:
+            payload["system"] = "\n".join(blocks) + "\n" + system
+        return True
+    if isinstance(system, list):
+        existing = "".join(str(b.get("text") or "") for b in system if isinstance(b, dict))
+        blocks = build(existing)
+        if blocks:
+            payload["system"] = [{"type": "text", "text": "\n".join(blocks)}] + system
+        return True
     return False
 
 
