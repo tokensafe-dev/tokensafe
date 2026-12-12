@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from tokensafe.adapter_core import get_oumv_read_edit_advisory
+from tokensafe.graph_engine import GraphEngine
 from tokensafe.mcp_server import handle_tool_call
 from tokensafe.metrics import MetricsTracker
 from tokensafe.oumv_gateway import OUMVGateway
@@ -122,6 +123,8 @@ class ToolsOumvReplayTest(unittest.TestCase):
         self.assertIsNotNone(note)
         self.assertIn("brief", note)
 
+        # brief answers {status: warming} on a cold graph (c4feccc).
+        GraphEngine.get_instance(self.root)
         brief = handle_tool_call("oumv", {
             "action": "brief", "target": "src/App.tsx", "workspace_dir": self.root,
         })
