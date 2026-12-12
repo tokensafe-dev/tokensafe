@@ -7394,7 +7394,12 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                 for _hunk in (_edit.get("hunks") or []):
                     if not isinstance(_hunk, dict):
                         continue
-                    if isinstance(_hunk.get("replacement"), str):
+                    _repl = _hunk.get("replacement")
+                    _file = _hunk.get("replacement_file")
+                    _file_given = isinstance(_file, str) and bool(_file.strip())
+                    # An empty `replacement` next to a file is the schema's
+                    # placeholder, not a string-form edit.
+                    if isinstance(_repl, str) and not (_file_given and not _repl.strip()):
                         string_replacements += 1
                     for _key in ("target", "replacement"):
                         _value = _hunk.get(_key)
