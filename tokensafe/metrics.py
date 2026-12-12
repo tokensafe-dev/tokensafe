@@ -2423,6 +2423,14 @@ class MetricsTracker:
             from tokensafe.version_checker import CURRENT_VERSION as _server_version
         except Exception:
             _server_version = ""
+        # The version the SERVING process loaded, not whatever this module sees
+        # on import: a long-lived host can run an older engine than the file on
+        # disk (2026-12-11 audit: turn said 5.14.0 while the runtime was 5.14.1).
+        try:
+            from tokensafe.mcp_status import serving_version
+            _server_version = serving_version() or _server_version
+        except Exception:
+            pass
         mcp_shared = binding == "unknown"
         try:
             from tokensafe.host_session import live_conversations

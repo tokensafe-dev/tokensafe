@@ -1986,6 +1986,15 @@ class OUMVGateway:
         """
         content = b""
         current_version = None
+        # A mutate whose target resolves to a directory used to reach the writer
+        # and fail as "[Errno 21] Is a directory: .tokensafe_atomic_xxx", leaving
+        # a temp entry behind (2026-12-11 audit). Refuse it as an input error,
+        # before anything is written.
+        if os.path.isdir(abs_path):
+            raise RuntimeError(
+                f"[OUMV TARGET_IS_DIRECTORY] '{path}' is a directory, not a file; "
+                "mutate needs a file path"
+            )
         if os.path.isfile(abs_path):
             with open(abs_path, "rb") as f:
                 content = f.read()
