@@ -2,6 +2,34 @@
 
 ## Unreleased
 
+### Changed — the 5.15 string-replacement flip is provable before it lands
+
+`STRING_REPLACEMENT_POLICY` now reads `TOKENSAFE_STRING_REPLACEMENT_POLICY`
+(default `warn`, the 5.14.1 behaviour). The whole suite can therefore be run
+against the future policy — `TOKENSAFE_STRING_REPLACEMENT_POLICY=reject
+python -m unittest discover tests` — which is how the flip was validated: 3 295
+tests pass under `reject` and under `warn`. Getting there converted 91 hunk
+payloads in 23 test files to arrays of lines, made the four tests that assert
+the deprecation warning ask for `warn` explicitly, and fixed two tests that
+reused one `edits` object across calls (`_normalize_hunks` joins arrays in
+place, so the second call had been sending a string). The flip itself stays a
+5.15 change.
+
+### Changed — `run_helper` advertises every action it accepts
+
+The enum had drifted to 7 against 11 callable actions, leaving `dict`, `image`,
+`compress`, `bundle-probe` and `deps` callable but invisible and eight of their
+parameters unreachable. All 12 are advertised again, and the unknown-action
+error text is now built from `_HELPER_ACTIONS` so the two lists cannot drift.
+A guard test pins the equality in both profiles.
+
+### Changed — `scoped_search.scope` is typed; open forms get their own parameters
+
+`scope` is an enum of `code|config|all`, and `file_type` (an extension) and
+`glob` (`*.tsx`) carry the open-ended forms the description used to advertise
+under `scope`. `subfolder` was never a matcher keyword — a subdirectory goes in
+`path`. The legacy spellings still work for programmatic callers.
+
 ### Fixed — the 2026-12-11 MCP tool audit
 
 Eleven defects found by driving every tool on an isolated stand and measuring
