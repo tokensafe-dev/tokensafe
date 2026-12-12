@@ -388,7 +388,12 @@ class TestSessionStartHook(unittest.TestCase):
 
     def test_guest_pitch_fires_once_for_guest_quota(self):
         from hooks import session_start
-        with tempfile.TemporaryDirectory() as tmp:
+        # SessionStart leaves a worker (telemetry/cloud) that may still be
+        # writing into the data dir when the block exits, and the implicit
+        # cleanup then raises `OSError: [Errno 39] Directory not empty` — twice
+        # on CI while passing locally. The assertion is the parsed stdout; the
+        # teardown of a directory a background thread may touch is not.
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             _fresh_env(tmp)
             payload = {"conversationId": "ss_pitch", "workspacePaths": [tmp]}
             guest_quota = {"tier": "free", "is_quota_exceeded": False,
