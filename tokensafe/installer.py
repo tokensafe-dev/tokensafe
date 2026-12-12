@@ -1520,6 +1520,9 @@ class AgentInstaller:
     # ZCode desktop provider registry (separate from the CLI's ~/.zcode/cli/config.json
     # which only holds mcp/plugins): model providers live in the v2 config.
     ZCODE_V2_CONFIG = os.path.join(HOME, ".zcode", "v2", "config.json")
+    # Custom providers: rules with base URL + model ids. Their API keys are
+    # encrypted in credentials.json and are never read here.
+    ZCODE_PROVIDER_CONFIG = os.path.join(HOME, ".zcode", "v2", "provider_config.json")
     _ZCODE_CLONE_SUFFIX = "-tokensafe"
 
     @classmethod
@@ -1704,6 +1707,68 @@ class AgentInstaller:
             json.dump(routes, f, indent=2)
         os.replace(tmp_path, path)
         return (True, f"removed {model}")
+
+    @classmethod
+    def zcode_custom_providers(cls) -> List[Dict[str, Any]]:
+        """Custom providers ZCode defines itself: id, base URL and model ids.
+
+        Their API keys are encrypted in `credentials.json`, but the upstream base
+        URL and the model ids sit in `provider_config.json` in clear text — which
+        is exactly what a model route needs. Nothing here reads or needs a key.
+        """
+        try:
+            with open(cls.ZCODE_PROVIDER_CONFIG, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception:
+            return []
+        rules = ((data.get("config") or {}).get("providerConfigRules") or {}).get("providerRules")
+        if not isinstance(rules, list):
+            return []
+        found: List[Dict[str, Any]] = []
+        for rule in rules:
+            if not isinstance(rule, dict):
+                continue
+            cfg = rule.get("config") if isinstance(rule.get("config"), dict) else {}
+            api = cfg.get("api") if isinstance(cfg.get("api"), dict) else {}
+            models = [str(m) for m in (cfg.get("personalModelIds") or []) if str(m).strip()]
+            if not models:
+                models = [str(m) for m in (cfg.get("modelOrder") or []) if str(m).strip()]
+            found.append({
+                "provider_id": str(rule.get("providerId") or rule.get("providerName") or ""),
+                "base_url": str(api.get("baseUrl") or "").strip().rstrip("/"),
+                "models": models,
+            })
+        return found
+
+    @classmethod
+    def auto_model_routes(cls) -> Tuple[int, List[str]]:
+        """Registers a model route for every custom provider that names its upstream.
+
+        Run from install/update and `proxy on`: a host-defined provider is
+        invisible to key-fingerprint wiring, so without this its traffic never
+        reaches the proxy and nothing says why. Providers already pointing at the
+        proxy, or with no base URL in the file, are reported instead of guessed.
+        """
+        added = 0
+        notes: List[str] = []
+        for entry in cls.zcode_custom_providers():
+            provider = entry["provider_id"] or "?"
+            base_url = str(entry["base_url"] or "").rstrip("/")
+            models = entry["models"]
+            if not models:
+                notes.append(f"{provider}: no models declared — add a route by hand")
+                continue
+            if not base_url:
+                notes.append(f"{provider}: no base URL in provider_config.json — add a route by hand")
+                continue
+            if base_url == cls.PROXY_BASE_URL.rstrip("/"):
+                notes.append(f"{provider}: already points at the proxy")
+                continue
+            for model in models:
+                ok, _msg = cls.register_model_route(model, base_url)
+                if ok:
+                    added += 1
+        return added, notes
 
     @classmethod
     def _register_proxy_route(cls, label: str, upstream_url: str, api_key: str) -> bool:
@@ -2089,6 +2154,14 @@ WantedBy=default.target
                 cls.proxy_on()
             wired_ok = cls.wire_proxy_config()[0]
             zcode_ok = cls._wire_zcode_provider()[0]
+            # Host-defined providers cannot be cloned (their keys are encrypted),
+            # so their model ids are registered instead — otherwise that traffic
+            # never reaches the proxy and nothing reports it.
+            routes_added, route_notes = cls.auto_model_routes()
+            if routes_added:
+                print(f"  {GREEN}✔{RESET} Proxy model routes: {routes_added} registered for ZCode custom providers")
+            for note in route_notes:
+                print(f"    {DIM}{note}{RESET}")
             if cls._wait_proxy_health(10.0):
                 if wired_ok and zcode_ok:
                     print(f"  {GREEN}✔{RESET} TokenSafe proxy daemon active — Claude Code / ZCode routed through the local optimizer.")
