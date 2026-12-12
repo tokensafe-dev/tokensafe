@@ -1964,6 +1964,209 @@ class AgentInstaller:
         cls._atomic_write_json(cls.ZCODE_V2_CONFIG, data)
         return (True, f"ZCode unwired: {len(clone_keys)} provider clone(s) removed (restart the app)")
 
+    # ------------------------------------------------------------------
+    # Codex CLI (`~/.codex/config.toml`). Codex accepts only
+    # `wire_api = "responses"` now, and the proxy speaks that dialect, so a
+    # managed provider block is all the wiring needs. The block is labelled and
+    # the previous top-level `model_provider` is kept in the wiring backup, so
+    # `proxy off` removes exactly what `proxy on` added.
+    # ------------------------------------------------------------------
+    CODEX_CONFIG = os.path.join(HOME, ".codex", "config.toml")
+    _CODEX_BLOCK_START = "# --- TokenSafe proxy (managed) ---"
+    _CODEX_BLOCK_END = "# --- end TokenSafe proxy ---"
+
+    @classmethod
+    def _codex_block(cls) -> List[str]:
+        return [
+            cls._CODEX_BLOCK_START,
+            "[model_providers.tokensafe]",
+            'name = "TokenSafe proxy"',
+            f'base_url = "{cls.PROXY_BASE_URL}/v1"',
+            'env_key = "OPENAI_API_KEY"',
+            'wire_api = "responses"',
+            cls._CODEX_BLOCK_END,
+        ]
+
+    @staticmethod
+    def _strip_managed_block(lines: List[str], start: str, end: str) -> List[str]:
+        """Drops a previously written block between its two marker lines."""
+        out: List[str] = []
+        skipping = False
+        for line in lines:
+            stripped = line.strip()
+            if stripped == start:
+                skipping = True
+                continue
+            if skipping:
+                if stripped == end:
+                    skipping = False
+                continue
+            out.append(line)
+        return out
+
+    @staticmethod
+    def _set_top_level_toml_key(lines: List[str], key: str, value: str) -> Tuple[List[str], Optional[str]]:
+        """Sets a key that must stay outside any table; returns its previous value.
+
+        Codex reads `model_provider` from the top level, so a same-named key
+        inside `[model_providers.openai]` must not be touched or trusted.
+        """
+        lines = list(lines)
+        pattern = re.compile(rf'^\s*{re.escape(key)}\s*=\s*"([^"]*)"\s*$')
+        first_table = len(lines)
+        for index, line in enumerate(lines):
+            if line.lstrip().startswith("["):
+                first_table = index
+                break
+        for index in range(first_table):
+            match = pattern.match(lines[index])
+            if match:
+                previous = match.group(1)
+                lines[index] = f'{key} = "{value}"'
+                return lines, previous
+        insertion: List[str] = [f'{key} = "{value}"']
+        if first_table:
+            insertion.append("")
+        lines[first_table:first_table] = insertion
+        return lines, None
+
+    @staticmethod
+    def _codex_provider_base(lines: List[str], provider_id: str) -> str:
+        """The `base_url` of a named `[model_providers.<id>]` table, or ''."""
+        if not provider_id:
+            return ""
+        header = f"[model_providers.{provider_id}]"
+        inside = False
+        for line in lines:
+            stripped = line.strip()
+            if stripped.startswith("["):
+                inside = stripped == header
+                continue
+            if inside:
+                match = re.match(r'^\s*base_url\s*=\s*"([^"]+)"', line)
+                if match:
+                    return match.group(1).strip()
+        return ""
+
+    @classmethod
+    def _remember_wiring_value(cls, section: str, key: str, value: Optional[str]) -> None:
+        """Persists a pre-TokenSafe value for `proxy off` to restore."""
+        try:
+            backup_path = cls._wiring_backup_path()
+            os.makedirs(os.path.dirname(backup_path), exist_ok=True)
+            backup: Dict[str, Any] = {}
+            if os.path.exists(backup_path):
+                try:
+                    with open(backup_path, "r", encoding="utf-8") as f:
+                        loaded = json.load(f)
+                    backup = loaded if isinstance(loaded, dict) else {}
+                except Exception:
+                    backup = {}
+            backup.setdefault(section, {})[key] = value
+            cls._atomic_write_json(backup_path, backup)
+        except Exception:
+            pass
+
+    @classmethod
+    def _wire_codex_provider(cls) -> Tuple[bool, str]:
+        """Points Codex CLI at the proxy with a managed `model_providers` block."""
+        if not cls.proxy_health():
+            return (False, "proxy is not running on 127.0.0.1:8765 — start it first")
+        path = cls.CODEX_CONFIG
+        text = ""
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            if os.path.exists(path):
+                cls._backup_config(path)
+                with open(path, "r", encoding="utf-8") as f:
+                    text = f.read()
+        except Exception as e:
+            return (False, f"could not read {path}: {e}")
+        lines = cls._strip_managed_block(text.splitlines(), cls._CODEX_BLOCK_START, cls._CODEX_BLOCK_END)
+        model = ""
+        for line in lines:
+            if line.lstrip().startswith("["):
+                break
+            match = re.match(r'^\s*model\s*=\s*"([^"]+)"', line)
+            if match:
+                model = match.group(1)
+                break
+        lines, previous_provider = cls._set_top_level_toml_key(lines, "model_provider", "tokensafe")
+        if previous_provider != "tokensafe":
+            cls._remember_wiring_value("codex", "model_provider", previous_provider)
+        while lines and not lines[-1].strip():
+            lines.pop()
+        if lines:
+            lines.append("")
+        lines.extend(cls._codex_block())
+        try:
+            tmp_path = f"{path}.tmp.{os.getpid()}"
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                f.write("\n".join(lines) + "\n")
+            os.replace(tmp_path, path)
+        except Exception as e:
+            return (False, f"could not write {path}: {e}")
+        message = (f"Codex wired: model_provider = tokensafe "
+                   f"({cls.PROXY_BASE_URL}/v1, wire_api = responses)")
+        if model:
+            upstream = (cls._codex_provider_base(lines, previous_provider or "")
+                        or "https://api.openai.com/v1")
+            ok, route_msg = cls.register_model_route(model, upstream)
+            message += f"; route {route_msg}" if ok else f"; route NOT set ({route_msg})"
+        else:
+            message += "; no top-level `model` — add a route by hand (proxy route add --model …)"
+        message += ". Codex sends OPENAI_API_KEY, so keep it set in its environment."
+        return (True, message)
+
+    @classmethod
+    def _unwire_codex_provider(cls) -> Tuple[bool, str]:
+        """Removes the managed block and restores the previous `model_provider`."""
+        path = cls.CODEX_CONFIG
+        if not os.path.isfile(path):
+            return (True, "Codex config not found — nothing to unwire")
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                text = f.read()
+        except Exception as e:
+            return (False, f"could not read {path}: {e}")
+        if cls._CODEX_BLOCK_START not in text and 'model_provider = "tokensafe"' not in text:
+            return (True, "Codex not wired")
+        lines = cls._strip_managed_block(text.splitlines(), cls._CODEX_BLOCK_START, cls._CODEX_BLOCK_END)
+        previous: Optional[str] = None
+        try:
+            with open(cls._wiring_backup_path(), "r", encoding="utf-8") as f:
+                backup = json.load(f)
+            previous = ((backup.get("codex") or {}).get("model_provider")
+                        if isinstance(backup, dict) else None)
+        except Exception:
+            previous = None
+        out: List[str] = []
+        for line in lines:
+            if re.match(r'^\s*model_provider\s*=\s*"tokensafe"\s*$', line):
+                if previous:
+                    out.append(f'model_provider = "{previous}"')
+                continue
+            out.append(line)
+        try:
+            cls._backup_config(path)
+            tmp_path = f"{path}.tmp.{os.getpid()}"
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                f.write("\n".join(out) + ("\n" if out else ""))
+            os.replace(tmp_path, path)
+        except Exception as e:
+            return (False, f"could not write {path}: {e}")
+        return (True, "Codex unwired: TokenSafe provider block removed"
+                     + (f" (model_provider restored to {previous})" if previous else ""))
+
+    @classmethod
+    def _codex_wired(cls) -> bool:
+        try:
+            with open(cls.CODEX_CONFIG, "r", encoding="utf-8") as f:
+                text = f.read()
+        except OSError:
+            return False
+        return cls._CODEX_BLOCK_START in text and 'model_provider = "tokensafe"' in text
+
     @classmethod
     def install_proxy_daemon(cls) -> Tuple[bool, str]:
         """Keeps `tokensafe proxy` running: launchd (macOS) / systemd user unit (Linux)."""
@@ -2062,12 +2265,13 @@ WantedBy=default.target
             report["wiring"] = {"ok": w_ok, "message": w_msg}
             z_ok, z_msg = cls._wire_zcode_provider()
             report["wiring_zcode"] = {"ok": z_ok, "message": z_msg}
+            c_ok, c_msg = cls._wire_codex_provider()
+            report["wiring_codex"] = {"ok": c_ok, "message": c_msg}
         else:
             report["wiring"] = {"ok": False, "message": "proxy not reachable; agents NOT rewired"}
         report["manual_steps"] = [
             "Cursor: Settings → Models → add OpenAI-compatible model with base URL http://127.0.0.1:8765/v1",
             "Cline/Aider: set OpenAI-compatible base URL to http://127.0.0.1:8765/v1",
-            "Codex: add a model_providers entry in ~/.codex/config.toml with base_url http://127.0.0.1:8765/v1",
         ]
         return report
 
@@ -2078,6 +2282,8 @@ WantedBy=default.target
         report["unwired"] = {"ok": u_ok, "message": u_msg}
         z_ok, z_msg = cls._unwire_zcode_provider()
         report["unwired_zcode"] = {"ok": z_ok, "message": z_msg}
+        c_ok, c_msg = cls._unwire_codex_provider()
+        report["unwired_codex"] = {"ok": c_ok, "message": c_msg}
         r_ok, r_msg = cls.remove_proxy_daemon()
         report["daemon"] = {"ok": r_ok, "message": r_msg}
         return report
@@ -2118,6 +2324,7 @@ WantedBy=default.target
             "claude_code_wired": env_present == cls.PROXY_BASE_URL,
             "claude_code_env_value": env_present,
             "zcode_providers": cls._zcode_wired_providers(),
+            "codex_wired": cls._codex_wired(),
             "model_routes": cls.list_model_routes(),
             "heartbeat_age_seconds": heartbeat_age,
             "traffic_age_seconds": traffic_age,
@@ -2189,6 +2396,9 @@ WantedBy=default.target
                 cls.proxy_on()
             wired_ok = cls.wire_proxy_config()[0]
             zcode_ok = cls._wire_zcode_provider()[0]
+            # Codex accepts only the Responses dialect; the block is idempotent
+            # and health-guarded, so a missing proxy leaves the file untouched.
+            codex_ok, codex_msg = cls._wire_codex_provider()
             # Host-defined providers cannot be cloned (their keys are encrypted),
             # so their model ids are registered instead — otherwise that traffic
             # never reaches the proxy and nothing reports it.
@@ -2202,6 +2412,10 @@ WantedBy=default.target
                     print(f"  {GREEN}✔{RESET} TokenSafe proxy daemon active — Claude Code / ZCode routed through the local optimizer.")
                 else:
                     print(f"  {YELLOW}⚠{RESET} TokenSafe proxy daemon active, but agent wiring is incomplete — run {BOLD}tokensafe proxy on{RESET} for details.")
+                if codex_ok:
+                    print(f"  {GREEN}✔{RESET} Codex wired through the proxy ({DIM}wire_api = responses{RESET})")
+                elif codex_msg and os.path.isdir(os.path.join(HOME, ".codex")):
+                    print(f"  {YELLOW}⚠{RESET} Codex not wired: {codex_msg}")
                 print(f"    {DIM}Rollback: tokensafe proxy off{RESET}")
             else:
                 print(f"  {YELLOW}⚠{RESET} TokenSafe proxy did not answer — run {BOLD}tokensafe proxy on{RESET} to retry.")
