@@ -1393,7 +1393,18 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                 incoming_key = self.headers.get("x-api-key", "") or ""
             except Exception:
                 incoming_key = ""
-        custom_url = _apply_route_override(incoming_key, os.environ.get("TOKENSAFE_UPSTREAM_URL", ""))
+        active_model = str(payload.get("model") or "")
+        custom_url = _apply_route_override(
+            incoming_key, os.environ.get("TOKENSAFE_UPSTREAM_URL", ""), active_model
+        )
+        # A wired proxy that cannot place this request must say so. Falling back
+        # to DEFAULT_UPSTREAM (api.deepseek.com) forwards another provider's
+        # traffic — and model — to an unrelated account, which answers an opaque
+        # 400 instead of "this key has no route".
+        unrouted = unrouted_reason(custom_url, incoming_key, active_model)
+        if unrouted:
+            self._send_json_error(502, unrouted)
+            return
 
         conf_keys = _load_proxy_config()
 
@@ -1409,6 +1420,8 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
         if upstream_model:
             payload["model"] = upstream_model
 
+        # `active_model` is resolved above (before the routing guard); a
+        # TOKENSAFE_UPSTREAM_MODEL override may still rewrite it here.
         active_model = str(payload.get("model") or "")
         cache_state_key = (_key_fingerprint(incoming_key or resolved_key), active_model)
         with _CACHE_STATE_LOCK:
@@ -2088,14 +2101,86 @@ def _load_proxy_routes() -> Dict[str, Any]:
     return {}
 
 
-def _apply_route_override(incoming_key: str, custom_url: str) -> str:
-    """Returns the upstream URL for this client key: installer-registered route
-    first (one proxy serves several agents with different providers), then the
-    TOKENSAFE_UPSTREAM_URL env, then the default provider resolution."""
+MODEL_ROUTES_KEY = "__models__"
+
+
+def model_route(model: str) -> str:
+    """Upstream for a model name, from the `__models__` map in the routes file.
+
+    A custom provider in ZCode keeps its API key encrypted in
+    `credentials.json`, so the installer cannot fingerprint it and cannot build
+    a key route. The model name travels in the request body in clear text, and
+    the client sends its own key: routing by model lets such a provider go
+    through the proxy without TokenSafe ever seeing the secret.
+    """
+    name = str(model or "").strip()
+    if not name:
+        return ""
+    routes = _load_proxy_routes()
+    models = routes.get(MODEL_ROUTES_KEY)
+    if isinstance(models, dict):
+        upstream = models.get(name)
+        if isinstance(upstream, str) and upstream.strip():
+            return upstream.strip()
+    return ""
+
+
+def has_any_route() -> bool:
+    """True when this proxy is wired for at least one key or model.
+
+    The silent-misroute guard only applies to a wired proxy: a manual
+    `tokensafe proxy` with its own config keys keeps the old default-upstream
+    behaviour.
+    """
+    routes = _load_proxy_routes()
+    if not routes:
+        return False
+    for key, value in routes.items():
+        if key == MODEL_ROUTES_KEY:
+            if isinstance(value, dict) and value:
+                return True
+            continue
+        if isinstance(value, dict) and value.get("upstream_url"):
+            return True
+    return False
+
+
+def unrouted_reason(upstream_url: str, incoming_key: str, model: str) -> str:
+    """Why this request must not be forwarded, or '' when it has a route.
+
+    A wired proxy that cannot place a request used to fall back to
+    DEFAULT_UPSTREAM (api.deepseek.com) and answer an opaque 400: another
+    provider's key and model sent to an unrelated account, silently. Saying so
+    is the only safe behaviour; TOKENSAFE_ALLOW_UNROUTED=1 restores the fallback
+    for a manual proxy.
+    """
+    if upstream_url or not has_any_route() or _allow_unrouted():
+        return ""
+    return (
+        "TokenSafe proxy: no upstream route for this request "
+        f"(model '{model or 'unknown'}', key {'present' if incoming_key else 'absent'}). "
+        "Run `tokensafe proxy on` to wire this provider, or "
+        f"`tokensafe proxy route add --model {model or '<model>'} --upstream <provider-base-url>`. "
+        "Set TOKENSAFE_ALLOW_UNROUTED=1 to forward to the default upstream instead."
+    )
+
+
+def _allow_unrouted() -> bool:
+    """Escape hatch for the silent-misroute guard (legacy manual proxy use)."""
+    return str(os.environ.get("TOKENSAFE_ALLOW_UNROUTED", "")).strip().lower() in ("1", "true", "yes")
+
+
+def _apply_route_override(incoming_key: str, custom_url: str, model: str = "") -> str:
+    """Returns the upstream URL for this request, in order: installer-registered
+    key route, explicit model route, TOKENSAFE_UPSTREAM_URL env, then the default
+    provider resolution (the caller)."""
     if incoming_key:
         route = _load_proxy_routes().get(_key_fingerprint(incoming_key))
         if isinstance(route, dict) and route.get("upstream_url"):
             return str(route["upstream_url"])
+    by_model = model_route(model)
+    if by_model:
+        return by_model
     return custom_url
 
 

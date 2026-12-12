@@ -2301,6 +2301,42 @@ def main(argv: Optional[List[str]] = None):
             print("       tokensafe proxy on            Install daemon + wire agents (one command)")
             print("       tokensafe proxy off           Unwire agents + remove daemon (rollback)")
             print("       tokensafe proxy status        Health, wiring state, heartbeat")
+            print("       tokensafe proxy route add|list|remove --model M [--upstream URL]")
+            return
+        if sub == "route":
+            from tokensafe.installer import AgentInstaller
+
+            def _route_flag(flag: str, default: str = "") -> str:
+                for i, arg in enumerate(args):
+                    if arg == flag and i + 1 < len(args):
+                        return args[i + 1]
+                    if arg.startswith(flag + "="):
+                        return arg.split("=", 1)[1]
+                return default
+
+            action = args[2] if len(args) > 2 else "list"
+            model = _route_flag("--model")
+            upstream = _route_flag("--upstream")
+            if action in ("add", "set"):
+                ok, msg = AgentInstaller.register_model_route(model, upstream)
+                print(f"\n  {'✔' if ok else '✖'} {msg}\n")
+                if not ok:
+                    sys.exit(1)
+                return
+            if action in ("remove", "rm", "del"):
+                ok, msg = AgentInstaller.remove_model_route(model)
+                print(f"\n  {'✔' if ok else '✖'} {msg}\n")
+                if not ok:
+                    sys.exit(1)
+                return
+            routes = AgentInstaller.list_model_routes()
+            if not routes:
+                print("\n  No model routes. Add one: tokensafe proxy route add --model deepseek-chat --upstream https://api.deepseek.com/v1\n")
+                return
+            print("\n  Model routes (a custom provider's key stays with the client):")
+            for name, url in sorted(routes.items()):
+                print(f"    {name:32} -> {url}")
+            print()
             return
         if sub == "on":
             from tokensafe.installer import AgentInstaller
@@ -2330,6 +2366,21 @@ def main(argv: Optional[List[str]] = None):
             print(f"  Claude Code wired: {'✔ ' + str(st['claude_code_env_value']) if st['claude_code_wired'] else '○ not wired'}")
             zcode = st.get("zcode_providers") or []
             print(f"  ZCode wired:       {'✔ ' + ', '.join(zcode) if zcode else '○ not wired'}")
+            model_routes = st.get("model_routes") or {}
+            print(f"  Model routes:      {'✔ ' + ', '.join(sorted(model_routes)) if model_routes else '○ none (custom providers need one)'}")
+            traffic = st.get("traffic_age_seconds")
+            if traffic is None:
+                print("  Last traffic:      no proxy log yet")
+            else:
+                hours = traffic / 3600.0
+                label = f"{int(hours)}h ago" if hours >= 1 else f"{int(traffic)}s ago"
+                print(f"  Last traffic:      {label}")
+                if st.get("health") and hours >= 6:
+                    print(
+                        "  ⚠ The daemon is up but nothing reaches it: the agent you are using is not "
+                        "pointed at 127.0.0.1:8765. Run `tokensafe proxy on`, or for a custom provider "
+                        "set its base URL to the proxy and add `tokensafe proxy route add --model …`."
+                    )
             hb = st.get("heartbeat_age_seconds")
             print(f"  Last traffic: {f'{hb}s ago' if hb is not None else 'no heartbeat yet'}\n")
             return

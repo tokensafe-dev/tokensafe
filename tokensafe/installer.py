@@ -66,7 +66,7 @@ Use the `tokensafe` MCP tools over raw file reads and high-output shell commands
 3. **Map (`repo_map`)**: for an unfamiliar repository or a broad refactor call `view='graph'` first (God Nodes, <250 tokens); `view='api'` for exported types and `view='tree'` instead of `ls -la`. Skip the map when the task already names the failing endpoint, symbol or file.
 4. **Edit (`apply_edits` / `edit_file`)**: surgical hunks, never reprint a whole file. Take `start_line`/`end_line` from the slice header (`// --- Lx-Ly`); a hunk may omit `target` and replace exactly those lines, but a range this session never received is refused (read it or pass `allow_unread_range=true`). A repeated `target` is rejected with its occurrence lines: retry scoped to them. For delete/move/rename use `delete_range`/`move_range`/`rename_symbol`: they carry no source text, so no JSON escaping. Dense code (quotes/tabs/backslashes) is safest as ONE hunk per call; after a `could not be parsed as JSON` failure retry a line range with no target. `verify` defaults to the project-declared test command and returns the verdict in the same call, so do not re-run the suite; `verify='off'` for a slow one. A hunk may also take its text from `replacement_file` (a path, cap 256 KB), which needs no JSON escaping at all. If a native Edit answers "file has not been read yet", call the host's own Read once and retry: that registry does not see MCP reads. Never `sed -i`, `perl -i` or `2>/dev/null`.
 5. **Tests & output**: Run tests via 'tokensafe tests [cmd]' or 'tokensafe wrap "<cmd>"' (auto-detects the project runner; 1-line verdict with rc preserved). Never leave `vitest`/`jest`/`bun` in watch mode.
-6. **Context (`session_context`)**: `budget` before a large task; act only on `measurement: 'measured'` (`estimated`/`unknown` never justify `compact`). Use `compact` on a measured warning/critical, `prune` for superseded reads, `mistakes` before retrying a dead end, `recall`/`recall_transcript` for prior-session context, `metrics` or `tokensafe stats` for savings. Write memory at the moment a decision is made: when the user rejects an approach or states a constraint ("не надо", "instead of", "because"), record it with `remember(kind='decision', text='chose X because Y')` — the user's reason, never a retelling of your own prose; agent guesses go to the confirm queue (brief line `memory pending`), not straight into decisions.
+6. **Context (`session_context`)**: the harness measures the window and warns once per band at the fold threshold; on `warning`/`critical` call `compact` to fold past turns before continuing. `budget` is for a figure on demand — act only on `measurement: 'measured'` (`estimated`/`unknown` are floors and never justify `compact`). `prune` drops superseded reads, `mistakes` is worth one call before retrying a dead end, `recall`/`recall_transcript` answer why an earlier choice was made, `metrics` or `tokensafe stats` show savings. Write memory at the moment a decision is made: when the user rejects an approach or states a constraint ("не надо", "instead of", "because"), record it with `remember(kind='decision', text='chose X because Y')` — the user's reason, never a retelling of your own prose; agent guesses go to the confirm queue (brief line `memory pending`), not straight into decisions.
 7. **Secret Leak Prevention (Zero Hardcoded Fallbacks)**: never hardcode real keys, API secrets or webhook secrets as fallback arguments in `os.environ.get()`, `os.getenv()` or `process.env`. When blocked, state `🛡️ **TokenSafe Security Guard**: Prevented secret / private key leak into git (<target_file>: <details>)`.
 8. **Proof-of-Savings Footer (strictly English)**: on every tool-using turn call `session_context(action='turn')` once at the end and append its `footer` field verbatim. The footer labels the Session split (`measured + est.`) and may include `ctx <peak>/<window>` after the context block; never quote `Session` as if it were measured-only. Print "MCP not attached" only when `session_context` is absent from your advertised tool list; if the call fails, say `turn boundary unknown` and do not invent numbers.
 9. **OUMV (`oumv`)**: when the routing brief marks the workspace OUMV-supported, call `action='brief'` before a first read, `action='status'` only when the root/stack is unknown, `action='understand', query='impact'` before edits. When the brief says `runtime: LIVE`, use `action='observe'|'understand'` for routes/components/state and `action='verify'` after edits; `smart_read_file` delegates supported file/symbol reads to `oumv brief`. `DISCONNECTED` means no live runtime, not unavailable: a supported file/symbol read is served from the static graph whenever it is warm, writes need Solo+. `tokensafe dev --detach` starts a zero-footprint live Vite bridge.
@@ -82,7 +82,7 @@ POINTER_RULE = (
     "(~/.zcode/AGENTS.md, ~/.claude/CLAUDE.md, ~/.codex/AGENTS.md, ~/.kimi-code/AGENTS.md) and applies to this project. "
     "Core tools: `tokensafe:repo_map(view='graph'|'api'|'tree')` for architecture & directory trees, "
     "`tokensafe:scoped_search` (single or `queries` batch, never raw grep/find), `tokensafe:smart_read_file` (symbol, `targets` bundle, or `.d.ts` `package_name`), "
-    "`tokensafe:apply_edits`/`edit_file` for edits and `tokensafe:delete_range`/`move_range`/`rename_symbol` for text-free structural changes, `tokensafe:oumv` (MANDATORY first on OUMV-supported React/Vue/Solid/Angular/Next, Go/Gin+Chi, FastAPI/Starlette (Flask/Django via explicit WSGI mount), Express/Fastify/Elysia, Spring/Laravel, ASP.NET Core — live or static offline; when the brief says `runtime: LIVE`, observe/understand/verify first; check `status` in mixed monorepos), "
+    "`tokensafe:apply_edits`/`edit_file` for edits and `tokensafe:delete_range`/`move_range`/`rename_symbol` for text-free structural changes, `tokensafe:oumv` (first on OUMV-supported React/Vue/Solid/Angular/Next, Go/Gin+Chi, FastAPI/Starlette (Flask/Django via explicit WSGI mount), Express/Fastify/Elysia, Spring/Laravel, ASP.NET Core — live or static offline; when the brief says `runtime: LIVE`, observe/understand/verify first; check `status` in mixed monorepos), "
     "`tokensafe:session_context(action='budget'|'compact'|'prune'|'mistakes'|'remember'|'recall'|'recall_transcript')` for context, memory & anti-stuck hygiene, and "
     "`tokensafe:run_helper(action='sanitize'|'guard'|'diff'|'deps'|'web'|'expand'|'image'|'compress'|'dict'|'bundle-probe'|'compute'|'review')` "
     "(string catalogs: `dict lint --locale <l>`, then `dict apply`, never read whole catalogs); "
@@ -1629,6 +1629,83 @@ class AgentInstaller:
             return os.path.join(HOME, ".tokensafe", "data", "proxy_routes.json")
 
     @classmethod
+    def _models_key(cls) -> str:
+        # Mirrors `proxy.MODEL_ROUTES_KEY`; kept a literal so the installer does
+        # not import the proxy module (which starts a server on import paths).
+        return "__models__"
+
+    @classmethod
+    def register_model_route(cls, model: str, upstream_url: str) -> Tuple[bool, str]:
+        """Routes one model name to a provider base URL.
+
+        Custom providers in ZCode keep their API key encrypted, so the installer
+        cannot fingerprint it; the model name is the only clear-text handle.
+        The client keeps sending its own key, which the proxy forwards.
+        """
+        model = str(model or "").strip()
+        url = str(upstream_url or "").strip()
+        if not model or not url:
+            return (False, "model and upstream URL are both required")
+        if not url.startswith(("http://", "https://")):
+            return (False, f"upstream must be an http(s) URL: {url}")
+        path = cls._proxy_routes_path()
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            routes: Dict[str, Any] = {}
+            if os.path.exists(path):
+                try:
+                    with open(path, "r", encoding="utf-8") as f:
+                        loaded = json.load(f)
+                    routes = loaded if isinstance(loaded, dict) else {}
+                except Exception:
+                    routes = {}
+            models = routes.get(cls._models_key())
+            if not isinstance(models, dict):
+                models = {}
+            models[model] = url
+            routes[cls._models_key()] = models
+            tmp_path = f"{path}.tmp.{os.getpid()}"
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(routes, f, indent=2)
+            os.replace(tmp_path, path)
+            return (True, f"{model} -> {url}")
+        except Exception as e:
+            return (False, f"could not write the route table: {e}")
+
+    @classmethod
+    def list_model_routes(cls) -> Dict[str, str]:
+        try:
+            with open(cls._proxy_routes_path(), "r", encoding="utf-8") as f:
+                routes = json.load(f)
+        except Exception:
+            return {}
+        models = routes.get(cls._models_key()) if isinstance(routes, dict) else None
+        return {str(k): str(v) for k, v in models.items()} if isinstance(models, dict) else {}
+
+    @classmethod
+    def remove_model_route(cls, model: str) -> Tuple[bool, str]:
+        model = str(model or "").strip()
+        path = cls._proxy_routes_path()
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                routes = json.load(f)
+        except Exception:
+            return (False, "no route table yet")
+        models = routes.get(cls._models_key()) if isinstance(routes, dict) else None
+        if not isinstance(models, dict) or model not in models:
+            return (False, f"no model route '{model}'")
+        del models[model]
+        if models:
+            routes[cls._models_key()] = models
+        else:
+            routes.pop(cls._models_key(), None)
+        tmp_path = f"{path}.tmp.{os.getpid()}"
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(routes, f, indent=2)
+        os.replace(tmp_path, path)
+        return (True, f"removed {model}")
+
+    @classmethod
     def _register_proxy_route(cls, label: str, upstream_url: str, api_key: str) -> bool:
         """Registers a key-fingerprint -> upstream route so the proxy forwards
         this agent's traffic to the provider the key belongs to. Only the key
@@ -1941,12 +2018,25 @@ WantedBy=default.target
                     heartbeat_age = int(time.time()) - int(f.read().strip() or 0)
         except Exception:
             pass
+        # A live daemon with an old log is the "wired but unused" state: the host
+        # was never pointed at it, or points a profile whose key cannot be cloned
+        # (custom providers keep theirs encrypted in credentials.json).
+        traffic_age = None
+        try:
+            from tokensafe.paths import resolve_data_dir
+            log_path = os.path.join(resolve_data_dir(), "proxy.log")
+            if os.path.exists(log_path):
+                traffic_age = int(time.time() - os.path.getmtime(log_path))
+        except Exception:
+            pass
         return {
             "health": cls.proxy_health(),
             "claude_code_wired": env_present == cls.PROXY_BASE_URL,
             "claude_code_env_value": env_present,
             "zcode_providers": cls._zcode_wired_providers(),
+            "model_routes": cls.list_model_routes(),
             "heartbeat_age_seconds": heartbeat_age,
+            "traffic_age_seconds": traffic_age,
             "daemon": sys.platform,
         }
 
