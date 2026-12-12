@@ -188,10 +188,17 @@ class Dashboard:
             def _adopt_pct(value):
                 return f"{value * 100:.1f}%" if value is not None else "n/a"
             out.append(
-                f"  {BOLD}OUMV Adoption (30d):{RESET}  {adoption['oumv_calls']:,} / "
-                f"{adoption['tool_calls']:,} tool calls ({_adopt_pct(adoption.get('oumv_call_share'))}) · "
+                f"  {BOLD}OUMV Adoption (30d):{RESET}  {adoption['oumv_calls_in_oumv_scope']:,} / "
+                f"{adoption['tool_calls_in_oumv_scope']:,} tool calls in OUMV-capable workspaces "
+                f"({_adopt_pct(adoption.get('oumv_call_share'))}) · "
                 f"followthrough {_adopt_pct(adoption.get('oumv_followthrough'))} · "
-                f"backed edits {_adopt_pct(adoption.get('oumv_backed_share'))}\n"
+                f"backed edits {_adopt_pct(adoption.get('oumv_backed_share'))}"
+                + (
+                    f" · {adoption['tool_calls_no_adapter']:,} calls without an adapter"
+                    if adoption.get("tool_calls_no_adapter")
+                    else ""
+                )
+                + "\n"
             )
 
 
@@ -339,9 +346,16 @@ class Dashboard:
             md.append("| Metric | Value |")
             md.append("| :--- | :--- |")
             md.append(
-                f"| **oumv calls** | {adoption['oumv_calls']:,} / {adoption['tool_calls']:,} tool calls "
+                f"| **oumv calls** | {adoption['oumv_calls_in_oumv_scope']:,} / "
+                f"{adoption['tool_calls_in_oumv_scope']:,} tool calls in OUMV-capable workspaces "
                 f"({_adopt_pct(adoption.get('oumv_call_share'))}) |"
             )
+            if adoption.get("tool_calls_no_adapter"):
+                md.append(
+                    f"| **No adapter** | {adoption['tool_calls_no_adapter']:,} tool calls in workspaces "
+                    f"without an OUMV adapter — the brief says not to call oumv there, so they are "
+                    f"excluded from the share |"
+                )
             actions = adoption.get("oumv_by_action") or {}
             if actions:
                 md.append("| **By action** | " + " · ".join(f"{k} {v}" for k, v in list(actions.items())[:6]) + " |")

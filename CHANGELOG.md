@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+### Fixed — the OUMV adoption share no longer counts workspaces OUMV cannot serve
+
+`oumv_call_share` divided oumv calls by *every* tool call, so a Python-only
+repository — where the routing brief explicitly says not to call oumv — diluted
+the number towards zero and read as a product failure. Every `TOOL_CALL` event
+now carries `oumv_stack`, the workspace's own adapter verdict (an explicit
+`workspace_dir`/`root`/`project_path` outranks the bound root), and the share
+divides only by calls made where an adapter exists. Calls in a no-adapter
+workspace are reported as `tool_calls_no_adapter` and rows written before the
+verdict existed as `tool_calls_scope_unknown`; when nothing is in scope the
+share is `n/a` instead of `0%`. `oumv_call_share_all_calls` keeps the old,
+unpartitioned division for continuity. `tokensafe oumv adoption`, the dashboard
+line and the markdown report print the split.
+
+### Added — the proxy tells an agent when a read result was already OUMV's job
+
+No host hook sees the body of a read result, so the proxy is the only stage that
+can say, right after the tokens were paid, that the file it just read belongs to
+a stack OUMV can summarize statically (or observe live). One `[TokenSafe OUMV]`
+line is appended to the trailing tool result when three things hold: the stack
+has an adapter, OUMV has not already been used in that workspace, and this
+session has not been advised yet. Appending to the tail leaves the cached prefix
+byte-identical; the stage informs and never executes OUMV, so it cannot fail a
+request. `TOKENSAFE_PROXY_OUMV_NUDGE=0` opts out, and each nudge is recorded as
+`OUMV_NUDGE` with `source: proxy`.
+
 ### Fixed — the proxy daemon is no longer a local out-of-memory path
 
 The proxy listens on loopback, any local process can reach it, and the

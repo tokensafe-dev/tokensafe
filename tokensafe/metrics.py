@@ -1370,12 +1370,22 @@ class MetricsTracker:
         `oumv_backed`/`oumv_informed`/`oumv_supported` flags exist only on
         5.5.0+ events; older rows are excluded from those denominators
         instead of being guessed.
+
+        The tool-call share divides by calls made where an adapter exists
+        (`oumv_stack`), because a workspace without one is told by the routing
+        brief not to call oumv at all: mixing those calls in reported a correct
+        verdict as a miss.
         """
         window = max(1, int(days or 30))
         cutoff = (datetime.now() - timedelta(days=window)).isoformat()
         tool_calls = 0
         oumv_calls = 0
         substantive_calls = 0
+        scoped_calls = 0
+        no_adapter_calls = 0
+        unknown_scope_calls = 0
+        scoped_oumv_calls = 0
+        scoped_substantive_calls = 0
         brief_sessions: set = set()
         understand_sessions: set = set()
         by_action: Dict[str, int] = {}
@@ -1420,6 +1430,17 @@ class MetricsTracker:
                 continue
             if row["event_type"] == "TOOL_CALL":
                 tool_calls += 1
+                # Which denominator this call belongs to. `oumv_stack` is the
+                # workspace verdict written by the MCP server (5.15.0+): a repo
+                # with no adapter is told by the routing brief not to call oumv,
+                # so its calls can never be missed adoption.
+                scope = details.get("oumv_stack")
+                if scope is True:
+                    scoped_calls += 1
+                elif scope is False:
+                    no_adapter_calls += 1
+                else:
+                    unknown_scope_calls += 1
                 tool = str(details.get("tool") or "")
                 if tool == "oumv" or tool.startswith("oumv_"):
                     oumv_calls += 1
@@ -1428,8 +1449,13 @@ class MetricsTracker:
                         or (tool[len("oumv_"):] if tool.startswith("oumv_") else "unknown")
                     )
                     by_action[action] = by_action.get(action, 0) + 1
-                    if action in ("brief", "observe", "understand", "mutate", "verify"):
+                    is_substantive = action in ("brief", "observe", "understand", "mutate", "verify")
+                    if is_substantive:
                         substantive_calls += 1
+                    if scope is True:
+                        scoped_oumv_calls += 1
+                        if is_substantive:
+                            scoped_substantive_calls += 1
                     sid_text = str(row["session_id"])
                     if action == "brief":
                         brief_sessions.add(sid_text)
@@ -1458,7 +1484,20 @@ class MetricsTracker:
             "oumv_substantive_share": _share(substantive_calls, tool_calls),
             "sessions_with_brief": len(brief_sessions),
             "sessions_with_understand": len(understand_sessions),
-            "oumv_call_share": _share(oumv_calls, tool_calls),
+            # The headline share: calls that used oumv over calls made in a
+            # workspace that has an adapter. Calls in a no-adapter workspace are
+            # counted separately — the brief told the agent not to call oumv
+            # there, so including them measures obedience as failure.
+            "tool_calls_in_oumv_scope": scoped_calls,
+            "tool_calls_no_adapter": no_adapter_calls,
+            "tool_calls_scope_unknown": unknown_scope_calls,
+            "oumv_calls_in_oumv_scope": scoped_oumv_calls,
+            "oumv_substantive_calls_in_oumv_scope": scoped_substantive_calls,
+            "oumv_call_share": _share(scoped_oumv_calls, scoped_calls),
+            "oumv_substantive_share_in_scope": _share(scoped_substantive_calls, scoped_calls),
+            # Kept for continuity with earlier dashboards: the same division over
+            # every recorded call, adapter or not.
+            "oumv_call_share_all_calls": _share(oumv_calls, tool_calls),
             "oumv_by_action": dict(sorted(by_action.items(), key=lambda kv: (-kv[1], kv[0]))),
             "edit_sessions": len(edit_sessions),
             "supported_edit_sessions": len(supported_edit_sessions),
@@ -1477,8 +1516,13 @@ class MetricsTracker:
             "basis": "event_details",
             "note": (
                 "TOOL_CALL is written by the MCP server; edit flags exist only on "
-                "5.5.0+ events. OUMV_DELEGATED counts automatic OUMV-first reads "
-                "on supported+live stacks. Session ids are per MCP connection, not per chat; "
+                "5.5.0+ events. `oumv_call_share` divides by calls recorded in a "
+                "workspace that has an OUMV adapter (`oumv_stack`); calls in "
+                "no-adapter workspaces are reported separately, and rows written "
+                "before the workspace verdict existed land in "
+                "`tool_calls_scope_unknown`. OUMV_DELEGATED "
+                "counts automatic OUMV-first reads on supported+live stacks. "
+                "Session ids are per MCP connection, not per chat; "
                 "details are kept for the retention window (30 days)."
             ),
         }

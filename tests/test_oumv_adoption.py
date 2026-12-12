@@ -144,9 +144,13 @@ class OumvAdoptionTest(unittest.TestCase):
         tracker = MetricsTracker()
         sid = "session-adoption"
         for _ in range(8):
-            tracker.record_event(sid, "TOOL_CALL", 0, 0, details={"tool": "smart_read_file"})
-        tracker.record_event(sid, "TOOL_CALL", 0, 0, details={"tool": "oumv", "action": "brief"})
-        tracker.record_event(sid, "TOOL_CALL", 0, 0, details={"tool": "oumv", "action": "status"})
+            tracker.record_event(sid, "TOOL_CALL", 0, 0, details={"tool": "smart_read_file", "oumv_stack": True})
+        tracker.record_event(sid, "TOOL_CALL", 0, 0, details={"tool": "oumv", "action": "brief", "oumv_stack": True})
+        tracker.record_event(sid, "TOOL_CALL", 0, 0, details={"tool": "oumv", "action": "status", "oumv_stack": True})
+        for _ in range(5):
+            tracker.record_event(sid, "TOOL_CALL", 0, 0, details={"tool": "smart_read_file", "oumv_stack": False})
+        # A row written before the workspace verdict existed.
+        tracker.record_event(sid, "TOOL_CALL", 0, 0, details={"tool": "smart_read_file"})
         for index in range(4):
             tracker.record_event(sid, "BATCH_EDIT", 0, 0, details={
                 "oumv_supported": True,
@@ -156,9 +160,16 @@ class OumvAdoptionTest(unittest.TestCase):
         tracker.record_event(sid, "BATCH_EDIT", 0, 0, details={"oumv_supported": False})
 
         adoption = tracker.get_oumv_adoption(days=30)
-        self.assertEqual(adoption["tool_calls"], 10)
+        self.assertEqual(adoption["tool_calls"], 16)
         self.assertEqual(adoption["oumv_calls"], 2)
+        # The share divides by calls made where an adapter exists; no-adapter
+        # calls and pre-5.15 rows are reported apart instead of counted as misses.
+        self.assertEqual(adoption["tool_calls_in_oumv_scope"], 10)
+        self.assertEqual(adoption["tool_calls_no_adapter"], 5)
+        self.assertEqual(adoption["tool_calls_scope_unknown"], 1)
+        self.assertEqual(adoption["oumv_calls_in_oumv_scope"], 2)
         self.assertEqual(adoption["oumv_call_share"], 0.2)
+        self.assertEqual(adoption["oumv_call_share_all_calls"], 0.125)
         self.assertEqual(adoption["oumv_by_action"], {"brief": 1, "status": 1})
         self.assertEqual(adoption["supported_edits"], 4)
         self.assertEqual(adoption["oumv_informed_edits"], 2)
@@ -167,6 +178,31 @@ class OumvAdoptionTest(unittest.TestCase):
         self.assertEqual(adoption["oumv_followthrough"], 1.0)
         self.assertEqual(adoption["oumv_informed_edit_sessions"], 1)
         self.assertEqual(adoption["supported_edit_sessions"], 1)
+
+    def test_no_adapter_workspace_reports_no_share_instead_of_zero(self):
+        """A Python-only repo is told not to call oumv; 0% there is not a miss."""
+        tracker = MetricsTracker()
+        for _ in range(6):
+            tracker.record_event("s", "TOOL_CALL", 0, 0, details={"tool": "smart_read_file", "oumv_stack": False})
+        adoption = tracker.get_oumv_adoption(days=30)
+        self.assertEqual(adoption["tool_calls_in_oumv_scope"], 0)
+        self.assertEqual(adoption["tool_calls_no_adapter"], 6)
+        self.assertIsNone(adoption["oumv_call_share"])
+        self.assertEqual(adoption["oumv_call_share_all_calls"], 0.0)
+
+    def test_workspace_verdict_is_recorded_per_tool_call(self):
+        """The denominator needs the target repo's answer, not the bound root's."""
+        self._react_repo()
+        plain = os.path.join(self.tmp, "plain")
+        os.makedirs(plain, exist_ok=True)
+
+        handle_tool_call("repo_map", {"view": "tree", "project_path": self.tmp})
+        handle_tool_call("repo_map", {"view": "tree", "project_path": plain})
+
+        adoption = MetricsTracker().get_oumv_adoption(days=1)
+        self.assertEqual(adoption["tool_calls"], 2)
+        self.assertEqual(adoption["tool_calls_in_oumv_scope"], 1)
+        self.assertEqual(adoption["tool_calls_no_adapter"], 1)
 
     def test_status_on_container_lists_repos(self):
         web = os.path.join(self.tmp, "web")

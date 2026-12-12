@@ -1813,6 +1813,41 @@ def detect_project_stack_cached(workspace_dir: str, ttl: float = _STACK_CACHE_TT
     return stack
 
 
+# Workspaces whose stack answer is a bool, so the per-tool-call liveness of
+# the adoption denominator costs a dict lookup instead of a manifest scan.
+_ADAPTER_CACHE: Dict[str, Tuple[float, bool]] = {}
+_ADAPTER_CACHE_TTL: float = 300.0
+
+
+def workspace_has_oumv_adapter(workspace_dir: str, ttl: float = _ADAPTER_CACHE_TTL) -> bool:
+    """True when any package in this workspace has an OUMV adapter.
+
+    The adoption denominator needs "could OUMV have applied here?" on every
+    tool call, and in a workspace like a Python-only repo the answer is no:
+    counting those calls as missed OUMV adoption reports a failure for a
+    verdict that was already correct. Cached for longer than the stack scan
+    that feeds it because a workspace's adapter set changes only with an
+    install, not with a turn.
+    """
+    if not workspace_dir:
+        return False
+    try:
+        ws = os.path.realpath(os.path.abspath(workspace_dir))
+    except Exception:
+        return False
+    now = time.time()
+    hit = _ADAPTER_CACHE.get(ws)
+    if hit and (now - hit[0]) < ttl:
+        return hit[1]
+    try:
+        stack = detect_project_stack_cached(ws)
+        verdict = any(bool(p.get("oumvSupported")) for p in (stack.get("packages") or []))
+    except Exception:
+        return False
+    _ADAPTER_CACHE[ws] = (now, verdict)
+    return verdict
+
+
 def is_path_in_supported_oumv_scope(workspace_dir: str, file_path: str, use_cache: bool = False) -> Optional[Dict[str, Any]]:
     """Returns the supported stack entry owning `file_path`, or None if unsupported (e.g. backend/node)."""
     if not workspace_dir or not file_path:

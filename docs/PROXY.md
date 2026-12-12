@@ -7,7 +7,7 @@ somewhere TokenSafe never sees.
 | Layer | What it covers | How it reaches the agent |
 |---|---|---|
 | **MCP + hooks + rules** | the `tokensafe:` tools, lifecycle hooks, global rules, skills | MCP server entry in the host's config; no network path involved |
-| **Proxy** (`127.0.0.1:8765`) | tool-result ledger, catalog and aged-thinking folds, ingress staging, effort clamp, epoch governor, cold-tool pruning, cache normalisation, model routing, architecture banner, OUMV brief, anti-stuck guard (Team Memory) | the agent's model base URL (or provider entry) points at the proxy |
+| **Proxy** (`127.0.0.1:8765`) | tool-result ledger, catalog and aged-thinking folds, OUMV read advisory, ingress staging, effort clamp, epoch governor, cold-tool pruning, cache normalisation, model routing, architecture banner, OUMV brief, anti-stuck guard (Team Memory) | the agent's model base URL (or provider entry) points at the proxy |
 
 Everything below is about the second layer.
 
@@ -220,6 +220,15 @@ architecture banner, the OUMV routing brief, the anti-stuck guard from Team
 Memory, and the Team Cache lookups behind them. Hooks, MCP `initialize` and the
 proxy build those from one source each — same text, same verdict, whichever
 path the traffic took.
+
+One piece of OUMV is proxy-only: no host hook sees the *body* of a read result,
+so the proxy is the only stage that can tell an agent, immediately after it paid
+for a whole file, that OUMV can answer without that read. It appends one
+`[TokenSafe OUMV]` line to the trailing tool result — never to an older one, so
+the cached prefix is untouched — once per session per workspace, only when the
+file's stack has an adapter and OUMV was not already used there
+(`TOKENSAFE_PROXY_OUMV_NUDGE=0` disables). It executes nothing: the proxy stays
+a pass-through, and a failure in this stage cannot fail a request.
 
 ## Diagnosing "the proxy is up but nothing reaches it"
 

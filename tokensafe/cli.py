@@ -1691,9 +1691,20 @@ def main(argv: Optional[List[str]] = None):
 
             print(f"\nTokenSafe OUMV adoption (last {adoption['window_days']}d)")
             print(
-                f"  oumv calls:    {adoption['oumv_calls']:,} / {adoption['tool_calls']:,} "
-                f"tool calls ({_pct(adoption.get('oumv_call_share'))})"
+                f"  oumv calls:    {adoption['oumv_calls_in_oumv_scope']:,} / "
+                f"{adoption['tool_calls_in_oumv_scope']:,} tool calls in OUMV-capable "
+                f"workspaces ({_pct(adoption.get('oumv_call_share'))})"
             )
+            if adoption.get("tool_calls_no_adapter"):
+                print(
+                    f"  no adapter:    {adoption['tool_calls_no_adapter']:,} tool calls in "
+                    f"workspaces without an OUMV adapter (excluded from the share)"
+                )
+            if adoption.get("tool_calls_scope_unknown"):
+                print(
+                    f"  older events:  {adoption['tool_calls_scope_unknown']:,} tool calls "
+                    f"recorded before the workspace verdict was stored (excluded)"
+                )
             actions = adoption.get("oumv_by_action") or {}
             if actions:
                 print("  by action:     " + ", ".join(f"{k}={v}" for k, v in actions.items()))
