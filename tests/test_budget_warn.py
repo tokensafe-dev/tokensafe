@@ -211,9 +211,16 @@ class HookIntegrationTest(unittest.TestCase):
                 "content": [{"type": "text", "text": "ok"}]}}) + "\n")
         payload = {"hook_event_name": "UserPromptSubmit", "prompt": "fix the test",
                    "session_id": "budget_hook_int", "cwd": tmp, "transcript_path": transcript}
-        env = dict(os.environ, TOKENSAFE_DATA_DIR=os.path.join(tmp, "data"),
-                   TOKENSAFE_DB_PATH=os.path.join(tmp, "metrics.db"),
-                   TOKENSAFE_TELEMETRY_DISABLED="1")
+        # A minimal environment on purpose: a shuffled run inherits whatever a
+        # previous module left behind, and `TOKENSAFE_CONTEXT_WINDOW=1000000`
+        # turns this 190k turn into a healthy one so the warning never fires.
+        env = {
+            "PATH": os.environ.get("PATH", ""),
+            "HOME": tmp,
+            "TOKENSAFE_DATA_DIR": os.path.join(tmp, "data"),
+            "TOKENSAFE_DB_PATH": os.path.join(tmp, "metrics.db"),
+            "TOKENSAFE_TELEMETRY_DISABLED": "1",
+        }
         proc = subprocess.run(
             [sys.executable, "hooks/claude_code_hook.py"],
             input=_json.dumps(payload), capture_output=True, text=True,
