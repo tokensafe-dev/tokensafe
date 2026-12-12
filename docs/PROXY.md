@@ -1,0 +1,155 @@
+# Proxy layer: what it does, and which agents it can reach
+
+TokenSafe has two layers. Knowing which one you are reading about saves a lot of
+debugging: an agent can have every TokenSafe tool and still send its LLM traffic
+somewhere TokenSafe never sees.
+
+| Layer | What it covers | How it reaches the agent |
+|---|---|---|
+| **MCP + hooks + rules** | the `tokensafe:` tools, lifecycle hooks, global rules, skills | MCP server entry in the host's config; no network path involved |
+| **Proxy** (`127.0.0.1:8765`) | tool-result ledger, catalog and aged-thinking folds, ingress staging, effort clamp, epoch governor, cold-tool pruning, cache normalisation, model routing | the agent's model base URL (or provider entry) points at the proxy |
+
+Everything below is about the second layer.
+
+## Commands
+
+```bash
+tokensafe proxy on          # install the keep-alive daemon and wire every agent it safely can
+tokensafe proxy status      # health, wired agents, model routes, age of the last proxied request
+tokensafe proxy off         # remove every wiring it added and restore the previous values
+tokensafe proxy route add --model <id> --upstream <base url>
+tokensafe proxy route list
+tokensafe proxy route remove --model <id>
+```
+
+`on` writes an agent's config only after `/health` answers, so a proxy that is not
+running never leaves an agent pointing at a dead port. Every change is backed up,
+and `off` restores the previous value rather than deleting the setting.
+`install` and `update` run the same assertion; `TOKENSAFE_PROXY_DISABLED=1` skips it.
+
+## Per agent
+
+### Claude Code — automatic
+
+`~/.claude/settings.json` gets `env.ANTHROPIC_BASE_URL = http://127.0.0.1:8765`.
+The proxy accepts the native Anthropic `/v1/messages` shape, so nothing else
+changes. `proxy off` restores the previous value (or removes the key).
+
+### ZCode — automatic
+
+ZCode keeps model providers in `~/.zcode/v2/config.json` and its own custom
+providers (encrypted keys) in `~/.zcode/v2/provider_config.json`. `on`:
+
+- clones **every enabled** provider as `<key>-tokensafe` with `baseURL` pointing
+  at the proxy and disables the originals, so whichever profile you switch to
+  still goes through `127.0.0.1:8765`;
+- registers a **model route** for each custom provider that names its upstream
+  (`personalModelIds` or `modelOrder` + `api.baseUrl`), because an encrypted key
+  cannot be fingerprinted and therefore cannot be cloned;
+- reports providers it cannot route instead of guessing: no base URL, no models,
+  or a base URL that already points at the proxy (that one still needs a route to
+  the real upstream — see below).
+
+Restart the ZCode app afterwards. `proxy off` removes the clones and re-enables
+the originals.
+
+### Codex CLI — automatic
+
+Codex accepts only the Responses wire format now (`wire_api = "responses"`), and
+the proxy speaks it (`POST /v1/responses`, translated onto the same optimization
+pipeline). `on` adds a labelled block to `~/.codex/config.toml`:
+
+```toml
+# --- TokenSafe proxy (managed) ---
+[model_providers.tokensafe]
+name = "TokenSafe proxy"
+base_url = "http://127.0.0.1:8765/v1"
+env_key = "OPENAI_API_KEY"
+wire_api = "responses"
+# --- end TokenSafe proxy ---
+```
+
+plus `model_provider = "tokensafe"` at the top level, and a model route for the
+`model` named in the same file (to the provider that was selected before, or to
+OpenAI when Codex was on its default). Codex sends `OPENAI_API_KEY`; the proxy
+forwards your key and never stores it. `proxy off` removes exactly that block and
+restores the previous `model_provider`.
+
+### Cursor and Grok Build — automatic while the app is closed
+
+Grok Build is Cursor under a new name: same bundle id, same
+`~/Library/Application Support/Cursor` data folder, same MCP file. One wiring
+serves both.
+
+- **MCP** (Layer 1) needs nothing new: both read `~/.cursor/mcp.json`, which
+  `tokensafe install` already writes. Grok's terminal UI additionally reads
+  `~/.grok/config.toml` and compat-loads the same file.
+- **Proxy** (Layer 2): Cursor keeps its model override in the Electron state
+  store — the `applicationUser` blob in
+  `User/globalStorage/state.vscdb` (`openAIBaseUrl` + `useOpenAIKey`), not in
+  `settings.json`. `on` writes those two fields, keeping everything else in the
+  blob untouched, after copying the file to `state.vscdb.tokensafe-backup` and
+  reading the value back to confirm. It refuses while the app is running (the
+  app holds the store open and would overwrite the change) and falls back to the
+  exact UI step if the store is unreadable.
+
+Two limits worth knowing: the **API key lives in safeStorage** and cannot be
+written from a shell — paste it once in Settings → Models; and Cursor's bundled
+models are routed through Cursor's own backend, so only "use your own OpenAI key"
+traffic can be proxied. `proxy off` restores the previous base URL.
+
+### Cline / Roo Code, Aider — manual
+
+Point the OpenAI-compatible base URL at `http://127.0.0.1:8765/v1`
+(`--openai-api-base` for Aider). The proxy accepts `/v1/chat/completions`.
+
+### Windsurf, Copilot, Claude Desktop — Layer 1 only
+
+Subscription authorisation, no base-URL override: TokenSafe's tools, hooks and
+rules apply, the proxy does not.
+
+### Antigravity — Layer 1 only
+
+The plugin, hooks and rules install normally, but model traffic goes through your
+Google account and no setting in the engine can redirect it. Expect tool-layer
+savings, not proxy-layer ones.
+
+### Kimi Code — Layer 1 only
+
+The plugin, hooks, `AGENTS.md` and skills install; there is no base-URL wiring in
+the engine. If its CLI accepts a base URL, the model-route mechanism below works
+unchanged, but that path is untested.
+
+## Model routes
+
+A host-defined provider (ZCode custom provider, an aggregator, a self-hosted
+gateway) can keep its API key encrypted. The model name, unlike the key, travels
+in clear text, so it becomes the routing handle:
+
+```bash
+tokensafe proxy route add --model deepseek-chat --upstream https://api.deepseek.com/v1
+```
+
+The request keeps the client's own key — `x-api-key` / `Authorization` from the
+client wins over anything the proxy has configured. A base URL is enough: the
+proxy appends the endpoint (`…/v1` → `…/v1/chat/completions`, `…/anthropic` →
+`…/v1/messages`). A route whose upstream is the proxy itself is refused, because
+it would recurse until the sockets run out.
+
+A wired proxy with no route for a request answers **502** with the model name and
+the exact command to add, instead of forwarding another provider's traffic to the
+default upstream. `TOKENSAFE_ALLOW_UNROUTED=1` restores the old fallback.
+
+## Diagnosing "the proxy is up but nothing reaches it"
+
+`tokensafe proxy status` prints the age of the last proxied request. A live
+daemon with a stale log means the agent you are actually using is not pointed at
+the proxy: check the Layer 2 column above for that agent, and remember that a
+profile switch inside ZCode, or a Cursor restart after wiring, matters.
+
+## Platforms
+
+launchd (macOS) and systemd (Linux) are the only keep-alive backends. On Windows
+the proxy runs only while `tokensafe proxy` is open in a terminal: `proxy on`
+registers the model routes, prints that fact, and wires nobody, since pointing an
+agent at a port nothing listens on would only break it.
