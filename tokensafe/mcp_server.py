@@ -8065,20 +8065,27 @@ def _drop_slice_prelude(text: str) -> str:
     The skeleton header is kept (it names the symbol and version); only the
     dependency bodies/signatures between it and the target are removed, so folding
     a long result keeps the declaration the caller asked for.
+
+    Only the header region is scanned — the marker line and the comment lines
+    that follow it. The first version matched the phrase anywhere in the text,
+    so asking for `_drop_slice_prelude` itself (whose body contains that exact
+    string literal) removed its own first statement and twenty lines after it.
     """
     lines = text.split("\n")
     kept: List[str] = []
     i = 0
     while i < len(lines):
         line = lines[i]
-        if "1-hop external dependencies" in line.lower():
+        stripped = line.strip()
+        in_header = not stripped or stripped.startswith(("#", "//"))
+        if in_header and "1-hop external dependencies" in line.lower():
             i += 1
             while i < len(lines):
-                stripped = lines[i].strip()
-                if stripped == "":
+                nxt = lines[i].strip()
+                if nxt == "":
                     i += 1
                     break
-                if stripped.startswith(("#", "//", "-", "import ", "from ")):
+                if nxt.startswith(("#", "//", "-", "import ", "from ")):
                     i += 1
                     continue
                 break
