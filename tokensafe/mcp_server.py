@@ -4713,6 +4713,21 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
             details["mode"] = str(args.get("mode") or "auto").strip().lower()
         elif requested_name == "run_helper":
             details["action"] = str(args.get("action") or "").strip().lower()
+        # Whether OUMV could have applied in this workspace at all. The adoption
+        # share divides by calls made where an adapter exists: a Python-only repo
+        # is told by the brief not to call oumv, so counting its calls as missed
+        # adoption reported a failure for a verdict that was already correct.
+        # An explicit target repo wins over the bound root, or a call inspecting
+        # a React repo from a Python workspace would be filed under the wrong one.
+        try:
+            from tokensafe.retrofit import workspace_has_oumv_adapter
+
+            scope_root = str(
+                args.get("workspace_dir") or args.get("root") or args.get("project_path") or ""
+            ).strip() or (_workspace_root() or "")
+            details["oumv_stack"] = workspace_has_oumv_adapter(scope_root)
+        except Exception:
+            pass
         try:
             tracker.record_event(
                 session_id=_mcp_session_id(),

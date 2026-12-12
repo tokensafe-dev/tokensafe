@@ -2478,6 +2478,27 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
             except Exception:
                 pass
 
+        # 1.56 OUMV read advisory: the result that just came back is a whole file
+        #      in a stack OUMV can answer without re-reading it. Appended to the
+        #      trailing result only — the tail is not a cached prefix, so the
+        #      KV-cache still holds — and once per session per workspace. This
+        #      informs and never executes OUMV: the proxy stays a pass-through.
+        if messages:
+            try:
+                from tokensafe.proxy_oumv_nudge import append_read_advisory
+
+                messages, oumv_nudge_stats = append_read_advisory(
+                    messages, session_id=proxy_session_id
+                )
+                if oumv_nudge_stats.get("nudged"):
+                    payload["messages"] = messages
+                    print(
+                        f"[TokenSafe] OUMV advisory: {oumv_nudge_stats.get('provider')}/"
+                        f"{oumv_nudge_stats.get('framework')} read result annotated."
+                    )
+            except Exception:
+                pass
+
         # 1.6 Aged Thinking Fold (enabled by default; opt-out TOKENSAFE_FOLD_THINKING=0):
         #     collapse extended-thinking payloads of aged assistant turns into
         #     one-line stubs, gated by the same cache-break ROI check.
