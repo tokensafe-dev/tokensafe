@@ -34,6 +34,34 @@ class InstallAutomationTest(unittest.TestCase):
         proxy.assert_called_once_with("install")
 
 
+class ProxyAssertionPlatformTest(unittest.TestCase):
+    """`install_all` asserts the proxy on every path now, so the assertion has to
+    stay honest on an OS where nothing can keep the daemon alive."""
+
+    def test_an_os_without_a_daemon_backend_registers_routes_and_wires_nobody(self):
+        with patch.object(installer.AgentInstaller, "_proxy_daemon_supported", return_value=False), \
+             patch.object(installer.AgentInstaller, "proxy_on") as proxy_on, \
+             patch.object(installer.AgentInstaller, "wire_proxy_config") as wired, \
+             patch.object(installer.AgentInstaller, "_wire_zcode_provider") as zcode, \
+             patch.object(installer.AgentInstaller, "auto_model_routes",
+                          return_value=(1, ["p: no base URL"])) as routes:
+            installer.AgentInstaller._ensure_proxy_default("install")
+        proxy_on.assert_not_called()
+        wired.assert_not_called()
+        zcode.assert_not_called()
+        routes.assert_called_once()
+
+    def test_a_supported_platform_installs_the_daemon_and_claims_the_agents(self):
+        with patch.object(installer.AgentInstaller, "_proxy_daemon_supported", return_value=True), \
+             patch.object(installer.AgentInstaller, "proxy_on", return_value={}) as proxy_on, \
+             patch.object(installer.AgentInstaller, "wire_proxy_config", return_value=(True, "ok")), \
+             patch.object(installer.AgentInstaller, "_wire_zcode_provider", return_value=(True, "ok")), \
+             patch.object(installer.AgentInstaller, "auto_model_routes", return_value=(0, [])), \
+             patch.object(installer.AgentInstaller, "_wait_proxy_health", return_value=True):
+            installer.AgentInstaller._ensure_proxy_default("install")
+        proxy_on.assert_called_once()
+
+
 class DoctorFixProjectRulesTest(unittest.TestCase):
     def test_doctor_fix_writes_project_rules_only_with_the_flag(self):
         from tokensafe import cli, install_hygiene

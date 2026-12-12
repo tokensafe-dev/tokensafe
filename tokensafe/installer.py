@@ -2143,6 +2143,11 @@ WantedBy=default.target
         return wired
 
     @classmethod
+    def _proxy_daemon_supported(cls) -> bool:
+        """launchd (macOS) and systemd (Linux) are the only backends that exist."""
+        return sys.platform == "darwin" or sys.platform.startswith("linux")
+
+    @classmethod
     def _ensure_proxy_default(cls, context: str = "install", fresh_bin: Optional[str] = None) -> None:
         """Ultimate default-on proxy assertion for install/update flows: TokenSafe
         is the primary LLM route for every wire-able agent. Daemon is installed and
@@ -2152,6 +2157,17 @@ WantedBy=default.target
         try:
             if os.environ.get("TOKENSAFE_PROXY_DISABLED", "").strip().lower() in ("1", "true", "yes"):
                 print(f"  {DIM}ℹ TokenSafe proxy left off (TOKENSAFE_PROXY_DISABLED is set). Enable anytime: tokensafe proxy on{RESET}")
+                return
+            if not cls._proxy_daemon_supported():
+                # Nothing keeps the proxy up on this OS, so pointing an agent at
+                # 127.0.0.1:8765 would only break it: register the routes (a file
+                # that is harmless until something listens) and say what to run.
+                added, notes = cls.auto_model_routes()
+                if added:
+                    print(f"  {GREEN}✔{RESET} Proxy model routes: {added} registered for ZCode custom providers")
+                for note in notes:
+                    print(f"    {DIM}{note}{RESET}")
+                print(f"  {DIM}ℹ TokenSafe proxy has no background service on this OS — start it with `tokensafe proxy`{RESET}")
                 return
             if fresh_bin:
                 # Re-assert via the freshly upgraded binary so the daemon plist
