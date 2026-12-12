@@ -2,6 +2,57 @@
 
 ## Unreleased
 
+### Fixed — the proxy daemon is no longer a local out-of-memory path
+
+The proxy listens on loopback, any local process can reach it, and the
+launchd/systemd unit keeps it alive for the life of the install. Requests had
+no body cap (a `Content-Length` of 2 GB was read into memory, a chunked stream
+ran until the socket closed), the threaded server put no ceiling on handler
+threads, an idle client parked a thread forever, and an error after a stream
+had started answered on top of it. Bodies and chunked totals are now capped
+(`TOKENSAFE_PROXY_MAX_BODY_MB`, 64 MiB) and answered 413 before they are read,
+live handler threads are bounded by `TOKENSAFE_PROXY_MAX_CONCURRENCY` (64)
+with the listen backlog raised to 64, the client socket times out after
+`TOKENSAFE_PROXY_CLIENT_TIMEOUT` (60 s), and an error once headers are out
+closes the connection instead of raising. `/v1/messages/count_tokens` is
+forwarded untouched: it used to run the whole optimization pipeline and return
+a billed completion where the caller expected `{"input_tokens": n}`.
+
+Also bounded: the cache-observation dicts (512 keys), `live_spool.jsonl`
+(1 MiB, newest half kept) and `proxy.log` (10 MiB × 3, only when fd 2 really
+is that file). A `TOKENSAFE_UPSTREAM_URL` naming the proxy itself is refused
+the way a model route already was. Secret redaction now walks tool-call
+arguments, the Anthropic `system` field, tool descriptions and plain string
+content parts — a secret in a shell command used to reach the provider in
+clear. An `x-api-key` client is no longer stripped of its key on the
+OpenAI-dialect branch. `stream_options.include_usage` is asked of the known
+providers only: an arbitrary OpenAI-compatible server may reject the field
+with a 400, and `TOKENSAFE_STREAM_USAGE_GENERIC=1` opts such a server in.
+
+### Added — the proxy shares one artifact with the team: the architecture banner
+
+A proxied session never touched the Team Cache. It now reads and publishes
+`ARCH_INDEX` — the God-Nodes banner — keyed by repository identity and current
+commit; prompts, folded tool results and briefs stay local. A cold graph asks
+the team before crawling on the request thread, lookups are bounded at 0.45 s,
+and every failure falls back to the local banner. The gates are the existing
+ones (consent, Team tier, the repo allow-list) plus
+`TOKENSAFE_PROXY_TEAM_CACHE=0` for the proxy alone; `GET /api/status` reports
+which gate closed, alongside the body and concurrency limits.
+
+### Changed — one OUMV brief for hooks, MCP and the proxy
+
+The proxy injected its own capability matrix, so the same repository could
+show an agent two different OUMV verdicts depending on the path it arrived
+by. It now uses `session_brief.build_workspace_brief`, the builder the
+SessionStart hooks and MCP `initialize` call, memoized for a minute and
+created even when a request carries no system prompt at all. Proxy events are
+attributed to a client session id (host header or Anthropic
+`metadata.user_id`, else a stable hash of key + model + first user turn)
+instead of the single literal `proxy_session`, and the streaming usage tail is
+parsed for every dialect rather than only when a translator is in play — a
+passthrough stream was invisible to the cache telemetry.
+
 ### Fixed — `replacement_file` no longer deletes what it should replace
 
 A hunk that names `replacement_file` and also sends the schema-required

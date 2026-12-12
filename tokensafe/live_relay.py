@@ -41,10 +41,43 @@ def _spool_path() -> str:
     return os.path.join(resolve_data_dir(), "live_spool.jsonl")
 
 
+_SPOOL_MAX_BYTES = 1024 * 1024
+
+
+def _trim_spool_if_needed() -> None:
+    """Keeps live_spool.jsonl bounded.
+
+    Community installs never flush (`_flush` returns without a license key), so
+    without this the spool grew for the life of the daemon — one line per
+    proxied event. Keeps the newest half of the cap; best-effort."""
+    path = _spool_path()
+    try:
+        if os.path.getsize(path) <= _SPOOL_MAX_BYTES:
+            return
+        with open(path, "r", encoding="utf-8", errors="replace") as handle:
+            lines = handle.readlines()
+    except OSError:
+        return
+    keep = []
+    total = 0
+    for line in reversed(lines):
+        total += len(line)
+        if total > _SPOOL_MAX_BYTES // 2:
+            break
+        try:
+            payload = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(payload, dict):
+            keep.append(payload)
+    _rewrite_spool(list(reversed(keep)))
+
+
 def _append_spool(event: Dict) -> None:
     """Durably queue an event before it enters the in-memory ring.
     Hooks are short-lived processes: a daemon flush thread dies with them, so
     without a spool the last window of events was lost on every tool call."""
+    _trim_spool_if_needed()
     path = _spool_path()
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -150,6 +183,7 @@ class LiveRelay:
             except Exception:
                 key = ""
             if not key:
+                _trim_spool_if_needed()
                 return  # Community installs never transmit live events
             base = cloud_base_url()
             url = os.environ.get("TOKENSAFE_LIVE_URL", f"{base}/api/live/relay")

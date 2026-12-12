@@ -119,10 +119,15 @@ class TeamCache:
     _repo_scope_cache: Dict[str, str] = {}
 
     @classmethod
-    def _git(cls, *args: str) -> str:
+    def _git(cls, *args: str, cwd: Optional[str] = None) -> str:
+        """Runs git in `cwd` (the active workspace), not in the process cwd.
+
+        A daemon started from the install root has no repository at its cwd, so
+        the scope hashed the install path and every team lookup missed."""
         try:
             out = subprocess.run(
-                ["git", *args], capture_output=True, text=True, timeout=2.0, cwd=os.getcwd(),
+                ["git", *args], capture_output=True, text=True, timeout=2.0,
+                cwd=cwd or os.getcwd(),
             )
         except (OSError, subprocess.SubprocessError):
             return ""
@@ -155,46 +160,47 @@ class TeamCache:
         return "%s%s" % (host, path)
 
     @classmethod
-    def _repo_identity(cls) -> str:
+    def _repo_identity(cls, cwd: Optional[str] = None) -> str:
         """Remote URL + default branch: the namespace is stable across machines.
 
         A cwd hash made every clone and every second workstation a separate
         namespace, so a team never shared skeletons for the same repository.
         """
-        root = cls._git("rev-parse", "--show-toplevel")
+        root = cls._git("rev-parse", "--show-toplevel", cwd=cwd)
         if not root:
             try:
-                root = os.path.realpath(os.getcwd())
+                root = os.path.realpath(cwd or os.getcwd())
             except OSError:
                 return ""
-        remote = cls._normalize_remote(cls._git("config", "--get", "remote.origin.url"))
-        branch = cls._git("symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD")
+        remote = cls._normalize_remote(cls._git("config", "--get", "remote.origin.url", cwd=cwd))
+        branch = cls._git("symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD", cwd=cwd)
         if branch.startswith("origin/"):
             branch = branch[len("origin/"):]
         if not branch:
-            branch = cls._git("rev-parse", "--abbrev-ref", "HEAD")
+            branch = cls._git("rev-parse", "--abbrev-ref", "HEAD", cwd=cwd)
         if remote:
             return "%s#%s" % (remote, branch or "HEAD")
         # Local-only repository: the path is the only stable identity.
         return "local:%s" % root
 
     @classmethod
-    def _repo_scope(cls) -> str:
-        cwd = os.getcwd()
-        cached = cls._repo_scope_cache.get(cwd)
+    def _repo_scope(cls, cwd: Optional[str] = None) -> str:
+        """Namespace hash for the repository at `cwd` (default: process cwd)."""
+        where = cwd or os.getcwd()
+        cached = cls._repo_scope_cache.get(where)
         if cached is not None:
             return cached
-        identity = cls._repo_identity()
+        identity = cls._repo_identity(cwd=where)
         scope = hashlib.sha256(identity.encode("utf-8", "ignore")).hexdigest()[:16] if identity else ""
         if len(cls._repo_scope_cache) > 64:
             cls._repo_scope_cache.clear()
-        cls._repo_scope_cache[cwd] = scope
+        cls._repo_scope_cache[where] = scope
         return scope
 
     @classmethod
-    def scoped_key(cls, cache_type: str, key_text: str) -> str:
+    def scoped_key(cls, cache_type: str, key_text: str, cwd: Optional[str] = None) -> str:
         if (cache_type or "").strip().upper() in cls.REPO_SCOPED_TYPES:
-            return f"repo:{cls._repo_scope()}|{key_text}"
+            return f"repo:{cls._repo_scope(cwd=cwd)}|{key_text}"
         return key_text
 
     @classmethod
