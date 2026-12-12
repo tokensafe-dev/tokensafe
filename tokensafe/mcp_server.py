@@ -834,9 +834,17 @@ FULL_TOOLS = [   {   'annotations': {'readOnlyHint': True},
                                                                         'type': 'object'},
                                                            'maxItems': 20,
                                                            'type': 'array'},
-                                             'scope': {   'description': "Filter: 'code', 'config', 'all', extension "
-                                                                         "('go', '*.py'), or subfolder "
-                                                                         "('internal/promo') (default 'all')",
+                                             'scope': {   'description': "Which files to search: 'code', 'config' "
+                                                                         "or 'all' (default 'all'). A subdirectory "
+                                                                         "goes in `path`; an extension or glob in "
+                                                                         "`file_type`/`glob`.",
+                                                          'enum': ['code', 'config', 'all'],
+                                                          'type': 'string'},
+                                             'file_type': {   'description': "Only files of this type: an extension "
+                                                                             "('py', 'rs') or a language name "
+                                                                             "(python, rust, typescript)",
+                                                              'type': 'string'},
+                                             'glob': {   'description': "Only files matching this glob ('*.tsx')",
                                                           'type': 'string'},
                                              'use_regex': {   'description': "Omit = auto-detect ('|', \\d → regex); "
                                                                              'false = literal; true = regex',
@@ -1409,7 +1417,15 @@ TOOLS = [{'name': 'smart_read_file',
                                           'enum': ['auto', 'text', 'regex', 'glob', 'fuzzy', 'git'],
                                           'description': 'auto|text|regex|glob|fuzzy|git'},
                                  'scope': {'type': 'string',
-                                           'description': "code|config|all|ext|subfolder"},
+                                           'enum': ['code', 'config', 'all'],
+                                           'description': 'Which files to search. A subdirectory goes in `path`; '
+                                                          'a file extension or glob goes in `file_type`/`glob`.'},
+                                 'file_type': {'type': 'string',
+                                               'description': "Only files of this type: an extension ('py', 'rs') "
+                                                              'or a language name (python, rust, typescript)'},
+                                 'glob': {'type': 'string',
+                                          'description': "Only files matching this glob ('*.tsx'): the open-ended "
+                                                         'form of scope'},
                                  'path': {'type': 'string'},
                                  'cwd': {'type': 'string'},
                                  'root': {'type': 'string',
@@ -1714,7 +1730,7 @@ TOOLS = [{'name': 'smart_read_file',
   'annotations': {'readOnlyHint': False},
   'description': "Utilities. 'guard' checks a command against the protocol and destructive patterns; it is not a "
                  "sandbox and does not vet every credential or download. Others: 'review', 'web', 'compute', "
-                 "'sanitize', 'diff', 'expand', 'deps', 'compress', 'dict'.",
+                 "'sanitize', 'diff', 'expand', 'deps', 'compress', 'dict', 'image', 'bundle-probe'.",
   'inputSchema': {'type': 'object',
                   'properties': {'action': {'type': 'string',
                                             'enum': ['guard',
@@ -1723,7 +1739,12 @@ TOOLS = [{'name': 'smart_read_file',
                                                      'compute',
                                                      'sanitize',
                                                      'diff',
-                                                     'expand']},
+                                                     'expand',
+                                                     'deps',
+                                                     'compress',
+                                                     'dict',
+                                                     'image',
+                                                     'bundle-probe']},
                                  'command': {'type': 'string',
                                              'description': 'sanitize/guard/compress: shell command or text'},
                                  'code': {'type': 'string',
@@ -4515,7 +4536,13 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
             if sub_path:
                 q_spec["path"] = sub_path
             raw_sc = str(args.get("scope") or "").strip()
-            if raw_sc.startswith("*.") or "*" in raw_sc:
+            # Explicit filters are the typed form; they win over `scope`, which
+            # the schema now limits to code|config|all.
+            if str(args.get("glob") or "").strip():
+                q_spec["glob"] = str(args.get("glob")).strip()
+            elif str(args.get("file_type") or "").strip():
+                q_spec["file_type"] = str(args.get("file_type")).strip().lstrip(".")
+            elif raw_sc.startswith("*.") or "*" in raw_sc:
                 q_spec["glob"] = raw_sc
             elif raw_sc and raw_sc.lower() not in ("all", "code", "config"):
                 q_spec["file_type"] = raw_sc.lstrip(".")
@@ -4640,11 +4667,13 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
         if action == "compute":
             return _run_compute_action(args)
         if action not in _HELPER_ACTIONS:
+            # Built from the map, not typed by hand: a literal list here drifted
+            # to 7 against 11 callable actions (2026-12-11).
+            _valid = "|".join(sorted(set(_HELPER_ACTIONS) | {"compute"}))
             return _input_error(
                 "run_helper",
                 f"unknown action '{action}'",
-                fix="pass a valid action: guard|review|web|compute|sanitize|diff|expand "
-                    "(the niche ones — dict, image, compress, bundle-probe, deps — are callable by name but not advertised)",
+                fix=f"pass a valid action: {_valid}",
                 example={"action": "guard", "command": "ls -la"},
             )
         name = _HELPER_ACTIONS[action]
@@ -6475,6 +6504,17 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                         single_file = target_path
                         target_path = os.path.dirname(target_path)
                     scope = "all"
+
+        # Explicit `glob` / `file_type` are the typed form of the open-ended
+        # `scope` values (an extension or a glob). They win over `scope`, which
+        # the schema now limits to code|config|all; `ScopedSearch.search` takes
+        # one filter, so the value is translated here.
+        explicit_glob = str(args.get("glob") or "").strip()
+        explicit_type = str(args.get("file_type") or "").strip().lstrip(".")
+        if explicit_glob:
+            scope = explicit_glob
+        elif explicit_type:
+            scope = explicit_type
 
         max_res = _safe_int(args.get("max_results"), 25, lo=1, hi=100)
         c_sens = bool(args.get("case_sensitive", False))

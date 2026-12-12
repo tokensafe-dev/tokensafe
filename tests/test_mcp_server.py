@@ -105,6 +105,26 @@ class TestMCPServer(unittest.TestCase):
         )
         self.assertLess(len(lean), len(TOOLS))
 
+    def test_run_helper_advertises_every_callable_action(self):
+        """The enum, the dispatcher and the error text must name the same actions.
+
+        On 2026-12-11 the enum was cut to 7 while `_HELPER_ACTIONS` still mapped
+        11 and the `fix=` text listed 7: five actions (dict, image, compress,
+        bundle-probe, deps) were callable but invisible, and eight of their
+        parameters dangled in the schema with no action that could reach them.
+        """
+        from tokensafe.mcp_server import FULL_TOOLS, _HELPER_ACTIONS
+
+        expected = set(_HELPER_ACTIONS) | {"compute"}
+        for tools in (TOOLS, FULL_TOOLS):
+            tool = next(item for item in tools if item["name"] == "run_helper")
+            advertised = set(tool["inputSchema"]["properties"]["action"]["enum"])
+            self.assertEqual(advertised, expected, "run_helper enum drifted from _HELPER_ACTIONS")
+            # Every advertised action is named in the description, so a model that
+            # reads only prose does not miss one.
+            for action in advertised:
+                self.assertIn(action, tool["description"], action)
+
     def test_tools_list_has_all_schemas(self):
         tool_names = [t["name"] for t in TOOLS]
         expected_tools = [

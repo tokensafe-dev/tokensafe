@@ -110,6 +110,44 @@ class TestScopedSearch(unittest.TestCase):
         text = res["content"][0]["text"]
         self.assertIn("ScopedSearch", text)
 
+    def test_file_type_and_glob_are_the_typed_form_of_an_open_scope(self):
+        """`scope` is now an enum of code|config|all; the open forms move to
+        explicit parameters, and must return the same hits as the old spelling.
+
+        The schema used to advertise `code|config|all|ext|subfolder`, so an
+        extension or a glob was a documented `scope` value (2026-12-11 audit).
+        """
+        by_scope = handle_tool_call("scoped_search", {"query": "class ScopedSearch", "scope": "py"})
+        by_type = handle_tool_call("scoped_search", {"query": "class ScopedSearch", "file_type": "py"})
+        self.assertNotIn("isError", by_scope, by_scope)
+        self.assertNotIn("isError", by_type, by_type)
+        self.assertIn("scoped_search.py", by_type["content"][0]["text"])
+
+        # A glob is the other open form; dotted and bare extensions both work.
+        dotted = handle_tool_call("scoped_search", {"query": "class ScopedSearch", "file_type": ".py"})
+        self.assertIn("scoped_search.py", dotted["content"][0]["text"])
+        globbed = handle_tool_call("scoped_search", {"query": "class ScopedSearch", "glob": "*.py"})
+        self.assertIn("scoped_search.py", globbed["content"][0]["text"])
+
+    def test_a_subdirectory_still_goes_through_path(self):
+        res = handle_tool_call("scoped_search", {"query": "ScopedSearch", "path": "tokensafe"})
+        self.assertNotIn("isError", res)
+        self.assertIn("ScopedSearch", res["content"][0]["text"])
+
+    def test_the_schema_types_scope_and_exposes_the_open_forms(self):
+        from tokensafe.mcp_server import FULL_TOOLS, TOOLS
+
+        for tools in (TOOLS, FULL_TOOLS):
+            tool = next(item for item in tools if item["name"] == "scoped_search")
+            props = tool["inputSchema"]["properties"]
+            self.assertEqual(props["scope"].get("enum"), ["code", "config", "all"], tool.get("name"))
+            # `subfolder` is NOT an enum value: the matcher has no such branch and
+            # would return zero hits; a subdirectory is `path`.
+            self.assertNotIn("subfolder", props["scope"]["enum"])
+            for name in ("file_type", "glob"):
+                self.assertIn(name, props)
+                self.assertEqual(props[name]["type"], "string")
+
     def test_mcp_scoped_search_relative_path(self):
         # Testing agent passing relative path in 'path'
         res = handle_tool_call("scoped_search", {"query": "ScopedSearch", "path": "tokensafe"})
