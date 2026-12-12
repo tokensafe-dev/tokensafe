@@ -1706,9 +1706,11 @@ TOOLS = [{'name': 'smart_read_file',
                                             'description': 'Output format (default json)'}}}},
  {'name': 'run_helper',
   'annotations': {'readOnlyHint': False},
-  'description': "Utilities: 'guard' (shell/code safety), 'review' (pre-PR gate), 'web' (fetch a page), "
+  'description': "Utilities: 'guard' (protocol + destructive-command checks on a shell command; it is not a sandbox "
+                 "and does not vet every credential or download), 'review' (pre-PR gate), 'web' (fetch a page), "
                  "'compute' (restricted Python over repo files), 'sanitize' (a command), 'diff' (a patch), "
-                 "'expand' (restore a folded block).",
+                 "'expand' (restore a folded block), 'deps' (a lockfile's version for one package), "
+                 "'compress' (compact a request or tool output), 'dict' (message catalogs).",
   'inputSchema': {'type': 'object',
                   'properties': {'action': {'type': 'string',
                                             'enum': ['guard',
@@ -5466,7 +5468,20 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
         return {"content": [{"type": "text", "text": bundle}]}
 
     elif name == "compress_prompt":
-        prompt = args.get("prompt", "")
+        # `code`/`command` are documented inputs of this action but were never
+        # read: a caller asking to compress source got the empty PASS_THROUGH
+        # payload, which reads like "nothing to save" (2026-12-11 audit).
+        prompt = str(
+            args.get("prompt") or args.get("code") or args.get("command")
+            or args.get("text") or ""
+        )
+        if not prompt.strip():
+            return _input_error(
+                "run_helper",
+                "compress needs text: pass `prompt` (a request) or `code` (source/tool output)",
+                fix="pass the text to compact, e.g. prompt='refactor the cart module and run the tests'",
+                example={"action": "compress", "prompt": "refactor the cart module and run the tests"},
+            )
         if is_quota_exceeded:
             emit_warn = LicenseManager.should_emit_quota_banner(tracker, session_id=_mcp_session_id(), every_n_turns=5)
             payload = {
@@ -6638,23 +6653,34 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
 
     elif name == "query_dependency":
         pkg = str(args.get("package_name") or args.get("package") or "").strip()
-        lock_p = str(args.get("lockfile_path") or args.get("path") or "").strip() or None
+        lock_p = str(args.get("lockfile_path") or "").strip() or None
+        # `root`/`cwd` are documented deps arguments but were never consulted:
+        # a lockfile relative to the project the caller named resolved against
+        # the session workspace instead, or stayed relative and reported
+        # "No lockfile found in <cwd>" (2026-12-11 audit).
+        dep_root = str(args.get("root") or args.get("cwd") or "").strip()
         if lock_p and not os.path.isabs(lock_p):
-            active_ws = _workspace_root()
-            if active_ws and os.path.exists(os.path.join(active_ws, lock_p)):
-                lock_p = os.path.abspath(os.path.join(active_ws, lock_p))
+            for base in (dep_root, _workspace_root()):
+                if base and os.path.exists(os.path.join(base, lock_p)):
+                    lock_p = os.path.abspath(os.path.join(base, lock_p))
+                    break
         if not pkg:
-            return _fallback_error("query_dependency", "missing required 'package_name' argument")
+            return _input_error(
+                "run_helper",
+                "action='deps' needs `package_name` (the package whose version you want)",
+                fix="pass package_name, e.g. 'react'; the lockfile is found from `root`/`cwd` or the workspace",
+                example={"action": "deps", "package_name": "react", "root": "/abs/repo"},
+            )
         try:
             from tokensafe.format_parsers.lockfiles import LockfileReducer
             if not lock_p:
-                active_ws = _workspace_root()
-                if active_ws and hasattr(LockfileReducer, "find_lockfile"):
+                search_root = dep_root or _workspace_root()
+                if search_root and hasattr(LockfileReducer, "find_lockfile"):
                     # Never os.chdir here: the cwd is process-wide and tool calls
                     # run concurrently, so every parallel call resolving a relative
                     # path would briefly see this workspace as its cwd.
                     try:
-                        lock_p = LockfileReducer.find_lockfile(directory=active_ws)
+                        lock_p = LockfileReducer.find_lockfile(directory=search_root)
                     except Exception:
                         lock_p = None
             res = LockfileReducer.query_dependency(lock_p, pkg)
