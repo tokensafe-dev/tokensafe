@@ -6016,9 +6016,14 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                  f"{adoption.get('sessions_with_understand', 0)} understand sessions\n")
         text += "- scoped_search modes: " + _counts(search_modes) + "\n"
         text += "- run_helper actions: " + _counts(helper_actions) + "\n"
-        footer_audit = tracker.get_footer_compliance()
-        text += (f"- footer audits: {footer_audit.get('missing', 0)} missing / "
-                 f"{footer_audit.get('reminded', 0)} reminded\n")
+        footer_audit = tracker.get_footer_compliance(days=30)
+        share = footer_audit.get("printed_share") or 0.0
+        text += (f"- footer audits (30d): {footer_audit.get('printed', 0)} printed / "
+                 f"{footer_audit.get('missing', 0)} missing / "
+                 f"{footer_audit.get('reminded', 0)} reminded (printed share {share})\n")
+        if footer_audit.get("served_without_proof"):
+            text += (f"- footer served without proof: "
+                     f"{footer_audit['served_without_proof']} turn(s) with no transcript text\n")
         text += (f"- God Nodes: {graph.get('calls', 0)} calls / {graph.get('sessions', 0)} sessions vs "
                  f"smart_read_file: {smart.get('calls', 0)} calls / {smart.get('sessions', 0)} sessions\n")
 

@@ -55,9 +55,8 @@ coding agents. This skill is the working reference for its tools.
 
 ## Context governance
 
-- `session_context(action='budget', model=...)` before a large task. Act only on
-  `measurement: 'measured'` — `estimated` is a cumulative floor and `unknown` means pass
-  `transcript_path`; neither justifies compaction.
+- the harness warns once per band at the fold threshold; `action='budget'` is for an
+  on-demand figure — act only on `measurement: 'measured'` (`estimated` is a floor).
 - On a measured `warning`/`critical`: `action='compact'` (with `transcript_path`) folds the
   history into a ledger plus a 3-line orientation digest. `action='prune'` drops superseded reads.
 - `action='mistakes'` before retrying a dead end, `action='recall'` /

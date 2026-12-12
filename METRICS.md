@@ -75,6 +75,11 @@ the built-in table without a release; `tokensafe prices` prints the merged one.
 - `FOOTER_MISSING` is written once per turn at the **final Stop**, from the
   transcript's last assistant text: a served-but-unprinted footer is still
   missing; a printed footer is not.
+- `FOOTER_PRINTED` is the other half of that audit: one zero-value row per
+  turn when the final answer carries the footer. `get_footer_compliance(days=N)`
+  counts printed against missing (each row is one turn), reports the printed
+  share, and keeps `served_without_proof` apart: turns that called the footer
+  tool while no transcript text was available, which prove nothing either way.
 - `context` (when the host transcript is available) carries measured
   input/cache/output and `peak_context_tokens`; the footer appends
   `ctx 261k/1000k`. `Session` totals live in `conversation_totals` (schema v9)

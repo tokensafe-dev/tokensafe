@@ -796,5 +796,127 @@ class TestChatAnswerFallback(unittest.TestCase):
         self.assertEqual(row["failed_checks"], [])
 
 
+class RuleArmTest(unittest.TestCase):
+    """The `+rule` modifier: a host's protocol text as a costed arm."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.repo = self._tmp.name
+        with open(os.path.join(self.repo, "lib.py"), "w", encoding="utf-8") as handle:
+            handle.write("def one_helper():\n    return 1\n")
+        self._saved = os.environ.get("TOKENSAFE_DATA_DIR")
+        self.data_dir = tempfile.mkdtemp(prefix="ts_eval_rule_")
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.data_dir, ignore_errors=True))
+        os.environ["TOKENSAFE_DATA_DIR"] = self.data_dir
+
+    def tearDown(self):
+        if self._saved is None:
+            os.environ.pop("TOKENSAFE_DATA_DIR", None)
+        else:
+            os.environ["TOKENSAFE_DATA_DIR"] = self._saved
+
+    def test_parse_arm_reads_profiles_and_modifiers(self):
+        self.assertEqual(eval_harness.parse_arm("default"), ("default", {"skel": False, "rule": None}))
+        self.assertEqual(eval_harness.parse_arm("lean+rule")[1]["rule"], "")
+        self.assertEqual(eval_harness.parse_arm("lean+rule@v2")[1]["rule"], "v2")
+        self.assertTrue(eval_harness.parse_arm("default+skel+rule")[1]["skel"])
+        self.assertFalse(eval_harness.parse_arm("plain+rule")[1]["skel"])
+        for bad in ("bogus", "plain+skel", "default+fast", "default+rule@",
+                    "default+rule+rule@v2"):
+            with self.assertRaises(ValueError, msg=bad):
+                eval_harness.parse_arm(bad)
+            self.assertFalse(eval_harness.is_valid_arm(bad))
+
+    def test_a_rule_arm_sends_the_text_and_records_its_size(self):
+        seen = {}
+
+        class Spy(FakeClient):
+            def chat(self, messages, tools):
+                seen.setdefault("system", messages[0]["content"])
+                return super().chat(messages, tools)
+
+        report = eval_harness.run_matrix(
+            [TASK], ["default+rule@v2"], self.repo, Spy("one_helper in lib.py"),
+            runs=1, max_steps=3, budget_usd=1.0, rules={"v2": "RULE TEXT v2"},
+        )
+        row = report["rows"][0]
+        self.assertEqual(row["rule"], "v2")
+        self.assertGreater(row["rule_tokens"], 0)
+        self.assertIn("RULE TEXT v2", seen["system"])
+        summary = report["arms"]["default+rule@v2"]
+        for key in ("calls_per_solved", "output_tokens_per_solved",
+                    "cached_tokens_per_solved", "cache_hit_pct"):
+            self.assertIn(key, summary)
+        self.assertIsNotNone(summary["calls_per_solved"])
+
+    def test_an_unruled_arm_sends_no_rule_text(self):
+        seen = {}
+
+        class Spy(FakeClient):
+            def chat(self, messages, tools):
+                seen.setdefault("system", messages[0]["content"])
+                return super().chat(messages, tools)
+
+        report = eval_harness.run_matrix(
+            [TASK], ["lean"], self.repo, Spy("one_helper in lib.py"),
+            runs=1, max_steps=3, budget_usd=1.0,
+        )
+        row = report["rows"][0]
+        self.assertIsNone(row["rule"])
+        self.assertEqual(row["rule_tokens"], 0)
+        self.assertEqual(seen["system"], eval_harness.SYSTEM_PROMPT)
+
+    def test_a_missing_rule_name_is_an_error(self):
+        with self.assertRaises(ValueError):
+            eval_harness.run_matrix(
+                [TASK], ["lean+rule@nope"], self.repo, FakeClient("one_helper in lib.py"),
+                runs=1, max_steps=2, rules={"v2": "text"},
+            )
+
+    def test_shipped_rule_is_always_available_by_name(self):
+        mapping = eval_harness.rule_map({"v2": "text"})
+        self.assertIn("shipped", mapping)
+        self.assertIn("v2", mapping)
+        self.assertEqual(mapping[""], "text")
+
+    def test_a_worse_variant_is_reported_against_the_unnamed_rule(self):
+        report = {
+            "arms": {
+                "default+rule": {
+                    "arm": "default+rule", "repo": "r", "runs": 2, "errored": 0, "solved": 2,
+                    "calls_per_solved": 3.0, "cost_per_solved": 0.002,
+                },
+                "default+rule@v2": {
+                    "arm": "default+rule@v2", "repo": "r", "runs": 2, "errored": 0, "solved": 1,
+                    "calls_per_solved": 4.0, "cost_per_solved": 0.003,
+                },
+            },
+            "completed_runs": 2, "errored_runs": 0, "smoke_runs": 0,
+        }
+        warnings = " ".join(eval_harness.gate_verdict(report)["warnings"])
+        self.assertIn("rule variant [default+rule@v2]", warnings)
+        self.assertIn("calls_per_solved", warnings)
+        self.assertIn("solved 1 of 2", warnings)
+
+    def test_the_rule_cost_is_reported_against_no_rule(self):
+        report = {
+            "arms": {
+                "lean": {
+                    "arm": "lean", "repo": "r", "runs": 2, "errored": 0, "solved": 2,
+                    "calls_per_solved": 2.0, "cost_per_solved": 0.001,
+                },
+                "lean+rule": {
+                    "arm": "lean+rule", "repo": "r", "runs": 2, "errored": 0, "solved": 2,
+                    "calls_per_solved": 3.0, "cost_per_solved": 0.002,
+                },
+            },
+            "completed_runs": 2, "errored_runs": 0, "smoke_runs": 0,
+        }
+        warnings = " ".join(eval_harness.gate_verdict(report)["warnings"])
+        self.assertIn("rule cost [lean+rule]", warnings)
+        self.assertIn("calls_per_solved 3.0 against 2.0", warnings)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -258,6 +258,24 @@ def handle(event: str, payload: dict, agent: str = AGENT) -> dict:
         except Exception:
             pass
 
+        # Measured context-budget warning: the harness can compute this, so the
+        # protocol rule no longer has to tell the model to poll for it.
+        try:
+            from tokensafe.agent import context as _ctx_kernel
+            from tokensafe.budget_warn import budget_warning
+            _history = (_ctx_kernel.measure_transcript(transcript_path)
+                        if transcript_path else 0)
+            _warn = budget_warning(
+                tracker, session_id,
+                model=str(payload.get("model") or payload.get("modelName") or ""),
+                history_tokens=_history,
+                transcript_path=transcript_path,
+            )
+            if _warn.get("text"):
+                parts.append(_warn["text"])
+        except Exception:
+            pass
+
         if quota.get("is_quota_exceeded"):
             try:
                 from tokensafe.license_manager import LicenseManager
@@ -582,6 +600,17 @@ def handle(event: str, payload: dict, agent: str = AGENT) -> dict:
             summary = audit_session(MetricsTracker(), session_id, workspace)
             if summary:
                 write_audit_note(workspace, summary)
+        except Exception:
+            pass
+        # Footer audit with the final answer's text: a FOOTER_SERVED marker only
+        # proves the tool ran, and the next-turn audit has no text to check. The
+        # transcript is the authority on whether the line was printed.
+        try:
+            from tokensafe.metrics import MetricsTracker
+            from tokensafe.protocol_enforcement import audit_footer, last_assistant_text
+            final_text = last_assistant_text(
+                session_id, str(payload.get("transcript_path") or ""))
+            audit_footer(MetricsTracker(), session_id, final_text=final_text or None)
         except Exception:
             pass
         return {}

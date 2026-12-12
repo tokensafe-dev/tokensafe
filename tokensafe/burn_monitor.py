@@ -787,6 +787,19 @@ def evaluate_burn_warnings(
                 parts.append("MCP: " + named)
             if parts:
                 message += f" ({' + '.join(parts)})"
+        # A raw token figure reads as huge while the money behind it may not be:
+        # at a high cache hit rate the schema is billed at the cache price, so
+        # name the money per 1,000 calls before asking anyone to disable a server.
+        try:
+            from tokensafe.pricing import usd as _price
+            _priced = _price(str(snapshot.get("model") or ""),
+                             input_miss_tokens=0, cache_hit_tokens=tool_tok * 1000,
+                             output_tokens=0)
+            if _priced.get("priced"):
+                message += (f"; at the cache-priced read that is ~${_priced['usd']:.2f} "
+                            f"per 1,000 model calls")
+        except Exception:
+            pass
         warnings.append({
             "code": "tool_schema_bloat",
             "message": message + ". Disable unused MCP servers to cut baseline burn.",

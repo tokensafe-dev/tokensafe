@@ -101,8 +101,8 @@ COMMANDS: Tuple[Command, ...] = (
                "and the usual per-OS install paths; without it the same UI opens in the "
                "browser through `tokensafe panel`.",
        examples=("tokensafe desktop", "tokensafe desktop --where")),
-    _c("doctor", "Audit MCP/skill/rules overhead and repair broken configs.",
-       _GS, "tokensafe doctor [--fix | --cleanup | --prod [--url URL]]",
+    _c("doctor", "Audit MCP/skill/rules overhead, repair configs, audit prompts.",
+       _GS, "tokensafe doctor [--fix | --cleanup | --prod [--url URL] | prompt-audit [DIR] [--json]]",
        aliases=("audit", "tax"),
        details="Reports per-host capabilities, conflicting tools and static context tax, "
                "then optionally fixes ghost tokens, orphan hooks and prod permissions."),
@@ -244,12 +244,14 @@ COMMANDS: Tuple[Command, ...] = (
     _c("benchmark", "Zero-loss benchmark suite over simulated scenarios.",
        _SX, "tokensafe benchmark [--real [--repo=KEY | --here]]", aliases=("bench",)),
     _c("eval", "Measured agent eval: turns, bytes, schema tax, verify time.",
-       _SX, "tokensafe eval --tasks FILE [--repo DIR ...] [--arms A,B] [--publish]",
-       details="Flags: --repos A,B, --max-steps N, --budget USD, --model M, --json, --dry-run, "
-               "--publish-dir DIR. Arms: plain (read/grep baseline), default, lean (the real MCP "
-               "profiles), default+skel. Tasks are JSON with a prompt and oracle regexes checked "
-               "against ANSWER.md; the report carries turns, per-call bytes, schema share, verify "
-               "time and cost per solved task, and exits 1 when no run completed."),
+       _SX, "tokensafe eval --tasks FILE [--repo DIR ...] [--arms A,B] [--rule FILE] [--publish]",
+       details="Flags: --repos A,B, --max-steps N, --budget USD, --model M, --rule FILE (repeatable), "
+               "--json, --dry-run, --publish-dir DIR. Arms: plain (read/grep baseline), default, lean "
+               "(the real MCP profiles), default+skel, and any of them with +rule or +rule@NAME to add "
+               "protocol text to the system prompt (@shipped is the installer text, a --rule file is "
+               "named by its stem). Tasks are JSON with a prompt and oracle regexes checked against "
+               "ANSWER.md; the report carries turns, model calls and priced tokens per solved task, "
+               "schema share, verify time and cost per solved task, and exits 1 when no run completed."),
 
     _c("bench-oumv", "Measured agent benchmark for the Sextant runtime.",
        _SX, "tokensafe bench-oumv [--target go|react] [--tasks all] [--runs N] [--dry-run] [--mechanics]",

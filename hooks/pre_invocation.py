@@ -440,75 +440,27 @@ def _handle(payload: dict) -> dict:
             })
     except Exception:
         pass
-
-    # 5. Context Budget HUD warning
+    # 5. Context Budget HUD warning: one measured warning per (turn, band).
+    #    The helper is shared with the Claude Code family hook, so both hosts
+    #    signal the budget instead of asking the model to poll for it.
     try:
-        budget = kernel.estimate_budget(
-            tracker, session_id=conversation_id,
+        from tokensafe.budget_warn import budget_warning
+        warn = budget_warning(
+            tracker, conversation_id,
             model=_model_name(payload) or resolve_event_model(transcript_path, conversation_id),
             history_tokens=history_mass,
-            transcript_path=transcript_path
+            transcript_path=transcript_path,
         )
-        # The warning follows the fold budget (min(70% of the window, ceiling)),
-        # not the window percentage: on a 1M window 80% is 800k of paid context.
-        budget_pct = budget.get("budget_pct")
-        if (budget.get("measurement") == "measured"
-                and budget_pct is not None
-                and budget.get("threshold") in ("warning", "critical")):
-            band = str(budget.get("threshold") or "")
-            current_start = {}
-            try:
-                current_start = tracker.get_last_event(conversation_id, "TURN_START") or {}
-            except Exception:
-                current_start = {}
-            current_turn_id = int(current_start.get("id") or 0)
-            already = recent_events.get("BUDGET_WARNING")
-            already_details = (already or {}).get("details") if isinstance(already, dict) else {}
-            same_turn_band = bool(
-                isinstance(already_details, dict)
-                and band
-                and str(already_details.get("band") or "") == band
-                and int(already_details.get("turn_id") or 0) == current_turn_id
-            )
-            # One warning per band per turn, not one per conversation: the
-            # 2026-12-08 session warned at 11:18 and then grew to 261k tokens
-            # without a second nudge.
-            if not same_turn_band:
-                if transcript_path:
-                    action = (f"Call tokensafe:session_context(action='compact', transcript_path='{transcript_path}') "
-                              f"now to fold past turns before continuing.")
-                else:
-                    action = budget["recommendation"]
-                token_count = budget.get("used_tokens") or budget.get("used_estimated") or 0
-                warn = (
-                    f"🧠 **Context Budget:** ~{budget_pct}% of the fold budget measured "
-                    f"({token_count:,}/{budget.get('effective_limit_tokens', budget['window_tokens']):,} tokens; "
-                    f"window {budget['window_tokens']:,}). {action}"
-                )
-                inject_steps.append({
-                    "systemMessage": {
-                        # Model-visible text; the user_markdown copy is for the banner.
-                        "systemMessage": warn,
-                        "metadata": {"user_markdown": warn}
-                    }
-                })
-                tracker.record_event(
-                    session_id=conversation_id,
-                    event_type="BUDGET_WARNING",
-                    original_tokens=0,
-                    optimized_tokens=0,
-                    details={"used_pct": budget.get("used_pct"), "budget_pct": budget_pct,
-                             "effective_limit": budget.get("effective_limit_tokens"),
-                             "window": budget["window_tokens"],
-                             "band": band,
-                             "turn_id": current_turn_id,
-                             "measurement": budget.get("measurement")}
-                )
+        if warn.get("text"):
+            inject_steps.append({
+                "systemMessage": {
+                    # Model-visible text; the user_markdown copy is for the banner.
+                    "systemMessage": warn["text"],
+                    "metadata": {"user_markdown": warn["text"]}
+                }
+            })
     except Exception:
         pass
-
-    # 5.5 Notification turns: no user text at all in this invocation means a
-    #     subagent completion woke the orchestrator. A status ack at a 170k
     #     context costs more than the work it describes, so say so once.
     try:
         last_input = str(payload.get("lastUserInput") or payload.get("prompt") or "").strip()

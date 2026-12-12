@@ -117,5 +117,104 @@ class FooterAuditTest(unittest.TestCase):
         self.assertIn("no TokenSafe calls this turn", turn["footer"])
 
 
+    def test_a_printed_footer_records_footer_printed(self):
+        tracker = self._tracker()
+        record_turn_start(tracker, "convA", root=self.tmp, agent="zcode", prompt_hash="a")
+        tracker.record_event("mcp:zcode", "MCP_TOOL_USED", 0, 0,
+                             details={"tool": "smart_read_file"}, conversation_id="convA")
+        self.assertIsNone(audit_footer(
+            tracker, "convA",
+            final_text="Done.\n\n⚡ **TokenSafe**: +1,000 tokens / 2 steps | Session 1,000",
+        ))
+        printed = tracker.get_last_event("convA", "FOOTER_PRINTED")
+        self.assertIsNotNone(printed)
+        self.assertEqual(printed["details"]["token_tools"], 1)
+        # Printed is not a step and not a saving: the turn summary is untouched.
+        turn = tracker.get_turn_summary(root=self.tmp, session_id="mcp:zcode",
+                                        conversation_id="convA", bound_exact=True)
+        self.assertEqual(turn["turn_events"], 1)
+
+    def test_footer_printed_is_recorded_once_per_turn(self):
+        tracker = self._tracker()
+        record_turn_start(tracker, "convA", root=self.tmp, agent="zcode", prompt_hash="a")
+        tracker.record_event("mcp:zcode", "MCP_TOOL_USED", 0, 0,
+                             details={"tool": "smart_read_file"}, conversation_id="convA")
+        text = "Done.\n⚡ **TokenSafe**: +1 | Session 1"
+        audit_footer(tracker, "convA", final_text=text)
+        audit_footer(tracker, "convA", final_text=text)
+        with tracker._get_connection() as conn:
+            count = conn.execute(
+                "SELECT COUNT(*) FROM events WHERE event_type = 'FOOTER_PRINTED'"
+            ).fetchone()[0]
+        self.assertEqual(count, 1)
+
+    def test_compliance_reports_printed_share(self):
+        tracker = self._tracker()
+        for conv in ("convA", "convB"):
+            record_turn_start(tracker, conv, root=self.tmp, agent="zcode", prompt_hash=conv)
+            tracker.record_event("mcp:zcode", "MCP_TOOL_USED", 0, 0,
+                                 details={"tool": "smart_read_file"}, conversation_id=conv)
+        audit_footer(tracker, "convA",
+                     final_text="Done.\n⚡ **TokenSafe**: +1 | Session 1")
+        audit_footer(tracker, "convB", final_text="Done, no footer.")
+        compliance = tracker.get_footer_compliance(days=30)
+        self.assertEqual(compliance["printed"], 1)
+        self.assertEqual(compliance["missing"], 1)
+        self.assertEqual(compliance["turns"], 2)
+        self.assertEqual(compliance["printed_share"], 0.5)
+        # An all-time read keeps the two lifetime keys it always had.
+        lifetime = tracker.get_footer_compliance()
+        self.assertEqual(lifetime["missing"], 1)
+
+
+class TranscriptTextTest(unittest.TestCase):
+    """The footer audit reads the final answer from either host's transcript."""
+
+    def test_claude_code_shape_reads_text_blocks_only(self):
+        from tokensafe.protocol_enforcement import _assistant_text_of_record
+
+        record = {
+            "type": "assistant",
+            "message": {
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": "internal only"},
+                    {"type": "text", "text": "Done.\n⚡ **TokenSafe**: +1"},
+                    {"type": "tool_use", "id": "t1", "name": "Read", "input": {}},
+                ],
+            },
+        }
+        text = _assistant_text_of_record(record)
+        self.assertIn("⚡ **TokenSafe**", text)
+        self.assertNotIn("internal only", text)
+
+    def test_a_user_record_is_not_an_answer(self):
+        from tokensafe.protocol_enforcement import _assistant_text_of_record
+
+        record = {"type": "user", "message": {"role": "user", "content": "fix it"}}
+        self.assertEqual(_assistant_text_of_record(record), "")
+
+    def test_last_assistant_text_reads_a_claude_code_jsonl(self):
+        import json
+
+        from tokensafe.protocol_enforcement import last_assistant_text
+
+        path = os.path.join(tempfile.mkdtemp(prefix="ts_cc_tp_"), "transcript.jsonl")
+        lines = [
+            {"type": "user", "message": {"role": "user", "content": "go"}},
+            {"type": "assistant", "message": {"role": "assistant", "content": [
+                {"type": "text", "text": "first answer"}]}},
+            {"type": "assistant", "message": {"role": "assistant", "content": [
+                {"type": "thinking", "thinking": "..."},
+                {"type": "text", "text": "final\n⚡ **TokenSafe**: +1"}]}},
+        ]
+        with open(path, "w", encoding="utf-8") as handle:
+            for line in lines:
+                handle.write(json.dumps(line) + "\n")
+        text = last_assistant_text("convA", path)
+        self.assertIn("⚡ **TokenSafe**", text)
+        self.assertNotIn("first answer", text)
+
+
 if __name__ == "__main__":
     unittest.main()
