@@ -78,9 +78,30 @@ def _session_key(messages: List[Dict[str, Any]], model: str) -> str:
     return hashlib.sha256((first_user + "|" + str(model or "")).encode("utf-8", "replace")).hexdigest()[:16]
 
 
+# TokenSafe's own tools must never be pruned: the installed rules require
+# `session_context` for the footer and `apply_edits` for every edit, and a model
+# that cannot see them either skips the rule or re-discovers the tool by name.
+# Pruning is a budget on *foreign* schemas, not on the product's own surface.
+ALWAYS_KEEP_NAMES = frozenset({
+    "smart_read_file", "scoped_search", "apply_edits", "repo_map", "session_context",
+    "oumv", "run_helper", "review_gatekeeper", "edit_file", "delete_range",
+    "move_range", "rename_symbol",
+})
+ALWAYS_KEEP_PREFIXES = ("mcp__tokensafe", "oumv_", "tokensafe_")
+
+
 def _allowlist() -> List[str]:
     raw = os.environ.get("TOKENSAFE_TOOL_PRUNE_ALLOWLIST", "")
     return [t.strip() for t in raw.split(",") if t.strip()]
+
+
+def _always_keep(name: str) -> bool:
+    if not name:
+        return False
+    if name in ALWAYS_KEEP_NAMES:
+        return True
+    lowered = name.lower()
+    return any(lowered.startswith(prefix) for prefix in ALWAYS_KEEP_PREFIXES)
 
 
 def _state_path() -> str:
@@ -180,13 +201,13 @@ def select_subset(
         name = _tool_name(t)
         if not name or name in subset:
             continue
-        if len(subset) >= keep and name not in allow:
+        if len(subset) >= keep and name not in allow and not _always_keep(name):
             continue
         subset.append(name)
-    # Allowlisted tools always make the cut, even beyond K.
+    # Allowlisted and TokenSafe tools always make the cut, even beyond K.
     for t in tools:
         name = _tool_name(t)
-        if name in allow and name not in subset:
+        if (name in allow or _always_keep(name)) and name not in subset:
             subset.append(name)
 
     meta.update({"applied": True, "session_key": key, "cached": False, "subset": len(subset), "pool": len(tools)})
