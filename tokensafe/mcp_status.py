@@ -28,6 +28,22 @@ def _record_path(pid: Optional[int] = None) -> str:
     return os.path.join(_dir(), f"{pid or os.getpid()}.json")
 
 
+def serving_version() -> str:
+    """Version recorded by THIS process at startup, else "".
+
+    `version_checker.CURRENT_VERSION` is whatever the importing module sees on
+    disk, which is not necessarily the engine the running server loaded: a host
+    that started before an update keeps answering with the old one (2026-12-11
+    audit: the footer said 5.14.0 while the runtime file was 5.14.1).
+    """
+    try:
+        with open(_record_path(), "r", encoding="utf-8") as handle:
+            record = json.load(handle)
+        return str(record.get("version") or "")
+    except (OSError, ValueError):
+        return ""
+
+
 def register(version: str, package_root: str) -> None:
     """Records this process as a live MCP server (best effort, never raises)."""
     try:

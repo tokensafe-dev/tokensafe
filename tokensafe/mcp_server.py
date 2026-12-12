@@ -5515,6 +5515,20 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                 window_tokens = int(window_tokens)
         except (TypeError, ValueError):
             window_tokens = None
+        # `transcript_path` used to be passed straight through: a directory, a
+        # missing file and no argument all produced the identical payload, with
+        # no hint that the measurement had silently fallen back (2026-12-11
+        # audit).
+        transcript_note = ""
+        if transcript_path:
+            if os.path.isdir(transcript_path):
+                transcript_note = (f"transcript_path '{transcript_path}' is a directory; "
+                                   "pass the transcript file")
+                transcript_path = ""
+            elif not os.path.isfile(transcript_path):
+                transcript_note = (f"transcript_path '{transcript_path}' does not exist; "
+                                   "measurement falls back to instrumented events")
+                transcript_path = ""
         # Only the ZCode host may auto-discover a rollout. Every other host
         # gets a measurement only from its own conversation transcript.
         discover = bool(host_agent == "zcode" and not transcript_path)
@@ -5523,6 +5537,14 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
             transcript_path=transcript_path, discover_transcript=discover,
             agent=host_agent or "auto", conversation_id=conversation_id,
         )
+        if transcript_note:
+            budget["transcript_note"] = transcript_note
+        if budget.get("measurement") != "measured":
+            budget.setdefault(
+                "measurement_note",
+                "no usable host transcript: used_tokens is an estimate from instrumented events, "
+                "and breakdown.tools stays 0 because tool payload sizes are not metered here",
+            )
         if budget.get("measurement") == "measured":
             budget["breakdown_note"] = (
                 "breakdown is instrumented event mass, not the measured prompt size"
@@ -6754,7 +6776,23 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
     elif name == "prune_superseded":
         t_path = str(args.get("transcript_path") or "").strip()
         if not t_path:
-            return _fallback_error("prune_superseded", "missing required 'transcript_path' argument")
+            # The consolidated schema documents `transcript_path` only through the
+            # action enum, so `prune` failed with a bare "missing required" while
+            # the standalone schema carried it in `required` (2026-12-11 audit).
+            conversation_id = _HOST_CONVERSATION.get()[0]
+            if conversation_id:
+                try:
+                    from tokensafe.transcript_recall import lookup_session
+                    t_path = str((lookup_session(conversation_id) or {}).get("path") or "")
+                except Exception:
+                    t_path = ""
+        if not t_path:
+            return _input_error(
+                "session_context",
+                "action='prune' needs `transcript_path` (the host transcript to prune)",
+                fix="pass the transcript file, or call it from a bound conversation so it can be looked up",
+                example={"action": "prune", "transcript_path": "/path/to/transcript.jsonl"},
+            )
         try:
             from tokensafe.superseded import SupersededPruner
             res = SupersededPruner.prune_transcript(t_path)
