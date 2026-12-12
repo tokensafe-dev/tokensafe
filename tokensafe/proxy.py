@@ -1145,9 +1145,496 @@ class _AnthropicSSETranslator:
         return self._chunk({}, finish="stop") + b"data: [DONE]\n\n"
 
 
+# ---------------------------------------------------------------------------
+# OpenAI Responses API (Codex) <-> chat completions
+# ---------------------------------------------------------------------------
+#
+# Codex speaks only the Responses wire format (`wire_api = "responses"`): the
+# request carries `instructions` plus `input` items, the answer is a list of
+# `output` items, and the stream is event-typed (`response.output_text.delta`,
+# `response.function_call_arguments.delta`, `response.completed`, …). The
+# optimization pipeline here is chat-completions shaped, so a /v1/responses
+# request is folded into the chat form on the way in and the chat answer is
+# rebuilt into Responses items and events on the way out.
+
+_RESPONSES_ID_PREFIX = "resp_tokensafe"
+
+
+def _responses_text(content: Any) -> str:
+    """Plain text of a Responses content value: a string, parts, or one object."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, dict):
+        text = content.get("text")
+        return text if isinstance(text, str) else ""
+    if isinstance(content, list):
+        parts: List[str] = []
+        for part in content:
+            if isinstance(part, str):
+                parts.append(part)
+            elif isinstance(part, dict):
+                text = part.get("text")
+                if isinstance(text, str):
+                    parts.append(text)
+                elif isinstance(part.get("content"), str):
+                    parts.append(part["content"])
+        return "\n".join(parts)
+    return ""
+
+
+def _translate_responses_payload_to_openai(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Folds a /v1/responses request into the chat-completions form.
+
+    `input` items carry what chat calls messages, tool calls and tool results;
+    `instructions` is the system prompt; Responses tools are flat
+    (`name`/`parameters`) instead of nested under `function`.
+    """
+    messages: List[Dict[str, Any]] = []
+    instructions = payload.get("instructions")
+    if isinstance(instructions, str) and instructions.strip():
+        messages.append({"role": "system", "content": instructions})
+
+    def _append_tool_call(call_id: str, name: str, arguments: Any) -> None:
+        args = arguments if isinstance(arguments, str) else json.dumps(arguments or {}, ensure_ascii=False)
+        call = {
+            "id": call_id,
+            "type": "function",
+            "function": {"name": name or "unknown", "arguments": args or "{}"},
+        }
+        last = messages[-1] if messages else None
+        if isinstance(last, dict) and last.get("role") == "assistant" and last.get("tool_calls") and not last.get("content"):
+            last["tool_calls"].append(call)
+        else:
+            messages.append({"role": "assistant", "content": None, "tool_calls": [call]})
+
+    raw_input = payload.get("input")
+    if isinstance(raw_input, str):
+        messages.append({"role": "user", "content": raw_input})
+    elif isinstance(raw_input, list):
+        for item in raw_input:
+            if not isinstance(item, dict):
+                continue
+            itype = str(item.get("type") or ("message" if item.get("role") else ""))
+            if itype == "message":
+                messages.append({"role": str(item.get("role") or "user"),
+                                 "content": _responses_text(item.get("content"))})
+            elif itype == "function_call":
+                _append_tool_call(str(item.get("call_id") or item.get("id") or "call"),
+                                  str(item.get("name") or "unknown"),
+                                  item.get("arguments"))
+            elif itype == "function_call_output":
+                output = item.get("output")
+                if isinstance(output, str):
+                    text = output
+                else:
+                    text = _responses_text(output)
+                    if not text and output is not None:
+                        text = json.dumps(output, ensure_ascii=False)
+                messages.append({"role": "tool",
+                                 "tool_call_id": str(item.get("call_id") or "call"),
+                                 "content": text or ""})
+            elif itype in ("reasoning", "item_reference"):
+                # The encrypted reasoning payload has no chat-completions
+                # equivalent; its readable summary is all such an upstream takes.
+                summary = _responses_text(item.get("summary"))
+                if summary:
+                    messages.append({"role": "system", "content": summary})
+
+    out: Dict[str, Any] = {
+        "model": str(payload.get("model") or ""),
+        "messages": messages,
+        "stream": bool(payload.get("stream")),
+    }
+    tools: List[Dict[str, Any]] = []
+    for tool in payload.get("tools") or []:
+        if not isinstance(tool, dict) or tool.get("type") != "function":
+            continue
+        tools.append({"type": "function", "function": {
+            "name": str(tool.get("name") or ""),
+            "description": str(tool.get("description") or ""),
+            "parameters": tool.get("parameters") or {"type": "object", "properties": {}},
+        }})
+    if tools:
+        out["tools"] = tools
+    tool_choice = payload.get("tool_choice")
+    if isinstance(tool_choice, dict) and tool_choice.get("type") == "function":
+        out["tool_choice"] = {"type": "function", "function": {"name": str(tool_choice.get("name") or "")}}
+    elif tool_choice is not None:
+        out["tool_choice"] = tool_choice
+    if payload.get("parallel_tool_calls") is not None:
+        out["parallel_tool_calls"] = payload["parallel_tool_calls"]
+    max_out = payload.get("max_output_tokens") or payload.get("max_tokens")
+    if max_out:
+        out["max_tokens"] = max_out
+    for key in ("temperature", "top_p"):
+        if payload.get(key) is not None:
+            out[key] = payload[key]
+    text_cfg = payload.get("text")
+    if isinstance(text_cfg, dict):
+        fmt = text_cfg.get("format")
+        if isinstance(fmt, dict) and fmt.get("type") == "json_schema":
+            out["response_format"] = {"type": "json_schema", "json_schema": {
+                "name": str(fmt.get("name") or "response"),
+                "schema": fmt.get("schema") or {},
+                "strict": bool(fmt.get("strict", False)),
+            }}
+        elif isinstance(fmt, dict) and fmt.get("type") == "json_object":
+            out["response_format"] = {"type": "json_object"}
+    return out
+
+
+def _responses_usage(usage: Dict[str, Any]) -> Dict[str, Any]:
+    prompt = int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0)
+    completion = int(usage.get("completion_tokens") or usage.get("output_tokens") or 0)
+    cached = int((usage.get("prompt_tokens_details") or {}).get("cached_tokens")
+                 or usage.get("cache_read_input_tokens") or 0)
+    reasoning = int((usage.get("completion_tokens_details") or {}).get("reasoning_tokens") or 0)
+    return {
+        "input_tokens": prompt,
+        "input_tokens_details": {"cached_tokens": cached},
+        "output_tokens": completion,
+        "output_tokens_details": {"reasoning_tokens": reasoning},
+        "total_tokens": prompt + completion,
+    }
+
+
+def _responses_message_item(text: str, item_id: str = "msg_tokensafe") -> Dict[str, Any]:
+    return {
+        "type": "message",
+        "id": item_id,
+        "role": "assistant",
+        "status": "completed",
+        "content": [{"type": "output_text", "text": text, "annotations": []}],
+    }
+
+
+def _responses_function_item(tool_call: Dict[str, Any]) -> Dict[str, Any]:
+    fn = tool_call.get("function") or {}
+    call_id = str(tool_call.get("id") or "call_tokensafe")
+    return {
+        "type": "function_call",
+        "id": f"fc_{call_id}",
+        "call_id": call_id,
+        "name": str(fn.get("name") or "unknown"),
+        "arguments": str(fn.get("arguments") or "{}"),
+        "status": "completed",
+    }
+
+
+def _responses_envelope(model: str, output: List[Dict[str, Any]], usage: Dict[str, Any],
+                        response_id: str = "", status: str = "completed",
+                        incomplete_reason: str = "") -> Dict[str, Any]:
+    text_parts = [
+        part.get("text", "")
+        for item in output if item.get("type") == "message"
+        for part in item.get("content") or [] if isinstance(part, dict)
+    ]
+    envelope: Dict[str, Any] = {
+        "id": response_id or f"{_RESPONSES_ID_PREFIX}_{int(time.time() * 1000)}",
+        "object": "response",
+        "created_at": int(time.time()),
+        "status": status,
+        "model": model or "",
+        "output": output,
+        "output_text": "".join(text_parts),
+        "error": None,
+        "incomplete_details": {"reason": incomplete_reason} if incomplete_reason else None,
+        "parallel_tool_calls": True,
+        "tool_choice": "auto",
+        "tools": [],
+        "usage": usage,
+    }
+    return envelope
+
+
+def _translate_openai_completion_to_responses(completion: Dict[str, Any], model: str = "",
+                                              response_id: str = "") -> Dict[str, Any]:
+    """Rebuilds a chat.completion as a Responses object (Codex non-stream path)."""
+    choice = ((completion.get("choices") or [{}])[0]) or {}
+    message = choice.get("message") or {}
+    raw_text = message.get("content")
+    text = raw_text if isinstance(raw_text, str) else _responses_text(raw_text)
+    output: List[Dict[str, Any]] = []
+    if text:
+        output.append(_responses_message_item(text))
+    for tool_call in message.get("tool_calls") or []:
+        if isinstance(tool_call, dict):
+            output.append(_responses_function_item(tool_call))
+    finish_reason = str(choice.get("finish_reason") or "")
+    return _responses_envelope(
+        str(completion.get("model") or model),
+        output,
+        _responses_usage(completion.get("usage") or {}),
+        response_id=response_id,
+        status="incomplete" if finish_reason == "length" else "completed",
+        incomplete_reason="max_output_tokens" if finish_reason == "length" else "",
+    )
+
+
+class _OpenAISSEToResponsesTranslator:
+    """Converts an OpenAI chat.completion.chunk SSE stream into Responses events."""
+
+    def __init__(self, model: str = "", response_id: str = ""):
+        self.model = model or ""
+        self.response_id = response_id or f"{_RESPONSES_ID_PREFIX}_{int(time.time() * 1000)}"
+        self._buf = b""
+        self._seq = 0
+        self._created = False
+        self._msg_index: Optional[int] = None
+        self._msg_id = ""
+        self._text: List[str] = []
+        self._text_closed = True
+        self._tools: Dict[int, Dict[str, Any]] = {}
+        self._next_index = 0
+        self._usage: Dict[str, Any] = {}
+        self._finish_reason = ""
+        self._completed = False
+
+    # -- plumbing ---------------------------------------------------------
+    def _event(self, name: str, data: Dict[str, Any]) -> bytes:
+        payload = {"type": name, "sequence_number": self._seq}
+        payload.update(data)
+        self._seq += 1
+        return (f"event: {name}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n").encode("utf-8")
+
+    def _created_events(self) -> bytes:
+        if self._created:
+            return b""
+        self._created = True
+        skeleton = _responses_envelope(self.model, [], _responses_usage({}), response_id=self.response_id, status="in_progress")
+        skeleton["usage"] = None
+        return (
+            self._event("response.created", {"response": skeleton})
+            + self._event("response.in_progress", {"response": skeleton})
+        )
+
+    def _output_items(self) -> List[Dict[str, Any]]:
+        items: List[Dict[str, Any]] = []
+        for index in range(self._next_index):
+            if index == self._msg_index:
+                items.append(_responses_message_item("".join(self._text), self._msg_id))
+            elif index in self._tools:
+                items.append(_responses_function_item(self._tools[index]))
+        return items
+
+    def _open_message(self) -> bytes:
+        self._msg_index = self._next_index
+        self._next_index += 1
+        self._msg_id = f"msg_tokensafe_{self._msg_index}"
+        self._text_closed = False
+        item = _responses_message_item("", self._msg_id)
+        item["status"] = "in_progress"
+        item["content"] = []
+        return (
+            self._event("response.output_item.added", {"output_index": self._msg_index, "item": item})
+            + self._event("response.content_part.added", {
+                "item_id": self._msg_id, "output_index": self._msg_index, "content_index": 0,
+                "part": {"type": "output_text", "text": "", "annotations": []},
+            })
+        )
+
+    def _close_message(self) -> bytes:
+        if self._text_closed or self._msg_index is None:
+            return b""
+        self._text_closed = True
+        text = "".join(self._text)
+        return (
+            self._event("response.output_text.done", {
+                "item_id": self._msg_id, "output_index": self._msg_index,
+                "content_index": 0, "text": text,
+            })
+            + self._event("response.content_part.done", {
+                "item_id": self._msg_id, "output_index": self._msg_index, "content_index": 0,
+                "part": {"type": "output_text", "text": text, "annotations": []},
+            })
+            + self._event("response.output_item.done", {
+                "output_index": self._msg_index,
+                "item": _responses_message_item(text, self._msg_id),
+            })
+        )
+
+    def _tool_delta(self, tool_call: Dict[str, Any]) -> bytes:
+        try:
+            tool_index = int(tool_call.get("index") or 0)
+        except (TypeError, ValueError):
+            tool_index = 0
+        entry = self._tools.get(tool_index)
+        delta = tool_call.get("function") or {}
+        if entry is None:
+            out = self._close_message()
+            call_id = str(tool_call.get("id") or f"call_tokensafe_{tool_index}")
+            entry = {
+                "id": call_id,
+                "type": "function",
+                "function": {"name": str(delta.get("name") or "unknown"), "arguments": ""},
+            }
+            self._tools[tool_index] = entry
+            output_index = self._next_index
+            self._next_index += 1
+            entry["_output_index"] = output_index
+            item = _responses_function_item(entry)
+            item["status"] = "in_progress"
+            item["arguments"] = ""
+            out += self._event("response.output_item.added", {"output_index": output_index, "item": item})
+        else:
+            out = b""
+            if delta.get("name"):
+                entry["function"]["name"] = str(delta["name"])
+        if isinstance(delta.get("arguments"), str) and delta["arguments"]:
+            entry["function"]["arguments"] = str(entry["function"]["arguments"]) + delta["arguments"]
+            out += self._event("response.function_call_arguments.delta", {
+                "item_id": f"fc_{entry['id']}",
+                "output_index": entry.get("_output_index", 0),
+                "delta": delta["arguments"],
+            })
+        return out
+
+    def _chunk(self, chunk: Dict[str, Any]) -> bytes:
+        out = self._created_events()
+        if isinstance(chunk.get("usage"), dict) and chunk["usage"]:
+            self._usage = chunk["usage"]
+        for choice in chunk.get("choices") or []:
+            if not isinstance(choice, dict):
+                continue
+            delta = choice.get("delta") or {}
+            text_delta = delta.get("content")
+            if isinstance(text_delta, str) and text_delta:
+                if self._text_closed:
+                    out += self._open_message()
+                self._text.append(text_delta)
+                out += self._event("response.output_text.delta", {
+                    "item_id": self._msg_id, "output_index": self._msg_index,
+                    "content_index": 0, "delta": text_delta,
+                })
+            for tool_call in delta.get("tool_calls") or []:
+                if isinstance(tool_call, dict):
+                    out += self._tool_delta(tool_call)
+            if choice.get("finish_reason"):
+                self._finish_reason = str(choice["finish_reason"])
+        return out
+
+    def feed(self, data: bytes) -> bytes:
+        self._buf += data
+        out = b""
+        while b"\n\n" in self._buf:
+            frame, self._buf = self._buf.split(b"\n\n", 1)
+            for line in frame.split(b"\n"):
+                line = line.strip()
+                if not line.startswith(b"data:"):
+                    continue
+                raw = line[5:].strip()
+                if raw == b"[DONE]":
+                    continue
+                try:
+                    chunk = json.loads(raw.decode("utf-8"))
+                except Exception:
+                    continue
+                if isinstance(chunk, dict):
+                    out += self._chunk(chunk)
+        return out
+
+    def flush(self) -> bytes:
+        if self._completed:
+            return b""
+        self._completed = True
+        out = self._created_events() + self._close_message()
+        for tool_index in sorted(self._tools):
+            entry = self._tools[tool_index]
+            output_index = entry.get("_output_index", 0)
+            out += self._event("response.function_call_arguments.done", {
+                "item_id": f"fc_{entry['id']}", "output_index": output_index,
+                "arguments": entry["function"]["arguments"],
+            })
+            out += self._event("response.output_item.done", {
+                "output_index": output_index, "item": _responses_function_item(entry),
+            })
+        status = "incomplete" if self._finish_reason == "length" else "completed"
+        response = _responses_envelope(
+            self.model, self._output_items(), _responses_usage(self._usage),
+            response_id=self.response_id, status=status,
+            incomplete_reason="max_output_tokens" if status == "incomplete" else "",
+        )
+        return out + self._event("response.completed", {"response": response})
+
+
+class _ChainedSSETranslator:
+    """Runs one SSE translator's output through a second one."""
+
+    def __init__(self, first: Any, second: Any):
+        self.first = first
+        self.second = second
+
+    def feed(self, data: bytes) -> bytes:
+        intermediate = self.first.feed(data)
+        return self.second.feed(intermediate) if intermediate else b""
+
+    def flush(self) -> bytes:
+        tail = self.first.flush()
+        out = self.second.feed(tail) if tail else b""
+        return out + self.second.flush()
+
+
+def _translate_error_body_to_responses(err_bytes: bytes) -> bytes:
+    """Wraps an upstream error body into the Responses error envelope.
+
+    Codex reads `error.message`; a flat OpenAI string or an Anthropic
+    `{"type": "error", "error": {"type": …}}` body both surface as an
+    unexplained failure there.
+    """
+    message = ""
+    try:
+        data = json.loads(err_bytes.decode("utf-8", "replace"))
+        if isinstance(data, dict):
+            err = data.get("error")
+            if isinstance(err, dict):
+                message = str(err.get("message") or "")
+            elif isinstance(err, str):
+                message = err
+            if not message and data.get("message"):
+                message = str(data.get("message"))
+    except Exception:
+        message = err_bytes.decode("utf-8", "replace").strip()[:400]
+    return json.dumps({"error": {
+        "message": message or "upstream error",
+        "type": "server_error",
+        "code": None,
+    }}, ensure_ascii=False).encode("utf-8")
+
+
+def _endpoint_for(url: str, dialect: str) -> str:
+    """Appends the API path that a base URL is missing.
+
+    Routes and provider base URLs are written as bases
+    (`https://api.deepseek.com/v1`, `https://api.runcomputer.id`), while the
+    request goes to one endpoint. A URL that already names an endpoint
+    (`…/chat/completions`, `…/v1/messages`) is returned untouched, and so is a
+    URL with a path this helper does not recognise (a gateway prefix).
+    """
+    trimmed = str(url or "").rstrip("/")
+    if not trimmed:
+        return trimmed
+    lowered = trimmed.lower()
+    after_host = trimmed.split("://", 1)[-1]
+    path = "/" + after_host.split("/", 1)[1] if "/" in after_host else ""
+    path = path.rstrip("/")
+    if dialect == "anthropic":
+        if lowered.endswith("/v1/messages"):
+            return trimmed
+        if not path or path.endswith("/anthropic"):
+            return f"{trimmed}/v1/messages"
+        return trimmed
+    if lowered.endswith(("/chat/completions", "/completions", "/messages", "/responses")):
+        return trimmed
+    # Gemini's OpenAI-compatible surface hangs off /v1beta/openai, not /v1.
+    if "googleapis.com" in lowered or "generativelanguage" in lowered:
+        return trimmed
+    if not path or re.fullmatch(r"/v\d+[a-z0-9]*", path):
+        return f"{trimmed}/chat/completions"
+    return trimmed
+
+
 class TokenSafeProxyHandler(BaseHTTPRequestHandler):
     """Handles HTTP requests and proxies /v1/chat/completions with token optimization."""
-
     def log_message(self, format, *args):
         # Mute noisy default server logs
         pass
@@ -1260,6 +1747,14 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                 return
             self._touch_proxy_heartbeat()
             self.handle_chat_completions()
+        elif self.path.startswith("/v1/responses"):
+            # Codex (`wire_api = "responses"`) talks only this dialect: fold the
+            # request into the chat form the pipeline uses, then rebuild the
+            # answer as Responses items and events.
+            if not self._ingest_responses_body():
+                return
+            self._touch_proxy_heartbeat()
+            self.handle_chat_completions()
         else:
             self.send_response(404)
             self.end_headers()
@@ -1288,6 +1783,36 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
         self._client_shape = "anthropic"
         # Hand the translated body to handle_chat_completions directly: the
         # original Content-Length header no longer matches the new bytes.
+        self._ingested_body = json.dumps(openai_payload, ensure_ascii=False).encode("utf-8")
+        return True
+
+    def _ingest_responses_body(self) -> bool:
+        """Translates a /v1/responses request into the internal chat shape.
+
+        Returns False after sending an error response when the payload is
+        invalid. Empty `input` with no messages is refused the way the upstream
+        would refuse it, instead of forwarding a request that cannot answer.
+        """
+        try:
+            body = self._read_request_body()
+            payload = json.loads(body.decode("utf-8"))
+            if not isinstance(payload, dict):
+                raise ValueError("JSON body must be a Responses object")
+            if payload.get("input") is None and payload.get("messages") is None:
+                raise ValueError("`input` is required")
+        except Exception as e:
+            self._send_json_error(400, f"Invalid /v1/responses payload: {e}")
+            return False
+        try:
+            openai_payload = _translate_responses_payload_to_openai(payload)
+        except Exception as e:
+            try:
+                sys.stderr.write(_debug_payload_line("responses translate fail", payload, preview_chars=800))
+            except Exception:
+                pass
+            self._send_json_error(400, f"Failed to translate Responses payload: {e}")
+            return False
+        self._client_shape = "responses"
         self._ingested_body = json.dumps(openai_payload, ensure_ascii=False).encode("utf-8")
         return True
 
@@ -1335,11 +1860,18 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
         # Anthropic-dialect clients (ZCode /v1/messages) expect the Anthropic
         # error envelope; OpenAI-shape clients keep the flat {"error": ...} form.
         client_shape = getattr(self, "_client_shape", "") or (
-            "anthropic" if self.path.rstrip("/").endswith("/v1/messages") else ""
+            "anthropic" if self.path.rstrip("/").endswith("/v1/messages")
+            else "responses" if "/v1/responses" in self.path
+            else ""
         )
         if client_shape == "anthropic":
             err_type = "api_error" if status_code >= 500 else "invalid_request_error"
             err_body: Dict[str, Any] = {"type": "error", "error": {"type": err_type, "message": message}}
+        elif client_shape == "responses":
+            # Codex reads `error.message`; a flat {"error": "..."} string breaks
+            # its parser and surfaces as "unexpected error" with no cause.
+            err_type = "server_error" if status_code >= 500 else "invalid_request_error"
+            err_body = {"error": {"message": message, "type": err_type, "code": None}}
         else:
             err_body = {"error": message}
         err_bytes = json.dumps(err_body).encode("utf-8")
@@ -1413,11 +1945,11 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
         upstream_url, resolved_key = self._resolve_upstream(conf_keys, custom_url)
         provider = self._detect_provider(upstream_url)
         client_anthropic = getattr(self, "_client_shape", "") == "anthropic"
-        if client_anthropic and provider == "anthropic" and not upstream_url.rstrip("/").endswith("/v1/messages"):
-            after_host = upstream_url.split("://", 1)[-1]
-            path = "/" + after_host.split("/", 1)[1] if "/" in after_host else ""
-            if not path or path.rstrip("/").endswith("/anthropic"):
-                upstream_url = f"{upstream_url.rstrip('/')}/v1/messages"
+        client_responses = getattr(self, "_client_shape", "") == "responses"
+        # Routes and provider bases name a base URL; the request needs one
+        # endpoint. Anthropic-dialect upstreams take /v1/messages, everything
+        # else /chat/completions — the proxy translates the client's dialect.
+        upstream_url = _endpoint_for(upstream_url, "anthropic" if provider == "anthropic" else "openai")
         upstream_model = os.environ.get("TOKENSAFE_UPSTREAM_MODEL", "").strip()
         if upstream_model:
             payload["model"] = upstream_model
@@ -1729,6 +2261,11 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                         sse_t = _AnthropicSSETranslator(str(payload.get("model") or ""))
                     elif provider != "anthropic" and client_anthropic:
                         sse_t = _OpenAISSEToAnthropicTranslator(str(payload.get("model") or ""))
+                    if client_responses:
+                        # Responses events are only derivable from chat chunks, so an
+                        # Anthropic upstream chains: Anthropic SSE -> chat chunks -> events.
+                        responses_t = _OpenAISSEToResponsesTranslator(str(payload.get("model") or ""))
+                        sse_t = _ChainedSSETranslator(sse_t, responses_t) if sse_t else responses_t
                     reader = getattr(resp, "read1", None) or resp.read
                     # Best-effort usage capture from the stream tail: Anthropic
                     # reports final usage in the trailing message_delta events.
@@ -1826,6 +2363,19 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                             ).encode("utf-8")
                         except Exception:
                             pass
+                    if client_responses:
+                        # The pipeline answered in chat shape (Anthropic upstreams
+                        # were converted just above); rebuild it as a Responses object.
+                        try:
+                            raw_json = json.loads(resp_data.decode("utf-8"))
+                            resp_data = json.dumps(
+                                _translate_openai_completion_to_responses(
+                                    raw_json, str(payload.get("model") or ""),
+                                ),
+                                ensure_ascii=False,
+                            ).encode("utf-8")
+                        except Exception:
+                            pass
                     self.send_header("Content-Length", str(len(resp_data)))
                     self.end_headers()
                     self.wfile.write(resp_data)
@@ -1905,6 +2455,8 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                 err_body = _translate_anthropic_error_body(err_body)
             elif client_anthropic and provider != "anthropic":
                 err_body = _translate_openai_error_body_to_anthropic(err_body)
+            if client_responses:
+                err_body = _translate_error_body_to_responses(err_body)
             self.send_response(e.code)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(err_body)))
