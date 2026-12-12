@@ -53,11 +53,16 @@ class TestSystemContextInjection(unittest.TestCase):
         proxy_mod.prepend_system_context(payload, messages, self._build())
         self.assertEqual(payload["system"], "[TokenSafe Architecture test] already")
 
-    def test_without_a_system_prompt_nothing_is_invented(self):
+    def test_a_request_without_a_system_prompt_gets_one(self):
+        # Deliberate: the proxy creates the system prompt when the host sends
+        # none, so a bare chat still learns the workspace verdict instead of
+        # silently running without it.
         messages = [{"role": "user", "content": "hi"}]
         payload = {"messages": messages}
-        self.assertFalse(proxy_mod.prepend_system_context(payload, messages, self._build()))
-        self.assertNotIn("system", payload)
+        self.assertTrue(proxy_mod.prepend_system_context(payload, messages, self._build()))
+        self.assertEqual(messages[0]["role"], "system")
+        self.assertIn("[TokenSafe Architecture test]", messages[0]["content"])
+        self.assertEqual(messages[1]["content"], "hi")
 
 
 class TestUserPromptUnwrap(unittest.TestCase):

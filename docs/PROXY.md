@@ -143,6 +143,39 @@ A wired proxy with no route for a request answers **502** with the model name an
 the exact command to add, instead of forwarding another provider's traffic to the
 default upstream. `TOKENSAFE_ALLOW_UNROUTED=1` restores the old fallback.
 
+## Team Cache: what the proxy shares
+
+A proxied session never called the Team Cache — the only team egress from the
+proxy was anonymous telemetry. It now shares exactly one artifact, and only
+for a git repository:
+
+| Artifact | Shared | Why |
+|---|---|---|
+| Architecture banner (`ARCH_INDEX`) | yes | pure function of committed content; holds no prompt, tool result or file body |
+| Prompts, folded tool results, briefs, skeletons | no | prompt- and result-bearing text stays local |
+
+The key is repo identity + current commit (`repo:<hash>|ARCH_BANNER_V1|<sha>`),
+so a teammate on the same commit gets the same banner and a different commit
+is a different key. A cold graph asks the team first instead of crawling on the
+request thread; a warm one answers locally and seeds the entry for the rest of
+the team. Lookups are bounded at 0.45 s, writes go through the durable outbox,
+and every failure degrades to the local banner.
+
+Three gates decide whether it happens at all, and `/api/status` names the one
+that closed:
+
+```bash
+curl -s localhost:8765/api/status | python3 -m json.tool
+```
+
+- `TOKENSAFE_PROXY_TEAM_CACHE=0` — proxy-only kill switch (MCP keeps working);
+- consent: `tokensafe consent revoke team-cache` or `TOKENSAFE_TEAM_CLOUD=off`;
+- a Team license — `tokensafe team-cloud status` shows the effective state.
+
+The repo-level allow-list in `.tokensafe/team.json` applies unchanged: a repo
+that does not share `ARCH_INDEX` publishes nothing, while a team hit still
+saves the cold crawl.
+
 ## Diagnosing "the proxy is up but nothing reaches it"
 
 `tokensafe proxy status` prints the age of the last proxied request. A live

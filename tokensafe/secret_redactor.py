@@ -258,28 +258,74 @@ class SecretRedactor:
         return redacted, total_redacted, detected_types
 
     @classmethod
+    def _redact_value(cls, value: Any, depth: int = 0) -> int:
+        """Redacts every string inside a message, block list or tool call.
+
+        `redact_messages` used to walk only `content` strings and text blocks,
+        so a secret in `tool_calls[].function.arguments` (a shell command, an
+        env assignment) reached the provider in clear. Binary carriers and
+        very large base64 blobs are skipped: they are not secret carriers and
+        a regex over megabytes per request is not free."""
+        if depth > 12:
+            return 0
+        if isinstance(value, str):
+            if len(value) > 100_000:
+                return 0
+            _, count, _ = cls.redact_text(value)
+            return count
+        if isinstance(value, list):
+            total = 0
+            for index, item in enumerate(value):
+                if isinstance(item, str):
+                    # A list of plain strings (content given as parts) has to be
+                    # written back in place; counting a redaction that is then
+                    # discarded would report a scrub that never happened.
+                    if len(item) > 100_000:
+                        continue
+                    cleaned, count, _ = cls.redact_text(item)
+                    if count > 0:
+                        value[index] = cleaned
+                        total += count
+                else:
+                    total += cls._redact_value(item, depth + 1)
+            return total
+        if isinstance(value, dict):
+            total = 0
+            for key, item in value.items():
+                if key in ("data", "b64_json", "url", "image_url"):
+                    continue
+                if isinstance(item, str):
+                    if len(item) > 100_000:
+                        continue
+                    cleaned, count, _ = cls.redact_text(item)
+                    if count > 0:
+                        value[key] = cleaned
+                        total += count
+                else:
+                    total += cls._redact_value(item, depth + 1)
+            return total
+        return 0
+
+    @classmethod
+    def redact_payload(cls, payload: Dict[str, Any]) -> int:
+        """Redacts messages, the Anthropic `system` field and tool schemas.
+
+        Returns the number of redactions; mutates `payload` in place."""
+        if not isinstance(payload, dict):
+            return 0
+        total = 0
+        for key in ("messages", "system", "tools"):
+            if key in payload:
+                total += cls._redact_value(payload[key])
+        return total
+
+    @classmethod
     def redact_messages(cls, messages: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], int]:
-        """
-        Recursively scans and redacts chat message payloads in-place.
-        Returns (messages, total_redactions).
-        """
+        """Recursively scans and redacts chat message payloads in-place.
+        Returns (messages, total_redactions)."""
         total = 0
         for msg in messages:
-            content = msg.get("content")
-            if isinstance(content, str):
-                cleaned, count, _ = cls.redact_text(content)
-                if count > 0:
-                    msg["content"] = cleaned
-                    total += count
-            elif isinstance(content, list):
-                # Multimodal or complex content blocks
-                for block in content:
-                    if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str):
-                        cleaned, count, _ = cls.redact_text(block["text"])
-                        if count > 0:
-                            block["text"] = cleaned
-                            total += count
-
+            total += cls._redact_value(msg)
         return messages, total
 
     @classmethod
