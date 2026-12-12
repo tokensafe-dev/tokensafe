@@ -1797,6 +1797,98 @@ def _workspace_banner(ws_root: str) -> str:
     return banner
 
 
+_GUARD_CACHE: Dict[str, Tuple[float, str]] = {}
+_GUARD_CACHE_TTL_S = 60.0
+_GUARD_MAX_TOKENS = 220
+
+
+def _proxy_team_memory_allowed() -> bool:
+    """Whether the proxy may add team-shared dead-ends to the guard.
+
+    Dead-ends this machine recorded are its own data and are always
+    injected. The team half additionally needs the proxy's own switch; the
+    licence tier and the owner's policy for `TEAM_MISTAKE` are enforced
+    inside `TeamCache`, so this only decides whether asking is worth a
+    network call. Never raises: a proxy request must not depend on the
+    licence, the policy file or the cloud answering."""
+    if os.environ.get("TOKENSAFE_PROXY_TEAM_MEMORY", "1").strip().lower() in ("0", "false", "no", "off"):
+        return False
+    if os.environ.get("TOKENSAFE_TESTS") == "1" and os.environ.get("TOKENSAFE_PROXY_TEAM_MEMORY") != "1":
+        return False
+    try:
+        from tokensafe.team_cache import TeamCache
+
+        return bool(TeamCache._consent_allowed("TEAM_MISTAKE")) and bool(TeamCache._is_team_tier()[0])
+    except Exception:
+        return False
+
+
+def _cap_guard(text: str, max_tokens: int = _GUARD_MAX_TOKENS) -> str:
+    """Trims the guard to its budget by dropping trailing bullets.
+
+    It lands in the system prompt of every request, so an unbounded list of
+    dead-ends would cost more than the loop it prevents."""
+    lines = [line for line in str(text or "").splitlines() if line.strip()]
+    if len(lines) < 2:
+        return ""
+    try:
+        from tokensafe.tokenizer import count_tokens
+    except Exception:
+        return "\n".join(lines)
+    kept = [lines[0]]
+    for line in lines[1:]:
+        if count_tokens("\n".join(kept + [line])) > max_tokens:
+            break
+        kept.append(line)
+    return "\n".join(kept) if len(kept) > 1 else ""
+
+
+def _workspace_guard_cached(ws_root: str) -> str:
+    """Anti-stuck guard for a workspace: dead-ends this repository already made.
+
+    The SessionStart hooks and MCP `initialize` have always injected it; a
+    proxied session did not, so one repository taught an agent two different
+    sets of lessons depending on how it reached us. Memoized for a minute
+    because the local ledger is a file read and the team half is a network
+    call on the request thread. Read-only: a proxy cannot judge whether a
+    failure is a dead-end, so it consumes mistakes and never records one."""
+    now = time.time()
+    entry = _GUARD_CACHE.get(ws_root)
+    if entry is not None and (now - entry[0]) < _GUARD_CACHE_TTL_S:
+        return entry[1]
+    text = ""
+    try:
+        from tokensafe.mistakes import MistakesLedger
+
+        text = _cap_guard(
+            MistakesLedger.get_guard_prompt(
+                project_root=ws_root, include_team=_proxy_team_memory_allowed()
+            ) or ""
+        )
+    except Exception:
+        text = ""
+    if len(_GUARD_CACHE) >= _BRIEF_CACHE_MAX:
+        _GUARD_CACHE.clear()
+    _GUARD_CACHE[ws_root] = (now, text)
+    return text
+
+
+def _system_context_blocks(existing: str, banner: str, brief: str, guard: str) -> List[str]:
+    """Which workspace blocks a request is still missing, in injection order.
+
+    Each block is skipped when its marker is already in the host's system
+    prompt: the hooks put them there for hook-capable hosts, and a second
+    copy costs tokens while teaching the agent that the text is noise."""
+    blocks: List[str] = []
+    if banner and "[TokenSafe Architecture" not in existing:
+        blocks.append(banner)
+    if brief and "[TokenSafe OUMV routing brief]" not in existing:
+        blocks.append(brief)
+    if guard and "[TokenSafe Anti-Stuck Guard" not in existing:
+        blocks.append(guard)
+    return blocks
+
+
 def _workspace_brief_cached(ws_root: str) -> str:
     """The unified OUMV routing brief for a workspace, memoized for a minute.
 
@@ -1859,14 +1951,23 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
         team: Dict[str, Any] = {
             "enabled": _proxy_team_cache_allowed(),
             "kill_switch": os.environ.get("TOKENSAFE_PROXY_TEAM_CACHE", "1"),
-            "shares": ["ARCH_INDEX: architecture banner, repo + commit scoped"],
+            "shares": [
+                "ARCH_INDEX: architecture banner, repo + commit scoped",
+                "TEAM_MISTAKE: read-only, the team half of the anti-stuck guard",
+            ],
             "banner": dict(_TEAM_BANNER_STATS),
+            "team_memory": {
+                "enabled": _proxy_team_memory_allowed(),
+                "kill_switch": os.environ.get("TOKENSAFE_PROXY_TEAM_MEMORY", "1"),
+                "injects": "local dead-ends always; the team half only when enabled",
+            },
         }
         try:
             from tokensafe.team_cache import TeamCache
 
             team["consent"] = bool(TeamCache._consent_allowed("ARCH_INDEX"))
             team["team_tier"] = bool(TeamCache._is_team_tier()[0])
+            team["team_memory"]["consent"] = bool(TeamCache._consent_allowed("TEAM_MISTAKE"))
         except Exception:
             team["consent"] = None
             team["team_tier"] = None
@@ -2508,14 +2609,16 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                         oumv_brief = _workspace_brief_cached(ws_root)
                     except Exception:
                         oumv_brief = ""
+                    # Team Memory: the same anti-stuck guard the hooks and
+                    # MCP send, so a proxied session inherits what this
+                    # repository already cost somebody.
+                    try:
+                        guard = _workspace_guard_cached(ws_root)
+                    except Exception:
+                        guard = ""
 
                     def _wanted(existing: str) -> List[str]:
-                        blocks: List[str] = []
-                        if banner and "[TokenSafe Architecture" not in existing:
-                            blocks.append(banner)
-                        if oumv_brief and "[TokenSafe OUMV routing brief]" not in existing:
-                            blocks.append(oumv_brief)
-                        return blocks
+                        return _system_context_blocks(existing, banner, oumv_brief, guard)
 
                     prepend_system_context(
                         payload, messages, _wanted, shape=getattr(self, "_client_shape", "") or ""
