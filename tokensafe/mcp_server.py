@@ -4048,6 +4048,30 @@ def _oumv_supported_path(workspace: str, abs_path: str) -> bool:
         return False
 
 
+def _quota_paused_result(tool: str, quota: Dict[str, Any], what: str) -> dict:
+    """A tool that cannot answer at all while the monthly limit is reached.
+
+    A normal (`isError: false`) result carrying only a banner reads to an agent
+    as "the tool returned no data", so a caller retried the same call instead of
+    understanding the quota state (2026-12-11 audit). This is an error with a
+    machine-readable code; tools that can still degrade (a capped search, a raw
+    diff) keep answering normally.
+    """
+    warning = str(quota.get("warning") or "").strip()
+    text = f"{warning}\n\n{what} is paused: {_tier_quota_limit_msg(quota)}".strip()
+    return {
+        "isError": True,
+        "content": [{"type": "text", "text": text}],
+        "structuredContent": {
+            "error": "quota_exceeded",
+            "tool": tool,
+            "tier": quota.get("tier"),
+            "monthly_saved": quota.get("monthly_saved"),
+            "monthly_limit": quota.get("monthly_limit"),
+        },
+    }
+
+
 def _oumv_cold_graph_response(tool: str, workspace: str, detail: str) -> dict:
     """Answer while the graph is still being built, instead of timing out.
 
@@ -5344,8 +5368,7 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
             )
         if is_quota_exceeded:
             LicenseManager.should_emit_quota_banner(tracker, session_id=_mcp_session_id(), every_n_turns=5)
-            tier_msg = _tier_quota_limit_msg(quota)
-            return {"content": [{"type": "text", "text": f"{quota.get('warning', '')}\n\nsmart_bundle is paused: {tier_msg}"}]}
+            return _quota_paused_result("smart_read_file (targets)", quota, "smart_bundle")
 
         inc_deps, _eff_dep_mode = _resolve_dep_mode(args)
         max_tokens = _safe_int(os.environ.get("TOKENSAFE_BUNDLE_MAX_TOKENS"), 6000, lo=1000, hi=50000)
@@ -6115,7 +6138,8 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
             }
         if is_quota_exceeded:
             LicenseManager.should_emit_quota_banner(tracker, session_id=_mcp_session_id(), every_n_turns=5)
-            return {"content": [{"type": "text", "text": f"{quota.get('warning', '')}\n\nAPI surface map generation is paused over the 500k Community limit. Use scoped_search or list_dir, or activate a subscription at https://tokensafe.dev/#pricing."}]}
+            return _quota_paused_result(
+                "repo_map (api)", quota, "API surface map generation")
         # Shared Team Symbol Index surface variant (separate key from the graph
         # payload): consult it *before* building the graph. Indexing first made a
         # cold cache hit pay the full crawl it was supposed to avoid.
