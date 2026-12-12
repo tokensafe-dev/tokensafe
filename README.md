@@ -673,28 +673,34 @@ tokensafe help review          one command in detail
 | Account | `login`, `license`, `activate`, `booster`, `sync`, `update` |
 </details>
 
-### Proxy mode & agent coverage (v5.5)
+### Two layers: MCP and proxy
 
-One command wires everything it safely can:
+TokenSafe ships two layers, and they cover different agents.
+
+**Layer 1 — MCP + hooks + rules.** The tools (`scoped_search`, `smart_read_file`, `apply_edits`, `repo_map`, `session_context`, `oumv`, `run_helper`), the lifecycle hooks, the global rules and the skills. This layer needs no base-URL change, so it works in every host TokenSafe detects: Antigravity, Claude Desktop, Cursor, Grok Build, Windsurf, Cline/Roo, Claude Code, Codex, Copilot, ZCode, Kimi Code.
+
+**Layer 2 — the local proxy** on `127.0.0.1:8765`. It does the work that only an HTTP hop can do: fold aged tool results in flight, fold catalogs and aged thinking, stage the ingress prompt, clamp effort, govern epoch rollover, prune cold tools, normalise the prompt cache, and route a model to its provider. It runs only for agents whose LLM traffic actually reaches it — an agent with no configurable base URL gets Layer 1 and nothing from Layer 2.
 
 ```bash
-tokensafe proxy on      # installs a keep-alive daemon (launchd/systemd), wires Claude Code, prints manual steps for the rest
-tokensafe proxy status  # health, wiring state, last traffic
-tokensafe proxy off     # rollback: unwires agents (previous base URL restored) and removes the daemon
+tokensafe proxy on      # installs a keep-alive daemon (launchd/systemd), wires every agent it safely can
+tokensafe proxy status  # health, wired agents, model routes, last traffic
+tokensafe proxy off     # rollback: removes every wiring it added (previous values restored)
 ```
 
-The daemon keeps the proxy alive on `127.0.0.1:8765`, `on` rewires agents only after a verified `/health` answer (a dead proxy never bricks an agent), and every wiring is backed up for `off`. `tokensafe install` and `tokensafe update` ask interactively whether to enable the proxy (skipped in non-TTY/scripted runs); prefer manual? Run `tokensafe proxy` in a terminal and point your agent's base URL at `http://127.0.0.1:8765` yourself:
+`on` rewires an agent only after a verified `/health` answer, so a dead proxy never bricks one; every change is backed up for `off`. `install` and `update` assert the proxy by default (`TOKENSAFE_PROXY_DISABLED=1` opts out).
 
-| Agent | Route through proxy? | How |
+| Agent | Layer 1 (MCP/hooks/rules) | Layer 2 (proxy) |
 |---|---|---|
-| Claude Code | ✅ auto (`tokensafe proxy on`) | `ANTHROPIC_BASE_URL=http://127.0.0.1:8765` — the proxy ingests native Anthropic `/v1/messages` shape |
-| Cline / Roo Code | ✅ manual | API Provider → OpenAI-compatible → Base URL `http://127.0.0.1:8765/v1` |
-| Aider | ✅ manual | `--openai-api-base http://127.0.0.1:8765/v1` |
-| Cursor (custom models) | ✅ manual | Add an OpenAI-compatible model with override base URL |
-| Cursor (built-in models) | ❌ | Routed via Cursor's own backend — hooks only |
-| Antigravity | ❌ | Hooks only (lifecycle adapters) |
-| ZCode (Z.ai Code) | ✅ auto (`tokensafe proxy on`) | Adds a TokenSafe clone of every enabled provider in `~/.zcode/v2/config.json`, so any profile you switch to still goes through `127.0.0.1:8765`; `tokensafe proxy off` restores them. Restart the app afterwards |
-| Codex CLI | ❌ | stdio MCP + AGENTS.md (no proxy transport) |
+| Claude Code | ✅ | ✅ auto — `ANTHROPIC_BASE_URL=http://127.0.0.1:8765` in `~/.claude/settings.json` |
+| ZCode | ✅ | ✅ auto — a TokenSafe clone of every enabled provider, plus a model route per custom provider |
+| Codex CLI | ✅ | ✅ auto — a labelled `[model_providers.tokensafe]` block in `~/.codex/config.toml` (`wire_api = "responses"`), `model_provider = "tokensafe"`, and a route for the configured model |
+| Cursor / Grok Build | ✅ (one shared `.cursor/mcp.json`; Grok Build is the same app) | ✅ auto while the app is closed: `openAIBaseUrl` + `useOpenAIKey` in its state store. It uses **your own** OpenAI key (paste it once in Settings → Models); Cursor's bundled models go through Cursor's backend and cannot be proxied |
+| Cline / Roo Code, Aider | ✅ | ⚠️ manual: OpenAI-compatible base URL `http://127.0.0.1:8765/v1` |
+| Windsurf, Copilot, Claude Desktop | ✅ | ❌ subscription auth, no base-URL override |
+| Antigravity | ✅ (plugin, hooks, rules) | ❌ model traffic goes through your Google account |
+| Kimi Code | ✅ (plugin, hooks, rules) | ❌ no base-URL wiring in the engine |
+
+On Windows there is no daemon backend yet: `proxy on` registers the routes and says so, and the proxy runs only while `tokensafe proxy` is open in a terminal.
 
 **Custom providers go through the proxy by model name.** A provider the host defines itself (ZCode's "custom provider", an aggregator, a self-hosted gateway) can keep its API key encrypted, so the installer cannot fingerprint it and cannot clone it. Point that provider's base URL at `http://127.0.0.1:8765` and map the model to its upstream — the request keeps your own key, TokenSafe only sees the traffic:
 
@@ -704,7 +710,9 @@ tokensafe proxy route list
 tokensafe proxy route remove --model deepseek-chat
 ```
 
-The match is on the exact model id sent by the host. A wired proxy that has no route for a request **answers 502 with the command to fix it** instead of forwarding to the default upstream (`TOKENSAFE_ALLOW_UNROUTED=1` restores the old fallback). `tokensafe proxy status` prints the wired providers, the model routes and the age of the last proxied request, and warns when the daemon is up but nothing has reached it — that state means the agent you are using is not pointed at the proxy.
+A base URL is enough: the proxy appends the endpoint (`…/v1` → `…/v1/chat/completions`, `…/anthropic` → `…/v1/messages`). The match is on the exact model id sent by the host. A wired proxy with no route for a request **answers 502 with the command to fix it** instead of forwarding to the default upstream (`TOKENSAFE_ALLOW_UNROUTED=1` restores the old fallback), and a route that names the proxy itself is refused rather than looping. `tokensafe proxy status` prints the wired agents, the model routes and the age of the last proxied request, and warns when the daemon is up but nothing has reached it.
+
+Full per-agent steps: [docs/PROXY.md](docs/PROXY.md).
 
 What runs where:
 

@@ -2389,6 +2389,9 @@ def main(argv: Optional[List[str]] = None):
             c = report.get("wiring_codex")
             if c:
                 print(f"  Codex:     {'✔ ' + c['message'] if c['ok'] else '✖ ' + c['message']}")
+            cu = report.get("wiring_cursor")
+            if cu:
+                print(f"  Cursor:    {'✔ ' + cu['message'] if cu['ok'] else '✖ ' + cu['message']}")
             if routes_added:
                 print(f"  Routes:    ✔ {routes_added} model route(s) registered for ZCode custom providers")
             elif route_notes:
@@ -2412,6 +2415,9 @@ def main(argv: Optional[List[str]] = None):
             cx = report.get("unwired_codex")
             if cx:
                 print(f"  Codex:     {'✔ ' + cx['message'] if cx['ok'] else '✖ ' + cx['message']}")
+            cuw = report.get("unwired_cursor")
+            if cuw:
+                print(f"  Cursor:    {'✔ ' + cuw['message'] if cuw['ok'] else '✖ ' + cuw['message']}")
             print(f"  Daemon:    {'✔ ' + d['message'] if d['ok'] else '✖ ' + d['message']}\n")
             return
         if sub == "status":
@@ -2422,6 +2428,7 @@ def main(argv: Optional[List[str]] = None):
             zcode = st.get("zcode_providers") or []
             print(f"  ZCode wired:       {'✔ ' + ', '.join(zcode) if zcode else '○ not wired'}")
             print(f"  Codex wired:       {'✔ model_provider = tokensafe' if st.get('codex_wired') else '○ not wired'}")
+            print(f"  Cursor wired:      {'✔ openAIBaseUrl = ' + str(st['cursor_base_url']) if st.get('cursor_wired') else '○ not wired'}")
             model_routes = st.get("model_routes") or {}
             print(f"  Model routes:      {'✔ ' + ', '.join(sorted(model_routes)) if model_routes else '○ none (custom providers need one)'}")
             traffic = st.get("traffic_age_seconds")

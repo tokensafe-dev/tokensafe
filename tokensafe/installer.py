@@ -122,6 +122,19 @@ AGENTS_REGISTRY = {
         "extension_path": os.path.join(HOME, ".cursor", "extensions", "tokensafe-1.0.0"),
         "detect_path": os.path.join(HOME, ".cursor")
     },
+    # Grok Build is Cursor under a new name: same bundle id, same
+    # `~/Library/Application Support/Cursor` state and the same `.cursor/mcp.json`
+    # (its TUI additionally reads `~/.grok/config.toml` and compat-loads this
+    # file), so the MCP wiring is shared and only detection is its own.
+    "grok": {
+        "name": "Grok Build (Cursor)",
+        "type": "cursor_env",
+        "config_path": os.path.join(HOME, ".cursor", "mcp.json"),
+        "skills_path": os.path.join(HOME, ".cursor", "skills", "tokensafe-context"),
+        "rules_path": os.path.join(HOME, ".cursor", "rules", "tokensafe.mdc"),
+        "extension_path": os.path.join(HOME, ".cursor", "extensions", "tokensafe-1.0.0"),
+        "detect_path": os.path.join(HOME, ".grok")
+    },
     "windsurf": {
         "name": "Windsurf",
         "type": "mcp_json",
@@ -436,6 +449,16 @@ class AgentInstaller:
                 os.path.exists(_app_data_dir("Cursor")),
                 os.path.exists(os.path.join(HOME, ".cursor", "projects")),
                 shutil.which("cursor") is not None,
+            ))
+        if key == "grok":
+            # Never infer Grok Build from Cursor's data folder: the two share it,
+            # and a leftover `~/Library/Application Support/Cursor` from an old
+            # Cursor install would otherwise report Grok Build as present.
+            return any((
+                os.path.exists("/Applications/Grok Build.app"),
+                os.path.exists(os.path.join(HOME, "Applications", "Grok Build.app")),
+                os.path.exists(os.path.join(HOME, ".grok")),
+                shutil.which("grok") is not None,
             ))
         if key == "windsurf":
             if sys.platform == "darwin":
@@ -2167,6 +2190,161 @@ class AgentInstaller:
             return False
         return cls._CODEX_BLOCK_START in text and 'model_provider = "tokensafe"' in text
 
+    # ------------------------------------------------------------------
+    # Cursor / Grok Build (one app under two names). The model base URL lives in
+    # the Electron state store, not in settings.json: an `applicationUser` JSON
+    # blob in `state.vscdb` under `openAIBaseUrl` + `useOpenAIKey`. The API key
+    # itself is in safeStorage and cannot be written from a shell, so the wiring
+    # flips the base URL and tells the user to paste the key once. That store is
+    # opaque by design: refuse while the app runs, keep a backup of the file,
+    # read the value back after writing, and fall back to the exact UI steps
+    # rather than leave a half-written database.
+    # ------------------------------------------------------------------
+    _CURSOR_STATE_KEY = ("src.vs.platform.reactivestorage.browser."
+                         "reactiveStorageServiceImpl.persistentStorage.applicationUser")
+
+    @staticmethod
+    def _cursor_state_db() -> str:
+        if sys.platform == "darwin":
+            return os.path.join(HOME, "Library", "Application Support", "Cursor",
+                                "User", "globalStorage", "state.vscdb")
+        if os.name == "nt":
+            appdata = os.environ.get("APPDATA") or os.path.join(HOME, "AppData", "Roaming")
+            return os.path.join(appdata, "Cursor", "User", "globalStorage", "state.vscdb")
+        return os.path.join(HOME, ".config", "Cursor", "User", "globalStorage", "state.vscdb")
+
+    @staticmethod
+    def _cursor_app_running() -> bool:
+        """True while Cursor/Grok Build holds its state store open."""
+        try:
+            proc = subprocess.run(
+                ["pgrep", "-f", r"Cursor\.app/Contents/MacOS/Cursor|Grok Build\.app/Contents/MacOS"],
+                capture_output=True, text=True, timeout=5,
+            )
+            return proc.returncode == 0
+        except Exception:
+            return False
+
+    @classmethod
+    def _read_cursor_state(cls, db_path: str) -> Optional[Dict[str, Any]]:
+        import sqlite3
+        if not db_path or not os.path.isfile(db_path):
+            return None
+        try:
+            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5)
+        except Exception:
+            return None
+        try:
+            row = conn.execute("SELECT value FROM ItemTable WHERE key = ?",
+                               (cls._CURSOR_STATE_KEY,)).fetchone()
+        except Exception:
+            return None
+        finally:
+            conn.close()
+        if not row or not row[0]:
+            return None
+        try:
+            data = json.loads(row[0])
+        except Exception:
+            return None
+        return data if isinstance(data, dict) else None
+
+    @classmethod
+    def _write_cursor_state(cls, db_path: str, state: Dict[str, Any]) -> bool:
+        import sqlite3
+        try:
+            conn = sqlite3.connect(db_path, timeout=5)
+            try:
+                conn.execute("UPDATE ItemTable SET value = ? WHERE key = ?",
+                             (json.dumps(state, ensure_ascii=False), cls._CURSOR_STATE_KEY))
+                conn.commit()
+            finally:
+                conn.close()
+            return True
+        except Exception:
+            return False
+
+    @classmethod
+    def _cursor_manual_step(cls) -> str:
+        return (f"set Settings → Models → Override OpenAI Base URL to {cls.PROXY_BASE_URL}/v1 "
+                "and paste your OpenAI key once")
+
+    @classmethod
+    def _wire_cursor_provider(cls) -> Tuple[bool, str]:
+        """Points Cursor / Grok Build at the proxy through its state store."""
+        if not cls.proxy_health():
+            return (False, "proxy is not running on 127.0.0.1:8765 — start it first")
+        db_path = cls._cursor_state_db()
+        if not os.path.isfile(db_path):
+            return (True, "Cursor is not installed (no state.vscdb) — nothing to wire")
+        want = f"{cls.PROXY_BASE_URL}/v1"
+        state = cls._read_cursor_state(db_path)
+        if state is None:
+            return (False, "Cursor model state is unreadable — " + cls._cursor_manual_step())
+        if str(state.get("openAIBaseUrl") or "").rstrip("/") == want:
+            return (True, "Cursor already points at the local proxy")
+        if cls._cursor_app_running():
+            return (False, "Cursor is running — quit it and run `tokensafe proxy on` again, or "
+                           + cls._cursor_manual_step())
+        backup = db_path + ".tokensafe-backup"
+        try:
+            if not os.path.exists(backup):
+                shutil.copy2(db_path, backup)
+        except Exception as e:
+            return (False, f"could not back up Cursor's state store: {e}")
+        cls._remember_wiring_value("cursor", "openAIBaseUrl", state.get("openAIBaseUrl"))
+        cls._remember_wiring_value("cursor", "useOpenAIKey", state.get("useOpenAIKey"))
+        state["openAIBaseUrl"] = want
+        state["useOpenAIKey"] = True
+        if not cls._write_cursor_state(db_path, state):
+            return (False, "could not write Cursor's model state — " + cls._cursor_manual_step())
+        verified = cls._read_cursor_state(db_path) or {}
+        if str(verified.get("openAIBaseUrl") or "").rstrip("/") != want:
+            return (False, "Cursor did not keep the new base URL — " + cls._cursor_manual_step())
+        return (True, f"Cursor wired: openAIBaseUrl = {want} "
+                      f"(restart Cursor; it sends your own OpenAI key, which the proxy forwards — "
+                      f"add a route for each model: tokensafe proxy route add --model <id> --upstream <base>)")
+
+    @classmethod
+    def _unwire_cursor_provider(cls) -> Tuple[bool, str]:
+        """Restores the pre-TokenSafe base URL in Cursor / Grok Build."""
+        db_path = cls._cursor_state_db()
+        if not os.path.isfile(db_path):
+            return (True, "Cursor not installed — nothing to unwire")
+        want = f"{cls.PROXY_BASE_URL}/v1"
+        state = cls._read_cursor_state(db_path)
+        if state is None:
+            return (True, "Cursor model state is unreadable — nothing to unwire")
+        if str(state.get("openAIBaseUrl") or "").rstrip("/") != want:
+            return (True, "Cursor not wired")
+        if cls._cursor_app_running():
+            return (False, "Cursor is running — quit it and run `tokensafe proxy off` again")
+        previous: Dict[str, Any] = {}
+        try:
+            with open(cls._wiring_backup_path(), "r", encoding="utf-8") as f:
+                data = json.load(f)
+            previous = ((data.get("cursor") or {}) if isinstance(data, dict) else {})
+        except Exception:
+            previous = {}
+        if previous.get("openAIBaseUrl"):
+            state["openAIBaseUrl"] = previous["openAIBaseUrl"]
+        else:
+            state.pop("openAIBaseUrl", None)
+        if previous.get("useOpenAIKey") is None:
+            state.pop("useOpenAIKey", None)
+        else:
+            state["useOpenAIKey"] = previous["useOpenAIKey"]
+        if not cls._write_cursor_state(db_path, state):
+            return (False, f"could not write Cursor's model state — restore {db_path}.tokensafe-backup")
+        return (True, "Cursor unwired: model base URL restored (restart Cursor)")
+
+    @classmethod
+    def _cursor_wired(cls) -> bool:
+        state = cls._read_cursor_state(cls._cursor_state_db())
+        if not state:
+            return False
+        return str(state.get("openAIBaseUrl") or "").rstrip("/") == f"{cls.PROXY_BASE_URL}/v1"
+
     @classmethod
     def install_proxy_daemon(cls) -> Tuple[bool, str]:
         """Keeps `tokensafe proxy` running: launchd (macOS) / systemd user unit (Linux)."""
@@ -2267,10 +2445,11 @@ WantedBy=default.target
             report["wiring_zcode"] = {"ok": z_ok, "message": z_msg}
             c_ok, c_msg = cls._wire_codex_provider()
             report["wiring_codex"] = {"ok": c_ok, "message": c_msg}
+            cu_ok, cu_msg = cls._wire_cursor_provider()
+            report["wiring_cursor"] = {"ok": cu_ok, "message": cu_msg}
         else:
             report["wiring"] = {"ok": False, "message": "proxy not reachable; agents NOT rewired"}
         report["manual_steps"] = [
-            "Cursor: Settings → Models → add OpenAI-compatible model with base URL http://127.0.0.1:8765/v1",
             "Cline/Aider: set OpenAI-compatible base URL to http://127.0.0.1:8765/v1",
         ]
         return report
@@ -2284,6 +2463,8 @@ WantedBy=default.target
         report["unwired_zcode"] = {"ok": z_ok, "message": z_msg}
         c_ok, c_msg = cls._unwire_codex_provider()
         report["unwired_codex"] = {"ok": c_ok, "message": c_msg}
+        cu_ok, cu_msg = cls._unwire_cursor_provider()
+        report["unwired_cursor"] = {"ok": cu_ok, "message": cu_msg}
         r_ok, r_msg = cls.remove_proxy_daemon()
         report["daemon"] = {"ok": r_ok, "message": r_msg}
         return report
@@ -2325,6 +2506,8 @@ WantedBy=default.target
             "claude_code_env_value": env_present,
             "zcode_providers": cls._zcode_wired_providers(),
             "codex_wired": cls._codex_wired(),
+            "cursor_wired": cls._cursor_wired(),
+            "cursor_base_url": (cls._read_cursor_state(cls._cursor_state_db()) or {}).get("openAIBaseUrl"),
             "model_routes": cls.list_model_routes(),
             "heartbeat_age_seconds": heartbeat_age,
             "traffic_age_seconds": traffic_age,
@@ -2399,6 +2582,7 @@ WantedBy=default.target
             # Codex accepts only the Responses dialect; the block is idempotent
             # and health-guarded, so a missing proxy leaves the file untouched.
             codex_ok, codex_msg = cls._wire_codex_provider()
+            cursor_ok, cursor_msg = cls._wire_cursor_provider()
             # Host-defined providers cannot be cloned (their keys are encrypted),
             # so their model ids are registered instead — otherwise that traffic
             # never reaches the proxy and nothing reports it.
@@ -2416,6 +2600,10 @@ WantedBy=default.target
                     print(f"  {GREEN}✔{RESET} Codex wired through the proxy ({DIM}wire_api = responses{RESET})")
                 elif codex_msg and os.path.isdir(os.path.join(HOME, ".codex")):
                     print(f"  {YELLOW}⚠{RESET} Codex not wired: {codex_msg}")
+                if cursor_ok and "nothing to wire" not in cursor_msg:
+                    print(f"  {GREEN}✔{RESET} {cursor_msg}")
+                elif not cursor_ok:
+                    print(f"  {YELLOW}⚠{RESET} Cursor: {cursor_msg}")
                 print(f"    {DIM}Rollback: tokensafe proxy off{RESET}")
             else:
                 print(f"  {YELLOW}⚠{RESET} TokenSafe proxy did not answer — run {BOLD}tokensafe proxy on{RESET} to retry.")
