@@ -2094,6 +2094,41 @@ def build_dir_tree(dir_path: str, max_depth: int = 2, max_entries: int = 80) -> 
     lines.append("\n*Pruned noisy directories (node_modules, dist, .git) & lockfiles to conserve tokens.*")
     return "\n".join(lines)
 
+_REPO_MARKER_NAMES = ("package.json", "pyproject.toml", "go.mod", "Cargo.toml", "pom.xml",
+                      "build.gradle", "composer.json", "Gemfile", "mix.exs", "CMakeLists.txt")
+
+
+def _multi_repo_children(path: str, limit: int = 40) -> List[str]:
+    """Child directories that are repositories themselves, when `path` is not.
+
+    `path` counts as a project when it carries a marker or a `.git` of its own;
+    a folder of repositories carries neither and is reported instead of being
+    crawled as one giant graph.
+    """
+    try:
+        entries = sorted(os.listdir(path))
+    except OSError:
+        return []
+    if any(name in entries for name in _REPO_MARKER_NAMES) or ".git" in entries:
+        return []
+    children: List[str] = []
+    for name in entries:
+        if name.startswith("."):
+            continue
+        child = os.path.join(path, name)
+        if not os.path.isdir(child):
+            continue
+        try:
+            child_entries = set(os.listdir(child))
+        except OSError:
+            continue
+        if ".git" in child_entries or any(marker in child_entries for marker in _REPO_MARKER_NAMES):
+            children.append(name)
+            if len(children) >= limit:
+                break
+    return children
+
+
 def _resolve_project_root(args: dict) -> Tuple[Optional[str], Optional[str]]:
     """
     Safely resolves the target project root without falling back to system root dirs or plugin dirs.
@@ -2119,6 +2154,19 @@ def _resolve_project_root(args: dict) -> Tuple[Optional[str], Optional[str]]:
             return None, f"Error: Refusing to scan system root or plugin directory '{target}'. Please provide a specific project directory."
         if not os.path.isdir(target_abs):
             return None, f"Error: project_path not found or not a directory: '{target}'."
+        repo_children = _multi_repo_children(target_abs)
+        if repo_children:
+            # A folder that only CONTAINS repositories has no graph of its own:
+            # indexing it crawled nine repos at once and ran past the 30 s tool
+            # timeout (2026-12-11 audit). Naming the children is one cheap
+            # answer that points at the right call.
+            return None, (
+                f"Error: '{os.path.basename(target_abs)}' is a folder of {len(repo_children)} "
+                f"repositories, not a project. Pass one of: "
+                + ", ".join(repo_children[:8])
+                + (" …" if len(repo_children) > 8 else "")
+                + f". Example: project_path='{os.path.join(target_abs, repo_children[0])}'"
+            )
         return target_abs, None
 
     # Check active workspace recorded by lifecycle hooks
@@ -6115,7 +6163,26 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                 fix="pass a directory inside your project workspace",
             )
         system_roots = {"/", "/Users", "/home", "/root", os.path.expanduser("~")}
-        depth = _safe_int(args.get("depth"), 2, lo=1, hi=4)
+        raw_depth = args.get("depth")
+        if raw_depth is not None and not isinstance(raw_depth, bool):
+            try:
+                if int(raw_depth) < 1:
+                    # depth=0/-1 used to be clamped to 1 in silence, so the answer
+                    # looked like the request was honoured.
+                    return _input_error(
+                        "repo_map",
+                        f"depth must be >= 1 (got {raw_depth})",
+                        fix="pass depth=1 for one level, depth=2 to include files",
+                        example={"view": "tree", "depth": 2},
+                    )
+            except (TypeError, ValueError):
+                return _input_error(
+                    "repo_map",
+                    f"depth must be an integer (got {raw_depth!r})",
+                    fix="pass depth=1 for one level, depth=2 to include files",
+                    example={"view": "tree", "depth": 2},
+                )
+        depth = _safe_int(raw_depth, 2, lo=1, hi=4)
         if abs_path in system_roots:
             # Do not walk entire home dir or filesystem root deeply
             depth = 1
