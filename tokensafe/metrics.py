@@ -76,7 +76,11 @@ ESTIMATED_EVENT_TYPES = frozenset({
 # (billed at a different rate from cache reads) and per-model-call rows in
 # `usage_turns`, so a report can price fresh / cached / written / output tokens
 # instead of multiplying one token ratio by a flat rate.
-SCHEMA_VERSION = 10
+# v11 adds `turn_inputs`: the composition of ONE request (tool schemas,
+# conversation history, tool results, output), which `usage_turns` cannot
+# express — it holds only the four billing buckets. Without it a 134k request
+# has no visible cause.
+SCHEMA_VERSION = 11
 
 # Lifetime rollup split columns (user_version 7). Pre-v7 rollup mass is
 # total_* minus these, i.e. legacy.
@@ -363,6 +367,98 @@ class MetricsTracker:
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_usage_turns_ts ON usage_turns(ts)")
 
     @staticmethod
+    def _ensure_turn_inputs_table(cursor) -> None:
+        """Creates the per-request composition ledger (user_version 11).
+
+        `usage_turns` answers "what did the provider bill" (fresh / cache read /
+        cache write / output) but not "what was in the request": a 134k prompt
+        with 92 % cache reads is cheap per token and still the whole weight, and
+        until now nothing recorded whether that weight was tool schemas,
+        conversation history or tool results. This table holds those parts for
+        one request, so the answer is measured rather than guessed.
+        """
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS turn_inputs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL,
+                turn_index INTEGER NOT NULL,
+                ts TEXT NOT NULL DEFAULT '',
+                total_tokens INTEGER NOT NULL DEFAULT 0,
+                schema_tokens INTEGER NOT NULL DEFAULT 0,
+                history_tokens INTEGER NOT NULL DEFAULT 0,
+                tool_result_tokens INTEGER NOT NULL DEFAULT 0,
+                output_tokens INTEGER NOT NULL DEFAULT 0,
+                source TEXT NOT NULL DEFAULT 'estimated',
+                UNIQUE(session_id, turn_index)
+            )
+        """)
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_turn_inputs_ts ON turn_inputs(ts)")
+
+    def record_turn_inputs(self, session_id: str, rows: List[Dict[str, Any]]) -> None:
+        """Stores one composition row per model call (idempotent per turn)."""
+        if not rows:
+            return
+        payload = [
+            (
+                session_id,
+                int(row.get("turn_index") or 0),
+                str(row.get("ts") or ""),
+                int(row.get("total_tokens") or 0),
+                int(row.get("schema_tokens") or 0),
+                int(row.get("history_tokens") or 0),
+                int(row.get("tool_result_tokens") or 0),
+                int(row.get("output_tokens") or 0),
+                str(row.get("source") or "estimated"),
+            )
+            for row in rows
+        ]
+        with self._get_connection() as conn:
+            conn.executemany(
+                """
+                INSERT INTO turn_inputs (
+                    session_id, turn_index, ts, total_tokens, schema_tokens,
+                    history_tokens, tool_result_tokens, output_tokens, source
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(session_id, turn_index) DO UPDATE SET
+                    ts = excluded.ts,
+                    total_tokens = excluded.total_tokens,
+                    schema_tokens = excluded.schema_tokens,
+                    history_tokens = excluded.history_tokens,
+                    tool_result_tokens = excluded.tool_result_tokens,
+                    output_tokens = excluded.output_tokens,
+                    source = excluded.source
+                """,
+                payload,
+            )
+
+    def get_last_turn_inputs(self, session_id: str) -> Optional[Dict[str, Any]]:
+        """The most recent composition row for a session, or None when absent."""
+        if not session_id:
+            return None
+        try:
+            with self._get_connection() as conn:
+                row = conn.execute(
+                    "SELECT turn_index, ts, total_tokens, schema_tokens, history_tokens, "
+                    "tool_result_tokens, output_tokens, source FROM turn_inputs "
+                    "WHERE session_id = ? ORDER BY turn_index DESC LIMIT 1;",
+                    (session_id,),
+                ).fetchone()
+        except Exception:
+            return None
+        if not row:
+            return None
+        return {
+            "turn_index": int(row["turn_index"] or 0),
+            "ts": str(row["ts"] or ""),
+            "total_tokens": int(row["total_tokens"] or 0),
+            "schema_tokens": int(row["schema_tokens"] or 0),
+            "history_tokens": int(row["history_tokens"] or 0),
+            "tool_result_tokens": int(row["tool_result_tokens"] or 0),
+            "output_tokens": int(row["output_tokens"] or 0),
+            "source": str(row["source"] or "estimated"),
+        }
+
+    @staticmethod
     def _ensure_usage_context_columns(cursor) -> None:
         """Adds the user_version 6 context/cache columns to an existing table.
 
@@ -431,6 +527,12 @@ class MetricsTracker:
                 except Exception:
                     user_ver = 0
                 if user_ver >= SCHEMA_VERSION:
+                    # Tables of the current version are ensured even on an
+                    # up-to-date database. A bump and its table can land in
+                    # different runs: the live DB reached user_version 11 with no
+                    # `turn_inputs` table, and the version gate then short-
+                    # circuited every later init. CREATE IF NOT EXISTS is cheap.
+                    self._ensure_turn_inputs_table(cursor)
                     _INITIALIZED_METRICS_DBS.add(self.db_path)
                     return
                 if user_ver >= 2:
@@ -477,6 +579,8 @@ class MetricsTracker:
                         self._ensure_usage_context_columns(cursor)
                         # user_version 10: per-call spend ledger.
                         self._ensure_spend_tables(cursor)
+                        # user_version 11: what one request was made of.
+                        self._ensure_turn_inputs_table(cursor)
                         # user_version 7: measured/estimated lifetime split.
                         # New columns start at 0, so all pre-v7 rollup mass
                         # reads as legacy unclassified (total minus split).
@@ -655,6 +759,8 @@ class MetricsTracker:
                 self._ensure_usage_context_columns(cursor)
                 # Per-model-call spend ledger (user_version 10).
                 self._ensure_spend_tables(cursor)
+                # Per-request composition (user_version 11).
+                self._ensure_turn_inputs_table(cursor)
                 cursor.execute("""
                     CREATE TABLE IF NOT EXISTS quota_daily (
                         day_key TEXT PRIMARY KEY,
@@ -1556,6 +1662,7 @@ class MetricsTracker:
         try:
             with self._get_connection() as conn:
                 conn.execute("DELETE FROM usage_turns WHERE session_id = ?", (session_id,))
+                conn.execute("DELETE FROM turn_inputs WHERE session_id = ?", (session_id,))
         except Exception:
             pass
 

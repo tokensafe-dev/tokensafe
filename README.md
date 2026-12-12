@@ -692,7 +692,8 @@ The daemon keeps the proxy alive on `127.0.0.1:8765`, `on` rewires agents only a
 | Aider | ✅ manual | `--openai-api-base http://127.0.0.1:8765/v1` |
 | Cursor (custom models) | ✅ manual | Add an OpenAI-compatible model with override base URL |
 | Cursor (built-in models) | ❌ | Routed via Cursor's own backend — hooks only |
-| Antigravity / ZCode | ❌ | Hooks only (lifecycle adapters) |
+| Antigravity | ❌ | Hooks only (lifecycle adapters) |
+| ZCode (Z.ai Code) | ✅ auto (`tokensafe proxy on`) | Adds a TokenSafe clone of every enabled provider in `~/.zcode/v2/config.json`, so any profile you switch to still goes through `127.0.0.1:8765`; `tokensafe proxy off` restores them. Restart the app afterwards |
 | Codex CLI | ❌ | stdio MCP + AGENTS.md (no proxy transport) |
 
 What runs where:

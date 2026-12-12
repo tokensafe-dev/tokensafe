@@ -5654,8 +5654,14 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                 "and breakdown.tools stays 0 because tool payload sizes are not metered here",
             )
         if budget.get("measurement") == "measured":
+            # Measured now means the request itself was split (turn_inputs):
+            # schema / history / tool results of ONE prompt. When the host sent
+            # no body, the parts stay the session's event mass and the note says
+            # so instead of claiming a composition that was never counted.
             budget["breakdown_note"] = (
-                "breakdown is instrumented event mass, not the measured prompt size"
+                "breakdown is the composition of the last request"
+                if (budget.get("request_composition") or {}).get("measured")
+                else "breakdown is instrumented event mass; the last request carried no body to split"
             )
         quality = _quality_score_for_budget(budget)
         budget["quality_score"] = quality or {
