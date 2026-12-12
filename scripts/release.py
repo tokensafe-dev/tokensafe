@@ -872,7 +872,11 @@ def run_release(target: str, otp: Optional[str] = None, no_bump: bool = False, s
 
     # Phase 1: tests + bump + tests + verify ------------------------------
     print("── Phase 1: tests, bump, tests")
-    code, out = _sh([sys.executable, "-m", "unittest", "discover", "tests"], timeout=300)
+    # The serial suite is ~4.5 min on a quiet machine and the old 300 s budget
+    # left 13 % of headroom: a loaded box (a second session, an indexer) killed
+    # the run mid-suite and the release read that as a test failure.
+    suite_timeout = 1800
+    code, out = _sh([sys.executable, "-m", "unittest", "discover", "tests"], timeout=suite_timeout)
     if code != 0:
         print(out[-1500:])
         print("❌ Test suite failed. Aborting.")
@@ -881,7 +885,7 @@ def run_release(target: str, otp: Optional[str] = None, no_bump: bool = False, s
         print(f"  ℹ version already {v} — skipping bump (resume run)")
     else:
         bump_version(next_v)
-        code, out = _sh([sys.executable, "-m", "unittest", "discover", "tests"], timeout=300)
+        code, out = _sh([sys.executable, "-m", "unittest", "discover", "tests"], timeout=suite_timeout)
         if code != 0:
             print(out[-1500:])
             print("❌ Post-bump test suite failed. Aborting.")
