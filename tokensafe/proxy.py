@@ -67,6 +67,8 @@ def _resolve_bind_host() -> str:
 DEFAULT_HOST = _resolve_bind_host()
 
 _LOOPBACK_ORIGIN_HOSTS = frozenset({"127.0.0.1", "localhost", "0.0.0.0", "::1", "[::1]"})
+# Ports this process can be serving on: a route pointing here would loop.
+_SELF_PORTS = {DEFAULT_PORT}
 
 
 def _origin_allowed(origin: str, custom_origins: str = "") -> bool:
@@ -2260,6 +2262,22 @@ def _allow_unrouted() -> bool:
     return str(os.environ.get("TOKENSAFE_ALLOW_UNROUTED", "")).strip().lower() in ("1", "true", "yes")
 
 
+def _is_self_url(url: str) -> bool:
+    """True when this upstream is the proxy itself.
+
+    A route written by hand (or by an older version) can name the proxy's own
+    address; forwarding to it recurses until the sockets run out, so such a
+    route is treated as absent and the misroute guard answers instead.
+    """
+    try:
+        parsed = urllib.parse.urlsplit(str(url or "").strip())
+        host = (parsed.hostname or "").lower()
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    except ValueError:
+        return False
+    return host in _LOOPBACK_ORIGIN_HOSTS and port in _SELF_PORTS
+
+
 def _apply_route_override(incoming_key: str, custom_url: str, model: str = "") -> str:
     """Returns the upstream URL for this request, in order: installer-registered
     key route, explicit model route, TOKENSAFE_UPSTREAM_URL env, then the default
@@ -2267,9 +2285,11 @@ def _apply_route_override(incoming_key: str, custom_url: str, model: str = "") -
     if incoming_key:
         route = _load_proxy_routes().get(_key_fingerprint(incoming_key))
         if isinstance(route, dict) and route.get("upstream_url"):
-            return str(route["upstream_url"])
+            upstream = str(route["upstream_url"])
+            if not _is_self_url(upstream):
+                return upstream
     by_model = model_route(model)
-    if by_model:
+    if by_model and not _is_self_url(by_model):
         return by_model
     return custom_url
 
@@ -2287,6 +2307,7 @@ def run_proxy(port: int = DEFAULT_PORT, host: str = DEFAULT_HOST):
         hubs_summary = f"initialized ({e})"
 
     server_address = (host, port)
+    _SELF_PORTS.add(port)
     class _TokenSafeThreadingServer(ThreadingHTTPServer):
         daemon_threads = True
         allow_reuse_address = True
