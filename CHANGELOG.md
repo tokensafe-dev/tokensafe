@@ -2,6 +2,30 @@
 
 ## Unreleased
 
+### Added — where a heavy request's tokens actually go
+
+- `turn_inputs` (schema v11) records the composition of one request: tool
+  schemas, conversation history and tool results, counted from the request body
+  rather than summed from events. `usage_turns` could only say how much was
+  billed, never why. The measured answer on a live 515,838-token request: 93 %
+  conversation history, 6 % tool schemas, 1 % tool results.
+- `session_context(action='budget')` no longer presents the session's cumulative
+  intake as the size of the current prompt (231k/200k = 116 % was two different
+  numbers in one field): `used_tokens` is the last request, `session_intake_tokens`
+  is the cumulative read, and `request_composition` carries the split.
+  `tokensafe budget` prints both.
+- The Live Burn Guard gains `heavy_input`: at 100k+ prompt tokens
+  (`TOKENSAFE_HEAVY_INPUT_TOKENS`) it names the dominant part and one action —
+  history → a fresh session, schemas → `TOKENSAFE_MCP_PROFILE=lean`, tool
+  results → `run_helper(action='expand')`. It stays silent when the host sent no
+  request body, because naming a part it never read is a guess.
+- `tokensafe proxy on` wires **every** enabled ZCode provider, not the first one:
+  one clone left a session on a second profile outside the proxy while the
+  wiring looked healthy. `proxy off` restores all of them, `proxy status` lists
+  them, and a model added to a clone by hand is dropped on the next pass (it is
+  not served by that upstream — `deepseek-flash` under a z.ai key answered
+  `400 code 1211`).
+
 ### Changed — the 5.15 string-replacement flip is provable before it lands
 
 `STRING_REPLACEMENT_POLICY` now reads `TOKENSAFE_STRING_REPLACEMENT_POLICY`

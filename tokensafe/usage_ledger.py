@@ -37,6 +37,54 @@ def _model_name(value: Any) -> str:
     return str(value or "")
 
 
+def _tokens(value: Any) -> int:
+    from tokensafe.tokenizer import count_tokens
+
+    try:
+        return int(count_tokens(json.dumps(value, ensure_ascii=False)))
+    except Exception:
+        return 0
+
+
+def _request_composition(request: Any) -> Optional[Dict[str, int]]:
+    """Splits one request's prompt into the parts a host actually sent.
+
+    Only the request knows the answer: tool schemas, the system prompt,
+    conversation history and tool results are separate fields before the
+    provider flattens them, and a 500k prompt is unreadable without that split.
+    ZCode keeps the tools inside `request.body` but the messages beside it
+    (`request.messages`), so both levels are read. Returns None when the request
+    carries neither messages nor tools, so the caller stores a total only.
+    """
+    if not isinstance(request, dict):
+        return None
+    body = request.get("body") if isinstance(request.get("body"), dict) else request
+    messages = body.get("messages")
+    if not isinstance(messages, list):
+        messages = request.get("messages")
+    tools = body.get("tools")
+    system = body.get("system")
+    if not isinstance(messages, list) and not isinstance(tools, list):
+        return None
+    schema_tokens = _tokens(tools) if isinstance(tools, list) and tools else 0
+    # The system prompt is re-sent on every turn like history: it is a fixed
+    # cost per request, not a one-off.
+    history_tokens = _tokens(system) if system else 0
+    tool_result_tokens = 0
+    for message in messages if isinstance(messages, list) else []:
+        tokens = _tokens(message)
+        role = str(message.get("role") or "") if isinstance(message, dict) else ""
+        if role == "tool" or (isinstance(message, dict) and message.get("tool_call_id")):
+            tool_result_tokens += tokens
+        else:
+            history_tokens += tokens
+    return {
+        "schema_tokens": schema_tokens,
+        "history_tokens": history_tokens,
+        "tool_result_tokens": tool_result_tokens,
+    }
+
+
 def _parse_zcode(line: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """ZCode `model-io-*.jsonl`: usage sits on the response object."""
     resp = line.get("response")
@@ -61,6 +109,7 @@ def _parse_zcode(line: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         "context": inp,
         "miss": max(0, inp - cache - write),
         "output": out,
+        "composition": _request_composition(req),
         "reasoning_chars": len(str(resp.get("reasoningText") or "")),
         "visible_chars": len(str(resp.get("text") or "")),
         "tool_calls": len(resp.get("toolCalls") or []),
@@ -248,6 +297,7 @@ def update_from_transcript(
     }
     model = str(prev.get("model") or "")
     turn_rows: List[Dict[str, Any]] = []
+    input_rows: List[Dict[str, Any]] = []
 
     for raw in body.splitlines():
         if not raw.strip():
@@ -278,6 +328,23 @@ def update_from_transcript(
             "cache_write": _int(parsed.get("cache_write")),
             "output": _int(parsed.get("output")),
         })
+        # What that request was made of. `measured` means the body carried the
+        # messages and tools; `estimated` keeps only the provider's prompt size,
+        # and the parts are 0 = unknown rather than 0 = absent.
+        composition = parsed.get("composition")
+        prompt_tokens = _int(parsed.get("input"))
+        if composition or prompt_tokens:
+            composition = composition or {}
+            input_rows.append({
+                "turn_index": totals["llm_turns"] - 1,
+                "ts": str(parsed.get("ts") or ""),
+                "total_tokens": prompt_tokens,
+                "schema_tokens": _int(composition.get("schema_tokens")),
+                "history_tokens": _int(composition.get("history_tokens")),
+                "tool_result_tokens": _int(composition.get("tool_result_tokens")),
+                "output_tokens": _int(parsed.get("output")),
+                "source": "measured" if parsed.get("composition") else "estimated",
+            })
         totals["reasoning_chars"] += parsed["reasoning_chars"]
         totals["visible_chars"] += parsed["visible_chars"]
         context = _int(parsed.get("context"))
@@ -335,6 +402,8 @@ def update_from_transcript(
         tracker.clear_usage_turns(session_id)
     if turn_rows:
         tracker.record_usage_turns(session_id, agent, turn_rows)
+    if input_rows:
+        tracker.record_turn_inputs(session_id, input_rows)
     return {
         "session_id": session_id,
         "agent": agent,

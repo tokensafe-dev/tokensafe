@@ -593,6 +593,48 @@ class ContextBudget:
                     "Half the estimated window is used. Keep reads surgical (symbol=, include_deps=false).")
             return "healthy", "Context budget healthy."
 
+        # Cumulative intake answers "how much did this session read"; it is not
+        # the size of the current prompt, and mixing the two is how 231k/200k
+        # (116 %) got reported as a full window. Kept as its own labelled figure.
+        session_intake = sum(breakdown.values())
+        request_composition: Dict[str, int] = {}
+        # Composition of the last request, when our own ledger recorded it: the
+        # parts of ONE prompt (tool schemas / conversation history / tool
+        # results), counted from the request body rather than summed from events.
+        try:
+            recorded = tracker.get_last_turn_inputs(session_id or conversation_id or "")
+        except Exception:
+            recorded = None
+        if recorded and recorded.get("source") == "measured" and int(recorded.get("total_tokens") or 0) > 0:
+            total = int(recorded["total_tokens"])
+            schema_tokens = int(recorded.get("schema_tokens") or 0)
+            tool_part = int(recorded.get("tool_result_tokens") or 0)
+            counted_history = int(recorded.get("history_tokens") or 0)
+            # The host inlines only the tail of the conversation: ZCode keeps the
+            # prefix in its own rollout and sends an offset, so the counted
+            # messages are a fraction of what the provider bills. Everything that
+            # is neither schema nor a tool result is conversation history.
+            history_part = max(counted_history, total - schema_tokens - tool_part)
+            remainder = max(0, total - schema_tokens - history_part - tool_part)
+            request_composition = {
+                "total": total,
+                "schema": schema_tokens,
+                "history": history_part,
+                "tool_results": tool_part,
+                "inlined_history": counted_history,
+                "unaccounted": remainder,
+                "measured": True,
+            }
+            breakdown = {
+                "tools": schema_tokens,
+                "history": history_part,
+                "prompts": 0,
+                "other": tool_part,
+            }
+            if measured is None:
+                measured = total
+                measured_source = "turn_inputs"
+
         estimate_used = sum(breakdown.values())
         effective_limit = cls.effective_limit(model, window_tokens)
         if measured is not None:
@@ -657,6 +699,8 @@ class ContextBudget:
             "used_source": used_source,
             "measured_from": measured_from,
             "breakdown": breakdown,
+            "session_intake_tokens": session_intake,
+            "request_composition": request_composition,
             "instrumented_events": instrumented_events,
             "threshold": threshold,
             "recommendation": recommendation,

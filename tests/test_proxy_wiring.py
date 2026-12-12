@@ -186,6 +186,53 @@ class TestInstallerZcodeWiring(unittest.TestCase):
         (route,) = routes.values()
         self.assertEqual(route["upstream_url"], "https://gateway.example.com/v1")
 
+    def test_every_enabled_provider_is_cloned_not_just_the_first(self):
+        """One clone left a session on another profile outside the proxy.
+
+        The wiring used to clone a single provider and disable it; the user then
+        switched to a third profile and every request bypassed 127.0.0.1:8765
+        while `proxy status` looked healthy.
+        """
+        data = self._load()
+        data["provider"]["builtin:start-plan"] = {
+            "name": "Start Plan",
+            "kind": "anthropic",
+            "enabled": True,
+            "options": {"apiKey": "start-plan-key", "baseURL": "https://zcode.z.ai/api/v1/zcode-plan/anthropic"},
+        }
+        with open(self.v2_config, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+
+        ok, msg = AgentInstaller._wire_zcode_provider()
+        self.assertTrue(ok, msg)
+        providers = self._load()["provider"]
+        clones = [k for k in providers if k.endswith("-tokensafe")]
+        self.assertEqual(len(clones), 2, clones)
+        for key in ("builtin:zai-coding-plan", "builtin:start-plan"):
+            self.assertFalse(providers[key]["enabled"], key)
+            self.assertTrue(providers[f"{key}-tokensafe"]["enabled"], key)
+            self.assertEqual(providers[f"{key}-tokensafe"]["options"]["baseURL"], AgentInstaller.PROXY_BASE_URL)
+        routes = json.load(open(self.routes_path))
+        self.assertEqual(len(routes), 2)
+        self.assertEqual(
+            sorted(r["label"] for r in routes.values()),
+            ["zcode:builtin:start-plan", "zcode:builtin:zai-coding-plan"],
+        )
+        self.assertEqual(sorted(AgentInstaller._zcode_wired_providers()),
+                         ["builtin:start-plan", "builtin:zai-coding-plan"])
+        # Second pass is a no-op, not a second set of clones.
+        ok2, msg2 = AgentInstaller._wire_zcode_provider()
+        self.assertTrue(ok2, msg2)
+        self.assertIn("already wired", msg2)
+        self.assertEqual(len([k for k in self._load()["provider"] if k.endswith("-tokensafe")]), 2)
+        # Rollback restores every profile it took out of service.
+        ok3, msg3 = AgentInstaller._unwire_zcode_provider()
+        self.assertTrue(ok3, msg3)
+        providers = self._load()["provider"]
+        self.assertEqual([k for k in providers if k.endswith("-tokensafe")], [])
+        self.assertTrue(providers["builtin:zai-coding-plan"]["enabled"])
+        self.assertTrue(providers["builtin:start-plan"]["enabled"])
+
 
 class TestDetectProviderSegmentRule(unittest.TestCase):
     def test_anthropic_mirror_path_matches(self):

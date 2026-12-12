@@ -1680,74 +1680,91 @@ class AgentInstaller:
         if not isinstance(providers, dict):
             return (False, "no provider entries in the ZCode v2 config")
 
-        # Fast path: a proxy clone already exists. Re-assert its flags (app updates
-        # may re-enable the original entry), but respect a deliberate provider
-        # switch (user enabled a different provider while the clone was disabled).
-        existing_clone_key = next(
-            (k for k, v in providers.items() if isinstance(v, dict) and k.endswith(cls._ZCODE_CLONE_SUFFIX)),
-            None,
-        )
-        if existing_clone_key:
-            clone = providers[existing_clone_key]
+        # Every enabled original is cloned, not just the first one: the user
+        # switches profiles, and one clone for `zai-coding-plan` left a session
+        # running on `zai-start-plan` outside the proxy entirely (2026-12-12) —
+        # the wiring looked done and no request reached 127.0.0.1:8765.
+        enabled_originals = [
+            k for k, v in providers.items()
+            if isinstance(v, dict) and v.get("enabled") is True and not k.endswith(cls._ZCODE_CLONE_SUFFIX)
+        ]
+        problems: List[str] = []
+        for clone_key in [k for k in providers if k.endswith(cls._ZCODE_CLONE_SUFFIX)]:
+            clone = providers.get(clone_key) or {}
+            origin_key = clone_key[: -len(cls._ZCODE_CLONE_SUFFIX)]
             base_ok = str((clone.get("options") or {}).get("baseURL", "")).rstrip("/") == cls.PROXY_BASE_URL
-            origin = providers.get(existing_clone_key[: -len(cls._ZCODE_CLONE_SUFFIX)])
-            other_enabled = any(
-                k
-                for k, v in providers.items()
-                if isinstance(v, dict)
-                and v.get("enabled") is True
-                and k != existing_clone_key
-                and not k.endswith(cls._ZCODE_CLONE_SUFFIX)
-            )
-            if base_ok and clone.get("enabled") is True and isinstance(origin, dict) and origin.get("enabled") is not True and not other_enabled:
-                return (True, "ZCode already wired to the local proxy (provider clone present)")
-            # Drift after an app update OR deliberate switch — drop the clone and
-            # re-derive the wiring from whatever the user has enabled now.
-            del providers[existing_clone_key]
+            # A clone with no original, or one whose baseURL drifted after an app
+            # update, is stale: drop it so the pass below re-derives it.
+            if origin_key not in providers or not base_ok:
+                del providers[clone_key]
 
-        enabled_key = next(
-            (
-                k
-                for k, v in providers.items()
-                if isinstance(v, dict) and v.get("enabled") is True and not k.endswith(cls._ZCODE_CLONE_SUFFIX)
-            ),
-            None,
-        )
-        if not enabled_key:
+        if not enabled_originals:
+            # Steady state: the clones are the only enabled entries and they
+            # point here. Re-assert the model list from the original so a model
+            # added to the clone by hand (which the upstream does not serve —
+            # `deepseek-flash` under a z.ai key answered 400 code 1211) is
+            # dropped instead of failing every request.
+            changed = False
+            clones = []
+            for key, entry in list(providers.items()):
+                if not isinstance(entry, dict) or not key.endswith(cls._ZCODE_CLONE_SUFFIX):
+                    continue
+                if entry.get("enabled") is not True:
+                    continue
+                clones.append(key)
+                origin = providers.get(key[: -len(cls._ZCODE_CLONE_SUFFIX)])
+                if isinstance(origin, dict) and origin.get("models") is not None:
+                    if entry.get("models") != origin.get("models"):
+                        entry["models"] = json.loads(json.dumps(origin["models"]))
+                        changed = True
+            if clones:
+                if changed:
+                    cls._atomic_write_json(cls.ZCODE_V2_CONFIG, data)
+                    return (True, f"ZCode already wired ({len(clones)} clone(s)); model list re-synced from the originals")
+                return (True, f"ZCode already wired to the local proxy ({len(clones)} provider clone(s))")
             return (False, "no enabled provider entry found in the ZCode v2 config")
-        src = providers[enabled_key]
-        opts = src.get("options") if isinstance(src.get("options"), dict) else {}
-        api_key = str(opts.get("apiKey") or "")
-        base_url = str(opts.get("baseURL") or "").rstrip("/")
-        if not api_key or not base_url:
-            return (False, f"enabled provider '{enabled_key}' lacks apiKey/baseURL")
-        clone_key = f"{enabled_key}{cls._ZCODE_CLONE_SUFFIX}"
-        # Anthropic-kind upstreams need the full messages endpoint on the route.
-        # Append for a bare host (https://api.anthropic.com) or an /anthropic
-        # mirror base (https://api.z.ai/api/anthropic); leave other paths alone.
-        upstream = base_url
-        if str(src.get("kind") or "").lower() == "anthropic" and not upstream.endswith("/v1/messages"):
-            after_host = upstream.split("://", 1)[-1]
-            path = "/" + after_host.split("/", 1)[1] if "/" in after_host else ""
-            if not path or path.rstrip("/").endswith("/anthropic"):
-                upstream = f"{upstream.rstrip('/')}/v1/messages"
-        route_ok = cls._register_proxy_route(f"zcode:{enabled_key}", upstream, api_key)
-        clone = json.loads(json.dumps(src))
-        clone["enabled"] = True
-        clone["name"] = f"{src.get('name') or enabled_key} — TokenSafe Proxy"
-        if not isinstance(clone.get("options"), dict):
-            clone["options"] = {}
-        clone["options"]["baseURL"] = cls.PROXY_BASE_URL
-        providers[clone_key] = clone
-        src["enabled"] = False
+
+        wired: List[str] = []
+        for enabled_key in enabled_originals:
+            src = providers[enabled_key]
+            opts = src.get("options") if isinstance(src.get("options"), dict) else {}
+            api_key = str(opts.get("apiKey") or "")
+            base_url = str(opts.get("baseURL") or "").rstrip("/")
+            if not api_key or not base_url:
+                problems.append(f"{enabled_key} lacks apiKey/baseURL")
+                continue
+            # Anthropic-kind upstreams need the full messages endpoint on the route.
+            # Append for a bare host (https://api.anthropic.com) or an /anthropic
+            # mirror base (https://api.z.ai/api/anthropic); leave other paths alone.
+            upstream = base_url
+            if str(src.get("kind") or "").lower() == "anthropic" and not upstream.endswith("/v1/messages"):
+                after_host = upstream.split("://", 1)[-1]
+                path = "/" + after_host.split("/", 1)[1] if "/" in after_host else ""
+                if not path or path.rstrip("/").endswith("/anthropic"):
+                    upstream = f"{upstream.rstrip('/')}/v1/messages"
+            if not cls._register_proxy_route(f"zcode:{enabled_key}", upstream, api_key):
+                problems.append(f"route registration failed for {enabled_key}")
+            clone = json.loads(json.dumps(src))
+            clone["enabled"] = True
+            clone["name"] = f"{src.get('name') or enabled_key} — TokenSafe Proxy"
+            if not isinstance(clone.get("options"), dict):
+                clone["options"] = {}
+            clone["options"]["baseURL"] = cls.PROXY_BASE_URL
+            providers[f"{enabled_key}{cls._ZCODE_CLONE_SUFFIX}"] = clone
+            src["enabled"] = False
+            wired.append(enabled_key)
+
+        if not wired:
+            return (False, "no provider could be wired: " + "; ".join(problems or ["unknown"]))
+
         cls._atomic_write_json(cls.ZCODE_V2_CONFIG, data)
         msg = (
-            f"ZCode wired: provider clone '{clone_key}' -> {cls.PROXY_BASE_URL} "
-            f"(original '{enabled_key}' disabled; rollback: tokensafe proxy off; "
-            f"restart the ZCode app to pick up the new provider)"
+            f"ZCode wired: {len(wired)} provider(s) cloned -> {cls.PROXY_BASE_URL} "
+            f"({', '.join(wired)}; originals disabled). Rollback: tokensafe proxy off; "
+            f"restart the ZCode app to pick up the new providers"
         )
-        if not route_ok:
-            msg += " [WARN: upstream route registration failed — proxy will use its default upstream]"
+        if problems:
+            msg += " [WARN: " + "; ".join(problems) + "]"
         return (True, msg)
 
     @classmethod
@@ -1764,22 +1781,27 @@ class AgentInstaller:
         clone_keys = [k for k, v in providers.items() if isinstance(v, dict) and k.endswith(cls._ZCODE_CLONE_SUFFIX)]
         if not clone_keys:
             return (True, "ZCode not wired (no provider clone present)")
+        # A deliberate switch to another provider must survive `proxy off`. Read
+        # once, before the loop: after the first original is re-enabled it would
+        # look like a switch and block the rest of the restore.
+        deliberate = any(
+            isinstance(v, dict) and v.get("enabled") is True and not k.endswith(cls._ZCODE_CLONE_SUFFIX)
+            for k, v in providers.items()
+        )
         for ck in clone_keys:
+            clone = providers.get(ck) or {}
             origin_key = ck[: -len(cls._ZCODE_CLONE_SUFFIX)]
+            was_wired = clone.get("enabled") is True
             del providers[ck]
             origin = providers.get(origin_key)
-            # Only re-enable the original when nothing else is enabled — if the
-            # user deliberately switched to another provider while wired, we must
-            # not end up with two enabled providers after `proxy off`.
-            other_enabled = any(
-                k
-                for k, v in providers.items()
-                if isinstance(v, dict) and v.get("enabled") is True and k != origin_key
-            )
-            if isinstance(origin, dict) and origin.get("enabled") is not True and not other_enabled:
+            # Re-enable every original this wiring had taken out of service, so a
+            # rollback restores all profiles and not just the last one. When the
+            # user enabled some other profile themselves, originals stay off so
+            # `proxy off` never leaves two enabled providers.
+            if was_wired and not deliberate and isinstance(origin, dict) and origin.get("enabled") is not True:
                 origin["enabled"] = True
         cls._atomic_write_json(cls.ZCODE_V2_CONFIG, data)
-        return (True, "ZCode unwired: clone removed (restart the app)")
+        return (True, f"ZCode unwired: {len(clone_keys)} provider clone(s) removed (restart the app)")
 
     @classmethod
     def install_proxy_daemon(cls) -> Tuple[bool, str]:
@@ -1923,9 +1945,28 @@ WantedBy=default.target
             "health": cls.proxy_health(),
             "claude_code_wired": env_present == cls.PROXY_BASE_URL,
             "claude_code_env_value": env_present,
+            "zcode_providers": cls._zcode_wired_providers(),
             "heartbeat_age_seconds": heartbeat_age,
             "daemon": sys.platform,
         }
+
+    @classmethod
+    def _zcode_wired_providers(cls) -> List[str]:
+        """Originals whose TokenSafe clone is enabled in the ZCode config."""
+        try:
+            if not os.path.isfile(cls.ZCODE_V2_CONFIG):
+                return []
+            with open(cls.ZCODE_V2_CONFIG, "r", encoding="utf-8") as f:
+                providers = (json.load(f) or {}).get("provider") or {}
+        except Exception:
+            return []
+        wired = []
+        for key, entry in providers.items():
+            if not isinstance(entry, dict) or not key.endswith(cls._ZCODE_CLONE_SUFFIX):
+                continue
+            if entry.get("enabled") is True:
+                wired.append(key[: -len(cls._ZCODE_CLONE_SUFFIX)])
+        return wired
 
     @classmethod
     def _ensure_proxy_default(cls, context: str = "install", fresh_bin: Optional[str] = None) -> None:

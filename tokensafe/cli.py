@@ -540,6 +540,21 @@ def main(argv: Optional[List[str]] = None):
         print(f"  Window Headroom: {color}{q_score['headroom_pct']:.1f}% free\033[0m ({budget['used_estimated']:,} / {budget['window_tokens']:,} tokens estimated)")
         print(f"  Static Tax:      ~{q_score['static_tax_tokens']:,} tokens on every API turn")
         print(f"  Breakdown:       tools: {budget['breakdown']['tools']:,} | history: {budget['breakdown']['history']:,} | prompts: {budget['breakdown']['prompts']:,}")
+        composition = budget.get("request_composition") or {}
+        if composition.get("measured"):
+            print(
+                f"  Last request:    {composition['total']:,} tokens = "
+                f"schema {composition['schema']:,} + history {composition['history']:,} "
+                f"+ tool results {composition['tool_results']:,}"
+            )
+            if composition.get("inlined_history"):
+                print(
+                    f"                   (history counted in the body: {composition['inlined_history']:,}; "
+                    "the rest is the prefix the host keeps)"
+                )
+        intake = int(budget.get("session_intake_tokens") or 0)
+        if intake:
+            print(f"  Session intake:  {intake:,} tokens read across this session (not the prompt size)")
         if q_score["deductions"]:
             print(f"  Deductions:      {', '.join(q_score['deductions'])}")
         print(f"  Recommendation:  {budget['recommendation']}\n")
@@ -2313,6 +2328,8 @@ def main(argv: Optional[List[str]] = None):
             st = AgentInstaller.proxy_status()
             print(f"\n  Health:    {'✔ running on 127.0.0.1:8765' if st['health'] else '✖ not running'}")
             print(f"  Claude Code wired: {'✔ ' + str(st['claude_code_env_value']) if st['claude_code_wired'] else '○ not wired'}")
+            zcode = st.get("zcode_providers") or []
+            print(f"  ZCode wired:       {'✔ ' + ', '.join(zcode) if zcode else '○ not wired'}")
             hb = st.get("heartbeat_age_seconds")
             print(f"  Last traffic: {f'{hb}s ago' if hb is not None else 'no heartbeat yet'}\n")
             return
