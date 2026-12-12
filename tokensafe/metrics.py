@@ -2177,7 +2177,7 @@ class MetricsTracker:
                     " COALESCE(SUM(CASE WHEN event_type IN ('COMMAND_FILTER','COMMAND_REPAIR') THEN 1 ELSE 0 END), 0) AS command_filters,"
                     " COALESCE(SUM(CASE WHEN measurement = 'measured' THEN 1 ELSE 0 END), 0) AS measured_events"
                     f" FROM events WHERE id > ? AND event_type NOT IN ('BUDGET_NUDGE','BUDGET_WARNING','FOOTER_MISSING',"
-                    "  'FOOTER_REMINDER','FOOTER_SERVED','NOTIFICATION_TURN','PRIOR_CONTEXT_INJECTED',"
+                    "  'FOOTER_PRINTED','FOOTER_REMINDER','FOOTER_SERVED','NOTIFICATION_TURN','PRIOR_CONTEXT_INJECTED',"
                     "  'PROTOCOL_REMINDER','TURN_END','TURN_START','TURN_SUPERSEDED')"
                     " AND NOT (event_type IN ('MCP_TOOL_USED','TOOL_CALL')"
                     "          AND details LIKE '%\"tool\": \"session_context\"%')"
@@ -2376,7 +2376,7 @@ class MetricsTracker:
                         " COALESCE(SUM(CASE WHEN measurement = 'measured' THEN 1 ELSE 0 END), 0) AS measured_events"
                         " FROM events WHERE id > ? AND measurement <> 'invalid'"
                         " AND event_type NOT IN ('BUDGET_NUDGE','BUDGET_WARNING','FOOTER_MISSING',"
-                        "  'FOOTER_REMINDER','FOOTER_SERVED','NOTIFICATION_TURN','PRIOR_CONTEXT_INJECTED',"
+                        "  'FOOTER_PRINTED','FOOTER_REMINDER','FOOTER_SERVED','NOTIFICATION_TURN','PRIOR_CONTEXT_INJECTED',"
                         "  'PROTOCOL_REMINDER','TURN_END','TURN_START','TURN_SUPERSEDED')"
                         " AND NOT (event_type IN ('MCP_TOOL_USED','TOOL_CALL')"
                         "          AND details LIKE '%\"tool\": \"session_context\"%')"
@@ -2592,18 +2592,44 @@ class MetricsTracker:
             "footer": footer,
         }
 
-    def get_footer_compliance(self) -> Dict[str, int]:
-        """Lifetime footer audit counters for stats/doctor."""
+    def get_footer_compliance(self, days: int = 0) -> Dict[str, Any]:
+        """Footer audit counters: lifetime by default, or the last `days`.
+
+        `printed` is the only real numerator: it comes from the final answer's
+        text. A turn that called the footer tool while the audit could not read
+        the final text is reported as `served_without_proof`, not as a success.
+        """
+        window = ""
+        params: Tuple[Any, ...] = ()
+        if days and int(days) > 0:
+            window = " WHERE timestamp >= ?"
+            params = ((datetime.now() - timedelta(days=int(days))).isoformat(),)
         try:
             with self._get_connection() as conn:
                 row = conn.cursor().execute(
                     "SELECT "
+                    " COALESCE(SUM(CASE WHEN event_type = 'FOOTER_PRINTED' THEN 1 ELSE 0 END), 0) AS printed,"
                     " COALESCE(SUM(CASE WHEN event_type = 'FOOTER_MISSING' THEN 1 ELSE 0 END), 0) AS missing,"
-                    " COALESCE(SUM(CASE WHEN event_type = 'FOOTER_REMINDER' THEN 1 ELSE 0 END), 0) AS reminded"
-                    " FROM events"
+                    " COALESCE(SUM(CASE WHEN event_type = 'FOOTER_REMINDER' THEN 1 ELSE 0 END), 0) AS reminded,"
+                    " COALESCE(SUM(CASE WHEN event_type = 'FOOTER_SERVED' THEN 1 ELSE 0 END), 0) AS served"
+                    " FROM events" + window,
+                    params,
                 ).fetchone()
-                return {"missing": int(row["missing"] or 0), "reminded": int(row["reminded"] or 0)}
+            printed = int(row["printed"] or 0)
+            missing = int(row["missing"] or 0)
+            served = int(row["served"] or 0)
+            audited = printed + missing
+            return {
+                "printed": printed,
+                "missing": missing,
+                "reminded": int(row["reminded"] or 0),
+                "turns": audited,
+                "printed_share": round(printed / audited, 3) if audited else 0.0,
+                "served_without_proof": max(0, served - printed),
+            }
         except Exception:
+            return {"printed": 0, "missing": 0, "reminded": 0, "turns": 0,
+                    "printed_share": 0.0, "served_without_proof": 0}
             return {"missing": 0, "reminded": 0}
 
     def get_footer_audit(self, conversation_id: str) -> Dict[str, Any]:

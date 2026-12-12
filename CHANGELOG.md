@@ -2,6 +2,59 @@
 
 ## Unreleased
 
+### Added — the harness measured in model calls
+
+- `tokensafe eval` can put a host's protocol text in front of the model: an arm
+  takes a `+rule[@NAME]` modifier (`default+rule`, `lean+rule@v2`), `--rule FILE`
+  supplies a variant named by its file stem, and `@shipped` is the installer's
+  current text. The rule is the harness's own instruction surface, so its cost
+  is an arm rather than a guess.
+- The eval report counts model calls and priced tokens per solved task
+  (`calls_per_solved`, `output_tokens_per_solved`, `cached_tokens_per_solved`,
+  `cache_hit_pct`). At a high cache hit rate the schema is billed at the cache
+  price, so a token sum for instruction text says little while one extra call
+  re-reads the whole context at that same rate. Rule arms are paired in the
+  verdict: `rule cost [arm]` against no rule, `rule variant [arm]` against the
+  unnamed rule.
+- `FOOTER_PRINTED` (once per turn, at the final Stop) separates "the footer tool
+  ran" from "the line reached the user". The Stop hook of the Claude Code family
+  now reads the final answer from the transcript, and
+  `session_context(action='metrics')` prints a 30-day printed share plus the
+  served-without-proof bucket for turns where no transcript text was available.
+- `tokensafe doctor prompt-audit [DIR] [--json]` audits always-on instruction
+  files for harness anti-patterns — verification rituals, per-step review,
+  reasoning scaffolds, fixed process, amplifiers, limits stated in advance,
+  stale tool and command names, text duplicated across files — and prices each
+  finding in model calls or a stale reference, not in bytes. Read-only: no rule
+  file is rewritten, and nothing leaves the machine.
+- The Claude Code family hook (ZCode, Claude, Kimi) gets the same measured
+  (`tokensafe/budget_warn.py`): measured figures only, one warning per
+  (turn, band). The helper passes the agent name to the transcript parser:
+  `auto` answered a 190k-token turn with a 69-token text estimate and never
+  crossed a band, so the host's hook now names the agent it runs under.
+  (turn, band).
+- The Live Burn Guard prices the schema rent and warns on the money: the
+  `tool_schema_bloat` trigger is cost per 1,000 model calls at the cache-priced
+  read (`TOKENSAFE_TOOL_SCHEMA_MIN_USD`, default $0.50), not a 15,000-token sum —
+  the same schema is ~$0.28 per 1,000 calls on a cheap model and ~$1.20 on an
+  expensive one. A model without a published price keeps a token floor
+  (15,000) as the only signal still available. It also names one tool declared
+  by two servers (`duplicate_tool_names`): that schema is paid twice and the
+  model has to guess which description applies.
+
+### Changed — the budget poll moved from the rule to the harness
+
+Rule 6, the SessionStart directive and the bundled skill no longer tell the
+model to call `session_context(action='budget')` before a large task: they say
+the harness warns at the fold threshold, and `budget` is for a figure on demand.
+`MANDATORY` is gone from the pointer rule.
+
+A shortened, reason-first rule text is staged in `docs/rule-v2-candidate.md`.
+It is not installed until `tokensafe eval` compares `default+rule@shipped` with
+`default+rule@v2` and shows it is not worse in solved tasks, model calls or cost
+per solved task — that run needs a working DeepSeek key; the one on this machine
+answers `401 Authentication Fails`.
+
 ### Added — where a heavy request's tokens actually go
 
 - `turn_inputs` (schema v11) records the composition of one request: tool

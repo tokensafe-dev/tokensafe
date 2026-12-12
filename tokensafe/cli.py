@@ -2008,6 +2008,7 @@ def main(argv: Optional[List[str]] = None):
     elif command == "eval":
         from tokensafe.eval_harness import (
             ARMS,
+            is_valid_arm,
             load_tasks,
             publish,
             render_markdown,
@@ -2018,15 +2019,19 @@ def main(argv: Optional[List[str]] = None):
         def _eval_usage() -> str:
             return (
                 "\n  tokensafe eval --tasks FILE [--repo DIR]... [--repos a,b]"
+                "\n  tokensafe eval --tasks FILE [--repo DIR]... [--repos a,b]"
                 "\n              [--arms plain,default,lean,default+skel] [--runs N] [--max-steps N]"
-                "\n              [--budget USD] [--model M] [--publish [--publish-dir DIR]] [--json] [--dry-run]"
+                "\n              [--budget USD] [--model M] [--rule FILE]... [--publish [--publish-dir DIR]]"
+                "\n              [--json] [--dry-run]"
                 "\n"
                 "\n  FILE is JSON: {\"tasks\": [{\"id\", \"prompt\", \"oracle\": [{\"name\", \"regex\"}]}]}."
                 "\n  The agent writes one fact per line to ANSWER.md; the oracle checks those lines."
                 "\n  Arms are the real tool profiles: plain (read/grep baseline), default (12 tools),"
-                "\n  lean (6), default+skel (search also delivers skeletons)."
-                "\n  The report carries turns, replayed tokens, bytes returned, schema share and"
-                "\n  verify time, then says which of the plan's budgets the run is under.\n"
+                "\n  lean (6), default+skel (search also delivers skeletons). A +rule modifier adds"
+                "\n  protocol text to the system prompt: `default+rule` the shipped text, `lean+rule@v2`"
+                "\n  the file whose stem is v2 (pass --rule v2.md); @shipped stays the installer text."
+                "\n  The report carries turns, replayed tokens, model calls and priced tokens per"
+                "\n  solved task, and says which of the plan's budgets the run is under.\n"
             )
 
         def _flag(name: str, default: str = "") -> str:
@@ -2061,11 +2066,38 @@ def main(argv: Optional[List[str]] = None):
             print(f"\n  eval: --repo is not a directory: {', '.join(missing)}\n")
             sys.exit(1)
         repo = targets[0]
+        rule_paths: List[str] = []
+        for _i, _arg in enumerate(args):
+            if _arg == '--rule' and _i + 1 < len(args):
+                rule_paths.append(args[_i + 1])
+        rules: Dict[str, str] = {}
+        for _spec in rule_paths:
+            # `--rule NAME=PATH` names a variant; a bare path is named by its stem.
+            _name = ""
+            _path = _spec
+            if "=" in _spec:
+                _candidate_name, _candidate_path = _spec.split("=", 1)
+                if _candidate_name.strip() and _candidate_path.strip():
+                    _name, _path = _candidate_name.strip(), _candidate_path.strip()
+            try:
+                with open(_path, "r", encoding="utf-8") as _handle:
+                    _text = _handle.read()
+            except OSError as _exc:
+                print(f"\n  eval: --rule is not readable: {_exc}\n")
+                sys.exit(1)
+            if not _name:
+                _name = os.path.splitext(os.path.basename(_path))[0]
+            rules.setdefault(_name, _text)
+        if rules:
+            # `+rule` without a name means the first --rule file; `@shipped`
+            # stays available so a variant can be compared with what ships.
+            rules[""] = next(iter(rules.values()))
         arms = [part.strip() for part in (_flag('--arms') or 'plain,default').split(',') if part.strip()]
         # A misspelled arm must not silently become `default` and spend the budget.
-        unknown = [part for part in dict.fromkeys(arms) if part not in ARMS]
+        unknown = [part for part in dict.fromkeys(arms) if not is_valid_arm(part)]
         if unknown or not arms:
-            print(f"\n  eval: unknown arm(s) {', '.join(unknown)}; arms are {', '.join(ARMS)}\n")
+            print(f"\n  eval: unknown arm(s) {', '.join(unknown)}; arms are "
+                  f"{', '.join(ARMS)}, plus +skel / +rule[@NAME] modifiers\n")
             sys.exit(1)
         arms = list(dict.fromkeys(arms))
         runs = max(1, int(_flag("--runs", "1") or 1))
@@ -2075,13 +2107,15 @@ def main(argv: Optional[List[str]] = None):
         if "--dry-run" in args:
             print(json.dumps({"tasks": [task["id"] for task in tasks], "arms": arms,
                               "repos": targets, "runs": runs, "max_steps": max_steps,
-                              "model": model}, indent=2))
+                              "model": model, "rules": sorted(set(rules) | {"shipped"})},
+                              indent=2))
             return
         from tokensafe.bench.driver import DeepSeekClient
 
         report = run_matrix(
             tasks, arms, repo, DeepSeekClient(model=model), runs=runs,
             max_steps=max_steps, budget_usd=budget, repos=targets,
+            rules=rules or None,
         )
         paths = write_artifacts(report)
         verdict = report["verdict"]
@@ -2606,6 +2640,25 @@ def main(argv: Optional[List[str]] = None):
     elif command in ("doctor", "audit", "tax"):
         from tokensafe.environment_auditor import EnvironmentAuditor
         from tokensafe.competitors import CompetitorAuditor
+
+        # `doctor prompt-audit` reads the always-on instruction files and reports
+        # harness anti-patterns in model calls. Read-only: no rule file is edited.
+        if "prompt-audit" in args:
+            from tokensafe import prompt_audit as _prompt_audit
+            _node = args.index("prompt-audit")
+            _workspace = ""
+            for _i, _arg in enumerate(args):
+                if _arg in ("--workspace", "-C") and _i + 1 < len(args):
+                    _workspace = args[_i + 1]
+            if (not _workspace and _node + 1 < len(args)
+                    and not args[_node + 1].startswith("-")):
+                _workspace = args[_node + 1]
+            _report = _prompt_audit.audit_paths(workspace=_workspace)
+            if "--json" in args:
+                print(json.dumps(_report, indent=2, ensure_ascii=False))
+            else:
+                print("\n" + _prompt_audit.render(_report))
+            return
 
         if "--fix" in args:
             print("\n\033[1m\033[36m🔧 TOKENSAFE ENVIRONMENT AUTO-FIX 🔧\033[0m\n")

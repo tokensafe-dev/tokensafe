@@ -543,6 +543,7 @@ def protocol_reminder(tracker: Optional[Any], session_id: str) -> str:
 
 
 _EVENT_FOOTER_MISSING = "FOOTER_MISSING"
+_EVENT_FOOTER_PRINTED = "FOOTER_PRINTED"
 _EVENT_FOOTER_REMINDER = "FOOTER_REMINDER"
 
 FOOTER_REMINDER_TEXT = (
@@ -552,6 +553,39 @@ FOOTER_REMINDER_TEXT = (
 )
 
 _FOOTER_MARK = "⚡ **TokenSafe**"
+
+
+def _assistant_text_of_record(record: Dict[str, Any]) -> str:
+    """The assistant text of one transcript record, in either host's shape.
+
+    Antigravity writes `type`/`role` plus a string `content`. Claude Code and
+    the hosts that copy it write `type: "assistant"` with
+    `message: {role, content: [blocks]}`; only `text` blocks count, because
+    thinking is never printed and "was the footer printed?" must not count it.
+    """
+    kind = str(record.get("type") or "")
+    role = str(record.get("role") or record.get("source") or "")
+    content: Any = record.get("content")
+    message = record.get("message")
+    if isinstance(message, dict):
+        role = str(message.get("role") or role)
+        content = message.get("content")
+    if isinstance(content, str):
+        if kind == "PLANNER_RESPONSE" or role in ("assistant", "MODEL"):
+            return content
+        return ""
+    if isinstance(content, list) and (role in ("assistant", "MODEL") or kind == "assistant"):
+        parts = []
+        for block in content:
+            if not isinstance(block, dict):
+                continue
+            if str(block.get("type") or "") not in ("text", ""):
+                continue
+            text = block.get("text")
+            if isinstance(text, str) and text.strip():
+                parts.append(text)
+        return "\n".join(parts)
+    return ""
 
 
 def last_assistant_text(conversation_id: str, transcript_path: str = "") -> str:
@@ -586,14 +620,9 @@ def last_assistant_text(conversation_id: str, transcript_path: str = "") -> str:
                     continue
                 if not isinstance(record, dict):
                     continue
-                kind = str(record.get("type") or "")
-                role = str(record.get("role") or record.get("source") or "")
-                content = record.get("content")
-                if not isinstance(content, str):
-                    continue
-                if kind == "PLANNER_RESPONSE" or role in ("assistant", "MODEL"):
-                    if content.strip():
-                        last = content
+                text = _assistant_text_of_record(record)
+                if text.strip():
+                    last = text
     except OSError:
         return ""
     return last
@@ -621,6 +650,20 @@ def audit_footer(tracker: Optional[Any], conversation_id: str,
             if not str(final_text).strip():
                 return None
             if _FOOTER_MARK in str(final_text):
+                # Printed is a different fact from served: the tool returning a
+                # footer proves nothing about it reaching the user, so the audit
+                # records the printed case as its own once-per-turn event.
+                printed = tr.get_last_event(conversation_id, _EVENT_FOOTER_PRINTED)
+                pdetails = printed.get("details") if isinstance(printed, dict) else {}
+                same_turn = (
+                    isinstance(pdetails, dict)
+                    and int(pdetails.get("turn_id") or 0) == int(audit["turn_id"])
+                )
+                if not same_turn:
+                    _record(tr, conversation_id, _EVENT_FOOTER_PRINTED, details={
+                        "turn_id": int(audit["turn_id"]),
+                        "token_tools": int(audit["token_tools"]),
+                    })
                 return None
         elif int(audit.get("footer_served") or 0) > 0:
             return None

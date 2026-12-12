@@ -44,6 +44,19 @@ class TestContextCoupling(unittest.TestCase):
             self.assertIn("tool list", rules)
             self.assertNotIn("not attached in this session's tool list", rules)
 
+    def test_the_budget_signal_comes_from_the_harness(self):
+        """The rule no longer asks the model to poll the budget: both hooks emit
+        a measured warning (tokensafe/budget_warn.py), and `budget` stays the
+        on-demand figure."""
+        from tokensafe.adapter_core import TOKENSAFE_DIRECTIVES
+        from tokensafe.installer import POINTER_RULE, UNIFIED_TOKENSAFE_RULE
+        self.assertNotIn("budget` before a large task", UNIFIED_TOKENSAFE_RULE)
+        self.assertIn("harness", UNIFIED_TOKENSAFE_RULE)
+        self.assertIn("on demand", UNIFIED_TOKENSAFE_RULE)
+        self.assertIn("The harness measures context and warns", TOKENSAFE_DIRECTIVES)
+        # An amplifier is not a constraint: the pointer no longer shouts.
+        self.assertNotIn("MANDATORY", POINTER_RULE)
+
     def test_measure_transcript_counts_content(self):
         from tokensafe.history_compactor import HistoryCompactor
         from tokensafe.tokenizer import count_tokens

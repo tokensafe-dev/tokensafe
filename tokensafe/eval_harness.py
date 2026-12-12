@@ -130,9 +130,79 @@ _COMPARISONS = (
 
 # `plain` is the read/grep baseline. The TokenSafe arms are the product's real
 # tool profiles (`default` = 12 schemas, `lean` = 6); `default+skel` is opt-in
-# and makes every search deliver the top hits' skeletons.
-ARMS = ('plain', 'default', 'lean', 'default+skel')
+# and makes every search deliver the top hits' skeletons. A rule modifier rides
+# on any profile: `default+rule` adds the shipped protocol text to the system
+# prompt, `lean+rule@v2` a named variant (the CLI maps `--rule FILE` to its file
+# stem). A host pays for that text on every call, so it is an arm, not a source
+# edit.
+ARMS = ('plain', 'default', 'lean', 'default+skel', 'default+rule', 'lean+rule')
+RULE_MODIFIER = "rule"
+_RULE_CACHE: Dict[str, str] = {}
 
+
+def parse_arm(arm: str) -> Tuple[str, Dict[str, Any]]:
+    """`profile[+skel][+rule[@NAME]]` -> (profile, {"skel": bool, "rule": name}).
+
+    `rule` is None when the arm carries no rule text, "" for the unnamed rule
+    and NAME for a named variant.
+    """
+    text = str(arm or "").strip()
+    base, _, suffix = text.partition("+")
+    if base not in ("plain", "default", "lean"):
+        raise ValueError(f"unknown arm {arm!r}; arms are {', '.join(ARMS)}")
+    mods: Dict[str, Any] = {"skel": False, "rule": None}
+    for part in [item for item in suffix.split("+") if item]:
+        if part == "skel":
+            if base == "plain":
+                raise ValueError(f"arm {arm!r}: the plain profile has no skeleton mode")
+            mods["skel"] = True
+        elif part == "rule" or part.startswith("rule@"):
+            if mods["rule"] is not None:
+                raise ValueError(f"arm {arm!r}: one rule modifier per arm")
+            name = part[len("rule"):].lstrip("@").strip()
+            if part.startswith("rule@") and not name:
+                raise ValueError(f"arm {arm!r}: rule@ needs a rule name")
+            mods["rule"] = name
+        else:
+            raise ValueError(
+                f"arm {arm!r}: unknown modifier {part!r}; use +skel or +rule[@NAME]")
+    return base, mods
+
+
+def is_valid_arm(arm: str) -> bool:
+    try:
+        parse_arm(arm)
+    except ValueError:
+        return False
+    return True
+
+
+def shipped_rule_text() -> str:
+    """The protocol text the installer writes into a host's global rule file."""
+    if "shipped" in _RULE_CACHE:
+        return _RULE_CACHE["shipped"]
+    try:
+        from tokensafe.installer import UNIFIED_TOKENSAFE_RULE
+        text = str(UNIFIED_TOKENSAFE_RULE or "")
+    except Exception:
+        text = ""
+    _RULE_CACHE["shipped"] = text
+    return text
+
+
+def rule_map(rules: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    """Named rule texts for `+rule[@NAME]`; `shipped` (and "") are always present.
+
+    `+rule` without a name means the first text the caller supplied — the CLI
+    passes `--rule FILE` that way — and the installer's own text when none was.
+    """
+    mapping = dict(rules or {})
+    shipped = shipped_rule_text()
+    mapping.setdefault("shipped", shipped)
+    if "" not in mapping:
+        first_user = next((value for key, value in mapping.items() if key != "shipped"), shipped)
+        mapping[""] = first_user
+    return mapping
 
 def _as_function_tools(schemas: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """MCP tool definitions in the provider's function-calling shape.
@@ -475,17 +545,20 @@ class _VerifyMeter:
 
 
 def run_task(client: Any, task: Dict[str, Any], arm: str, root: str,
-             max_steps: int, budget_usd: float) -> Dict[str, Any]:
+             max_steps: int, budget_usd: float,
+             rules: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
     return _in_scratch_data_dir(
-        lambda: _run_task_scratch(client, task, arm, root, max_steps, budget_usd)
+        lambda: _run_task_scratch(client, task, arm, root, max_steps, budget_usd, rules)
     )
 
 
 def _run_task_scratch(client: Any, task: Dict[str, Any], arm: str, root: str,
-                      max_steps: int, budget_usd: float) -> Dict[str, Any]:
+                      max_steps: int, budget_usd: float,
+                      rules: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
     workspace = tempfile.mkdtemp(prefix=f"ts_eval_{task['id']}_")
     try:
-        return _run_task_in(client, task, arm, root, max_steps, budget_usd, workspace)
+        return _run_task_in(client, task, arm, root, max_steps, budget_usd, workspace,
+                            rules=rules)
     finally:
         # One scratch directory per (task, arm, run): it must not outlive the run.
         TEST_STATE.pop(workspace, None)
@@ -493,7 +566,8 @@ def _run_task_scratch(client: Any, task: Dict[str, Any], arm: str, root: str,
 
 
 def _run_task_in(client: Any, task: Dict[str, Any], arm: str, root: str, max_steps: int,
-                 budget_usd: float, workspace: str) -> Dict[str, Any]:
+                 budget_usd: float, workspace: str,
+                 rules: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
     from tokensafe.bench.driver import run_agent
 
     timings: Dict[str, float] = {}
@@ -506,17 +580,26 @@ def _run_task_in(client: Any, task: Dict[str, Any], arm: str, root: str, max_ste
     editable = task.get("kind") == "edit"
     # A fixture task lives in its own workspace, not in the repo under test.
     project_root = workspace if (editable or task.get("fixture")) else root
-    if arm not in ARMS:
-        raise ValueError(f"unknown arm {arm!r}; arms are {', '.join(ARMS)}")
-    if arm == "plain":
+    base, mods = parse_arm(arm)
+    rule_name = mods["rule"]
+    rule_text = ""
+    if rule_name is not None:
+        mapping = rule_map(rules)
+        if rule_name not in mapping:
+            known = ", ".join(sorted(key or "(unnamed)" for key in mapping))
+            raise ValueError(
+                f"arm {arm!r}: no rule text named {rule_name or '(unnamed)'!r}; "
+                f"known rules: {known}")
+        rule_text = str(mapping[rule_name] or "")
+    if base == "plain":
         registry = _plain_tools(project_root, workspace, test_cmd)
         tools = [_TOOL_PLAIN_READ, _TOOL_PLAIN_GREP, _TOOL_WRITE]
         if editable:
             tools += [_TOOL_WRITE_FILE, _TOOL_RUN_TESTS]
     else:
-        profile = "lean" if arm == "lean" else "default"
+        profile = "lean" if base == "lean" else "default"
         profile_schemas, registry = _profile_tools(
-            project_root, workspace, profile, test_cmd, skeletons=arm.endswith("+skel"))
+            project_root, workspace, profile, test_cmd, skeletons=bool(mods["skel"]))
         tools = _as_function_tools(profile_schemas) + [_TOOL_WRITE]
         if editable:
             tools += [_TOOL_RUN_TESTS]
@@ -536,6 +619,9 @@ def _run_task_in(client: Any, task: Dict[str, Any], arm: str, root: str, max_ste
     from tokensafe.tokenizer import count_tokens
 
     schema_tokens = count_tokens(json.dumps(tools, ensure_ascii=False))
+    # The rule is host instruction text, not harness prose: append it verbatim
+    # after the task framing, exactly as a host delivers it.
+    system_prompt = f"{SYSTEM_PROMPT}\n\n{rule_text}" if rule_text else SYSTEM_PROMPT
     sink: Dict[str, str] = {"last": ""}
     spy = _ChatSpy(client, sink)
     verify_meter: Dict[str, float] = {"ran_s": 0.0, "ran": 0, "reused": 0}
@@ -544,7 +630,7 @@ def _run_task_in(client: Any, task: Dict[str, Any], arm: str, root: str, max_ste
         with _VerifyMeter(verify_meter):
             result = run_agent(
                 spy,
-                SYSTEM_PROMPT,
+                system_prompt,
                 task["prompt"],
                 tools,
                 registry,
@@ -591,6 +677,8 @@ def _run_task_in(client: Any, task: Dict[str, Any], arm: str, root: str, max_ste
         verify=verify_meter,
     )
     row["arm"] = arm
+    row["rule"] = rule_name
+    row["rule_tokens"] = count_tokens(rule_text) if rule_text else 0
     row["failed_checks"] = failed
     if result.get("error"):
         row["error"] = result["error"]
@@ -628,6 +716,13 @@ def summarize(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
         per_call = sorted(row.get("bytes_per_call", 0.0) for row in scored)
         median_per_call = per_call[len(per_call) // 2] if per_call else 0.0
         solved_count = sum(1 for row in scored if row["solved"])
+        # Billed tokens, not bytes of description: at a high cache hit rate the
+        # schema is a cache-priced rent, so the decision columns count model
+        # calls and priced tokens.
+        calls_total = sum(int((row.get("tokens") or {}).get("calls") or 0) for row in scored)
+        input_total = sum(int((row.get("tokens") or {}).get("input_tokens") or 0) for row in scored)
+        cached_total = sum(int((row.get("tokens") or {}).get("cache_hit_tokens") or 0) for row in scored)
+        output_total = sum(int((row.get("tokens") or {}).get("output_tokens") or 0) for row in scored)
         by_arm[column(arm, repo)] = {
             "arm": arm,
             "repo": repo,
@@ -659,6 +754,18 @@ def summarize(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
                 round(sum(row["steps"] for row in scored) / solved_count, 2)
                 if solved_count
                 else None
+            ),
+            "cache_hit_pct": (
+                round(100.0 * cached_total / input_total, 1) if input_total else 0.0
+            ),
+            "calls_per_solved": (
+                round(calls_total / solved_count, 2) if solved_count else None
+            ),
+            "output_tokens_per_solved": (
+                round(output_total / solved_count, 1) if solved_count else None
+            ),
+            "cached_tokens_per_solved": (
+                round(cached_total / solved_count, 1) if solved_count else None
             ),
         }
 
@@ -769,6 +876,43 @@ def gate_verdict(report: Dict[str, Any]) -> Dict[str, List[str]]:
                 (blocking if item.get("arm") in ("default", "lean") else warnings).append(line)
             elif item.get("solved", 0) < item.get("runs", 0):
                 warnings.append(f"{name} solved {item['solved']} of {item['runs']}")
+    # Rule arms, paired on the same repo and surface: what the rule costs on top
+    # of no rule, and whether a named variant beats the unnamed one. Reported in
+    # model calls and priced tokens, because at a high cache hit rate bytes of
+    # description are a cache-priced rent rather than a per-token cost.
+    grouped: Dict[Tuple[str, str, bool], Dict[str, str]] = {}
+    for column_name, item in arms.items():
+        try:
+            base_profile, mods = parse_arm(str(item.get("arm") or ""))
+        except ValueError:
+            continue
+        slot = "none" if mods["rule"] is None else (
+            "unnamed" if mods["rule"] == "" else "named")
+        key = (str(item.get("repo") or ""), base_profile, bool(mods["skel"]))
+        grouped.setdefault(key, {}).setdefault(slot, column_name)
+
+    def _compare(label: str, reference: Dict[str, Any], candidate: Dict[str, Any]) -> None:
+        if not reference.get("runs") or not candidate.get("runs"):
+            return
+        if int(candidate.get("solved") or 0) < int(reference.get("solved") or 0):
+            warnings.append(
+                f"{label}: solved {candidate.get('solved')} of {candidate.get('runs')} "
+                f"against {reference.get('solved')}")
+        for metric in ("calls_per_solved", "cost_per_solved"):
+            left, right = reference.get(metric), candidate.get(metric)
+            if left is None or right is None:
+                continue
+            if float(right) > float(left):
+                warnings.append(f"{label}: {metric} {right} against {left}")
+
+    for slots in grouped.values():
+        if slots.get("none") and slots.get("unnamed"):
+            _compare(f"rule cost [{slots['unnamed']}]",
+                     arms[slots["none"]], arms[slots["unnamed"]])
+        reference_name = slots.get("unnamed") or slots.get("none")
+        if slots.get("named") and reference_name:
+            _compare(f"rule variant [{slots['named']}]",
+                     arms[reference_name], arms[slots["named"]])
     return {"blocking": blocking, "warnings": warnings}
 
 
@@ -822,6 +966,10 @@ def render_markdown(report: Dict[str, Any]) -> str:
             ('mean_usd', 'mean USD'),
             ('cost_per_solved', 'USD per solved task'),
             ('turns_per_solved', 'turns per solved task'),
+            ('calls_per_solved', 'model calls per solved task'),
+            ('output_tokens_per_solved', 'output tokens per solved task'),
+            ('cached_tokens_per_solved', 'cached input tokens per solved task'),
+            ('cache_hit_pct', 'cache hit %'),
             ('mean_wall_s', 'mean wall s'),
             ('verify_reused', 'verify verdicts reused'),
         ]
@@ -881,7 +1029,8 @@ def _in_scratch_data_dir(run: Callable[[], Any]) -> Any:
 
 def run_matrix(tasks: List[Dict[str, Any]], arms: List[str], root: str, client: Any,
                runs: int = 1, max_steps: int = 12, budget_usd: float = 0.5,
-               repos: Optional[List[str]] = None) -> Dict[str, Any]:
+               repos: Optional[List[str]] = None,
+               rules: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
     targets = list(dict.fromkeys(os.path.abspath(item) for item in (repos or [root])))
     # One budget for the whole run, split across repos, so -N targets cannot
     # silently multiply the spend.
@@ -896,7 +1045,8 @@ def run_matrix(tasks: List[Dict[str, Any]], arms: List[str], root: str, client: 
             for task in tasks:
                 for arm in arms:
                     for _ in range(max(1, runs)):
-                        row = run_task(client, task, arm, target, max_steps, per_target_budget)
+                        row = run_task(client, task, arm, target, max_steps, per_target_budget,
+                                       rules=rules)
                         row["repo"] = label
                         out.append(row)
         return out
