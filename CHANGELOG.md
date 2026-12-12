@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### Fixed — `replacement_file` no longer deletes what it should replace
+
+A hunk that names `replacement_file` and also sends the schema-required
+`replacement: ""` was read as "delete these lines": the file was opened only
+when `replacement` was *absent*, so the content never arrived and the target
+line lost its text. Found on 2026-12-12 while editing the rule: one rule item, a
+CHANGELOG section and two appended test blocks disappeared while every call
+reported success. The normalizer now treats an empty `replacement` beside a
+file as the schema's placeholder, a non-empty one loses to the file and
+records `REPLACEMENT_FILE_WINS`, and an empty `replacement` **without** a file
+still deletes. The metric that counts string-form edits skips the placeholder
+too, so `STRING_REPLACEMENT` keeps its meaning.
+
 ### Added — the harness measured in model calls
 
 - `tokensafe eval` can put a host's protocol text in front of the model: an arm
