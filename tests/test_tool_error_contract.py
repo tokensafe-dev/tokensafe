@@ -50,7 +50,7 @@ class ToolErrorContractTest(unittest.TestCase):
 
         res2 = mcp.handle_tool_call(
             "apply_edits",
-            {"cwd": self.ws, "edits": [{"hunks": [{"target": "a", "replacement": "b"}]}]},
+            {"cwd": self.ws, "edits": [{"hunks": [{"target": "a", "replacement": ["b"]}]}]},
         )
         t2 = self._assert_input_error(res2, "apply_edits")
         self.assertIn("edits[0].path is required", t2)
@@ -70,7 +70,7 @@ class ToolErrorContractTest(unittest.TestCase):
                 "apply_edits",
                 {
                     "cwd": self.ws,
-                    "edits": [{"path": "app.py", "hunks": [{"target": "return 1", "replacement": "return 2"}]}],
+                    "edits": [{"path": "app.py", "hunks": [{"target": "return 1", "replacement": ["return 2"]}]}],
                 },
             )
         self.assertTrue(res.get("isError"), res)

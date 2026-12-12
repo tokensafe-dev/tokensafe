@@ -352,7 +352,7 @@ class CooperativeCancellationTest(_ServerCase):
                 fh.write("x = 1\n")
         ctx = call_context.CallContext("apply_edits")
         ctx.cancel("test")
-        edits = [{"path": n, "hunks": [{"target": "x = 1", "replacement": "x = 2"}]} for n in ("a.py", "b.py")]
+        edits = [{"path": n, "hunks": [{"target": "x = 1", "replacement": ["x = 2"]}]} for n in ("a.py", "b.py")]
         with call_context.bind(ctx), self.assertRaises(call_context.CallCancelled):
             execute_batch_edits(edits, cwd=root)
         for name in ("a.py", "b.py"):
@@ -611,7 +611,7 @@ class CancellableVerifyTest(_ServerCase):
         stdin, out, _ = self.serve()
         stdin.send(_call(1, "apply_edits", {
             "root": self.root,
-            "edits": [{"path": "a.py", "hunks": [{"target": "x = 1", "replacement": "x = 2"}]}],
+            "edits": [{"path": "a.py", "hunks": [{"target": "x = 1", "replacement": ["x = 2"]}]}],
             "verify": "python3 -m unittest test_slow", "verify_timeout_sec": 120,
         }))
         pids = self._pids()
@@ -624,7 +624,7 @@ class CancellableVerifyTest(_ServerCase):
         # The next write on the same root proceeds (the write lock was released).
         stdin.send(_call(2, "apply_edits", {
             "root": self.root,
-            "edits": [{"path": "a.py", "hunks": [{"target": "x = 2", "replacement": "x = 3"}]}],
+            "edits": [{"path": "a.py", "hunks": [{"target": "x = 2", "replacement": ["x = 3"]}]}],
             "verify": "off",
         }))
         self.assertTrue(out.wait_count(1, timeout=10))
@@ -642,7 +642,7 @@ class CancellableVerifyTest(_ServerCase):
         def run():
             with call_context.bind(ctx):
                 box["res"] = execute_batch_edits(
-                    [{"path": "a.py", "hunks": [{"target": "x = 1", "replacement": "x = 2"}]}],
+                    [{"path": "a.py", "hunks": [{"target": "x = 1", "replacement": ["x = 2"]}]}],
                     verify="python3 -m unittest test_slow", verify_timeout_sec=120,
                     strict_verify=True, cwd=self.root,
                 )

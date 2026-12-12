@@ -260,7 +260,7 @@ class WriteLockTest(_Base):
         from tokensafe.batch_editor import execute_batch_edits
         target = self.write("b.py", "y = 1\n")
         res = self._assert_waits_for_lock(target, lambda: execute_batch_edits(
-            [{"path": "b.py", "hunks": [{"target": "y = 1", "replacement": "y = 2"}]}], cwd=self.ws))
+            [{"path": "b.py", "hunks": [{"target": "y = 1", "replacement": ["y = 2"]}]}], cwd=self.ws))
         self.assertTrue(res["success"], res)
         with open(target, encoding="utf-8") as fh:
             self.assertEqual(fh.read(), "y = 2\n")
@@ -277,7 +277,7 @@ class WriteLockTest(_Base):
 
         with patch.object(batch_editor, "_apply_hunk_to_text", side_effect=racing):
             res = batch_editor.execute_batch_edits(
-                [{"path": "c.py", "hunks": [{"target": "z = 1", "replacement": "z = 2"}]}], cwd=self.ws)
+                [{"path": "c.py", "hunks": [{"target": "z = 1", "replacement": ["z = 2"]}]}], cwd=self.ws)
         self.assertFalse(res["success"])
         self.assertIn("changed on disk", json.dumps(res))
         with open(target, encoding="utf-8") as fh:

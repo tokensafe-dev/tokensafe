@@ -1215,7 +1215,12 @@ STRING_REPLACEMENT_WARNING = (
 
 # 5.14.1 warns; 5.15 flips this to 'reject' (the rejection path and its test
 # already exist, so the release is a one-line default change).
-STRING_REPLACEMENT_POLICY = "warn"
+# The env override exists so the whole suite can run against the FUTURE policy
+# before the flip lands (`TOKENSAFE_STRING_REPLACEMENT_POLICY=reject`) instead
+# of trusting that no test still sends the string form.
+STRING_REPLACEMENT_POLICY = (
+    os.environ.get("TOKENSAFE_STRING_REPLACEMENT_POLICY") or "warn"
+).strip().lower()
 
 
 def _normalize_hunk_text(value: Any) -> Any:

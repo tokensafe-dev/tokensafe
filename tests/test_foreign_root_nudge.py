@@ -81,7 +81,8 @@ class ForeignRootNudgeTest(unittest.TestCase):
     def _edit(self, root, path, target, replacement):
         return handle_tool_call("apply_edits", {
             "cwd": root,
-            "edits": [{"path": path, "hunks": [{"target": target, "replacement": replacement}]}],
+            # replacement as an array of lines: the string form is rejected from 5.15.
+            "edits": [{"path": path, "hunks": [{"target": target, "replacement": [replacement]}]}],
         })
 
     def test_first_edit_in_a_supported_foreign_root_nudges_oumv(self):

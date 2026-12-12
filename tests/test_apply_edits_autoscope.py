@@ -56,7 +56,7 @@ class ApplyEditsAutoScopeTest(unittest.TestCase):
             "apply_edits",
             {
                 "cwd": self.tmp,
-                "edits": [{"path": "app.js", "hunks": [{"target": "return value();", "replacement": "return other();"}]}],
+                "edits": [{"path": "app.js", "hunks": [{"target": "return value();", "replacement": ["return other();"]}]}],
             },
         )
         text = result["content"][0]["text"]
@@ -75,7 +75,7 @@ class ApplyEditsAutoScopeTest(unittest.TestCase):
             "apply_edits",
             {
                 "cwd": self.tmp,
-                "edits": [{"path": "app.js", "hunks": [{"target": "return value();", "replacement": "return other();"}]}],
+                "edits": [{"path": "app.js", "hunks": [{"target": "return value();", "replacement": ["return other();"]}]}],
             },
         )
         text = result["content"][0]["text"]
@@ -90,7 +90,7 @@ class ApplyEditsAutoScopeTest(unittest.TestCase):
             [
                 {
                     "path": "app.js",
-                    "hunks": [{"target": "return value();", "replacement": "x", "start_line": 5, "end_line": 5}],
+                    "hunks": [{"target": "return value();", "replacement": ["x"], "start_line": 5, "end_line": 5}],
                 }
             ],
             self.tmp,
@@ -101,7 +101,7 @@ class ApplyEditsAutoScopeTest(unittest.TestCase):
     def test_a_unique_target_is_left_alone(self):
         _remember_read_window(self.path, 1, 5)
         edits, notes = _autoscope_edits(
-            [{"path": "app.js", "hunks": [{"target": "export function b()", "replacement": "export function c()"}]}],
+            [{"path": "app.js", "hunks": [{"target": "export function b()", "replacement": ["export function c()"]}]}],
             self.tmp,
         )
         self.assertEqual(notes, [])
@@ -111,7 +111,7 @@ class ApplyEditsAutoScopeTest(unittest.TestCase):
         _remember_read_window(self.path, 1, 2)
         _remember_read_window(self.path, 4, 5)
         edits, notes = _autoscope_edits(
-            [{"path": "app.js", "hunks": [{"target": "return value();", "replacement": "x"}]}],
+            [{"path": "app.js", "hunks": [{"target": "return value();", "replacement": ["x"]}]}],
             self.tmp,
         )
         self.assertEqual(notes, [])

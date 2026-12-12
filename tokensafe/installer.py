@@ -84,7 +84,7 @@ POINTER_RULE = (
     "`tokensafe:scoped_search` (single or `queries` batch, never raw grep/find), `tokensafe:smart_read_file` (symbol, `targets` bundle, or `.d.ts` `package_name`), "
     "`tokensafe:apply_edits`/`edit_file` for edits and `tokensafe:delete_range`/`move_range`/`rename_symbol` for text-free structural changes, `tokensafe:oumv` (MANDATORY first on OUMV-supported React/Vue/Solid/Angular/Next, Go/Gin+Chi, FastAPI/Starlette (Flask/Django via explicit WSGI mount), Express/Fastify/Elysia, Spring/Laravel, ASP.NET Core — live or static offline; when the brief says `runtime: LIVE`, observe/understand/verify first; check `status` in mixed monorepos), "
     "`tokensafe:session_context(action='budget'|'compact'|'prune'|'mistakes'|'remember'|'recall'|'recall_transcript')` for context, memory & anti-stuck hygiene, and "
-    "`tokensafe:run_helper(action='sanitize'|'guard'|'diff'|'deps'|'web'|'expand'|'image'|'compress'|'dict')` "
+    "`tokensafe:run_helper(action='sanitize'|'guard'|'diff'|'deps'|'web'|'expand'|'image'|'compress'|'dict'|'bundle-probe'|'compute'|'review')` "
     "(string catalogs: `dict lint --locale <l>`, then `dict apply`, never read whole catalogs); "
     "never hardcode secret fallbacks; on tool-using turns append the `⚡ **TokenSafe**` footer from `session_context(action='turn')`; print `MCP not attached` only when the tool is absent from your tool list.\n"
 )

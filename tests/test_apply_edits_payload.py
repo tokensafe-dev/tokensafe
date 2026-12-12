@@ -69,7 +69,12 @@ class TestMultilineHint(unittest.TestCase):
         return res["content"][0]["text"], events
 
     def test_a_multiline_string_gets_the_in_band_hint(self):
-        text, events = self._dispatch({"target": "a\nb", "replacement": "a\nB"})
+        # The deprecation note is a 5.14.1 behaviour: ask for that policy
+        # explicitly so the flip in 5.15 does not rewrite this test's meaning.
+        from tokensafe import batch_editor
+
+        with mock.patch.object(batch_editor, "STRING_REPLACEMENT_POLICY", "warn"):
+            text, events = self._dispatch({"target": "a\nb", "replacement": "a\nB"})
         self.assertIn("hint:", text)
         self.assertIn("arrays of lines", text)
         self.assertIn("start_line+end_line", text)

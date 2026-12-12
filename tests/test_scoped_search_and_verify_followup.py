@@ -75,7 +75,8 @@ class VerifyOffAdvisoryTest(_TempRepoTest):
     def _edit(self, name, old, new):
         return {
             "path": name,
-            "hunks": [{"target": old, "replacement": new}],
+            # replacement as an array of lines: the string form is rejected from 5.15.
+            "hunks": [{"target": old, "replacement": [new]}],
         }
 
     def test_multi_file_explicit_off_names_the_project_command(self):

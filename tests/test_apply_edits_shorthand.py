@@ -57,8 +57,8 @@ class ApplyEditsShorthandTest(unittest.TestCase):
                 "cwd": self.tmp,
                 "path": "app.py",
                 "edits": [
-                    {"hunks": [{"target": "def a():\n    return 1", "replacement": "def a():\n    return 10"}]},
-                    {"hunks": [{"target": "def b():\n    return 2", "replacement": "def b():\n    return 20"}]},
+                    {"hunks": [{"target": "def a():\n    return 1", "replacement": ["def a():", "    return 10"]}]},
+                    {"hunks": [{"target": "def b():\n    return 2", "replacement": ["def b():", "    return 20"]}]},
                 ],
             },
         )
@@ -76,10 +76,10 @@ class ApplyEditsShorthandTest(unittest.TestCase):
                 "cwd": self.tmp,
                 "path": "app.py",
                 "edits": [
-                    {"hunks": [{"target": "def a():\n    return 1", "replacement": "def a():\n    return 11"}]},
+                    {"hunks": [{"target": "def a():\n    return 1", "replacement": ["def a():", "    return 11"]}]},
                     {
                         "path": "other.py",
-                        "hunks": [{"target": "def b():\n    return 2", "replacement": "def b():\n    return 22"}],
+                        "hunks": [{"target": "def b():\n    return 2", "replacement": ["def b():", "    return 22"]}],
                     },
                 ],
             },
@@ -95,7 +95,7 @@ class ApplyEditsShorthandTest(unittest.TestCase):
             "apply_edits",
             {
                 "cwd": self.tmp,
-                "edits": [{"hunks": [{"target": "def a():\n    return 1", "replacement": "def a():\n    return 9"}]}],
+                "edits": [{"hunks": [{"target": "def a():\n    return 1", "replacement": ["def a():", "    return 9"]}]}],
             },
         )
         text = result["content"][0]["text"]
@@ -127,7 +127,7 @@ class ApplyEditsShorthandTest(unittest.TestCase):
                     {
                         "cwd": self.tmp,
                         key: "app.py",
-                        "edits": [{"hunks": [{"target": "def a():\n    return 1", "replacement": "def a():\n    return 7"}]}],
+                        "edits": [{"hunks": [{"target": "def a():\n    return 1", "replacement": ["def a():", "    return 7"]}]}],
                     },
                 )
                 text = result["content"][0]["text"]
@@ -141,7 +141,7 @@ class ApplyEditsShorthandTest(unittest.TestCase):
                 "cwd": self.tmp,
                 "file": "app.py",
                 "filename": "other.py",
-                "edits": [{"hunks": [{"target": "def a():\n    return 1", "replacement": "def a():\n    return 8"}]}],
+                "edits": [{"hunks": [{"target": "def a():\n    return 1", "replacement": ["def a():", "    return 8"]}]}],
             },
         )
         self.assertTrue(result.get("isError"))
@@ -161,7 +161,7 @@ class ApplyEditsShorthandTest(unittest.TestCase):
             "apply_edits",
             {
                 "cwd": other_root,
-                "edits": [{"path": "app.py", "hunks": [{"target": "return 1", "replacement": "return 9"}]}],
+                "edits": [{"path": "app.py", "hunks": [{"target": "return 1", "replacement": ["return 9"]}]}],
             },
         )
         self.assertTrue(result.get("isError"))
@@ -186,7 +186,7 @@ class ApplyEditsShorthandTest(unittest.TestCase):
             "apply_edits",
             {
                 "cwd": base,
-                "edits": [{"path": "app.py", "hunks": [{"target": "return 1", "replacement": "return 3"}]}],
+                "edits": [{"path": "app.py", "hunks": [{"target": "return 1", "replacement": ["return 3"]}]}],
             },
         )
         text = result["content"][0]["text"]

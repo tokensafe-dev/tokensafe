@@ -74,7 +74,7 @@ class TestWorkspaceRoots(unittest.TestCase):
         res = mcp_server.handle_tool_call("apply_edits", {
             "edits": [{
                 "path": target,
-                "hunks": [{"target": "export const a = 1;", "replacement": "export const a = 2;"}],
+                "hunks": [{"target": "export const a = 1;", "replacement": ["export const a = 2;"]}],
             }],
         })
         self.assertFalse(res.get("isError"))
