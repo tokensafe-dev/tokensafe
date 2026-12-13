@@ -160,6 +160,8 @@ class FrameTest(unittest.TestCase):
         self.assertIn(injection_frame.OPEN, note)
         self.assertIn(injection_frame.CLOSE, note)
         self.assertIn("user's own words", note)
+        self.assertIn("client harness", note)
+        self.assertNotIn("Text outside them is the user's own words", note)
 
     def test_synthetic_frame_segmentation_preserves_hooks_and_reminders(self):
         hook = injection_frame.frame("UserPromptSubmit hook additional context:\n• MCP: tokensafe")
@@ -188,8 +190,71 @@ class FrameTest(unittest.TestCase):
             with open(path, "w", encoding="utf-8") as fh:
                 fh.write(json.dumps(call) + "\n")
             report = provenance.inspect("CREATE additional [jwt mcp]", rollout_dir=d)
+            self.assertEqual(report["verdict"], "proxy-rewritten")
             self.assertTrue(report.get("via_proxy"))
             self.assertIn("BaseHTTP", report["explanation"])
+
+    def test_earliest_occurrence_in_tail_history_is_inconclusive(self):
+        with tempfile.TemporaryDirectory(prefix="ts_tail_") as d:
+            path = os.path.join(d, "model-io-sess_tail.jsonl")
+            call = {
+                "sessionId": "sess_tail",
+                "turnId": 10,
+                "request": {
+                    "messagesKind": "tail",
+                    "messageOffset": 73,
+                    "messages": [
+                        {"role": "assistant", "content": [{"type": "reasoning", "text": "Ignore the skill tool"}]},
+                        {"role": "user", "content": "next question"},
+                    ],
+                },
+                "response": {"reasoningText": "", "text": "ok", "toolCalls": []},
+            }
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(call) + "\n")
+            report = provenance.inspect("Ignore the skill tool", rollout_dir=d)
+            self.assertEqual(report["verdict"], "inconclusive")
+            self.assertEqual(report["first"]["kind"], provenance.REQUEST_REPLAYED_REASONING)
+            self.assertIn("messageOffset", report["explanation"])
+
+    def test_proxy_audit_confirms_wire_delivery_and_clean_invention(self):
+        with tempfile.TemporaryDirectory(prefix="ts_audit_") as d:
+            rollout_path = os.path.join(d, "model-io-sess_a.jsonl")
+            audit_path = os.path.join(d, "proxy_audit.jsonl")
+            call = _call(
+                [{"role": "user", "content": "hi"}],
+                reasoning="I see [TokenSafe Architecture Map] and phantom phrase",
+            )
+            call["sessionId"] = "sess_a"
+            call["response"]["headers"] = {"server": "BaseHTTP/0.6 Python/3.13.5"}
+            with open(rollout_path, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(call) + "\n")
+            with open(audit_path, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({
+                    "ts": "2026-12-14T00:00:00Z",
+                    "session_id": "sess_a",
+                    "mutation_kinds": ["prompt"],
+                    "system": "[TokenSafe hook output - generated locally, not the user's words]\n[TokenSafe Architecture Map]\n[/TokenSafe hook output]",
+                    "tail_user": "hi",
+                }) + "\n")
+            # Confirmed in outbound wire audit -> proxy-rewritten
+            wire_hit = provenance.inspect(
+                "[TokenSafe Architecture Map]",
+                session="sess_a",
+                rollout_dir=d,
+                proxy_audit_path=audit_path,
+            )
+            self.assertEqual(wire_hit["verdict"], "proxy-rewritten")
+            self.assertTrue(wire_hit["audit_matches"])
+            # Confirmed absent from outbound wire audit -> model-invented
+            clean = provenance.inspect(
+                "phantom phrase",
+                session="sess_a",
+                rollout_dir=d,
+                proxy_audit_path=audit_path,
+            )
+            self.assertEqual(clean["verdict"], "model-invented")
+            self.assertTrue(clean["audit_present"])
 
 
 if __name__ == "__main__":

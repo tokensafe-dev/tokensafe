@@ -135,6 +135,22 @@ class TestGovernorEpochs(unittest.TestCase):
         self.assertEqual(second[:len(first)], first)
 
 
+    def test_epoch_summary_skips_synthetic_frames_and_markers(self):
+        from tokensafe import injection_frame
+        hook = injection_frame.frame("UserPromptSubmit hook additional context:\n• MCP")
+        msgs = [
+            {"role": "user", "content": f"<system-reminder>\n{hook}\n</system-reminder>"},
+            {"role": "assistant", "content": "ok"},
+            {"role": "user", "content": f"<system-reminder>\n{hook}\n</system-reminder>\nfix login bug"},
+            {"role": "assistant", "content": "done"},
+        ]
+        summary = ContextGovernor._epoch_summary(msgs, "Epoch Ledger")
+        self.assertIn("- fix login bug", summary)
+        self.assertNotIn("UserPromptSubmit", summary)
+        self.assertNotIn(injection_frame.OPEN, summary)
+        self.assertNotIn("<system-reminder>", summary)
+
+
 class TestReadWindowsFollowEdits(unittest.TestCase):
     def setUp(self):
         from tokensafe import mcp_server

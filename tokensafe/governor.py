@@ -136,7 +136,14 @@ class ContextGovernor:
                 if isinstance(blk, dict) and blk.get("type") == "text" and isinstance(blk.get("text"), str):
                     texts.append(blk["text"])
         for text in texts:
-            for line in text.splitlines():
+            clean = text
+            try:
+                from tokensafe.injection_frame import extract_user_text
+
+                clean = extract_user_text(text)
+            except Exception:
+                clean = text
+            for line in clean.splitlines():
                 if line.strip():
                     return line.strip()[:80]
         return ""
