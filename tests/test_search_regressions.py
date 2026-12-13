@@ -219,7 +219,8 @@ class PythonFallbackLimitsTest(_TempWorkspace):
             for q in res["results"]:
                 self.assertTrue(q["partial"], q)
                 self.assertEqual(q["stopped_reason"], "time_budget")
-            self.assertIn("_partial: deadline reached", res["summary_md"])
+            self.assertIn("_coverage:", res["summary_md"])
+            self.assertIn("partial: deadline reached", res["summary_md"])
             # Workers check the shared deadline themselves: none keeps reading.
             deadline = time.monotonic() + 2.0
             while time.monotonic() < deadline:

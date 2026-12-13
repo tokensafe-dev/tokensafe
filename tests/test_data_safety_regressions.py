@@ -95,6 +95,32 @@ class TestBackupRotation(_TmpHome):
         backups = [n for n in os.listdir(self.home) if n.startswith("c.json.backup")]
         self.assertEqual(len(backups), AgentInstaller.BACKUP_KEEP)
 
+    def test_snapshot_directory_is_not_treated_as_a_backup(self):
+        """`<config>.backup.2/` is the user's snapshot, not our file.
+
+        os.replace onto a directory raises IsADirectoryError, which aborted the
+        whole rotation: the config was rewritten with no backup at all.
+        """
+        cfg = os.path.join(self.home, "settings.json")
+        snapshot = cfg + ".backup.2"
+        os.makedirs(snapshot)
+        with open(os.path.join(snapshot, "keep.json"), "w", encoding="utf-8") as f:
+            f.write("mine")
+        with open(cfg, "w", encoding="utf-8") as f:
+            f.write("original")
+        AgentInstaller._backup_config(cfg)
+        with open(cfg, "w", encoding="utf-8") as f:
+            f.write("after-1")
+        AgentInstaller._backup_config(cfg)
+
+        self.assertTrue(os.path.isdir(snapshot), "the snapshot directory must survive")
+        with open(os.path.join(snapshot, "keep.json"), encoding="utf-8") as f:
+            self.assertEqual(f.read(), "mine")
+        with open(cfg + ".backup", encoding="utf-8") as f:
+            self.assertEqual(f.read(), "after-1")
+        with open(cfg + ".backup.1", encoding="utf-8") as f:
+            self.assertEqual(f.read(), "original")
+
 
 class TestRewritesKeepMeaning(unittest.TestCase):
     def rewrite(self, cmd):

@@ -951,6 +951,87 @@ class CommandSanitizer:
             return cls._MIN_REWRITE_TOKENS
 
     @classmethod
+    def rewrite_policy(cls) -> Dict[str, Any]:
+        """Whether command rewriting is on, and what switched it off.
+
+        Rewriting changes the text of a command, so there has to be one switch
+        that turns every rule off without uninstalling: a rewrite that breaks a
+        peculiar shell (a wrapper that needs its exact argv, a CI action that
+        diffs the command line) otherwise leaves the user to disable TokenSafe
+        entirely. Returns {"enabled", "source", "env"} so a caller can name the
+        reason instead of guessing why nothing was rewritten.
+        """
+        raw = os.environ.get("TOKENSAFE_SANITIZE_DISABLE", "").strip()
+        disabled = raw.lower() in ("1", "true", "yes", "on")
+        return {
+            "enabled": not disabled,
+            "source": "env" if raw else "default",
+            "env": "TOKENSAFE_SANITIZE_DISABLE",
+            "value": raw,
+        }
+
+    # Stable names for every rewrite, keyed by the sentence the optimizer
+    # returns. The name is the interface (`guard explain` prints it, and a user
+    # reports it), the sentence is the detail: rewording a sentence must not
+    # rename a rule, and a new rewrite cannot ship anonymous —
+    # tests/test_command_sanitizer.py asserts every reason literal in this
+    # module has a name here.
+    RULES: Dict[str, Tuple[str, str]] = {
+        "Switched git status to compact porcelain output, capped to 200 lines": ("git-status-compact", "git"),
+        "Excluded lockfiles/bundles from git diff": ("git-diff-no-lockfiles", "git"),
+        "Capped unbounded git log to 10 entries": ("git-log-cap", "git"),
+        "Excluded lockfiles from git grep and capped output": ("git-grep-no-lockfiles", "git"),
+        "Capped git show patch output": ("git-show-patch-cap", "git"),
+        "Capped git blame output": ("git-blame-cap", "git"),
+        "Added --no-progress to git push to eliminate object counting animation spam": ("git-push-quiet", "git"),
+        "Wrapped git commit with tokensafe wrap to compact pre-commit hooks and test output": ("git-commit-wrapped", "git"),
+        "Applied short traceback to pytest": ("pytest-short-traceback", "tests"),
+        "Wrapped python unittest with tokensafe wrap to compact test results into one-line summary": ("unittest-wrapped", "tests"),
+        "Applied quiet mode to cargo test": ("cargo-test-quiet", "tests"),
+        "Pruned .git, node_modules, and venv from find": ("find-prune", "search"),
+        "Sanitized grep directories and capped output to 30 matches": ("grep-scoped", "search"),
+        "Capped rg output to 30 matches and excluded junk dirs": ("rg-scoped", "search"),
+        "Capped docker logs to last 100 lines": ("docker-logs-cap", "logs"),
+        "Capped kubectl logs to last 100 lines": ("kubectl-logs-cap", "logs"),
+        "Silenced npm install progress/audit output": ("npm-install-quiet", "install"),
+        "Applied quiet mode to pip install": ("pip-install-quiet", "install"),
+        "Replaced cat of lockfile/bundle with bounded head": ("cat-lockfile-bounded", "read"),
+        "Capped curl stdout to 4096 bytes": ("curl-stdout-cap", "network"),
+        "Piped sensitive config output through `tokensafe redact`": ("sensitive-read-redacted", "secrets"),
+        "Routed Vite+React dev server through zero-footprint detached `tokensafe dev --detach` for live OUMV": ("vite-dev-detached", "dev"),
+    }
+
+    @classmethod
+    def rule_name(cls, reason: str) -> str:
+        """The registered name for a rewrite sentence, or `unnamed`.
+
+        `unnamed` is a visible gap on purpose: it means a rewrite reached a user
+        without a name to look up or report.
+        """
+        entry = cls.RULES.get(str(reason or "").strip())
+        return entry[0] if entry else "unnamed"
+
+    @classmethod
+    def explain(cls, command: str, cwd: Optional[str] = None) -> Dict[str, Any]:
+        """Which named rules would rewrite this command, and to what.
+
+        Runs the same code path as `sanitize` and only adds names, so "why did
+        TokenSafe change my command?" is answerable with an id to look up
+        instead of a sentence to grep for.
+        """
+        rewritten, saved, reason = cls.sanitize(command, cwd=cwd)
+        details = [part for part in str(reason or "").split("; ") if part]
+        return {
+            "command": str(command or ""),
+            "rewritten": rewritten or "",
+            "changed": bool(rewritten) and rewritten != command,
+            "tokens_saved": int(saved or 0),
+            "rules": [{"name": cls.rule_name(part), "detail": part} for part in details],
+            "policy": cls.rewrite_policy(),
+            "is_test_command": cls.is_test_command(command),
+        }
+
+    @classmethod
     def sanitize(cls, command: str, cwd: Optional[str] = None) -> Tuple[Optional[str], int, str]:
         """
         Analyzes a shell command stage by stage. If any stage creates massive
@@ -962,6 +1043,10 @@ class CommandSanitizer:
         directory for the stages that follow (cd app && yarn test ...).
         """
         if not command or not command.strip():
+            return None, 0, ""
+        if not cls.rewrite_policy()["enabled"]:
+            # One switch for every rule: the command goes out byte-identical so a
+            # wrapper that needs its exact argv still works.
             return None, 0, ""
 
         pairs = cls.split_stages(command.strip())
@@ -1380,11 +1465,56 @@ class CommandSanitizer:
         "run_command", "RunCommand", "execute_command", "ExecuteCommand", "terminal", "Terminal",
     }
 
+    # Test invocations: the only shell output that may be reduced against a
+    # runner summary. Reading a log (`cat run.log`, `grep "Tests: 5 passed"`)
+    # is not running a suite, and answering "PASS" for it was the lie.
+    _TEST_INVOCATION_RES = (
+        ("pytest", re.compile(r"(?:^|[\s;&|(])(?:python[\d.]*\s+-m\s+)?pytest\b")),
+        ("unittest", re.compile(r"(?:^|[\s;&|(])python[\d.]*\s+-m\s+unittest\b")),
+        ("go-test", re.compile(r"(?:^|[\s;&|(])go\s+test\b")),
+        ("cargo-test", re.compile(r"(?:^|[\s;&|(])cargo\s+test\b")),
+        ("bun-test", re.compile(r"(?:^|[\s;&|(])bun\s+test\b")),
+        ("tox", re.compile(r"(?:^|[\s;&|(])(?:tox|nox)\b")),
+        (
+            "package-manager-test",
+            re.compile(r"\b(?:yarn|npm|pnpm|bun)\s+(?:-\S+\s+)*(?:run\s+)?test(?:[:_-][\w.-]+)?\b"),
+        ),
+    )
+
+    @classmethod
+    def is_test_command(cls, cmd: str) -> Optional[str]:
+        """Name the test runner a shell command invokes, or None.
+
+        Stages are split first, so `cd api && pytest -q` and `pnpm -w test`
+        both answer. Deciding this from the command rather than from the
+        output matters: a log file that happens to contain `Tests: 5 passed`
+        is evidence of a test run, not a test run itself.
+        """
+        for _op, stage in cls.split_stages(str(cmd or "")):
+            text = (stage or "").strip()
+            if not text:
+                continue
+            if cls._TOKENSAFE_TESTS_RE.search(text):
+                return "tokensafe-tests"
+            head = text.lstrip()
+            if cls._VITEST_RE.match(head):
+                return "vitest"
+            if cls._JEST_RE.match(head):
+                return "jest"
+            if cls._JEST_SCRIPT_RE.search(head):
+                return "jest"
+            for name, pattern in cls._TEST_INVOCATION_RES:
+                if pattern.search(text):
+                    return name
+        return None
+
     @staticmethod
     def _extract_tool_stdout(response: Any) -> Tuple[str, Optional[int]]:
+
         """Extracts (stdout_text, exit_code_or_None) from a PostToolUse tool_response payload.
         Handles plain strings, {stdout|output|content|text|result} dicts, content-block lists,
-        and common exit-code keys (exit_code/exitCode/returncode/code, success booleans)."""
+        and common exit-code keys (exit_code/exitCode/returncode/return_code/code).
+        A `success`/`error` flag is not a status: only an explicit exit code counts."""
         if isinstance(response, str):
             return response, None
         if isinstance(response, dict):
@@ -1408,23 +1538,25 @@ class CommandSanitizer:
                 if isinstance(val, (int, float)) and not isinstance(val, bool):
                     exit_code = int(val)
                     break
-            if exit_code is None:
-                if response.get("success") is True:
-                    exit_code = 0
-                elif response.get("success") is False or response.get("error"):
-                    exit_code = 1
             return stdout, exit_code
         return "", None
 
     @classmethod
-    def compact_tool_output(cls, tool_name: str, tool_response: Any) -> Optional[Tuple[str, int, int]]:
+    def compact_tool_output(cls, tool_name: str, tool_response: Any, command: str = "") -> Optional[Tuple[str, int, int]]:
         """
         PostToolUse helper: compacts verbose successful shell output before the model reads it.
+        `command` is the shell string that produced the output; when it is not a test
+        runner, nothing is compacted — see `is_test_command`.
         Returns (compacted_text, original_chars, compacted_chars), or None when not applicable:
         non-shell tool, short output, failed command, or when compaction saves too little.
         Fail-open by design — callers must degrade to the raw output on None.
         """
         if str(tool_name or "") not in cls.SHELL_TOOL_NAMES:
+            return None
+        # The command names what produced this output. Unless it is a test
+        # runner there is no summary to compact against: `cat run.log` that
+        # happens to contain "Tests: 5 passed" must not become a verdict.
+        if command and not cls.is_test_command(command):
             return None
         raw, resolved_exit = cls._extract_tool_stdout(tool_response)
         if not raw or len(raw) < 400:
@@ -1452,8 +1584,8 @@ class CommandSanitizer:
         # Blender CLI logs: fold Fra:/Time: progress and keep the traceback.
         try:
             from tokensafe.format_parsers.blender import BlenderLogReducer
-            if BlenderLogReducer.detect("", raw):
-                compacted_blender, was_blender = BlenderLogReducer.reduce(raw, resolved_exit or 0)
+            if resolved_exit is not None and BlenderLogReducer.detect("", raw):
+                compacted_blender, was_blender = BlenderLogReducer.reduce(raw, resolved_exit)
                 if was_blender:
                     return _accept(compacted_blender)
         except Exception:
@@ -1467,9 +1599,9 @@ class CommandSanitizer:
             if re.search(r"Traceback|AssertionError|(?i:\berror\b)|FAILED|exit code [1-9]", raw):
                 stripped = cls._strip_failure_noise(raw)
                 if len(stripped) < len(raw) * 0.85:
-                    return _accept(stripped)
+                    return _accept(stripped + "\n[exit status not reported]")
                 return None
-            resolved_exit = 0
+            return None
         elif resolved_exit != 0:
             # Check test & compiler error compactor first (tsc error cascades, pytest failures)
             from tokensafe.test_parsers import TestOutputParser

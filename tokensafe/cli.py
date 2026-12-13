@@ -317,6 +317,21 @@ def _run_wrapped_command(
     return rc
 
 
+def _describe_age(timestamp: float) -> str:
+    """`3h ago` for an epoch stamp; "just now" under a minute.
+
+    A raw epoch in a status line reads as noise, and rounding 40 seconds up to
+    "1m ago" makes a command that just ran look stale."""
+    delta = max(0.0, time.time() - float(timestamp or 0))
+    if delta < 60:
+        return "just now"
+    if delta < 3600:
+        return f"{int(delta // 60)}m ago"
+    if delta < 86400:
+        return f"{int(delta // 3600)}h ago"
+    return f"{int(delta // 86400)}d ago"
+
+
 def _print_help():
     """Render the command list from the registry (single source of truth)."""
     version = ""
@@ -359,6 +374,119 @@ def _make_stdio_tolerant() -> None:
             stream.reconfigure(errors="replace")
         except Exception:
             pass
+
+
+def _run_config_command(args: List[str]) -> None:
+    """`tokensafe config`: show/path/set/unset/restore for data/config.json.
+
+    Every write is snapshotted first, so a `set` is reversible: the file is
+    small, and settings are exactly the edits a user cannot diff by hand.
+    """
+    from tokensafe import config_store
+
+    as_json = "--json" in args
+    positional = [a for a in args[1:] if not a.startswith("-")]
+    sub = positional[0] if positional else "show"
+
+    if sub in ("show", "list"):
+        raw, overrides = config_store.effective_config()
+        effective = {
+            "mcp_enforcement": str(raw.get("mcp_enforcement") or ""),
+            "verify_default": str(raw.get("verify_default") or ""),
+            "history_fold_min_pct": str(raw.get("history_fold_min_pct") or ""),
+            "telemetry_disabled": raw.get("telemetry_disabled"),
+        }
+        if as_json:
+            print(json.dumps({
+                "path": config_store.config_path(),
+                "config": effective,
+                "env_overrides": [o for o in overrides if o["wins"]],
+                "snapshots": len(config_store.list_snapshots()),
+            }, indent=2, ensure_ascii=False))
+            return
+        print("\n\033[1m\033[36m\u26a1 TOKENSAFE CONFIG \u26a1\033[0m\n")
+        print(f"  File: \033[2m{config_store.config_path()}\033[0m")
+        for key in config_store.CONFIG_KEYS:
+            value = effective.get(key)
+            shown = "(unset)" if value in (None, "") else str(value)
+            winner = next((o for o in overrides if o["key"] == key and o["wins"]), None)
+            source = f"  \033[33m\u2190 {winner['var']} wins\033[0m" if winner else ""
+            print(f"  {key:<22} {shown}{source}")
+        snapshots = len(config_store.list_snapshots())
+        print(f"  \033[2mSnapshots: {snapshots} (tokensafe config restore --list)\033[0m\n")
+        return
+
+    if sub == "path":
+        print(config_store.config_path())
+        return
+
+    if sub in ("set", "unset"):
+        if len(positional) < 2 or (sub == "unset" and len(positional) > 2):
+            print("Usage: tokensafe config set KEY VALUE | unset KEY")
+            sys.exit(1)
+        key = positional[1]
+        text = " ".join(positional[2:]) if sub == "set" else ""
+        try:
+            value = config_store.parse_value(key, text)
+        except ValueError as exc:
+            print(f"\n\033[31m\u2716 {exc}\033[0m\n")
+            sys.exit(1)
+        before = config_store.read_config().get(key)
+        try:
+            config_store.write_config({key: value}, reason=f"cli {sub} {key}")
+        except Exception as exc:
+            print(f"\n\033[31m\u2716 could not write {config_store.config_path()}: {exc}\033[0m\n")
+            sys.exit(1)
+        if as_json:
+            print(json.dumps({"key": key, "before": before, "after": value,
+                              "path": config_store.config_path()}, indent=2, ensure_ascii=False))
+            return
+        shown = "(unset)" if value is None else str(value)
+        previous = "(unset)" if before is None else before
+        print(f"  \033[32m\u2714\033[0m {key} = {shown}  \033[2m(previous: {previous})\033[0m")
+        _raw, overrides = config_store.effective_config()
+        winner = next((o for o in overrides if o["key"] == key and o["wins"]), None)
+        if winner:
+            # The file is written, but the env var still wins at runtime:
+            # stopping at "done" would be the lie.
+            print(f"  \033[33m\u26a0 {winner['var']}={winner['value']} overrides it in this shell.\033[0m")
+        print("  \033[2mUndo with: tokensafe config restore\033[0m")
+        return
+
+    if sub == "restore":
+        if "--list" in args:
+            snapshots = config_store.list_snapshots()
+            if as_json:
+                print(json.dumps(snapshots, indent=2, ensure_ascii=False))
+                return
+            if not snapshots:
+                print("\n  \033[33mNo snapshots yet\033[0m \u2014 one is written before every change.\n")
+                return
+            print("")
+            for item in snapshots:
+                when = time.strftime("%Y-%m-%d %H:%M", time.localtime(item["saved_at"]))
+                reason = item["reason"] or "config change"
+                print(f"  {item['id']}  {when}  {reason:<28} keys: {', '.join(item['keys']) or '-'}")
+            print("")
+            return
+        wanted = positional[1] if len(positional) > 1 else ""
+        try:
+            result = config_store.restore(wanted)
+        except FileNotFoundError:
+            print("\n  \033[33mNo snapshots to restore\033[0m\n")
+            sys.exit(1)
+        except ValueError as exc:
+            print(f"\n\033[31m\u2716 {exc}\033[0m\n")
+            sys.exit(1)
+        if as_json:
+            print(json.dumps(result, indent=2, ensure_ascii=False))
+            return
+        print(f"  \033[32m\u2714\033[0m restored {config_store.config_path()} from {result['restored_from']}")
+        print("  \033[2mThe pre-restore state was snapshotted too, so `config restore` undoes it.\033[0m\n")
+        return
+
+    print("Usage: tokensafe config [show | path | set KEY VALUE | unset KEY | restore [ID] [--list]] [--json]")
+    sys.exit(1)
 
 
 def main(argv: Optional[List[str]] = None):
@@ -639,7 +767,7 @@ def main(argv: Optional[List[str]] = None):
             result = show(hash_ref, section=section, query=query, max_tokens=max_tokens)
             if as_json:
                 import json as _json
-                print(_json.dumps(result, indent=2, ensure_ascii=False))
+                print(json.dumps(result, indent=2, ensure_ascii=False))
             elif result.get("ok") and result.get("text"):
                 print(result["text"])
             elif result.get("ok"):
@@ -654,7 +782,7 @@ def main(argv: Optional[List[str]] = None):
             result = stats()
             if as_json:
                 import json as _json
-                print(_json.dumps(result, indent=2, ensure_ascii=False))
+                print(json.dumps(result, indent=2, ensure_ascii=False))
             else:
                 print(
                     f"Ingress: {result['staged']} staged · {result['fetched']} fetched · "
@@ -723,7 +851,7 @@ def main(argv: Optional[List[str]] = None):
             )
         if as_json:
             import json as _json
-            print(_json.dumps(result, indent=2, ensure_ascii=False))
+            print(json.dumps(result, indent=2, ensure_ascii=False))
         else:
             print(result.get("text") or result.get("reason") or "(no results)")
 
@@ -1208,6 +1336,9 @@ def main(argv: Optional[List[str]] = None):
             else:
                 print("\n\033[32m✔ Wiring, rules and MCP entries are current. Restart your agent host to load them.\033[0m\n")
 
+    elif command in ("config", "settings"):
+        _run_config_command(args)
+
     elif command in ("update", "upgrade"):
         from tokensafe.installer import AgentInstaller
         AgentInstaller.self_update(
@@ -1299,14 +1430,20 @@ def main(argv: Optional[List[str]] = None):
             res = TokenSafeGuard.inspect_command(cmd_to_test)
             status = "blocked" if res.blocked else ("warning" if getattr(res, "warning_only", False) else "allowed")
             suggestion = None
+            # Named rewrite rules: an allowed command may still be rewritten for
+            # token economy, and "why did it change my command?" deserves a rule
+            # id, not a sentence to grep for.
+            rewrite: dict = {"changed": False, "rules": []}
+            try:
+                from tokensafe.command_sanitizer import CommandSanitizer
+
+                rewrite = CommandSanitizer.explain(cmd_to_test)
+            except Exception:
+                rewrite = {"changed": False, "rules": []}
             if res.blocked:
-                try:
-                    from tokensafe.command_sanitizer import CommandSanitizer
-                    sanitized, _code, _note = CommandSanitizer.sanitize(cmd_to_test)
-                    if sanitized and sanitized.strip() and sanitized.strip() != cmd_to_test:
-                        suggestion = sanitized.strip()
-                except Exception:
-                    suggestion = None
+                sanitized = str(rewrite.get("rewritten") or "").strip()
+                if sanitized and sanitized != cmd_to_test.strip():
+                    suggestion = sanitized
             if json_out:
                 import json as _json
                 print(_json.dumps({
@@ -1315,6 +1452,7 @@ def main(argv: Optional[List[str]] = None):
                     "check": res.check_name,
                     "reason": res.reason,
                     "suggestion": suggestion,
+                    "rewrite": rewrite,
                 }, ensure_ascii=False))
             else:
                 print(f"\n\033[1m\033[36m🛡️ TOKENSAFE GUARD EXPLAIN 🛡️\033[0m\n")
@@ -1329,6 +1467,17 @@ def main(argv: Optional[List[str]] = None):
                     print(f"  Notice:  {res.reason}")
                 else:
                     print("  Status:  \033[32m\033[1mALLOWED\033[0m (Command is safe and policy-compliant)")
+                if not rewrite.get("policy", {}).get("enabled", True):
+                    print("  Rewrite: \033[33moff\033[0m (TOKENSAFE_SANITIZE_DISABLE is set: the command goes out as typed)")
+                elif rewrite.get("rules"):
+                    saved = int(rewrite.get("tokens_saved") or 0)
+                    print(f"  Rewrite: \033[36m{len(rewrite['rules'])} rule(s)\033[0m, ~{saved} token(s) saved")
+                    for rule in rewrite["rules"]:
+                        print(f"    \033[2m• {rule['name']}\033[0m — {rule['detail']}")
+                    if rewrite.get("rewritten"):
+                        print(f"  Runs as: \033[1m{rewrite['rewritten']}\033[0m")
+                else:
+                    print("  Rewrite: none (the command is already economical)")
                 print()
             sys.exit(0 if status == "allowed" else 2)
         elif sub in ("check", "test") and len(args) > 2:
@@ -3778,6 +3927,73 @@ def main(argv: Optional[List[str]] = None):
             color = {"delivered": "31", "model-invented": "32",
                      "model-output": "32", "absent": "33"}.get(report["verdict"], "0")
             print(f"\n\033[1m\033[{color}m▸ {report['verdict']}\033[0m")
+
+    elif command == "telemetry":
+        from tokensafe.telemetry_sync import TelemetrySync, _get_cloud_url, _telemetry_disabled
+        from tokensafe import config_store
+        sub = args[1] if len(args) > 1 else "status"
+        if sub == "sync":
+            return main(["sync"] + args[2:])
+        if sub in ("off", "disable", "opt-out"):
+            config_store.write_config({"telemetry_disabled": True}, reason="tokensafe telemetry off")
+            print("\033[32m✔ Cloud telemetry is off.\033[0m Local metrics keep working; "
+                  "nothing leaves this machine.")
+            print("  Turn it back on with: tokensafe telemetry on")
+            return
+        if sub in ("on", "enable", "opt-in"):
+            config_store.write_config({"telemetry_disabled": None}, reason="tokensafe telemetry on")
+            print("\033[32m✔ Cloud telemetry is on.\033[0m Queued events sync on the next "
+                  "prompt or `tokensafe telemetry sync`.")
+            return
+        if sub in ("preview", "dry-run") or "--preview" in args:
+            import json as _json
+
+            info = TelemetrySync.preview(sample=5)
+            if "--json" in args:
+                print(_json.dumps(info, ensure_ascii=False, indent=2))
+                return
+            print("\n\033[1m\033[36m⚡ TOKENSAFE TELEMETRY — PREVIEW ⚡\033[0m\n")
+            message = str(info.get("message") or "")
+            if message:
+                print(f"  {message}")
+                if info.get("url"):
+                    print(f"  Endpoint would be: POST {info['url']}")
+                print()
+                return
+            print(f"  Endpoint:       POST {info['url']}")
+            print(f"  Authorization:  {info['headers']['Authorization']}")
+            email = str(info['body'].get("email") or "(none)")
+            print(f"  Attribution:    {email}  ({info.get('license_state')})")
+            print(f"  Next batch:     {info['pending_events']:,} event(s) pending, showing {info['sample_size']}")
+            if info.get("db_error"):
+                print(f"  \033[33mLocal database unreadable: {info['db_error']}\033[0m")
+            print("\n  \033[2mRequest body (license key and machine id masked):\033[0m")
+            print(_json.dumps(info["body"], ensure_ascii=False, indent=2))
+            print(f"\n  \033[2mNever sent: {', '.join(info['never_sent'])}\033[0m")
+            print("  \033[2mThe real sync posts this body per batch, with the key in clear as Bearer auth.\033[0m\n")
+            return
+        if sub not in ("status", "show"):
+            print("\033[31mUsage: tokensafe telemetry [status | preview | sync [--force] | off | on]\033[0m")
+            return
+        status = TelemetrySync.get_sync_status()
+        enabled = not _telemetry_disabled()
+        print("\n\033[1m\033[36m⚡ TOKENSAFE TELEMETRY ⚡\033[0m\n")
+        print(f"  Sending:            {'yes' if enabled else 'no (switched off)'}")
+        print(f"  Endpoint:           {_get_cloud_url() or 'not configured'}")
+        print(f"  Local events:       {int(status.get('total_local_events') or 0):,}")
+        print(f"  Pending sync:       {int(status.get('pending_events') or 0):,}")
+        print(f"  Total synced:       {int(status.get('total_synced_events') or 0):,}")
+        last_attempt = int(status.get("last_attempt_at") or 0)
+        print(f"  Last attempt:       {_describe_age(last_attempt) if last_attempt else 'never'}")
+        failures = int(status.get("consecutive_failures") or 0)
+        if failures:
+            print(f"  Consecutive fails:  \033[33m{failures}\033[0m")
+        last_error = str(status.get("last_error") or "")
+        if last_error:
+            print(f"  Last error:         \033[33m{last_error}\033[0m")
+        print(f"  License state:      {status.get('license_state') or 'unknown'}")
+        print("\n  Sync now:  tokensafe telemetry sync --force")
+        print("  Off:       tokensafe telemetry off\n")
 
     elif command in ("mistakes", "deadends"):
         from tokensafe.mistakes import MistakesLedger

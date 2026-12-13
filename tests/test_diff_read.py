@@ -27,6 +27,12 @@ class TestDiffRead(unittest.TestCase):
         self.old_mtime_ns = os.stat(self.path).st_mtime_ns
         self.old_hash = AgentFirewall._file_content_hash(self.path)
 
+    def _stored_path(self) -> str:
+        """Baselines are keyed by realpath: on macOS tempfile paths are /var/...
+        while the resolved file is /private/var/..., and one file must not get
+        two keys (an edit would then look like a missed read)."""
+        return os.path.realpath(self.path)
+
     def _read(self, args):
         result = handle_tool_call("smart_read_file", args)
         return result["content"][0]["text"], result
@@ -40,7 +46,8 @@ class TestDiffRead(unittest.TestCase):
 
             with sqlite3.connect(os.environ["TOKENSAFE_DB_PATH"]) as conn:
                 row = conn.execute(
-                    "SELECT content FROM file_read_baselines WHERE file_path = ?", (self.path,)
+                    "SELECT content FROM file_read_baselines WHERE file_path = ?",
+                    (self._stored_path(),),
                 ).fetchone()
             self.assertIsNotNone(row)
             self.assertIn("def hello", row[0])
@@ -88,7 +95,8 @@ class TestDiffRead(unittest.TestCase):
 
         with sqlite3.connect(os.environ["TOKENSAFE_DB_PATH"]) as conn:
             row = conn.execute(
-                "SELECT content FROM file_read_baselines WHERE file_path = ?", (self.path,)
+                "SELECT content FROM file_read_baselines WHERE file_path = ?",
+                (self._stored_path(),),
             ).fetchone()
         self.assertIsNotNone(row)
         self.assertIn("def hello", row[0])

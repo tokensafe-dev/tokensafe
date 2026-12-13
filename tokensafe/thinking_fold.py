@@ -60,6 +60,7 @@ def fold_aged_thinking(
     cache_warm: Optional[bool] = None,
     remaining_turns: int = 8,
     force_fold: bool = False,
+    frozen_from: Optional[int] = None,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """Folds aged ``_tokensafe_thinking`` payloads in place. Returns (messages, stats).
 
@@ -81,6 +82,10 @@ def fold_aged_thinking(
     pending: List[Tuple[int, Dict[str, Any], int, str, int]] = []
     for idx, msg in enumerate(messages):
         if idx >= protected_from or not isinstance(msg, dict) or msg.get("role") != "assistant":
+            continue
+        if frozen_from is not None and idx < frozen_from:
+            # Inside the warm-cached prefix: rewriting it buys a full cache
+            # rebuild, the exact cost the fold is supposed to save.
             continue
         blocks = msg.get("_tokensafe_thinking")
         if not isinstance(blocks, list) or not blocks or _has_marker(blocks):
@@ -113,6 +118,7 @@ def fold_aged_thinking(
         cache_warm=cache_warm,
         remaining_turns=remaining_turns,
         force_fold=force_fold,
+        frozen_from=frozen_from,
     )
     stats["roi"] = roi
     if not roi["should_fold"]:

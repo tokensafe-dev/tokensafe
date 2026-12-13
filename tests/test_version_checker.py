@@ -6,7 +6,46 @@ import time
 import subprocess
 import tempfile
 import shutil
+from contextlib import contextmanager
+from unittest.mock import patch
+
+from tokensafe import license_manager as _lm
 from tokensafe.version_checker import VersionChecker
+
+# A dialog may only be dispatched for a payload whose signature verifies, so
+# the notify fixtures below are signed with a throwaway key that this module
+# pins as the embedded one (see `pinned_test_signing_key`).
+_TEST_SEED = bytes.fromhex("5c" * 32)
+
+
+def _test_public_hex() -> str:
+    from cryptography.hazmat.primitives.asymmetric import ed25519
+    from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+    return (
+        ed25519.Ed25519PrivateKey.from_private_bytes(_TEST_SEED)
+        .public_key()
+        .public_bytes(Encoding.Raw, PublicFormat.Raw)
+        .hex()
+    )
+
+
+@contextmanager
+def pinned_test_signing_key():
+    with patch.object(_lm, "EMBEDDED_ED25519_PUBLIC_KEY", _test_public_hex()):
+        yield
+
+
+def signed_cache(data: dict) -> dict:
+    """Returns `data` with `signed_at` and a valid signature attached."""
+    from cryptography.hazmat.primitives.asymmetric import ed25519
+
+    body = dict(data)
+    body.setdefault("signed_at", int(time.time()))
+    msg = VersionChecker.signed_payload(body).encode("utf-8")
+    body["signature"] = ed25519.Ed25519PrivateKey.from_private_bytes(_TEST_SEED).sign(msg).hex()
+    return body
+
 
 class TestVersionChecker(unittest.TestCase):
     def setUp(self):
@@ -101,14 +140,15 @@ class TestVersionChecker(unittest.TestCase):
 
     def test_notify_os_update_force(self):
         from unittest.mock import patch
-        mock_data = {
+        mock_data = signed_cache({
             "checked_at": int(time.time()),
             "client_version": "1.2.0",
             "latest_version": "1.3.0",
             "update_available": True
-        }
+        })
         VersionChecker.save_cache(mock_data)
-        with patch.object(VersionChecker, "show_os_dialog", return_value=True) as mock_dialog:
+        with pinned_test_signing_key(), \
+             patch.object(VersionChecker, "show_os_dialog", return_value=True) as mock_dialog:
             res = VersionChecker.notify_os_update(current_version="1.2.0", force=True)
             self.assertTrue(res)
             self.assertTrue(mock_dialog.called)
@@ -208,23 +248,24 @@ class TestVersionChecker(unittest.TestCase):
         """last_os_notify_version must be written only when the dialog actually
         dispatched — a silently TCC-blocked osascript must not buy 24h of silence."""
         from unittest.mock import patch
-        mock_data = {
+        mock_data = signed_cache({
             "checked_at": int(time.time()),
             "client_version": "1.2.0",
             "latest_version": "1.3.0",
             "update_available": True
-        }
+        })
         VersionChecker.save_cache(mock_data)
-        with patch.object(VersionChecker, "show_os_dialog", return_value=False):
-            res = VersionChecker.notify_os_update(current_version="1.2.0", force=True)
-            self.assertFalse(res)
-            cached = VersionChecker.load_cache() or {}
-            self.assertNotIn("last_os_notify_version", cached)
-        with patch.object(VersionChecker, "show_os_dialog", return_value=True):
-            res = VersionChecker.notify_os_update(current_version="1.2.0", force=True)
-            self.assertTrue(res)
-            cached = VersionChecker.load_cache() or {}
-            self.assertEqual(cached.get("last_os_notify_version"), "1.3.0")
+        with pinned_test_signing_key():
+            with patch.object(VersionChecker, "show_os_dialog", return_value=False):
+                res = VersionChecker.notify_os_update(current_version="1.2.0", force=True)
+                self.assertFalse(res)
+                cached = VersionChecker.load_cache() or {}
+                self.assertNotIn("last_os_notify_version", cached)
+            with patch.object(VersionChecker, "show_os_dialog", return_value=True):
+                res = VersionChecker.notify_os_update(current_version="1.2.0", force=True)
+                self.assertTrue(res)
+                cached = VersionChecker.load_cache() or {}
+                self.assertEqual(cached.get("last_os_notify_version"), "1.3.0")
 
     def test_cache_invalidated_when_client_version_changes(self):
         from unittest.mock import patch, MagicMock

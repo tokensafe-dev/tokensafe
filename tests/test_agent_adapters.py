@@ -223,12 +223,15 @@ class TestClaudeCodeAdapter(AdapterBase):
         out = self._run_hook({
             "hook_event_name": "PostToolUse",
             "tool_name": "Bash",
+            "tool_input": {"command": "pytest -q"},
             "tool_response": {"stdout": raw, "exit_code": 0},
             "session_id": "cc_test_session",
         })
-        self.assertEqual(out.get("decision"), "block")
-        self.assertIn("PASS: 40 passed in 0.10s", out["reason"])
-        self.assertIn("auto-compacted", out["reason"])
+        self.assertNotIn("decision", out)
+        ctx = out["hookSpecificOutput"]["additionalContext"]
+        self.assertEqual(out["hookSpecificOutput"]["hookEventName"], "PostToolUse")
+        self.assertIn("PASS: 40 passed in 0.10s", ctx)
+        self.assertIn("output summarized", ctx)
         s = self._summary()
         self.assertEqual(s["breakdown"].get("TOOL_OUTPUT_COMPACT", {}).get("count", 0), 1)
 

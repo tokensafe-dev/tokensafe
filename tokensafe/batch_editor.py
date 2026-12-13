@@ -966,6 +966,15 @@ def _select_python_test_targets(base_dir: str, files: List[str]) -> Tuple[Option
         return [], ""
     if any(os.path.basename(rel) == "conftest.py" for rel in py_files):
         return [], ""
+    # The import graph reaches tests the `<name>` convention cannot: an edited
+    # `utils.py` imported by `api.py` is covered by `tests/test_api.py`.
+    try:
+        from tokensafe.project_commands import select_impact_tests
+        graph_targets, _impact_note = select_impact_tests(base_dir, py_files)
+    except Exception:
+        graph_targets = []
+    if graph_targets:
+        return graph_targets, ""
     targets: List[str] = []
     unmapped: List[str] = []
     for rel in py_files:

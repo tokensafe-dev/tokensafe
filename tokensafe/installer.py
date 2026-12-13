@@ -896,7 +896,12 @@ class AgentInstaller:
         A single .backup overwritten on every run lost the user's original
         config after the second install. Identical content is not rotated, so
         repeated runs never push the pre-TokenSafe copy out.
-        """
+
+        A directory named like one of our backups belongs to the user (some
+        setups keep `<config>.backup.2/` snapshots): rotation steps over it
+        and keeps going, and the new copy lands in the first free slot. Treating
+        it as a backup file aborted the whole rotation, so the config being
+        rewritten ended up with no backup at all."""
         try:
             with open(config_file, "rb") as f:
                 current = f.read()
@@ -912,11 +917,30 @@ class AgentInstaller:
         try:
             for i in range(cls.BACKUP_KEEP - 1, 0, -1):
                 src = first if i == 1 else f"{first}.{i - 1}"
+                if os.path.isdir(src):
+                    continue
                 if os.path.exists(src):
-                    os.replace(src, f"{first}.{i}")
-            shutil.copy2(config_file, first)
+                    dest = f"{first}.{i}"
+                    if os.path.isdir(dest):
+                        dest = cls._free_backup_slot(first)
+                    os.replace(src, dest)
+            target = first
+            if os.path.isdir(target):
+                target = cls._free_backup_slot(first)
+            shutil.copy2(config_file, target)
         except OSError:
             pass
+
+    @classmethod
+    def _free_backup_slot(cls, first: str) -> str:
+        """First `.backup[.N]` name that is neither a file nor a directory."""
+        i = 1
+        while i < 10 * cls.BACKUP_KEEP:
+            candidate = f"{first}.{i}"
+            if not os.path.exists(candidate):
+                return candidate
+            i += 1
+        return f"{first}.{int(time.time())}"
 
     @staticmethod
     def _load_json_with_backup(config_file: str) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:

@@ -17,7 +17,7 @@ import urllib.request
 import urllib.error
 from typing import Dict, Any, Optional, Tuple
 
-CURRENT_VERSION = "5.15.0"
+CURRENT_VERSION = "5.16.0"
 CACHE_TTL = 86400  # 24 hours
 # When the cloud is unreachable we must NOT cache the synthesized "up to date"
 # answer for a full day — otherwise an update released right after an outage
@@ -99,6 +99,78 @@ class VersionChecker:
         if isinstance(candidate, str) and candidate in ALLOWED_UPDATE_COMMANDS:
             return candidate
         return DEFAULT_UPDATE_COMMAND
+
+    SIGNATURE_PREFIX = "tokensafe-version-v1"
+
+    @classmethod
+    def signed_payload(cls, data: Dict[str, Any]) -> str:
+        """The canonical bytes the API signs. Must match `routes.go` byte-for-byte.
+
+        Every field the client acts on is inside the signature, including
+        `update_command`: the allowlist decides *what* may run, the signature
+        decides whether the server actually asked for it.
+        """
+        return "\n".join([
+            cls.SIGNATURE_PREFIX,
+            str(data.get("latest_version") or ""),
+            str(data.get("min_supported_version") or ""),
+            "1" if data.get("update_available") else "0",
+            "1" if data.get("force_update") else "0",
+            str(data.get("update_command") or ""),
+            str(data.get("signed_at") or ""),
+        ])
+
+    @classmethod
+    def verify_signature(cls, data: Dict[str, Any]) -> bool:
+        """True only when `signature` is a valid Ed25519 signature for this payload.
+
+        The key is the embedded one (plus retired keys kept for rotation); an
+        environment variable cannot substitute it, which is the point of pinning
+        it in the client.
+        """
+        if not isinstance(data, dict):
+            return False
+        try:
+            sig = bytes.fromhex(str(data.get("signature") or "").strip())
+        except ValueError:
+            return False
+        try:
+            from tokensafe import license_manager as _lm
+
+            msg = cls.signed_payload(data).encode("utf-8")
+            keys = [_lm.EMBEDDED_ED25519_PUBLIC_KEY, *_lm.LEGACY_ED25519_PUBLIC_KEYS]
+            for key in keys:
+                try:
+                    pub = bytes.fromhex(str(key))
+                except ValueError:
+                    continue
+                if _lm._ed25519_verify_bytes(sig, msg, pub):
+                    return True
+        except Exception:
+            return False
+        return False
+
+    @classmethod
+    def apply_signature_state(cls, data: Dict[str, Any]) -> Dict[str, Any]:
+        """Fail-closed on execution: an unverified payload may inform, not act.
+
+        The banner still reports that a newer version exists, but
+        `update_command` is blanked and `update_blocked` is set, so no dialog or
+        notification can run a command on the strength of an unverified answer.
+        """
+        out = dict(data or {})
+        verified = cls.verify_signature(out)
+        out["signature_status"] = "verified" if verified else "unverified"
+        out["update_blocked"] = not verified
+        if verified:
+            out["update_command"] = cls.safe_update_command(out.get("update_command"))
+            out.pop("update_blocked_reason", None)
+        else:
+            out["update_command"] = ""
+            out["update_blocked_reason"] = (
+                "version response signature missing or invalid; nothing was executed"
+            )
+        return out
 
     _VERSION_RE = re.compile(r"v?\d{1,6}(?:\.\d{1,6}){0,3}(?:[-+][0-9A-Za-z.]{1,32})?")
 
@@ -265,7 +337,7 @@ class VersionChecker:
             checked_at = cached.get("checked_at", 0)
             ttl = int(cached.get("ttl", CACHE_TTL))
             if now - checked_at < ttl:
-                return cached
+                return cls.apply_signature_state(cached)
 
         # Offline fallback payload (cached only briefly, see FALLBACK_CACHE_TTL).
         # A failed check is NEVER "up to date": it records the failure state and
@@ -289,13 +361,14 @@ class VersionChecker:
         for k in ("last_os_notify_version", "last_os_notify_at"):
             if k in previous:
                 payload[k] = previous[k]
+        payload = cls.apply_signature_state(payload)
 
         # cache_only (panel boot seed): never touch the network. A matching
         # cache is returned as-is; a fresh data dir gets the offline payload so
         # the panel shows a failed-check state instead of "unknown" forever.
         if cache_only:
             if cache_matches:
-                return cached
+                return cls.apply_signature_state(cached)
             cls.save_cache(payload)
             return payload
 
@@ -317,13 +390,18 @@ class VersionChecker:
                     data = json.loads(resp.read().decode("utf-8"))
                     if not isinstance(data, dict):
                         raise ValueError("version check response is not an object")
+                    # Fail-closed before normalisation: a payload whose
+                    # signature does not verify keeps its banner but loses
+                    # the command, so nothing is executed on its word.
+                    data = cls.apply_signature_state(data)
                     data["checked_at"] = now
                     # Provenance for the panel: where this answer came from and
                     # that the check itself succeeded.
                     data["source"] = "network"
                     data.setdefault("state", "ok")
                     # Never let the network choose what runs locally.
-                    data["update_command"] = cls.safe_update_command(data.get("update_command"))
+                    if not data.get("update_blocked"):
+                        data["update_command"] = cls.safe_update_command(data.get("update_command"))
                     data["latest_version"] = cls.safe_version(data.get("latest_version"), current_version)
                     # Guarantee client_version is recorded in cache
                     if not data.get("client_version"):
@@ -380,7 +458,14 @@ class VersionChecker:
         force_update = info.get("force_update", False)
         update_available = info.get("update_available", False)
         latest = info.get("latest_version", current_version)
-        cmd = cls.safe_update_command(info.get("update_command"))
+        blocked = bool(info.get("update_blocked"))
+        cmd = "" if blocked else cls.safe_update_command(info.get("update_command"))
+        if blocked:
+            _hint = f"{BOLD}tokensafe update{RESET}{RED} yourself (response not signed)"
+            _soft = f"{BOLD}tokensafe update{RESET}{CYAN} yourself (response not signed)"
+        else:
+            _hint = f"{BOLD}{cmd}{RESET}{RED}"
+            _soft = f"{BOLD}{cmd}{RESET}{CYAN}"
 
         # Sanity check: never show banner for downgrade or equal version
         if update_available and not cls.is_newer_version(latest, current_version):
@@ -391,13 +476,13 @@ class VersionChecker:
             return (
                 f"\n{RED}{BOLD}╔════════════════════════════════════════════════════════════════════════╗{RESET}\n"
                 f"{RED}{BOLD}║ 🚨 CRITICAL UPDATE REQUIRED: TokenSafe v{current_version} is deprecated!          ║{RESET}\n"
-                f"{RED}║ Please run {BOLD}{cmd}{RESET}{RED} immediately to continue using TokenSafe.   ║{RESET}\n"
+                f"{RED}║ Please run {_hint} immediately to continue using TokenSafe.   ║{RESET}\n"
                 f"{RED}{BOLD}╚════════════════════════════════════════════════════════════════════════╝{RESET}\n"
             )
         elif update_available:
             return (
                 f"\n{CYAN}💡 TokenSafe update available: {DIM}v{current_version}{RESET}{CYAN} → {GREEN}{BOLD}v{latest}{RESET}{CYAN}"
-                f" (run {BOLD}{cmd}{RESET}{CYAN} to upgrade){RESET}\n"
+                f" (run {_soft} to upgrade){RESET}\n"
             )
 
         return None
@@ -412,7 +497,8 @@ class VersionChecker:
         cls,
         current_version: str = CURRENT_VERSION,
         latest_version: str = CURRENT_VERSION,
-        update_command: str = "tokensafe update"
+        update_command: str = "tokensafe update",
+        update_blocked: bool = False
     ) -> bool:
         """
         Displays a native OS desktop popup dialog with English texts and 'Update Now' / 'Later' buttons.
@@ -420,7 +506,11 @@ class VersionChecker:
 
         `update_command` is re-validated here (defense in depth): whatever the
         caller passes, only an ALLOWED_UPDATE_COMMANDS entry is ever executed.
+        `update_blocked` refuses the dialog outright when the version payload
+        carried no valid signature: the banner may inform, nothing may run.
         """
+        if update_blocked:
+            return False
         update_command = cls.safe_update_command(update_command)
         current_version = cls.safe_version(current_version)
         latest_version = cls.safe_version(latest_version, current_version)
@@ -578,6 +668,10 @@ class VersionChecker:
         # A failed check is not an update: never dispatch a dialog from the
         # offline fallback payload (its verdict is last-known, not verified).
         if str(info.get("state") or "") in ("offline", "error"):
+            return False
+        if info.get("update_blocked"):
+            # Unverified payload: the banner may say an update exists, but a
+            # popup exists only to run a command, so it is refused here.
             return False
         update_available = info.get("update_available", False)
         latest = cls.safe_version(info.get("latest_version", current_version), current_version)

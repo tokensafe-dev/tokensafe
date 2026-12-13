@@ -2,6 +2,192 @@
 
 ## Unreleased
 
+### Added — `tokensafe config`, and a way back from a bad edit
+
+`data/config.json` was editable from two places that did not agree: the panel's
+`PUT /api/config` accepted two keys with its own validation, and the CLI
+accepted nothing. Both now go through one registry in `tokensafe/config_store.py`
+(`mcp_enforcement`, `verify_default`, `history_fold_min_pct`,
+`telemetry_disabled`), so the UI and `tokensafe config set` cannot accept
+different values or spell the same value differently.
+
+Every write is snapshotted first — full documents in `data/config-history/`,
+last 20, because the file is a few hundred bytes and a document cannot
+half-apply. `tokensafe config [show | path | set KEY VALUE | unset KEY |
+restore [ID] [--list]] [--json]` shows the file, names the env var that would
+*silently win* over the value just written (`TOKENSAFE_MCP_ENFORCEMENT` and
+friends), and undoes a bad set. The pre-restore state is snapshotted too, so
+`restore` is itself reversible.
+
+### Added — `tokensafe telemetry` says what leaves the machine, and switches it off without a shell profile
+
+`TOKENSAFE_TELEMETRY_DISABLED=1` was the only switch, which asks a user to edit a
+shell profile — and an agent started from a desktop app inherits no profile at
+all. `tokensafe telemetry off` now writes `telemetry_disabled` to
+`data/config.json`, and `_telemetry_disabled()` (the gate every sync path checks
+before dialling out) reads either one. `status` answers from local state with no
+network: consent, endpoint, pending and synced counts, last attempt as `3h ago`,
+consecutive failures and the last error, licence state.
+
+`preview` is the part that mattered: it composes the *next request body* through
+the same row reader and the same field mapping the sender uses
+(`_format_event_row`), so a preview cannot flatter the payload it describes.
+Nothing is sent, and the licence key and machine id are reduced by
+`mask_secret()` to a head plus a length — enough to confirm "my key, not someone
+else's", not enough to authorise anything from a terminal screenshot. The
+preview also prints the list of things that are never sent (prompt text, code,
+file paths, repository names, session ids).
+
+### Fixed — a version answer cannot start an install unless the server signed it
+
+The updater took `update_command` from an HTTP response and ran it, filtered by
+an allowlist — which decides what *may* run, never whether the server asked. A
+DNS or proxy answer that named an allowed command still ran. The version
+response now carries an Ed25519 `signature` over
+`tokensafe-version-v1\n<latest_version>\n<min_supported_version>\n<update_available>\n<force_update>\n<update_command>\n<signed_at>`,
+verified against the embedded public key (plus retired keys, for rotation); an
+environment variable cannot substitute the key, which is the point of pinning it
+in the client.
+
+Fail-closed on execution, not on information: an unsigned or malformed payload
+keeps its banner — a newer version exists — but `update_command` is blanked and
+`update_blocked` is set, so no dialog, notification or auto-update can run on
+its word, and the banner says so. The same check runs on a cache hit, on the
+`cache_only` panel seed and on the offline fallback, because any of those can be
+the payload that reaches the notifier. The API signs with a key of its own
+(`pkg/crypto/license.go`, `pkg/services/version_message.go`), not the licence
+key.
+
+### Added — `verify` picks the tests the import graph reaches, and says when it cannot
+
+`_select_python_test_targets` mapped `pkg/a.py` to `tests/test_a.py` and gave up
+on anything else, so editing a helper that `pkg/b.py` imports ran either the
+whole suite or nothing. `project_commands.select_impact_tests()` walks the
+cached import graph *backwards* from the edited files — `pkg/a.py` ← `pkg/b.py`
+← `tests/test_b.py` counts — and keeps the nodes that are tests by name
+(`test_*`, `*.test.ts`) or by directory (`tests/`, `__tests__/`), with an edited
+test file kept as-is. The walk is bounded at 500 nodes.
+
+An empty answer is never a licence to run fewer tests: `graph-cold` and
+`no-impact-tests` fall back to the name mapping, and the note travels in
+`ResolvedCommand` so `--verbose` can say which one answered. The same selection
+now feeds the JS runner — appended after `--` for `npm`/`pnpm`, directly for
+yarn, bun and a local binary.
+
+### Fixed — an edit stores the diff baseline it will be compared against
+
+`diff_since` compared a file against a baseline recorded when it was *read*, so
+the first read after an `apply_edits` was diffed against pre-edit text and never
+reported `hash_matches`. The edit now stores the post-edit bytes (files up to
+128 KiB) with their `mtime_ns` and version, and the edit response carries
+`ver=<hex>` per file so the client can ask for `diff_since=ver=…` without a
+round-trip. Baselines are keyed by `realpath`, not `abspath`: macOS reports the
+same file as `/var/...` and `/private/var/...` on consecutive calls, and two
+keys for one file made an edit look like a missed read.
+
+### Fixed — a compacted tool output no longer replaces the output it summarizes
+
+Both hooks answered `PostToolUse` with `{"decision": "block", "reason": …}`,
+which *replaces* the tool result: the model was handed a summary and told it was
+the output, with no way to know what it had not seen. They now return
+`hookSpecificOutput.additionalContext` instead — the summary sits beside the real
+output, framed as TokenSafe's words.
+
+The compaction gate was the other half. `compact_tool_output` reduced any shell
+output over 400 chars, so `cat run.log` that happened to contain
+`Tests: 5 passed` became a verdict; it now takes the command that produced the
+output and refuses anything that is not a test runner
+(`pytest`, `python -m unittest`, `go test`, `cargo test`, `bun test`,
+`tox`/`nox`, `npm|yarn|pnpm|bun test`, `vitest`, `jest`, `tokensafe tests`),
+matched per stage so `cd api && pytest -q` answers. `_extract_tool_stdout` no
+longer invents an exit code from a `success`/`error` flag — only an explicit
+exit code counts, which stops "PASS" being printed for a command whose status
+was unknown — and the Blender reducer requires a resolved code as well. The
+`TOOL_OUTPUT_COMPACT` metric records the original token count as `optimized`
+with `mode: "advisory"`, because nothing was actually removed.
+
+### Added — `guard explain` names the rewrite rules, and one switch turns them all off
+
+`tokensafe guard explain "…"` printed a status and, when blocked, the sanitized
+form to run instead — with no rule name, and nothing at all for the commands
+that are *allowed* but still rewritten (`git status` → `git status -sb`, pytest
+traceback shortening). It now prints each rule that would fire with its detail,
+the command line that actually runs, and the tokens it saves. The rules come
+from `CommandSanitizer.explain()`, so the CLI cannot describe a rewrite the
+sanitizer would not perform.
+
+`TOKENSAFE_SANITIZE_DISABLE=1` (also `true`/`yes`/`on`) turns every rule off and
+returns the command byte-identical — for a wrapper that needs its exact argv, or
+a CI action that diffs its command line. `rewrite_policy()` reports
+`{enabled, source, env, value}`, so `explain` says "off, and why" rather than
+leaving the user to wonder why nothing was rewritten.
+
+### Fixed — a proxied session's warm prefix is no longer rewritten by its own folds
+
+The history fold rewrites tool results and thinking blocks to save tokens; on a
+warm cache those rewrites sit *before* the cached prefix and buy a full cache
+rebuild — the cost the fold exists to avoid. The proxy now remembers where the
+warm prefix ended (the message count of the last request that reported
+`sse_cached > 0`, per key fingerprint and model, cleared on a cold restart) and
+passes it as `frozen_from` to `fold_tool_results` and `fold_aged_thinking`:
+nothing before the boundary is touched, and a fold that starts at or after it is
+reported as `cache_free_fold` with a zero break cost in `evaluate_fold_roi`
+instead of being deferred by the ROI gate.
+
+### Fixed — media an OpenAI-dialect upstream cannot carry is a stated omission, not a silent drop
+
+`_strip_anthropic_side_channels` popped `_tokensafe_media` unconditionally, so a
+Read of a screenshot routed to an OpenAI-dialect upstream reached the model with
+no image and no trace of one: the model answered as if it had seen the file.
+The media becomes an explicit marker instead — `[2 image blocks omitted: the
+routed upstream speaks the OpenAI dialect, whose tool messages carry text only.
+You did not see this content.]` — counted by block type, prepended to a block
+list without collapsing its shape, and folded in with the existing `[tool error]`
+marker rather than stringifying it.
+
+### Fixed — a config backup rotation steps over a directory instead of aborting
+
+Some setups keep `<config>.backup.2/` as a directory of their own snapshots.
+`os.replace` onto a directory raises `IsADirectoryError`, which aborted the whole
+rotation inside one `try`, so the config being rewritten was left with no backup
+at all. Rotation now skips directories, both for a source and a destination, and
+the new copy lands in the first free `.backup[.N]` slot.
+
+### Fixed — tsconfig aliases inherited from a package, and patterns with two stars
+
+Two alias shapes resolved to nothing, and an alias that resolves to nothing is
+indistinguishable from a repository that does not use it: imports stay unlinked
+and the graph quietly answers "no dependents".
+
+`extends` naming an npm package (`@tsconfig/node20/tsconfig.json`,
+`astro/tsconfigs/strict`) was dropped on purpose — the old comment said package
+configs "carry no repo aliases" — so the whole chain behind them was lost. A
+bare specifier is now resolved the way TypeScript resolves it: `<pkg>/<path>`
+inside a `node_modules`, `<pkg>/tsconfig.json` when no path is given, walking up
+from the config so a monorepo package inherits the root's toolchain. Aliases
+declared *in* a package config anchor at the repository root, the only frame in
+which they can point at real sources.
+
+`compilerOptions.paths` patterns with more than one `*` (`@app/*/ui/*`) matched
+nothing, because the matcher split on the first star and compared the remainder
+as one suffix. Patterns are now matched segment by segment, left to right, so the
+single-star case answers exactly what it did before and the two-star case
+resolves. `extends` also honours a `baseUrl` that a parent declared, instead of
+resolving `paths` against the child.
+
+### Fixed — a batch search reports the same coverage a single search does
+
+Batch queries printed `_capped` or `_partial` but never how much of the tree they
+actually read, so "37 matches" from a batch looked as complete as a full scan —
+the single-query tool had said `scanned 37/1,920 files` all along. Each batch
+query now ends with the same `_coverage:` line and the same vocabulary:
+`scanned X/Y files, complete`, `stopped at the result cap; scanned X files, total
+unknown`, or `partial: <budget>`. `total unknown` is used where a streaming
+search stopped before enumerating the tree; a ripgrep answer, which reports hits
+and not bytes read, claims no number at all.
+
+## 5.15.0 — 2026-12-13
+
 ### Added — `tokensafe mistakes prune` clears the rows the guard already ignores
 
 Moving the loop counter out of the summary and refusing a target-less loop left
@@ -176,6 +362,8 @@ it does on macOS and Linux; if `schtasks` refuses the task, the proxy is still
 started now and the message says it will not survive a logoff. `proxy off` ends
 and deletes the task and removes both launcher files.
 
+## 5.14.5 — 2026-12-12
+
 ### Fixed — the OUMV adoption share no longer counts workspaces OUMV cannot serve
 
 `oumv_call_share` divided oumv calls by *every* tool call, so a Python-only
@@ -269,6 +457,8 @@ makes, and the proxy only sees a request stream. The block is capped at ~220
 tokens, memoized for a minute, and skipped when the system prompt already
 carries its marker, so it does not double up with the hook.
 
+## 5.14.3 — 2026-12-12
+
 ### Fixed — `replacement_file` no longer deletes what it should replace
 
 A hunk that names `replacement_file` and also sends the schema-required
@@ -338,6 +528,8 @@ Output tokens per solved task came out +4.3 % (927.5 against 889.0), which is
 inside the noise band — the difference is 39 tokens with a standard error of
 114 over 15 runs per arm (z = 0.34). The per-task split and the command are in
 `docs/rule-v2-candidate.md`; every string the tests pin survived.
+
+## 5.14.2 — 2026-12-12
 
 ### Added — where a heavy request's tokens actually go
 
