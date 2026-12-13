@@ -239,7 +239,17 @@ profile switch inside ZCode, or a Cursor restart after wiring, matters.
 
 ## Platforms
 
-launchd (macOS) and systemd (Linux) are the only keep-alive backends. On Windows
-the proxy runs only while `tokensafe proxy` is open in a terminal: `proxy on`
-registers the model routes, prints that fact, and wires nobody, since pointing an
-agent at a port nothing listens on would only break it.
+Three keep-alive backends, one per OS: launchd (macOS), a systemd user unit
+(Linux) and a per-user Task Scheduler logon task (Windows). `proxy on` installs
+the backend, starts it immediately (a logon task would otherwise wait for the
+next logon) and only then wires the agents — never before `/health` answers.
+
+On Windows the task starts `wscript.exe` with a hidden window, which runs
+`%USERPROFILE%\.tokensafe\bin\proxy-daemon.cmd`, which appends the proxy's output
+to `%USERPROFILE%\.tokensafe\data\proxy.log` — the same file the other two
+backends write. No console flashes at logon, and no admin rights are needed.
+
+The task is not a supervisor: it starts the proxy at logon and on `proxy on`. If
+the process dies mid-session, `proxy status` shows `Health: ✖` and `proxy on`
+starts it again. `proxy off` ends the task, deletes it and removes both launcher
+files along with the agent wiring.

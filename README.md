@@ -682,7 +682,7 @@ TokenSafe ships two layers, and they cover different agents.
 **Layer 2 — the local proxy** on `127.0.0.1:8765`. It does the work that only an HTTP hop can do: fold aged tool results in flight, fold catalogs and aged thinking, stage the ingress prompt, clamp effort, govern epoch rollover, prune cold tools, normalise the prompt cache, and route a model to its provider. It runs only for agents whose LLM traffic actually reaches it — an agent with no configurable base URL gets Layer 1 and nothing from Layer 2.
 
 ```bash
-tokensafe proxy on      # installs a keep-alive daemon (launchd/systemd), wires every agent it safely can
+tokensafe proxy on      # installs a keep-alive daemon (launchd/systemd/Task Scheduler), wires every agent it safely can
 tokensafe proxy status  # health, wired agents, model routes, last traffic
 tokensafe proxy off     # rollback: removes every wiring it added (previous values restored)
 ```

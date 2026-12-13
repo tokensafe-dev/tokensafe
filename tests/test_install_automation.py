@@ -62,6 +62,109 @@ class ProxyAssertionPlatformTest(unittest.TestCase):
         proxy_on.assert_called_once()
 
 
+class ProxyDaemonWindowsTest(unittest.TestCase):
+    """Windows keep-alive: a per-user logon task, started in the same command.
+
+    There is no launchd/systemd equivalent, so `proxy on` used to give up on
+    Windows and leave every agent unwired. The task starts `wscript` (no console
+    window) which runs a `.cmd` that appends to the same proxy.log.
+    """
+
+    class _Res:
+        def __init__(self, returncode=0, stdout="", stderr=""):
+            self.returncode = returncode
+            self.stdout = stdout
+            self.stderr = stderr
+
+    def _install(self, schtasks_rc=0, health=False):
+        import os
+        import tempfile
+        calls = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append(list(cmd))
+            if cmd[0] == "schtasks" and "/Create" in cmd:
+                return self._Res(schtasks_rc, stderr="" if schtasks_rc == 0 else "Access is denied.")
+            return self._Res(0)
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.object(installer, "HOME", tmp), \
+             patch.object(installer.sys, "platform", "win32"), \
+             patch.object(installer.AgentInstaller, "proxy_health", return_value=health), \
+             patch.object(installer.subprocess, "run", side_effect=fake_run):
+            ok, msg = installer.AgentInstaller.install_proxy_daemon()
+            files = {}
+            for name in ("proxy-daemon.cmd", "proxy-daemon.vbs"):
+                path = os.path.join(tmp, ".tokensafe", "bin", name)
+                files[name] = open(path, encoding="utf-8").read() if os.path.exists(path) else ""
+        return ok, msg, calls, files
+
+    def test_a_logon_task_is_installed_and_started_at_once(self):
+        ok, msg, calls, files = self._install()
+        self.assertTrue(ok, msg)
+        self.assertIn("Task Scheduler", msg)
+        created = [c for c in calls if c[0] == "schtasks" and "/Create" in c]
+        self.assertEqual(len(created), 1)
+        create = created[0]
+        self.assertIn("ONLOGON", create)
+        self.assertIn("/RL", create)
+        self.assertIn("LIMITED", create)
+        self.assertTrue(any("proxy-daemon.vbs" in a for a in create))
+        # ONLOGON alone would wait for the next logon; the wiring step needs a
+        # live port in this very run.
+        self.assertTrue(any(c[0] == "schtasks" and "/Run" in c for c in calls))
+        self.assertIn("-m tokensafe.proxy 8765", files["proxy-daemon.cmd"])
+        self.assertIn("proxy.log", files["proxy-daemon.cmd"])
+        self.assertIn(", 0, False", files["proxy-daemon.vbs"])
+
+    def test_a_live_proxy_is_not_started_twice(self):
+        ok, msg, calls, _files = self._install(health=True)
+        self.assertTrue(ok, msg)
+        self.assertFalse(any(c[0] == "schtasks" and "/Run" in c for c in calls))
+
+    def test_a_refused_task_still_starts_the_proxy_and_says_it_will_not_survive(self):
+        ok, msg, calls, files = self._install(schtasks_rc=1)
+        self.assertFalse(ok)
+        self.assertIn("refused", msg)
+        self.assertIn("logoff", msg)
+        self.assertTrue(any(c[0].endswith("wscript.exe") or c[0] == "wscript" for c in calls))
+        self.assertIn("tokensafe.proxy", files["proxy-daemon.cmd"])
+
+    def test_proxy_off_removes_the_task_and_both_launchers(self):
+        import os
+        import tempfile
+
+        calls = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append(list(cmd))
+            return self._Res(0)
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.object(installer, "HOME", tmp), \
+             patch.object(installer.sys, "platform", "win32"), \
+             patch.object(installer.subprocess, "run", side_effect=fake_run):
+            cmd_path, vbs_path = installer.AgentInstaller._windows_daemon_paths()
+            os.makedirs(os.path.dirname(cmd_path), exist_ok=True)
+            for path in (cmd_path, vbs_path):
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write("x")
+            ok, msg = installer.AgentInstaller.remove_proxy_daemon()
+            self.assertTrue(ok, msg)
+            self.assertIn("logon task", msg)
+            self.assertFalse(os.path.exists(cmd_path))
+            self.assertFalse(os.path.exists(vbs_path))
+        deleted = [c for c in calls if c[0] == "schtasks" and "/Delete" in c]
+        self.assertEqual(len(deleted), 1)
+        self.assertIn("/F", deleted[0])
+
+    def test_windows_counts_as_a_daemon_platform(self):
+        with patch.object(installer.sys, "platform", "win32"):
+            self.assertTrue(installer.AgentInstaller._proxy_daemon_supported())
+        with patch.object(installer.sys, "platform", "aix"):
+            self.assertFalse(installer.AgentInstaller._proxy_daemon_supported())
+
+
 class DoctorFixProjectRulesTest(unittest.TestCase):
     def test_doctor_fix_writes_project_rules_only_with_the_flag(self):
         from tokensafe import cli, install_hygiene
