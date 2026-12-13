@@ -127,6 +127,26 @@ def discover_transcript_paths(
     return unique[:limit]
 
 
+# A transcript is append-only and can reach tens of megabytes; the turn footer
+# only needs the recent PLANNER_RESPONSE rows, so read the tail and say so.
+MAX_USAGE_TAIL_BYTES = 8 * 1024 * 1024
+# (path, mtime, size) -> result. A `session_context(action='turn')` call used to
+# re-parse the whole file every turn; on a 40 MB transcript that alone blew the
+# 8 s transport budget.
+_USAGE_CACHE: Dict[Tuple[str, float, int], Optional[Dict[str, Any]]] = {}
+_USAGE_CACHE_MAX = 32
+
+
+def _read_usage_tail(file_path: str, size: int) -> Tuple[List[str], bool]:
+    """Lines from the last MAX_USAGE_TAIL_BYTES, without a partial first row."""
+    truncated = size > MAX_USAGE_TAIL_BYTES
+    with open(file_path, "r", encoding="utf-8", errors="replace") as handle:
+        if truncated:
+            handle.seek(size - MAX_USAGE_TAIL_BYTES)
+            handle.readline()  # discard the line the seek landed inside
+        return handle.readlines(), truncated
+
+
 def usage_from_transcript(file_path: str) -> Optional[Dict[str, Any]]:
     """Sum/peak the Antigravity PLANNER_RESPONSE usage fields.
 
@@ -136,39 +156,48 @@ def usage_from_transcript(file_path: str) -> Optional[Dict[str, Any]]:
     """
     if not file_path or not os.path.isfile(file_path):
         return None
+    try:
+        stat_result = os.stat(file_path)
+    except OSError:
+        return None
+    cache_key = (os.path.abspath(file_path), stat_result.st_mtime, stat_result.st_size)
+    if cache_key in _USAGE_CACHE:
+        return _USAGE_CACHE[cache_key]
+
     input_tokens = cache_read_tokens = output_tokens = 0
     peak = last = steps = 0
     try:
-        with open(file_path, "r", encoding="utf-8", errors="replace") as handle:
-            for line in handle:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    record = json.loads(line)
-                except ValueError:
-                    continue
-                if not isinstance(record, dict):
-                    continue
-                if str(record.get("type") or "") != "PLANNER_RESPONSE":
-                    continue
-                try:
-                    inp = int(record.get("input_tokens") or 0)
-                    cache = int(record.get("cache_read_tokens") or 0)
-                    out = int(record.get("output_tokens") or 0)
-                except (TypeError, ValueError):
-                    continue
-                input_tokens += inp
-                cache_read_tokens += cache
-                output_tokens += out
-                steps += 1
-                last = inp + cache
-                peak = max(peak, last)
+        lines, tail_truncated = _read_usage_tail(file_path, stat_result.st_size)
+        for line in lines:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                record = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(record, dict):
+                continue
+            if str(record.get("type") or "") != "PLANNER_RESPONSE":
+                continue
+            try:
+                inp = int(record.get("input_tokens") or 0)
+                cache = int(record.get("cache_read_tokens") or 0)
+                out = int(record.get("output_tokens") or 0)
+            except (TypeError, ValueError):
+                continue
+            input_tokens += inp
+            cache_read_tokens += cache
+            output_tokens += out
+            steps += 1
+            last = inp + cache
+            peak = max(peak, last)
     except OSError:
         return None
     if not steps:
+        _remember_usage(cache_key, None)
         return None
-    return {
+    result = {
         "input_tokens": input_tokens,
         "cache_read_tokens": cache_read_tokens,
         "output_tokens": output_tokens,
@@ -178,6 +207,18 @@ def usage_from_transcript(file_path: str) -> Optional[Dict[str, Any]]:
         "measurement": "measured",
         "source": f"transcript_usage:{os.path.basename(file_path)}",
     }
+    if tail_truncated:
+        # Honest label: the totals cover the tail window, not the whole file.
+        result["tail_truncated"] = True
+        result["tail_bytes"] = MAX_USAGE_TAIL_BYTES
+    _remember_usage(cache_key, result)
+    return result
+
+
+def _remember_usage(key: Tuple[str, float, int], value: Optional[Dict[str, Any]]) -> None:
+    if len(_USAGE_CACHE) >= _USAGE_CACHE_MAX:
+        _USAGE_CACHE.clear()
+    _USAGE_CACHE[key] = value
 
 
 def analyze_transcript(file_path: str, agent_type: str = "antigravity") -> Dict[str, Any]:

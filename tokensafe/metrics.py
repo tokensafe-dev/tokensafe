@@ -1218,6 +1218,42 @@ class MetricsTracker:
             "total": len(samples),
         }
 
+    def get_lifetime_measured_tokens(self) -> int:
+        """Lifetime measured savings: the rollup row plus the live measured events.
+
+        The turn footer quotes this one number, so it must agree with the
+        dashboard: `get_summary()` adds `active_saved_measured` to the same
+        rollup column. What it must not do on the turn path is the rest of
+        `get_summary()` — read every event row and re-parse every OUTPUT_GUARD
+        payload — which is why `session_context(action='turn')` could exceed the
+        8 s transport budget on a large database. Two aggregates, no parsing.
+
+        The rollup only accrues pruned events, so a fresh install (nothing
+        pruned yet) reads 0 from it: the live sum is what makes the footer
+        correct before the first prune.
+        """
+        with self._get_connection() as conn:
+            rollup = 0
+            try:
+                row = conn.execute(
+                    "SELECT measured_saved_tokens FROM lifetime_aggregates WHERE id = 1"
+                ).fetchone()
+                if row:
+                    rollup = int(row["measured_saved_tokens"] or 0)
+            except (sqlite3.Error, TypeError, ValueError, IndexError):
+                rollup = 0
+            live = 0
+            try:
+                row = conn.execute(
+                    "SELECT COALESCE(SUM(saved_tokens), 0) AS live FROM events"
+                    " WHERE measurement = 'measured'"
+                ).fetchone()
+                if row:
+                    live = int(row["live"] or 0)
+            except (sqlite3.Error, TypeError, ValueError, IndexError):
+                live = 0
+        return rollup + live
+
     def get_summary(self) -> Dict[str, Any]:
         """Returns cumulative statistics across all sessions, including lifetime rollups."""
         with self._get_connection() as conn:
@@ -2498,8 +2534,10 @@ class MetricsTracker:
                         session_saved = session_measured + session_estimated
                     session_known = True
 
-        summary = self.get_summary()
-        total_measured = int(summary.get("total_saved_tokens_measured") or 0)
+        # The footer needs one lifetime number. get_summary() aggregates every
+        # event row and re-parses every OUTPUT_GUARD payload for a dashboard it
+        # does not build here; on a warm DB that scan was the turn path's cost.
+        total_measured = int(self.get_lifetime_measured_tokens())
         if not conv:
             note = (
                 "turn boundary unknown: the MCP server could not bind this call to a host "
