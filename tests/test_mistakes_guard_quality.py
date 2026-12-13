@@ -144,6 +144,87 @@ class LoopRecordingTest(_IsolatedLedger):
         self.assertEqual(MistakesLedger.list_mistakes(project_root=self.ws), [])
 
 
+class PruneTest(_IsolatedLedger):
+    """`mistakes prune` drops rows that cannot guide anyone, and nothing else."""
+
+    def _ledger_path(self):
+        return os.path.join(self.ws, ".tokensafe", "mistakes.jsonl")
+
+    def _seed(self, rows):
+        path = self._ledger_path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as fh:
+            for row in rows:
+                fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+        return path
+
+    def _rows(self):
+        with open(self._ledger_path(), encoding="utf-8") as fh:
+            return [json.loads(line) for line in fh if line.strip()]
+
+    def test_a_dry_run_reports_without_touching_the_file(self):
+        legacy = {"id": "a", "summary": "Tool 'Read' stuck in 300x loop with target:",
+                  "timestamp": time.time(), "active": True}
+        self._seed([legacy])
+        before = os.stat(self._ledger_path()).st_mtime_ns
+        result = MistakesLedger.prune_ledger(self._ledger_path(), dry_run=True)
+        self.assertEqual(result["removed"], 1)
+        self.assertTrue(result["dry_run"])
+        self.assertEqual(len(self._rows()), 1)
+        self.assertEqual(os.stat(self._ledger_path()).st_mtime_ns, before)
+
+    def test_apply_drops_only_the_unactionable_rows(self):
+        now = time.time()
+        self._seed([
+            {"id": "1", "summary": "Tool 'Read' stuck in 255x loop with target:", "timestamp": now - 50, "active": True},
+            {"id": "2", "summary": "Command failed (exit 1): pytest -q tests/test_x.py", "timestamp": now - 40, "active": True},
+            {"id": "3", "summary": "Tool 'Bash' stuck in a loop with the same arguments: echo hello", "timestamp": now - 30, "active": True},
+            {"id": "4", "summary": "", "timestamp": now - 20, "active": True},
+            {"id": "5", "summary": "Reverted change: async rewrite of the scheduler", "timestamp": now - 10, "active": True},
+        ])
+        result = MistakesLedger.prune_ledger(self._ledger_path(), dry_run=False)
+        self.assertEqual(result["removed"], 2, result)
+        self.assertEqual(result["kept"], 3)
+        self.assertFalse(result["dry_run"])
+        self.assertEqual([row["id"] for row in self._rows()], ["2", "3", "5"])
+        # The ledger still reads back through the normal path.
+        self.assertEqual(len(MistakesLedger.list_mistakes(project_root=self.ws, active_only=False)), 3)
+
+    def test_a_second_run_is_a_no_op(self):
+        self._seed([{"id": "1", "summary": "Tool 'Read' stuck in 9x loop with target:", "active": True}])
+        MistakesLedger.prune_ledger(self._ledger_path(), dry_run=False)
+        again = MistakesLedger.prune_ledger(self._ledger_path(), dry_run=False)
+        self.assertEqual(again["removed"], 0)
+        self.assertTrue(again["dry_run"], "nothing removed means nothing written")
+
+    def test_an_unparsable_line_is_not_ours_to_delete(self):
+        path = self._ledger_path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write('{"id": "1", "summary": "Tool \'Read\' stuck in 9x loop with target:"}\n')
+            fh.write("{not json at all\n")
+        result = MistakesLedger.prune_ledger(path, dry_run=False)
+        self.assertEqual(result["removed"], 1)
+        with open(path, encoding="utf-8") as fh:
+            self.assertIn("{not json at all", fh.read())
+
+    def test_discovery_finds_each_ledger_and_skips_vendor_dirs(self):
+        for sub in ("pkg-a", os.path.join("nested", "pkg-b")):
+            directory = os.path.join(self.ws, sub, ".tokensafe")
+            os.makedirs(directory, exist_ok=True)
+            with open(os.path.join(directory, "mistakes.jsonl"), "w", encoding="utf-8") as fh:
+                fh.write('{"id": "x", "summary": "kept"}\n')
+        vendored = os.path.join(self.ws, "node_modules", "dep", ".tokensafe")
+        os.makedirs(vendored, exist_ok=True)
+        with open(os.path.join(vendored, "mistakes.jsonl"), "w", encoding="utf-8") as fh:
+            fh.write('{"id": "y", "summary": "kept"}\n')
+        found = MistakesLedger.ledger_files(self.ws)
+        relative = {os.path.relpath(p, self.ws) for p in found}
+        self.assertIn(os.path.join("pkg-a", ".tokensafe", "mistakes.jsonl"), relative)
+        self.assertIn(os.path.join("nested", "pkg-b", ".tokensafe", "mistakes.jsonl"), relative)
+        self.assertFalse([p for p in relative if "node_modules" in p], relative)
+
+
 class OneLineHelperTest(unittest.TestCase):
     def test_collapse_and_cap(self):
         self.assertEqual(one_line("a\n b\t c"), "a b c")

@@ -3785,6 +3785,59 @@ def main(argv: Optional[List[str]] = None):
         if sub in ("clear", "reset"):
             c = MistakesLedger.clear_mistakes(os.getcwd())
             print(f"\033[32m✔ Cleared {c} mistake record(s).\033[0m")
+        elif sub in ("prune", "migrate", "cleanup"):
+            # Dead ends recorded before the empty-target filter cannot guide
+            # anyone, and the guard already drops them at injection time: they are
+            # only clutter in the file and in `mistakes list`. Dry run unless
+            # --yes, because this rewrites a ledger in place.
+            dry_run = not any(a in ("--yes", "-y") for a in args[1:])
+            scope_all = "--all" in args[1:]
+
+            def _workspace_root() -> str:
+                """`--all` means every ledger in the repo, not just this package's."""
+                if "--root" in args:
+                    idx = args.index("--root")
+                    if idx + 1 < len(args):
+                        return os.path.abspath(args[idx + 1])
+                path = os.getcwd()
+                while True:
+                    if os.path.isdir(os.path.join(path, ".git")):
+                        return path
+                    parent = os.path.dirname(path)
+                    if parent == path:
+                        return os.getcwd()
+                    path = parent
+
+            targets = (
+                MistakesLedger.ledger_files(_workspace_root(), max_depth=4)
+                if scope_all
+                else [os.path.join(os.getcwd(), ".tokensafe", "mistakes.jsonl")]
+            )
+            total_removed = 0
+            total_kept = 0
+            for ledger_path in targets:
+                if not os.path.exists(ledger_path):
+                    continue
+                result = MistakesLedger.prune_ledger(ledger_path, dry_run=dry_run)
+                total_removed += result["removed"]
+                total_kept += result["kept"]
+                if not result["removed"] and not result.get("error"):
+                    continue
+                shown = os.path.relpath(ledger_path, os.getcwd())
+                state = "\033[33mwould drop\033[0m" if dry_run else "\033[32mdropped\033[0m"
+                print(f"  {state} {result['removed']} of {result['removed'] + result['kept']} "
+                      f"row(s) in {shown}")
+                for example in result["examples"]:
+                    print(f"    \033[2m·\033[0m {example}")
+                if result.get("error"):
+                    print(f"    \033[31m{result['error']}\033[0m")
+            if total_removed == 0:
+                print("\033[32m✔ Nothing to prune: every recorded dead-end is actionable.\033[0m")
+            elif dry_run:
+                print(f"\n\033[33m○ Dry run: {total_removed} unactionable row(s) would go, "
+                      f"{total_kept} kept. Re-run with --yes to rewrite the ledger.\033[0m")
+            else:
+                print(f"\n\033[32m✔ Pruned {total_removed} unactionable row(s); {total_kept} kept.\033[0m")
         elif sub in ("record", "add"):
             reason = "Failed hypothesis"
             f_path = None

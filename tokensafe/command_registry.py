@@ -151,8 +151,11 @@ COMMANDS: Tuple[Command, ...] = (
        _ED, "tokensafe burn [--agent auto|zcode|claude_code|antigravity]",
        aliases=("burn-monitor",)),
     _c("mistakes", "Dead-end ledger for this project (anti-stuck memory).",
-       _ED, "tokensafe mistakes [list | clear | record --reason TEXT [--file PATH]]",
-       aliases=("deadends",)),
+       _ED, "tokensafe mistakes [list | clear | record --reason TEXT [--file PATH] | prune [--all] [--yes]]",
+       aliases=("deadends",),
+       details="prune drops rows the guard already refuses to inject (a summary cut at "
+               "'… with target:'); it is a dry run unless --yes, and --all covers every "
+               "ledger in the repository."),
     _c("injection-check", "Was a suspicious string ever delivered to the model?",
        _ED, "tokensafe injection-check \"<text>\" [--session ID] [--json]",
        aliases=("injection_check", "provenance"),
