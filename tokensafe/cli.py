@@ -3769,9 +3769,26 @@ def main(argv: Optional[List[str]] = None):
             if not entries:
                 print("No recorded dead-ends or reverts for this project.")
             else:
-                print(f"\n\033[1m\033[36m⚡ TOKENSAFE ANTI-STUCK DEAD-ENDS LEDGER ({len(entries)}) ⚡\033[0m\n")
+                # Group exactly as the guard groups: fifty rows that differ only
+                # in a loop counter are one dead-end, and listed as fifty they
+                # hide every other entry in the ledger.
+                grouped = {}
                 for e in entries:
-                    print(f"  • \033[1m{e.get('file') or 'project'}\033[0m: {e.get('summary')} [{e.get('source')}]")
+                    key = MistakesLedger._guard_key(e.get("summary"))
+                    bucket = grouped.setdefault(key, {"entry": e, "count": 0})
+                    bucket["count"] += 1
+                    if float(e.get("timestamp") or 0) > float(bucket["entry"].get("timestamp") or 0):
+                        bucket["entry"] = e
+                print(f"\n\033[1m\033[36m⚡ TOKENSAFE ANTI-STUCK DEAD-ENDS LEDGER "
+                      f"({len(grouped)} distinct of {len(entries)}) ⚡\033[0m\n")
+                for bucket in sorted(grouped.values(),
+                                     key=lambda b: float(b["entry"].get("timestamp") or 0)):
+                    e = bucket["entry"]
+                    age = MistakesLedger._age_label(e.get("timestamp"), time.time())
+                    times = f" \033[2m×{bucket['count']}\033[0m" if bucket["count"] > 1 else ""
+                    summary = " ".join(str(e.get("summary") or "").split())
+                    print(f"  • \033[1m{e.get('file') or 'project'}\033[0m: {summary}{times} "
+                          f"[\033[2m{age}, {e.get('source')}\033[0m]")
                 guard = MistakesLedger.get_guard_prompt(project_root=os.getcwd())
                 if guard:
                     print(f"\n\033[33mActive prompt guard:\033[0m\n{guard}\n")

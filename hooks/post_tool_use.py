@@ -32,6 +32,30 @@ def _should_skip_fast() -> bool:
         pass
     return False
 
+def _failure_summary(cmd: str, exit_code, output: str) -> str:
+    """One line that says which command died and what killed it.
+
+    The guard that injects this later shows three lines total, so the line has to
+    identify the dead-end by itself: `python3 - <<'PY' import subprocess, time`
+    was neither a command one can recognize nor a reason to avoid anything. A
+    heredoc is therefore labelled as a script and the last output line — where a
+    shell error and a Python traceback both put their message — carries the why.
+    """
+    from tokensafe.mistakes import one_line
+
+    lines = [ln for ln in str(cmd or "").strip().splitlines() if ln.strip()]
+    if len(lines) > 1:
+        label = "multi-line script"
+    else:
+        label = one_line(cmd, 70)
+    out_lines = [ln for ln in str(output or "").strip().splitlines() if ln.strip()]
+    reason = one_line(out_lines[-1], 70) if out_lines else ""
+    summary = f"Command failed (exit {exit_code or 'err'}): {label}"
+    if reason and reason.lower() not in label.lower():
+        summary += f" — {reason}"
+    return one_line(summary, 200)
+
+
 def main():
     raw = ""
     try:
@@ -145,11 +169,13 @@ def main():
                     try:
                         from tokensafe.mistakes import MistakesLedger
                         hook_cwd = str(payload.get("cwd") or os.getcwd())
-                        summary = f"Command failed (exit {exit_code or 'err'}): {cmd[:60]}"
+                        summary = _failure_summary(cmd, exit_code, output_str)
                         MistakesLedger.record_failure(
                             summary=summary,
                             source="command_failure",
-                            details=output_str[:300],
+                            # The summary is what gets injected; the command itself
+                            # would otherwise be lost for a heredoc.
+                            details=f"$ {cmd[:300]}\n{output_str[:300]}",
                             project_root=hook_cwd
                         )
                     except Exception:

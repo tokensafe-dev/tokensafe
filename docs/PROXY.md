@@ -186,9 +186,14 @@ reached us. The proxy now injects the same guard the SessionStart hook and MCP
 
 ```text
 [TokenSafe Anti-Stuck Guard: Prior Dead-Ends to Avoid]:
-• src/cache.py: rewriting the key broke the warm path
-• team: one teammate already tried the same migration
+• 3h ago: src/cache.py: rewriting the key broke the warm path
+• 2d ago: team: one teammate already tried the same migration
 ```
+
+Every line carries its age, because the guard is scoped to the repository and
+not to the session: a dead-end from another agent's run two days ago is still
+this repository's fact, but it has to be legible as history. Entries older than
+`TOKENSAFE_MISTAKE_TTL_HOURS` (default 72) are not injected at all.
 
 - **Local dead-ends are always injected.** They are this machine's own ledger
   (`<repo>/.tokensafe/mistakes.jsonl`); sharing consent has nothing to do with

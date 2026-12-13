@@ -2,6 +2,40 @@
 
 ## Unreleased
 
+### Fixed — the Anti-Stuck Guard injects dead-ends an agent can act on
+
+The banner finally reaches the model (see the hook fix below) and immediately
+showed why its content had never been reviewed. A live Antigravity session
+received:
+
+    • Command failed (exit err): cd /Users/…/tokensafe-app/token
+    • apply_edits: apply_edits failed 2x in a row with the same arguments
+    • Command failed (exit err): python3 - <<'PY' import subprocess, time, os, urllib.request
+
+Three defects in one screen. A recorded heredoc kept its newlines, so one
+dead-end rendered as several broken fragments in a system message; the summary
+was `cmd[:60]`, cut mid-word, with no sign that it had been cut; and nothing
+said *when*, so a 50-hour-old command from another session read as this task's
+prior context. `record_failure` now stores a single line (`one_line`), the hook
+labels a heredoc as `multi-line script` and appends the last output line — where
+both a shell error and a Python traceback put their message — and the guard
+prints `just now` / `3h ago` / `2d ago` per entry and drops anything older than
+`TOKENSAFE_MISTAKE_TTL_HOURS` (default 72, 0 disables).
+
+Three more came out of the same ledger. One stuck tool wrote a row per loop
+iteration (`stuck in 255x`, `256x` … 46 rows), so the guard — which shows three
+lines — showed only that; the counter moved to `details`, the summary is
+counter-free, and the guard and `tokensafe mistakes` group by a digit-insensitive
+key (`mistakes` now prints "3 distinct of 50"). A loop with no target was
+recorded as `… stuck in 300x loop with target:` and is now skipped, as is any
+stored summary that ends in a colon. And `tests/test_burn_and_hooks.py` tripped
+the loop detector without a `cwd`, so a pytest run wrote
+`Tool 'Bash' stuck in 3x loop … echo hello` into this checkout's own ledger —
+the payload now carries one.
+
+`get_guard_prompt` also has a byte budget (420 chars, 96 per line) for the same
+reason the tool schemas do.
+
 ### Fixed — the suite is green under `pytest tests/`, not only `unittest`
 
 pytest is installed in `~/.tokensafe/venv` now, and `pytest tests/` found what

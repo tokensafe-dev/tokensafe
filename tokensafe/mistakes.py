@@ -11,6 +11,7 @@ Synergizes directly with:
 """
 
 import os
+import re
 import json
 import time
 import hashlib
@@ -22,6 +23,19 @@ from tokensafe.secret_redactor import SecretRedactor
 
 # (path, mtime, size) -> parsed entries: one hook run reads the ledger twice.
 _READ_CACHE: Dict[Tuple[str, float, int], List[Dict[str, Any]]] = {}
+
+
+def one_line(text: Any, limit: int = 0) -> str:
+    """Collapse a value to a single line, optionally capped with an ellipsis.
+
+    A recorded command can be a heredoc: the raw text carried newlines into the
+    ledger, and from there into a PreInvocation system message, where one
+    dead-end rendered as three broken fragments.
+    """
+    collapsed = " ".join(str(text or "").split())
+    if limit <= 0 or len(collapsed) <= limit:
+        return collapsed
+    return collapsed[: limit - 1].rstrip(" ,;:-/") + "…"
 
 
 def _find_project_mistakes_file(project_root: Optional[str] = None, create: bool = True) -> str:
@@ -78,14 +92,19 @@ class MistakesLedger:
             "source": source,
             "file": f_basename,
             "file_full": file_path or "",
-            "summary": summary.strip()[:200],
+            "summary": one_line(summary, 200),
+            # `details` is for a human reading the ledger, not for injection, so
+            # a traceback keeps its line breaks.
             "details": (details or "").strip()[:500],
             "active": True
         }
 
         entries = cls.list_mistakes(project_root=project_root, active_only=False)
 
-        # Deduplicate identical summary + file
+        # Deduplicate identical summary + file. Deliberately exact: the hybrid
+        # escalation policy counts the entries for one target, so collapsing
+        # "attempt 2"/"attempt 3" digits here would silently disarm force_ask.
+        # Loop counters are kept out of the summary in record_from_loop instead.
         filtered = [
             e for e in entries
             if not (e.get("file") == entry["file"] and e.get("summary") == entry["summary"])
@@ -141,11 +160,16 @@ class MistakesLedger:
         Anti-stuck synergy: converts a tripped LoopDetector event into a persistent mistake record.
         """
         target = args.get("Path") or args.get("path") or args.get("CommandLine") or args.get("command") or ""
-        target_str = str(target)
-        if len(target_str) > 80:
-            target_str = target_str[:80] + "..."
+        target_str = one_line(target, 80)
 
-        summary = f"Tool '{tool_name}' stuck in {repeats}x loop with target: {target_str}"
+        # A loop with no target ("Tool 'Read' stuck in 300x loop with target:")
+        # tells the next agent nothing it can avoid, so it is not a dead-end.
+        if not target_str:
+            return {}
+        # The repeat count stays in `details`, not in the summary: the ledger
+        # dedupes on the summary, and a counter in the text turned one stuck tool
+        # into a row per trip (255x, 256x, 257x … fifty of them).
+        summary = f"Tool '{tool_name}' stuck in a loop with the same arguments: {target_str}"
         fpath = args.get("Path") or args.get("path")
         return cls.record_failure(
             summary=summary,
@@ -370,6 +394,49 @@ class MistakesLedger:
             return False, f"Advisory: Prior failure recorded on '{target[:50]}': {last}"
         return False, ""
 
+    #: A guard entry is guidance for the work in front of the agent, not a
+    #: history lesson: a 50-hour-old truncated command from another session reads
+    #: as this task's prior context and is simply wrong. Override with
+    #: TOKENSAFE_MISTAKE_TTL_HOURS (0 disables the age filter).
+    GUARD_MAX_AGE_HOURS = 72.0
+    GUARD_LINE_CHARS = 96
+    GUARD_MAX_CHARS = 420
+
+    @classmethod
+    def _guard_max_age_seconds(cls) -> float:
+        raw = os.environ.get("TOKENSAFE_MISTAKE_TTL_HOURS")
+        try:
+            hours = float(raw) if raw not in (None, "") else cls.GUARD_MAX_AGE_HOURS
+        except (TypeError, ValueError):
+            hours = cls.GUARD_MAX_AGE_HOURS
+        return max(0.0, hours) * 3600.0
+
+    @staticmethod
+    def _age_label(timestamp: Any, now: float) -> str:
+        try:
+            ts = float(timestamp or 0)
+        except (TypeError, ValueError):
+            ts = 0.0
+        if ts <= 0:
+            return "earlier"
+        seconds = max(0.0, now - ts)
+        if seconds < 90:
+            return "just now"
+        if seconds < 3600:
+            return f"{int(seconds // 60)}m ago"
+        if seconds < 86400:
+            return f"{int(seconds // 3600)}h ago"
+        return f"{int(seconds // 86400)}d ago"
+
+    @staticmethod
+    def _guard_key(summary: str) -> str:
+        """Identity of a dead-end for display: counts and whitespace do not matter.
+
+        `smart_read_file failed 2x` and `... 3x` are one dead-end, and the ledger
+        collected them as two entries that ate two of the three guard slots.
+        """
+        return re.sub(r"\d+", "#", " ".join(str(summary or "").lower().split()))
+
     @classmethod
     def get_guard_prompt(
         cls,
@@ -378,40 +445,64 @@ class MistakesLedger:
         include_team: bool = True,
     ) -> Optional[str]:
         """
-        Generates a compact (<100 tokens) prompt guard from recent active local and team mistakes.
+        Generates a compact prompt guard from recent active local and team mistakes.
         Injectable into system instructions or PreInvocation hooks.
         """
+        now = time.time()
+        cutoff = now - cls._guard_max_age_seconds() if cls._guard_max_age_seconds() > 0 else 0.0
         local_mistakes = cls.list_mistakes(project_root=project_root, active_only=True)
         team_mistakes = cls.get_team_mistakes(project_root=project_root) if include_team else []
-        if not local_mistakes and not team_mistakes:
-            return None
+
+        def _fresh(entry: Dict[str, Any]) -> bool:
+            if not cutoff:
+                return True
+            try:
+                ts = float(entry.get("timestamp") or 0)
+            except (TypeError, ValueError):
+                return True
+            return ts == 0 or ts >= cutoff
 
         lines = ["[TokenSafe Anti-Stuck Guard: Prior Dead-Ends to Avoid]:"]
-        local_summaries = set()
+        seen = set()
 
-        # Take up to max_items most recent active local entries
-        for m in reversed(local_mistakes[-max_items:]):
-            s = m.get("summary", "")
-            local_summaries.add(s.strip().lower())
-            f = m.get("file")
+        # Newest first, one line per distinct dead-end.
+        for m in reversed([e for e in local_mistakes if _fresh(e)]):
+            if len(lines) - 1 >= max_items:
+                break
+            summary = one_line(m.get("summary"), cls.GUARD_LINE_CHARS)
+            key = cls._guard_key(summary)
+            if not summary or key in seen or summary.endswith(":"):
+                # A summary ending in a colon was cut before the part that
+                # identifies the dead-end ("… stuck in 300x loop with target:")
+                # — and rows like it predate the empty-target filter.
+                continue
+            seen.add(key)
+            f = one_line(m.get("file"), 40)
             f_prefix = f"{f}: " if f else ""
-            lines.append(f"• {f_prefix}{s}")
+            lines.append(f"• {cls._age_label(m.get('timestamp'), now)}: {f_prefix}{summary}")
 
         # Merge up to 2 unique team mistakes
         team_added = 0
         for tm in team_mistakes:
-            if team_added >= 2:
+            if team_added >= 2 or len(lines) - 1 >= max_items + 2:
                 break
-            ts = (tm.get("summary") or "").strip()
-            if not ts or ts.lower() in local_summaries:
+            summary = one_line(tm.get("summary"), cls.GUARD_LINE_CHARS)
+            key = cls._guard_key(summary)
+            if not summary or key in seen:
                 continue
-            tf = tm.get("file")
+            seen.add(key)
+            tf = one_line(tm.get("file"), 40)
             tf_prefix = f"{tf}: " if tf else ""
-            lines.append(f"• team: {tf_prefix}{ts}")
-            local_summaries.add(ts.lower())
+            lines.append(
+                f"• {cls._age_label(tm.get('timestamp'), now)}: team: {tf_prefix}{summary}"
+            )
             team_added += 1
 
         if len(lines) == 1:
             return None
+
+        # Byte budget: a guard that outweighs the hint it protects is a tax.
+        while len(lines) > 1 and len("\n".join(lines)) > cls.GUARD_MAX_CHARS:
+            lines.pop()
 
         return "\n".join(lines)
