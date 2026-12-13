@@ -137,6 +137,13 @@ def test_output_gates(compacted: str) -> Dict[str, bool]:
     }
 
 
+# pytest collects every `test_*` name it imports, and tests re-export this module,
+# so an ordinary production helper was requested as a test with a `compacted`
+# fixture that does not exist (an ERROR under `pytest tests/`, invisible under
+# unittest). The name is part of the benchmark's vocabulary, so keep it and opt out.
+test_output_gates.__test__ = False
+
+
 # ---------------------------------------------------------------- harness
 
 class RealRepoBenchmark:
