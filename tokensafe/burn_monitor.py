@@ -118,6 +118,7 @@ def evaluate_fold_roi(
     cache_warm: Optional[bool] = None,
     remaining_turns: int = 8,
     force_fold: bool = False,
+    frozen_from: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Evaluates whether mutating history at `earliest_fold_idx` beats the KV-cache break cost.
 
@@ -126,6 +127,9 @@ def evaluate_fold_roi(
       expected_savings = saved_tokens * M_cache * remaining_turns
     Cold prefixes (force_fold=True, cache_warm=False, or small <20k sessions when
     cache_warm is unknown) fold unconditionally.
+    `frozen_from` is the index the warm prefix is frozen at (the message count
+    of the last warm request): a fold starting there rewrites no cached
+    block, so its break cost is zero.
     """
     m_in, m_cache, _ = get_model_multipliers(model, provider)
     suffix_tokens = sum(_msg_tokens(m) for m in messages[earliest_fold_idx + 1 :])
@@ -139,6 +143,9 @@ def evaluate_fold_roi(
         is_warm = total_tokens >= 20000
 
     cache_break_cost = round(suffix_tokens * max(0.0, m_in - m_cache), 2) if is_warm else 0.0
+    if is_warm and frozen_from is not None and earliest_fold_idx >= frozen_from:
+        # Everything folded here sits past the cached prefix.
+        cache_break_cost = 0.0
     expected_savings = round(max(0, saved_tokens) * max(0.05, m_cache) * max(1, remaining_turns), 2)
     should_fold = (not is_warm) or (expected_savings > cache_break_cost)
 
@@ -152,6 +159,7 @@ def evaluate_fold_roi(
         "expected_savings": expected_savings,
         "m_in": m_in,
         "m_cache": m_cache,
+        "frozen_from": frozen_from,
     }
 
 

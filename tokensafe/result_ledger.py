@@ -409,6 +409,7 @@ def fold_tool_results(
     cache_warm: Optional[bool] = None,
     remaining_turns: int = 8,
     force_fold: bool = False,
+    frozen_from: Optional[int] = None,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """
     Folds aged, oversized tool results into compact anchors (in-place on a
@@ -419,6 +420,9 @@ def fold_tool_results(
     verbatim; already-folded results (marker present) are never re-folded.
     Cache-aware ROI gate: when the prefix is warm-cached, refuses to mutate
     history if suffix_tokens * (M_in - M_cache) >= expected_savings.
+    `frozen_from` is the index where the cached prefix ends (the message count
+    of the last warm request). Mutating on or after it costs no cache rebuild,
+    so those folds stay allowed; only the frozen prefix itself is off limits.
     """
     stats: Dict[str, Any] = {
         "folded": 0,
@@ -426,6 +430,7 @@ def fold_tool_results(
         "new_tokens": 0,
         "saved_tokens": 0,
         "deferred_roi": False,
+        "frozen_from": frozen_from,
     }
     if not messages or not _env_flag("TOKENSAFE_TOOL_LEDGER"):
         return messages, stats
@@ -441,6 +446,10 @@ def fold_tool_results(
     pending: List[Tuple[int, Dict[str, Any], str, Dict[str, Any], str, int, int, str]] = []
     for idx, msg in enumerate(messages):
         if idx >= protected_from or not isinstance(msg, dict) or msg.get("role") != "tool":
+            continue
+        if frozen_from is not None and idx < frozen_from:
+            # Inside the warm-cached prefix: rewriting it would buy a full
+            # cache rebuild, which is the cost `frozen_from` exists to avoid.
             continue
         call_id = str(msg.get("tool_call_id") or "")
         tool_name, tool_args = call_meta.get(call_id, ("unknown_tool", {}))
@@ -461,6 +470,10 @@ def fold_tool_results(
 
     total_saved = sum(max(0, orig_t - new_t) for _, _, _, _, _, orig_t, new_t, _ in pending)
     earliest_idx = pending[0][0]
+    # A fold that starts at or after the frozen boundary touches only the
+    # uncached tail, so there is no cache break to pay for.
+    tail_only = frozen_from is not None and earliest_idx >= frozen_from
+    stats["cache_free_fold"] = tail_only
     from tokensafe.burn_monitor import evaluate_fold_roi
     roi = evaluate_fold_roi(
         messages,
@@ -468,7 +481,7 @@ def fold_tool_results(
         saved_tokens=total_saved,
         model=model,
         provider=provider,
-        cache_warm=cache_warm,
+        cache_warm=False if tail_only else cache_warm,
         remaining_turns=remaining_turns,
         force_fold=force_fold,
     )

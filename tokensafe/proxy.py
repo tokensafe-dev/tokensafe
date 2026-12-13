@@ -160,6 +160,10 @@ _SESSION_CACHE_WARM: Dict[Tuple[str, str], bool] = {}
 # provider's prompt cache expired (idle gap, model switch, restart). The next
 # request then forces the ledger fold so the cold prompt is billed smaller.
 _COLD_CACHE_PENDING: Dict[Tuple[str, str], bool] = {}
+# Index where the warm-cached prefix ended on the last request (its message
+# count). The ledger may fold on or after it for free; rewriting anything
+# before it buys a full cache rebuild.
+_FROZEN_FROM: Dict[Tuple[str, str], int] = {}
 _CACHE_STATE_LOCK = threading.Lock()
 _cache_obs_lock = threading.Lock()
 
@@ -170,7 +174,7 @@ def _bound_cache_state() -> None:
     They are keyed by (key fingerprint, model); a daemon that sees rotating
     keys or many models used to grow them for the process lifetime. Caller
     holds `_CACHE_STATE_LOCK`."""
-    for state in (_SESSION_CACHE_WARM, _COLD_CACHE_PENDING):
+    for state in (_SESSION_CACHE_WARM, _COLD_CACHE_PENDING, _FROZEN_FROM):
         overflow = len(state) - _CACHE_STATE_MAX_KEYS
         if overflow > 0:
             for key in list(state)[:overflow]:
@@ -718,11 +722,28 @@ def _upstream_timeout(is_stream: bool) -> float:
         return 600.0
 
 
+def _omitted_media_note(media: List[Dict[str, Any]]) -> str:
+    """Text standing in for media an OpenAI-dialect upstream cannot carry.
+    """
+    counts: Dict[str, int] = {}
+    for block in media:
+        kind = str((block or {}).get("type") or "attachment")
+        counts[kind] = counts.get(kind, 0) + 1
+    parts = [f"{n} {kind} block" + ("s" if n > 1 else "") for kind, n in sorted(counts.items())]
+    return (
+        f"[{', '.join(parts)} omitted: the routed upstream speaks the OpenAI dialect,"
+        " whose tool messages carry text only. You did not see this content.]"
+    )
+
+
 def _strip_anthropic_side_channels(payload: Dict[str, Any]) -> None:
     """Removes ingest-only side-channel keys before an OpenAI-dialect upstream.
 
     `_tokensafe_is_error` becomes a visible text marker, because the OpenAI tool
     message has no error flag and the model must still learn the tool failed.
+    Media and Anthropic-only blocks have no OpenAI equivalent either, so they
+    become an explicit omission marker too: dropping them silently made a Read
+    of a screenshot look like a seen image.
     """
     payload.pop("_tokensafe_thinking_cfg", None)
     payload.pop("_tokensafe_output_config", None)
@@ -730,15 +751,35 @@ def _strip_anthropic_side_channels(payload: Dict[str, Any]) -> None:
         if not isinstance(msg, dict):
             continue
         msg.pop("_tokensafe_thinking", None)
-        msg.pop("_tokensafe_media", None)
+        media = msg.pop("_tokensafe_media", None)
+        notes: List[str] = []
+        if isinstance(media, list) and media:
+            notes.append(_omitted_media_note(media))
         if msg.pop("_tokensafe_is_error", None) and msg.get("role") == "tool":
-            body = msg.get("content")
-            msg["content"] = "[tool error]\n" + (body if isinstance(body, str) else json.dumps(body, ensure_ascii=False))
+            notes.insert(0, "[tool error]")
         content = msg.get("content")
         if isinstance(content, list):
-            kept = [b for b in content if not (isinstance(b, dict) and b.get("type") == "_tokensafe_block")]
-            if len(kept) != len(content):
+            kept = []
+            dropped = 0
+            for blk in content:
+                if isinstance(blk, dict) and blk.get("type") == "_tokensafe_block":
+                    dropped += 1
+                    continue
+                kept.append(blk)
+            if dropped:
+                notes.append(_omitted_media_note([{"type": "document"}] * dropped))
                 msg["content"] = kept if kept else ""
+        if notes:
+            body = msg.get("content")
+            note_text = "\n".join(notes)
+            if isinstance(body, list):
+                # Keep the block shape: stringifying the list here would send a
+                # JSON blob where the client had structured content.
+                msg["content"] = [{"type": "text", "text": note_text}] + body
+            elif isinstance(body, str) and body:
+                msg["content"] = note_text + "\n" + body
+            else:
+                msg["content"] = note_text
 
 
 def _translate_anthropic_payload_to_openai(payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -2439,6 +2480,9 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
         with _CACHE_STATE_LOCK:
             session_cache_warm = _SESSION_CACHE_WARM.get(cache_state_key)
             cold_restart = _COLD_CACHE_PENDING.pop(cache_state_key, False)
+            frozen_from = _FROZEN_FROM.get(cache_state_key)
+            if cold_restart:
+                _FROZEN_FROM.pop(cache_state_key, None)
         if cold_restart:
             print("[TokenSafe] Cold prompt cache detected — forcing a history fold to shrink the uncached bill.")
 
@@ -2452,6 +2496,7 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                     provider=provider,
                     cache_warm=session_cache_warm,
                     force_fold=cold_restart,
+                    frozen_from=frozen_from,
                 )
                 payload["messages"] = messages
                 if ledger_stats.get("folded"):
@@ -2509,6 +2554,7 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                     model=active_model,
                     provider=provider,
                     cache_warm=session_cache_warm,
+                    frozen_from=frozen_from,
                 )
                 payload["messages"] = messages
                 if think_stats.get("folded"):
@@ -2750,6 +2796,10 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
         elif resolved_key:
             headers["Authorization"] = f"Bearer {resolved_key}"
 
+        # Messages actually on the wire: the point a warm provider cache is
+        # frozen at, and therefore the earliest index a later fold may touch
+        # for free.
+        sent_msg_count = len(payload.get("messages") or [])
         req = urllib.request.Request(
             upstream_url,
             data=json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8"),
@@ -2856,6 +2906,10 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                             sse_out = int(m_out.group(1)) if m_out else 0
                             with _CACHE_STATE_LOCK:
                                 _SESSION_CACHE_WARM[cache_state_key] = bool(sse_cached > 0)
+                                if sse_cached > 0:
+                                    _FROZEN_FROM[cache_state_key] = sent_msg_count
+                                else:
+                                    _FROZEN_FROM.pop(cache_state_key, None)
                                 if sse_input >= 50000 and sse_cached == 0:
                                     _COLD_CACHE_PENDING[cache_state_key] = True
                                 _bound_cache_state()
@@ -2924,6 +2978,10 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                         out_tok_obs = int(usage.get("completion_tokens") or usage.get("output_tokens") or 0)
                         with _CACHE_STATE_LOCK:
                             _SESSION_CACHE_WARM[cache_state_key] = bool(int(cached or 0) > 0)
+                            if int(cached or 0) > 0:
+                                _FROZEN_FROM[cache_state_key] = sent_msg_count
+                            else:
+                                _FROZEN_FROM.pop(cache_state_key, None)
                             if in_tok_obs >= 50000 and int(cached or 0) == 0:
                                 _COLD_CACHE_PENDING[cache_state_key] = True
                             _bound_cache_state()
