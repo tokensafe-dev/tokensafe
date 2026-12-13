@@ -54,7 +54,10 @@ def _ensure_table(tracker) -> None:
 
 
 def _abs(path: str) -> str:
-    return os.path.abspath(str(path or ""))
+    # realpath, not abspath: macOS reports the same file as /var/... on one
+    # call and /private/var/... on the next (the stale-edit-guard lesson),
+    # and two keys for one file make an edit look like a missed read.
+    return os.path.realpath(os.path.abspath(str(path or "")))
 
 
 def store(

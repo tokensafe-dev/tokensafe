@@ -7359,6 +7359,26 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                             FileState.record_seen(_abs_path)
                         except Exception:
                             pass
+                        # The diff baseline must describe the bytes the client will
+                        # diff against next, i.e. the post-edit file. Storing it only
+                        # on read made `diff_since=ver=<post>` compare with the
+                        # pre-edit text (and miss hash_matches entirely).
+                        try:
+                            from tokensafe.read_baseline import store as _store_baseline
+                            _st = os.stat(_abs_path)
+                            if _st.st_size <= 128 * 1024:
+                                with open(_abs_path, "r", encoding="utf-8", errors="replace") as _fh:
+                                    _new_text = _fh.read()
+                                _store_baseline(
+                                    _mcp_session_id(),
+                                    _abs_path,
+                                    _new_text,
+                                    mtime_ns=_st.st_mtime_ns,
+                                    sha256=str(_info.get("version") or ""),
+                                    tracker=_get_safe_tracker(),
+                                )
+                        except Exception:
+                            pass
             if res.get("blocked"):
                 tracker.record_event(
                     session_id=_mcp_session_id(),
@@ -7435,6 +7455,9 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                     h_cnt = f.get("hunks", 0)
                     is_cr = f.get("is_create", False)
                     label = "created" if is_cr else f"{h_cnt} hunk(s)"
+                    _ver = str(f.get("version") or "")[:12]
+                    if _ver:
+                        label = f"{label}, ver={_ver}"
                     lines.append(f"  - `{f.get('path')}` ({label})")
                     for entry in f.get("relocated") or []:
                         # A unique target outside the declared range is applied, but the
