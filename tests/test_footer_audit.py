@@ -117,6 +117,22 @@ class FooterAuditTest(unittest.TestCase):
         self.assertIn("no TokenSafe calls this turn", turn["footer"])
 
 
+    def test_footer_reminder_names_printing_when_the_tool_was_called(self):
+        tracker = self._tracker()
+        record_turn_start(tracker, "convA", root=self.tmp, agent="zcode", prompt_hash="a")
+        tracker.record_event("mcp:zcode", "MCP_TOOL_USED", 0, 0,
+                             details={"tool": "smart_read_file"}, conversation_id="convA")
+        tracker.record_event("mcp:zcode", "FOOTER_SERVED", 0, 0,
+                             details={"action": "turn"}, measurement="estimated",
+                             conversation_id="convA")
+        self.assertIsNotNone(audit_footer(tracker, "convA", final_text="Done, no footer."))
+        note = footer_reminder(tracker, "convA")
+        # Calling the tool prints nothing: a reminder that blames the call sends
+        # the model to call it again and still end the turn without a footer.
+        self.assertIn("did not print the footer", note)
+        self.assertNotIn("but did not call", note)
+        self.assertIn("never print 'MCP not attached'", note)
+
     def test_a_printed_footer_records_footer_printed(self):
         tracker = self._tracker()
         record_turn_start(tracker, "convA", root=self.tmp, agent="zcode", prompt_hash="a")
