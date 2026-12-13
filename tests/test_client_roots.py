@@ -11,6 +11,7 @@ resolved in the wrong project. The fix asks the client for its roots
 The registry tests run against workspace_roots.py. The server tests need the
 mcp_server.py change proposed alongside them and are skipped until it lands.
 """
+import contextlib
 import json
 import os
 import shutil
@@ -118,16 +119,26 @@ class ServerRootPrecedenceTest(unittest.TestCase):
         self.addCleanup(reset_roots, [])
 
     def _under_gui_host(self):
-        """cwd `/` (GUI-spawned server) and a marker owned by another session."""
-        return (
-            mock.patch.object(self.mcp.os, "getcwd", return_value="/"),
-            mock.patch.object(self.mcp, "get_active_workspace", return_value=self.stale),
-        )
+        """cwd `/` (GUI-spawned server) and a marker owned by another session.
+
+        The hook TURN_START sits *above* the marker in `_workspace_root()`'s
+        precedence, and the metrics store this suite runs against holds a live
+        turn from the checkout — so whether the marker was reached at all
+        depended on which modules ran first. Neutralising that source (and the
+        session scope, which outranks everything) is what makes the assertion
+        about the marker rather than about module order.
+        """
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(mock.patch.object(self.mcp.os, "getcwd", return_value="/"))
+        stack.enter_context(mock.patch.object(self.mcp, "get_active_workspace", return_value=self.stale))
+        stack.enter_context(mock.patch.object(self.mcp, "_recent_hook_workspace", return_value=""))
+        stack.enter_context(mock.patch.object(self.mcp, "current_root", return_value=None))
+        return stack
 
     def test_client_root_beats_stale_marker(self):
         set_client_roots([self.client])
-        cwd_patch, marker_patch = self._under_gui_host()
-        with cwd_patch, marker_patch:
+        with self._under_gui_host():
             self.assertEqual(self.mcp._workspace_root(), self.client)
             self.assertEqual(self.mcp._oumv_default_workspace(), self.client)
             root, err = self.mcp._resolve_project_root({})
@@ -135,8 +146,7 @@ class ServerRootPrecedenceTest(unittest.TestCase):
         self.assertEqual(root, self.client)
 
     def test_marker_is_still_the_last_resort(self):
-        cwd_patch, marker_patch = self._under_gui_host()
-        with cwd_patch, marker_patch:
+        with self._under_gui_host():
             self.assertEqual(self.mcp._workspace_root(), self.stale)
 
     def test_launch_cwd_still_wins_over_client_roots(self):
