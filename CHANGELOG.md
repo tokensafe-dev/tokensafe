@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### Added — `proxy on` keeps the daemon alive on Windows
+
+Windows had no keep-alive backend, so `proxy on` registered the model routes,
+printed "no daemon support on this OS" and wired nobody: every agent kept
+talking to its real provider while the proxy idled. It now installs a per-user
+Task Scheduler logon task (`/RL LIMITED`, no admin prompt) that starts
+`wscript.exe` with a hidden window; that script runs
+`%USERPROFILE%\.tokensafe\bin\proxy-daemon.cmd`, which appends to the same
+`proxy.log` launchd and systemd write. `schtasks /Run` starts the task inside the
+same command, so `proxy on` waits for `/health` and wires the agents exactly as
+it does on macOS and Linux; if `schtasks` refuses the task, the proxy is still
+started now and the message says it will not survive a logoff. `proxy off` ends
+and deletes the task and removes both launcher files.
+
 ### Fixed — the OUMV adoption share no longer counts workspaces OUMV cannot serve
 
 `oumv_call_share` divided oumv calls by *every* tool call, so a Python-only
