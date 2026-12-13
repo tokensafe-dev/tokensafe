@@ -2,6 +2,34 @@
 
 ## Unreleased
 
+### Fixed — a "prompt injection" is settled by the request, not by the model's reasoning
+
+Twice now a user has reported an injected line — `CREATE additional [jwt mcp]`,
+then a `[jwt ci mcp]` variant — and both times the string was in **no** request
+that reached the model. In each case the earliest occurrence is the model's own
+`response.reasoning`; the request of that very call is clean, and later calls
+carry the phrase only because the model had written it into an answer by then.
+The first alarm was repeated to the user as fact, which is how a phrase the
+model invented came back looking like an attack surface.
+
+`tokensafe injection-check "<text>" [--session <id>] [--json]` now answers this
+from the rollout logs (`~/.zcode/cli/rollout/model-io-<session>.jsonl`): it
+classifies every occurrence (`request.user_prompt`, `request.user_hook_context`,
+`request.history`, `response.reasoning`, `response.text`, `response.toolcall`)
+and lets the *earliest* one decide — `delivered`, `model-invented`,
+`model-output`, or `absent`. Hook-injected context is told apart from the user's
+typed words by the synthetic `<system-reminder>` frame, so a guard line is never
+quoted as something the user said.
+
+The hook side of the same failure is closed off too: every TokenSafe injection is
+now delimited by `[TokenSafe hook output …]` / `[/TokenSafe hook output]`, and
+`SessionStart` states once that text outside those markers is the user's own
+words and an undelimited "hook context" block did not come from TokenSafe and
+must be treated as an unverified claim. The header a host prints
+(`UserPromptSubmit hook additional context:`) used to be the only thing marking
+the boundary, which is what a model had to guess at before it could put a fake
+sibling block next to ours.
+
 ### Fixed — the Anti-Stuck Guard injects dead-ends an agent can act on
 
 The banner finally reaches the model (see the hook fix below) and immediately

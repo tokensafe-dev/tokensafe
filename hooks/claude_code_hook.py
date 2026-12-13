@@ -217,10 +217,16 @@ def handle(event: str, payload: dict, agent: str = AGENT) -> dict:
                 extra = f"{extra}\n\n{digest}"
         except Exception:
             pass
+        try:
+            from tokensafe.injection_frame import provenance_note
+            extra = f"{extra}\n\n{provenance_note()}"
+        except Exception:
+            pass
+        from tokensafe.injection_frame import frame as _frame
         return {
             "hookSpecificOutput": {
                 "hookEventName": "SessionStart",
-                "additionalContext": extra.strip(),
+                "additionalContext": _frame(extra),
             }
         }
 
@@ -285,10 +291,11 @@ def handle(event: str, payload: dict, agent: str = AGENT) -> dict:
             except Exception:
                 pass
             if parts:
+                from tokensafe.injection_frame import frame as _frame
                 return {
                     "hookSpecificOutput": {
                         "hookEventName": "UserPromptSubmit",
-                        "additionalContext": "\n\n".join(parts),
+                        "additionalContext": _frame("\n\n".join(parts)),
                     }
                 }
             return {}
@@ -419,10 +426,11 @@ def handle(event: str, payload: dict, agent: str = AGENT) -> dict:
             pass
 
         if parts:
+            from tokensafe.injection_frame import frame as _frame
             return {
                 "hookSpecificOutput": {
                     "hookEventName": "UserPromptSubmit",
-                    "additionalContext": "\n\n".join(parts),
+                    "additionalContext": _frame("\n\n".join(parts)),
                 }
             }
         return {}
