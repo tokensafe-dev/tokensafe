@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+### Added — `tokensafe mistakes prune` clears the rows the guard already ignores
+
+Moving the loop counter out of the summary and refusing a target-less loop left
+46 rows like `Tool 'Read' stuck in 255x loop with target:` sitting in this
+checkout's ledger. They are invisible to the guard (a summary cut before its
+target cannot guide anyone) but they still cost a scroll in `mistakes list`, and
+a *pick* of them still looks like a ledger full of noise.
+
+`tokensafe mistakes prune [--all] [--yes] [--root DIR]` drops exactly those rows:
+empty summaries and summaries that end in a colon, which is the shape a dead-end
+takes when it was cut before the part that identifies it. Everything else is kept
+verbatim, unparsable lines included (a line this code cannot read is not evidence
+that it is ours to delete), and the rewrite goes through a temp file plus
+`os.replace`. It is a dry run unless `--yes`, and `--all` finds every
+`<dir>/.tokensafe/mistakes.jsonl` in the repository tree plus the global ledger —
+on this checkout that was 96 rows across 6 ledgers, backed up to
+`~/.tokensafe/backups/mistakes-prune-<stamp>/` first.
+
 ### Fixed — a "prompt injection" is settled by the request, not by the model's reasoning
 
 Twice now a user has reported an injected line — `CREATE additional [jwt mcp]`,

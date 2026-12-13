@@ -247,6 +247,93 @@ class MistakesLedger:
                 pass
         return 0
 
+    #: Rows written before the empty-target filter and the loop-counter move are
+    #: dead weight: a summary cut at "… with target:" names neither the command
+    #: nor the target, and the guard already refuses to inject it. They stay in
+    #: the file and in `mistakes list` until pruned, which is what `prune` is for.
+    @staticmethod
+    def _is_unactionable(entry: Dict[str, Any]) -> bool:
+        summary = " ".join(str(entry.get("summary") or "").split())
+        return not summary or summary.endswith(":")
+
+    @classmethod
+    def prune_ledger(cls, ledger_path: str, dry_run: bool = True) -> Dict[str, Any]:
+        """Drop unactionable rows from one ledger, atomically and in place.
+
+        Unparsable lines are kept verbatim: a line this code cannot read is not
+        evidence that it is ours to delete.
+        """
+        kept: List[str] = []
+        dropped: List[Dict[str, Any]] = []
+        try:
+            with open(ledger_path, "r", encoding="utf-8", errors="replace") as handle:
+                for line in handle:
+                    if not line.strip():
+                        continue
+                    try:
+                        entry = json.loads(line)
+                    except Exception:
+                        kept.append(line if line.endswith("\n") else line + "\n")
+                        continue
+                    if isinstance(entry, dict) and cls._is_unactionable(entry):
+                        dropped.append(entry)
+                    else:
+                        kept.append(line if line.endswith("\n") else line + "\n")
+        except OSError:
+            return {"path": ledger_path, "removed": 0, "kept": 0, "dry_run": dry_run,
+                    "error": "unreadable", "examples": []}
+
+        if dropped and not dry_run:
+            tmp_path = f"{ledger_path}.tmp.{os.getpid()}"
+            try:
+                with open(tmp_path, "w", encoding="utf-8") as handle:
+                    handle.writelines(kept)
+                os.replace(tmp_path, ledger_path)
+                _READ_CACHE.clear()
+            except OSError as exc:
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+                return {"path": ledger_path, "removed": 0, "kept": len(kept),
+                        "dry_run": dry_run, "error": str(exc)[:120], "examples": []}
+
+        return {
+            "path": ledger_path,
+            "removed": len(dropped),
+            "kept": len(kept),
+            "dry_run": dry_run or not dropped,
+            "examples": [one_line(entry.get("summary"), 80) for entry in dropped[:3]],
+        }
+
+    @classmethod
+    def ledger_files(cls, root: Optional[str] = None, max_depth: int = 3) -> List[str]:
+        """Every mistakes ledger in a workspace tree, plus the global one.
+
+        A test run, a worktree and a sub-package each get their own
+        `<dir>/.tokensafe/mistakes.jsonl`, so pruning one of them is the same
+        cleanup repeated by hand.
+        """
+        start = os.path.abspath(root or os.getcwd())
+        base_depth = start.rstrip(os.sep).count(os.sep)
+        skip = {"node_modules", ".git", "venv", "__pycache__", "dist", "build", ".venv"}
+        found: List[str] = []
+        for dirpath, dirnames, filenames in os.walk(start):
+            depth = dirpath.rstrip(os.sep).count(os.sep) - base_depth
+            if depth >= max_depth:
+                dirnames[:] = []
+            dirnames[:] = [d for d in dirnames if d not in skip]
+            if "mistakes.jsonl" in filenames and os.path.basename(dirpath) == ".tokensafe":
+                found.append(os.path.join(dirpath, "mistakes.jsonl"))
+        try:
+            global_ledger = os.path.join(resolve_data_dir(), "mistakes.jsonl")
+        except Exception:
+            global_ledger = ""
+        if global_ledger and os.path.exists(global_ledger) and global_ledger not in found:
+            found.append(global_ledger)
+        return found
+
+
     _team_mistakes_cache: List[Dict[str, Any]] = []
     _team_mistakes_fetched_at: float = 0.0
     _team_mistakes_lock = threading.Lock()
