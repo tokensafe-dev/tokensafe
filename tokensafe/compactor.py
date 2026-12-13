@@ -658,7 +658,65 @@ class PromptCompactor:
                 "tier": "PASS_THROUGH"
             }
 
-        # Tier 2: BYOK intent distiller for self-hosted deployments (managed
+        # Synthetic harness/hook frames (<system-reminder>, [TokenSafe hook output])
+        # must never be rewritten, stripped of brackets/punctuation, or scanned
+        # for action/symbol/trait extraction; compact only the user's own text.
+        from tokensafe.injection_frame import split_synthetic_frames
+        segments = split_synthetic_frames(raw_text)
+        if any(is_syn for is_syn, _ in segments):
+            user_indices = [i for i, (is_syn, ch) in enumerate(segments) if not is_syn and ch.strip()]
+            if not user_indices:
+                return {
+                    "original_text": raw_text,
+                    "compact_text": raw_text,
+                    "original_tokens": original_tokens,
+                    "compact_tokens": original_tokens,
+                    "saved_tokens": 0,
+                    "reduction_pct": 0.0,
+                    "action": "RAW",
+                    "target_file": "",
+                    "symbol": "",
+                    "traits": [],
+                    "hint_text": "",
+                    "tier": "PASS_THROUGH",
+                }
+            out_chunks: List[str] = []
+            sub_results: List[Dict[str, Any]] = []
+            for is_syn, chunk in segments:
+                if is_syn or not chunk.strip():
+                    out_chunks.append(chunk)
+                    continue
+                lead_len = len(chunk) - len(chunk.lstrip())
+                trail_len = len(chunk) - len(chunk.rstrip())
+                lead = chunk[:lead_len]
+                trail = chunk[len(chunk) - trail_len:] if trail_len else ""
+                core = chunk.strip()
+                sub = cls.compact(core, enable_distill=enable_distill, min_distill_tokens=min_distill_tokens)
+                sub_results.append(sub)
+                out_chunks.append(f"{lead}{sub['compact_text']}{trail}")
+            compact_expr = "".join(out_chunks)
+            compact_tokens = count_tokens(compact_expr)
+            if compact_tokens >= original_tokens:
+                compact_expr = raw_text
+                compact_tokens = original_tokens
+            saved = max(0, original_tokens - compact_tokens)
+            pct = (saved / original_tokens * 100.0) if original_tokens > 0 else 0.0
+            primary = next((r for r in sub_results if r["saved_tokens"] > 0), sub_results[-1])
+            return {
+                "original_text": raw_text,
+                "compact_text": compact_expr,
+                "original_tokens": original_tokens,
+                "compact_tokens": compact_tokens,
+                "saved_tokens": saved,
+                "reduction_pct": round(pct, 1),
+                "action": primary["action"],
+                "target_file": primary["target_file"],
+                "symbol": primary["symbol"],
+                "traits": primary["traits"],
+                "hint_text": primary.get("hint_text", ""),
+                "hint_tokens": primary.get("hint_tokens", 0),
+                "tier": primary["tier"],
+            }
         # cloud distillation was retired; everyone else keeps the local tiers).
         # Exclusive to paid tiers (solo/team/enterprise); guest and community-free
         # are hard-off — explicit paid set, not a != "free" string check.

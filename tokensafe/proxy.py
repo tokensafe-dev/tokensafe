@@ -2571,71 +2571,46 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
         if messages and not is_quota_exceeded and messages[-1].get("role") == "user":
             msg = messages[-1]
             # Anthropic messages carry a block list; the prompt text lives in the
-            # text blocks and must be staged in place, leaving tool_result blocks
-            # untouched. Only a plain string was handled, so long prompts from
-            # Claude Code and ZCode were never staged at all.
+            # non-synthetic text block and must be staged/compacted in place, leaving
+            # tool_result, <system-reminder>, and [TokenSafe hook output] blocks untouched.
             raw_prompt, _set_prompt = unwrap_user_prompt(msg)
-            if _set_prompt is None:
-                raw_prompt = ""
-            block_list = None
-            block_index = None
-            if isinstance(msg.get("content"), list):
-                block_list = msg["content"]
-                block_index = next(
-                    (i for i, b in enumerate(block_list)
-                     if isinstance(b, dict) and b.get("type") == "text"),
-                    None,
+            if _set_prompt is not None and raw_prompt:
+                from tokensafe.injection_frame import (
+                    extract_user_text as _extract_user_text,
+                    has_synthetic_frames as _has_synthetic_frames,
+                    replace_user_text as _replace_user_text,
                 )
-                if block_index is not None:
-                    msg["content"] = raw_prompt
-            if isinstance(msg.get("content"), str):
-                raw_user = msg["content"]
-                staged = None
-                try:
-                    from tokensafe.ingress_staging import stage as _stage_ingress
 
-                    staged = _stage_ingress(raw_user, agent="proxy", session_id=proxy_session_id)
-                except Exception:
+                has_frames = _has_synthetic_frames(raw_prompt)
+                user_only = _extract_user_text(raw_prompt) if has_frames else raw_prompt
+                if user_only.strip():
                     staged = None
-                if staged:
-                    # The proxy is the one ingress path that discards the original
-                    # in place; the handle is what keeps it recoverable.
-                    msg["content"] = staged["context_text"]
-                    prompt_mutated = True
                     try:
-                        proxy_tracker.record_event(
-                            session_id=proxy_session_id,
-                            event_type="PROMPT",
-                            original_tokens=staged["original_tokens"],
-                            optimized_tokens=staged["injected_tokens"],
-                            details={
-                                "mode": "proxy_ingress",
-                                "hash": staged["hash"],
-                                "sections": len(staged["sections"]),
-                                "tier": "INGRESS",
-                            },
-                            measurement="measured",
-                        )
-                        from tokensafe.telemetry_sync import TelemetrySync
-                        TelemetrySync.sync_background(throttle_seconds=5.0)
+                        from tokensafe.ingress_staging import stage as _stage_ingress
+
+                        staged = _stage_ingress(user_only, agent="proxy", session_id=proxy_session_id)
                     except Exception:
-                        pass
-                else:
-                    compaction = PromptCompactor.compact(raw_user, enable_distill=False)
-                    if compaction["saved_tokens"] > 5:
-                        msg["content"] = compaction["compact_text"]
+                        staged = None
+                    if staged:
+                        # The proxy is the one ingress path that discards the original
+                        # in place; the handle is what keeps it recoverable.
+                        _set_prompt(
+                            _replace_user_text(raw_prompt, staged["context_text"])
+                            if has_frames
+                            else staged["context_text"]
+                        )
                         prompt_mutated = True
                         try:
                             proxy_tracker.record_event(
                                 session_id=proxy_session_id,
                                 event_type="PROMPT",
-                                original_tokens=compaction["original_tokens"],
-                                optimized_tokens=compaction["compact_tokens"],
+                                original_tokens=staged["original_tokens"],
+                                optimized_tokens=staged["injected_tokens"],
                                 details={
-                                    "mode": "proxy_replace",
-                                    "action": compaction.get("action"),
-                                    "symbol": compaction.get("symbol"),
-                                    "tier": compaction.get("tier", "REGEX"),
+                                    "mode": "proxy_ingress",
+                                    "hash": staged["hash"],
+                                    "sections": len(staged["sections"]),
+                                    "tier": "INGRESS",
                                 },
                                 measurement="measured",
                             )
@@ -2643,12 +2618,29 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                             TelemetrySync.sync_background(throttle_seconds=5.0)
                         except Exception:
                             pass
-            if block_list is not None and block_index is not None and isinstance(msg.get("content"), str):
-                new_block = dict(block_list[block_index])
-                new_block["text"] = msg["content"]
-                block_list[block_index] = new_block
-                msg["content"] = block_list
-
+                    else:
+                        compaction = PromptCompactor.compact(raw_prompt, enable_distill=False)
+                        if compaction["saved_tokens"] > 5:
+                            _set_prompt(compaction["compact_text"])
+                            prompt_mutated = True
+                            try:
+                                proxy_tracker.record_event(
+                                    session_id=proxy_session_id,
+                                    event_type="PROMPT",
+                                    original_tokens=compaction["original_tokens"],
+                                    optimized_tokens=compaction["compact_tokens"],
+                                    details={
+                                        "mode": "proxy_replace",
+                                        "action": compaction.get("action"),
+                                        "symbol": compaction.get("symbol"),
+                                        "tier": compaction.get("tier", "REGEX"),
+                                    },
+                                    measurement="measured",
+                                )
+                                from tokensafe.telemetry_sync import TelemetrySync
+                                TelemetrySync.sync_background(throttle_seconds=5.0)
+                            except Exception:
+                                pass
         # 3. Automatic Architecture Awareness & OUMV Capability Matrix (deterministic
         #    across turns for the active workspace so KV-cache prefixes stay identical).
         #    Two request shapes carry the system prompt differently: OpenAI puts it in
@@ -3376,8 +3368,9 @@ def unwrap_user_prompt(message: Any):
     """(text, setter) for a user message in either request shape.
 
     OpenAI keeps the prompt in `content` as a string; Anthropic sends a block
-    list where the prompt is one `text` block among `tool_result` blocks. Returns
-    ("", None) when there is nothing to work on, so callers can skip the stage.
+    list where the prompt is a `text` block among `tool_result` and synthetic
+    `<system-reminder>` blocks. Returns ("", None) when there is no user text
+    block to work on, so callers skip purely synthetic tool-result turns.
     """
     if not isinstance(message, dict):
         return "", None
@@ -3385,9 +3378,16 @@ def unwrap_user_prompt(message: Any):
     if isinstance(content, str):
         return content, lambda text: message.__setitem__("content", text)
     if isinstance(content, list):
+        from tokensafe.injection_frame import extract_user_text
+
         index = next(
-            (i for i, block in enumerate(content)
-             if isinstance(block, dict) and block.get("type") == "text"),
+            (
+                i
+                for i, block in enumerate(content)
+                if isinstance(block, dict)
+                and block.get("type") == "text"
+                and extract_user_text(str(block.get("text") or "")).strip()
+            ),
             None,
         )
         if index is None:
@@ -3402,7 +3402,6 @@ def unwrap_user_prompt(message: Any):
 
         return str(content[index].get("text") or ""), _set
     return "", None
-
 
 def prepend_system_context(payload: Dict[str, Any], messages: List[Any], build,
                            shape: str = "") -> bool:

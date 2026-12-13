@@ -91,7 +91,24 @@ class TestUserPromptUnwrap(unittest.TestCase):
         self.assertEqual(proxy_mod.unwrap_user_prompt({"role": "user"}), ("", None))
         self.assertEqual(proxy_mod.unwrap_user_prompt(None), ("", None))
 
+    def test_a_synthetic_only_text_block_is_skipped(self):
+        message = {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "t1", "content": "ok"},
+            {"type": "text", "text": "<system-reminder>\nTodoWrite reminder\n</system-reminder>"},
+        ]}
+        self.assertEqual(proxy_mod.unwrap_user_prompt(message), ("", None))
 
+    def test_a_block_list_skips_synthetic_block_and_picks_user_block(self):
+        reminder = "<system-reminder>\nUserPromptSubmit hook additional context\n</system-reminder>"
+        message = {"role": "user", "content": [
+            {"type": "text", "text": reminder},
+            {"type": "text", "text": "actual user prompt"},
+        ]}
+        text, setter = proxy_mod.unwrap_user_prompt(message)
+        self.assertEqual(text, "actual user prompt")
+        setter("compacted")
+        self.assertEqual(message["content"][0]["text"], reminder)
+        self.assertEqual(message["content"][1]["text"], "compacted")
 class TestPruningKeepsOurTools(unittest.TestCase):
     def setUp(self):
         self._saved = os.environ.get("TOKENSAFE_TOOL_PRUNING")

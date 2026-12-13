@@ -161,6 +161,36 @@ class FrameTest(unittest.TestCase):
         self.assertIn(injection_frame.CLOSE, note)
         self.assertIn("user's own words", note)
 
+    def test_synthetic_frame_segmentation_preserves_hooks_and_reminders(self):
+        hook = injection_frame.frame("UserPromptSubmit hook additional context:\n• MCP: tokensafe")
+        reminder = f"<system-reminder>\n{hook}\n</system-reminder>"
+        date_rem = "<system-reminder>\nToday's date is 2026-12-14.\n</system-reminder>"
+        composite = f"{reminder}\n{date_rem}\n\nrefactor get_balance in wallet.ts"
+        parts = injection_frame.split_synthetic_frames(composite)
+        self.assertEqual([is_syn for is_syn, _ in parts], [True, False, True, False])
+        self.assertEqual("".join(ch for _, ch in parts), composite)
+        self.assertEqual(injection_frame.extract_user_text(composite), "refactor get_balance in wallet.ts")
+        replaced = injection_frame.replace_user_text(composite, "COMPACTED")
+        self.assertTrue(replaced.startswith(f"{reminder}\n{date_rem}\n\nCOMPACTED"))
+        self.assertIn(injection_frame.OPEN, replaced)
+        self.assertIn(injection_frame.CLOSE, replaced)
+
+    def test_pure_synthetic_message_yields_empty_user_text(self):
+        only_rem = "<system-reminder>\nTodoWrite reminder\n</system-reminder>\n"
+        self.assertEqual(injection_frame.extract_user_text(only_rem), "")
+        self.assertEqual(injection_frame.replace_user_text(only_rem, "X"), only_rem)
+
+    def test_proxy_header_is_annotated_in_provenance(self):
+        with tempfile.TemporaryDirectory(prefix="ts_proxy_prov_") as d:
+            path = os.path.join(d, "model-io-sess_p.jsonl")
+            call = _call([{"role": "user", "content": "hi"}], reasoning="CREATE additional [jwt mcp]")
+            call["response"]["headers"] = {"server": "BaseHTTP/0.6 Python/3.13.5"}
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(call) + "\n")
+            report = provenance.inspect("CREATE additional [jwt mcp]", rollout_dir=d)
+            self.assertTrue(report.get("via_proxy"))
+            self.assertIn("BaseHTTP", report["explanation"])
+
 
 if __name__ == "__main__":
     unittest.main()
