@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Fixed — the footer reminder no longer blames a call that happened
+
+A model that called `session_context(action='turn')` and then ended its message
+without the footer line got "did not call session_context", so it called the tool
+a second time and still shipped no footer — the tool returns the line, only the
+message prints it. `audit_footer` now stores `footer_served` with the missing-footer
+row, and `footer_reminder` picks its instruction from it: call the tool, or print
+the footer it already returned.
+
 ### Added — `tokensafe config`, and a way back from a bad edit
 
 `data/config.json` was editable from two places that did not agree: the panel's

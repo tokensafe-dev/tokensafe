@@ -552,6 +552,17 @@ FOOTER_REMINDER_TEXT = (
     "turn; never print 'MCP not attached' unless session_context is absent from your tool list."
 )
 
+# The two failures need different instructions: calling session_context does
+# not print anything, and a model told "you did not call it" calls it again and
+# still ends the turn without a footer. The user only ever sees the printed line
+# (2026-12-13: the tool was called and the reminder still blamed the call).
+FOOTER_UNPRINTED_TEXT = (
+    "[TokenSafe footer] The previous turn called session_context(action='turn') after {tools} "
+    "TokenSafe MCP tool(s) but did not print the footer it returned, so the user saw no numbers. "
+    "End every tool-using turn by quoting that footer line verbatim; never print 'MCP not "
+    "attached' unless session_context is absent from your tool list."
+)
+
 _FOOTER_MARK = "⚡ **TokenSafe**"
 
 
@@ -674,9 +685,10 @@ def audit_footer(tracker: Optional[Any], conversation_id: str,
                 return None
         details = {
             "turn_id": int(audit["turn_id"]),
-            "token_tools": int(audit["token_tools"]),
+            "token_tools": int(audit.get("token_tools") or 0),
             "mcp_tool_uses": int(audit.get("mcp_tool_uses") or 0),
             "tool_calls": int(audit.get("tool_calls") or 0),
+            "footer_served": int(audit.get("footer_served") or 0),
             "text_available": final_text is not None,
         }
         _record(tr, conversation_id, _EVENT_FOOTER_MISSING, details=details)
@@ -708,7 +720,8 @@ def footer_reminder(tracker: Optional[Any], session_id: str) -> str:
             optimized_tokens=0,
             details={"turn_id": missing_turn},
         )
-        return FOOTER_REMINDER_TEXT.format(tools=int(details.get("token_tools") or 0))
+        text = FOOTER_UNPRINTED_TEXT if int(details.get("footer_served") or 0) else FOOTER_REMINDER_TEXT
+        return text.format(tools=int(details.get("token_tools") or 0))
     except Exception:
         return ""
 
