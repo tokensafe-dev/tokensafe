@@ -153,6 +153,13 @@ COMMANDS: Tuple[Command, ...] = (
     _c("mistakes", "Dead-end ledger for this project (anti-stuck memory).",
        _ED, "tokensafe mistakes [list | clear | record --reason TEXT [--file PATH]]",
        aliases=("deadends",)),
+    _c("injection-check", "Was a suspicious string ever delivered to the model?",
+       _ED, "tokensafe injection-check \"<text>\" [--session ID] [--json]",
+       aliases=("injection_check", "provenance"),
+       details="Reads the rollout logs and lets the earliest occurrence decide: "
+               "delivered, model-invented, model-output or absent. A string found first "
+               "in response.reasoning, with a clean request in that same call, is the "
+               "model's own invention — not an injection."),
     _c("dict", "String catalogs: list suspect keys, then write values back in place.",
        _ED, "tokensafe dict <lint|coverage|show|apply> --locale L [--base en] [--json]",
        aliases=("i18n",),

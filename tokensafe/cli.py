@@ -3745,6 +3745,40 @@ def main(argv: Optional[List[str]] = None):
         print(f"\033[32m✔ Pruned {res['pruned_count']} superseded tool read(s) from transcript.\033[0m")
         print(f"  Saved context: ~{res['saved_tokens']} tokens")
 
+    elif command in ("injection-check", "injection_check", "provenance"):
+        # A reported "prompt injection" is settled by the request that produced
+        # it, not by anyone's reading of the model's reasoning.
+        import json as _json
+        from tokensafe import provenance as _prov
+        argv = args[1:]
+        session = None
+        words = []
+        idx = 0
+        while idx < len(argv):
+            arg = argv[idx]
+            if arg in ("--session", "-s"):
+                session = argv[idx + 1] if idx + 1 < len(argv) else None
+                idx += 2
+                continue
+            if arg == "--json":
+                idx += 1
+                continue
+            words.append(arg)
+            idx += 1
+        needle = " ".join(words).strip()
+        if not needle:
+            print("\033[31mUsage: tokensafe injection-check \"<text>\" [--session <id-prefix>] [--json]\033[0m")
+            sys.exit(1)
+        report = _prov.inspect(needle, session=session)
+        if "--json" in argv:
+            print(_json.dumps(report, ensure_ascii=False, indent=2))
+        else:
+            print()
+            print(_prov.render(report))
+            color = {"delivered": "31", "model-invented": "32",
+                     "model-output": "32", "absent": "33"}.get(report["verdict"], "0")
+            print(f"\n\033[1m\033[{color}m▸ {report['verdict']}\033[0m")
+
     elif command in ("mistakes", "deadends"):
         from tokensafe.mistakes import MistakesLedger
         sub = args[1] if len(args) > 1 else "list"
