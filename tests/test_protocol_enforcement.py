@@ -411,7 +411,7 @@ class TestAccountingAndAudit(_EnvTest):
                 session_start.main()
             data = json.loads(out.getvalue())
             markdowns = " ".join(
-                step["systemMessage"].get("metadata", {}).get("user_markdown", "")
+                step["systemMessage"].get("render_info", {}).get("markdown", "")
                 for step in data["injectSteps"] if "systemMessage" in step
             )
             self.assertIn("raw code-inspection", markdowns)

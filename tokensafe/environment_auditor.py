@@ -23,6 +23,13 @@ EST_TOKENS_PER_TOOL = 25
 EST_TOKENS_PER_SKILL = 180
 CRITICAL_TOOL_COUNT_THRESHOLD = 40
 
+# Antigravity caches one JSON per advertised tool under
+# ~/.gemini/antigravity/mcp/<dir>_<server>/ and drops the schemas that exceed
+# its own byte cap. Measured 2026-12-13 on 2.40.0: 2328 B registered, 2493 B
+# did not, so a schema at or above this size may never reach the model. A
+# dropped tool is invisible, not merely expensive: report it, do not score it.
+HOST_TOOL_SCHEMA_CAP_BYTES = 2328
+
 # Cross-IDE rule files at or below this size that mention AGENTS.md are pointer
 # stubs ("rules live in AGENTS.md") — the canonical dedup pattern written by the
 # installer and repo hygiene, not ghost mass.
@@ -548,11 +555,18 @@ class EnvironmentAuditor:
                 tool_files = [f for f in os.listdir(entry_path) if f.endswith(".json")]
                 tool_count = len(tool_files)
                 schema_bytes = 0
+                oversized_tools = []
                 for filename in tool_files:
                     try:
-                        schema_bytes += os.path.getsize(os.path.join(entry_path, filename))
+                        tool_bytes = os.path.getsize(os.path.join(entry_path, filename))
                     except OSError:
                         continue
+                    schema_bytes += tool_bytes
+                    if tool_bytes >= HOST_TOOL_SCHEMA_CAP_BYTES:
+                        oversized_tools.append({
+                            "tool": filename[:-5],
+                            "bytes": tool_bytes,
+                        })
                 measured = schema_bytes > 0
 
                 is_active = (not is_disabled) and (srv_name in configured)
@@ -565,6 +579,7 @@ class EnvironmentAuditor:
                     "tool_count": tool_count,
                     "est_tokens_per_turn": est_tokens,
                     "schema_bytes": schema_bytes,
+                    "oversized_tools": sorted(oversized_tools, key=lambda t: -t["bytes"]),
                     "estimated": not measured,
                     "is_bloat": is_active and (tool_count >= CRITICAL_TOOL_COUNT_THRESHOLD)
                 }
@@ -588,6 +603,7 @@ class EnvironmentAuditor:
                     # No local cache: 5 tools x 25 is a placeholder, and the
                     # panel must label it as one rather than print it as fact.
                     "estimated": True,
+                    "oversized_tools": [],
                     "is_bloat": False
                 }
 
@@ -646,9 +662,35 @@ class EnvironmentAuditor:
                     "description": "Legacy schema directory tokensafe_tokensafe-mcp duplicates tokensafe_tokensafe"
                 })
 
+        # A schema at or above the host cap may be dropped from the tool list
+        # entirely (2026-12-13: apply_edits, session_context and run_helper were
+        # uncallable while the server stayed healthy). Name the tools, not just
+        # the byte total: the model cannot call what the host never registered.
+        # One issue per server, top three by size: a server with fifty fat
+        # schemas must not bury the rest of the report.
+        oversized_tool_schemas: List[Dict[str, Any]] = []
+        for srv_name, srv in servers.items():
+            oversized = srv.get("oversized_tools") or []
+            if not oversized or not srv.get("active"):
+                continue
+            for item in oversized:
+                oversized_tool_schemas.append({"server": srv_name, **item})
+            named = ", ".join(f"{i['tool']} ({i['bytes']:,} B)" for i in oversized[:3])
+            more = len(oversized) - min(3, len(oversized))
+            config_issues.append({
+                "type": "TOOL_SCHEMA_OVER_HOST_CAP",
+                "path": os.path.join(schemas_dir, srv_name),
+                "description": (
+                    f"{srv_name}: {len(oversized)} tool schema(s) at or above the ~"
+                    f"{HOST_TOOL_SCHEMA_CAP_BYTES:,} B host cap, so the host may never "
+                    f"register them: {named}" + (f" and {more} more" if more > 0 else "")
+                ),
+            })
+
         plugin_issues = cls._audit_antigravity_plugin(configured)
         config_issues.extend(plugin_issues)
         config_issues.extend(cls.audit_wiring())
+        config_issues.extend(cls.audit_hook_manifests())
         config_issues.extend(cls.audit_stale_rules(workspace_root))
         if any(pi.get("type") in ("WINDOWS_PLUGIN_SYMLINK", "WINDOWS_UNRUNNABLE_PLUGIN_MCP") for pi in plugin_issues):
             # A user-level fallback entry can be the working MCP path: only
@@ -700,6 +742,8 @@ class EnvironmentAuditor:
             "skills_tokens_per_turn": total_skills_tokens,
             "total_static_tokens_per_turn": total_static_tokens,
             "bloated_servers": bloated_servers,
+            "oversized_tool_schemas": oversized_tool_schemas,
+            "host_tool_schema_cap_bytes": HOST_TOOL_SCHEMA_CAP_BYTES,
             "has_critical_bloat": len(bloated_servers) > 0,
             "config_issues": config_issues,
             "rules": rules,
@@ -1274,6 +1318,78 @@ class EnvironmentAuditor:
                 "path": f"pid {record.get('pid')}",
                 "description": description,
             })
+        return issues
+
+    @classmethod
+    def audit_hook_manifests(cls) -> List[Dict[str, str]]:
+        """Hook files the host parses as a whole or drops as a whole.
+
+        Antigravity rejects an entire hooks file on the first malformed entry,
+        so one plugin with the wrong nesting silently disables every other
+        plugin's hooks (2026-12-13: `invalid hook "iai-pme": PreInvocation[0]:
+        command hook must specify 'command'`, after which TokenSafe's own
+        PreInvocation never ran). Nothing here executes a hook: only the shape
+        the host validates is checked.
+        """
+        issues: List[Dict[str, str]] = []
+        flat_events = ("SessionStart", "PreInvocation", "UserPromptSubmit", "Stop")
+        tool_events = ("PreToolUse", "PostToolUse", "PreCompact", "PostCompact")
+        home = os.path.expanduser("~")
+        candidates = [
+            os.path.join(home, ".gemini", "config", "hooks.json"),
+            os.path.join(home, ".gemini", "config", "plugins", "tokensafe", "hooks.json"),
+            os.path.join(home, ".cursor", "hooks.json"),
+        ]
+        for path in candidates:
+            if not os.path.isfile(path):
+                continue
+            try:
+                with open(path, encoding="utf-8") as handle:
+                    data = json.load(handle)
+            except (OSError, ValueError) as exc:
+                issues.append({
+                    "type": "INVALID_HOOKS_MANIFEST",
+                    "path": path,
+                    "description": f"{path} is not valid JSON ({exc}); the host ignores every hook in it",
+                })
+                continue
+            if not isinstance(data, dict):
+                continue
+            for hook_name, spec in data.items():
+                if not isinstance(spec, dict):
+                    continue
+                for event, entries in spec.items():
+                    if event not in flat_events + tool_events or not isinstance(entries, list):
+                        continue
+                    for index, entry in enumerate(entries):
+                        if not isinstance(entry, dict):
+                            continue
+                        problem = ""
+                        if event in flat_events:
+                            if "hooks" in entry:
+                                problem = "a flat event must not nest `hooks`"
+                            elif entry.get("type", "command") != "command":
+                                problem = "unsupported hook type"
+                            elif not entry.get("command"):
+                                problem = "command hook must specify 'command'"
+                        else:
+                            nested = entry.get("hooks")
+                            if not isinstance(nested, list):
+                                problem = "a tool event needs `matcher` + `hooks`"
+                            else:
+                                for hook in nested:
+                                    if not isinstance(hook, dict) or not hook.get("command"):
+                                        problem = "nested command hook must specify 'command'"
+                                        break
+                        if problem:
+                            issues.append({
+                                "type": "INVALID_HOOKS_MANIFEST",
+                                "path": path,
+                                "description": (
+                                    f"{path}: hook '{hook_name}' {event}[{index}]: {problem}. "
+                                    "The host drops the whole file, so no hook in it runs"
+                                ),
+                            })
         return issues
 
     @classmethod
