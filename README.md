@@ -1,5 +1,9 @@
 <p align="center">
-  <img src="https://www.tokensafe.dev/ts-logo-signal-big.png" alt="TokenSafe Logo" width="88" height="88" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://www.tokensafe.dev/ts-logo-signal-big.png?v=20261213-3" />
+    <source media="(prefers-color-scheme: light)" srcset="https://www.tokensafe.dev/ts-logo-transp-big.png?v=20261213-3" />
+    <img src="https://www.tokensafe.dev/ts-logo-transp-big.png?v=20261213-3" alt="TokenSafe Logo" width="88" height="88" />
+  </picture>
 </p>
 
 <h1 align="center">TokenSafe</h1>
