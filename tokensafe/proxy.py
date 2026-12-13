@@ -2619,9 +2619,15 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                         except Exception:
                             pass
                     else:
-                        compaction = PromptCompactor.compact(raw_prompt, enable_distill=False)
+                        # Compact only the user's own text; synthetic frames are
+                        # reattached verbatim, never fed to the compactor.
+                        compaction = PromptCompactor.compact(user_only, enable_distill=False)
                         if compaction["saved_tokens"] > 5:
-                            _set_prompt(compaction["compact_text"])
+                            _set_prompt(
+                                _replace_user_text(raw_prompt, compaction["compact_text"])
+                                if has_frames
+                                else compaction["compact_text"]
+                            )
                             prompt_mutated = True
                             try:
                                 proxy_tracker.record_event(
@@ -2676,8 +2682,28 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                     except Exception:
                         guard = ""
 
+                    msg_parts: List[str] = []
+                    for _m in messages:
+                        if not isinstance(_m, dict):
+                            continue
+                        _c = _m.get("content")
+                        if isinstance(_c, str) and "[TokenSafe " in _c:
+                            msg_parts.append(_c)
+                        elif isinstance(_c, list):
+                            for _b in _c:
+                                if isinstance(_b, dict) and isinstance(_b.get("text"), str) and "[TokenSafe " in _b["text"]:
+                                    msg_parts.append(_b["text"])
+                    msg_markers = "\n".join(msg_parts)
+
                     def _wanted(existing: str) -> List[str]:
-                        return _system_context_blocks(existing, banner, oumv_brief, guard)
+                        combined = existing if not msg_markers else f"{existing}\n{msg_markers}"
+                        blocks = _system_context_blocks(combined, banner, oumv_brief, guard)
+                        if not blocks:
+                            return []
+                        from tokensafe.injection_frame import frame as _frame_hook
+
+                        framed = _frame_hook("\n".join(blocks))
+                        return [framed] if framed else []
 
                     prepend_system_context(
                         payload, messages, _wanted, shape=getattr(self, "_client_shape", "") or ""
@@ -2792,6 +2818,14 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
         # frozen at, and therefore the earliest index a later fold may touch
         # for free.
         sent_msg_count = len(payload.get("messages") or [])
+        _record_proxy_audit(
+            session_id=proxy_session_id,
+            model=active_model,
+            provider=provider,
+            upstream_url=upstream_url,
+            payload=payload,
+            mutation_kinds=mutation_kinds,
+        )
         req = urllib.request.Request(
             upstream_url,
             data=json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8"),
@@ -3171,6 +3205,119 @@ def _debug_payload_line(label: str, payload: Any, preview_chars: int = 1200) -> 
         redacted = SecretRedactor.redact_text(raw)[0]
         line += f" body[:{preview_chars}]={redacted[:preview_chars]}"
     return line + "\n"
+
+
+_PROXY_AUDIT_LOCK = threading.Lock()
+_PROXY_AUDIT_MAX_BYTES = 5 * 1024 * 1024
+_PROXY_AUDIT_BACKUPS = 2
+
+
+def _extract_wire_system_text(payload: Dict[str, Any]) -> str:
+    sys_val = payload.get("system")
+    if isinstance(sys_val, str):
+        return sys_val
+    if isinstance(sys_val, list):
+        return "\n".join(str(b.get("text") or "") for b in sys_val if isinstance(b, dict))
+    msgs = payload.get("messages")
+    if isinstance(msgs, list):
+        parts = []
+        for m in msgs:
+            if isinstance(m, dict) and m.get("role") in ("system", "developer"):
+                c = m.get("content")
+                if isinstance(c, str):
+                    parts.append(c)
+                elif isinstance(c, list):
+                    parts.extend(str(b.get("text") or "") for b in c if isinstance(b, dict) and isinstance(b.get("text"), str))
+        return "\n".join(parts)
+    return ""
+
+
+def _extract_wire_tail_user_text(payload: Dict[str, Any]) -> str:
+    msgs = payload.get("messages")
+    if not isinstance(msgs, list):
+        return ""
+    for m in reversed(msgs):
+        if not isinstance(m, dict) or m.get("role") != "user":
+            continue
+        c = m.get("content")
+        if isinstance(c, str):
+            return c
+        if isinstance(c, list):
+            parts = [
+                str(b.get("text") or "")
+                for b in c
+                if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str)
+            ]
+            if parts:
+                return "\n".join(parts)
+    return ""
+
+
+def _record_proxy_audit(
+    session_id: str,
+    model: str,
+    provider: str,
+    upstream_url: str,
+    payload: Dict[str, Any],
+    mutation_kinds: List[str],
+) -> None:
+    """Append a bounded, secret-redacted outbound wire audit record to proxy_audit.jsonl.
+
+    Keeps proxy.log completely free of request bodies while letting
+    `tokensafe injection-check` verify what the proxy actually sent upstream.
+    """
+    if str(os.environ.get("TOKENSAFE_PROXY_AUDIT", "1")).strip().lower() in ("0", "false", "no", "off"):
+        return
+    explicit_path = os.environ.get("TOKENSAFE_PROXY_AUDIT_PATH", "").strip()
+    if os.environ.get("TOKENSAFE_TESTS") == "1" and not explicit_path and not os.environ.get("TOKENSAFE_DATA_DIR"):
+        return
+    try:
+        import hashlib
+        from datetime import datetime, timezone
+
+        path = explicit_path or os.path.join(resolve_data_dir(), "proxy_audit.jsonl")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        try:
+            max_chars = max(512, int(os.environ.get("TOKENSAFE_PROXY_AUDIT_MAX_CHARS", "16384")))
+        except ValueError:
+            max_chars = 16384
+
+        sys_raw = _extract_wire_system_text(payload)
+        user_raw = _extract_wire_tail_user_text(payload)
+        sys_redacted = SecretRedactor.redact_text(sys_raw)[0] if sys_raw else ""
+        user_redacted = SecretRedactor.redact_text(user_raw)[0] if user_raw else ""
+        parsed_url = urllib.parse.urlsplit(upstream_url or "")
+        entry = {
+            "ts": datetime.now(timezone.utc).isoformat(),
+            "session_id": str(session_id or ""),
+            "model": str(model or ""),
+            "provider": str(provider or ""),
+            "upstream": f"{parsed_url.netloc}{parsed_url.path}",
+            "mutation_kinds": list(mutation_kinds or []),
+            "msg_count": len(payload.get("messages") or []) if isinstance(payload.get("messages"), list) else 0,
+            "system_sha256": hashlib.sha256(sys_raw.encode("utf-8", errors="replace")).hexdigest()[:16] if sys_raw else "",
+            "tail_user_sha256": hashlib.sha256(user_raw.encode("utf-8", errors="replace")).hexdigest()[:16] if user_raw else "",
+            "system": sys_redacted[:max_chars],
+            "tail_user": user_redacted[:max_chars],
+        }
+        line = json.dumps(entry, ensure_ascii=False) + "\n"
+        with _PROXY_AUDIT_LOCK:
+            try:
+                if os.path.exists(path) and os.path.getsize(path) > _PROXY_AUDIT_MAX_BYTES:
+                    for idx in range(_PROXY_AUDIT_BACKUPS - 1, 0, -1):
+                        src = f"{path}.{idx}"
+                        if os.path.exists(src):
+                            os.replace(src, f"{path}.{idx + 1}")
+                    os.replace(path, f"{path}.1")
+            except OSError:
+                pass
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            try:
+                os.write(fd, line.encode("utf-8"))
+            finally:
+                os.close(fd)
+    except Exception:
+        pass
 
 
 def _key_fingerprint(api_key: str) -> str:

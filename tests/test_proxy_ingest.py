@@ -268,6 +268,90 @@ class TestIngestEndpoint(unittest.TestCase):
         self.assertIn(agents_filler, sent_text)
         self.assertNotIn("CREATE additional [jwt mcp]", sent_text)
         self.assertNotIn("[Ingress staged #", sent_text)
+
+    def test_system_context_is_framed_deduped_against_hooks_and_audited(self):
+        from tokensafe.proxy import TokenSafeProxyHandler
+        from tokensafe import injection_frame
+
+        def _make_handler(body_bytes):
+            h = TokenSafeProxyHandler.__new__(TokenSafeProxyHandler)
+            h.path = "/v1/messages"
+            h.headers = {"Content-Length": str(len(body_bytes)), "x-api-key": "sk-ant-test"}
+            h.rfile = io.BytesIO(body_bytes)
+            h.wfile = io.BytesIO()
+            h.send_response = MagicMock()
+            h.send_header = MagicMock()
+            h.end_headers = MagicMock()
+            return h
+
+        class _FakeResp:
+            status = 200
+            def read(self):
+                return json.dumps({
+                    "id": "msg_3", "type": "message", "role": "assistant",
+                    "model": "claude-opus-4-6",
+                    "content": [{"type": "text", "text": "OK"}],
+                    "stop_reason": "end_turn",
+                    "usage": {"input_tokens": 50, "output_tokens": 5},
+                }).encode("utf-8")
+            def getheaders(self): return [("Content-Type", "application/json")]
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+
+        captured = []
+        def fake_urlopen(req, timeout=30.0):
+            captured.append(json.loads(req.data.decode("utf-8")))
+            return _FakeResp()
+
+        audit_path = os.path.join(self._tmp, "proxy_audit.jsonl")
+        env = {
+            "TOKENSAFE_UPSTREAM_URL": "https://api.anthropic.com/v1/messages",
+            "TOKENSAFE_PROXY_AUDIT_PATH": audit_path,
+        }
+        banner = "[TokenSafe Architecture Map | Core Hubs: a.py]"
+        brief = "[TokenSafe OUMV routing brief]\n- repo"
+        guard = "[TokenSafe Anti-Stuck Guard: Prior Dead-Ends to Avoid]:\n• none"
+
+        with patch.dict(os.environ, env), \
+             patch("tokensafe.paths.get_active_workspace", return_value=self._tmp), \
+             patch("tokensafe.proxy._workspace_banner", return_value=banner), \
+             patch("tokensafe.proxy._workspace_brief_cached", return_value=brief), \
+             patch("tokensafe.proxy._workspace_guard_cached", return_value=guard), \
+             patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            # Case 1: hooks NOT present in messages -> proxy injects framed blocks into system + writes wire audit
+            body1 = json.dumps({
+                "model": "claude-opus-4-6", "max_tokens": 256, "system": "Base sys.",
+                "messages": [{"role": "user", "content": "hello sk-ant-api03-" + "Z" * 90}],
+            }).encode("utf-8")
+            _make_handler(body1).do_POST()
+            sys_sent = captured[-1]["system"]
+            sys_str = sys_sent if isinstance(sys_sent, str) else "\n".join(b.get("text", "") for b in sys_sent)
+            self.assertIn(injection_frame.OPEN, sys_str)
+            self.assertIn(injection_frame.CLOSE, sys_str)
+            self.assertIn(banner, sys_str)
+
+            # Case 2: SessionStart hook ALREADY placed blocks in messages -> no duplicate in system
+            hook_msg = (
+                f"<system-reminder>\n{injection_frame.OPEN}\n{banner}\n{brief}\n{guard}\n"
+                f"{injection_frame.CLOSE}\n</system-reminder>"
+            )
+            body2 = json.dumps({
+                "model": "claude-opus-4-6", "max_tokens": 256, "system": "Base sys.",
+                "messages": [
+                    {"role": "user", "content": [{"type": "text", "text": hook_msg}, {"type": "text", "text": "hello"}]},
+                ],
+            }).encode("utf-8")
+            _make_handler(body2).do_POST()
+            sys_sent2 = captured[-1]["system"]
+            sys_str2 = sys_sent2 if isinstance(sys_sent2, str) else "\n".join(b.get("text", "") for b in sys_sent2)
+            self.assertNotIn("[TokenSafe Architecture Map", sys_str2)
+
+        with open(audit_path, encoding="utf-8") as fh:
+            audit_rows = [json.loads(line) for line in fh]
+        self.assertEqual(len(audit_rows), 2)
+        self.assertIn("[TokenSafe Architecture Map", audit_rows[0]["system"])
+        self.assertNotIn("Z" * 20, audit_rows[0]["tail_user"])
+
 class TestThinkingPreservation(unittest.TestCase):
     """z.ai 1214 round two: extended-thinking blocks dropped by the ingest made
     assistant tool_use history illegal for the strict z.ai mirror."""

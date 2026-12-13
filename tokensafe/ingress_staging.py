@@ -183,14 +183,37 @@ def _handle_text(hash8: str, sections: List[Section]) -> str:
     return text[:MAX_INDEX_CHARS]
 
 
-def stage(prompt: str, agent: str = "", session_id: str = "") -> Optional[Dict[str, Any]]:
-    """Stage a long prompt; returns handle/summary metadata or None below threshold."""
+def stage(prompt: str, agent: str = "", session_id: str = "",
+          user_text: str = "") -> Optional[Dict[str, Any]]:
+    """Stage a long prompt; returns handle/summary metadata or None below threshold.
+
+    `user_text` is the user's own segment of a composite turn: the harness may
+    glue `<system-reminder>` and TokenSafe hook blocks into the same message.
+    The stash keeps the whole redacted prompt for exact retrieval, but sections
+    and the TOCP summary are derived from `user_text` only, so harness frames do
+    not become "intent" headers or section titles.
+    """
     if not prompt or not prompt.strip():
         return None
     original_tokens = _count(prompt)
-    if original_tokens < threshold():
+    clean = (user_text or "").strip()
+    if not clean:
+        # Defensive: direct callers may hand us the whole composite turn. Never
+        # stage harness frames as if they were the user's intent.
+        try:
+            from tokensafe.injection_frame import extract_user_text
+
+            clean = extract_user_text(prompt).strip()
+        except Exception:
+            clean = ""
+    if not clean:
+        return None
+    source_text = clean
+    source_tokens = _count(source_text)
+    if source_tokens < threshold():
         return None
     redacted = _redact(prompt)
+    redacted_source = _redact(source_text) if clean else redacted
     try:
         from tokensafe.stash import stash_block
 
@@ -199,12 +222,12 @@ def stage(prompt: str, agent: str = "", session_id: str = "") -> Optional[Dict[s
         return None
     if not hash8:
         return None
-    sections = split_sections(redacted)
+    sections = split_sections(redacted_source)
     summary = ""
     try:
         from tokensafe.compactor import PromptCompactor
 
-        compaction = PromptCompactor.compact(redacted, enable_distill=False)
+        compaction = PromptCompactor.compact(redacted_source, enable_distill=False)
         if compaction.get("saved_tokens", 0) >= 5:
             summary = f"[TOCP Compressed Intent]: {compaction['compact_text']}"
     except Exception:
