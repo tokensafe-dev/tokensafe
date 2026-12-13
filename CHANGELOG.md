@@ -153,6 +153,39 @@ rotation inside one `try`, so the config being rewritten was left with no backup
 at all. Rotation now skips directories, both for a source and a destination, and
 the new copy lands in the first free `.backup[.N]` slot.
 
+### Fixed — tsconfig aliases inherited from a package, and patterns with two stars
+
+Two alias shapes resolved to nothing, and an alias that resolves to nothing is
+indistinguishable from a repository that does not use it: imports stay unlinked
+and the graph quietly answers "no dependents".
+
+`extends` naming an npm package (`@tsconfig/node20/tsconfig.json`,
+`astro/tsconfigs/strict`) was dropped on purpose — the old comment said package
+configs "carry no repo aliases" — so the whole chain behind them was lost. A
+bare specifier is now resolved the way TypeScript resolves it: `<pkg>/<path>`
+inside a `node_modules`, `<pkg>/tsconfig.json` when no path is given, walking up
+from the config so a monorepo package inherits the root's toolchain. Aliases
+declared *in* a package config anchor at the repository root, the only frame in
+which they can point at real sources.
+
+`compilerOptions.paths` patterns with more than one `*` (`@app/*/ui/*`) matched
+nothing, because the matcher split on the first star and compared the remainder
+as one suffix. Patterns are now matched segment by segment, left to right, so the
+single-star case answers exactly what it did before and the two-star case
+resolves. `extends` also honours a `baseUrl` that a parent declared, instead of
+resolving `paths` against the child.
+
+### Fixed — a batch search reports the same coverage a single search does
+
+Batch queries printed `_capped` or `_partial` but never how much of the tree they
+actually read, so "37 matches" from a batch looked as complete as a full scan —
+the single-query tool had said `scanned 37/1,920 files` all along. Each batch
+query now ends with the same `_coverage:` line and the same vocabulary:
+`scanned X/Y files, complete`, `stopped at the result cap; scanned X files, total
+unknown`, or `partial: <budget>`. `total unknown` is used where a streaming
+search stopped before enumerating the tree; a ripgrep answer, which reports hits
+and not bytes read, claims no number at all.
+
 ## 5.15.0 — 2026-12-13
 
 ### Added — `tokensafe mistakes prune` clears the rows the guard already ignores
