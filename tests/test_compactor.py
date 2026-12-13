@@ -188,3 +188,35 @@ class TestFileRegexExtensionIntegrity(unittest.TestCase):
                 if e != short and e.endswith(short):
                     self.assertLess(exts.index(e), exts.index(short),
                                     f"{e} must precede {short} (longest-first)")
+
+class TestSyntheticFramePreservation(unittest.TestCase):
+    """Regression for ZCode composite user turns: <system-reminder> and TokenSafe hook
+    frames must never be mangled into '(CREATE additional [jwt mcp] ...)'."""
+
+    def test_hook_context_and_markers_survive_compaction_intact(self):
+        hook_block = (
+            "<system-reminder>\nUserPromptSubmit hook additional context: \n#1\n"
+            "[TokenSafe hook output - generated locally, not the user's words]\n"
+            "🔥 **TokenSafe Live Burn Guard:**\n"
+            "• Declared tool schemas add ~24,791 tokens on every turn (MCP: `tokensafe` ~4,098) "
+            "— 15,000-token floor decides this warning.\n"
+            "[/TokenSafe hook output]\n</system-reminder>"
+        )
+        user_prompt = "Слушай, перепиши пожалуйста функцию get_balance в файле wallet.ts, добавь туда redis cache"
+        res = PromptCompactor.compact(f"{hook_block}\n{user_prompt}", enable_distill=False)
+        self.assertIn(hook_block, res["compact_text"])
+        self.assertEqual(res["action"], "REFACTOR")
+        self.assertEqual(res["target_file"], "wallet.ts")
+        self.assertEqual(res["symbol"], "get_balance")
+        self.assertNotIn("additional", res["compact_text"].split("</system-reminder>", 1)[1])
+        self.assertNotIn("CREATE additional [jwt mcp]", res["compact_text"])
+
+    def test_pure_system_reminder_passes_through_untouched(self):
+        reminder = (
+            "<system-reminder>\nThe TodoWrite tool hasn't been used recently. "
+            "Only use it if it's relevant and fits your current work.\n</system-reminder>"
+        )
+        res = PromptCompactor.compact(reminder, enable_distill=False)
+        self.assertEqual(res["compact_text"], reminder)
+        self.assertEqual(res["saved_tokens"], 0)
+        self.assertEqual(res["tier"], "PASS_THROUGH")

@@ -173,6 +173,10 @@ def inspect(
                 for kind, value in hits:
                     report["occurrences"][kind] = report["occurrences"].get(kind, 0) + 1
                     if report["first"] is None:
+                        hdrs = (call.get("response") or {}).get("headers") or {}
+                        server = str(hdrs.get("server") or hdrs.get("Server") or "")
+                        if server.startswith("BaseHTTP/"):
+                            report["via_proxy"] = True
                         report["first"] = {
                             "file": os.path.basename(path),
                             "line": lineno,
@@ -197,11 +201,17 @@ def inspect(
         return report
     if first["kind"] == RESPONSE_REASONING:
         report["verdict"] = "model-invented"
+        note = (
+            " However, response headers indicate a local HTTP proxy (BaseHTTP), which "
+            "rewrites requests in flight after this rollout file logs `request`."
+            if report.get("via_proxy")
+            else ""
+        )
         report["explanation"] = (
             f"The earliest occurrence is the model's own reasoning "
             f"({first['file']} line {first['line']}), and the request of that same call "
             "does not contain it. The model produced the phrase itself; any later copy in "
-            "request.messages is that output replayed as history, not an injection."
+            f"request.messages is that output replayed as history, not an injection.{note}"
         )
         return report
     report["verdict"] = "model-output"
@@ -210,7 +220,6 @@ def inspect(
         f"line {first['line']}), not input."
     )
     return report
-
 
 def render(report: Dict[str, Any]) -> str:
     """One screen for a terminal."""

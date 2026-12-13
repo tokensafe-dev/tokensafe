@@ -200,7 +200,74 @@ class TestIngestEndpoint(unittest.TestCase):
         self.assertIn("Hi there", written)
         self.assertIn('"type": "message"', written)
 
+    def test_zcode_composite_hook_context_not_rewritten_or_staged(self):
+        from tokensafe.proxy import TokenSafeProxyHandler
+        from tokensafe import injection_frame
+        captured = []
+        hook_text = (
+            "<system-reminder>\nUserPromptSubmit hook additional context: \n#1\n"
+            f"{injection_frame.OPEN}\n"
+            "🔥 **TokenSafe Live Burn Guard:**\n"
+            "• Declared tool schemas add ~24,791 tokens on every turn (MCP: `tokensafe` ~4,098) "
+            "— 15,000-token floor decides this warning.\n"
+            f"{injection_frame.CLOSE}\n</system-reminder>"
+        )
+        # Large <system-reminder> (e.g. AGENTS.md) that pushes total > threshold when combined,
+        # while the real user prompt stays tiny — must NOT trigger ingress staging either.
+        agents_filler = "<system-reminder>\n" + ("Keep code clean. " * 220) + "\n</system-reminder>"
+        user_prompt = "дай тогда полный сырой лог текущей сессии, где видно все эти маркеры"
+        anthropic_body = json.dumps({
+            "model": "claude-opus-4-6",
+            "max_tokens": 1024,
+            "system": "You are ZCode.",
+            "messages": [
+                {"role": "user", "content": [
+                    {"type": "text", "text": agents_filler},
+                    {"type": "text", "text": hook_text},
+                    {"type": "text", "text": user_prompt},
+                ]},
+            ],
+        }).encode("utf-8")
 
+        class _FakeResp:
+            status = 200
+            def read(self):
+                return json.dumps({
+                    "id": "msg_2", "type": "message", "role": "assistant",
+                    "model": "claude-opus-4-6",
+                    "content": [{"type": "text", "text": "OK"}],
+                    "stop_reason": "end_turn",
+                    "usage": {"input_tokens": 50, "output_tokens": 5},
+                }).encode("utf-8")
+            def getheaders(self):
+                return [("Content-Type", "application/json")]
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+
+        def fake_urlopen(req, timeout=30.0):
+            captured.append(json.loads(req.data.decode("utf-8")))
+            return _FakeResp()
+
+        handler = TokenSafeProxyHandler.__new__(TokenSafeProxyHandler)
+        handler.path = "/v1/messages"
+        handler.headers = {"Content-Length": str(len(anthropic_body)), "x-api-key": "sk-ant-test"}
+        handler.rfile = io.BytesIO(anthropic_body)
+        handler.wfile = io.BytesIO()
+        handler.send_response = MagicMock()
+        handler.send_header = MagicMock()
+        handler.end_headers = MagicMock()
+        with patch.dict(os.environ, {"TOKENSAFE_UPSTREAM_URL": "https://api.anthropic.com/v1/messages",
+                                     "TOKENSAFE_INGRESS_THRESHOLD": "1000"}), \
+             patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            handler.do_POST()
+
+        self.assertEqual(len(captured), 1)
+        sent_content = captured[0]["messages"][0]["content"]
+        sent_text = sent_content if isinstance(sent_content, str) else "\n".join(b.get("text", "") for b in sent_content)
+        self.assertIn(hook_text, sent_text)
+        self.assertIn(agents_filler, sent_text)
+        self.assertNotIn("CREATE additional [jwt mcp]", sent_text)
+        self.assertNotIn("[Ingress staged #", sent_text)
 class TestThinkingPreservation(unittest.TestCase):
     """z.ai 1214 round two: extended-thinking blocks dropped by the ingest made
     assistant tool_use history illegal for the strict z.ai mirror."""
