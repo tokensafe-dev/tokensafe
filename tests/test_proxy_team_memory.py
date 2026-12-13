@@ -15,6 +15,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -79,7 +80,9 @@ class TestGuardInjection(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             _write_ledger(root, [{
                 "summary": "python3 - <<PY heredoc hung the waiter",
-                "timestamp": 1.0,
+                # A current timestamp, not epoch+1: the guard drops dead-ends
+                # older than its TTL, so a 1970 entry is correctly not injected.
+                "timestamp": time.time(),
                 "active": True,
             }])
             text = proxy_mod._workspace_guard_cached(root)
@@ -90,9 +93,18 @@ class TestGuardInjection(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             self.assertEqual(proxy_mod._workspace_guard_cached(root), "")
 
+    def test_a_dead_end_older_than_the_ttl_adds_nothing(self):
+        with tempfile.TemporaryDirectory() as root:
+            _write_ledger(root, [{
+                "summary": "an ancient dead end",
+                "timestamp": time.time() - 100 * 3600,
+                "active": True,
+            }])
+            self.assertEqual(proxy_mod._workspace_guard_cached(root), "")
+
     def test_the_guard_is_memoized_per_workspace(self):
         with tempfile.TemporaryDirectory() as root:
-            _write_ledger(root, [{"summary": "one dead end", "timestamp": 1.0, "active": True}])
+            _write_ledger(root, [{"summary": "one dead end", "timestamp": time.time(), "active": True}])
             first = proxy_mod._workspace_guard_cached(root)
             with patch.object(MistakesLedger, "get_guard_prompt",
                               side_effect=AssertionError("rebuilt on the request thread")):

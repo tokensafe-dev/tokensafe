@@ -143,12 +143,16 @@ class TestPreToolUseAllAgents(unittest.TestCase):
         })
         self.assertEqual(kimi_stale["hookSpecificOutput"]["permissionDecision"], "ask")
 
-        # LoopDetector triggers after 3 identical clean calls
+        # LoopDetector triggers after 3 identical clean calls. The payload carries
+        # its own cwd so the trip lands in this test's temp workspace: the hook
+        # records the dead-end in the project ledger, and without a cwd it wrote
+        # "Tool 'Bash' stuck in 3x loop … echo hello" into the real checkout.
         for _ in range(3):
             res_loop = claude_code_hook.handle("PreToolUse", {
                 "tool_name": "Bash",
                 "tool_input": {"command": "echo hello"},
                 "session_id": "cc_loop_1",
+                "cwd": work_dir,
             })
         self.assertEqual(res_loop["hookSpecificOutput"]["permissionDecision"], "ask")
 
