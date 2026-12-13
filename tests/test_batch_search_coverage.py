@@ -83,9 +83,23 @@ class BatchReportTest(unittest.TestCase):
         self.assertIn("total unknown", report["summary_md"])
 
     def test_ripgrep_answer_claims_no_number_it_does_not_have(self):
-        report = execute_batch_search(
-            [{"query": "export const", "type": "text", "path": self.tmp}], cwd=self.tmp
+        from tokensafe import batch_search
+
+        # Pinned to the ripgrep branch instead of hoping ripgrep is installed:
+        # on a machine without it the python fallback answers, counts files and
+        # prints a number, which is the behaviour of the test above, not this one.
+        rg_answer = (
+            [
+                {"file": "alpha.ts", "line": 1, "text": "export const value = 1"},
+                {"file": "beta.ts", "line": 1, "text": "export const value = 1"},
+                {"file": "gamma.ts", "line": 1, "text": "export const value = 1"},
+            ],
+            {"stopped_reason": "complete"},
         )
+        with patch.object(batch_search, "_run_rg_query", return_value=rg_answer):
+            report = execute_batch_search(
+                [{"query": "export const", "type": "text", "path": self.tmp}], cwd=self.tmp
+            )
         self.assertNotIn("_coverage: scanned", report["summary_md"])
 
     def test_a_capped_query_never_looks_complete(self):
