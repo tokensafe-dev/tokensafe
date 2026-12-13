@@ -31,13 +31,17 @@ from tokensafe.environment_auditor import EnvironmentAuditor
 from tokensafe.adapter_core import build_directives, session_header
 
 
-def _user_markdown(markdown: str) -> dict:
-    """systemMessage step rendered as inline markdown to the user; per the
-    hooks.md contract the model sees only the systemMessage text (empty here)."""
+def _rendered_step(markdown: str) -> dict:
+    """systemMessage step with a user-facing banner; the model sees only the
+    systemMessage text (empty here), the user sees render_info.markdown."""
     return {
         "systemMessage": {
             "systemMessage": "",
-            "metadata": {"user_markdown": markdown},
+            # render_info.markdown, not metadata: Antigravity 2.40.0 panics in
+            # scrubMessage when a hook returns a non-empty map<string,string>
+            # (proto_utils.go:34 -> mapReflect.Range), and the whole hook
+            # result is then discarded fail-open.
+            "render_info": {"markdown": markdown},
         }
     }
 
@@ -60,7 +64,7 @@ def _guest_pitch_step(quota: dict):
         os.makedirs(os.path.dirname(marker_path), exist_ok=True)
         with open(marker_path, "w", encoding="utf-8") as marker:
             marker.write("1")
-        return _user_markdown(
+        return _rendered_step(
             "⚡ **TokenSafe Guest mode**: savings pause at 50,000 tokens/month. "
             "Run `tokensafe login` in your terminal to unlock 500,000 free tokens/month (10x) "
             "plus your personal savings dashboard. Takes about a minute."
@@ -236,7 +240,7 @@ def main():
         from tokensafe.protocol_enforcement import consume_audit_note
         audit_note = consume_audit_note(workspace_root)
         if audit_note:
-            inject_steps.append(_user_markdown(audit_note))
+            inject_steps.append(_rendered_step(audit_note))
     except Exception:
         pass
 
@@ -244,7 +248,7 @@ def main():
         tracker = MetricsTracker()
         quota = LicenseManager.check_quota(tracker)
         if quota.get("warning"):
-            inject_steps.append(_user_markdown(quota["warning"]))
+            inject_steps.append(_rendered_step(quota["warning"]))
         pitch = _guest_pitch_step(quota)
         if pitch:
             inject_steps.append(pitch)
@@ -263,7 +267,7 @@ def main():
     try:
         bloat_warning = EnvironmentAuditor.get_bloat_warning(workspace_root=workspace_root)
         if bloat_warning:
-            inject_steps.append(_user_markdown(bloat_warning))
+            inject_steps.append(_rendered_step(bloat_warning))
     except Exception:
         pass
 
@@ -275,7 +279,7 @@ def main():
             transcript_path=str(payload.get("transcriptPath") or ""),
         )
         if burn_warn:
-            inject_steps.append(_user_markdown(burn_warn))
+            inject_steps.append(_rendered_step(burn_warn))
     except Exception:
         pass
 
@@ -292,8 +296,8 @@ def main():
             inject_steps.append({
                 "systemMessage": {
                     "systemMessage": _digest,
-                    "metadata": {
-                        "user_markdown": "♻️ **TokenSafe**: restored the context the last compaction dropped."
+                    "render_info": {
+                        "markdown": "♻️ **TokenSafe**: restored the context the last compaction dropped."
                     },
                 }
             })

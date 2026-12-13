@@ -2,6 +2,86 @@
 
 ## Unreleased
 
+### Fixed — the suite is green under `pytest tests/`, not only `unittest`
+
+pytest is installed in `~/.tokensafe/venv` now, and `pytest tests/` found what
+unittest could not. `tests/test_benchmark_real.py` re-exports
+`tokensafe.benchmark_real`, whose `test_output_gates(compacted)` is a production
+helper; pytest collected it as a test and errored on a missing `compacted`
+fixture (it now carries `__test__ = False`). And two verify tests guarded
+themselves with `import pytest` in the *test* process, then asserted exit 5
+against `python3 -m pytest` — the venv has pytest, the system `python3` does not,
+so they read "No module named pytest" (exit 1) as a wrong exit code; the guard
+now probes the interpreter the verifier actually spawns.
+
+### Fixed — the three largest tool schemas no longer exceed the host's cap
+
+Antigravity caches one JSON per advertised tool under
+`~/.gemini/antigravity/mcp/<dir>_<server>/` and silently skips the ones over its
+own byte cap. On 2026-12-13 the host registered 9 of the 12 tools: `apply_edits`
+(4,191 B), `run_helper` (3,176 B) and `session_context` (2,493 B) were dropped
+while `oumv` (2,328 B) stayed, so the cap sits in `(2328, 2493]` (the cache
+directory keeps a file for every tool, so the file count does not show the drop —
+the tool list does). The server was
+healthy and `/tokensafe` answered; the model simply never saw the tools, and
+each attempt to use one cost a turn. The prose moved out of the wire schema:
+`apply_edits` is now 2,018 B, `session_context` 1,811 B, `run_helper` 1,483 B,
+and the whole 12-tool surface fell from 20,316 B to 15,262 B per request.
+`TOKENSAFE_MCP_PROFILE=full` gets the same binding cap: its verbose `apply_edits`
+was still 3,480 B after the first pass, so a user who opted into every tool lost
+exactly the tool that does multi-file edits. The verbose schema is 2,052 B now
+and the 37-tool surface is 31,607 B. `tests/test_mcp_schema_budget.py` pins a
+2,100 B per-tool ceiling (10 % margin under the observed cap) in both profiles,
+plus a 16,000 B surface budget for the default surface and 32,000 B for the full
+one, so a schema cannot grow back over the line unnoticed — and the two
+`apply_edits` examples (arrays-of-lines, target-less range) that
+`test_apply_edits_payload` requires are now present in both profiles, since the
+byte-cap pass had dropped them from one and never added them to the other.
+`environment_auditor` now reports `TOOL_SCHEMA_OVER_HOST_CAP` with the tool
+names and sizes instead of only a byte total, and `tokensafe doctor` prints it.
+
+### Fixed — `scoped_search` and `session_context(action='turn')` answer inside the budget
+
+Both tools returned "execution exceeded 8.0s timeout" and no data. `scoped_search`
+paid additive budgets: a 4 s `git ls-files` probe, a 4 s walk, a 1.5 s coverage
+count, and — on zero hits with an implicit root — a second identical round, while
+the per-line match loop had no cancellation check, so a slow pattern could not be
+interrupted at all. There is now one deadline for the whole call (6.5 s, under the
+8 s transport), the git probe and the coverage walk draw from it and are skipped
+when it is spent, the line loop checks every 512 lines, a single-file `path` is
+capped at 1 MiB, an escaped `\|` stays literal instead of switching the query to
+regex, and the wrong-root rescue only starts with 2 s left.
+
+The turn footer parsed the entire `transcript_full.jsonl` on every call and then
+called `get_summary()`, which aggregates every event row and re-parses every
+`OUTPUT_GUARD` payload for a dashboard the footer never shows. It now reads the
+last 8 MiB (labelled `tail_truncated` when it applies), memoizes by
+`(path, mtime, size)`, and memoizes the serving-file hash. Lifetime savings come
+from `get_lifetime_measured_tokens()`, which adds the rollup row to the live
+measured events in two aggregates: the rollup only accrues *pruned* events, so a
+footer that read it alone printed `Lifetime 0` on any database that had never
+been pruned — the same number the dashboard shows, at a fraction of the cost.
+
+### Fixed — Antigravity hooks actually run again
+
+Two independent faults made every TokenSafe hook a no-op. Antigravity 2.40.0
+panics in `utils.scrubMessage` when a hook returns a non-empty
+`map<string,string>` — `HookSystemMessage.metadata` — and `PreInvocation` fails
+open, so the guard banner, quota warning, memory digest and footer nudge were
+built, serialized and thrown away on every call (`hookcaller.go:105: type
+mismatch: cannot convert string to message`). The user-facing banner moved to
+`render_info.markdown`, a plain string field; `hooks.json` is unchanged and was
+already valid. Separately, an invalid foreign `~/.gemini/config/hooks.json`
+(`iai-pme` nested `hooks` under a flat event) makes the host drop the *whole
+file*, and with it every hook it declares; `environment_auditor.audit_hook_manifests()`
+now names the offending hook, event and entry, and `tests/test_hooks_manifest.py`
+asserts the flat/grouped shapes, the matcher covering all 12 tools, the absence
+of a non-empty `metadata` map, and the foreign-manifest verdicts against a fake
+`HOME`. The one such file on the reporting machine was rewritten to the flat
+shape after a `hooks.json.bak-<timestamp>` backup, so the `iai-pme` recall and
+capture hooks run again.
+
+
 ### Added — `proxy on` keeps the daemon alive on Windows
 
 Windows had no keep-alive backend, so `proxy on` registered the model routes,

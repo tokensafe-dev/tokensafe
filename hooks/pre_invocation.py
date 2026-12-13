@@ -229,8 +229,8 @@ def _handle(payload: dict) -> dict:
             inject_steps.append({
                 "systemMessage": {
                     "systemMessage": "",
-                    "metadata": {
-                        "user_markdown": quota["warning"]
+                    "render_info": {
+                        "markdown": quota["warning"]
                     }
                 }
             })
@@ -273,8 +273,8 @@ def _handle(payload: dict) -> dict:
             inject_steps.append({
                 "systemMessage": {
                     "systemMessage": f"[TOCP Compressed Intent]: {hint_text}",
-                    "metadata": {
-                        "user_markdown": badge_markdown
+                    "render_info": {
+                        "markdown": badge_markdown
                     }
                 }
             })
@@ -287,8 +287,8 @@ def _handle(payload: dict) -> dict:
             inject_steps.append({
                 "systemMessage": {
                     "systemMessage": f"{active_guard}",
-                    "metadata": {
-                        "user_markdown": "🛡️ **TokenSafe Anti-Stuck Guard**: Active dead-end warnings injected to prevent repeating prior failures."
+                    "render_info": {
+                        "markdown": "🛡️ **TokenSafe Anti-Stuck Guard**: Active dead-end warnings injected to prevent repeating prior failures."
                     }
                 }
             })
@@ -366,8 +366,8 @@ def _handle(payload: dict) -> dict:
                 inject_steps.append({
                     "systemMessage": {
                         "systemMessage": folded_text,
-                        "metadata": {
-                            "user_markdown": hist_badge
+                        "render_info": {
+                            "markdown": hist_badge
                         }
                     }
                 })
@@ -454,9 +454,9 @@ def _handle(payload: dict) -> dict:
         if warn.get("text"):
             inject_steps.append({
                 "systemMessage": {
-                    # Model-visible text; the user_markdown copy is for the banner.
+                    # Model-visible text; render_info.markdown renders the banner.
                     "systemMessage": warn["text"],
-                    "metadata": {"user_markdown": warn["text"]}
+                    "render_info": {"markdown": warn["text"]}
                 }
             })
     except Exception:
@@ -469,7 +469,7 @@ def _handle(payload: dict) -> dict:
                 inject_steps.append({
                     "systemMessage": {
                         "systemMessage": "",
-                        "metadata": {"user_markdown": (
+                        "render_info": {"markdown": (
                             "⏳ **Notification turn:** no new user message in this invocation — a task "
                             "notification woke you. Reply in at most two lines, call no tools, and do not "
                             "re-read files. Batch the remaining notifications."
@@ -494,7 +494,7 @@ def _handle(payload: dict) -> dict:
             inject_steps.append({
                 "systemMessage": {
                     "systemMessage": "",
-                    "metadata": {"user_markdown": _render_delegation(_delegated)}
+                    "render_info": {"markdown": _render_delegation(_delegated)}
                 }
             })
     except Exception:
@@ -513,7 +513,7 @@ def _handle(payload: dict) -> dict:
                 inject_steps.append({
                     "systemMessage": {
                         "systemMessage": "",
-                        "metadata": {"user_markdown": burn_warn},
+                        "render_info": {"markdown": burn_warn},
                     }
                 })
         except Exception:
@@ -529,8 +529,8 @@ def _handle(payload: dict) -> dict:
             inject_steps.append({
                 "systemMessage": {
                     "systemMessage": _digest,
-                    "metadata": {
-                        "user_markdown": "♻️ **TokenSafe**: restored the context the last compaction dropped."
+                    "render_info": {
+                        "markdown": "♻️ **TokenSafe**: restored the context the last compaction dropped."
                     },
                 }
             })
@@ -547,8 +547,8 @@ def _handle(payload: dict) -> dict:
                 inject_steps.append({
                     "systemMessage": {
                         "systemMessage": _prior,
-                        "metadata": {
-                            "user_markdown": "🧠 **TokenSafe Memory**: surfaced relevant prior-session pointers."
+                        "render_info": {
+                            "markdown": "🧠 **TokenSafe Memory**: surfaced relevant prior-session pointers."
                         },
                     }
                 })

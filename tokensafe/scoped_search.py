@@ -65,7 +65,7 @@ class ScopedSearch:
     _GITIGNORE_CACHE: Dict[str, Tuple[float, set]] = {}
 
     @classmethod
-    def _gitignored(cls, root_dir: str) -> set:
+    def _gitignored(cls, root_dir: str, timeout: float = 1.0) -> set:
         """Relative paths git reports as ignored (one `git ls-files` per root).
 
         The Python walkers honoured only the hardcoded IGNORED_DIRS list, so a
@@ -91,7 +91,8 @@ class ScopedSearch:
                 proc = subprocess.run(
                     [git, "-C", key, "ls-files", "--others", "--ignored",
                      "--exclude-standard", "--directory"],
-                    capture_output=True, text=True, timeout=4,
+                    capture_output=True, text=True,
+                    timeout=max(0.2, min(4.0, float(timeout))),
                 )
                 if proc.returncode == 0:
                     ignored = {line.strip().rstrip("/").replace("\\", "/")
@@ -154,7 +155,10 @@ class ScopedSearch:
         """Conservative auto-detection for use_regex=None (omitted): only
         unambiguous regex constructs switch the mode — alternation pipes and
         backslash character classes. Plain dots/brackets stay literal."""
-        if "|" in query:
+        # A pipe is alternation only when it is not escaped: a shell-glued
+        # "a\\|b" (or a Windows path) is three literal characters, and treating
+        # it as one big regex forced a partial scan and an 8 s timeout.
+        if re.search(r"(?<!\\)\|", query):
             return True
         if re.search(r"\\[dwsbDWSB]", query):
             return True
@@ -340,11 +344,22 @@ class ScopedSearch:
         case_sensitive: bool = False,
         use_regex: Optional[bool] = None,
         per_file: int = 0,
-        target_file: Optional[str] = None
+        target_file: Optional[str] = None,
+        timeout_seconds: float = 4.0,
     ) -> Dict[str, Any]:
+        """Executes a bounded code/config search.
+
+        `timeout_seconds` is the budget for the *whole* call, not per stage: the
+        gitignore probe, the text walk, the symbol lookup and the optional regex
+        retry all draw from it. Before this, one call could spend 4 s on git,
+        4 s on the walk and 1.5 s on the coverage count, and the MCP transport
+        cut it at 8 s with no answer at all.
         """
-        Executes a bounded code/config search and returns structured results and compact markdown.
-        """
+        started = time.monotonic()
+
+        def _left() -> float:
+            return max(0.0, timeout_seconds - (time.monotonic() - started))
+
         if not query or not query.strip():
             return {
                 "success": False,
@@ -412,6 +427,7 @@ class ScopedSearch:
         res = cls._dispatch(
             query, root_dir, scope, pattern, regex_mode, auto_regex,
             case_sensitive, max_results, per_file, target_file,
+            timeout_seconds=max(0.5, _left()),
         )
         # A literal pass that found nothing for a pattern written in regex
         # syntax ('A|B', '\bfoo', 'a.*b') almost always meant the regex: retry
@@ -431,10 +447,19 @@ class ScopedSearch:
                     "(mode='regex') for alternation/regex syntax._"
                 )
                 return res
+            if _left() < 1.0:
+                # No budget left for a second pass: report the literal answer
+                # instead of overrunning the transport and returning nothing.
+                res["markdown"] = (
+                    str(res.get("markdown") or "")
+                    + f"\n_0 matches for literal '{query}'; the time budget ended "
+                    "before the regex retry — re-run with mode='regex'._"
+                )
+                return res
             retry = cls._dispatch(
                 query, root_dir, scope, re.compile(query, flags), True, False,
                 case_sensitive, max_results, per_file, target_file,
-                timeout_seconds=2.5,
+                timeout_seconds=max(0.5, _left()),
             )
             if retry.get("success", True) and retry.get("total_matches"):
                 retry["retried_as_regex"] = True
@@ -493,6 +518,7 @@ class ScopedSearch:
                 auto_regex=auto_regex,
                 max_results=max_results,
                 per_file=per_file,
+                timeout_seconds=timeout_seconds,
             )
 
         # Identifier queries are lookups: ask the AST index before the text
@@ -511,10 +537,11 @@ class ScopedSearch:
         if len(symbol_result["matches"]) >= max_results:
             return symbol_result
         # The declaration already answers the lookup, so the text pass gets a
-        # shorter disk budget and the whole call stays inside the MCP timeout.
+        # slice of what is left, not a fresh 2.5 s on top of it.
         text_result = cls._text_search(
             query, root_dir, scope, pattern, regex_mode, auto_regex,
-            case_sensitive, max_results, per_file, timeout_seconds=2.5,
+            case_sensitive, max_results, per_file,
+            timeout_seconds=max(0.5, timeout_seconds * 0.6),
         )
         return cls._merge_symbol_text(symbol_result, text_result, root_dir, scope, max_results, per_file)
 
@@ -618,7 +645,12 @@ class ScopedSearch:
         max_scanned_files = 2500
         timed_out = False
         stopped_reason = "complete"
-        ignored_paths = cls._gitignored(root_dir)
+        # `git ls-files` used to add a silent 4 s on top of the scan budget;
+        # it now shares the call's budget and is skipped when little is left.
+        ignored_paths = (
+            cls._gitignored(root_dir, timeout=min(1.0, timeout_seconds))
+            if timeout_seconds >= 0.8 else set()
+        )
 
         for dirpath, dirnames, filenames in os.walk(root_dir):
             check_cancelled()  # cooperative: stops a cancelled/timed-out tools/call
@@ -669,6 +701,15 @@ class ScopedSearch:
                 try:
                     with open(full_path, "r", encoding="utf-8", errors="replace") as f:
                         for line_idx, line in enumerate(f, 1):
+                            # Every 512 lines: a cancelled call and an expired
+                            # budget both stop here. pattern.search() itself is
+                            # not interruptible, so the check has to surround it.
+                            if line_idx % 512 == 0:
+                                check_cancelled()
+                                if time.monotonic() - start_time > timeout_seconds:
+                                    timed_out = True
+                                    stopped_reason = "time_budget"
+                                    break
                             if len(line) > 8192:
                                 continue
                             if pattern.search(line):
@@ -695,8 +736,9 @@ class ScopedSearch:
                 except Exception:
                     continue
 
-                if len(matches) >= max_results:
-                    stopped_reason = "max_results"
+                if stopped_reason == "time_budget" or len(matches) >= max_results:
+                    if len(matches) >= max_results and stopped_reason == "complete":
+                        stopped_reason = "max_results"
                     break
             if stopped_reason != "complete":
                 break
@@ -708,7 +750,15 @@ class ScopedSearch:
             total_candidate_files: Optional[int] = total_scanned_files
             coverage_complete = True
         else:
-            total_candidate_files, counted = cls._count_candidate_files(root_dir, scope)
+            remaining = timeout_seconds - (time.monotonic() - start_time)
+            if remaining < 0.5:
+                # Second walk over the whole tree: on a spent budget it only
+                # buys another overrun. Say "unknown" instead of paying for it.
+                total_candidate_files, counted = None, False
+            else:
+                total_candidate_files, counted = cls._count_candidate_files(
+                    root_dir, scope, budget_s=min(1.5, remaining)
+                )
             coverage_complete = counted
         partial = stopped_reason in ("file_budget", "time_budget")
         coverage_complete = (not partial) and coverage_complete
@@ -892,6 +942,7 @@ class ScopedSearch:
         auto_regex: bool,
         max_results: int,
         per_file: int,
+        timeout_seconds: float = 4.0,
     ) -> Dict[str, Any]:
         """Searches exactly the requested file, never its parent directory."""
         if not os.path.isfile(target_file):
@@ -906,9 +957,26 @@ class ScopedSearch:
         per_file_cap = cls._resolve_per_file(per_file, max_results)
         matches: List[Dict[str, Any]] = []
         overflow = 0
+        started = time.monotonic()
+        timed_out = False
         try:
+            # Same 1 MiB ceiling the tree walk applies; a path pointing at a
+            # generated bundle used to be read line by line with no bound.
+            if os.path.getsize(target_file) > 1024 * 1024:
+                return {
+                    "success": False,
+                    "error": f"target file is over the 1 MiB search cap: {target_file}",
+                    "matches": [],
+                    "total_matches": 0,
+                    "markdown": f"Target file too large to search: {target_file}",
+                }
             with open(target_file, "r", encoding="utf-8", errors="replace") as f:
                 for line_idx, line in enumerate(f, 1):
+                    if line_idx % 512 == 0:
+                        check_cancelled()
+                        if time.monotonic() - started > timeout_seconds:
+                            timed_out = True
+                            break
                     if len(line) > 8192:
                         continue
                     if not pattern.search(line):
@@ -928,9 +996,9 @@ class ScopedSearch:
                 "total_matches": 0,
                 "markdown": f"Cannot read target file: {e}",
             }
-        stopped_reason = "max_results" if overflow else "complete"
+        stopped_reason = "time_budget" if timed_out else ("max_results" if overflow else "complete")
         markdown = cls._render_markdown(
-            query, matches, 1, False, max_results,
+            query, matches, 1, timed_out, max_results,
             hit_files={rel}, scope=scope, root_dir=root_dir,
             auto_regex=auto_regex, regex_mode=regex_mode,
             overflow={rel: overflow} if overflow else None,

@@ -11,6 +11,7 @@
 
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -30,6 +31,26 @@ def _write(path, text):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w", encoding="utf-8") as fh:
         fh.write(text)
+
+
+def _python3_has_pytest() -> bool:
+    """Whether the `python3` the verifier spawns can import pytest.
+
+    `import pytest` in this process answers a different question: the suite may
+    run under a venv that has pytest while the verify command names the system
+    `python3`, and the test then asserted exit 5 against "No module named
+    pytest" (exit 1).
+    """
+    python3 = shutil.which("python3")
+    if not python3:
+        return False
+    try:
+        return subprocess.run(
+            [python3, "-m", "pytest", "--version"],
+            capture_output=True, text=True, timeout=60,
+        ).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
 
 
 class _IsolatedState(unittest.TestCase):
@@ -261,10 +282,8 @@ class TestVerifyAutoSelectsTests(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("python3"), "python3 not on PATH")
     def test_pytest_exit_5_is_no_tests_collected_not_a_failure(self):
-        try:
-            import pytest  # noqa: F401
-        except ImportError:
-            self.skipTest("pytest not installed")
+        if not _python3_has_pytest():
+            self.skipTest("python3 cannot import pytest")
         # An explicit command that collects nothing: pytest exits 5.
         _write(os.path.join(self.tmp, "tests", "test_empty.py"), "VALUE = 0\n")
         edits = [{"path": "pkg/orphan.py", "hunks": [{"target": "VALUE = 1", "replacement": ["VALUE = 3"]}]}]
@@ -332,10 +351,8 @@ class TestVerifyAutoSelectsTests(unittest.TestCase):
         self.assertTrue(res["success"])
 
     def test_verify_auto_runs_the_mapped_test_and_passes(self):
-        try:
-            import pytest  # noqa: F401
-        except ImportError:
-            self.skipTest("pytest not installed")
+        if not _python3_has_pytest():
+            self.skipTest("python3 cannot import pytest")
         edits = [{"path": "pkg/calc.py", "hunks": [{"target": "return a + b", "replacement": ["return b + a"]}]}]
         res = execute_batch_edits(edits=edits, verify="auto", cwd=self.tmp)
         self.assertTrue(res["success"], res.get("verify"))

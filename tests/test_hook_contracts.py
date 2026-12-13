@@ -297,7 +297,7 @@ class TestSessionStartHook(unittest.TestCase):
             steps = data["injectSteps"]
             texts = [s["systemMessage"]["systemMessage"] for s in steps if "systemMessage" in s]
             markdowns = " ".join(
-                s["systemMessage"].get("metadata", {}).get("user_markdown", "")
+                s["systemMessage"].get("render_info", {}).get("markdown", "")
                 for s in steps if "systemMessage" in s
             )
             self.assertTrue(any("Mandatory Directives" in t for t in texts))
@@ -406,7 +406,7 @@ class TestSessionStartHook(unittest.TestCase):
                 session_start.main()
             data = json.loads(out.getvalue())
             markdowns = " ".join(
-                s["systemMessage"].get("metadata", {}).get("user_markdown", "")
+                s["systemMessage"].get("render_info", {}).get("markdown", "")
                 for s in data["injectSteps"] if "systemMessage" in s
             )
             self.assertIn("Guest mode", markdowns)
@@ -423,7 +423,7 @@ class TestSessionStartHook(unittest.TestCase):
                 session_start.main()
             data = json.loads(out.getvalue())
             markdowns = " ".join(
-                s["systemMessage"].get("metadata", {}).get("user_markdown", "")
+                s["systemMessage"].get("render_info", {}).get("markdown", "")
                 for s in data["injectSteps"] if "systemMessage" in s
             )
             self.assertNotIn("Guest mode", markdowns)
@@ -443,7 +443,7 @@ class TestSessionStartHook(unittest.TestCase):
                 session_start.main()
             data = json.loads(out.getvalue())
             markdowns = " ".join(
-                s["systemMessage"].get("metadata", {}).get("user_markdown", "")
+                s["systemMessage"].get("render_info", {}).get("markdown", "")
                 for s in data["injectSteps"] if "systemMessage" in s
             )
             self.assertNotIn("Guest mode", markdowns)

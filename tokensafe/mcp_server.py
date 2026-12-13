@@ -1074,123 +1074,69 @@ FULL_TOOLS = [   {   'annotations': {'readOnlyHint': True},
                                              'workspace_dir': {'type': 'string'}},
                            'type': 'object'},
         'name': 'oumv_graph'},
-    {   'annotations': {'readOnlyHint': False, 'destructiveHint': True},
-        'description': 'Atomic or best-effort multi-hunk and multi-file code editor (up to 50 files) with optional '
-                       'inline verification command (e.g. npm test, pytest). Multi-line target/replacement MUST be '
-                       'arrays of lines — a raw newline inside a JSON string makes the call unparseable; for a big '
-                       'block omit target and use start_line+end_line. Validates hunks in-memory before disk write '
-                       'and preserves CRLF/permissions.',
-        'inputSchema': {   'properties': {   'best_effort': {   'description': 'If true, commits valid files while '
-                                                                               'returning drift hints for failed files',
-                                                                'type': 'boolean'},
-                                             'cwd': {'description': 'Optional working directory', 'type': 'string'},
-                                             'dry_run': {   'description': 'If true, validates all hunks without touching '
-                                                                           'disk. Use it first when the file reports a '
-                                                                           'high static impact (many importers)',
-                                                            'type': 'boolean'},
-                                             'edits': {   'description': 'Array of up to 50 file edit objects',
-                                                          'items': {   'properties': {   'create': {   'description': 'Optional '
-                                                                                                                     'content '
-                                                                                                                     'for newly '
-                                                                                                                     'created '
-                                                                                                                     'file',
-                                                                                                       'type': 'string'},
-                                                                                         'hunks': {   'description': 'Array of '
-                                                                                                                     'replacement '
-                                                                                                                     'hunks',
-                                                                                                      'items': {   'properties': {   'end_line': {   'description': 'Optional '
-                                                                                                                                                                     '1-based '
-                                                                                                                                                                     'end '
-                                                                                                                                                                     'line '
-                                                                                                                                                                     'bound',
-                                                                                                                                                             'type': 'integer'},
-                                                                                                                                     'match_whitespace': {   'description': 'Match '
-                                                                                                                                                                            'the '
-                                                                                                                                                                            'target '
-                                                                                                                                                                            'block '
-                                                                                                                                                                            'ignoring '
-                                                                                                                                                                            'whitespace/indentation',
-                                                                                                                                                             'type': 'boolean'},
-                                                                                                                                     'replace_all': {   'description': 'Replace '
-                                                                                                                                                                       'all '
-                                                                                                                                                                       'occurrences',
-                                                                                                                                                        'type': 'boolean'},
-                                                                                                                                     'replacement': {   'description': 'Replacement '
-                                                                                                                                                                       'text: an array '
-                                                                                                                                                                       'of lines for '
-                                                                                                                                                                       'multi-line '
-                                                                                                                                                                       '(never raw '
-                                                                                                                                                                       'newlines in a '
-                                                                                                                                                                       'string)',
-                                                                                                                                                        'type': ['string', 'array'],
-                                                                                                                                                        'items': {'type': 'string'}},
-                                                                                                                                     'start_line': {   'description': 'Optional '
-                                                                                                                                                                       '1-based '
-                                                                                                                                                                       'start '
-                                                                                                                                                                       'line '
-                                                                                                                                                                       'bound',
-                                                                                                                                                                       'type': 'integer'},
-                                                                                                                                     'target': {   'description': 'Exact '
-                                                                                                                                                                  'block: an array '
-                                                                                                                                                                  'of lines for '
-                                                                                                                                                                  'multi-line; omit '
-                                                                                                                                                                  'it with '
-                                                                                                                                                                  'start_line+end_line '
-                                                                                                                                                                  'to replace '
-                                                                                                                                                                  'those lines',
-                                                                                                                                                   'type': ['string', 'array'],
-                                                                                                                                                   'items': {'type': 'string'}}},
-                                                                                                                   'required': ['replacement'],
-                                                                                                                   'type': 'object'},
-                                                                                                      'type': 'array'},
-                                                                                         'overwrite': {   'description': 'Allow '
-                                                                                                                         'overwriting '
-                                                                                                                         'existing '
-                                                                                                                         'file '
-                                                                                                                         'with '
-                                                                                                                         'create',
-                                                                                                          'type': 'boolean'},
-                                                                                         'path': {   'description': 'File '
-                                                                                                                    'path '
-                                                                                                                    '(relative '
-                                                                                                                    'or '
-                                                                                                                    'absolute)',
-                                                                                                     'type': 'string'}},
-                                                                       'required': ['path'],
-                                                                       'type': 'object'},
-                                                          'maxItems': 50,
-                                                          'type': 'array'},
-                                             'verify': {   'description': 'Command run after applying edits. '
-                                                                          'Omitted = "auto": the project-declared '
-                                                                          'test command (package.json scripts via '
-                                                                          'its lockfile manager, tox/nox/poetry/uv, '
-                                                                          'Makefile, composer, mvnw/gradlew, go, '
-                                                                          'cargo, dotnet). true = "auto", false = '
-                                                                          '"off". The run is bounded by '
-                                                                          'TOKENSAFE_TOOL_TIMEOUT (default 30 s).',
-                                                           'type': ['string', 'boolean']},
-                                             'strict_verify': {   'description': 'Restore the edited files when verify '
-                                                                                 'fails (default false: the edits stay '
-                                                                                 'and the verdict is reported)',
-                                                                  'type': 'boolean'},
-                                             'verify_timeout_sec': {   'description': 'Verification timeout in seconds '
-                                                                                      '(default min(120, '
-                                                                                      'TOKENSAFE_TOOL_TIMEOUT-5); hard '
-                                                                                      'cap 120)',
-                                                                       'type': 'integer'}},
-                           'examples': [
-                               {'edits': [{'path': 'src/app.py', 'hunks': [{
-                                   'target': ['def f():', '    return 1'],
-                                   'replacement': ['def f():', '    return 2'],
-                               }]}]},
-                               {'edits': [{'path': 'src/app.py', 'hunks': [{
-                                   'start_line': 10, 'end_line': 12,
-                                   'replacement': ['new line 1', 'new line 2'],
-                               }]}]},
-                           ],
-                           'required': ['edits'],
-                           'type': 'object'},
-        'name': 'apply_edits'},
+    {
+        'name': 'apply_edits',
+        'annotations': {'readOnlyHint': False, 'destructiveHint': True},
+        'description': 'Multi-hunk, multi-file editor (up to 50 files) with optional inline '
+                       'verification. target/replacement are ARRAYS OF LINES: a raw newline inside a '
+                       'string is unparseable. Dense code (quotes/tabs/backslashes) -> ONE hunk per '
+                       'call, or start_line+end_line with no target. Hunks are validated in memory '
+                       'first; CRLF line endings and file permissions are preserved.',
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'edits': {
+                    'type': 'array',
+                    'maxItems': 50,
+                    'items': {
+                        'type': 'object',
+                        'properties': {
+                            'path': {'type': 'string'},
+                            'create': {'type': 'string'},
+                            'overwrite': {'type': 'boolean'},
+                            'hunks': {
+                                'type': 'array',
+                                'items': {
+                                    'type': 'object',
+                                    'properties': {
+                                        'target': {'type': ['string', 'array'],
+                                                   'items': {'type': 'string'},
+                                                   'description': 'Exact block as lines; omit it with start_line+end_line'},
+                                        'replacement': {'type': ['string', 'array'],
+                                                        'items': {'type': 'string'},
+                                                        'description': 'Replacement lines, never a raw-newline string'},
+                                        'start_line': {'type': 'integer'},
+                                        'end_line': {'type': 'integer'},
+                                        'replace_all': {'type': 'boolean'},
+                                        'match_whitespace': {'type': 'boolean'},
+                                        'replacement_file': {'type': 'string'},
+                                        'allow_unread_range': {'type': 'boolean'},
+                                    },
+                                    'required': ['replacement'],
+                                },
+                            },
+                        },
+                        'required': ['path'],
+                    },
+                },
+                'best_effort': {'type': 'boolean'},
+                'cwd': {'type': 'string'},
+                'dry_run': {'type': 'boolean', 'description': 'Validate every hunk, touch nothing'},
+                'verify': {'type': ['string', 'boolean'],
+                           'description': 'auto (project test command) | a command | false; bounded by TOKENSAFE_TOOL_TIMEOUT'},
+                'strict_verify': {'type': 'boolean', 'description': 'Restore the files when verify fails'},
+                'verify_timeout_sec': {'type': 'integer'},
+            },
+            'examples': [
+                {'edits': [{'path': 'a.py',
+                            'hunks': [{'target': ['return 1'], 'replacement': ['return 2']}]}]},
+                {'edits': [{'path': 'a.py',
+                            'hunks': [{'start_line': 10, 'end_line': 12,
+                                       'replacement': ['return 3']}]}]},
+            ],
+            'required': ['edits'],
+        },
+    },
  {'name': 'edit_file',
   'annotations': {'readOnlyHint': False, 'destructiveHint': True},
   'description': 'Single-file editor: the flat apply_edits form (path + hunks). Dense code as ONE '
@@ -1434,14 +1380,13 @@ TOOLS = [{'name': 'smart_read_file',
                                  'per_file': {'type': 'integer'},
                                  'include': {'type': 'string',
                                              'enum': ['skeleton'],
-                                             'description': 'include="skeleton": append the skeleton of the top hit files, so a search plus a read fit in one call'},
+                                             'description': 'skeleton: append top-hit skeletons'},
                                  'skeleton_top': {'type': 'integer',
                                                   'minimum': 1,
-                                                  'maximum': 5,
-                                                  'description': 'How many hit files get a skeleton (default 3; only with include="skeleton")'},
+                                                  'maximum': 5},
                                  'queries': {'type': 'array',
                                              'maxItems': 20,
-                                             'description': 'batch items: {pattern, type?, path?, glob?}',
+                                             'description': 'batch: {pattern, glob?}',
                                              'items': {'type': 'object',
                                                        'properties': {
                                                            'pattern': {'type': 'string'},
@@ -1457,10 +1402,10 @@ TOOLS = [{'name': 'smart_read_file',
                                                        }}}}}},
  {'name': 'apply_edits',
   'annotations': {'readOnlyHint': False, 'destructiveHint': True},
-  'description': 'Edits source in place and returns the verify verdict in the same call. '
-                 'Shape: edits=[{path, hunks:[{target, replacement}]}] or a {start_line, end_line, '
-                 'replacement} block; send replacement as arrays of lines, never a string. '
-                 'The hunk rules are on `hunks`.',
+  'description': 'Edits source in place and returns the verify verdict. Shape: '
+                 'edits=[{path, hunks:[{target, replacement}]}], or a {start_line, end_line} '
+                 'hunk with no target. Send target/replacement as arrays of lines, never a '
+                 'string.',
   'inputSchema': {'type': 'object',
                   'properties': {'edits': {'type': 'array',
                                            'maxItems': 50,
@@ -1477,7 +1422,9 @@ TOOLS = [{'name': 'smart_read_file',
                                                                                                        'start_line': {'type': 'integer'},
                                                                                                        'end_line': {'type': 'integer'},
                                                                                                        'replace_all': {'type': 'boolean'},
-                                                                                                       'match_whitespace': {'type': 'boolean'}},
+                                                                                                       'match_whitespace': {'type': 'boolean'},
+                                                                                                       'replacement_file': {'type': 'string'},
+                                                                                                       'allow_unread_range': {'type': 'boolean'}},
                                                                                         'required': ['replacement']}}},
                                                      }},
                                  'path': {'type': 'string',
@@ -1485,34 +1432,17 @@ TOOLS = [{'name': 'smart_read_file',
                                                          'that omits one'},
                                  'dry_run': {'type': 'boolean'},
                                  'best_effort': {'type': 'boolean'},
-                                 'cwd': {'type': 'string',
-                                         'description': 'Repo root for relative edit paths; absolute paths '
-                                                        'inside a known root are rebased automatically'},
-                                 'root': {'type': 'string', 'description': 'Alias of cwd'},
-                                 'verify': {'type': ['string', 'boolean'],
-                                            'description': "Command run after the edit. Omitted = 'auto' "
-                                                           "(the project's declared test command; true is the "
-                                                           "same). 'off'/false/none/skip disable it. A string "
-                                                           "names an allowlisted command."},
-                                 'strict_verify': {'type': 'boolean',
-                                                   'description': 'Restore the edited files when verify '
-                                                                  'fails (default false: the edits stay and the '
-                                                                  'verdict is reported)'},
-                                 'verify_timeout_sec': {'type': 'integer',
-                                                        'description': 'Verification timeout in seconds '
-                                                                       '(default min(120, '
-                                                                       'TOKENSAFE_TOOL_TIMEOUT-5); hard cap '
-                                                                       '120)'}},
-                  'examples': [
-                      {'edits': [{'path': 'src/app.py', 'hunks': [{
-                          'target': ['def f():', '    return 1'],
-                          'replacement': ['def f():', '    return 2'],
-                      }]}]},
-                      {'edits': [{'path': 'src/app.py', 'hunks': [{
-                          'start_line': 10, 'end_line': 12,
-                          'replacement': ['new line 1', 'new line 2'],
-                      }]}]},
-                  ],
+                                 'cwd': {'type': 'string'},
+                                 'root': {'type': 'string'},
+                                 'verify': {'type': ['string', 'boolean']},
+                                 'strict_verify': {'type': 'boolean'},
+                                 'verify_timeout_sec': {'type': 'integer'}},
+                  'examples': [{'edits': [{'path': 'a.py',
+                                           'hunks': [{'target': ['return 1'],
+                                                      'replacement': ['return 2']}]}]},
+                               {'edits': [{'path': 'a.py',
+                                           'hunks': [{'start_line': 10, 'end_line': 12,
+                                                      'replacement': ['return 3']}]}]}],
                   'required': ['edits']}},
  {'name': 'edit_file',
   'annotations': {'readOnlyHint': False, 'destructiveHint': True},
@@ -1594,52 +1524,48 @@ TOOLS = [{'name': 'smart_read_file',
                                            'description': 'tree: levels to list (1 = directories only, 2 = include files)'}}}},
  {'name': 'session_context',
   'annotations': {'readOnlyHint': False},
-  'description': "Context hygiene: 'budget' (score S-F), 'compact' (fold transcript), 'prune' (drop "
-                 "superseded reads), 'mistakes', 'metrics', 'turn' (per-turn footer numbers), "
-                 "'remember' (store a decision/note/preference), "
-                 "'recall' (read project memory), 'forget' (remove one entry by id), "
-                 "'recall_transcript' (BM25 search over prior session transcripts), "
-                 "'ingress_show' (exact section of a staged long prompt), 'ingress_stats'.",
+  'description': "Context hygiene: budget, compact, prune, mistakes, metrics, turn, remember, "
+                 "recall, forget, recall_transcript, ingress_show, ingress_stats.",
   'inputSchema': {'type': 'object',
                   'properties': {'action': {'type': 'string',
                                             'enum': ['budget', 'compact', 'prune', 'mistakes', 'metrics',
                                                      'turn', 'remember', 'recall', 'forget',
                                                      'recall_transcript', 'ingress_show', 'ingress_stats']},
                                  'model': {'type': 'string',
-                                           'description': 'budget: model name, for its window size'},
+                                           'description': 'budget: model name'},
                                  'transcript_path': {'type': 'string',
-                                                     'description': ('budget/compact/prune: the host transcript file. '
-                                                                     'Required by prune; a directory or a missing path '
-                                                                     'is reported, and budget then falls back to an estimate')},
+                                                     'description': 'budget/compact/prune: host transcript '
+                                                                    'file (prune requires it)'},
                                  'root': {'type': 'string',
-                                          'description': "turn: workspace root for the footer (default: MCP "
-                                                         "server root; pass it when the server cwd is another repo)"},
+                                          'description': 'turn: workspace root for the footer'},
                                  'kind': {'type': 'string',
                                           'enum': ['decision', 'note', 'preference'],
-                                          'description': 'remember: what kind of memory to store'},
+                                          'description': 'remember: kind'},
                                  'text': {'type': 'string',
-                                          'description': 'remember: the memory text (preferences as key=value)'},
+                                          'description': 'remember: the memory text'},
                                  'files': {'type': 'array',
                                            'items': {'type': 'string'},
-                                           'description': 'remember: files this decision touches'},
+                                           'description': 'remember: files touched'},
                                  'why': {'type': 'string',
-                                          'description': 'remember: the reason behind a decision (what was rejected and why)'},
+                                          'description': 'remember: rejected alternative, and why'},
                                  'author': {'type': 'string',
                                             'enum': ['user', 'agent'],
-                                            'description': 'remember: who stated it; user outranks agent in recall'},
+                                            'description': 'remember: who stated it'},
                                  'id': {'type': 'string',
-                                        'description': 'forget: entry id; recall_transcript: <session>:<index> drill-down'},
+                                        'description': 'forget: entry id; recall_transcript: '
+                                                       '<session>:<index> drill-down'},
                                  'hash': {'type': 'string',
-                                          'description': 'ingress_show: staged prompt handle (e.g. a1b2c3d4)'},
+                                          'description': 'ingress_show: staged prompt handle'},
                                  'section': {'type': 'integer',
-                                             'description': 'ingress_show: section index (omit for the index list)'},
+                                             'description': 'ingress_show: section index'},
                                  'max_tokens': {'type': 'integer',
-                                                'description': 'ingress_show: section budget (default 1500, max 6000)'},
+                                                'description': 'ingress_show: section budget '
+                                                               '(default 1500)'},
                                  'query': {'type': 'string',
-                                           'description': 'recall: optional filter; recall_transcript: search terms'},
+                                           'description': 'recall/recall_transcript: terms'},
                                  'scope': {'type': 'string',
                                            'enum': ['this', 'project', 'all'],
-                                           'description': 'recall_transcript: transcript scope (default project)'},
+                                           'description': 'recall_transcript: scope'},
                                  'since': {'type': 'string',
                                            'description': 'recall_transcript: ISO lower bound'},
                                  'until': {'type': 'string',
@@ -1648,12 +1574,10 @@ TOOLS = [{'name': 'smart_read_file',
                                  'workspace_dir': {'type': 'string'}}}},
  {'name': 'oumv',
   'annotations': {'readOnlyHint': False},
-  'description': "Model-aware runtime graph for the stacks listed in the OUMV brief (React/Vue/Solid/Angular, "
-                 "Go Gin/Chi, FastAPI/Starlette/Flask/Django, Express/Fastify/Next.js, Elysia, ASP.NET Core, "
-                 "Spring Boot, Laravel/Symfony). 'brief' and 'observe' answer structure without a first read; "
-                 "'understand' answers an impact query (query='impact'); 'mutate' is an OCC edit "
-                 "(expectedVersion=). Reads work offline through the static graph when the live runtime is "
-                 "disconnected; writes need Solo+ (read-only on guest/free).",
+  'description': "Runtime graph for React/Vue/Solid/Angular, Gin/Chi, FastAPI/Starlette/Flask/Django, "
+                 "Express/Fastify/Next, Elysia, ASP.NET Core, Spring Boot, Laravel/Symfony. brief/observe "
+                 "answer structure; understand answers impact; mutate is an OCC edit (expectedVersion=). "
+                 "Reads work offline from the static graph; writes need Solo+.",
   'inputSchema': {'type': 'object',
                   'properties': {'action': {'type': 'string',
                                             'enum': ['status',
@@ -1698,12 +1622,9 @@ TOOLS = [{'name': 'smart_read_file',
                                                             "expectedVersion and symbol for the offline static "
                                                             'checks'},
                                  'requestId': {'type': 'string',
-                                               'description': 'observe/understand/mutate/verify/preview/build: '
-                                                              'optional caller-chosen id sent to the runtime '
-                                                              '(a uuid is generated otherwise; live results echo '
-                                                              'it as requestId). cancel: the id to cancel; or '
-                                                              "pass target='last' for the most recent in-flight "
-                                                              'request'},
+                                               'description': 'caller-chosen id for observe/understand/mutate/'
+                                                              'verify/preview/build; cancel: id to cancel or '
+                                                              "target='last'"},
                                  'workspace_dir': {'type': 'string',
                                                    'description': 'Target repo root; for '
                                                                   'status/observe/understand/verify/graph/index/preview/build/cancel '
@@ -1728,9 +1649,9 @@ TOOLS = [{'name': 'smart_read_file',
                                             'description': 'Output format (default json)'}}}},
  {'name': 'run_helper',
   'annotations': {'readOnlyHint': False},
-  'description': "Utilities. 'guard' checks a command against the protocol and destructive patterns; it is not a "
-                 "sandbox and does not vet every credential or download. Others: 'review', 'web', 'compute', "
-                 "'sanitize', 'diff', 'expand', 'deps', 'compress', 'dict', 'image', 'bundle-probe'.",
+  'description': "Utilities: guard, review, web, compute, sanitize, diff, expand, deps, compress, "
+                 "dict, image, bundle-probe. guard checks a command for destructive patterns; it is "
+                 "not a sandbox.",
   'inputSchema': {'type': 'object',
                   'properties': {'action': {'type': 'string',
                                             'enum': ['guard',
@@ -1745,71 +1666,44 @@ TOOLS = [{'name': 'smart_read_file',
                                                      'dict',
                                                      'image',
                                                      'bundle-probe']},
-                                 'command': {'type': 'string',
-                                             'description': 'sanitize/guard/compress: shell command or text'},
-                                 'code': {'type': 'string',
-                                          'description': 'compress: source or tool output'},
+                                 'command': {'type': 'string'},
+                                 'code': {'type': 'string'},
                                  'program': {'type': 'string',
-                                             'description': ("compute: restricted Python source. INPUT = "
-                                                             "{\"root\": abs, \"files\": [{\"path\", \"text\"}]}; "
-                                                             "assign RESULT. Allowed imports: json, re, math, "
-                                                             "statistics, collections, itertools, functools, "
-                                                             "operator, string, datetime, decimal, fractions, "
-                                                             "heapq, bisect, textwrap, unicodedata")},
+                                             'description': 'compute: restricted Python; INPUT={root, files}; '
+                                                            'assign RESULT'},
                                  'paths': {'type': 'array',
-                                           'items': {'type': 'string'},
-                                           'description': ("compute: repo-relative globs/files (max 200); "
-                                                           "their contents arrive in INPUT[\"files\"]")},
-                                 'max_result_bytes': {'type': 'integer',
-                                                      'description': 'compute: JSON result cap (default 64 KiB)'},
-                                 'file_path': {'type': 'string',
-                                               'description': 'image/dict/diff: target file'},
-                                 'diff': {'type': 'string',
-                                          'description': 'diff: raw patch text'},
+                                           'items': {'type': 'string'}},
+                                 'max_result_bytes': {'type': 'integer'},
+                                 'file_path': {'type': 'string'},
+                                 'diff': {'type': 'string'},
 
-                                 'package_name': {'type': 'string',
-                                                  'description': 'deps: required; package to look up'},
-                                 'lockfile_path': {'type': 'string',
-                                                   'description': 'deps: explicit lockfile (default: from root)'},
+                                 'package_name': {'type': 'string'},
 
-                                 'url': {'type': 'string',
-                                         'description': 'web: URL to fetch (or urls: list of URLs)'},
+                                 'lockfile_path': {'type': 'string'},
+
+                                 'url': {'type': 'string'},
                                  'urls': {'type': 'array',
-                                          'items': {'type': 'string'},
-                                          'description': 'web: fetch several URLs in parallel (shared budget)'},
-                                 'section': {'type': 'string',
-                                             'description': 'web: section title (or index) to return in full'},
-                                 'lines': {'type': 'string',
-                                           'description': 'web: line range to read, e.g. "100-140"'},
-                                 'query': {'type': 'string',
-                                           'description': 'web: rank page sections against these terms (BM25)'},
-                                 'hash': {'type': 'string',
-                                          'description': 'expand: fold-marker handle'},
+                                          'items': {'type': 'string'}},
+                                 'section': {'type': 'string'},
+                                 'lines': {'type': 'string'},
+                                 'query': {'type': 'string'},
+                                 'hash': {'type': 'string'},
 
                                  'offset': {'type': 'integer',
-                                            'minimum': 0,
-                                            'description': 'expand: 0-based line offset for paging a large restore'},
+                                            'minimum': 0},
                                  'limit': {'type': 'integer',
-                                           'minimum': 1,
-                                           'description': 'expand: max lines per page (omit: as many as fit one response)'},
-                                 'image_path': {'type': 'string',
-                                                'description': 'image: file to downscale'},
-                                 'max_edge': {'type': 'integer',
-                                              'description': 'image: max edge in px (1024)'},
-                                 'prompt': {'type': 'string',
-                                            'description': 'compress: request text'},
+                                           'minimum': 1},
+                                 'image_path': {'type': 'string'},
+                                 'max_edge': {'type': 'integer'},
+                                 'prompt': {'type': 'string'},
 
                                  'expect': {'type': 'array',
-                                            'items': {'type': 'string'},
-                                            'description': 'bundle-probe: strings that must be present'},
+                                            'items': {'type': 'string'}},
                                  'reject': {'type': 'array',
-                                            'items': {'type': 'string'},
-                                            'description': 'bundle-probe: strings that must be absent'},
+                                            'items': {'type': 'string'}},
                                  'chunks': {'type': 'array',
-                                            'items': {'type': 'string'},
-                                            'description': 'bundle-probe: explicit chunk URLs (default: auto-discover from the entry)'},
-                                 'timeout_ms': {'type': 'integer',
-                                                'description': 'bundle-probe/compute: total budget (default 6000/5000, max 15000)'}}}}]
+                                            'items': {'type': 'string'}},
+                                 'timeout_ms': {'type': 'integer'}}}}]
 
 
 def _tighten_apply_edits_schema() -> None:
@@ -1825,61 +1719,30 @@ def _tighten_apply_edits_schema() -> None:
             continue
         hunks = tool["inputSchema"]["properties"]["edits"]["items"]["properties"]["hunks"]
         hunks["description"] = (
-            "Replacement hunks. Each item is an object with `replacement` and either "
-            "`target` (exact text) or both `start_line`+`end_line` (replaces exactly those "
-            "lines: the cheapest edit, no old text to emit); never place a bare "
-            "`{end_line: N}` object in this array. Send `replacement` as an array of lines: "
-            "the string form is deprecated and is rejected from 5.15. Copy start_line/end_line "
-            "from the read slice header (`// --- Lx-Ly`): a target that occurs more than once "
-            "is rejected with the occurrence lines and a scoped retry, and a ranged hunk is "
-            "never ambiguous. A target that misses gets a diff and the exact lines to retry "
-            "on. The tool auto-scopes when the last read window contains exactly one occurrence."
+            "Replacement hunks: each item = `replacement` plus `target` or "
+            "`start_line/end_line`; the string form is rejected from 5.15; auto-scopes "
+            "to the last read window."
         )
         _density_rule = (
-            " Dense code (quotes/tabs/backslashes): send ONE hunk per call. Prefer "
-            "delete_range/move_range/rename_symbol for structural changes — they carry no "
-            "source text. If the host reports 'could not be parsed as JSON', retry with "
-            "start_line/end_line + replacement and no target."
+            " Dense code: ONE hunk per call; on 'could not be parsed as JSON' retry "
+            "with start_line/end_line and no target."
         )
         if "Dense code" not in str(tool.get("description") or ""):
             tool["description"] = str(tool.get("description") or "") + _density_rule
-        hunks["items"]["properties"]["target"]["description"] = (
-            "Exact text to replace. Omit it and give both start_line and end_line to "
-            "replace exactly those lines"
-        )
         hunks["items"]["properties"]["start_line"]["description"] = (
-            "1-based first line to search; take it from the slice header (// --- Lx-Ly)"
-        )
-        hunks["items"]["properties"]["end_line"]["description"] = (
-            "1-based last line to search, or of the lines to replace when target is omitted"
-        )
-        hunks["items"]["properties"]["match_whitespace"]["description"] = (
-            "Apply at the block equal to target modulo whitespace (blank lines, indentation, "
-            "trailing space) instead of failing; only when exactly one block matches"
+            "1-based first line; from the slice header (// --- Lx-Ly)"
         )
         tool["inputSchema"]["properties"]["allow_unread_range"] = {
             "type": "boolean",
-            "description": (
-                "Target-less hunks only: allow replacing lines this session never "
-                "received. The default refuses such a hunk with the exact coverage "
-                "and a fix; set true only after force_full/expand recovered the text."
-            ),
+            "description": "Target-less hunks on lines this session never read",
         }
         hunks["items"]["properties"]["allow_unread_range"] = {
             "type": "boolean",
-            "description": (
-                "Same as the top-level flag, for one hunk. The error text names the "
-                "hunk that needs it."
-            ),
+            "description": "Same, per hunk",
         }
         hunks["items"]["properties"]["replacement_file"] = {
             "type": "string",
-            "description": (
-                "Path (absolute, or relative to cwd) to a UTF-8 file whose content is "
-                "used as `replacement`. Use it for code with quotes and backslashes: "
-                "the payload then carries no source text and cannot fail JSON parsing. "
-                "Cap 256 KB; write the file with Write first."
-            ),
+            "description": "UTF-8 file holding the replacement text (cap 256 KB)",
         }
 
 
@@ -3850,10 +3713,19 @@ def _runtime_identity() -> Dict[str, Any]:
     reports the old behavior even though the installed package is fixed. The
     hash makes that visible instead of requiring a process inspection.
     """
+    # Hashing ~1.5 MB of mcp_server.py per turn is pure overhead on the turn
+    # footer path: memoize on (mtime, size) and re-hash only when the file moves.
     try:
         path = os.path.realpath(__file__)
-        with open(path, "rb") as handle:
-            digest = hashlib.sha256(handle.read()).hexdigest()[:16]
+        stamp = os.stat(path)
+        key = (path, stamp.st_mtime, stamp.st_size)
+        cached = globals().get("_RUNTIME_IDENTITY_CACHE")
+        if cached and cached[0] == key:
+            digest = cached[1]
+        else:
+            with open(path, "rb") as handle:
+                digest = hashlib.sha256(handle.read()).hexdigest()[:16]
+            globals()["_RUNTIME_IDENTITY_CACHE"] = (key, digest)
     except Exception:
         path, digest = __file__, ""
     try:
@@ -6556,6 +6428,10 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
         if is_quota_exceeded:
             max_res = min(max_res, 3)
 
+        # One budget for the whole call (gitignore + walk + coverage), below the
+        # transport's 8 s so the answer arrives instead of the timeout text.
+        search_started = time.monotonic()
+        search_budget = min(_tool_timeout("scoped_search", args), 6.5)
         res = ScopedSearch.search(
             query=query,
             project_path=target_path,
@@ -6564,7 +6440,8 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
             case_sensitive=c_sens,
             use_regex=u_regex,
             per_file=_safe_int(args.get("per_file"), 0, lo=0, hi=100),
-            target_file=single_file
+            target_file=single_file,
+            timeout_seconds=search_budget,
         )
         # Wrong-root rescue: no explicit root and zero hits is exactly the
         # signature of a shared MCP server whose cwd belongs to another repo.
@@ -6576,7 +6453,10 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
             str(raw_path or "").strip() in ("", ".", "./")
             and str(raw_cwd or "").strip() in ("", ".", "./")
         )
-        if not res.get("total_matches") and implicit_target:
+        # A second full scan is only worth starting when a usable slice of the
+        # budget is left; otherwise one call pays 4 s twice and dies at 8 s.
+        rescue_left = search_budget - (time.monotonic() - search_started)
+        if not res.get("total_matches") and implicit_target and rescue_left >= 2.0:
             fallback = _recent_hook_workspace(target_path)
             retried = None
             if fallback:
@@ -6588,7 +6468,8 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                     case_sensitive=c_sens,
                     use_regex=u_regex,
                     per_file=_safe_int(args.get("per_file"), 0, lo=0, hi=100),
-                    target_file=single_file
+                    target_file=single_file,
+                    timeout_seconds=max(1.0, min(2.5, rescue_left - 0.5)),
                 )
             if retried is not None and retried.get("success", True) and retried.get("total_matches"):
                 retried["markdown"] = (
@@ -8850,6 +8731,12 @@ def _tool_timeout(tool_name: str, tool_args: dict) -> float:
         except (TypeError, ValueError):
             declared_ms = 6000
         return min(max(MCP_TOOL_TIMEOUT, declared_ms / 1000.0 + 2.0), 20.0)
+    if tool_name == "scoped_search":
+        # The engine now honours one deadline for the gitignore probe, the walk
+        # and the coverage count. 6.5 s leaves room for the transport, so the
+        # caller receives partial results with coverage instead of
+        # "execution exceeded 8.0s timeout" and nothing at all.
+        return min(MCP_TOOL_TIMEOUT, 6.5)
     return MCP_TOOL_TIMEOUT
 
 
