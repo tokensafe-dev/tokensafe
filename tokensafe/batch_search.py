@@ -1102,16 +1102,36 @@ _STOP_LABELS = {
 
 
 def _coverage_note(res: Dict[str, Any]) -> Optional[str]:
-    """One compact line saying why a query's results may be incomplete."""
-    if not res.get("partial"):
-        if res.get("truncated"):
-            return ("_capped: result limit reached; more matches may exist in "
-                    "unscanned files; narrow `path` or raise `max_results`._")
-        return None
-    reason = _STOP_LABELS.get(str(res.get("stopped_reason") or ""), "search stopped early")
+    """One compact line saying how much of the tree a batch query covered.
+
+    Same vocabulary as the single-query tool (`_coverage: scanned X/Y files`),
+    because the two answers are read side by side: a batch that printed only
+    `_capped` left the caller unable to tell a complete scan from one that
+    stopped after 37 of 1,920 files. `total unknown` is the honest answer for
+    a streaming search that stops at the result cap before enumerating the
+    tree, and matches what the single-query tool says in the same position.
+    """
+    if str(res.get("type") or "") == "git":
+        return None  # a git query has no file tree to cover
+    source = str(res.get("source") or "")
+    suffix = f" · source: {source}" if source and source != "disk_scan" else ""
     scanned = res.get("scanned_files")
-    scanned_txt = f" after {scanned} files" if isinstance(scanned, int) else ""
-    return f"_partial: {reason}{scanned_txt}; narrow `path` for a complete search._"
+    total = res.get("total_files")
+    scanned_txt = f"{scanned:,}" if isinstance(scanned, int) else ""
+    where = f"scanned {scanned_txt} files" if scanned_txt else "files scanned not reported"
+    if res.get("partial"):
+        reason = _STOP_LABELS.get(str(res.get("stopped_reason") or ""), "search stopped early")
+        return f"_coverage: {where}, partial: {reason}{suffix}; narrow `path` for a complete search._"
+    if res.get("truncated"):
+        return (
+            f"_capped: result limit reached; {where}, total unknown{suffix}; "
+            "more matches may exist in unscanned files; narrow `path` or raise `max_results`._"
+        )
+    if isinstance(scanned, int) and isinstance(total, int):
+        return f"_coverage: scanned {scanned:,}/{total:,} files, complete{suffix}._"
+    if isinstance(scanned, int):
+        return f"_coverage: scanned {scanned:,} files, total unknown (complete){suffix}._"
+    return None
 
 
 def execute_batch_search(
