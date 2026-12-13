@@ -336,6 +336,85 @@ def _go_test_packages(workspace: str, files: Optional[Sequence[str]]) -> List[st
     return packages
 
 
+_JS_TEST_SUFFIXES = (
+    ".test.js", ".test.jsx", ".test.ts", ".test.tsx", ".test.mjs", ".test.cjs", ".test.mts", ".test.cts",
+    ".spec.js", ".spec.jsx", ".spec.ts", ".spec.tsx", ".spec.mjs", ".spec.cjs", ".spec.mts", ".spec.cts",
+)
+_TEST_DIR_PARTS = ("__tests__", "tests", "test", "spec", "specs")
+_IMPACT_NODE_LIMIT = 500
+
+
+def _is_test_path(rel: str) -> bool:
+    """Whether a repo-relative path is a test file by name or directory."""
+    rel = str(rel or "").replace("\\", "/")
+    name = os.path.basename(rel)
+    if name.endswith(_JS_TEST_SUFFIXES):
+        return True
+    if name.endswith(".py") and (name.startswith("test_") or name.endswith("_test.py")):
+        return True
+    parts = rel.split("/")[:-1]
+    return any(part in _TEST_DIR_PARTS for part in parts)
+
+
+def _rel_under(workspace: str, path: str) -> Optional[str]:
+    abs_path = os.path.abspath(os.path.join(workspace, str(path)))
+    rel = os.path.relpath(abs_path, workspace).replace("\\", "/")
+    return None if rel.startswith("..") else rel
+
+
+def select_impact_tests(
+    workspace: str, files: Optional[Sequence[str]]
+) -> "tuple[List[str], str]":
+    """Test files that reach an edited file through the cached import graph.
+
+    Walks importers breadth-first (``src/a.py`` <- ``src/b.py`` <-
+    ``tests/test_b.py`` counts) and keeps the ones that are tests; an edited
+    test file is kept as-is. Returns ``(targets, note)`` where ``note`` is
+    ``graph-cold`` when no warm graph/index exists, ``no-impact-tests`` when the
+    graph answered with nothing, or ``""``.
+
+    An empty answer is never a licence to run fewer tests: the caller falls back
+    to its own mapping, so a cold or thin graph costs accuracy, not coverage.
+    """
+    ws = os.path.abspath(workspace or ".")
+    edited: List[str] = []
+    for f in files or []:
+        rel = _rel_under(ws, f)
+        if rel and rel not in edited:
+            edited.append(rel)
+    if not edited:
+        return [], "no-files"
+    try:
+        from tokensafe.graph_engine import GraphEngine
+
+        graph = GraphEngine.get_cached(ws)
+    except Exception:
+        graph = None
+    if graph is None:
+        return [], "graph-cold"
+    rev_edges = getattr(graph, "rev_edges", {}) or {}
+    targets: List[str] = []
+    visited: set = set()
+    queue: List[str] = list(edited)
+    while queue and len(visited) < _IMPACT_NODE_LIMIT:
+        rel = queue.pop(0)
+        if rel in visited:
+            continue
+        visited.add(rel)
+        if _is_test_path(rel):
+            if rel not in targets:
+                targets.append(rel)
+            continue
+        for node in rev_edges.get(f"file:{rel}", set()) or set():
+            node = str(node)
+            if not node.startswith("file:"):
+                continue
+            importer = node[5:]
+            if importer and importer not in visited:
+                queue.append(importer)
+    return targets, ("" if targets else "no-impact-tests")
+
+
 def _composer_command(workspace: str, kind: str) -> Optional[ResolvedCommand]:
     path = os.path.join(workspace, "composer.json")
     if not os.path.isfile(path):
@@ -402,6 +481,24 @@ def resolve(workspace: str, kind: str = TEST, files: Optional[Sequence[str]] = N
         if isinstance(script, str) and script.strip():
             resolved = _js_command(ws, kind, script)
             if resolved.argv or resolved.note:
+                if kind == TEST and files and resolved.argv:
+                    targets, _graph_note = select_impact_tests(ws, files)
+                    _prefix = (resolved.note + "; ") if resolved.note else ""
+                    if targets:
+                        # `npm test`/`pnpm test` only forward args after `--`;
+                        # yarn, bun and a local runner take them directly.
+                        _head = os.path.basename(resolved.argv[0])
+                        _extra = (["--"] + targets) if _head in ("npm", "pnpm") else list(targets)
+                        return ResolvedCommand(
+                            list(resolved.argv) + _extra,
+                            resolved.source,
+                            _prefix + "tests selected by the import graph",
+                        )
+                    return ResolvedCommand(
+                        resolved.argv,
+                        resolved.source,
+                        _prefix + "no-impact-tests",
+                    )
                 return resolved
 
     make = _make_command(ws, kind)
