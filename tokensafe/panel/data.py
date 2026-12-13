@@ -463,18 +463,9 @@ def mcp_servers() -> Dict[str, Any]:
 
 def config_snapshot() -> Dict[str, Any]:
     """data/config.json keys the engine reads, plus which env vars would win."""
-    from tokensafe.paths import resolve_data_dir
+    from tokensafe.config_store import read_config
 
-    import json as _json
-
-    raw: Dict[str, Any] = {}
-    try:
-        with open(os.path.join(resolve_data_dir(), "config.json"), "r", encoding="utf-8") as handle:
-            loaded = _json.load(handle)
-        if isinstance(loaded, dict):
-            raw = loaded
-    except Exception:
-        raw = {}
+    raw: Dict[str, Any] = read_config()
 
     mcp_block = raw.get("mcp_enforcement")
     if isinstance(mcp_block, str):
@@ -495,6 +486,7 @@ def config_snapshot() -> Dict[str, Any]:
     for var, key in (
         ("TOKENSAFE_MCP_ENFORCEMENT", "mcp_enforcement"),
         ("TOKENSAFE_VERIFY_DEFAULT", "verify_default"),
+        ("TOKENSAFE_HISTORY_FOLD_MIN_PCT", "history_fold_min_pct"),
 
         ("TOKENSAFE_MCP_PROFILE", ""),
         ("TOKENSAFE_TOOL_PROFILE", ""),  # alias of TOKENSAFE_MCP_PROFILE
@@ -507,40 +499,26 @@ def config_snapshot() -> Dict[str, Any]:
             "mcp_enforcement": mode,
 
             "verify_default": str(raw.get("verify_default") or "").strip(),
+            "history_fold_min_pct": str(raw.get("history_fold_min_pct") or "").strip(),
+            "telemetry_disabled": raw.get("telemetry_disabled"),
         },
         "env_overrides": overrides,
     }
 
 
+# The registry lives in tokensafe.config_store so `tokensafe config` and this
+# panel cannot accept different keys or different values.
+from tokensafe.config_store import (  # noqa: E402  (import kept late: this module is import-light by design)
+    CONFIG_KEYS,
+    config_path,
+    validate_config_updates,
+    write_config as _write_config_store,
+)
+
+
 def write_config(updates: Dict[str, Any]) -> Dict[str, Any]:
-    """Atomic read-modify-write of the panel-editable data/config.json keys."""
-    from tokensafe.paths import resolve_data_dir
-
-    import json as _json
-
-    allowed = ("mcp_enforcement", "verify_default")
-    data_dir = resolve_data_dir()
-    path = os.path.join(data_dir, "config.json")
-    raw: Dict[str, Any] = {}
-    try:
-        with open(path, "r", encoding="utf-8") as handle:
-            loaded = _json.load(handle)
-        if isinstance(loaded, dict):
-            raw = loaded
-    except Exception:
-        raw = {}
-    for key in allowed:
-        if key not in updates:
-            continue
-        if updates[key] is None:
-            raw.pop(key, None)
-        else:
-            raw[key] = updates[key]
-    os.makedirs(data_dir, exist_ok=True)
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as handle:
-        _json.dump(raw, handle, indent=1)
-    os.replace(tmp, path)
+    """Applies panel-editable config keys, with a snapshot kept for the CLI."""
+    _write_config_store(updates, reason="panel")
     return config_snapshot()
 
 

@@ -44,6 +44,90 @@ def _license_key_hash(license_key: str) -> str:
     return hashlib.sha256(str(license_key).strip().encode("utf-8")).hexdigest()[:16]
 
 
+def mask_secret(value: str) -> str:
+    """A secret reduced to what identifies it, never to what authorises it.
+
+    License keys are `ts_live_…` or `TS2.<payload>.<signature>`: the head says
+    which key is in use, the tail IS the credential. `telemetry --preview` shows
+    the head and the length, so a user can confirm "my key, not someone else's"
+    without the terminal (or a screenshot of it) carrying a usable key.
+    """
+    text = str(value or "")
+    if not text:
+        return ""
+    head = text[:8] if len(text) > 12 else text[:4]
+    return f"{head}…({len(text)} chars)"
+
+
+def _format_event_row(row: Any, install_id: str) -> Dict[str, Any]:
+    """One local metrics row, as the event object the server receives.
+
+    Shared by `sync` and `preview` on purpose: a preview that formatted events
+    its own way would lie exactly where a user looks to check what leaves the
+    machine.
+    """
+    raw_ts = row["timestamp"]
+    ts_int = int(time.time())
+    if isinstance(raw_ts, (int, float)):
+        ts_int = int(raw_ts)
+    elif isinstance(raw_ts, str) and raw_ts.strip():
+        try:
+            ts_int = int(float(raw_ts.strip()))
+        except ValueError:
+            try:
+                clean_iso = raw_ts.strip().replace("Z", "+00:00")
+                dt = datetime.fromisoformat(clean_iso)
+                ts_int = int(dt.timestamp())
+            except Exception:
+                ts_int = int(time.time())
+
+    # Model attribution: event details win, then host-provided env
+    # (AGY_MODEL / MODEL). No hardcoded default — hook-path events
+    # genuinely don't know the model unless the host exposes it,
+    # and an empty value renders as "—" instead of lying.
+    model_name = os.environ.get("AGY_MODEL") or os.environ.get("MODEL") or ""
+    # Agent attribution fills the landing feed's model column when
+    # the model itself is unknown (details.agent is always present
+    # on hook-recorded events).
+    agent_name = ""
+    if row["details"]:
+        try:
+            det = json.loads(row["details"]) if isinstance(row["details"], str) else row["details"]
+            if isinstance(det, dict):
+                if det.get("model"):
+                    model_name = str(det["model"])
+                agent_name = str(det.get("agent") or "")
+        except Exception:
+            pass
+    # MCP-server events carry no details.agent: the stdio process
+    # never learns the host agent directly, but the MCP initialize
+    # handshake already encodes it in the session id (mcp:<client>,
+    # e.g. mcp:zcode). Mirror MetricsTracker._infer_agent so those
+    # events land on the feed attributed instead of rendering "—".
+    if not agent_name:
+        sid = str(row["session_id"] or "")
+        if sid.startswith("mcp:"):
+            agent_name = sid[4:]
+        elif sid == "mcp_session":
+            agent_name = "mcp"
+        elif sid == "proxy_session":
+            agent_name = "proxy"
+
+    return {
+        "event_type": str(row["event_type"] or "PROMPT"),
+        "original_tokens": int(row["original_tokens"] or 0),
+        "saved_tokens": int(row["saved_tokens"] or 0),
+        "usd_saved": float(row["est_usd_saved"] or 0.0),
+        "model": model_name,
+        "agent": agent_name,
+        "timestamp": ts_int,
+        "measurement": resolve_measurement(str(row["event_type"] or "PROMPT"), row["measurement"]),
+        "client_event_id": f"ev:{install_id}:{int(row['id'])}",
+        "client_version": _CLIENT_VERSION,
+        "platform": _PLATFORM_TAG,
+    }
+
+
 DATA_DIR = resolve_data_dir()
 METRICS_DB_PATH = os.environ.get("TOKENSAFE_DB_PATH") or os.path.join(DATA_DIR, "metrics.db")
 SYNC_STATE_PATH = os.path.join(DATA_DIR, "sync_state.json")
@@ -141,8 +225,22 @@ def _get_cloud_url() -> str:
 
 
 def _telemetry_disabled() -> bool:
-    """TOKENSAFE_TELEMETRY_DISABLED=1 fully turns off cloud telemetry (privacy / offline / CI)."""
-    return os.environ.get("TOKENSAFE_TELEMETRY_DISABLED", "").strip().lower() in ("1", "true", "yes")
+    """True when cloud telemetry is off — by env var or by `tokensafe telemetry off`.
+
+    The env var is the CI/offline switch; the config key is what the CLI writes,
+    so a user does not have to edit a shell profile (and a process started by a
+    desktop app inherits no such profile at all). Either one disables sync."""
+    if os.environ.get("TOKENSAFE_TELEMETRY_DISABLED", "").strip().lower() in ("1", "true", "yes"):
+        return True
+    try:
+        from tokensafe.paths import resolve_data_dir
+        with open(os.path.join(resolve_data_dir(), "config.json"), "r", encoding="utf-8") as handle:
+            cfg = json.load(handle)
+        if isinstance(cfg, dict):
+            return str(cfg.get("telemetry_disabled") or "").strip().lower() in ("1", "true", "yes", "on")
+    except Exception:
+        return False
+    return False
 
 
 class TelemetrySync:
@@ -257,6 +355,174 @@ class TelemetrySync:
         }
 
     @classmethod
+    def _resolve_identity(
+        cls,
+        license_key: Optional[str],
+        email: Optional[str],
+        allow_renewal: bool = True,
+    ) -> Tuple[str, str, str, str]:
+        """Who the next batch would be attributed to, and as what.
+
+        Shared by `sync` and `preview`: attribution is the only part of the
+        request a user cannot read off the events themselves, so a preview
+        that decided it its own way would misreport the one thing it exists to
+        report. `allow_renewal` is off for preview — looking must not spend a
+        network round-trip renewing a license.
+        """
+        active_key = license_key or LicenseManager.get_active_license_key()
+
+        # Silent license renewal: if device has a device_token and license expires in < 7 days (or expired), refresh
+        if allow_renewal:
+            try:
+                dev_tok = LicenseManager.get_device_token()
+                if dev_tok:
+                    _, active_lic = LicenseManager.get_active_license()
+                    exp_ts = int(active_lic.get("expires_at") or 0)
+                    if not active_key or (exp_ts and (exp_ts - time.time()) < 7 * 86400):
+                        refreshed, _ = LicenseManager.refresh_device_license()
+                        if refreshed:
+                            active_key = LicenseManager.get_active_license_key()
+            except Exception:
+                pass
+
+        target_email = (email or "").strip().lower()
+        license_state = "active" if active_key else "anonymous"
+        blocked_hash = str(cls.get_state().get("license_blocked_hash") or "")
+        if (active_key and not active_key.startswith("ts_live_")
+                and blocked_hash and blocked_hash == _license_key_hash(active_key)):
+            # The server already rejected this exact key (revoked, deleted or
+            # expired). Keep the data flowing anonymously instead of retrying
+            # a dead credential forever.
+            active_key = "expired"
+            license_state = "invalid"
+            target_email = ""
+        elif active_key and not active_key.startswith("ts_live_"):
+            is_valid, payload, _ = LicenseManager.validate_license(active_key)
+            if not is_valid:
+                # An expired/corrupted key cannot prove an identity, but the
+                # usage is real. Sync it into the anonymous expired bucket
+                # (never community: that skews published stats and team
+                # attribution) so nothing piles up on the device.
+                active_key = "expired"
+                license_state = "invalid"
+                target_email = ""
+            elif not target_email:
+                target_email = str(payload.get("email", "")).strip().lower()
+
+        # Community is the home of installs that never had a license.
+        if not active_key:
+            active_key = "community"
+            license_state = "community"
+            if not target_email:
+                target_email = "community@tokensafe.dev"
+        return active_key, target_email, license_state, blocked_hash
+
+    @classmethod
+    def preview(
+        cls,
+        cloud_url: Optional[str] = None,
+        license_key: Optional[str] = None,
+        sample: int = 3,
+    ) -> Dict[str, Any]:
+        """The next request, composed but never sent.
+
+        Same rows, same field mapping (`_format_event_row`) and same attribution
+        rules (`_resolve_identity`) as `sync`, so the preview cannot drift from
+        the code that actually uploads. Secrets are masked: a preview that
+        printed a usable license key would leak the credential it exists to
+        explain.
+
+        `sync` moves its cursor only after the server acknowledges a batch, so
+        reading here cannot make the next sync skip events.
+        """
+        base_url = (cloud_url or _get_cloud_url()).rstrip("/")
+        target_url = f"{base_url}/api/telemetry/sync" if base_url else ""
+        out: Dict[str, Any] = {
+            "enabled": not _telemetry_disabled(),
+            "configured": bool(base_url),
+            "url": target_url,
+            "method": "POST",
+        }
+        if not base_url:
+            out["message"] = "No cloud endpoint is configured: nothing would be sent."
+            return out
+        if not out["enabled"]:
+            out["message"] = "Telemetry is switched off: nothing would be sent."
+            return out
+
+        active_key, target_email, license_state, _blocked = cls._resolve_identity(
+            license_key, None, allow_renewal=False
+        )
+        db_path = _metrics_db_path()
+        has_db = os.path.exists(db_path)
+        last_id = int(cls.get_state().get("last_synced_event_id", 0) or 0)
+        rows: List[Any] = []
+        db_error = ""
+        if has_db:
+            try:
+                # Read-only URI: a preview must not create, migrate or lock the
+                # database it is describing.
+                with closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)) as conn:
+                    conn.row_factory = sqlite3.Row
+                    cur = conn.cursor()
+                    limit = max(1, int(sample))
+                    try:
+                        rows = cur.execute(
+                            "SELECT id, timestamp, event_type, original_tokens, saved_tokens, est_usd_saved, session_id, details, measurement "
+                            "FROM events WHERE id > ? ORDER BY id ASC LIMIT ?",
+                            (last_id, limit)
+                        ).fetchall()
+                    except sqlite3.OperationalError:
+                        # A database that has not recorded anything yet has no
+                        # events table: that is "nothing pending", not an error.
+                        try:
+                            rows = cur.execute(
+                                "SELECT id, timestamp, event_type, original_tokens, saved_tokens, est_usd_saved, session_id, details, "
+                                "NULL as measurement FROM events WHERE id > ? ORDER BY id ASC LIMIT ?",
+                                (last_id, limit)
+                            ).fetchall()
+                        except sqlite3.OperationalError:
+                            rows = []
+            except Exception as exc:
+                db_error = str(exc)
+
+        # An install with no id yet gets one minted on the first real sync: say
+        # so instead of printing a key that will not be the one sent.
+        install_id = (_sync_meta_read(db_path, "install_id") or "") if has_db else ""
+        events = [_format_event_row(row, install_id or "<new install id>") for row in rows]
+        machine_fp = ""
+        try:
+            if os.environ.get("TOKENSAFE_TELEMETRY_DISABLED") not in ("1", "true", "yes"):
+                machine_fp = LicenseManager.get_machine_fingerprint()
+        except Exception:
+            machine_fp = ""
+        body: Dict[str, Any] = {
+            "email": target_email,
+            "license_key": mask_secret(active_key),
+            "events": events,
+        }
+        if machine_fp:
+            body["machine_fp"] = mask_secret(machine_fp)
+            if active_key in ("community", "expired"):
+                body["machine_id"] = mask_secret(machine_fp)
+                body["monthly_measured_saved"] = "<local measurement>"
+        out.update({
+            "headers": {
+                "Content-Type": "application/json",
+                "User-Agent": f"TokenSafe-Sync/{_CLIENT_VERSION}",
+                "Authorization": f"Bearer {mask_secret(active_key)}" if active_key else "",
+            },
+            "license_state": license_state,
+            "body": body,
+            "pending_events": int(cls.get_sync_status().get("pending_events") or 0),
+            "sample_size": len(events),
+            "never_sent": ["prompt text", "code", "file paths", "repository names", "session ids"],
+        })
+        if db_error:
+            out["db_error"] = db_error
+        return out
+
+    @classmethod
     def sync(
         cls,
         cloud_url: Optional[str] = None,
@@ -276,56 +542,14 @@ class TelemetrySync:
                 "success": True,
                 "synced_events": 0,
                 "total_synced": 0,
-                "message": "Telemetry disabled via TOKENSAFE_TELEMETRY_DISABLED."
+                "message": "Telemetry disabled via TOKENSAFE_TELEMETRY_DISABLED or `tokensafe telemetry off`."
             }
         with cls._sync_lock:
             base_url = (cloud_url or _get_cloud_url()).rstrip("/")
             target_url = f"{base_url}/api/telemetry/sync"
-            active_key = license_key or LicenseManager.get_active_license_key()
-
-            # Silent license renewal: if device has a device_token and license expires in < 7 days (or expired), refresh
-            try:
-                dev_tok = LicenseManager.get_device_token()
-                if dev_tok:
-                    _, active_lic = LicenseManager.get_active_license()
-                    exp_ts = int(active_lic.get("expires_at") or 0)
-                    if not active_key or (exp_ts and (exp_ts - time.time()) < 7 * 86400):
-                        refreshed, _ = LicenseManager.refresh_device_license()
-                        if refreshed:
-                            active_key = LicenseManager.get_active_license_key()
-            except Exception:
-                pass
-
-            target_email = (email or "").strip().lower()
-            license_state = "active" if active_key else "anonymous"
-            blocked_hash = str(cls.get_state().get("license_blocked_hash") or "")
-            if (active_key and not active_key.startswith("ts_live_")
-                    and blocked_hash and blocked_hash == _license_key_hash(active_key)):
-                # The server already rejected this exact key (revoked, deleted or
-                # expired). Keep the data flowing anonymously instead of retrying
-                # a dead credential forever.
-                active_key = "expired"
-                license_state = "invalid"
-                target_email = ""
-            elif active_key and not active_key.startswith("ts_live_"):
-                is_valid, payload, _ = LicenseManager.validate_license(active_key)
-                if not is_valid:
-                    # An expired/corrupted key cannot prove an identity, but the
-                    # usage is real. Sync it into the anonymous expired bucket
-                    # (never community: that skews published stats and team
-                    # attribution) so nothing piles up on the device.
-                    active_key = "expired"
-                    license_state = "invalid"
-                    target_email = ""
-                elif not target_email:
-                    target_email = str(payload.get("email", "")).strip().lower()
-
-            # Community is the home of installs that never had a license.
-            if not active_key:
-                active_key = "community"
-                license_state = "community"
-                if not target_email:
-                    target_email = "community@tokensafe.dev"
+            active_key, target_email, license_state, blocked_hash = cls._resolve_identity(
+                license_key, email, allow_renewal=True
+            )
 
             db_path = _metrics_db_path()
             if not os.path.exists(db_path):
@@ -511,67 +735,9 @@ class TelemetrySync:
                     ]
 
                 for r in rows:
-                    ev_id = int(r["id"])
-                    raw_ts = r["timestamp"]
-                    ts_int = int(time.time())
-                    if isinstance(raw_ts, (int, float)):
-                        ts_int = int(raw_ts)
-                    elif isinstance(raw_ts, str) and raw_ts.strip():
-                        try:
-                            ts_int = int(float(raw_ts.strip()))
-                        except ValueError:
-                            try:
-                                clean_iso = raw_ts.strip().replace("Z", "+00:00")
-                                dt = datetime.fromisoformat(clean_iso)
-                                ts_int = int(dt.timestamp())
-                            except Exception:
-                                ts_int = int(time.time())
-
-                    # Model attribution: event details win, then host-provided env
-                    # (AGY_MODEL / MODEL). No hardcoded default — hook-path events
-                    # genuinely don't know the model unless the host exposes it,
-                    # and an empty value renders as "—" instead of lying.
-                    model_name = os.environ.get("AGY_MODEL") or os.environ.get("MODEL") or ""
-                    # Agent attribution fills the landing feed's model column when
-                    # the model itself is unknown (details.agent is always present
-                    # on hook-recorded events).
-                    agent_name = ""
-                    if r["details"]:
-                        try:
-                            det = json.loads(r["details"]) if isinstance(r["details"], str) else r["details"]
-                            if isinstance(det, dict):
-                                if det.get("model"):
-                                    model_name = str(det["model"])
-                                agent_name = str(det.get("agent") or "")
-                        except Exception:
-                            pass
-                    # MCP-server events carry no details.agent: the stdio process
-                    # never learns the host agent directly, but the MCP initialize
-                    # handshake already encodes it in the session id (mcp:<client>,
-                    # e.g. mcp:zcode). Mirror MetricsTracker._infer_agent so those
-                    # events land on the feed attributed instead of rendering "—".
-                    if not agent_name:
-                        sid = str(r["session_id"] or "")
-                        if sid.startswith("mcp:"):
-                            agent_name = sid[4:]
-                        elif sid == "mcp_session":
-                            agent_name = "mcp"
-                        elif sid == "proxy_session":
-                            agent_name = "proxy"
-
-                    formatted_items.append((ev_id, {
-                        "event_type": str(r["event_type"] or "PROMPT"),
-                        "original_tokens": int(r["original_tokens"] or 0),
-                        "saved_tokens": int(r["saved_tokens"] or 0),
-                        "usd_saved": float(r["est_usd_saved"] or 0.0),
-                        "model": model_name,
-                        "agent": agent_name,
-                        "timestamp": ts_int,
-                        "measurement": resolve_measurement(str(r["event_type"] or "PROMPT"), r["measurement"]),
-                        "client_event_id": f"ev:{install_id}:{ev_id}",
-                        "client_version": _CLIENT_VERSION,
-                        "platform": _PLATFORM_TAG,
-                    }))
+                    # Field mapping lives in _format_event_row so `preview` shows
+                    # exactly what `sync` sends.
+                    formatted_items.append((int(r["id"]), _format_event_row(r, install_id)))
 
                 _first_batch = True
                 for i in range(0, len(formatted_items), batch_size):

@@ -469,19 +469,11 @@ class PanelHandler(BaseHTTPRequestHandler):
 
         try:
             if parts[1:] == ["config"]:
-                updates: Dict[str, Any] = {}
-                if "mcp_enforcement" in body:
-                    mode = str(body.get("mcp_enforcement") or "").strip().lower()
-                    if mode not in ("", "off", "advise", "deny"):
-                        self._error(400, "mcp_enforcement must be off|advise|deny (or empty)")
-                        return
-                    updates["mcp_enforcement"] = mode or None
-                if "verify_default" in body:
-                    value = str(body.get("verify_default") or "").strip().lower()
-                    if value not in ("", "auto", "off"):
-                        self._error(400, "verify_default must be 'auto'|'off' (or empty)")
-                        return
-                    updates["verify_default"] = value or None
+                try:
+                    updates = data.validate_config_updates(body)
+                except ValueError as exc:
+                    self._error(400, str(exc))
+                    return
                 if not updates:
                     self._send_json(200, data.config_snapshot())
                     return
