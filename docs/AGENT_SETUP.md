@@ -15,7 +15,17 @@ host sends: the twelve-tool surface costs ~6,000 tokens per request, the six-too
 
 Every legacy tool name stays callable at runtime regardless of the profile; the profile only
 changes what the model is shown. Set it in the MCP server's environment
-(`TOKENSAFE_MCP_PROFILE=lean`; `TOKENSAFE_TOOL_PROFILE` is accepted as an alias). To re-measure a profile:
+(`TOKENSAFE_MCP_PROFILE=lean`; `TOKENSAFE_TOOL_PROFILE` is accepted as an alias).
+
+A schema has a hard limit as well as a cost: Antigravity 2.40.0 caches one JSON per advertised
+tool and silently skips the ones over ~2.3 KB, so a dropped tool is invisible rather than merely
+expensive (2026-12-13: `apply_edits`, `run_helper` and `session_context` were uncallable while
+the server stayed healthy). Both profiles keep every schema under 2,100 B —
+`tests/test_mcp_schema_budget.py` enforces it — and `tokensafe doctor` reports
+`TOOL_SCHEMA_OVER_HOST_CAP` with the offending tool names whenever a cached schema is over the
+line. Prose that does not change the call belongs in the tool's help text, not on the wire.
+
+To re-measure a profile:
 
 ```
 python3 -c "import json, tokensafe.mcp_server as m; from tokensafe.tokenizer import count_tokens; \
