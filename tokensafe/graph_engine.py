@@ -242,8 +242,13 @@ class _TsPathResolver:
 
     @staticmethod
     def _extends_path(cfg_dir: str, spec: str) -> Optional[str]:
-        if not isinstance(spec, str) or not (spec.startswith(".") or os.path.isabs(spec)):
-            return None  # package-based extends (`@tsconfig/node20`) carry no repo aliases
+        if not isinstance(spec, str) or not spec.strip():
+            return None
+        spec = spec.strip()
+        if not (spec.startswith(".") or os.path.isabs(spec)):
+            # `extends: "@tsconfig/node20/tsconfig.json"`: a package specifier is a
+            # module lookup, not a repo path.
+            return _TsPathResolver._package_extends_path(cfg_dir, spec)
         path = os.path.normpath(os.path.join(cfg_dir, spec))
         if os.path.isdir(path):
             path = os.path.join(path, "tsconfig.json")
@@ -251,8 +256,119 @@ class _TsPathResolver:
             path += ".json"
         return path if os.path.isfile(path) else None
 
-    def _load(self, cfg_path: str, depth: int = 0, follow_refs: bool = True) -> Dict[str, Any]:
-        key = f"{cfg_path}|{int(follow_refs)}"
+    @staticmethod
+    def _package_extends_path(cfg_dir: str, spec: str) -> Optional[str]:
+        """A bare `extends` specifier, resolved the way TypeScript resolves it.
+
+        The specifier is a module: `<pkg>/<path>` inside a `node_modules`, or
+        `<pkg>/tsconfig.json` when it carries no path, or `<pkg>.json` beside the
+        package directory. Walking up from the config is what makes a monorepo
+        package inherit the root's toolchain config — the usual reason these
+        shared configs exist at all — and the package-based form used to be
+        dropped silently, which lost every alias the parent declared.
+        """
+        parts = spec.split("/")
+        pkg_len = 2 if spec.startswith("@") else 1
+        if len(parts) < pkg_len or not all(parts[:pkg_len]):
+            return None
+        package = "/".join(parts[:pkg_len])
+        sub = "/".join(parts[pkg_len:])
+        directory = os.path.abspath(cfg_dir)
+        while True:
+            node_modules = os.path.join(directory, "node_modules")
+            candidates = []
+            if sub:
+                candidates.append(os.path.join(node_modules, package, sub))
+            else:
+                candidates.append(os.path.join(node_modules, package, "tsconfig.json"))
+                candidates.append(os.path.normpath(os.path.join(node_modules, package)) + ".json")
+            for candidate in candidates:
+                if os.path.isdir(candidate):
+                    candidate = os.path.join(candidate, "tsconfig.json")
+                elif not candidate.endswith(".json") and os.path.isfile(candidate + ".json"):
+                    candidate += ".json"
+                if os.path.isfile(candidate):
+                    return candidate
+            parent = os.path.dirname(directory)
+            if parent == directory:
+                return None
+            directory = parent
+
+    @staticmethod
+    def _match_path_pattern(pattern: str, spec: str) -> Optional[List[str]]:
+        """The parts a `paths` pattern captures from `spec`, or None on no match.
+
+        TypeScript documents one `*` per pattern, but configs built for bundlers
+        use several (`@app/*/ui/*`); a pattern we cannot match is an alias the
+        build honours and the graph does not. Parts are matched left to right,
+        earliest first — the single-star case therefore answers exactly what it
+        did before.
+        """
+        if "*" not in pattern:
+            return [] if pattern == spec else None
+        segments = pattern.split("*")
+        captured: List[str] = []
+        cursor = 0
+        first = segments[0]
+        if first:
+            if not spec.startswith(first):
+                return None
+            cursor = len(first)
+        last_index = len(segments) - 1
+        for index in range(1, len(segments)):
+            segment = segments[index]
+            if index == last_index:
+                if segment:
+                    if len(spec) - cursor < len(segment) or not spec.endswith(segment):
+                        return None
+                    captured.append(spec[cursor:len(spec) - len(segment)])
+                else:
+                    captured.append(spec[cursor:])
+                cursor = len(spec)
+                break
+            found = spec.find(segment, cursor) if segment else cursor
+            if found < 0:
+                return None
+            captured.append(spec[cursor:found])
+            cursor = found + len(segment)
+        if cursor != len(spec):
+            return None
+        return captured
+
+    @staticmethod
+    def _apply_stars(target: str, captured: List[str]) -> str:
+        """Fill the target's stars with the captured parts, in order.
+
+        A target with fewer stars than the pattern reuses the first capture, and
+        a target with more leaves the extras empty: both are what TypeScript
+        does, and both are better than emitting a literal `*` into a path.
+        """
+        if "*" not in target:
+            return target
+        chunks = target.split("*")
+        out: List[str] = []
+        for index, chunk in enumerate(chunks):
+            out.append(chunk)
+            if index < len(chunks) - 1:
+                out.append(captured[index] if index < len(captured) else "")
+        return "".join(out)
+
+    def _load(
+        self,
+        cfg_path: str,
+        depth: int = 0,
+        follow_refs: bool = True,
+        anchor_dir: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Merged compilerOptions for a config, following `extends`.
+
+        `anchor_dir` is where aliases declared in *this* config resolve from. It
+        is set when the config was reached through a package specifier: a shared
+        config lives in node_modules and cannot name files of the project that
+        inherits it, so its `paths` are anchored at the repository root — the
+        only frame in which they can refer to real sources.
+        """
+        key = f"{cfg_path}|{int(follow_refs)}|{anchor_dir or ''}"
         if key in self._options:
             return self._options[key]
         self._options[key] = {}  # cycle guard
@@ -264,19 +380,29 @@ class _TsPathResolver:
             data = None
         if isinstance(data, dict):
             cfg_dir = os.path.dirname(cfg_path)
+            anchors_at = anchor_dir or cfg_dir
             parents = data.get("extends")
             if depth < 8:
                 for parent in (parents if isinstance(parents, list) else [parents]):
                     parent_path = self._extends_path(cfg_dir, parent) if parent else None
                     if parent_path:
-                        result.update(self._load(parent_path, depth + 1, follow_refs=False))
+                        from_package = not str(parent).strip().startswith((".", "/"))
+                        result.update(self._load(
+                            parent_path,
+                            depth + 1,
+                            follow_refs=False,
+                            # A chain that already lives in a package stays
+                            # anchored to the repo; a plain relative parent
+                            # keeps its own directory.
+                            anchor_dir=self.root if (from_package or anchor_dir) else None,
+                        ))
             co = data.get("compilerOptions")
             if isinstance(co, dict):
                 if isinstance(co.get("baseUrl"), str):
-                    result["baseUrl"] = os.path.normpath(os.path.join(cfg_dir, co["baseUrl"]))
+                    result["baseUrl"] = os.path.normpath(os.path.join(anchors_at, co["baseUrl"]))
                 if isinstance(co.get("paths"), dict):
                     result["paths"] = co["paths"]
-                    result["paths_dir"] = cfg_dir
+                    result["paths_dir"] = anchors_at
             if "paths" in result:
                 # `paths` resolve against the effective baseUrl, else the config
                 # that declared them.
@@ -315,29 +441,29 @@ class _TsPathResolver:
         if isinstance(paths, dict):
             paths_base = opts.get("paths_base") or os.path.dirname(cfg)
             best_targets: Optional[List[Any]] = None
-            best_star = ""
+            best_captured: List[str] = []
             best_prefix_len = -1
             for pattern, targets in paths.items():
                 if not isinstance(pattern, str) or not isinstance(targets, list):
                     continue
-                if "*" not in pattern:
-                    if pattern == spec:
-                        best_targets, best_star, best_prefix_len = targets, "", 10 ** 6
+                captured = self._match_path_pattern(pattern, spec)
+                if captured is None:
                     continue
-                prefix, _, suffix = pattern.partition("*")
-                if (
-                    spec.startswith(prefix)
-                    and spec.endswith(suffix)
-                    and len(spec) >= len(prefix) + len(suffix)
-                    and len(prefix) > best_prefix_len
-                ):
+                if "*" not in pattern:
+                    # An exact pattern wins outright; stars only compete among
+                    # themselves, on literal prefix length, as TypeScript does.
+                    best_targets, best_captured, best_prefix_len = targets, [], 10 ** 6
+                    continue
+                prefix_len = len(pattern.split("*")[0])
+                if prefix_len > best_prefix_len:
                     best_targets = targets
-                    best_star = spec[len(prefix):len(spec) - len(suffix)]
-                    best_prefix_len = len(prefix)
+                    best_captured = captured
+                    best_prefix_len = prefix_len
             for target in best_targets or []:
                 if not isinstance(target, str):
                     continue
-                rel = self._to_rel(os.path.join(paths_base, target.replace("*", best_star)))
+                filled = self._apply_stars(target, best_captured)
+                rel = self._to_rel(os.path.join(paths_base, filled))
                 if rel is not None:
                     out.append(rel)
         base_url = opts.get("baseUrl")
