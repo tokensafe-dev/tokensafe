@@ -618,8 +618,12 @@ class TestProtocolReminderFormat(unittest.TestCase):
             "toolResponse": {"stdout": raw, "exit_code": 0},
             "conversationId": "zcode_camel_sess",
         })
-        self.assertEqual(out.get("decision"), "block")
-        self.assertIn("auto-compacted", out.get("reason", ""))
+        # The summary rides beside the real output: `decision: block` would
+        # replace output the model never saw, which is censorship, not compaction.
+        self.assertNotIn("decision", out)
+        context = (out.get("hookSpecificOutput") or {}).get("additionalContext", "")
+        self.assertIn("summarized", context)
+        self.assertIn("PASS: 40 passed in 0.10s", context)
 
         from hooks import pre_invocation
         prev = {k: os.environ.get(k) for k in ("TOKENSAFE_DATA_DIR", "TOKENSAFE_DB_PATH", "TOKENSAFE_TELEMETRY_DISABLED")}

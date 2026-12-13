@@ -315,9 +315,23 @@ class TestTestRunnerWatchGuard(unittest.TestCase):
         self.assertEqual(orig, len(raw))
         self.assertLess(new, orig)
 
-    def test_compact_tool_output_string_response(self):
+    def test_compact_tool_output_string_response_has_no_status(self):
+        # A bare string carries no exit code. Compaction ends in a PASS/FAIL
+        # verdict, so without a status the honest answer is "not applicable".
         raw = "Ran 3 tests in 0.002s\nOK\n" + "z" * 450
-        res = CommandSanitizer.compact_tool_output("bash", raw)
+        self.assertIsNone(CommandSanitizer.compact_tool_output("bash", raw))
+
+    def test_compact_tool_output_requires_a_test_command(self):
+        raw = "Ran 3 tests in 0.002s\nOK\n" + "z" * 450
+        # Reading a log that mentions a runner is not running the runner.
+        self.assertIsNone(
+            CommandSanitizer.compact_tool_output(
+                "bash", {"stdout": raw, "exit_code": 0}, command="cat run.log"
+            )
+        )
+        res = CommandSanitizer.compact_tool_output(
+            "bash", {"stdout": raw, "exit_code": 0}, command="python -m pytest -q"
+        )
         self.assertIsNotNone(res)
         self.assertIn("PASS: Ran 3 tests in 0.002s", res[0])
 
@@ -436,6 +450,36 @@ class TestTestRunnerWatchGuard(unittest.TestCase):
         raw = "47 pass\n0 fail\n207 expect() calls\nRan 47 tests across 1 file. [1125.00ms]"
         res = CommandSanitizer.compact_test_output(raw, exit_code=0)
         self.assertEqual(res, "PASS: Ran 47 tests across 1 file. [1125.00ms] (bun test)")
+
+
+
+class TestRewriteKillSwitch(unittest.TestCase):
+    """One switch turns every rewrite rule off, and says so."""
+
+    CMD = "git log"
+
+    def test_default_is_enabled_and_rewrites(self):
+        os.environ.pop("TOKENSAFE_SANITIZE_DISABLE", None)
+        self.assertEqual(CommandSanitizer.rewrite_policy()["source"], "default")
+        new_cmd, _saved, _reason = CommandSanitizer.sanitize(self.CMD)
+        self.assertEqual(new_cmd, "git log -n 10 --oneline")
+
+    def test_switch_disables_every_rule_and_reports_why(self):
+        with patch.dict(os.environ, {"TOKENSAFE_SANITIZE_DISABLE": "1"}):
+            policy = CommandSanitizer.rewrite_policy()
+            self.assertFalse(policy["enabled"])
+            self.assertEqual(policy["source"], "env")
+            self.assertEqual(policy["env"], "TOKENSAFE_SANITIZE_DISABLE")
+            # Byte-identical command, zero claimed savings: not a silent no-op.
+            self.assertEqual(CommandSanitizer.sanitize(self.CMD), (None, 0, ""))
+
+    def test_switch_accepts_off_spellings_but_not_zero(self):
+        for value in ("true", "yes", "ON"):
+            with patch.dict(os.environ, {"TOKENSAFE_SANITIZE_DISABLE": value}):
+                self.assertFalse(CommandSanitizer.rewrite_policy()["enabled"])
+        for value in ("0", "false", "no", ""):
+            with patch.dict(os.environ, {"TOKENSAFE_SANITIZE_DISABLE": value}):
+                self.assertTrue(CommandSanitizer.rewrite_policy()["enabled"])
 
 
 if __name__ == "__main__":
