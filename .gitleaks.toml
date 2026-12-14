@@ -1,0 +1,17 @@
+title = "TokenSafe Gitleaks Configuration"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Intentional synthetic secret fixtures used by secret-redaction and benchmark tests"
+paths = [
+  '''^tests/__init__\.py$''',
+  '''^tests/test_blender_audit\.py$''',
+  '''^tests/test_guard\.py$''',
+  '''^tests/test_pipeline_gaps\.py$''',
+  '''^tests/test_proxy_governor_regressions\.py$''',
+  '''^tests/test_secret_redactor\.py$''',
+  '''^tests/test_telemetry_preview\.py$''',
+  '''^tokensafe/bench_scenarios\.json$''',
+]

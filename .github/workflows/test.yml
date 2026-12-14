@@ -355,4 +355,4 @@ jobs:
             "${archive}" | sha256sum --check
           mkdir -p "${RUNNER_TEMP}/gitleaks-bin"
           tar -xzf "${archive}" -C "${RUNNER_TEMP}/gitleaks-bin" gitleaks
-          "${RUNNER_TEMP}/gitleaks-bin/gitleaks" detect --source . --no-git --redact --exit-code 1
+          "${RUNNER_TEMP}/gitleaks-bin/gitleaks" detect --source . --no-git --config .gitleaks.toml --redact --exit-code 1
