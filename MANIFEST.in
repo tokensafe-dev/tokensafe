@@ -10,6 +10,7 @@ recursive-include bin *
 recursive-include assets logo.png
 include tokensafe/panel/assets/*.html
 include tokensafe/panel/assets/*.png
+include tokensafe/panel/assets/*.svg
 recursive-include tokensafe/panel/assets/fonts *
 recursive-include tokensafe/panel/assets *.css *.js
 exclude tokensafe/cloud_backend.py

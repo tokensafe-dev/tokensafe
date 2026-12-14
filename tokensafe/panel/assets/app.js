@@ -423,9 +423,16 @@ function renderSpark(daily) {
   const last = points[points.length - 1] || { x: pad, y: height - pad };
 
   svg.innerHTML = `
-    <path d="${area}" fill="rgba(16, 185, 129, 0.08)"></path>
-    <path d="${line}" fill="none" stroke="#10b981" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path>
-    <circle cx="${last.x.toFixed(1)}" cy="${last.y.toFixed(1)}" r="2.4" fill="#34d399"></circle>
+    <defs>
+      <linearGradient id="sparkGrad" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0%" stop-color="#10b981" stop-opacity="0.22"></stop>
+        <stop offset="100%" stop-color="#10b981" stop-opacity="0.01"></stop>
+      </linearGradient>
+    </defs>
+    <line x1="${pad}" y1="${(height / 2).toFixed(1)}" x2="${width - pad}" y2="${(height / 2).toFixed(1)}" stroke="rgba(11, 18, 20, 0.08)" stroke-dasharray="3 4"></line>
+    <path d="${area}" fill="url(#sparkGrad)"></path>
+    <path d="${line}" fill="none" stroke="#047857" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"></path>
+    <circle cx="${last.x.toFixed(1)}" cy="${last.y.toFixed(1)}" r="3.5" fill="#10b981" stroke="#ffffff" stroke-width="1.75"></circle>
   `;
   $("#spark-start").textContent = daily.length ? fmtDate(daily[0].date) : "—";
   $("#spark-end").textContent = "today";
