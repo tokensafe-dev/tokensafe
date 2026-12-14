@@ -11,24 +11,30 @@ rules:
     languages: [python]
     severity: ERROR
     message: Time-of-check/time-of-use stat-then-unlink race on lock file; claim atomically with os.replace first.
-    pattern: |
-      if ... - os.path.getmtime($LOCK) > ...:
+    patterns:
+      - pattern-inside: |
+          try:
+              ...
+          except FileExistsError:
+              ...
+      - pattern: |
+          if ... - os.path.getmtime($LOCK) > ...:
+              <... os.unlink($LOCK) ...>
+      - pattern-not-inside: |
+          os.replace($ORIG, $LOCK)
           ...
-          os.unlink($LOCK)
 
   - id: py.listen-without-shutdown
     languages: [python]
     severity: WARNING
     message: Server calls serve_forever() in a production entrypoint without installing a SIGTERM shutdown handler.
-    pattern: |
-      def $FUNC(...):
-          ...
-          $SRV.serve_forever()
-    pattern-not-inside: |
-      def $FUNC(...):
-          ...
-          signal.signal(signal.SIGTERM, ...)
-          ...
+    patterns:
+      - pattern: |
+          def $FUNC(...):
+              <... $SRV.serve_forever() ...>
+      - pattern-not: |
+          def $FUNC(...):
+              <... signal.signal(signal.SIGTERM, ...) ...>
     paths:
       include:
         - "tokensafe/review_*.py"
