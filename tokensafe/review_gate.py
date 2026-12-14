@@ -47,12 +47,17 @@ from tokensafe.tokenizer import count_tokens
 # shell command the gate runs. The GitHub App already reads that file from the
 # base ref (review_github_app._load_base_policy); local callers have no
 # prompt of their own, so the repo value is ignored unless the user opts in.
-_UNTRUSTED_REPO_CONFIG_SOURCES = frozenset({"mcp", "acp"})
+_UNTRUSTED_REPO_CONFIG_SOURCES = frozenset({"mcp", "acp", "panel", "hook", "hook_pre_push"})
 _REPO_TEST_CMD_OPT_IN_ENV = "TOKENSAFE_REVIEW_ALLOW_REPO_TEST_CMD"
 
 
 def _repo_test_command_opt_in() -> bool:
     raw = os.environ.get(_REPO_TEST_CMD_OPT_IN_ENV, "").strip().lower()
+    return raw in ("1", "true", "yes", "on")
+
+
+def _is_panel_job() -> bool:
+    raw = os.environ.get("TOKENSAFE_PANEL_JOB", "").strip().lower()
     return raw in ("1", "true", "yes", "on")
 
 
@@ -765,7 +770,7 @@ def evaluate_review(
         effective_test_cmd = test_cmd
     elif (
         configured_test_cmd
-        and source in _UNTRUSTED_REPO_CONFIG_SOURCES
+        and (source in _UNTRUSTED_REPO_CONFIG_SOURCES or _is_panel_job())
         and not _repo_test_command_opt_in()
     ):
         effective_test_cmd = None

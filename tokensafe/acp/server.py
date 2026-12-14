@@ -61,6 +61,23 @@ _RUN_HELPER_ASK_ACTIONS = frozenset({"image", "review"})
 _REVIEW_TOOL_NAMES = frozenset({"review_gatekeeper", "review"})
 
 
+def _permission_cache_key(name: str, arguments: Any) -> str:
+    """Scope allow_always/reject_always by (tool, action) for multiplexed tools."""
+    if isinstance(arguments, dict) and name in ("run_helper", "oumv"):
+        action = str(arguments.get("action") or "").strip().lower()
+        if action:
+            return f"{name}:{action}"
+    return name
+
+
+def _is_command_review_call(name: str, arguments: Any) -> bool:
+    if name in _REVIEW_TOOL_NAMES:
+        return True
+    if name == "run_helper" and isinstance(arguments, dict):
+        return str(arguments.get("action") or "").strip().lower() == "review"
+    return False
+
+
 def _requires_permission(name: str, arguments: Any) -> bool:
     """Tools whose default policy is "ask first": they write files, state or run commands."""
     if name in ("apply_edits", "edit_file", "delete_range", "move_range", "rename_symbol"):
@@ -236,9 +253,10 @@ class AcpServer:
             return True
         if self._permission_policy != "all" and not _requires_permission(call.name, call.arguments):
             return True
-        if call.name in session.reject_always:
+        perm_key = _permission_cache_key(call.name, call.arguments)
+        if perm_key in session.reject_always:
             return False
-        if call.name in session.allow_always:
+        if perm_key in session.allow_always and not _is_command_review_call(call.name, call.arguments):
             return True
 
         with self._pending_lock:
@@ -271,10 +289,10 @@ class AcpServer:
                 with self._pending_lock:
                     self._pending.pop(request_id, None)
                 return False
-        if pending.option_id == "allow_always":
-            session.allow_always.add(call.name)
+        if pending.option_id == "allow_always" and not _is_command_review_call(call.name, call.arguments):
+            session.allow_always.add(perm_key)
         elif pending.option_id == "reject_always":
-            session.reject_always.add(call.name)
+            session.reject_always.add(perm_key)
         return pending.option_id.startswith("allow")
 
     # -- methods -----------------------------------------------------------

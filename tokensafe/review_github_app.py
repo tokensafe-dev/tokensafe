@@ -1145,9 +1145,13 @@ class _WebhookHandler(BaseHTTPRequestHandler):
             self._send_json(500, {"error": "GITHUB_WEBHOOK_SECRET is not configured"})
             return
 
-        length = int(self.headers.get("Content-Length") or 0)
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except (TypeError, ValueError):
+            self._send_json(400, {"error": "invalid Content-Length"})
+            return
         if length <= 0 or length > 5 * 1024 * 1024:
-            self._send_json(400, {"error": "invalid payload length"})
+            self._send_json(413 if length > 5 * 1024 * 1024 else 400, {"error": "invalid payload length"})
             return
         raw_body = self.rfile.read(length)
         sig = self.headers.get("X-Hub-Signature-256", "")
@@ -1177,8 +1181,8 @@ class _WebhookHandler(BaseHTTPRequestHandler):
         if _inline_mode():
             try:
                 res = dispatch_webhook_event(event, payload)
-            except Exception as exc:
-                self._send_json(500, {"error": str(exc)})
+            except Exception:
+                self._send_json(500, {"error": "internal webhook error"})
                 return
             self._send_json(200, res)
             return

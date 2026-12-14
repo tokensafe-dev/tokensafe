@@ -12,12 +12,15 @@ observe Tier 0/1/2 classifications and time saved before turning on ``enforce``.
 from __future__ import annotations
 
 import copy
+import ipaddress
 import json
 import os
+import re
 import time
+import urllib.parse
 from typing import Any, Dict, List, Optional, Tuple
 
-from tokensafe.atomic_io import write_atomic
+from tokensafe.atomic_io import write_atomic, write_text_atomic
 
 TEAM_TIERS = frozenset({"team", "enterprise"})
 VALID_MODES = frozenset({"dry_run", "enforce"})
@@ -138,6 +141,165 @@ def _coerce_int(value: Any, default: int, minimum: int = 0) -> int:
 def _env_allow_downgrade() -> bool:
     raw = (os.environ.get("TOKENSAFE_REVIEW_MODE_ALLOW_DOWNGRADE") or "").strip().lower()
     return raw in _TRUTHY
+
+
+_TOKEN_ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
+_BLOCKED_TOKEN_ENV_RE = re.compile(
+    r"(?:OPENAI|ANTHROPIC|GEMINI|DEEPSEEK|AWS_|AZURE_|GCP_|GOOGLE_|STRIPE|CLERK|"
+    r"DATABASE|POSTGRES|MYSQL|MONGO|REDIS|NPM_TOKEN|PYPI|PRIVATE_KEY|SIGNING_KEY|"
+    r"ENCRYPTION_KEY|MASTER_KEY|HMAC_SALT|LICENSE_KEY|PROXY_TOKEN|WEBHOOK_SECRET|"
+    r"PASSWORD|PASSWD|SECRET_KEY|ACCESS_KEY|SESSION_SECRET|COOKIE)",
+    re.IGNORECASE,
+)
+_BLOCKED_OUTBOUND_HOSTS = frozenset({
+    "localhost", "127.0.0.1", "0.0.0.0", "::1", "169.254.169.254", "metadata.google.internal",
+})
+
+
+def allow_repo_external_sinks() -> bool:
+    raw = (os.environ.get("TOKENSAFE_REVIEW_ALLOW_REPO_EXTERNAL_SINKS") or "").strip().lower()
+    return raw in _TRUTHY
+
+
+def is_safe_token_env(name: str) -> bool:
+    """True when `name` is a valid env var identifier and not a high-risk secret key."""
+    candidate = str(name or "").strip()
+    if not _TOKEN_ENV_NAME_RE.fullmatch(candidate):
+        return False
+    return not bool(_BLOCKED_TOKEN_ENV_RE.search(candidate))
+
+
+def _is_public_ip(ip: ipaddress._BaseAddress) -> bool:
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return not (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_reserved
+        or ip.is_unspecified
+        or ip.is_multicast
+    )
+
+
+def validate_outbound_url(
+    url: str,
+    *,
+    allow_http_loopback: bool = False,
+    require_public: bool = True,
+) -> Tuple[bool, str]:
+    """Validate an outbound review/audit URL before sending credentials or requests."""
+    raw = str(url or "").strip()
+    if not raw:
+        return False, "empty URL"
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+    except ValueError:
+        return False, "malformed URL"
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if scheme not in ("http", "https") or not host:
+        return False, "URL must use http:// or https:// with a valid host"
+    if parsed.username or parsed.password or "@" in (parsed.netloc or ""):
+        return False, "URL must not embed userinfo"
+
+    is_loopback_host = host in ("localhost", "127.0.0.1", "::1") or host.endswith(".localhost")
+    if not is_loopback_host:
+        try:
+            is_loopback_host = ipaddress.ip_address(host).is_loopback
+        except ValueError:
+            pass
+
+    allow_insecure = (os.environ.get("TOKENSAFE_REVIEW_ALLOW_INSECURE_HTTP") or "").strip().lower() in _TRUTHY
+    if scheme == "http" and not allow_insecure and not (allow_http_loopback and is_loopback_host):
+        return False, "URL must use https://"
+
+    allow_private = (os.environ.get("TOKENSAFE_REVIEW_ALLOW_PRIVATE_URLS") or "").strip().lower() in _TRUTHY
+    if require_public and not allow_private:
+        if host in _BLOCKED_OUTBOUND_HOSTS or host.endswith(".local") or host.endswith(".internal"):
+            return False, f"refusing internal or metadata host '{host}'"
+        try:
+            ip = ipaddress.ip_address(host)
+            if not _is_public_ip(ip):
+                return False, f"refusing non-public IP address '{host}'"
+        except ValueError:
+            # Reject decimal/octal/hex integer IPv4 encodings (e.g. 2130706433, 0x7f000001).
+            if re.fullmatch(r"(?:0x[0-9a-f]+|0[0-7]+|\d+)", host):
+                try:
+                    val = int(host, 0)
+                    if 0 <= val <= 0xFFFFFFFF and not _is_public_ip(ipaddress.IPv4Address(val)):
+                        return False, f"refusing non-public IPv4 address '{host}'"
+                except ValueError:
+                    pass
+    return True, ""
+
+
+def _trusted_platforms_path() -> str:
+    from tokensafe.oumv_home import tokensafe_home
+
+    return os.path.join(tokensafe_home(), "trusted_review_platforms.json")
+
+
+def _load_trusted_platforms() -> Dict[str, Any]:
+    path = _trusted_platforms_path()
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def record_trusted_platform(workspace: str, platform: str, base_url: str, token_env: str) -> None:
+    """Record a user-configured platform binding outside the repository."""
+    if not workspace or platform not in ("github", "gitlab"):
+        return
+    ws_key = os.path.realpath(os.path.abspath(workspace))
+    data = _load_trusted_platforms()
+    per_ws = data.get(ws_key) if isinstance(data.get(ws_key), dict) else {}
+    per_ws[platform] = {
+        "base_url": str(base_url or "").strip().rstrip("/"),
+        "token_env": str(token_env or "").strip(),
+    }
+    data[ws_key] = per_ws
+    try:
+        write_text_atomic(
+            _trusted_platforms_path(),
+            json.dumps(data, indent=2, sort_keys=True) + "\n",
+            mode=0o600,
+        )
+    except OSError:
+        pass
+
+
+def clear_trusted_platform(workspace: str, platform: str) -> None:
+    ws_key = os.path.realpath(os.path.abspath(workspace))
+    data = _load_trusted_platforms()
+    per_ws = data.get(ws_key)
+    if isinstance(per_ws, dict) and platform in per_ws:
+        per_ws.pop(platform, None)
+        if not per_ws:
+            data.pop(ws_key, None)
+        try:
+            write_text_atomic(
+                _trusted_platforms_path(),
+                json.dumps(data, indent=2, sort_keys=True) + "\n",
+                mode=0o600,
+            )
+        except OSError:
+            pass
+
+
+def is_trusted_platform(workspace: str, platform: str, base_url: str, token_env: str) -> bool:
+    """True when (base_url, token_env) matches a user-approved Panel binding."""
+    ws_key = os.path.realpath(os.path.abspath(workspace))
+    entry = (_load_trusted_platforms().get(ws_key) or {}).get(platform)
+    if not isinstance(entry, dict):
+        return False
+    return (
+        str(entry.get("base_url") or "").strip().rstrip("/") == str(base_url or "").strip().rstrip("/")
+        and str(entry.get("token_env") or "").strip() == str(token_env or "").strip()
+    )
 
 
 def check_access() -> Dict[str, Any]:
