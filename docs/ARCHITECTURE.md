@@ -1,20 +1,76 @@
 # Architecture Reference
 
-How TokenSafe works under the hood: the processing pipeline, the polyglot AST engine, the context tax math, and the caching/distillation stack. Everything here runs locally unless explicitly marked as cloud.
+How TokenSafe works under the hood: the two layers it installs, the MCP tool surface, the
+read/search/edit pipeline, the polyglot AST engine, the context-governance stack, the
+review gate, and where each subsystem is documented in depth.
 
-## 1. Processing Pipeline
+Everything here runs locally unless explicitly marked as cloud.
 
-Every request from a coding agent passes through the same local pipeline in milliseconds:
+## 1. Two layers
 
-1. **Guard** (`tokensafe/guard.py`): the tool call (shell command or file write) is inspected before execution. Unsafe operations are blocked with an explicit reason.
-2. **Compactor** (`tokensafe/compactor.py`): verbose prompts are distilled into compact intent expressions (labeled *estimated* in [METRICS.md](../METRICS.md)).
-3. **Slicer** (`tokensafe/slicer.py`, `tokensafe/graph_engine.py`): file reads return only the target symbol plus 1-hop dependencies instead of whole files.
-4. **Sanitizer** (`tokensafe/command_sanitizer.py`): terminal output is stripped of lockfiles and stack noise down to the failing assertion.
-5. **Metrics** (`tokensafe/metrics.py`): every savings event is recorded locally to SQLite as `measured` or `estimated`.
+TokenSafe is not one component, and confusing the two is the most common debugging mistake:
+an agent can have every TokenSafe tool and still send its LLM traffic somewhere TokenSafe
+never sees.
 
-## 2. Polyglot AST Engine (10+ Languages)
+| Layer | What it covers | How it reaches the agent |
+|---|---|---|
+| **MCP + hooks + rules** | the `tokensafe:` tools, lifecycle hooks, global rules, skills | MCP server entry in the host's config; no network path involved |
+| **Proxy** (`127.0.0.1:8765`) | tool-result ledger, catalog and aged-thinking folds, OUMV read advisory, ingress staging, effort clamp, epoch governor, cold-tool pruning, cache normalisation, model routing, architecture banner, OUMV brief, anti-stuck guard (Team Memory) | the agent's model base URL (or provider entry) points at the proxy |
 
-The deterministic local AST state machine folds non-target function bodies in **< 30ms** using the Python standard library, with tree-sitter grammars as an optional accelerator for AST-exact symbol extraction (the stdlib heuristics remain the fallback when no grammar is installed). `cryptography>=42.0` is the only *required* third-party runtime dependency (Ed25519/RS256 verification). When no CPython 3.10+ exists, the npm launcher provisions a pinned build from `bin/python-runtime.json` into `~/.tokensafe/runtime`, SHA-256 verified before extraction, preserving target symbols and 1-hop dependencies with full executable bodies.
+The MCP layer is described in this document; the proxy layer has its own page:
+[PROXY.md](PROXY.md), which also documents model routes, Team Cache, Team Memory and the
+per-agent wiring (Claude Code, ZCode, Codex, Cursor, Cline/Roo, Aider).
+
+## 2. MCP tool surface
+
+37 tools are advertised by the MCP server, in six groups:
+
+| Group | Tools |
+|---|---|
+| **Read** | `smart_read_file` (symbol or line range), `smart_bundle` (2–8 targets), `slice_external_type` (third-party `.d.ts`), `slice_diff`, `list_dir` |
+| **Search** | `scoped_search` (single query or batch), `batch_search`, `expand_ref` |
+| **Map** | `repo_map` (`graph` God Nodes / `api` exports / `tree`), `get_architecture_graph`, `get_api_surface`, `query_dependency` |
+| **Edit** | `apply_edits`, `edit_file`, `delete_range`, `move_range`, `rename_symbol` |
+| **Context & memory** | `session_context` (`budget`, `compact`, `prune`, `mistakes`, `remember`, `recall`, `recall_transcript`), `compact_conversation`, `context_budget`, `prune_superseded`, `get_mistakes`, `get_token_savings_metrics` |
+| **Specialised** | `oumv` + `oumv_*`, `review_gatekeeper`, `run_helper` (`guard`, `sanitize`, `diff`, `deps`, `web`, `compute`, `expand`, `image`, `compress`, `dict`, `bundle-probe`), `guard_inspect`, `sanitize_command`, `read_web_page`, `optimize_image` |
+
+`context_budget`, `compact_conversation` and `compress_prompt` remain as thin aliases;
+`session_context` is the current surface and adds memory and transcript recall.
+
+## 3. Read & search pipeline
+
+A read is not a file dump. The pipeline decides what the model actually receives:
+
+1. **Guard** (`tokensafe/guard.py`, `guard_inspect`): shell commands are inspected for
+   destructive patterns before execution. This is a pattern check, not a sandbox.
+2. **Slicer** (`tokensafe/slicer.py`, `tokensafe/skeletonizer.py`, `tokensafe/graph_engine.py`):
+   a symbol read returns the target body plus its 1-hop callees/callers; unrelated bodies
+   are folded. A line-range read returns exactly those lines.
+3. **Diff-aware read cache** (`SUBAGENT_DEDUP`): entries are keyed by **SHA-256 of raw file
+   bytes**, so they survive MCP server restarts and `git checkout` while invalidating on
+   any real edit (bounded at 256k chars per artifact, 500 recent entries). Prevents subagent
+   swarms from re-reading identical files.
+4. **Superseded pruning** (`prune_superseded`): drops ranges of files this session already
+   reads that a later edit replaced, so the context window does not keep both versions.
+5. **Metrics** (`tokensafe/metrics.py`): every savings event is recorded locally to SQLite
+   as `measured` or `estimated` — see [METRICS.md](../METRICS.md) for the methodology.
+
+Search follows the same rule: `scoped_search` is bounded by scope and result count, and can
+return a skeleton of the top hit instead of a match dump.
+
+## 4. Polyglot AST engine
+
+The deterministic AST state machine folds non-target function bodies in **< 30ms** using the
+Python standard library. Tree-sitter grammars ship as **required runtime dependencies**
+(Python, JavaScript, TypeScript, Go, Rust, Java, PHP, Kotlin, C#, C, C++, Ruby, Swift) and
+are used when importable; the stdlib AST / `BraceLexer` heuristics remain the fallback
+(`TOKENSAFE_TREESITTER=0` forces it).
+
+Runtime dependencies (`pyproject.toml`): `cryptography>=49.0.0` (Ed25519/RS256
+verification), the `tree-sitter` package set, and `Pillow` on Python ≥ 3.11 (image
+downscaling for `optimize_image`). When no CPython 3.10+ exists, the npm launcher
+provisions a pinned build from `bin/python-runtime.json` into `~/.tokensafe/runtime`,
+SHA-256 verified before extraction.
 
 | Language / Framework | File Extensions | Preserved Structures | Folding Mechanism |
 |---|---|---|---|
@@ -28,56 +84,51 @@ The deterministic local AST state machine folds non-target function bodies in **
 | **Ruby** | `.rb` | Classes, modules, `def`/`def self.` methods | Graph indexing (classes, modules, methods, `require` edges); keyword-`end` stdlib parser with optional `tree-sitter-ruby` CST |
 | **CSS, SCSS, LESS, Tailwind** | `.css`, `.scss`, `.less`; `.sass` (braced syntax) | **Design tokens (`:root`, `@theme`, CSS variables, `$var`) preserved in full**, container queries (`@media`, `@supports`, `@container`, `@layer`) kept open | Component selectors, `@keyframes`, and mixins folded unless matching `target_symbol`; indented (brace-less) `.sass` passes through untouched |
 
-The **Graph Engine** (`tokensafe/graph_engine.py`) indexes all code extensions above (`.py`, `.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.go`, `.rs`, `.java`, `.cs`, `.c`, `.cpp`, `.cc`, `.cxx`, `.h`, `.hpp`, `.php`, `.kt`, `.kts`, `.swift`, `.rb`) for architecture-wide queries (God Nodes, API surface maps, 1-hop/2-hop neighborhood slicing). When `tree-sitter` language packages are installed (`pip install tokensafe[treesitter]`), both `GraphEngine` and `Skeletonizer` automatically use the optional CST backend (`tokensafe/treesitter_backend.py`) and fall back to the zero-dependency stdlib AST/`BraceLexer` engine otherwise (or when `TOKENSAFE_TREESITTER=0`).
+The **Graph Engine** (`tokensafe/graph_engine.py`) indexes all code extensions above for
+architecture-wide queries (God Nodes, API surface maps, 1-hop/2-hop neighborhood slicing).
 
-### Engine Guarantees
+### Engine guarantees
 
-- **Design token preservation**: skeletonizing stylesheets keeps `:root { ... }`, Tailwind v4 `@theme { ... }`, CSS variables `--*`, and SCSS `$vars` intact, so agents never invent colors, radii, or font rules.
-- **Strict arrow function parser**: arrow functions require `=>` before any `{` counts as a function body. Destructuring parameters and parenthesized ternaries are left intact.
-- **Directory tree optimization** (`tokensafe:list_dir`): replaces verbose `ls -la` output with a compact, depth-bounded tree without permissions, timestamps, or lockfiles.
-- **Graph-guided neighborhood slicing**: `tokensafe:smart_read_file(path, symbol="Target")` preserves the target body **and its 1-hop callees/callers** while folding unrelated code.
-- **Comment & string bracket immunity**: multi-line block comments, JSX `{/* ... */}`, template strings, and escaped quotes are tracked by `BraceLexer` so brackets never desynchronize.
-- **Control-flow immunity**: `if (...)`, `catch (err) {`, `for (...)`, and `while (...)` are protected from folding.
+- **Design token preservation**: skeletonizing stylesheets keeps `:root { ... }`, Tailwind v4
+  `@theme { ... }`, CSS variables `--*`, and SCSS `$vars` intact, so agents never invent
+  colors, radii, or font rules.
+- **Strict arrow function parser**: arrow functions require `=>` before any `{` counts as a
+  function body. Destructuring parameters and parenthesized ternaries are left intact.
+- **Directory tree optimization** (`list_dir`): replaces verbose `ls -la` output with a
+  compact, depth-bounded tree without permissions, timestamps, or lockfiles.
+- **Graph-guided neighborhood slicing**: `smart_read_file(path, symbol="Target")` preserves
+  the target body **and its 1-hop callees/callers** while folding unrelated code.
+- **Comment & string bracket immunity**: multi-line block comments, JSX `{/* ... */}`,
+  template strings, and escaped quotes are tracked by `BraceLexer` so brackets never
+  desynchronize.
+- **Control-flow immunity**: `if (...)`, `catch (err) {`, `for (...)`, and `while (...)`
+  are protected from folding.
 
-## 3. The Hidden Context Tax
+## 5. Edit tools
 
-Whenever an MCP server is enabled in an editor, **the full JSON schema for every tool is injected into the system prompt on every turn**, even when unused:
+Edits are structural, not free-form text substitution:
 
-```text
-┌────────────────────────────────────────────────────────────────────────┐
-│  SYSTEM PROMPT ANATOMY (EVERY SINGLE TURN)                            │
-├────────────────────────────────────────────────────────────────────────┤
-│  Base System Instructions                                ~1,500 tokens │
-│  Active Workspace Skills & Prompts                       ~8,000 tokens │
-│  Regular MCP Tools (context7, prisma, etc.)                ~800 tokens │
-│  [!] Heavy MCP Tools (200+ schemas from large servers)   ~6,000 tokens │
-├────────────────────────────────────────────────────────────────────────┤
-│  TOTAL HIDDEN BASE TAX BEFORE YOUR FIRST LINE OF CODE:                 │
-│  ~16,300 tokens PER TURN x 15 turns = 244,500 tokens burned            │
-└────────────────────────────────────────────────────────────────────────┘
-```
+- **`apply_edits` / `edit_file`** — array hunks; a hunk is either `target` + `replacement`
+  (exact text) or `start_line` / `end_line` + `replacement` (a range this session already
+  received). The string form of `replacement` is rejected by current clients; dense code is
+  one hunk per call.
+- **`delete_range` / `move_range` / `rename_symbol`** — whole-line operations and
+  boundary-aware renames that carry no source text in the request.
+- **`syntax_guard`** — pre-flight syntax check (`python -ast` / `node --check`) used by the
+  batch editor, the review gate and OUMV mutations before a write is committed.
+- **`verify`** — after an edit, runs the command the project declares (never a substitute
+  runner) and returns the verdict in the same call.
 
-- **1 server with 50 tools** = **~1,500 to 2,500 tokens** of static tax per turn.
-- **1 server with 200+ tools** = **~5,000 to 10,000 tokens** per turn.
-- Across a 15-turn coding session, **75,000 to 150,000 tokens** go solely to tool schemas.
+Live-stack mutations go through OUMV's `mutate` with OCC versioning, path jail and backups
+(see below); file-level edits remain available when no runtime is attached.
 
-### How TokenSafe Cuts MCP Overhead
+## 6. Context budget, memory & governor
 
-1. **`tokensafe doctor` (Environment Auditor)**: scans configured MCP servers and skills, measures token overhead per turn, and flags servers with 40+ tools as `CRITICAL BLOAT`.
-2. **1-click MCP toggle**: enable or disable heavy servers without manual JSON edits:
-   ```bash
-   tokensafe mcp disable rea     # prunes heavy schemas from the system prompt
-   tokensafe mcp enable rea      # re-enables when needed
-   ```
-3. **Session start bloat alerts**: surfaces warning badges in chat when heavy MCP bloat is active.
-4. **Telemetry retention** (`tokensafe prune` / `vacuum`): compacts SQLite metrics with rolling-window rollups, reducing the local database footprint by up to 40%.
-
-## 4. Context Budget HUD, Governor & Epoch Architecture
-
-Teams usually notice context exhaustion only when code quality drops mid-task. TokenSafe exposes live window usage as a native MCP tool:
+Teams usually notice context exhaustion only when code quality drops mid-task. TokenSafe
+exposes live window usage as a native MCP tool:
 
 ```json
-{ "tool": "tokensafe:context_budget", "args": { "model": "claude-x" } }
+{ "tool": "tokensafe:session_context", "args": { "action": "budget", "model": "claude-x" } }
 ```
 
 ```json
@@ -91,43 +142,147 @@ Teams usually notice context exhaustion only when code quality drops mid-task. T
 }
 ```
 
-- **Window resolution**: explicit argument, then `TOKENSAFE_CONTEXT_WINDOW`, then model-family default (Gemini 1M, Claude 200k, GPT 128k).
-- **80% session warning**: injected once per session by the `pre_invocation` hook when context usage approaches the threshold.
-- **Append-Only Epoch Governor & multi-breakpoint prefix normalizer**: in proxy mode, `ContextGovernor` never mutates historical turns (`messages[0..N-2]`) inside an epoch, preserving LLM provider KV-cache hits until context reaches **80% of the model's window**, when an atomic `EPOCH_ROLLOVER` consolidates middle turns into an Epoch Ledger. `PromptCacheNormalizer` runs *after* governance, sorts `tools` deterministically, strips volatile IDs/hit counters, and injects multi-breakpoint Anthropic `cache_control` (tools, static system, penultimate turn) or OpenAI `prompt_cache_key`.
-- **Honest accounting**: counts only TokenSafe-instrumented flows and labels them `estimated` (a floor, never a fabricated total; see [METRICS.md](../METRICS.md)).
+- **Window resolution**: explicit argument, then `TOKENSAFE_CONTEXT_WINDOW`, then
+  model-family default (Gemini 1M, Claude 200k, GPT 128k).
+- **80% session warning**: injected once per session by the hook layer when context usage
+  approaches the threshold.
+- **Append-Only Epoch Governor & multi-breakpoint prefix normalizer**: in proxy mode,
+  `ContextGovernor` never mutates historical turns (`messages[0..N-2]`) inside an epoch,
+  preserving provider KV-cache hits until context reaches **80% of the model's window**,
+  when an atomic `EPOCH_ROLLOVER` consolidates middle turns into an Epoch Ledger.
+  `PromptCacheNormalizer` runs *after* governance, sorts `tools` deterministically, strips
+  volatile IDs/hit counters, and injects multi-breakpoint Anthropic `cache_control` (tools,
+  static system, penultimate turn) or OpenAI `prompt_cache_key`.
+- **Session memory**: `remember` / `recall` / `recall_transcript` persist decisions and
+  dead-ends; `get_mistakes` answers "what already failed" before a retry; the anti-stuck
+  guard re-surfaces recent failures in the session brief.
+- **Honest accounting**: counts only TokenSafe-instrumented flows and labels them
+  `estimated` (a floor, never a fabricated total; see [METRICS.md](../METRICS.md)).
 
-## 5. Diff-Aware Read-Cache (`SUBAGENT_DEDUP`)
+## 7. Schema tax and bloat detection
 
-Prevents subagent swarms from reading identical files repeatedly. Entries are keyed by **SHA-256 of raw file bytes**, so they survive MCP server restarts and `git checkout` while invalidating immediately on any real edit (bounded at 256k chars per artifact and 500 recent entries).
+Every MCP server enabled in an editor injects the full JSON schema for every tool into the
+system prompt on every turn, even when unused. One server with 50 tools costs roughly
+1,500–2,500 tokens of static tax per turn; 200+ tools cost 5,000–10,000.
 
-## 6. Prompt Distillation & Three-Tier Cache
+How TokenSafe cuts it:
 
-TokenSafe distills verbose prompts into compact intent expressions (`-40% to -70%` tokens).
+1. **`tokensafe doctor`** (environment auditor) — scans configured MCP servers and skills,
+   measures per-turn overhead, flags servers with 40+ tools as `CRITICAL BLOAT`.
+2. **MCP toggle** — `tokensafe mcp disable <server>` / `mcp enable <server>`; the panel shows
+   the measured cost of each server before disabling, with a backup of the config.
+3. **Burn Guard** — reports the declared schema rent of the current session and the duplicate
+   tool names declared by more than one server.
+4. **Telemetry retention** (`tokensafe prune` / `vacuum`) — compacts SQLite metrics with
+   rolling-window rollups.
 
-### Deployment Modes
+## 8. OUMV — Observe · Understand · Mutate · Verify
 
-| Deployment Mode | Supported Tier | Distillation Engine | Required API Keys | Setup |
-|---|---|---|---|---|
-| **Local Regex Compactor** | **Developer Sandbox (Free)** | **Deterministic multilingual regex** (9 languages) | **None** | Local execution only (500,000 tokens/mo) |
-| **Self-Hosted Docker** | **Enterprise & VPC** | **BYOK multi-provider** (Gemini, DeepSeek, OpenAI, Claude) | `GEMINI_API_KEY`, `DEEPSEEK_API_KEY`, etc. | Private VPC container deployment |
+OUMV serves live-stack questions (`observe` / `understand`), OCC edits (`mutate`) and
+executable checks (`verify`) through adapters for the stack already in use — React, Vue,
+Solid, Angular, FastAPI/Starlette, Flask, Django, Gin, Chi, net/http, Express, Fastify,
+Next.js, Elysia, Spring Boot, Laravel, Symfony. Statuses are per framework: `ready` (mounts
+with one line or a sidecar), `manual` (certified, but the host must be wrapped explicitly),
+`planned` (no adapter; the brief routes the agent to `repo_map` / `scoped_search` instead).
+Without a live runtime, reads still work from the static graph and `verify` returns
+`OFFLINE_STATIC_VERIFY` with an explicit `scope.notExecuted` list.
 
-### Token Arbitrage Guard
+Full reference, including mount recipes and the files each injection writes:
+[OUMV.md](OUMV.md).
 
-Managed cloud prompt distillation was retired on 2026-12-07: every tier compiles prompts with the local regex compactor, and only a self-hosted deployment with BYOK keys calls a remote provider.
+## 9. Review Gatekeeper & Risk Router
 
-To keep distillation overhead lower than the tokens it saves:
+The third module: a deterministic risk router for pull requests and merge requests.
 
-1. **Smart gating (`llm_distill_min_tokens: 100`)**: prompts under 100 tokens stay strictly local via regex heuristics (0 LLM tokens, <1ms).
-2. **Output token ceiling (`distill_max_tokens: 60`)**: caps compiled output at 60 tokens to prevent compiler arbitrage loss.
+- **Tiers** — `tier_0` (auto-merge eligible), `tier_1` (fast-track review), `tier_2` (deep
+  human review) by risk score, so a docs typo and a payment-path edit do not get the same
+  gate. Hard escalators are never softened by a low score: critical paths, CI/infra and
+  `.tokensafe/review.json` edits, schema/migrations, removed public symbols, any failing
+  gate check.
+- **Pre-PR checks** — guard hits, secret scan, syntax (via `syntax_guard`), the
+  project-declared test command, CI status; decisions are pinned to `head_sha` and
+  `diff_hash`.
+- **Rollout stages** — auto-merge is a staged decision, not a boolean: `report` (default,
+  label only) → `approval` (arms only after a CODEOWNER approval) → `full`. Promotion is
+  manual after a probation count of clean Tier 0 merges; `review freeze` keeps evaluating
+  and commenting without arming. Defaults: `mode: dry_run`, `auto_merge_tier0: false`.
+- **Configuration** — committed `.tokensafe/review.json`: score thresholds, `critical_paths`,
+  rule packs (`tokensafe/rules/*.json`), ownership routing via CODEOWNERS with a `git blame`
+  fallback, mechanical fixes. The semantic critic is opt-in (`enabled: false` by default).
+- **Waivers** — bounded (24 h default) and audited, for the pre-PR loop cap only; they never
+  bypass security blockers.
+- **Append-only audit** — hash-chained decisions (`prev_hash`/`entry_hash`) with
+  `decision_id`, `head_sha`, `diff_hash` and tier; `tokensafe review audit verify` detects
+  tampering, and self-hosted installs can stream NDJSON/CEF to a SIEM sink.
+- **Hosts** — GitHub App (checks, auto-merge) and GitLab (MRs, self-service connection
+  through `tokensafe-api`); the same logic is exposed as the `review_gatekeeper` MCP tool,
+  and `tokensafe review stats` reports Tier 0 precision with a Wilson interval and measured
+  ROI only past the configured sample size.
+
+Reference: [REVIEW_GATEKEEPER.md](REVIEW_GATEKEEPER.md); audit and benchmark method:
+[REVIEW_AUDIT.md](REVIEW_AUDIT.md), [REVIEW_BENCHMARK_PROTOCOL.md](REVIEW_BENCHMARK_PROTOCOL.md).
+
+## 10. Proxy layer
+
+The transparent proxy sits between the agent and its model provider at
+`127.0.0.1:8765/v1`, so work the MCP layer cannot see — full conversation history, tool
+results already admitted, team-wide context — is folded there: catalog and aged-thinking
+folds, ingress staging, effort clamp, epoch governor, cold-tool pruning, cache
+normalisation, model routing, Architecture banner and OUMV brief, Team Cache, Team Memory.
+
+Commands and per-agent wiring: `tokensafe proxy on|off|status`, `tokensafe proxy route
+add|list|remove`. Full page: [PROXY.md](PROXY.md).
+
+## 11. Prompt compaction and the three-tier cache
+
+Prompts are compacted into short intent expressions by a **deterministic multilingual regex
+compactor** (9 languages, 0 LLM tokens, <1ms). Managed cloud distillation was retired on
+2026-12-07; only a self-hosted deployment with BYOK keys calls a remote provider (Gemini,
+DeepSeek, OpenAI, Claude — `GEMINI_API_KEY`, `DEEPSEEK_API_KEY`, …).
+
+Guard rails that keep compaction from costing more than it saves:
+
+1. **Smart gating (`llm_distill_min_tokens: 100`)**: prompts under 100 tokens stay local.
+2. **Output ceiling (`distill_max_tokens: 60`)**: caps compiled output.
 3. **Three-tier cache**:
    - **L1 (in-memory LRU)**: sub-millisecond hits inside active sessions.
-   - **L2 (persistent SQLite)**: stores normalized SHA-256 prompt hashes in `~/.tokensafe/data/metrics.db` across restarts so repeated workflows (`git commit`, `run tests`, `fix lint`) cost 0 tokens. The directory is shared by all agents on the machine (override with `TOKENSAFE_DATA_DIR`; Docker uses `/app/data`).
-   - **L3 (shared team cache)**: *Team tier*. Syncs distilled intents and AST skeletons across teammates and CI runners (`/api/team/cache`) for warm 0ms team cache hits.
+   - **L2 (persistent SQLite)**: normalized SHA-256 prompt hashes in
+     `~/.tokensafe/data/metrics.db` so repeated workflows cost 0 tokens across restarts.
+     The directory is shared by all agents on the machine (`TOKENSAFE_DATA_DIR` overrides).
+   - **L3 (Team Cache)**: syncs distilled intents, AST skeletons and tool results across
+     teammates and CI runners through `/api/team/cache`.
 
-Inspect your active license tier, distillation mode, and cache stats anytime: `tokensafe providers`.
+Inspect tier, compaction mode and cache stats: `tokensafe providers`. String catalogs use
+the `dict` helper instead of whole-file reads (`run_helper(action='dict', …)`).
 
-## 7. Self-Hosted Docker Deployment
+## 12. Spend accounting
 
-The repository ships a hardened multi-stage `Dockerfile` (non-root `uid: 1000`) and a `docker-compose.yml` for containerized runs. The local transparent proxy is available directly via `tokensafe proxy` (`0.0.0.0:8765/v1`).
+Token spend is derived from the cache-aware usage ledger (`tokensafe/usage_ledger.py`)
+with prices that ship with the CLI and can be overridden in the data directory's
+`pricing.json` — no release needed to correct a price. Money is reported outside the
+savings footer: the footer quotes saved tokens and steps, spend has its own surfaces
+(`tokensafe stats`, the panel dashboard). Savings keep the `measured` / `estimated` split
+from [METRICS.md](../METRICS.md); the two are never summed into one headline.
 
-Supported, production-grade self-hosting (private VPC, BYOK provider keys, zero-telemetry / air-gapped mode, SAML/OIDC SSO) is part of the **Enterprise & VPC** plan and is deployed together with the TokenSafe engineering team: [corp@tokensafe.dev](mailto:corp@tokensafe.dev).
+## 13. Local transparent proxy & enterprise self-hosting
+
+The local proxy is available directly via `tokensafe proxy` (default `127.0.0.1:8765/v1`;
+set `TOKENSAFE_HOST` and `TOKENSAFE_PROXY_TOKEN` before binding externally — the loopback
+bind is enforced otherwise).
+
+Supported, production-grade self-hosting (private VPC, BYOK provider keys, zero-telemetry /
+air-gapped mode, SAML/OIDC SSO) is part of the **Enterprise & VPC** plan and is deployed
+with the TokenSafe engineering team: [corp@tokensafe.dev](mailto:corp@tokensafe.dev).
+
+## 14. Documentation map
+
+| Document | Covers |
+|---|---|
+| [AGENT_SETUP.md](AGENT_SETUP.md) | per-host MCP/hook installation (Claude Code, ZCode, Codex, Cursor, Antigravity, Kimi) |
+| [OUMV.md](OUMV.md) | supported stacks, mount recipes, injection footprint, offline behaviour |
+| [PROXY.md](PROXY.md) | proxy wiring per agent, model routes, Team Cache, Team Memory |
+| [REVIEW_GATEKEEPER.md](REVIEW_GATEKEEPER.md) | tiers, config, rollout stages, waivers, GitLab/GitHub App, MCP |
+| [REVIEW_AUDIT.md](REVIEW_AUDIT.md) | append-only audit and the review decision record |
+| [API.md](API.md) | client/API surface (`tokensafe-api`) |
+| [METRICS.md](../METRICS.md) | how savings are measured and labelled |
+| [BENCHMARK_REAL.md](BENCHMARK_REAL.md) | reproducible benchmark runs |
