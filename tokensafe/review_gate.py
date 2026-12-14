@@ -108,9 +108,12 @@ class VerificationEvidence:
     ci_checks: str = "skipped"  # skipped | passed | failed | pending
     contracts_unchanged: bool = True
     details: List[str] = field(default_factory=list)
+    unknowns: List[Dict[str, str]] = field(default_factory=list)
+    bundle_verdict: str = "skipped"
+    bundle_sha256: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        payload: Dict[str, Any] = {
             "security_guard": self.security_guard,
             "secret_scan": self.secret_scan,
             "syntax_check": self.syntax_check,
@@ -119,7 +122,12 @@ class VerificationEvidence:
             "ci_checks": self.ci_checks,
             "contracts_unchanged": self.contracts_unchanged,
             "details": self.details,
+            "unknowns": self.unknowns,
         }
+        if self.bundle_verdict != "skipped" or self.bundle_sha256:
+            payload["bundle_verdict"] = self.bundle_verdict
+            payload["bundle_sha256"] = self.bundle_sha256
+        return payload
 
 
 @dataclass
@@ -691,6 +699,35 @@ def _persist_decision(
         pass
 
 
+def _populate_evidence_unknowns(
+    evidence: VerificationEvidence,
+    *,
+    critic_status: str,
+    dropped_repo_test_cmd: bool = False,
+) -> None:
+    """Record explicit verification gaps so skipped checks never read as proven behavior."""
+    seen = {(u.get("area"), u.get("reason")) for u in evidence.unknowns}
+
+    def _add(area: str, reason: str, requires: str) -> None:
+        if (area, reason) not in seen:
+            seen.add((area, reason))
+            evidence.unknowns.append({"area": area, "reason": reason, "requires": requires})
+
+    if evidence.tests_check == "skipped":
+        reason = (
+            "Working-tree test_command was untrusted and not executed."
+            if dropped_repo_test_cmd
+            else "No test command ran; runtime behavior is unverified."
+        )
+        _add("tests", reason, "test_execution")
+    if evidence.ci_checks in ("skipped", "pending"):
+        _add("ci", f"CI checks are {evidence.ci_checks}; merge checks not confirmed.", "ci_checks")
+    if evidence.syntax_check == "skipped":
+        _add("syntax", "No supported source file checked by syntax_guard.", "static_parse")
+    if critic_status in ("disabled", "skipped", "unavailable"):
+        _add("semantic_review", f"Semantic critic was {critic_status}; logic invariants rely on deterministic rules/human review.", "human_or_critic")
+
+
 def evaluate_review(
     workspace: str,
     *,
@@ -709,6 +746,8 @@ def evaluate_review(
     ci_evidence: Optional[Dict[str, Any]] = None,
     repo: Optional[str] = None,
     author: str = "",
+    bundle_path: Optional[str] = None,
+    expected_bundle_sha256: Optional[str] = None,
 ) -> ReviewReport:
     """Full Review Gatekeeper orchestration: access -> Risk Router -> Gate -> optional Critic."""
     ws = resolve_workspace(workspace)
@@ -791,6 +830,61 @@ def evaluate_review(
         )
     findings.extend(_apply_ci_evidence(cfg, evidence, ci_evidence))
 
+    if bundle_path:
+        from tokensafe.review_bundle import BundleError, verify_bundle
+
+        try:
+            verdict = verify_bundle(
+                ws,
+                bundle_path,
+                expected_sha256=str(expected_bundle_sha256 or ""),
+                timeout=float(cfg.get("test_timeout_seconds") or 120),
+                allow_execution=True,
+            )
+            evidence.bundle_sha256 = str(verdict.get("bundle_sha256") or "")
+            if verdict.get("passed"):
+                evidence.bundle_verdict = "passed"
+                if evidence.tests_check == "skipped":
+                    evidence.tests_check = "passed"
+                    evidence.tests_source = "bundle"
+            else:
+                evidence.bundle_verdict = "failed"
+                evidence.tests_check = "failed"
+                evidence.tests_source = "bundle"
+                reasons_b: List[str] = []
+                if not verdict.get("exit_code_match"):
+                    reasons_b.append(f"exit={verdict['exit_code']}!=expected={verdict['expected_exit_code']}")
+                if not verdict.get("stdout_match") or not verdict.get("stderr_match"):
+                    reasons_b.append("output digest mismatch")
+                if verdict.get("missing_cases"):
+                    reasons_b.append(f"missing cases: {', '.join(verdict['missing_cases'][:3])}")
+                if verdict.get("regressed_cases"):
+                    reasons_b.append(f"regressed cases: {', '.join(verdict['regressed_cases'][:3])}")
+                findings.append(
+                    ReviewFinding(
+                        file="(verification_bundle)",
+                        symbol="verify_bundle",
+                        line=1,
+                        severity="blocker",
+                        category="tests",
+                        message="Verification bundle failed: " + ("; ".join(reasons_b) or "behavior mismatch"),
+                        fix_hint="Restore baseline behavior or update the pinned verification bundle.",
+                    )
+                )
+        except (BundleError, OSError) as exc:
+            evidence.bundle_verdict = "failed"
+            findings.append(
+                ReviewFinding(
+                    file="(verification_bundle)",
+                    symbol="verify_bundle",
+                    line=1,
+                    severity="blocker",
+                    category="tests",
+                    message=f"Verification bundle error: {exc}",
+                    fix_hint="Check --bundle path and --expected-sha256 pin.",
+                )
+            )
+
     critic_cfg = cfg.get("semantic_critic") or {}
     # Client default is True (blocks like before the flag existed); the hosted
     # app's semantic_critic_blocking defaults to False (advisory).
@@ -819,6 +913,11 @@ def evaluate_review(
         f for f in findings
         if f.severity == "blocker" and (critic_blocking or f.category != "semantic")
     ]
+    _populate_evidence_unknowns(
+        evidence,
+        critic_status=critic_status,
+        dropped_repo_test_cmd=dropped_repo_test_cmd,
+    )
     gate_passed = len(blockers) == 0
 
     tier = assessment.tier

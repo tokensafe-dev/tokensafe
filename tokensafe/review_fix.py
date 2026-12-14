@@ -14,6 +14,7 @@ import subprocess
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from tokensafe.atomic_io import write_atomic
+from tokensafe.oracle_firewall import is_protected_review_path
 from tokensafe.secret_redactor import SecretRedactor
 
 SECRET_ENV_NAMES = {
@@ -125,6 +126,9 @@ def _secret_fixes(workspace: str, raw_diff: str) -> Tuple[List[Dict[str, Any]], 
     fixes: List[Dict[str, Any]] = []
     skipped: List[str] = []
     for rel, lines in added_lines(raw_diff).items():
+        if is_protected_review_path(rel):
+            skipped.append(f"{rel}: protected test/policy path excluded from auto-fix")
+            continue
         if not (rel.lower().endswith(_PY_EXTS) or rel.lower().endswith(_JS_EXTS)):
             if any(_secret_literals(line) for line in lines):
                 skipped.append(f"{rel}: unsupported language for mechanical secret fix")
@@ -253,7 +257,8 @@ def plan_fixes(
         return result
 
     changes = added_lines(raw_diff)
-    target_files = list(files) if files is not None else list(changes)
+    raw_targets = list(files) if files is not None else list(changes)
+    target_files = [f for f in raw_targets if not is_protected_review_path(f)]
     fixes, skipped = _secret_fixes(ws, raw_diff) if apply else _preview_secret_fixes(ws, raw_diff)
     result["fixes"] = fixes
     result["skipped"] = skipped
@@ -289,6 +294,9 @@ def _preview_secret_fixes(workspace: str, raw_diff: str) -> Tuple[List[Dict[str,
     fixes: List[Dict[str, Any]] = []
     skipped: List[str] = []
     for rel, lines in added_lines(raw_diff).items():
+        if is_protected_review_path(rel):
+            skipped.append(f"{rel}: protected test/policy path excluded from auto-fix")
+            continue
         if not (rel.lower().endswith(_PY_EXTS) or rel.lower().endswith(_JS_EXTS)):
             if any(_secret_literals(line) for line in lines):
                 skipped.append(f"{rel}: unsupported language for mechanical secret fix")

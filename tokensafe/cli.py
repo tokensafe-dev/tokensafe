@@ -2205,6 +2205,38 @@ def main(argv: Optional[List[str]] = None):
                     return arg.split("=", 1)[1]
             return default
 
+        def _multi_flag(name: str) -> List[str]:
+            vals: List[str] = []
+            for i, arg in enumerate(args):
+                if arg == name and i + 1 < len(args):
+                    vals.append(args[i + 1])
+                elif arg.startswith(name + "="):
+                    vals.append(arg.split("=", 1)[1])
+            return vals
+
+        from tokensafe.eval_study import StudyConfigError, StudyStore, parse_weights
+
+        weight_specs: List[str] = []
+        for raw_w in _multi_flag("--weights"):
+            weight_specs.extend(part.strip() for part in raw_w.split(",") if part.strip())
+        try:
+            weights = parse_weights(weight_specs) if weight_specs else None
+        except StudyConfigError as exc:
+            print(f"\n  eval: {exc}\n")
+            sys.exit(1)
+
+        study_dir = _flag("--study")
+        if args and args[0] == "report":
+            if not study_dir:
+                print("\n  eval report: --study DIR is required\n")
+                sys.exit(1)
+            report = StudyStore(study_dir).build_report(weights_override=weights)
+            if "--json" in args:
+                print(json.dumps(report, indent=2, ensure_ascii=False))
+            else:
+                print(render_markdown(report))
+            return
+
         tasks_path = _flag("--tasks")
         if not tasks_path or not os.path.exists(tasks_path):
             print(_eval_usage())
@@ -2275,11 +2307,22 @@ def main(argv: Optional[List[str]] = None):
             return
         from tokensafe.bench.driver import DeepSeekClient
 
-        report = run_matrix(
-            tasks, arms, repo, DeepSeekClient(model=model), runs=runs,
-            max_steps=max_steps, budget_usd=budget, repos=targets,
-            rules=rules or None,
-        )
+        private_paths = [os.path.abspath(p) for p in _multi_flag("--private")]
+        if tasks_path:
+            private_paths.append(os.path.abspath(tasks_path))
+        include_ci = "--ci" in args or bool(study_dir)
+
+        try:
+            report = run_matrix(
+                tasks, arms, repo, DeepSeekClient(model=model), runs=runs,
+                max_steps=max_steps, budget_usd=budget, repos=targets,
+                rules=rules or None, study_dir=study_dir,
+                private_paths=private_paths or None,
+                weights=weights, include_ci=include_ci,
+            )
+        except StudyConfigError as exc:
+            print(f"\n  eval: {exc}\n")
+            sys.exit(1)
         paths = write_artifacts(report)
         verdict = report["verdict"]
         published = None
@@ -4267,9 +4310,11 @@ def main(argv: Optional[List[str]] = None):
         if sub in ("help", "--help") or "--help" in args or "-h" in args:
             print(
                 "\n  tokensafe review [run|init|mode|status|stats|explain|owners|fix|waive|freeze|rollout|audit|outcomes]\n"
-                "                    [link|unlink|github-app-serve|github-app-post|gitlab-post|gitlab-serve]\n"
+                "                    [export-bundle|verify-bundle|link|unlink|github-app-serve|github-app-post|gitlab-post|gitlab-serve]\n"
                 "  Options: [--project PATH] [--base REF] [--head REF] [--staged]\n"
                 "           [--json] [--markdown] [--critic] [--no-critic] [--critic-bundle] [--test-cmd CMD]\n"
+                "  Bundles: tokensafe review export-bundle --test-cmd CMD --output FILE [--base REF] [--json]\n"
+                "           tokensafe review verify-bundle --bundle FILE --expected-sha256 HEX --allow-execution [--json]\n"
                 "  Modes:   tokensafe review mode <dry_run|enforce> [--auto-merge-tier0 on|off]\n"
                 "  Rollout: tokensafe review rollout [status|promote] | freeze on|off [--reason TEXT]\n"
                 "  Owners:  tokensafe review owners [--author LOGIN] [--json]\n"
@@ -4310,6 +4355,67 @@ def main(argv: Optional[List[str]] = None):
                 print(f"\n\033[31m✖ {exc}\033[0m\n")
                 sys.exit(1)
             return
+
+        if sub == "export-bundle":
+            from tokensafe.review_bundle import BundleError, export_bundle
+
+            cfg = review_policy.load_config(ws)
+            cmd = _opt_val("--test-cmd") or str(cfg.get("test_command") or "").strip()
+            out_file = _opt_val("--output") or ""
+            if not cmd:
+                print("\n  export-bundle: --test-cmd CMD (or configured test_command) is required\n", file=sys.stderr)
+                sys.exit(2)
+            try:
+                res = export_bundle(
+                    ws,
+                    test_cmd=cmd,
+                    base_sha=_opt_val("--base") or "",
+                    output_path=out_file,
+                    compare_output_digest="--no-output-digest" not in args,
+                    allow_execution=True,
+                )
+            except (BundleError, OSError) as exc:
+                print(f"\n  export-bundle failed: {exc}\n", file=sys.stderr)
+                sys.exit(1)
+            if "--json" in args:
+                print(_json.dumps(res, indent=2, ensure_ascii=False))
+            else:
+                print(f"\n✔ Exported verification bundle (sha256={res['bundle_sha256']})")
+                if out_file:
+                    print(f"  saved: {out_file}")
+                print(f"  cases: {len(res['bundle']['cases'])} | exit={res['bundle']['exit_code']}\n")
+            return
+
+        if sub == "verify-bundle":
+            from tokensafe.review_bundle import BundleError, verify_bundle
+
+            bundle_file = _opt_val("--bundle") or ""
+            expected_sha = _opt_val("--expected-sha256") or ""
+            if not bundle_file or not expected_sha:
+                print("\n  verify-bundle: --bundle FILE and --expected-sha256 HEX are required\n", file=sys.stderr)
+                sys.exit(2)
+            try:
+                res = verify_bundle(
+                    ws,
+                    bundle_file,
+                    expected_sha256=expected_sha,
+                    python_bin=_opt_val("--python") or "",
+                    allow_execution="--allow-execution" in args,
+                )
+            except (BundleError, OSError) as exc:
+                print(f"\n  verify-bundle error: {exc}\n", file=sys.stderr)
+                sys.exit(2)
+            if "--json" in args:
+                print(_json.dumps(res, indent=2, ensure_ascii=False))
+            else:
+                verdict_txt = "PASSED" if res["passed"] else "FAILED"
+                print(f"\nVerification bundle {verdict_txt} (cases={res['verified_cases_count']}, exit={res['exit_code']})")
+                if res["missing_cases"]:
+                    print(f"  missing cases: {', '.join(res['missing_cases'])}")
+                if res["regressed_cases"]:
+                    print(f"  regressed cases: {', '.join(res['regressed_cases'])}")
+                print()
+            sys.exit(0 if res["passed"] else 1)
 
         if sub == "status":
             access = review_policy.check_access()
@@ -4802,6 +4908,119 @@ def main(argv: Optional[List[str]] = None):
         if report.mode == "enforce" and not report.gate_passed:
             sys.exit(1)
         return
+
+    elif command == "trajectory":
+        from tokensafe.atomic_io import write_text_atomic
+        from tokensafe.trajectory import (
+            TrajectoryError,
+            follow_trajectory,
+            load_trajectory,
+            record_trajectory,
+            render_trajectory_html,
+        )
+
+        sub = args[1] if len(args) > 1 and not args[1].startswith("-") else "help"
+
+        def _tflag(name: str, default: str = "") -> str:
+            for idx, a in enumerate(args):
+                if a == name and idx + 1 < len(args):
+                    return args[idx + 1]
+                if a.startswith(name + "="):
+                    return a.split("=", 1)[1]
+            return default
+
+        if sub in ("help", "--help", "-h"):
+            print(
+                "\n  tokensafe trajectory record [--transcript FILE] [--session ID] [--study DIR]\n"
+                "                              [--label TEXT] [--project NAME] --output FILE\n"
+                "                              [--site HTML] [--follow] [--interval S] [--max-seconds S]\n"
+                "  tokensafe trajectory site [FILE ...] --output VIEWER.html [--title TEXT]\n"
+                "  tokensafe trajectory show FILE [--json]\n"
+            )
+            return
+
+        if sub == "record":
+            out_file = _tflag("--output")
+            if not out_file:
+                print("\n  trajectory record: --output FILE is required\n", file=sys.stderr)
+                sys.exit(2)
+            kwargs = {
+                "transcript_path": _tflag("--transcript") or None,
+                "metrics_db_path": _tflag("--metrics-db") or None,
+                "session_id": _tflag("--session") or None,
+                "study_dir": _tflag("--study") or None,
+                "project": _tflag("--project") or "",
+                "label": _tflag("--label") or "",
+                "output_path": out_file,
+                "site_path": _tflag("--site") or None,
+            }
+            try:
+                if "--follow" in args:
+                    doc = follow_trajectory(
+                        interval=float(_tflag("--interval", "5") or 5),
+                        max_seconds=float(_tflag("--max-seconds", "30") or 30),
+                        **kwargs,
+                    )
+                else:
+                    doc = record_trajectory(**kwargs)
+            except (TrajectoryError, OSError) as exc:
+                print(f"\n  trajectory record error: {exc}\n", file=sys.stderr)
+                sys.exit(1)
+            if "--json" in args:
+                print(json.dumps(doc, indent=2, ensure_ascii=False))
+            else:
+                t = doc["totals"]
+                print(f"\n✔ Recorded trajectory ({doc['project']} · {doc['label']}) -> {out_file}")
+                print(f"  steps={len(doc['steps'])} turns={t['turns']} saved={t['saved_measured_tokens']}+{t['saved_estimated_tokens']} snapshots={doc['recorder']['snapshots']}\n")
+            return
+
+        if sub == "site":
+            out_html = _tflag("--output")
+            if not out_html:
+                print("\n  trajectory site: --output VIEWER.html is required\n", file=sys.stderr)
+                sys.exit(2)
+            skip = set()
+            for idx, a in enumerate(args):
+                if idx == 0 or idx == 1:
+                    skip.add(idx)
+                elif a in ("--output", "--title"):
+                    skip.add(idx)
+                    skip.add(idx + 1)
+                elif a.startswith(("--output=", "--title=")):
+                    skip.add(idx)
+            input_files = [a for idx, a in enumerate(args) if idx not in skip and not a.startswith("-")]
+            try:
+                loaded = [load_trajectory(p) for p in input_files]
+            except (TrajectoryError, OSError, json.JSONDecodeError) as exc:
+                print(f"\n  trajectory site error: {exc}\n", file=sys.stderr)
+                sys.exit(1)
+            html_out = render_trajectory_html(loaded, title=_tflag("--title", "TokenSafe Trajectory"))
+            write_text_atomic(out_html, html_out)
+            print(f"\n✔ Wrote offline trajectory viewer ({len(loaded)} run(s)) -> {out_html}\n")
+            return
+
+        if sub == "show":
+            file_arg = args[2] if len(args) > 2 else ""
+            if not file_arg:
+                print("\n  trajectory show: FILE is required\n", file=sys.stderr)
+                sys.exit(2)
+            try:
+                doc = load_trajectory(file_arg)
+            except (TrajectoryError, OSError, json.JSONDecodeError) as exc:
+                print(f"\n  trajectory show error: {exc}\n", file=sys.stderr)
+                sys.exit(1)
+            if "--json" in args:
+                print(json.dumps(doc, indent=2, ensure_ascii=False))
+            else:
+                t = doc["totals"]
+                print(f"\nTrajectory: {doc['project']} ({doc['label']}) [v{doc['schema_version']}]")
+                print(f"  Steps:   {len(doc['steps'])} | Turns: {t['turns']} | Tool calls: {t['tool_calls']} | Wall: {t['wall_seconds']}s")
+                print(f"  Tokens:  in={t['input_tokens']} cache={t['cache_read_tokens']} out={t['output_tokens']} saved={t['saved_measured_tokens']}+{t['saved_estimated_tokens']}")
+                print(f"  Sources: {doc['sources']}\n")
+            return
+
+        print("\n  trajectory: unknown subcommand (use record|site|show)\n", file=sys.stderr)
+        sys.exit(2)
 
     else:
         print(command_registry.render_unknown(command))
