@@ -4,9 +4,8 @@
 
 | Version | Supported          |
 | ------- | ------------------ |
-| 2.4.x   | :white_check_mark: |
-| 2.3.x   | :white_check_mark: |
-| < 2.3.0 | :x:                |
+| 5.16.x  | :white_check_mark: |
+| < 5.16  | :x:                |
 
 ---
 
@@ -33,3 +32,11 @@ Please provide:
 - **Initial Response**: Within 48 hours.
 - **Triage & Status Update**: Within 5 business days.
 - **Public Disclosure**: Coordinated after a patched release is published.
+
+## Acknowledgements
+
+We credit the people who report issues here, unless they ask us not to.
+
+- Arnaud ASSAD (@arhuman, KwalitAI) for the ACP review-permission and proxy authentication findings, fixed in 5.16.7.
+
+If you report a vulnerability and would like a different name, a link, or no public credit, say so in the report.
