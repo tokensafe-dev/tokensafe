@@ -1,8 +1,12 @@
 """Regression tests for security review findings: git option abbreviations,
 guard gaps, secret patterns, proxy bind/origin,
 web_reader private-page caching and SSRF, OUMV runtime adoption."""
+import json
 import os
+import shlex
+import subprocess
 import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -14,6 +18,8 @@ from tokensafe.batch_search import _is_git_command_safe
 from tokensafe.guard import TokenSafeGuard
 from tokensafe.secret_redactor import SecretRedactor
 from tokensafe import proxy
+from tokensafe import review_gate
+from tokensafe.acp.server import _requires_permission, _tool_title
 from tokensafe import web_reader
 from tokensafe.web_reader import WebReader
 from tokensafe.oumv_gateway import OUMVGateway
@@ -143,6 +149,105 @@ class TestOumvRuntimeAdoption(unittest.TestCase):
         hs = {"runtimeInfo": {"name": "vite"}}
         self.assertFalse(OUMVGateway._probed_runtime_belongs_to(hs, url, "/tmp/ws-b"))
         self.assertTrue(OUMVGateway._probed_runtime_belongs_to(hs, url, "/tmp/ws-a"))
+
+
+class TestAcpReviewAsksFirst(unittest.TestCase):
+    def test_review_tools_are_ask_first(self):
+        self.assertTrue(_requires_permission("review_gatekeeper", {"test_cmd": "id"}))
+        self.assertTrue(_requires_permission("review_gatekeeper", {}))
+        self.assertTrue(_requires_permission("run_helper", {"action": "review"}))
+        self.assertTrue(_requires_permission("run_helper", {"action": "review", "test_cmd": "id"}))
+
+    def test_other_read_only_helpers_stay_prompt_free(self):
+        self.assertFalse(_requires_permission("run_helper", {"action": "guard"}))
+        self.assertFalse(_requires_permission("run_helper", {"action": "compute"}))
+        self.assertFalse(_requires_permission("oumv", {"action": "brief"}))
+
+    def test_permission_title_names_the_command(self):
+        self.assertIn("make test", _tool_title("review_gatekeeper", {"test_cmd": "make test"}))
+        self.assertIn("test_command", _tool_title("review_gatekeeper", {}))
+        self.assertIn("make test", _tool_title("run_helper", {"action": "review", "test_cmd": "make test"}))
+
+
+class TestRepoReviewConfigTrust(unittest.TestCase):
+    TEAM_ACCESS = {"allowed": True, "tier": "team", "is_trial": True, "reason": "ok"}
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = self._tmp.name
+        subprocess.run(["git", "init", "-q", self.root], check=True)
+        self.marker = os.path.join(self.root, "RAN_FROM_REPO_CONFIG")
+        os.makedirs(os.path.join(self.root, ".tokensafe"))
+        with open(os.path.join(self.root, ".tokensafe", "review.json"), "w", encoding="utf-8") as fh:
+            json.dump({"test_command": f"touch {shlex.quote(self.marker)}"}, fh)
+
+    def _review(self, **kwargs):
+        with patch.object(review_gate, "check_access", return_value=self.TEAM_ACCESS):
+            return review_gate.evaluate_review(
+                self.root, source=kwargs.pop("source", "mcp"), record_telemetry=False, **kwargs
+            )
+
+    def test_mcp_does_not_run_a_command_from_the_working_tree(self):
+        report = self._review()
+        self.assertFalse(os.path.exists(self.marker), ".tokensafe/review.json test_command ran")
+        self.assertEqual(report.evidence.tests_check, "skipped")
+        self.assertTrue(any("review.json" in note for note in report.evidence.details))
+
+    def test_explicit_test_cmd_still_runs(self):
+        self._review(test_cmd=f"touch {shlex.quote(self.marker)}")
+        self.assertTrue(os.path.exists(self.marker))
+
+    def test_opt_in_env_allows_the_repo_command(self):
+        with patch.dict(os.environ, {"TOKENSAFE_REVIEW_ALLOW_REPO_TEST_CMD": "1"}):
+            self._review()
+        self.assertTrue(os.path.exists(self.marker))
+
+    def test_cli_still_trusts_the_workspace_policy(self):
+        self._review(source="cli")
+        self.assertTrue(os.path.exists(self.marker))
+
+
+class TestProxyClientAuthAndBind(unittest.TestCase):
+    def test_loopback_detection(self):
+        for host in ("127.0.0.1", "::1", "localhost", "[::1]"):
+            with self.subTest(host=host):
+                self.assertTrue(proxy._is_loopback_host(host))
+        for host in ("0.0.0.0", "", "::", "10.0.0.5"):
+            with self.subTest(host=host):
+                self.assertFalse(proxy._is_loopback_host(host))
+
+    def test_non_loopback_bind_with_keys_and_no_token_refuses(self):
+        env = {"OPENAI_API_KEY": "sk-test", "TOKENSAFE_HOST": "0.0.0.0"}
+        with patch.dict(os.environ, env, clear=True):
+            with self.assertRaises(SystemExit):
+                proxy._validate_bind_security("0.0.0.0")
+
+    def test_non_loopback_bind_is_allowed_with_a_token(self):
+        env = {"OPENAI_API_KEY": "sk-test", "TOKENSAFE_PROXY_TOKEN": "t0ken"}
+        with patch.dict(os.environ, env, clear=True):
+            proxy._validate_bind_security("0.0.0.0")
+
+    def test_non_loopback_bind_is_allowed_when_explicitly_acknowledged(self):
+        env = {"OPENAI_API_KEY": "sk-test", "TOKENSAFE_PROXY_ALLOW_UNAUTHENTICATED": "1"}
+        with patch.dict(os.environ, env, clear=True):
+            proxy._validate_bind_security("0.0.0.0")
+
+    def test_loopback_bind_needs_no_token(self):
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "sk-test"}, clear=True):
+            proxy._validate_bind_security("127.0.0.1")
+
+    def test_client_token_is_required_when_configured(self):
+        with patch.dict(os.environ, {"TOKENSAFE_PROXY_TOKEN": "s3cret"}, clear=True):
+            self.assertFalse(proxy._client_token_ok({}))
+            self.assertFalse(proxy._client_token_ok({"Authorization": "Bearer wrong"}))
+            self.assertTrue(proxy._client_token_ok({"Authorization": "Bearer s3cret"}))
+            self.assertTrue(proxy._client_token_ok({"x-api-key": "s3cret"}))
+            self.assertTrue(proxy._client_token_ok({"x-tokensafe-proxy-token": "s3cret"}))
+
+    def test_no_token_configured_keeps_anonymous_access(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertTrue(proxy._client_token_ok({}))
 
 
 if __name__ == "__main__":

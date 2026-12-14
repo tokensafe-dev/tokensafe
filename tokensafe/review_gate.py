@@ -42,6 +42,20 @@ from tokensafe.secret_redactor import SecretRedactor
 from tokensafe.syntax_guard import check_syntax
 from tokensafe.tokenizer import count_tokens
 
+# `.tokensafe/review.json` inside a working tree is attacker-controlled: a
+# cloned repository, or a branch the user checked out, must not choose the
+# shell command the gate runs. The GitHub App already reads that file from the
+# base ref (review_github_app._load_base_policy); local callers have no
+# prompt of their own, so the repo value is ignored unless the user opts in.
+_UNTRUSTED_REPO_CONFIG_SOURCES = frozenset({"mcp", "acp"})
+_REPO_TEST_CMD_OPT_IN_ENV = "TOKENSAFE_REVIEW_ALLOW_REPO_TEST_CMD"
+
+
+def _repo_test_command_opt_in() -> bool:
+    raw = os.environ.get(_REPO_TEST_CMD_OPT_IN_ENV, "").strip().lower()
+    return raw in ("1", "true", "yes", "on")
+
+
 _CRITIC_SYSTEM_PROMPT = (
     "You are a senior code reviewer gatekeeper. Inspect ONLY the provided AST-sliced diff "
     "and call-site brief. Ignore style nitpicks. Report at most 3 real bugs, broken invariants, "
@@ -745,17 +759,31 @@ def evaluate_review(
         config=cfg,
         for_push=for_push,
     )
-    effective_test_cmd = (
-        test_cmd
-        if test_cmd is not None
-        else (str(cfg.get("test_command") or "").strip() or None)
-    )
+    configured_test_cmd = str(cfg.get("test_command") or "").strip() or None
+    dropped_repo_test_cmd = False
+    if test_cmd is not None:
+        effective_test_cmd = test_cmd
+    elif (
+        configured_test_cmd
+        and source in _UNTRUSTED_REPO_CONFIG_SOURCES
+        and not _repo_test_command_opt_in()
+    ):
+        effective_test_cmd = None
+        dropped_repo_test_cmd = True
+    else:
+        effective_test_cmd = configured_test_cmd
     evidence, findings = run_deterministic_gate(
         ws,
         assessment,
         test_cmd=effective_test_cmd,
         test_timeout=float(cfg.get("test_timeout_seconds") or 120),
     )
+    if dropped_repo_test_cmd:
+        evidence.details.append(
+            "test_command from .tokensafe/review.json was not run: the working-tree policy is "
+            "untrusted for this caller, so a cloned repository cannot choose the command. "
+            f"Pass test_cmd explicitly, or set {_REPO_TEST_CMD_OPT_IN_ENV}=1 to trust the repo policy."
+        )
     findings.extend(_apply_ci_evidence(cfg, evidence, ci_evidence))
 
     critic_cfg = cfg.get("semantic_critic") or {}
