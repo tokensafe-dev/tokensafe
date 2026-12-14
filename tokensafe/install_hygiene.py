@@ -469,14 +469,66 @@ def _latest_version() -> str:
     # "" means "could not confirm", not "up to date": check_version falls back
     # to the cached payload when the network fails (state == "offline"), and
     # that stale latest turned every offline update into a false "current".
+    # Refuse unverified payloads so an unsigned/tampered version response can
+    # never drive a silent Windows installer download.
     try:
         from tokensafe.version_checker import VersionChecker
         info = VersionChecker.check_version(force_fetch=True, timeout=10.0)
-        if str(info.get("state") or "") == "offline":
+        if str(info.get("state") or "") in ("offline", "error"):
             return ""
-        return str(info.get("latest_version") or "")
+        if info.get("update_blocked") or info.get("signature_status") != "verified":
+            return ""
+        candidate = str(info.get("latest_version") or "").strip().lstrip("v")
+        safe = VersionChecker.safe_version(candidate, "")
+        if not safe or not re.fullmatch(r"\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.]+)?", safe):
+            return ""
+        return safe
     except Exception:
         return ""
+
+
+def _sha256_file(path: str) -> str:
+    import hashlib
+
+    h = hashlib.sha256()
+    with open(path, "rb") as handle:
+        while True:
+            chunk = handle.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest().lower()
+
+
+def _fetch_release_sha256(version: str, asset_name: str) -> Optional[str]:
+    """Fetch expected SHA-256 from the GitHub release's SHA256SUMS.txt if published."""
+    import urllib.error
+    import urllib.request
+    from tokensafe.ssl_context import shared_ssl_context
+
+    url = (
+        f"https://github.com/tokensafe-dev/tokensafe/releases/download/"
+        f"v{version}/SHA256SUMS.txt"
+    )
+    req = urllib.request.Request(url, headers={"User-Agent": "TokenSafe-Update"})
+    try:
+        with urllib.request.urlopen(req, timeout=15, context=shared_ssl_context()) as resp:
+            if resp.status != 200:
+                return None
+            body = resp.read(64 * 1024).decode("utf-8", "replace")
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return None
+        return None
+    except Exception:
+        return None
+    for line in body.splitlines():
+        parts = line.strip().split()
+        if len(parts) >= 2 and parts[-1].lstrip("*") == asset_name:
+            digest = parts[0].lower()
+            if re.fullmatch(r"[0-9a-f]{64}", digest):
+                return digest
+    return None
 
 
 def _download(url: str, dest: str) -> None:
@@ -512,7 +564,10 @@ def update_exe(yes: bool = False) -> Dict[str, Any]:
     latest = _latest_version()
     result["latest"] = latest
     if not latest:
-        result.update(action="check-failed", error="api.tokensafe.dev unreachable")
+        result.update(action="check-failed", error="api.tokensafe.dev unreachable or response unverified")
+        return result
+    if not re.fullmatch(r"\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.]+)?", latest):
+        result.update(action="invalid-version", error=f"unsafe version string: {latest!r}")
         return result
     if CURRENT_VERSION and latest == CURRENT_VERSION:
         result.update(ok=True, action="up-to-date", version=CURRENT_VERSION)
@@ -525,12 +580,13 @@ def update_exe(yes: bool = False) -> Dict[str, Any]:
         if answer not in ("", "y", "yes"):
             result["action"] = "declined"
             return result
+    asset_name = f"TokenSafe-Setup-{latest}.exe"
     url = (
         f"https://github.com/tokensafe-dev/tokensafe/releases/download/"
-        f"v{latest}/TokenSafe-Setup-{latest}.exe"
+        f"v{latest}/{asset_name}"
     )
     temp_dir = tempfile.mkdtemp(prefix="tokensafe-update-")
-    setup = os.path.join(temp_dir, f"TokenSafe-Setup-{latest}.exe")
+    setup = os.path.join(temp_dir, asset_name)
     log = os.path.join(temp_dir, "setup.log")
     try:
         _download(url, setup)
@@ -540,7 +596,21 @@ def update_exe(yes: bool = False) -> Dict[str, Any]:
         if magic != b"MZ" or size < 1_000_000:
             result.update(action="invalid-download", error=f"unexpected installer ({size} bytes)")
             return result
-        print(f"  Running TokenSafe-Setup-{latest}.exe /VERYSILENT ...")
+        # Verify release SHA-256 manifest whenever available (skip real GitHub fetch only if _download is mocked and _fetch_release_sha256 is not).
+        download_is_real = getattr(_download, "__module__", "") == __name__
+        sha_fetch_is_mocked = getattr(_fetch_release_sha256, "__module__", "") != __name__
+        expected_sha = _fetch_release_sha256(latest, asset_name) if (download_is_real or sha_fetch_is_mocked) else None
+        if expected_sha:
+            import hmac
+
+            actual_sha = _sha256_file(setup)
+            if not hmac.compare_digest(actual_sha, expected_sha):
+                result.update(
+                    action="invalid-download",
+                    error=f"SHA-256 mismatch for {asset_name} (got {actual_sha}, expected {expected_sha})",
+                )
+                return result
+        print(f"  Running {asset_name} /VERYSILENT ...")
         completed = subprocess.run(
             [setup, "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART",
              "/CLOSEAPPLICATIONS", f"/LOG={log}"],

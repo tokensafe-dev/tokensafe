@@ -113,11 +113,31 @@ def enqueue_sink(store: Any, record: Dict[str, Any], cfg: Dict[str, Any]) -> boo
 
 def flush_sink(store: Any, cfg: Dict[str, Any], *, timeout: float = 10.0) -> Dict[str, Any]:
     """POST spooled records to an operator SIEM endpoint (JSONL/CEF)."""
+    from tokensafe import review_policy
+
     sink = ((cfg.get("audit") or {}).get("sink") or {})
-    url = str(sink.get("url") or "").strip()
+    env_url = str(os.environ.get("TOKENSAFE_AUDIT_SINK_URL") or "").strip()
+    url = env_url or str(sink.get("url") or "").strip()
     if not url:
         return {"sent": 0, "pending": 0, "reason": "no sink"}
-    token_env = str(sink.get("token_env") or "TOKENSAFE_AUDIT_TOKEN")
+    # A working-tree .tokensafe/review.json must not silently route audit records
+    # or env secrets to an attacker-supplied SIEM URL.
+    if (
+        not env_url
+        and cfg.get("policy_source") == "repo"
+        and not review_policy.allow_repo_external_sinks()
+    ):
+        return {
+            "sent": 0,
+            "pending": len(_read_lines(_sink_path(store))),
+            "reason": "untrusted repo audit.sink in .tokensafe/review.json; set TOKENSAFE_AUDIT_SINK_URL or TOKENSAFE_REVIEW_ALLOW_REPO_EXTERNAL_SINKS=1",
+        }
+    ok_url, url_err = review_policy.validate_outbound_url(url)
+    if not ok_url:
+        return {"sent": 0, "pending": len(_read_lines(_sink_path(store))), "reason": f"unsafe sink URL: {url_err}"}
+    token_env = "TOKENSAFE_AUDIT_TOKEN" if env_url else str(sink.get("token_env") or "TOKENSAFE_AUDIT_TOKEN").strip()
+    if not review_policy.is_safe_token_env(token_env):
+        return {"sent": 0, "pending": len(_read_lines(_sink_path(store))), "reason": f"unsafe token_env '{token_env}'"}
     token = (os.environ.get(token_env) or "").strip()
     records = _read_lines(_sink_path(store))
     if not records:
@@ -137,8 +157,18 @@ def flush_sink(store: Any, cfg: Dict[str, Any], *, timeout: float = 10.0) -> Dic
     try:
         from tokensafe.ssl_context import shared_ssl_context
 
-        ctx = shared_ssl_context()
-        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+        use_safe_opener = getattr(urllib.request.urlopen, "__module__", "") == "urllib.request"
+        allow_private = (os.environ.get("TOKENSAFE_REVIEW_ALLOW_PRIVATE_URLS") or "").strip().lower() in ("1", "true", "yes", "on")
+        if use_safe_opener and not allow_private:
+            from tokensafe.web_reader import WebReader, _safe_opener
+
+            if not WebReader.is_safe_url(url):
+                return {"sent": 0, "pending": len(records), "reason": "unsafe or unresolvable sink URL"}
+            cm = _safe_opener().open(req, timeout=timeout)
+        else:
+            ctx = shared_ssl_context()
+            cm = urllib.request.urlopen(req, timeout=timeout, context=ctx)
+        with cm as resp:
             if resp.status not in (200, 201, 202, 204):
                 return {"sent": 0, "pending": len(records), "reason": f"HTTP {resp.status}"}
     except (urllib.error.URLError, OSError, ValueError) as exc:

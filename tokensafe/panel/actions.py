@@ -554,6 +554,8 @@ def set_platform(path: str, platform: str, values: Dict[str, Any]) -> Dict[str, 
     cfg = review_policy.load_config(path)
     platforms = dict(cfg.get("platforms") or {})
     env = str(values.get("token_env") or "").strip()
+    if env and not review_policy.is_safe_token_env(env):
+        raise ValueError(f"Refusing unsafe or non-platform token_env '{env}'")
     if platform == "github":
         repo = str(values.get("repo") or "").strip()
         if not _GITHUB_REPO_RE.match(repo):
@@ -567,10 +569,12 @@ def set_platform(path: str, platform: str, values: Dict[str, Any]) -> Dict[str, 
         if env:
             entry["token_env"] = env
         platforms["github"] = entry
+        trusted_base, trusted_env = "https://api.github.com", (env or "GITHUB_TOKEN")
     elif platform == "gitlab":
         base = str(values.get("base_url") or "https://gitlab.com").strip().rstrip("/")
-        if not re.match(r"^https?://[^/]+", base):
-            raise ValueError("GitLab base URL must start with http:// or https://")
+        ok_url, url_err = review_policy.validate_outbound_url(base, allow_http_loopback=False)
+        if not ok_url:
+            raise ValueError(f"Invalid GitLab base URL: {url_err}")
         project = str(values.get("project") or "").strip().strip("/")
         project_id = str(values.get("project_id") or "").strip()
         if not project and not project_id:
@@ -585,10 +589,12 @@ def set_platform(path: str, platform: str, values: Dict[str, Any]) -> Dict[str, 
         if env:
             entry["token_env"] = env
         platforms["gitlab"] = entry
+        trusted_base, trusted_env = base, (env or "GITLAB_TOKEN")
     else:
         raise ValueError("platform must be github or gitlab")
     cfg["platforms"] = platforms
     review_policy.save_config(path, cfg)
+    review_policy.record_trusted_platform(path, platform, trusted_base, trusted_env)
     invalidate(path)
     _REMOTE_CACHE.pop(path, None)
     return {"ok": True, "platforms": _platform_facts(path, review_policy.load_config(path))}
@@ -605,6 +611,7 @@ def clear_platform(path: str, platform: str) -> Dict[str, Any]:
     platforms.pop(platform, None)
     cfg["platforms"] = platforms
     review_policy.save_config(path, cfg)
+    review_policy.clear_trusted_platform(path, platform)
     invalidate(path)
     _REMOTE_CACHE.pop(path, None)
     return {"ok": True, "platforms": _platform_facts(path, review_policy.load_config(path))}
@@ -617,18 +624,56 @@ def test_platform(path: str, platform: str) -> Dict[str, Any]:
     cfg = review_policy.load_config(path)
     facts = _platform_facts(path, cfg)
     remote = facts.get("remote") or {}
+    from_repo = cfg.get("policy_source") == "repo"
     headers = {"User-Agent": "TokenSafe-Panel", "Accept": "application/json"}
     if platform == "github":
         repo = facts["github"]["repo"] or (
             remote.get("project") if remote.get("platform") == "github" else "")
         if not repo:
             return {"ok": False, "status": 0, "message": "No GitHub repository configured or detected."}
-        token = os.environ.get(facts["github"]["token_env"], "").strip()
+        token_env = facts["github"]["token_env"]
+        if not review_policy.is_safe_token_env(token_env):
+            return {"ok": False, "status": 0, "message": f"Refused unsafe token_env '{token_env}'."}
+        if (
+            from_repo
+            and token_env != "GITHUB_TOKEN"
+            and not review_policy.is_trusted_platform(path, "github", "https://api.github.com", token_env)
+            and not review_policy.allow_repo_external_sinks()
+        ):
+            return {
+                "ok": False,
+                "status": 0,
+                "message": (
+                    f"Refused untrusted token_env '{token_env}' from .tokensafe/review.json; "
+                    "save it via Panel or set TOKENSAFE_REVIEW_ALLOW_REPO_EXTERNAL_SINKS=1."
+                ),
+            }
+        token = os.environ.get(token_env, "").strip()
         if token:
             headers["Authorization"] = f"Bearer {token}"
         url = f"https://api.github.com/repos/{repo}"
     elif platform == "gitlab":
         base = facts["gitlab"]["base_url"]
+        token_env = facts["gitlab"]["token_env"]
+        if not review_policy.is_safe_token_env(token_env):
+            return {"ok": False, "status": 0, "message": f"Refused unsafe token_env '{token_env}'."}
+        if (
+            from_repo
+            and (base != "https://gitlab.com" or token_env != "GITLAB_TOKEN")
+            and not review_policy.is_trusted_platform(path, "gitlab", base, token_env)
+            and not review_policy.allow_repo_external_sinks()
+        ):
+            return {
+                "ok": False,
+                "status": 0,
+                "message": (
+                    "Refused untrusted GitLab base_url/token_env from .tokensafe/review.json; "
+                    "save it via Panel or set TOKENSAFE_REVIEW_ALLOW_REPO_EXTERNAL_SINKS=1."
+                ),
+            }
+        ok_url, url_err = review_policy.validate_outbound_url(base)
+        if not ok_url:
+            return {"ok": False, "status": 0, "message": f"Refused unsafe GitLab base URL: {url_err}"}
         project = (
             facts["gitlab"]["project"]
             or facts["gitlab"]["project_id"]
@@ -636,7 +681,7 @@ def test_platform(path: str, platform: str) -> Dict[str, Any]:
         )
         if not project:
             return {"ok": False, "status": 0, "message": "No GitLab project configured or detected."}
-        token = os.environ.get(facts["gitlab"]["token_env"], "").strip()
+        token = os.environ.get(token_env, "").strip()
         if token:
             headers["PRIVATE-TOKEN"] = token
         url = f"{base}/api/v4/projects/{urllib.parse.quote(str(project), safe='')}"
@@ -644,7 +689,18 @@ def test_platform(path: str, platform: str) -> Dict[str, Any]:
         raise ValueError("platform must be github or gitlab")
     request = urllib.request.Request(url, headers=headers, method="GET")
     try:
-        with urllib.request.urlopen(request, timeout=6) as response:
+        # Enforce connect-time DNS/IP SSRF protection when using the real stdlib opener.
+        use_safe_opener = getattr(urllib.request.urlopen, "__module__", "") == "urllib.request"
+        allow_private = (os.environ.get("TOKENSAFE_REVIEW_ALLOW_PRIVATE_URLS") or "").strip().lower() in ("1", "true", "yes", "on")
+        if use_safe_opener and not allow_private:
+            from tokensafe.web_reader import WebReader, _safe_opener
+
+            if not WebReader.is_safe_url(url):
+                return {"ok": False, "status": 0, "message": "Refused non-public or unresolvable target URL."}
+            cm = _safe_opener().open(request, timeout=6)
+        else:
+            cm = urllib.request.urlopen(request, timeout=6)
+        with cm as response:
             body = json.loads(response.read().decode("utf-8") or "{}")
         return {"ok": True, "status": 200, "message": _describe_platform(platform, body)}
     except urllib.error.HTTPError as exc:

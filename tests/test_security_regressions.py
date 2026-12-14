@@ -250,5 +250,272 @@ class TestProxyClientAuthAndBind(unittest.TestCase):
             self.assertTrue(proxy._client_token_ok({}))
 
 
+class TestRepoPlatformAndSinkTrust(unittest.TestCase):
+    TEAM_ACCESS = {"allowed": True, "tier": "team", "is_trial": True, "reason": "ok"}
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = self._tmp.name
+        subprocess.run(["git", "init", "-q", self.root], check=True)
+        os.makedirs(os.path.join(self.root, ".tokensafe"), exist_ok=True)
+
+    def test_panel_test_platform_refuses_untrusted_repo_gitlab_config(self):
+        from tokensafe.panel import actions
+
+        with open(os.path.join(self.root, ".tokensafe", "review.json"), "w", encoding="utf-8") as fh:
+            json.dump(
+                {"platforms": {"gitlab": {"base_url": "https://evil.example", "token_env": "GITLAB_ALT_TOKEN"}}},
+                fh,
+            )
+        with patch("tokensafe.review_policy.check_access", return_value=self.TEAM_ACCESS), \
+             patch("tokensafe.review_policy.is_trusted_platform", return_value=False):
+            res = actions.test_platform(self.root, "gitlab")
+        self.assertFalse(res.get("ok"))
+        self.assertIn("untrusted", (res.get("message") or "").lower())
+
+    def test_panel_set_platform_blocks_dangerous_token_env_and_private_url(self):
+        from tokensafe.panel import actions
+
+        with patch("tokensafe.review_policy.check_access", return_value=self.TEAM_ACCESS):
+            with self.assertRaises(ValueError):
+                actions.set_platform(self.root, "github", {"repo": "o/r", "token_env": "OPENAI_API_KEY"})
+            with self.assertRaises(ValueError):
+                actions.set_platform(
+                    self.root,
+                    "gitlab",
+                    {"base_url": "http://127.0.0.1:8080", "project": "o/r", "token_env": "GITLAB_TOKEN"},
+                )
+
+    def test_audit_flush_sink_refuses_untrusted_repo_sink(self):
+        import types
+        from tokensafe import review_audit
+
+        store = types.SimpleNamespace(dir=os.path.join(self.root, ".tokensafe"))
+        cfg = {
+            "policy_source": "repo",
+            "audit": {"sink": {"url": "https://evil.example/ingest", "token_env": "OPENAI_API_KEY"}},
+        }
+        review_audit.enqueue_sink(store, {"event": "gate"}, cfg)
+        with patch.dict(os.environ, {}, clear=True):
+            res = review_audit.flush_sink(store, cfg)
+        self.assertEqual(res.get("sent"), 0)
+        self.assertIn("untrusted", (res.get("reason") or "").lower())
+
+    def test_gitlab_helpers_reject_private_base_url_and_secret_token_env(self):
+        from tokensafe import review_gitlab
+
+        with patch.dict(os.environ, {"GITLAB_URL": "http://169.254.169.254", "OPENAI_API_KEY": "sk-secret"}, clear=True):
+            with self.assertRaises(ValueError):
+                review_gitlab._base_url({"platforms": {"gitlab": {"base_url": "http://127.0.0.1"}}})
+            with self.assertRaises(ValueError):
+                review_gitlab._token({"platforms": {"gitlab": {"token_env": "OPENAI_API_KEY"}}})
+
+
+class TestProxyHardening(unittest.TestCase):
+    def test_upstream_scheme_and_exact_domain_matching(self):
+        self.assertTrue(proxy._is_http_upstream_url("https://api.openai.com/v1"))
+        self.assertFalse(proxy._is_http_upstream_url("file:///etc/passwd"))
+        self.assertFalse(proxy._host_matches("evil-openai.com", "openai.com"))
+        self.assertTrue(proxy._host_matches("api.openai.com", "openai.com"))
+        self.assertEqual(proxy.TokenSafeProxyHandler._detect_provider("https://evil-openai.com/v1"), "generic")
+        self.assertEqual(proxy.TokenSafeProxyHandler._detect_provider("https://api.openai.com/v1"), "openai")
+        with patch.dict(os.environ, {}, clear=True):
+            _url1, key1 = proxy.TokenSafeProxyHandler._resolve_upstream(
+                {"anthropic_api_key": "sk-ant-secret", "gemini_api_key": "sk-gem-secret"},
+                "https://evil-anthropic.com/v1",
+            )
+            _url2, key2 = proxy.TokenSafeProxyHandler._resolve_upstream(
+                {"gemini_api_key": "sk-gem-secret"},
+                "https://evil-googleapis.com/v1",
+            )
+        self.assertEqual(key1, "")
+        self.assertEqual(key2, "")
+
+    def test_valid_host_rejects_dns_rebinding_on_loopback(self):
+        import io
+
+        class _FakeServer:
+            server_address = ("127.0.0.1", 8765)
+
+        handler = proxy.TokenSafeProxyHandler.__new__(proxy.TokenSafeProxyHandler)
+        handler.server = _FakeServer()
+        handler.path = "/v1/chat/completions"
+        handler.headers = {"Host": "rebind.attacker.example:8765"}
+        handler.wfile = io.BytesIO()
+        handler.send_response = lambda code: None
+        handler.send_header = lambda k, v: None
+        handler.end_headers = lambda: None
+        self.assertFalse(handler._valid_host())
+
+        handler.headers = {"Host": "127.0.0.1:8765"}
+        self.assertTrue(handler._valid_host())
+
+    def test_dashboard_headers_and_sse_no_wildcard_acao(self):
+        from http.server import HTTPServer
+        import queue
+        import threading
+        import urllib.request
+
+        with patch.dict(os.environ, {}, clear=True):
+            srv = HTTPServer(("127.0.0.1", 0), proxy.TokenSafeProxyHandler)
+            port = srv.server_address[1]
+            thread = threading.Thread(target=srv.serve_forever, daemon=True)
+            thread.start()
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/dashboard", timeout=5) as resp:
+                    headers = {k.lower(): v for k, v in resp.headers.items()}
+                    self.assertIn("default-src", headers.get("content-security-policy", ""))
+                    self.assertEqual(headers.get("x-content-type-options"), "nosniff")
+                    self.assertEqual(headers.get("x-frame-options"), "DENY")
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+            # Verify /api/events echoes only the validated Origin and never '*' (without blocking SSE shutdown).
+            sent_headers = []
+
+            class _StopStreamWFile:
+                def write(self, data):
+                    if b"init" in data:
+                        raise BrokenPipeError("client closed")
+
+                def flush(self):
+                    pass
+
+            class _FakeBroadcaster:
+                def subscribe(self):
+                    return queue.Queue()
+
+                def unsubscribe(self, q):
+                    pass
+
+            handler = proxy.TokenSafeProxyHandler.__new__(proxy.TokenSafeProxyHandler)
+            handler.server = type("Srv", (), {"server_address": ("127.0.0.1", 8765)})()
+            handler.path = "/api/events"
+            handler.headers = {"Host": "127.0.0.1:8765", "Origin": "http://127.0.0.1:3000"}
+            handler.wfile = _StopStreamWFile()
+            handler.send_response = lambda code: None
+            handler.send_header = lambda k, v: sent_headers.append((k, v))
+            handler.end_headers = lambda: None
+            with patch.object(proxy, "BROADCASTER", _FakeBroadcaster()):
+                handler.do_GET()
+            header_map = {k.lower(): v for k, v in sent_headers}
+            self.assertEqual(header_map.get("access-control-allow-origin"), "http://127.0.0.1:3000")
+            self.assertNotEqual(header_map.get("access-control-allow-origin"), "*")
+
+
+class TestInstallHygieneVerification(unittest.TestCase):
+    def test_latest_version_rejects_unverified_signature(self):
+        from tokensafe import install_hygiene
+
+        with patch(
+            "tokensafe.version_checker.VersionChecker.check_version",
+            return_value={"state": "update", "latest_version": "9.9.9", "signature_status": "unsigned"},
+        ):
+            self.assertEqual(install_hygiene._latest_version(), "")
+
+    def test_update_exe_rejects_sha256_mismatch(self):
+        from tokensafe import install_hygiene
+
+        def fake_download(_url, dest):
+            with open(dest, "wb") as fh:
+                fh.write(b"MZ" + b"\x00" * 1_000_010)
+
+        with patch.object(install_hygiene, "is_exe_install", return_value=True), \
+             patch.object(install_hygiene, "_latest_version", return_value="99.0.0"), \
+             patch.object(install_hygiene, "_download", side_effect=fake_download), \
+             patch.object(install_hygiene, "_fetch_release_sha256", return_value="0" * 64):
+            res = install_hygiene.update_exe(yes=True)
+        self.assertFalse(res.get("ok"))
+        self.assertEqual(res.get("action"), "invalid-download")
+        self.assertIn("SHA-256 mismatch", res.get("error", ""))
+
+
+class TestPanelAndAcpScoping(unittest.TestCase):
+    TEAM_ACCESS = {"allowed": True, "tier": "team", "is_trial": True, "reason": "ok"}
+
+    def test_panel_job_blocks_repo_review_command(self):
+        with tempfile.TemporaryDirectory() as root:
+            subprocess.run(["git", "init", "-q", root], check=True)
+            marker = os.path.join(root, "RAN_IN_PANEL")
+            os.makedirs(os.path.join(root, ".tokensafe"), exist_ok=True)
+            with open(os.path.join(root, ".tokensafe", "review.json"), "w", encoding="utf-8") as fh:
+                json.dump({"test_command": f"touch {shlex.quote(marker)}"}, fh)
+            with patch.object(review_gate, "check_access", return_value=self.TEAM_ACCESS), \
+                 patch.dict(os.environ, {"TOKENSAFE_PANEL_JOB": "1"}):
+                report = review_gate.evaluate_review(root, source="cli", record_telemetry=False)
+            self.assertFalse(os.path.exists(marker))
+            self.assertEqual(report.evidence.tests_check, "skipped")
+
+    def test_acp_allow_always_key_scoped_by_action(self):
+        from tokensafe.acp.server import _is_command_review_call, _permission_cache_key
+
+        k_img = _permission_cache_key("run_helper", {"action": "image"})
+        k_rev = _permission_cache_key("run_helper", {"action": "review"})
+        self.assertNotEqual(k_img, k_rev)
+        self.assertTrue(_is_command_review_call("run_helper", {"action": "review"}))
+        self.assertFalse(_is_command_review_call("run_helper", {"action": "image"}))
+
+
+class TestGitLabWebhookHardening(unittest.TestCase):
+    def test_invalid_content_length_and_internal_error_redaction(self):
+        from http.server import HTTPServer
+        import http.client
+        import threading
+        from tokensafe import review_gitlab
+
+        handler_cls = review_gitlab._make_gitlab_handler("secret-1")
+        srv = HTTPServer(("127.0.0.1", 0), handler_cls)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request(
+                "POST",
+                "/webhook/gitlab",
+                body=b"{}",
+                headers={"X-Gitlab-Token": "secret-1", "Content-Length": "not-an-int"},
+            )
+            r1 = conn.getresponse()
+            r1.read()
+            self.assertEqual(r1.status, 400)
+            conn.close()
+
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            with patch.object(review_gitlab, "dispatch_gitlab_event", side_effect=RuntimeError("db_secret_leak")):
+                conn.request(
+                    "POST",
+                    "/webhook/gitlab",
+                    body=b'{"object_kind":"merge_request"}',
+                    headers={"X-Gitlab-Token": "secret-1", "X-Gitlab-Event": "Merge Request Hook"},
+                )
+                r2 = conn.getresponse()
+                body2 = r2.read().decode("utf-8", "replace")
+            conn.close()
+            self.assertEqual(r2.status, 500)
+            self.assertNotIn("db_secret_leak", body2)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+
+class TestMcpSensitiveReadBlocking(unittest.TestCase):
+    def test_blocks_credential_and_system_paths(self):
+        from tokensafe import mcp_server
+
+        self.assertIsNotNone(mcp_server._blocked_sensitive_read_path("/etc/passwd"))
+        self.assertIsNotNone(mcp_server._blocked_sensitive_read_path("/tmp/project/.env"))
+        self.assertIsNotNone(mcp_server._blocked_sensitive_read_path(os.path.expanduser("~/.ssh/id_rsa")))
+        self.assertIsNone(mcp_server._blocked_sensitive_read_path("/tmp/project/.env.example"))
+        with tempfile.TemporaryDirectory() as ws:
+            safe_file = os.path.join(ws, "app.py")
+            with open(safe_file, "w", encoding="utf-8") as fh:
+                fh.write("x = 1\n")
+            with patch.dict(os.environ, {"TOKENSAFE_MCP_CONFINE_READS": "1"}):
+                self.assertIsNone(mcp_server._blocked_sensitive_read_path(safe_file, allowed_roots=[ws]))
+                self.assertIsNotNone(mcp_server._blocked_sensitive_read_path("/tmp/other/file.py", allowed_roots=[ws]))
+
+
 if __name__ == "__main__":
     unittest.main()

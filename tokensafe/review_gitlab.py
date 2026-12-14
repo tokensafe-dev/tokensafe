@@ -38,18 +38,27 @@ _RELEVANT_EVENTS = ("merge_request", "push", "pipeline")
 
 
 def _base_url(cfg: Optional[Dict[str, Any]] = None) -> str:
+    from tokensafe import review_policy
+
     platforms = (cfg or {}).get("platforms") or {}
     gitlab = platforms.get("gitlab") or {}
     configured = str(gitlab.get("base_url") or "").strip().rstrip("/")
     if configured:
+        ok_url, url_err = review_policy.validate_outbound_url(configured)
+        if not ok_url:
+            raise ValueError(f"Unsafe GitLab base_url: {url_err}")
         return configured
     return str(os.environ.get("GITLAB_URL") or "https://gitlab.com").rstrip("/")
 
 
 def _token(cfg: Optional[Dict[str, Any]] = None) -> str:
+    from tokensafe import review_policy
+
     platforms = (cfg or {}).get("platforms") or {}
     gitlab = platforms.get("gitlab") or {}
     env_name = str(gitlab.get("token_env") or "GITLAB_TOKEN").strip() or "GITLAB_TOKEN"
+    if not review_policy.is_safe_token_env(env_name):
+        raise ValueError(f"Unsafe GitLab token_env: {env_name}")
     return str(os.environ.get(env_name) or "").strip()
 
 
@@ -612,15 +621,46 @@ def _make_gitlab_handler(webhook_secret: str) -> type:
                 self.send_response(404)
                 self.end_headers()
                 return
-            length = int(self.headers.get("Content-Length") or 0)
-            raw = self.rfile.read(length) if length > 0 else b""
             if not verify_webhook_token(webhook_secret, self.headers.get("X-Gitlab-Token", "")):
+                try:
+                    pending = int(self.headers.get("Content-Length") or 0)
+                except (TypeError, ValueError):
+                    pending = 0
+                if 0 < pending <= 65536:
+                    self.rfile.read(pending)
+                err = b'{"error":"invalid token"}'
                 self.send_response(401)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(err)))
+                self.send_header("Connection", "close")
                 self.end_headers()
-                self.wfile.write(b'{"error":"invalid token"}')
+                self.wfile.write(err)
                 return
             try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except (TypeError, ValueError):
+                err = b'{"error":"invalid Content-Length"}'
+                self.send_response(400)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(err)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(err)
+                return
+            if length < 0 or length > 5 * 1024 * 1024:
+                err = b'{"error":"invalid payload length"}'
+                self.send_response(413 if length > 5 * 1024 * 1024 else 400)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(err)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(err)
+                return
+            raw = self.rfile.read(length) if length > 0 else b""
+            try:
                 payload = json.loads(raw.decode("utf-8") or "{}")
+                if not isinstance(payload, dict):
+                    raise ValueError("JSON payload must be an object")
                 event = self.headers.get("X-Gitlab-Event", "")
                 from tokensafe.review_github_app import _remember_deliveries
 
@@ -631,8 +671,11 @@ def _make_gitlab_handler(webhook_secret: str) -> type:
                     result = dispatch_gitlab_event(event, payload)
                     body = json.dumps(result, ensure_ascii=False).encode("utf-8")
                     self.send_response(200)
-            except Exception as exc:  # keep the webhook alive, report the error
-                body = json.dumps({"error": str(exc)}).encode("utf-8")
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+                body = b'{"error":"invalid JSON payload"}'
+                self.send_response(400)
+            except Exception:  # keep the webhook alive without leaking internals
+                body = b'{"error":"internal webhook error"}'
                 self.send_response(500)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))

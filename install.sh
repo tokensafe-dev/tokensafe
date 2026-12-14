@@ -247,8 +247,7 @@ ts_provision_python() {
 
     command -v curl >/dev/null 2>&1 || return 1
     echo "  No CPython 3.10+ found — downloading the pinned CPython ${version} (one time, ~50 MB)..."
-    archive="${TMPDIR:-/tmp}/tokensafe-runtime-${asset}"
-    rm -f "${archive}"
+    archive=$(mktemp "${TMPDIR:-/tmp}/tokensafe-runtime.XXXXXX") || return 1
     if ! curl -fsSL -o "${archive}" "${base}/${release}/${asset}"; then
         echo "  ✖ Download failed: ${base}/${release}/${asset}"
         rm -f "${archive}"

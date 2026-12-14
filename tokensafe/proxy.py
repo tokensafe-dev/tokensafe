@@ -205,6 +205,22 @@ def _origin_allowed(origin: str, custom_origins: str = "") -> bool:
         if a.scheme and a.netloc and origin_norm == f"{a.scheme.lower()}://{a.netloc.lower()}":
             return True
     return False
+
+
+def _host_matches(host: str, domain: str) -> bool:
+    """Exact domain or subdomain match (never substring match)."""
+    clean = (host or "").strip().lower().rstrip(".")
+    target = (domain or "").strip().lower().rstrip(".")
+    return bool(clean and target) and (clean == target or clean.endswith("." + target))
+
+
+def _is_http_upstream_url(url: str) -> bool:
+    """True only for http:// or https:// URLs with a non-empty hostname."""
+    try:
+        parsed = urllib.parse.urlsplit(str(url or "").strip())
+    except ValueError:
+        return False
+    return (parsed.scheme or "").lower() in ("http", "https") and bool(parsed.hostname)
 DEFAULT_UPSTREAM = "https://api.deepseek.com/v1"
 
 class EventBroadcaster:
@@ -2058,6 +2074,38 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
         # Mute noisy default server logs
         pass
 
+    def _valid_host(self) -> bool:
+        """Reject DNS-rebinding Host headers when bound to a loopback address."""
+        raw_host = (self.headers.get("Host") or "").strip().lower()
+        if not raw_host:
+            return True
+        server = getattr(self, "server", None)
+        addr = getattr(server, "server_address", None)
+        if not addr or len(addr) < 2:
+            return True
+        bound_host, port = str(addr[0]), addr[1]
+        if not _is_loopback_host(bound_host):
+            return True
+        allowed_hosts = {"127.0.0.1", "localhost", "[::1]", "::1"}
+        for custom in (os.environ.get("TOKENSAFE_ALLOWED_ORIGINS") or "").split(","):
+            custom = custom.strip()
+            if not custom:
+                continue
+            try:
+                h = (urllib.parse.urlsplit(custom).hostname or "").lower()
+                if h:
+                    allowed_hosts.add(h)
+            except ValueError:
+                continue
+        allowed = set()
+        for h in allowed_hosts:
+            allowed.add(h)
+            allowed.add(f"{h}:{port}")
+        if raw_host not in allowed:
+            self._send_json_error(403, "Forbidden: Untrusted Host header rejected")
+            return False
+        return True
+
     def _validate_origin(self) -> bool:
         """Protects against DNS rebinding and cross-origin attacks from arbitrary browser origins."""
         origin = self.headers.get("Origin", "")
@@ -2149,6 +2197,8 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
+        if not self._valid_host():
+            return
         if not self._validate_origin():
             return
 
@@ -2182,6 +2232,15 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(html_bytes)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header(
+                "Content-Security-Policy",
+                "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
+                "img-src data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+            )
             self.end_headers()
             self.wfile.write(html_bytes)
 
@@ -2201,7 +2260,10 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Cache-Control", "no-cache")
             self.send_header("Connection", "keep-alive")
-            self.send_header("Access-Control-Allow-Origin", "*")
+            req_origin = (self.headers.get("Origin") or "").strip()
+            if req_origin:
+                self.send_header("Access-Control-Allow-Origin", req_origin)
+                self.send_header("Vary", "Origin")
             self.end_headers()
 
             q = BROADCASTER.subscribe()
@@ -2237,6 +2299,8 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
             self.wfile.write(err_bytes)
 
     def do_POST(self):
+        if not self._valid_host():
+            return
         if not self._validate_origin():
             return
 
@@ -2377,6 +2441,9 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
             self._send_json_error(502, unrouted)
             return
         upstream_url, resolved_key = self._resolve_upstream(_load_proxy_config(), custom_url)
+        if not _is_http_upstream_url(upstream_url):
+            self._send_json_error(502, "TokenSafe proxy: invalid upstream URL scheme")
+            return
         if _is_self_url(upstream_url):
             self._send_json_error(502, "TokenSafe proxy: upstream route points at the proxy itself")
             return
@@ -2581,6 +2648,9 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
         conf_keys = _load_proxy_config()
 
         upstream_url, resolved_key = self._resolve_upstream(conf_keys, custom_url)
+        if not _is_http_upstream_url(upstream_url):
+            self._send_json_error(502, "TokenSafe proxy: invalid upstream URL scheme")
+            return
         provider = self._detect_provider(upstream_url)
         client_anthropic = getattr(self, "_client_shape", "") == "anthropic"
         client_responses = getattr(self, "_client_shape", "") == "responses"
@@ -3215,20 +3285,27 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
 
     @staticmethod
     def _detect_provider(upstream_url: str) -> str:
-        url = (upstream_url or "").lower()
-        if "anthropic.com" in url:
+        raw = str(upstream_url or "").strip()
+        try:
+            parsed = urllib.parse.urlsplit(raw)
+            host = (parsed.hostname or "").lower().rstrip(".")
+            path = (parsed.path or "").lower()
+        except ValueError:
+            host = ""
+            path = raw.lower()
+        if _host_matches(host, "anthropic.com"):
             return "anthropic"
         # Anthropic-compatible mirrors (e.g. Z.ai /api/anthropic[/v1/messages]
         # coding-plan endpoint): same wire dialect, client x-api-key is forwarded as-is.
         # Match "/anthropic" as a path SEGMENT, not a substring — a URL like
         # ".../my-anthropic-proxy/v1/chat/completions" is an OpenAI-dialect host.
-        if re.search(r"/anthropic(/|$)", url):
+        if re.search(r"/anthropic(/|$)", path):
             return "anthropic"
-        if "openai.com" in url:
+        if _host_matches(host, "openai.com"):
             return "openai"
-        if "googleapis.com" in url or "generativelanguage" in url:
+        if _host_matches(host, "googleapis.com") or "generativelanguage" in host:
             return "gemini"
-        if "deepseek.com" in url:
+        if _host_matches(host, "deepseek.com"):
             return "deepseek"
         return "generic"
 
@@ -3250,11 +3327,15 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                 return "https://api.anthropic.com/v1/messages", anthropic_key
             return "https://api.deepseek.com/chat/completions", (deepseek_key or generic_upstream_key)
 
-        if "openai.com" in custom_url:
+        try:
+            host = (urllib.parse.urlsplit(str(custom_url).strip()).hostname or "").lower().rstrip(".")
+        except ValueError:
+            host = ""
+        if _host_matches(host, "openai.com"):
             return custom_url, (openai_key or generic_upstream_key or deepseek_key)
-        if "anthropic.com" in custom_url:
+        if _host_matches(host, "anthropic.com"):
             return custom_url, (anthropic_key or generic_upstream_key)
-        if "googleapis.com" in custom_url:
+        if _host_matches(host, "googleapis.com"):
             return custom_url, (gemini_key or generic_upstream_key)
         return custom_url, (deepseek_key or generic_upstream_key or openai_key)
 

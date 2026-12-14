@@ -586,9 +586,9 @@ License keys are `TS2.*` tokens signed with Ed25519. Your client verifies the si
 Unlimited compaction, the shared L3 monorepo cache, org-wide guard policies, the Friday per-seat ROI digest, and centralized seat provisioning and revocation. Billed annually it is $290/seat/year (~$24/seat/mo).
 
 **Can we self-host?**
-The Enterprise & VPC plan covers a private VPC Docker proxy with BYOK provider keys, zero-telemetry / air-gapped mode, and SAML/OIDC SSO, deployed together with the TokenSafe engineering team: [corp@tokensafe.dev](mailto:corp@tokensafe.dev).
+The Enterprise & VPC plan covers a private VPC deployment with BYOK provider keys, zero-telemetry / air-gapped mode, and SAML/OIDC SSO, deployed together with the TokenSafe engineering team: [corp@tokensafe.dev](mailto:corp@tokensafe.dev).
 
-The shipped `docker-compose.yml` publishes the proxy on `127.0.0.1` only, because a reachable proxy without client authentication would relay your provider keys to anyone who can reach the port. To bind it on a network interface, set `TOKENSAFE_PROXY_TOKEN` (callers must send it) — without a token the proxy refuses to start next to configured provider keys.
+For local use, `tokensafe proxy` binds to `127.0.0.1` by default, because a reachable proxy without client authentication would relay your provider keys to anyone who can reach the port. To bind it on a non-loopback network interface, set `TOKENSAFE_HOST` and `TOKENSAFE_PROXY_TOKEN` (callers must send it) — without a token the proxy refuses to bind externally next to configured provider keys.
 
 **What happens if a hook fails?**
 All hook adapters fail open: an internal error never stalls your agent. Failures are logged locally so they can be reported and fixed, not silently swallowed.
