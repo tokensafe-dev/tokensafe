@@ -1,0 +1,14 @@
+rules:
+  adhoc-packages:
+    ignore:
+      - install-e2e.yml
+  cache-poisoning:
+    ignore:
+      - install-e2e.yml
+      - release.yml
+  superfluous-actions:
+    ignore:
+      - release.yml
+  use-trusted-publishing:
+    ignore:
+      - release.yml

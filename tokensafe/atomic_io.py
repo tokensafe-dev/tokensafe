@@ -75,4 +75,5 @@ def write_atomic(path: str, data: Union[bytes, str], *, mode: Optional[int] = No
 
 def write_text_atomic(path: str, text: str, *, mode: Optional[int] = None,
                       fsync: bool = True) -> str:
+    """Write UTF-8 text atomically and durably via ``write_atomic``."""
     return write_atomic(path, text, mode=mode, fsync=fsync)

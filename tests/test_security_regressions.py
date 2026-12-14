@@ -517,5 +517,143 @@ class TestMcpSensitiveReadBlocking(unittest.TestCase):
                 self.assertIsNotNone(mcp_server._blocked_sensitive_read_path("/tmp/other/file.py", allowed_roots=[ws]))
 
 
+class TestKwalitaiQualityRemediations(unittest.TestCase):
+    def test_parallel_image_read_edge_keeps_valid_json_and_downscales(self):
+        import concurrent.futures
+
+        with tempfile.TemporaryDirectory() as tmp:
+            img = os.path.join(tmp, "sample.png")
+            with open(img, "wb") as fh:
+                fh.write(b"\x89PNG\r\n\x1a\n")
+            data_dir = os.path.join(tmp, "data")
+            os.makedirs(data_dir, exist_ok=True)
+            # Pre-seed corrupt JSON to prove recovery as well.
+            with open(os.path.join(data_dir, "image_reads.json"), "w", encoding="utf-8") as fh:
+                fh.write("{corrupt")
+
+            code = (
+                "import os, sys\n"
+                "sys.path.insert(0, os.getcwd())\n"
+                "from hooks.pre_tool_use import _image_read_edge\n"
+                f"print(_image_read_edge({img!r}, 'conv-parallel'))\n"
+            )
+            env = {**os.environ, "TOKENSAFE_DATA_DIR": data_dir}
+
+            def _run_once(_):
+                proc = subprocess.run(
+                    [sys.executable, "-c", code],
+                    cwd=ROOT,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                return int(proc.stdout.strip())
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+                edges = list(pool.map(_run_once, range(8)))
+            self.assertEqual(edges.count(1024), 1)
+            self.assertEqual(edges.count(512), 7)
+            with open(os.path.join(data_dir, "image_reads.json"), "r", encoding="utf-8") as fh:
+                parsed = json.load(fh)
+            self.assertIsInstance(parsed, dict)
+            self.assertEqual(parsed.get(f"conv-parallel::{os.path.realpath(img)}"), 8)
+
+    def test_stale_self_heal_lock_is_claimed_atomically_and_pid_checked(self):
+        from tokensafe.installer import AgentInstaller, SELF_HEAL_LOCK
+
+        with tempfile.TemporaryDirectory() as ts_home:
+            lock_path = os.path.join(ts_home, SELF_HEAL_LOCK)
+            with open(lock_path, "w", encoding="utf-8") as fh:
+                fh.write("999999 0\n")
+            stale_ts = 1_000_000_000
+            os.utime(lock_path, (stale_ts, stale_ts))
+            with patch.dict(os.environ, {"TOKENSAFE_HOME": ts_home}):
+                acquired = AgentInstaller._acquire_self_heal_lock()
+                self.assertEqual(acquired, lock_path)
+                # Another PID's lock must not be deleted by _release_self_heal_lock.
+                with open(lock_path, "w", encoding="utf-8") as fh:
+                    fh.write("888888 1\n")
+                AgentInstaller._release_self_heal_lock(lock_path)
+                self.assertTrue(os.path.exists(lock_path))
+
+    def test_context_index_skips_target_and_tokensafe_out(self):
+        from tokensafe.context_index import ContextIndex
+
+        with tempfile.TemporaryDirectory() as ws:
+            with open(os.path.join(ws, "main.rs"), "w", encoding="utf-8") as fh:
+                fh.write("fn main() {}\n")
+            os.makedirs(os.path.join(ws, "target", "debug"), exist_ok=True)
+            with open(os.path.join(ws, "target", "debug", "gen.rs"), "w", encoding="utf-8") as fh:
+                fh.write("fn generated() {}\n")
+            os.makedirs(os.path.join(ws, "tokensafe-out"), exist_ok=True)
+            with open(os.path.join(ws, "tokensafe-out", "dump.py"), "w", encoding="utf-8") as fh:
+                fh.write("x = 1\n")
+
+            with patch.dict(os.environ, {"TOKENSAFE_DATA_DIR": os.path.join(ws, ".data")}):
+                idx = ContextIndex(ws)
+                idx.index_text_files()
+                con = idx._connect()
+                rows = [r[0] for r in con.execute("SELECT rel_path FROM file_meta").fetchall()]
+                con.close()
+            self.assertIn("main.rs", rows)
+            self.assertFalse(any("target" in r or "tokensafe-out" in r for r in rows))
+
+    def test_quota_display_reads_license_manager_tiers(self):
+        import io
+        from contextlib import redirect_stdout
+        from tokensafe import cli, mcp_server
+        from tokensafe.license_manager import LicenseManager
+
+        custom_tiers = {
+            **LicenseManager.TIERS,
+            "guest": {"max_tokens_monthly": 77_000, "team_analytics": False, "review_gatekeeper": False},
+            "free": {"max_tokens_monthly": 888_000, "team_analytics": False, "review_gatekeeper": False},
+        }
+        buf = io.StringIO()
+        with patch.object(LicenseManager, "TIERS", custom_tiers), \
+             patch.object(LicenseManager, "get_active_license", return_value=("guest", {"tier": "guest"})), \
+             patch.object(
+                 LicenseManager,
+                 "check_quota",
+                 return_value={"tier": "guest", "monthly_saved": 1000, "monthly_limit": 77_000, "is_quota_exceeded": False},
+             ):
+            with redirect_stdout(buf):
+                cli.main(["license"])
+            msg = mcp_server._tier_quota_limit_msg({"tier": "guest", "monthly_limit": 77_000})
+        self.assertIn("77,000", buf.getvalue())
+        self.assertIn("888k", buf.getvalue())
+        self.assertIn("77,000", msg)
+        self.assertIn("888,000", msg)
+
+    def test_github_webhook_drain_waits_for_queued_tasks_before_exit(self):
+        import threading
+        from tokensafe import review_github_app
+
+        seen = []
+
+        def fake_dispatch(event, payload):
+            seen.append((event, payload))
+
+        class _ImmediateShutdownServer:
+            def __init__(self, addr, handler):
+                self.server_address = ("127.0.0.1", 8080)
+
+            def serve_forever(self):
+                review_github_app._WEBHOOK_QUEUE.put({"event": "push", "payload": {"ref": "refs/heads/main"}})
+
+            def shutdown(self):
+                pass
+
+            def server_close(self):
+                pass
+
+        with patch.object(review_github_app, "ThreadingHTTPServer", _ImmediateShutdownServer), \
+             patch.object(review_github_app, "dispatch_webhook_event", side_effect=fake_dispatch), \
+             patch.dict(os.environ, {"TOKENSAFE_WEBHOOK_DRAIN_SECONDS": "3.0"}):
+            review_github_app.serve_github_app("127.0.0.1", 0)
+        self.assertEqual(seen, [("push", {"ref": "refs/heads/main"})])
+
+
 if __name__ == "__main__":
     unittest.main()

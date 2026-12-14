@@ -126,23 +126,25 @@ class Dashboard:
 
         # Top summary cards
         tier, payload = LicenseManager.get_active_license()
+        quota = LicenseManager.check_quota(self.tracker)
         tier_upper = tier.upper()
         if tier == "guest":
-            monthly_saved = self.tracker.get_monthly_saved_tokens()
-            limit = 50_000
-            q_pct = min(100.0, (monthly_saved / limit * 100.0))
+            monthly_saved = int(quota.get("monthly_saved") or self.tracker.get_monthly_saved_tokens())
+            limit = int(quota.get("monthly_limit") or LicenseManager.tier_monthly_limit("guest"))
+            free_limit = LicenseManager.tier_monthly_limit("free")
+            q_pct = min(100.0, (monthly_saved / limit * 100.0)) if limit > 0 else 0.0
             if monthly_saved >= limit:
-                out.append(f"  {BOLD}Subscription Tier:{RESET}   {YELLOW}GUEST (Offline){RESET} • {RED}{BOLD}50k Monthly Limit Reached ({monthly_saved:,}/{limit:,}){RESET}")
-                out.append(f"  {BOLD}Quota Usage:{RESET}         {RED}{render_bar(q_pct)}{RESET} (Optimizers paused · Unlock 500k: run 'tokensafe login')")
+                out.append(f"  {BOLD}Subscription Tier:{RESET}   {YELLOW}GUEST (Offline){RESET} • {RED}{BOLD}{limit // 1000}k Monthly Limit Reached ({monthly_saved:,}/{limit:,}){RESET}")
+                out.append(f"  {BOLD}Quota Usage:{RESET}         {RED}{render_bar(q_pct)}{RESET} (Optimizers paused · Unlock {free_limit // 1000}k: run 'tokensafe login')")
             else:
                 out.append(f"  {BOLD}Subscription Tier:{RESET}   {YELLOW}GUEST (Offline){RESET} • {monthly_saved:,} / {limit:,} tokens this month")
-                out.append(f"  {BOLD}Quota Usage:{RESET}         {YELLOW}{render_bar(q_pct)}{RESET} (Unlock 500k: run 'tokensafe login')")
+                out.append(f"  {BOLD}Quota Usage:{RESET}         {YELLOW}{render_bar(q_pct)}{RESET} (Unlock {free_limit // 1000}k: run 'tokensafe login')")
         elif tier == "free":
-            monthly_saved = self.tracker.get_monthly_saved_tokens()
-            limit = 500_000
-            q_pct = min(100.0, (monthly_saved / limit * 100.0))
+            monthly_saved = int(quota.get("monthly_saved") or self.tracker.get_monthly_saved_tokens())
+            limit = int(quota.get("monthly_limit") or LicenseManager.tier_monthly_limit("free"))
+            q_pct = min(100.0, (monthly_saved / limit * 100.0)) if limit > 0 else 0.0
             if monthly_saved >= limit:
-                out.append(f"  {BOLD}Subscription Tier:{RESET}   {YELLOW}COMMUNITY (Free){RESET} • {RED}{BOLD}500k Monthly Measured Quota Reached ({monthly_saved:,}/{limit:,}){RESET}")
+                out.append(f"  {BOLD}Subscription Tier:{RESET}   {YELLOW}COMMUNITY (Free){RESET} • {RED}{BOLD}{limit // 1000}k Monthly Measured Quota Reached ({monthly_saved:,}/{limit:,}){RESET}")
                 out.append(f"  {BOLD}Quota Usage:{RESET}         {RED}{render_bar(q_pct)}{RESET} (Pro optimizations paused · Upgrade: tokensafe activate <key> | https://tokensafe.dev/signup)")
             else:
                 out.append(f"  {BOLD}Subscription Tier:{RESET}   {YELLOW}COMMUNITY (Free){RESET} • {monthly_saved:,} / {limit:,} measured tokens this month")
@@ -307,7 +309,7 @@ class Dashboard:
         if quota.get("tier") in ("free", "guest"):
             plan_name = "Guest" if quota.get("tier") == "guest" else "Community"
             m_saved = int(quota.get("monthly_saved", 0))
-            m_limit = int(quota.get("monthly_limit") or (50_000 if quota.get("tier") == "guest" else 500_000))
+            m_limit = int(quota.get("monthly_limit") or LicenseManager.tier_monthly_limit(str(quota.get("tier") or "free")))
             status_tag = "QUOTA REACHED — Optimizers paused" if quota.get("is_quota_exceeded") else "Active"
             md.append(f"> **Plan:** {plan_name} (`{m_saved:,} / {m_limit:,}` measured tokens/mo · **{status_tag}**)\n")
         md.append(
@@ -497,9 +499,10 @@ class Dashboard:
 
         tier, payload = LicenseManager.get_active_license()
         if tier in ("guest", "free"):
-            monthly_saved = self.tracker.get_monthly_saved_tokens()
-            limit = 50_000 if tier == "guest" else 500_000
-            q_pct = min(100.0, round(monthly_saved / limit * 100.0, 1))
+            quota = LicenseManager.check_quota(self.tracker)
+            monthly_saved = int(quota.get("monthly_saved") or self.tracker.get_monthly_saved_tokens())
+            limit = int(quota.get("monthly_limit") or LicenseManager.tier_monthly_limit(tier))
+            q_pct = min(100.0, round(monthly_saved / limit * 100.0, 1)) if limit > 0 else 0.0
             edition = "Guest mode" if tier == "guest" else "Community"
             cta_text = "Upgrade" if tier == "guest" else "Upgrade to Solo"
             banner_html = f"""

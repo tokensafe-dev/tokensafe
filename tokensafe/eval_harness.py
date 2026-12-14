@@ -182,7 +182,7 @@ def shipped_rule_text() -> str:
     if "shipped" in _RULE_CACHE:
         return _RULE_CACHE["shipped"]
     try:
-        from tokensafe.installer import UNIFIED_TOKENSAFE_RULE
+        from tokensafe.agent_rules import UNIFIED_TOKENSAFE_RULE
         text = str(UNIFIED_TOKENSAFE_RULE or "")
     except Exception:
         text = ""

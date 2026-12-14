@@ -22,28 +22,18 @@ from tokensafe.context_index import (
 )
 from tokensafe.paths import resolve_data_dir
 
+from tokensafe.repo_layout import (
+    CODE_EXTS as _BASE_CODE_EXTS,
+    DEFAULT_IGNORED_DIRS,
+    IGNORED_EXTS as _BASE_IGNORED_EXTS,
+)
+
 # Ignored directories and extensions reused for clean index
-IGNORED_DIRS = {
-    ".git", ".hg", ".svn", "node_modules", ".venv", "venv", "__pycache__", "dist", "build",
-    ".next", ".turbo", ".idea", ".vscode", "coverage", ".pytest_cache",
-    ".mypy_cache", ".gemini", ".system_generated", "data", "tokensafe.egg-info",
-    "Library", "Applications", "Downloads", ".cache", ".npm", ".bun", ".rustup", ".cargo"
-}
+IGNORED_DIRS = set(DEFAULT_IGNORED_DIRS)
 
-IGNORED_EXTS = {
-    ".pyc", ".pyo", ".pyd", ".so", ".dll", ".dylib", ".exe", ".bin",
-    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".svg",
-    ".woff", ".woff2", ".ttf", ".eot", ".mp4", ".mp3", ".wav",
-    ".zip", ".tar", ".gz", ".tgz", ".whl", ".jar", ".db", ".sqlite",
-    ".sqlite3", ".wasm"
-}
+IGNORED_EXTS = set(_BASE_IGNORED_EXTS)
 
-CODE_EXTS = {
-    ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs",
-    ".py", ".pyw", ".go", ".rs", ".java", ".cpp", ".cc", ".c", ".h", ".hpp",
-    ".php", ".rb", ".vue", ".svelte", ".swift", ".kt", ".kts", ".cs", ".gd",
-    ".json", ".toml", ".yaml", ".yml", ".md", ".sql", ".sh", ".bash"
-}
+CODE_EXTS = set(_BASE_CODE_EXTS)
 
 
 from tokensafe.paths import resolve_data_dir, ensure_tokensafe_gitignore

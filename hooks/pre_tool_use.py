@@ -40,6 +40,15 @@ def _resolve_hook_path(raw_path: str, hook_cwd: str) -> str:
     return os.path.abspath(os.path.join(hook_cwd, raw_path))
 
 
+def _read_image_reads_state(state_path: str) -> dict:
+    try:
+        with open(state_path, "r", encoding="utf-8") as handle:
+            loaded = json.load(handle)
+            return loaded if isinstance(loaded, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
 def _image_read_edge(path: str, session_id: str = "") -> int:
     """First read keeps the original (<=1024px); re-reads use 512px.
 
@@ -47,25 +56,29 @@ def _image_read_edge(path: str, session_id: str = "") -> int:
     the data dir and scoped to the conversation.
     """
     try:
+        from contextlib import ExitStack
+        from tokensafe.atomic_io import write_text_atomic
         from tokensafe.paths import resolve_data_dir
+
         state_path = os.path.join(resolve_data_dir(), "image_reads.json")
         os.makedirs(os.path.dirname(state_path), exist_ok=True)
-        state = {}
-        if os.path.exists(state_path):
-            with open(state_path, "r", encoding="utf-8") as handle:
-                loaded = json.load(handle)
-                if isinstance(loaded, dict):
-                    state = loaded
-        key = f"{session_id}::{os.path.realpath(path)}"
-        count = int(state.get(key) or 0)
-        state[key] = count + 1
-        if len(state) > 500:
-            state = dict(list(state.items())[-500:])
-        tmp = state_path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as handle:
-            json.dump(state, handle)
-        os.replace(tmp, state_path)
-        return 1024 if count == 0 else 512
+        lock_path = state_path + ".lock"
+        with ExitStack() as stack:
+            try:
+                import fcntl  # type: ignore
+
+                lock_fh = stack.enter_context(open(lock_path, "a+", encoding="utf-8"))
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+            except ImportError:
+                pass
+            state = _read_image_reads_state(state_path)
+            key = f"{session_id}::{os.path.realpath(path)}"
+            count = int(state.get(key) or 0)
+            state[key] = count + 1
+            if len(state) > 500:
+                state = dict(list(state.items())[-500:])
+            write_text_atomic(state_path, json.dumps(state), fsync=False)
+            return 1024 if count == 0 else 512
     except Exception:
         return 1024
 

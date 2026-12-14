@@ -1460,8 +1460,8 @@ class EnvironmentAuditor:
         except Exception:
             pass
         try:
-            from tokensafe.installer import AgentInstaller
-            state = AgentInstaller._read_wiring_state()
+            from tokensafe.wiring_state import read_wiring_state
+            state = read_wiring_state()
             for key, message in (state.get("failures") or {}).items():
                 issues.append({"type": "BROKEN_WIRING", "path": str(key), "description": str(message)})
         except Exception:

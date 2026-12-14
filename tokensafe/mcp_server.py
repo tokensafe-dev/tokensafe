@@ -13,7 +13,6 @@ import re
 import hashlib
 import contextvars
 import threading
-import traceback
 import fnmatch
 import atexit
 from collections import OrderedDict
@@ -3944,9 +3943,10 @@ def _quota_banner_if_due(quota: dict, tracker, session_id: str) -> str:
 def _tier_quota_limit_msg(quota: dict) -> str:
     """Returns a concise description of the active tier's quota limit and activation CTA."""
     tier = str(quota.get("tier") or "guest").lower()
-    limit = int(quota.get("monthly_limit") or (50000 if tier == "guest" else 500000))
-    tier_name = "Guest 50k" if tier == "guest" else "Community 500k"
-    cta = "Run 'tokensafe login' in your terminal for 500,000 free tokens/month." if tier == "guest" else "Upgrade to Solo: https://tokensafe.dev/pricing"
+    limit = int(quota.get("monthly_limit") or LicenseManager.tier_monthly_limit(tier))
+    free_limit = LicenseManager.tier_monthly_limit("free")
+    tier_name = f"Guest {limit // 1000}k" if tier == "guest" else f"Community {limit // 1000}k"
+    cta = f"Run 'tokensafe login' in your terminal for {free_limit:,} free tokens/month." if tier == "guest" else "Upgrade to Solo: https://tokensafe.dev/pricing"
     return f"{tier_name} monthly limit ({limit:,} tokens) reached; optimizations paused ({cta})."
 
 
@@ -6567,9 +6567,10 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
         if is_quota_exceeded:
             banner = _quota_banner_if_due(quota, tracker, _mcp_session_id())
             current_tier = str(quota.get("tier") or "guest").lower()
-            limit_val = int(quota.get("monthly_limit") or (50000 if current_tier == "guest" else 500000))
+            limit_val = int(quota.get("monthly_limit") or LicenseManager.tier_monthly_limit(current_tier))
+            free_limit = LicenseManager.tier_monthly_limit("free")
             if current_tier == "guest":
-                cta_note = "Run 'tokensafe login' in your terminal to unlock 500,000 free tokens/month!"
+                cta_note = f"Run 'tokensafe login' in your terminal to unlock {free_limit:,} free tokens/month!"
             else:
                 cta_note = "Upgrade to Solo for unlimited optimization: https://tokensafe.dev/pricing"
             degraded_header = (
@@ -7953,9 +7954,10 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
             if is_quota_exceeded:
                 banner = _quota_banner_if_due(quota, tracker, _mcp_session_id())
                 current_tier = str(quota.get("tier") or "guest").lower()
-                limit_val = int(quota.get("monthly_limit") or (50000 if current_tier == "guest" else 500000))
+                limit_val = int(quota.get("monthly_limit") or LicenseManager.tier_monthly_limit(current_tier))
+                free_limit = LicenseManager.tier_monthly_limit("free")
                 cta_note = (
-                    "Run 'tokensafe login' in your terminal to unlock 500,000 free tokens/month!"
+                    f"Run 'tokensafe login' in your terminal to unlock {free_limit:,} free tokens/month!"
                     if current_tier == "guest"
                     else "Upgrade to Solo for unlimited optimization: https://tokensafe.dev/pricing"
                 )

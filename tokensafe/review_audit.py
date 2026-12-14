@@ -50,11 +50,10 @@ def _read_lines(path: str) -> List[Dict[str, Any]]:
 
 
 def _rewrite(path: str, records: List[Dict[str, Any]]) -> None:
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        for record in records:
-            fh.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
-    os.replace(tmp, path)
+    from tokensafe.atomic_io import write_text_atomic
+
+    payload = "".join(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n" for record in records)
+    write_text_atomic(path, payload)
 
 
 def enqueue_cloud(store: Any, record: Dict[str, Any], cfg: Dict[str, Any]) -> bool:

@@ -34,6 +34,7 @@ from tokensafe.call_context import check_cancelled
 from tokensafe.paths import resolve_data_dir
 from tokensafe.context_index import ContextIndex, index_db_path, legacy_graph_db_path
 from tokensafe.globmatch import GlobPatternError, compile_patterns, matches_any, split_negations
+from tokensafe.repo_layout import CACHE_SCHEMA_VERSION, DEFAULT_IGNORED_DIRS
 
 
 def _is_unbounded_root(path: str) -> bool:
@@ -52,13 +53,7 @@ def _is_unbounded_root(path: str) -> bool:
 
 _PROJECT_MARKERS = (".git", "package.json", "pyproject.toml", "go.mod", "Cargo.toml", "requirements.txt")
 
-IGNORED_DIRS = {
-    ".git", ".hg", ".svn", "node_modules", "dist", "build", "venv", ".venv",
-    "__pycache__", ".idea", ".vscode", "data", "coverage", ".pytest_cache",
-    "Library", "Applications", "Pictures", "Movies", "Music", "Downloads",
-    ".cache", ".npm", ".bun", ".rustup", ".cargo", ".local", ".system_generated",
-    "target", "tokensafe-out",
-}
+IGNORED_DIRS = set(DEFAULT_IGNORED_DIRS)
 
 SUPPORTED_EXTS = {
     ".py", ".ts", ".js", ".tsx", ".jsx", ".mjs", ".cjs", ".mts", ".cts",
@@ -80,7 +75,7 @@ _SKIP_CALLS = {
 # and literal `import.meta.glob` patterns; v7 caches have neither edge nor glob set.
 # v9: Python `from X import name` submodule candidates in file_imports and
 # decorator-inclusive symbol ranges; v8 rows of unchanged files lack both.
-_CACHE_SCHEMA_VERSION = 9
+_CACHE_SCHEMA_VERSION = CACHE_SCHEMA_VERSION
 
 _STATIC_ASSET_EXTS = {
     ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".webp",

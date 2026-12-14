@@ -44,11 +44,13 @@ def register_roots(paths: Iterable[Any]) -> List[str]:
 
 
 def register_root(path: Any) -> Optional[str]:
+    """Register a single workspace root if valid and not already present."""
     added = register_roots([path])
     return added[0] if added else None
 
 
 def known_roots() -> List[str]:
+    """Return a snapshot of all registered workspace roots."""
     with _LOCK:
         return list(_ROOTS)
 
@@ -125,6 +127,7 @@ def set_client_roots(values: Iterable[Any]) -> List[str]:
 
 
 def client_roots() -> List[str]:
+    """Return the roots explicitly declared by the connected MCP client."""
     with _LOCK:
         return list(_CLIENT_ROOTS)
 

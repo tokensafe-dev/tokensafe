@@ -10,27 +10,16 @@ import fnmatch
 import time
 from typing import Dict, List, Optional, Any, Tuple
 from tokensafe.call_context import check_cancelled
+from tokensafe.repo_layout import DEFAULT_IGNORED_DIRS, IGNORED_EXTS as _BASE_IGNORED_EXTS
 
-IGNORED_DIRS = {
-    ".git", ".hg", ".svn", "node_modules", ".venv", "venv", "__pycache__", "dist", "build",
-    ".next", ".turbo", ".idea", ".vscode", "coverage", ".pytest_cache",
-    ".mypy_cache", ".gemini", ".system_generated", "data", "tokensafe.egg-info",
-    "Library", "Applications", "Pictures", "Movies", "Music", "Downloads",
-    ".cache", ".npm", ".bun", ".rustup", ".cargo", ".local", ".output", ".vite"
-}
+IGNORED_DIRS = set(DEFAULT_IGNORED_DIRS)
 
 # Dot-directories that hold real project configuration. They are searched by
 # text/regex and, since 5.10.12, by glob/fuzzy/batch too: `.github/workflows/
 # deploy.yml` was invisible to `*deploy*` while repo_map found it.
 ALLOWED_DOT_DIRS = frozenset({".github", ".gitlab", ".claude", ".agents"})
 
-IGNORED_EXTENSIONS = {
-    ".pyc", ".pyo", ".pyd", ".so", ".dll", ".dylib", ".exe", ".bin",
-    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".svg",
-    ".woff", ".woff2", ".ttf", ".eot", ".mp4", ".mp3", ".wav",
-    ".zip", ".tar", ".gz", ".tgz", ".whl", ".jar", ".db", ".sqlite",
-    ".sqlite3", ".wasm"
-}
+IGNORED_EXTENSIONS = set(_BASE_IGNORED_EXTS)
 
 # Obvious regex syntax in a query sent as a literal: an unescaped '|', a
 # backslash class or escaped metachar (\b \d \w \s \( \. ...), or '.*' / '.+'.

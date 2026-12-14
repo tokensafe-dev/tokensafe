@@ -126,7 +126,7 @@ class WindowsInstallerAssetsTest(unittest.TestCase):
         )
         # The service and its action were renamed (Trusted Signing -> Artifact
         # Signing); the workflow must track the current name, not the legacy one.
-        self.assertIn("Azure/artifact-signing-action@v2", source)
+        self.assertRegex(source, r"Azure/artifact-signing-action@[0-9a-f]{40}\b.*v2")
         self.assertIn("signing-account-name", source)
         # Signing must be conditional: the repository has to build without the
         # Azure secrets, otherwise nobody can fork or reproduce a build.

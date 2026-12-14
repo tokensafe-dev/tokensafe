@@ -314,9 +314,11 @@ class MistakesLedger:
         `<dir>/.tokensafe/mistakes.jsonl`, so pruning one of them is the same
         cleanup repeated by hand.
         """
+        from tokensafe.repo_layout import DEFAULT_IGNORED_DIRS
+
         start = os.path.abspath(root or os.getcwd())
         base_depth = start.rstrip(os.sep).count(os.sep)
-        skip = {"node_modules", ".git", "venv", "__pycache__", "dist", "build", ".venv"}
+        skip = DEFAULT_IGNORED_DIRS
         found: List[str] = []
         for dirpath, dirnames, filenames in os.walk(start):
             depth = dirpath.rstrip(os.sep).count(os.sep) - base_depth

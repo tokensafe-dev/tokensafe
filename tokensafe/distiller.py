@@ -77,14 +77,12 @@ class UniversalDistiller:
     def write_config_value(cls, key: str, value: Any) -> bool:
         """Atomic read-modify-write of a single data/config.json key."""
         try:
+            from tokensafe.atomic_io import write_text_atomic
+
             config_path = os.path.join(resolve_data_dir(), "config.json")
             data = cls._read_config()
             data[key] = value
-            os.makedirs(os.path.dirname(config_path) or ".", exist_ok=True)
-            tmp = config_path + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(data, f, indent=1)
-            os.replace(tmp, config_path)
+            write_text_atomic(config_path, json.dumps(data, indent=1), fsync=False)
             return True
         except Exception:
             return False

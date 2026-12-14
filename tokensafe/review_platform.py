@@ -30,25 +30,32 @@ class ReviewPlatform(ABC):
 
     def request_reviewers(self, logins: List[str]) -> Dict[str, Any]:
         """Ask the routed logins for review; no-op by default."""
+        _ = logins
         return {"skipped": True}
 
     def enable_merge(self, verdict: Dict[str, Any]) -> Dict[str, Any]:
         """Arm auto-merge for a clean tier_0 verdict; no-op by default."""
+        _ = verdict
         return {"skipped": True}
 
     def fetch_outcomes(self, since: int = 0) -> List[Dict[str, Any]]:
         """Merged/closed PRs for the outcome ledger; empty by default."""
+        _ = since
         return []
 
 
 class NullPlatform(ReviewPlatform):
+    """Fallback ReviewPlatform implementation when no forge is configured."""
+
     name = "none"
 
     def publish(self, verdict: Dict[str, Any]) -> Dict[str, Any]:
+        _ = verdict
         return {"skipped": True, "reason": "no platform configured"}
 
 
 def platform_name(cfg: Optional[Dict[str, Any]]) -> str:
+    """Return the active platform identifier ('gitlab', 'github', or 'none')."""
     platforms = (cfg or {}).get("platforms") or {}
     gitlab = platforms.get("gitlab") or {}
     github = platforms.get("github") or {}

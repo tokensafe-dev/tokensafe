@@ -587,14 +587,15 @@ def main(argv: Optional[List[str]] = None):
         quota = LicenseManager.check_quota(tracker)
         if tier == "guest":
             q_saved = int(quota.get("monthly_saved", 0))
-            q_limit = int(quota.get("monthly_limit") or 50_000)
+            q_limit = int(quota.get("monthly_limit") or LicenseManager.tier_monthly_limit("guest"))
+            free_limit = LicenseManager.tier_monthly_limit("free")
             q_pct = min(100, int(q_saved / q_limit * 100)) if q_limit else 0
             q_state = "\033[31mQUOTA REACHED (Optimizers paused)\033[0m" if quota.get("is_quota_exceeded") else f"{q_pct}% of monthly guest limit"
             print(f"  Tier:      \033[33mGUEST (Offline)\033[0m — {q_saved:,} / {q_limit:,} tokens ({q_state})")
-            print("  Unlock 500k: Run \033[36mtokensafe login\033[0m for free Community account & Web Dashboard")
+            print(f"  Unlock {free_limit // 1000}k: Run \033[36mtokensafe login\033[0m for free Community account & Web Dashboard")
         elif tier == "free":
             q_saved = int(quota.get("monthly_saved", 0))
-            q_limit = int(quota.get("monthly_limit") or 500_000)
+            q_limit = int(quota.get("monthly_limit") or LicenseManager.tier_monthly_limit("free"))
             q_pct = min(100, int(q_saved / q_limit * 100)) if q_limit else 0
             q_state = "\033[31mQUOTA REACHED — Pro optimizations paused\033[0m" if quota.get("is_quota_exceeded") else f"{q_pct}% of monthly measured quota"
             print(f"  Tier:      \033[33mCOMMUNITY (Free Account)\033[0m — {q_saved:,} / {q_limit:,} tokens ({q_state})")
@@ -1363,8 +1364,10 @@ def main(argv: Optional[List[str]] = None):
                 # and crash `tokensafe status` with UnboundLocalError.
                 quota = LicenseManager.check_quota(MetricsTracker())
                 saved = int(quota.get("monthly_saved", 0))
-                pct = min(100.0, (saved / 50_000) * 100) if 50_000 > 0 else 0.0
-                print(f"  \033[2mQuota:\033[0m           \033[33mGuest Mode\033[0m ({saved:,} / 50,000 tokens used, {pct:.1f}%) • Run '\033[36mtokensafe login\033[0m' for 500k/mo.")
+                limit = int(quota.get("monthly_limit") or LicenseManager.tier_monthly_limit("guest"))
+                free_limit = LicenseManager.tier_monthly_limit("free")
+                pct = min(100.0, (saved / limit) * 100) if limit > 0 else 0.0
+                print(f"  \033[2mQuota:\033[0m           \033[33mGuest Mode\033[0m ({saved:,} / {limit:,} tokens used, {pct:.1f}%) • Run '\033[36mtokensafe login\033[0m' for {free_limit // 1000}k/mo.")
         except Exception:
             pass
         banner = VersionChecker.get_banner()
@@ -3524,16 +3527,17 @@ def main(argv: Optional[List[str]] = None):
         if tier == "guest":
             quota = LicenseManager.check_quota()
             q_saved = int(quota.get("monthly_saved", 0))
-            q_limit = int(quota.get("monthly_limit") or 50_000)
+            q_limit = int(quota.get("monthly_limit") or LicenseManager.tier_monthly_limit("guest"))
+            free_limit = LicenseManager.tier_monthly_limit("free")
             q_state = "\033[31mQUOTA REACHED (Optimizers paused)\033[0m" if quota.get("is_quota_exceeded") else "\033[32mActive\033[0m"
             print(f"  Status:     Guest Mode ({q_saved:,} / {q_limit:,} tokens this month · {q_state})")
             print("  Mode:       Local Offline (No account connected)")
-            print("  Unlock 500k: \033[36mtokensafe login\033[0m (Free Community license + Web Dashboard)")
+            print(f"  Unlock {free_limit // 1000}k: \033[36mtokensafe login\033[0m (Free Community license + Web Dashboard)")
             print("  Solo Pro:   https://tokensafe.dev/signup (Unlimited tokens)\n")
         elif tier == "free":
             quota = LicenseManager.check_quota()
             q_saved = int(quota.get("monthly_saved", 0))
-            q_limit = int(quota.get("monthly_limit") or 500_000)
+            q_limit = int(quota.get("monthly_limit") or LicenseManager.tier_monthly_limit("free"))
             q_state = "\033[31mQUOTA REACHED (Pro optimizations paused)\033[0m" if quota.get("is_quota_exceeded") else "\033[32mActive\033[0m"
             print(f"  Email:      {payload.get('email', 'community@tokensafe.dev')}")
             print(f"  Status:     Community Account ({q_saved:,} / {q_limit:,} measured tokens this month · {q_state})")

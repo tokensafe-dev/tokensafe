@@ -1,0 +1,34 @@
+rules:
+  - id: py.request-body-unbounded
+    languages: [python]
+    severity: ERROR
+    message: Request handler reads Content-Length without checking an upper bound.
+    pattern-either:
+      - pattern: self.rfile.read(int(self.headers.get("Content-Length", ...)))
+      - pattern: self.rfile.read(int(self.headers.get("Content-Length") or ...))
+
+  - id: py.stat-then-act
+    languages: [python]
+    severity: ERROR
+    message: Time-of-check/time-of-use stat-then-unlink race on lock file; claim atomically with os.replace first.
+    pattern: |
+      if ... - os.path.getmtime($LOCK) > ...:
+          ...
+          os.unlink($LOCK)
+
+  - id: py.listen-without-shutdown
+    languages: [python]
+    severity: WARNING
+    message: Server calls serve_forever() in a production entrypoint without installing a SIGTERM shutdown handler.
+    pattern: |
+      def $FUNC(...):
+          ...
+          $SRV.serve_forever()
+    pattern-not-inside: |
+      def $FUNC(...):
+          ...
+          signal.signal(signal.SIGTERM, ...)
+          ...
+    paths:
+      include:
+        - "tokensafe/review_*.py"

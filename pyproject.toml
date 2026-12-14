@@ -82,3 +82,44 @@ exclude = ["tokensafe.cloud_backend*", "tokensafe.cloud*", "tokensafe.mailer*", 
 
 [tool.setuptools.package-data]
 "tokensafe.panel" = ["assets/*.html", "assets/*.css", "assets/*.js", "assets/*.png", "assets/fonts/*"]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 10
+
+[tool.importlinter]
+root_package = "tokensafe"
+
+[[tool.importlinter.contracts]]
+name = "Metrics does not import the installer"
+type = "forbidden"
+source_modules = [
+    "tokensafe.metrics",
+]
+forbidden_modules = [
+    "tokensafe.installer",
+]
+
+[[tool.importlinter.contracts]]
+name = "Leaf wiring/rule/io modules stay independent of upper layers"
+type = "forbidden"
+source_modules = [
+    "tokensafe.wiring_state",
+    "tokensafe.agent_rules",
+    "tokensafe.atomic_io",
+    "tokensafe.repo_layout",
+]
+forbidden_modules = [
+    "tokensafe.installer",
+    "tokensafe.metrics",
+    "tokensafe.mcp_server",
+    "tokensafe.cli",
+]
+
+[[tool.importlinter.contracts]]
+name = "Index storage sits below FTS and Graph engines"
+type = "layers"
+layers = [
+    "tokensafe.fts_index | tokensafe.graph_engine",
+    "tokensafe.context_index",
+    "tokensafe.repo_layout",
+]

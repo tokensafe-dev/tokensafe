@@ -41,10 +41,9 @@ BANNED_NAMES = frozenset({
     "open", "exec", "eval", "compile", "__import__", "globals", "locals", "vars",
     "getattr", "setattr", "delattr", "input", "breakpoint", "exit", "quit", "help",
 })
-IGNORED_DIRS = frozenset({
-    ".git", ".hg", ".svn", "node_modules", ".venv", "venv", "__pycache__",
-    "dist", "build", ".next", ".tokensafe", ".mypy_cache", ".pytest_cache",
-})
+from tokensafe.repo_layout import DEFAULT_IGNORED_DIRS
+
+IGNORED_DIRS = DEFAULT_IGNORED_DIRS | frozenset({".tokensafe"})
 
 _HARNESS = r'''
 import builtins, json, sys

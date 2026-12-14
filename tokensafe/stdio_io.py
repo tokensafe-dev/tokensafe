@@ -19,6 +19,7 @@ from typing import Any, Dict
 
 
 def ensure_utf8_stdio() -> None:
+    """Reconfigure standard streams to UTF-8 with replacement error handling."""
     for name in ("stdin", "stdout", "stderr"):
         stream = getattr(sys, name, None)
         if stream is None:
@@ -30,6 +31,7 @@ def ensure_utf8_stdio() -> None:
 
 
 def read_stdin_text() -> str:
+    """Read raw stdin bytes decoded strictly as UTF-8."""
     try:
         buffer = getattr(sys.stdin, "buffer", None)
         if buffer is not None:
@@ -40,6 +42,7 @@ def read_stdin_text() -> str:
 
 
 def read_payload() -> Dict[str, Any]:
+    """Parse a JSON object payload from UTF-8 stdin, returning {} on error."""
     raw = read_stdin_text()
     if not raw.strip():
         return {}

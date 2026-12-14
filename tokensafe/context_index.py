@@ -721,7 +721,7 @@ class ContextIndex:
         Preserves the FTS semantics: the per-run cap bounds indexing work, not
         the walk, so files beyond the cap are never mistaken for deleted ones.
         """
-        from tokensafe.fts_index import CODE_EXTS, IGNORED_DIRS, IGNORED_EXTS
+        from tokensafe.repo_layout import CODE_EXTS, DEFAULT_IGNORED_DIRS as IGNORED_DIRS, IGNORED_EXTS
 
         t0 = time.time()
         scanned_files = 0
@@ -1087,12 +1087,9 @@ class ContextIndex:
 
 
 def _graph_schema_version() -> str:
-    try:
-        from tokensafe.graph_engine import _CACHE_SCHEMA_VERSION
+    from tokensafe.repo_layout import CACHE_SCHEMA_VERSION
 
-        return str(_CACHE_SCHEMA_VERSION)
-    except Exception:
-        return "0"
+    return str(CACHE_SCHEMA_VERSION)
 
 
 def _prune_legacy_dirs(data_dir: str, keep_path: Optional[str], max_age_days: float = 30.0) -> None:

@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [ main ]
 
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -16,10 +19,12 @@ jobs:
         python-version: ["3.10", "3.11", "3.12", "3.13"]
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: ${{ matrix.python-version }}
 
@@ -55,9 +60,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - name: Set up Python 3.12
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
       - name: Install Dependencies
@@ -89,9 +96,11 @@ jobs:
       PYTHONUTF8: "1"
       PYTHONIOENCODING: utf-8
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: ${{ matrix.python-version }}
       - name: Install Dependencies
@@ -118,9 +127,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - name: Set up Python 3.12
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
       - name: Install Dependencies
@@ -148,9 +159,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - name: Set up Python 3.12
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
       - name: Install only the required runtime dependency
@@ -167,9 +180,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - name: Set up Python 3.12
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
       - name: Install Dependencies
@@ -199,10 +214,12 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "20"
 
@@ -228,10 +245,12 @@ jobs:
     # A wedged step must fail on a budget, never run for hours.
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "20"
 
@@ -251,3 +270,89 @@ jobs:
           for cmd in "tokensafe dev" "tokensafe inject" "tokensafe adapters" "tokensafe bench-oumv"; do
             printf '%s\n' "$out" | grep -qF "$cmd" || { echo "::error::tokensafe help is missing: $cmd"; exit 1; }
           done
+
+  security-and-lint:
+    name: Security & Architecture Checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Install scanners and linters
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pip-audit ruff vulture zizmor import-linter semgrep
+
+      - name: Dependency audit (pip-audit)
+        run: pip-audit -r requirements.txt
+
+      - name: Workflow security audit (zizmor)
+        run: zizmor --config .github/zizmor.yml .github/workflows
+
+      - name: Layer boundary check (import-linter)
+        run: lint-imports
+
+      - name: Complexity, docstrings & dead-export checks
+        run: |
+          ruff check --select D101,D103 \
+            tokensafe/repo_layout.py \
+            tokensafe/wiring_state.py \
+            tokensafe/agent_rules.py \
+            tokensafe/atomic_io.py \
+            tokensafe/binary_files.py \
+            tokensafe/pricing.py \
+            tokensafe/oumv_policy.py \
+            tokensafe/read_baseline.py \
+            tokensafe/review_contracts.py \
+            tokensafe/review_platform.py \
+            tokensafe/stdio_io.py \
+            tokensafe/workspace_roots.py
+          ruff check --select C901,PLR0915 \
+            tokensafe/repo_layout.py \
+            tokensafe/wiring_state.py \
+            tokensafe/agent_rules.py \
+            tokensafe/atomic_io.py \
+            tokensafe/binary_files.py \
+            tokensafe/pricing.py \
+            tokensafe/oumv_policy.py \
+            tokensafe/read_baseline.py \
+            tokensafe/review_contracts.py \
+            tokensafe/review_platform.py \
+            tokensafe/stdio_io.py
+          vulture \
+            tokensafe/repo_layout.py \
+            tokensafe/wiring_state.py \
+            tokensafe/agent_rules.py \
+            tokensafe/atomic_io.py \
+            tokensafe/binary_files.py \
+            tokensafe/pricing.py \
+            tokensafe/oumv_policy.py \
+            tokensafe/read_baseline.py \
+            tokensafe/review_contracts.py \
+            tokensafe/review_platform.py \
+            tokensafe/stdio_io.py \
+            tokensafe/workspace_roots.py \
+            vulture_whitelist.py --min-confidence 60
+
+      - name: Security pattern scan (semgrep)
+        run: semgrep scan --config .github/semgrep.yml --error tokensafe/ hooks/
+
+      - name: Secret scan (gitleaks)
+        run: |
+          set -euo pipefail
+          archive="${RUNNER_TEMP}/gitleaks_8.30.1_linux_x64.tar.gz"
+          curl -fsSL -o "${archive}" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz"
+          printf '%s  %s\n' \
+            "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb" \
+            "${archive}" | sha256sum --check
+          mkdir -p "${RUNNER_TEMP}/gitleaks-bin"
+          tar -xzf "${archive}" -C "${RUNNER_TEMP}/gitleaks-bin" gitleaks
+          "${RUNNER_TEMP}/gitleaks-bin/gitleaks" detect --source . --no-git --redact --exit-code 1

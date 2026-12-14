@@ -203,7 +203,9 @@ def _detect_package_json_entry(pkg_json_path: str, rel_dir: str = ".") -> Tuple[
 
 def _iter_monorepo_package_dirs(workspace_dir: str) -> List[str]:
     """Returns shallow package subdirectories (depth <= 2) for monorepo stack discovery."""
-    skip = {"node_modules", ".git", "dist", "build", ".next", ".venv", "venv", "__pycache__", ".tokensafe"}
+    from tokensafe.repo_layout import DEFAULT_IGNORED_DIRS
+
+    skip = DEFAULT_IGNORED_DIRS | frozenset({".tokensafe"})
     candidates: List[str] = []
     container_names = {"apps", "packages", "services", "frontend", "web", "client", "ui", "backend", "api", "server", "go", "python"}
     try:

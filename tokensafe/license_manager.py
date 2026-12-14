@@ -94,6 +94,16 @@ class LicenseManager:
     }
 
     @classmethod
+    def tier_monthly_limit(cls, tier: str = "guest") -> int:
+        """Return the configured monthly token limit for a free/guest tier."""
+        norm = str(tier or "guest").strip().lower()
+        cfg = cls.TIERS.get(norm) or cls.TIERS["guest"]
+        raw = cfg.get("max_tokens_monthly")
+        if raw is None:
+            raw = cls.TIERS["guest"]["max_tokens_monthly"]
+        return int(raw or 0)
+
+    @classmethod
     def get_machine_fingerprint(cls) -> str:
         """
         One-way anonymized machine identifier for server-side quota continuity.
@@ -654,13 +664,13 @@ class LicenseManager:
                 except (TypeError, ValueError):
                     signed_quota = 0
                 if signed_quota <= 0:
-                    signed_quota = cls.TIERS["free"]["max_tokens_monthly"] or 500_000
+                    signed_quota = cls.tier_monthly_limit("free")
                 guest_payload["max_tokens_monthly"] = signed_quota
                 guest_payload["is_legacy_community"] = True
                 return "guest", guest_payload
             return tier, payload
 
-        return "guest", {"tier": "guest", "max_tokens_monthly": 50_000}
+        return "guest", {"tier": "guest", "max_tokens_monthly": cls.tier_monthly_limit("guest")}
 
     @classmethod
     def get_active_license_key(cls) -> str:
@@ -842,7 +852,7 @@ class LicenseManager:
         # machines keep their 500k community quota (variant D). Unsigned/absent quota
         # falls back to the strict guest limit (50,000).
         if tier == "guest":
-            max_tokens = 50_000
+            max_tokens = cls.tier_monthly_limit("guest")
             if isinstance(payload, dict):
                 try:
                     signed_quota = int(payload.get("max_tokens_monthly") or 0)

@@ -2339,8 +2339,8 @@ class MetricsTracker:
         wiring_notice = None
         try:
             import time as _time
-            from tokensafe.installer import AgentInstaller
-            notice = (AgentInstaller._read_wiring_state().get("notice") or {})
+            from tokensafe.wiring_state import read_wiring_state
+            notice = (read_wiring_state().get("notice") or {})
             if notice and _time.time() - int(notice.get("at") or 0) < 7 * 86400:
                 wiring_notice = str(notice.get("text") or "") or None
         except Exception:
@@ -2629,8 +2629,8 @@ class MetricsTracker:
         wiring_notice = None
         try:
             import time as _time
-            from tokensafe.installer import AgentInstaller
-            state = AgentInstaller._read_wiring_state()
+            from tokensafe.wiring_state import mark_wiring_notice_seen, read_wiring_state
+            state = read_wiring_state()
             notice = (state.get("notice") or {})
             seen = state.get("seen") if isinstance(state.get("seen"), dict) else {}
             if (
@@ -2640,7 +2640,7 @@ class MetricsTracker:
             ):
                 wiring_notice = str(notice.get("text") or "") or None
                 if wiring_notice and conv:
-                    AgentInstaller.mark_wiring_notice_seen(conv)
+                    mark_wiring_notice_seen(conv)
         except Exception:
             wiring_notice = None
         return {
@@ -2712,7 +2712,6 @@ class MetricsTracker:
         except Exception:
             return {"printed": 0, "missing": 0, "reminded": 0, "turns": 0,
                     "printed_share": 0.0, "served_without_proof": 0}
-            return {"missing": 0, "reminded": 0}
 
     def get_footer_audit(self, conversation_id: str) -> Dict[str, Any]:
         """Turn-scoped footer audit for the Stop hook.

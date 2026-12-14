@@ -475,13 +475,6 @@ def config_snapshot() -> Dict[str, Any]:
     else:
         mode = ""
 
-
-
-    def _bool(value: Any) -> bool:
-        if isinstance(value, bool):
-            return value
-        return str(value or "").strip().lower() not in ("0", "false", "no", "off", "")
-
     overrides = []
     for var, key in (
         ("TOKENSAFE_MCP_ENFORCEMENT", "mcp_enforcement"),

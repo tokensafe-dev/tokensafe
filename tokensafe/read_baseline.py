@@ -31,6 +31,7 @@ CREATE TABLE IF NOT EXISTS file_read_baselines (
 
 
 def enabled() -> bool:
+    """Return True unless read-baseline tracking is disabled by env."""
     return os.environ.get("TOKENSAFE_READ_BASELINE", "1").strip().lower() not in (
         "0", "off", "false", "no", "disabled",
     )

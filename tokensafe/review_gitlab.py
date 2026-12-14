@@ -688,13 +688,30 @@ def _make_gitlab_handler(webhook_secret: str) -> type:
 def serve_gitlab_webhook(host: str = "127.0.0.1", port: int = 8081, secret: Optional[str] = None) -> None:
     """Minimal webhook server; the secret comes from env, never from argv."""
     from http.server import ThreadingHTTPServer
+    import signal
+    import threading
 
     webhook_secret = (secret if secret is not None else os.environ.get("GITLAB_WEBHOOK_SECRET", "")).strip()
     if not webhook_secret:
         raise RuntimeError("GITLAB_WEBHOOK_SECRET must be set to serve the GitLab webhook")
 
     server = ThreadingHTTPServer((host, port), _make_gitlab_handler(webhook_secret))
+    prev_sigterm = None
+    if threading.current_thread() is threading.main_thread():
+        def _handle_sigterm(_signum: int, _frame: Any) -> None:
+            threading.Thread(target=server.shutdown, daemon=True).start()
+        try:
+            prev_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
+        except (ValueError, OSError):
+            prev_sigterm = None
     try:
         server.serve_forever()
+    except KeyboardInterrupt:
+        pass
     finally:
+        if prev_sigterm is not None:
+            try:
+                signal.signal(signal.SIGTERM, prev_sigterm)
+            except (ValueError, OSError):
+                pass
         server.server_close()

@@ -37,14 +37,17 @@ def policy_material(cfg: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def canonical_policy_hash(cfg: Dict[str, Any]) -> str:
+    """Return the SHA-256 hex digest of the canonical review policy fields."""
     return hashlib.sha256(canonical_json(policy_material(cfg)).encode("utf-8")).hexdigest()
 
 
 def new_decision_id() -> str:
+    """Generate a unique hex decision identifier."""
     return uuid.uuid4().hex
 
 
 def new_outcome_id() -> str:
+    """Generate a unique hex outcome identifier."""
     return uuid.uuid4().hex
 
 
@@ -73,6 +76,7 @@ def decision_action(
 
 
 def entry_hash(prev_hash: str, core: Dict[str, Any]) -> str:
+    """Compute the hash-chain link for one audit record."""
     payload = f"{prev_hash or ''}\n{canonical_json(core)}"
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
@@ -173,6 +177,7 @@ def outcome_record(
     now: Optional[float] = None,
     outcome_id: str = "",
 ) -> Dict[str, Any]:
+    """Build a schema-versioned merge/revert outcome record."""
     ts = int(now if now is not None else time.time())
     return {
         "schema_version": SCHEMA_VERSION,
@@ -211,22 +216,17 @@ def decision_problems(record: Dict[str, Any]) -> List[str]:
     for key in ("decision_id", "repo", "tier", "evaluator"):
         if not str(record.get(key) or "").strip():
             problems.append(f"missing {key}")
-    if str(record.get("stage") or "") not in STAGES:
-        problems.append("invalid stage")
-    if str(record.get("action") or "") not in ACTIONS:
-        problems.append("invalid action")
-    if str(record.get("evaluator") or "") not in EVALUATORS:
-        problems.append("invalid evaluator")
-    if not isinstance(record.get("signals"), list):
-        problems.append("signals must be a list")
-    if not isinstance(record.get("findings"), list):
-        problems.append("findings must be a list")
-    if not isinstance(record.get("rules_fired"), list):
-        problems.append("rules_fired must be a list")
+    for key, allowed in (("stage", STAGES), ("action", ACTIONS), ("evaluator", EVALUATORS)):
+        if str(record.get(key) or "") not in allowed:
+            problems.append(f"invalid {key}")
+    for key in ("signals", "findings", "rules_fired"):
+        if not isinstance(record.get(key), list):
+            problems.append(f"{key} must be a list")
     return problems
 
 
 def outcome_problems(record: Dict[str, Any]) -> List[str]:
+    """Validate an outcome record and return human-readable schema problems."""
     problems: List[str] = []
     if not isinstance(record, dict):
         return ["record is not an object"]

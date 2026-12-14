@@ -81,6 +81,7 @@ def current() -> Tuple[str, str]:
 
 
 def is_read_only(tier: Optional[str] = None, payload: Optional[Dict[str, Any]] = None) -> bool:
+    """Return True when the given or active license resolves to read-only OUMV."""
     if tier is None and payload is None:
         return current()[0] == PROFILE_READ_ONLY
     return profile_for(tier, payload) == PROFILE_READ_ONLY
