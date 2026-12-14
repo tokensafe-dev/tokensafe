@@ -88,6 +88,27 @@ def _parse_codex_toml_servers(raw_bytes: bytes) -> Tuple[Dict[str, Any], Optiona
     return servers, parse_err
 
 
+def _schema_cap_remedy(server: str) -> str:
+    """What a user can do about a schema the host refuses to register.
+
+    `doctor --fix` cannot shrink a schema: the bytes live in the server that
+    advertises it, so the only remedies are upgrading that server or turning it
+    off. TokenSafe 5.15.0 shipped every schema under the cap (the 12 tools peaked
+    at 4,191 B in 5.14.x), so an oversized TokenSafe schema means the host is
+    still running an older install and a restart alone will not help.
+    """
+    remedy = (
+        " Upgrade the server that advertises them, then restart the host so it "
+        "re-caches the tool list."
+    )
+    if server.split("_", 1)[0] == "tokensafe":
+        remedy += (
+            " TokenSafe 5.15.0+ ships every schema under the cap: run "
+            "`npm i -g tokensafe@latest` before restarting."
+        )
+    return remedy
+
+
 class EnvironmentAuditor:
     """Scans and audits static context overhead (MCP servers, skills, rules)."""
 
@@ -684,6 +705,7 @@ class EnvironmentAuditor:
                     f"{srv_name}: {len(oversized)} tool schema(s) at or above the ~"
                     f"{HOST_TOOL_SCHEMA_CAP_BYTES:,} B host cap, so the host may never "
                     f"register them: {named}" + (f" and {more} more" if more > 0 else "")
+                    + _schema_cap_remedy(srv_name)
                 ),
             })
 
@@ -2103,14 +2125,30 @@ class EnvironmentAuditor:
         else:
             lines.append("\n  \033[32m✔ No Ghost Tokens detected: Rule files and configs are lean.\033[0m")
 
-        has_auto_fixable = bool(ghost.get("has_ghost_tokens") or config_issues)
+        # A schema over the host cap is the one config issue `doctor --fix` cannot
+        # repair: the bytes live in the server that advertises the schema. On
+        # 2026-12-14 a 5.14.x user was told to run --fix, which changed nothing,
+        # while upgrading to 5.15.0 alone brought every schema under the cap.
+        schema_cap_issues = [
+            ci for ci in config_issues if ci.get("type") == "TOOL_SCHEMA_OVER_HOST_CAP"
+        ]
+        fixable_issues = [
+            ci for ci in config_issues if ci.get("type") != "TOOL_SCHEMA_OVER_HOST_CAP"
+        ]
+        has_auto_fixable = bool(ghost.get("has_ghost_tokens") or fixable_issues)
         low_grade = q_score.get("grade") in ("C", "F")
-        if report["has_critical_bloat"] or has_auto_fixable or rules.get("budget_exceeded") or low_grade:
+        if report["has_critical_bloat"] or has_auto_fixable or schema_cap_issues or rules.get("budget_exceeded") or low_grade:
             lines.append("\n  \033[33m\033[1mDiagnostic Recommendations:\033[0m")
             for b in report["bloated_servers"]:
-                lines.append(f"    ➜ Run: \033[36mtokensafe mcp disable {b['name']}\033[0m to save ~{b['est_tokens_per_turn']:,} tokens per turn!")
+                lines.append(f"    \u279c Run: \033[36mtokensafe mcp disable {b['name']}\033[0m to save ~{b['est_tokens_per_turn']:,} tokens per turn!")
+            if schema_cap_issues:
+                lines.append(
+                    f"    \u279c The host drops any tool schema at or above {HOST_TOOL_SCHEMA_CAP_BYTES:,} B: "
+                    "upgrade the server advertising it (TokenSafe: \033[36mnpm i -g tokensafe@latest\033[0m), "
+                    "then restart the host so it re-caches the tool list."
+                )
             if has_auto_fixable:
-                lines.append("    ➜ Run: \033[36mtokensafe doctor --fix\033[0m to repair configs & consolidate ghost rule duplicates (with backups)")
+                lines.append("    \u279c Run: \033[36mtokensafe doctor --fix\033[0m to repair configs & consolidate ghost rule duplicates (with backups)")
             if report["skills_tokens_per_turn"] >= 4000:
                 lines.append(f"    ➜ Run: \033[36mtokensafe skills list\033[0m (currently {report['total_skills']} skills ≈ ~{report['skills_tokens_per_turn']:,} tok/turn; disable unused via \033[36mtokensafe skills disable <name>\033[0m)")
             if q_score.get("headroom_pct", 100.0) < 35.0:
