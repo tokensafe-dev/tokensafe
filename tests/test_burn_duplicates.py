@@ -87,5 +87,48 @@ class SchemaMoneyTest(unittest.TestCase):
             messages = self._messages(self._snapshot(20000, "deepseek-chat"))
         self.assertNotIn("tool_schema_bloat", messages)
 
+    def test_a_host_dominated_schema_names_no_mcp_lever(self):
+        """Disabling every MCP server still leaves the warning on."""
+        snapshot = {
+            "tool_schema_tokens": 24791,
+            "model": "deepseek-chat",
+            "tool_schema_by_server": {
+                "host": {"tools": 60, "tokens": 15618},
+                "tokensafe": {"tools": 12, "tokens": 4098},
+                "context7": {"tools": 2, "tokens": 1405},
+                "plugin_spreadsheets_spreadsheets": {"tools": 5, "tokens": 1077},
+            },
+        }
+        message = self._messages(snapshot)["tool_schema_bloat"]
+        self.assertIn("host-native tools alone", message)
+        self.assertIn("cannot clear this", message)
+        self.assertNotIn("Disable unused MCP servers", message)
+
+    def test_an_mcp_dominated_schema_keeps_the_mcp_lever(self):
+        snapshot = {
+            "tool_schema_tokens": 24000,
+            "model": "deepseek-chat",
+            "tool_schema_by_server": {
+                "host": {"tools": 60, "tokens": 2000},
+                "tokensafe": {"tools": 12, "tokens": 22000},
+            },
+        }
+        message = self._messages(snapshot)["tool_schema_bloat"]
+        self.assertIn("Disable unused MCP servers", message)
+        self.assertNotIn("cannot clear this", message)
+
+    def test_plugin_viewers_are_not_described_as_ambiguous(self):
+        """The host namespaces plugin tools: only the doubled cost is real."""
+        snapshot = {
+            "tool_schema_by_server": {
+                "plugin_documents_documents": {"tools": 5, "tokens": 1077,
+                                               "names": ["get_view"]},
+                "plugin_pdf_pdf": {"tools": 5, "tokens": 1077, "names": ["get_view"]},
+            },
+        }
+        message = self._messages(snapshot)["duplicate_tool_names"]
+        self.assertNotIn("guess", message)
+        self.assertIn("disabling its plugin", message)
+
 if __name__ == "__main__":
     unittest.main()

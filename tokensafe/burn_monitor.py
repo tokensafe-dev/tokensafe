@@ -225,8 +225,9 @@ def group_tool_schemas(tools: Any) -> Dict[str, Dict[str, int]]:
 def duplicate_tool_names(by_server: Any) -> Dict[str, List[str]]:
     """Tool names declared by more than one MCP server, mapped to their owners.
 
-    Two servers declaring `search` cost the schema twice and leave the model
-    guessing which description it should follow."""
+    Two servers declaring `search` cost the schema twice. Whether the model also
+    has to guess between descriptions depends on the host namespacing the tools;
+    `_duplicate_tail` writes the sentence that is true for the snapshot at hand."""
     seen: Dict[str, List[str]] = {}
     if not isinstance(by_server, dict):
         return {}
@@ -238,6 +239,24 @@ def duplicate_tool_names(by_server: Any) -> Dict[str, List[str]]:
             if str(owner) not in owners:
                 owners.append(str(owner))
     return {name: owners for name, owners in seen.items() if len(owners) > 1}
+
+
+def _duplicate_tail(duplicates: Dict[str, List[str]]) -> str:
+    """What the collision actually costs, and the only lever that removes it.
+
+    When every owner is a plugin-provided server (`plugin_<plugin>_<server>`) the
+    host namespaces the tools (`mcp__plugin_..._get_view`), so the model is not
+    guessing between descriptions — the real cost is one copy of the schema per
+    server. A plugin's MCP server cannot be disabled on its own, so the lever is
+    the whole plugin, which also takes its skills with it.
+    """
+    owners = [owner for names in duplicates.values() for owner in names]
+    if owners and all(owner.startswith("plugin_") for owner in owners):
+        return (". Each copy is paid on every request, and a plugin-provided "
+                "server cannot be disabled on its own: dropping one means "
+                "disabling its plugin (and its skills).")
+    return (". The schema is paid twice and the model has to guess which "
+            "description applies; keep one of them.")
 def _read_tail_lines(path: str, max_bytes: int = 65536) -> List[str]:
     """Reads up to the last `max_bytes` of a file safely and fast."""
     try:
@@ -835,6 +854,7 @@ def evaluate_burn_warnings(
     if over_money or over_tokens:
         message = f"Declared tool schemas add ~{tool_tok:,} tokens on every turn"
         by_server = snapshot.get("tool_schema_by_server") or {}
+        host_tokens = 0
         if isinstance(by_server, dict) and by_server:
             host_tokens = int((by_server.get("host") or {}).get("tokens") or 0)
             top = sorted(
@@ -854,15 +874,28 @@ def evaluate_burn_warnings(
             if parts:
                 message += f" ({' + '.join(parts)})"
         if schema_usd is not None:
+            limit = _tool_schema_min_usd()
             message += (f" — ~${schema_usd:.2f} per 1,000 model calls at the cache-priced "
-                        f"read (limit ${_tool_schema_min_usd():.2f}; TOKENSAFE_TOOL_SCHEMA_MIN_USD)")
+                        f"read (limit ${limit:.2f}; TOKENSAFE_TOOL_SCHEMA_MIN_USD)")
+            # A lever the user cannot pull is worse than no lever: when the
+            # host's own tools already cost more than the limit, disabling every
+            # MCP server still leaves the warning on (2026-12-14: 15,618 host
+            # tokens ≈ $1.10 per 1,000 calls against a $0.50 limit).
+            host_only_usd = _schema_rent_usd(snapshot, host_tokens) if host_tokens else None
+            if host_only_usd is not None and host_only_usd >= limit:
+                message += (f". host-native tools alone are ~${host_only_usd:.2f} per 1,000 "
+                            f"calls, above the ${limit:.2f} limit: disabling MCP servers "
+                            "cannot clear this")
+            else:
+                message += ". Disable unused MCP servers to cut baseline burn"
         else:
             message += (f" — the model has no published price, so the "
                         f"{_UNPRICED_SCHEMA_TOKEN_FLOOR:,}-token floor decides this warning "
                         "(TOKENSAFE_TOOL_SCHEMA_MIN_USD applies once it is priced)")
+            message += ". Disable unused MCP servers to cut baseline burn"
         warnings.append({
             "code": "tool_schema_bloat",
-            "message": message + ". Disable unused MCP servers to cut baseline burn.",
+            "message": message + ".",
         })
 
     duplicates = duplicate_tool_names(snapshot.get("tool_schema_by_server") or {})
@@ -876,8 +909,7 @@ def evaluate_burn_warnings(
             "message": (
                 f"The same tool name is declared by more than one server: {sample}"
                 + (f" and {more} more" if more > 0 else "")
-                + ". The schema is paid twice and the model has to guess which "
-                "description applies; keep one of them."
+                + _duplicate_tail(duplicates)
             ),
         })
 

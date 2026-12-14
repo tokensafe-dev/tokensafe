@@ -205,6 +205,77 @@ class TestOversizedToolSchemas(unittest.TestCase):
                      if i["type"] == "TOOL_SCHEMA_OVER_HOST_CAP")
         self.assertIn("fat", issue["description"])
 
+    def test_the_remedy_is_an_upgrade_not_a_fix(self):
+        """`doctor --fix` cannot shrink a schema: the bytes live in the server."""
+        import tempfile
+        from unittest import mock
+
+        from tokensafe.environment_auditor import (
+            HOST_TOOL_SCHEMA_CAP_BYTES, EnvironmentAuditor,
+        )
+
+        with tempfile.TemporaryDirectory(prefix="ts_schemas_") as schemas_dir:
+            for server in ("tokensafe_tokensafe", "blender"):
+                entry = os.path.join(schemas_dir, server)
+                os.makedirs(entry, exist_ok=True)
+                with open(os.path.join(entry, "fat.json"), "w", encoding="utf-8") as handle:
+                    handle.write("x" * (HOST_TOOL_SCHEMA_CAP_BYTES + 500))
+            with mock.patch.object(EnvironmentAuditor, "get_mcp_schemas_dir",
+                                   return_value=schemas_dir), \
+                    mock.patch.object(EnvironmentAuditor, "get_configured_mcp_servers",
+                                      return_value={"tokensafe_tokensafe", "blender"}):
+                report = EnvironmentAuditor.audit()
+
+        by_server = {
+            i["description"].split(":", 1)[0]: i["description"]
+            for i in report["config_issues"]
+            if i["type"] == "TOOL_SCHEMA_OVER_HOST_CAP"
+        }
+        # Both servers are told the actionable remedy ...
+        for server in ("tokensafe_tokensafe", "blender"):
+            self.assertIn("restart the host so it re-caches", by_server[server])
+        # ... and only TokenSafe's own server can name the upgrade.
+        self.assertIn("npm i -g tokensafe@latest", by_server["tokensafe_tokensafe"])
+        self.assertNotIn("npm i -g", by_server["blender"])
+
+    def test_schema_cap_issues_do_not_point_at_doctor_fix(self):
+        """The 2026-12-14 report: a 5.14.x user ran --fix and nothing changed."""
+        import tempfile
+        from unittest import mock
+
+        from tokensafe.environment_auditor import (
+            HOST_TOOL_SCHEMA_CAP_BYTES, EnvironmentAuditor,
+        )
+
+        with tempfile.TemporaryDirectory(prefix="ts_schemas_") as tmp:
+            schemas_dir = os.path.join(tmp, "schemas")
+            root = os.path.join(tmp, "root")
+            entry = os.path.join(schemas_dir, "tokensafe_tokensafe")
+            os.makedirs(entry)
+            os.makedirs(root)
+            with open(os.path.join(entry, "fat.json"), "w", encoding="utf-8") as handle:
+                handle.write("x" * (HOST_TOOL_SCHEMA_CAP_BYTES + 500))
+            with mock.patch.object(EnvironmentAuditor, "get_mcp_schemas_dir",
+                                   return_value=schemas_dir), \
+                    mock.patch.object(EnvironmentAuditor, "get_configured_mcp_servers",
+                                      return_value={"tokensafe_tokensafe"}), \
+                    mock.patch.object(EnvironmentAuditor, "get_config_paths",
+                                      return_value=[]), \
+                    mock.patch.object(EnvironmentAuditor, "get_skills_dirs",
+                                      return_value=[]), \
+                    mock.patch.object(EnvironmentAuditor, "get_plugins_dir",
+                                      return_value=os.path.join(tmp, "no_plugins")), \
+                    mock.patch.object(EnvironmentAuditor, "audit_wiring",
+                                      return_value=[]), \
+                    mock.patch.object(EnvironmentAuditor, "audit_hook_manifests",
+                                      return_value=[]), \
+                    mock.patch.object(EnvironmentAuditor, "audit_stale_rules",
+                                      return_value=[]):
+                rep = EnvironmentAuditor.format_cli_report(workspace_root=root)
+
+        self.assertIn("upgrade the server advertising it", rep)
+        self.assertNotIn("tokensafe doctor --fix", rep)
+
 
 if __name__ == "__main__":
     unittest.main()
