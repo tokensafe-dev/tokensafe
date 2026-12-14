@@ -148,7 +148,15 @@ function installDeps(python, isolated) {
     if (!probePython(python, true)) return false;
   }
   if (!pipInstall(python, optionalDeps(), scope)) {
-    note('optional accelerators (tree-sitter grammars, Pillow) were not installed — stdlib fallbacks stay active');
+    // One unsatisfiable spec used to take the whole batch with it: every
+    // grammar listed after it was skipped even though it would have
+    // installed. Retry per package so a bad marker costs one accelerator.
+    const failed = optionalDeps().filter((pkg) => !pipInstall(python, [pkg], scope));
+    note(
+      failed.length
+        ? `optional accelerators not installed (${failed.join(', ')}) — stdlib fallbacks stay active`
+        : 'optional accelerators installed after a per-package retry'
+    );
   }
   return probePython(python, true) !== null;
 }
