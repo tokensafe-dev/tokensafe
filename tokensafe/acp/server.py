@@ -53,18 +53,25 @@ _PERMISSION_OPTIONS = [
 ]
 
 _OUMV_WRITE_ACTIONS = frozenset({"mutate", "preview", "verify", "build"})
-_RUN_HELPER_WRITE_ACTIONS = frozenset({"image"})
+# Helpers that write files or run code. "review" runs a shell command: its
+# test_cmd, or `test_command` from the workspace .tokensafe/review.json.
+_RUN_HELPER_ASK_ACTIONS = frozenset({"image", "review"})
+# The review gate executes a command, so it is ask-first on every call: the
+# editor must see it before a cloned repository can choose that command.
+_REVIEW_TOOL_NAMES = frozenset({"review_gatekeeper", "review"})
 
 
 def _requires_permission(name: str, arguments: Any) -> bool:
-    """Tools whose default policy is "ask first": they write files or state."""
+    """Tools whose default policy is "ask first": they write files, state or run commands."""
     if name in ("apply_edits", "edit_file", "delete_range", "move_range", "rename_symbol"):
+        return True
+    if name in _REVIEW_TOOL_NAMES:
         return True
     if isinstance(arguments, dict):
         action = str(arguments.get("action") or "").strip().lower()
         if name == "oumv" and action in _OUMV_WRITE_ACTIONS:
             return True
-        if name == "run_helper" and action in _RUN_HELPER_WRITE_ACTIONS:
+        if name == "run_helper" and action in _RUN_HELPER_ASK_ACTIONS:
             return True
     return False
 
@@ -415,6 +422,11 @@ def _prompt_text(blocks: Any) -> tuple[str, str]:
 
 def _tool_title(name: str, arguments: Any) -> str:
     if isinstance(arguments, dict):
+        # The review gate runs a shell command; name it in the permission
+        # prompt instead of the generic action, so the answer is informed.
+        if name in _REVIEW_TOOL_NAMES or (name == "run_helper" and str(arguments.get("action") or "").lower() == "review"):
+            command = str(arguments.get("test_cmd") or "").strip()
+            return f"{name}: {command[:120]}" if command else f"{name}: review (may run the repo's test_command)"
         target = (
             arguments.get("path")
             or arguments.get("query")

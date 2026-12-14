@@ -49,6 +49,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY --from=builder /dist/tokensafe-proxy /app/tokensafe-proxy
 RUN chmod +x /app/tokensafe-proxy
 
+# The container must listen on all interfaces for a published port to reach
+# it. That makes the publish mapping the boundary: bind it to 127.0.0.1 on
+# the host, or set TOKENSAFE_PROXY_TOKEN so callers must authenticate before
+# the proxy uses the server-side provider keys.
 ENV TOKENSAFE_HOST=0.0.0.0
 ENV PORT=8765
 ENV TOKENSAFE_DATA_DIR=/app/data

@@ -7,9 +7,21 @@ services:
     container_name: tokensafe-enterprise-proxy
     restart: unless-stopped
     ports:
-      - "8765:8765"
+      # Loopback on the host. The proxy has no client authentication unless
+      # TOKENSAFE_PROXY_TOKEN is set, and it injects the operator's provider
+      # keys into requests that carry none, so a public publish would hand
+      # those keys to anyone who reaches the port. To expose it on a LAN/IP,
+      # set TOKENSAFE_PROXY_TOKEN and change the host address here.
+      - "127.0.0.1:8765:8765"
     environment:
+      # Inside the container the proxy must listen on 0.0.0.0 for the
+      # published port to reach it; the loopback publish above is the boundary.
       - TOKENSAFE_HOST=0.0.0.0
+      - TOKENSAFE_PROXY_TOKEN=${TOKENSAFE_PROXY_TOKEN:-}
+      # The container binds 0.0.0.0 by necessity; this acknowledges that the
+      # boundary is the loopback publish. Drop it (and set the token) to make
+      # the proxy refuse rather than relay keys unauthenticated.
+      - TOKENSAFE_PROXY_ALLOW_UNAUTHENTICATED=${TOKENSAFE_PROXY_ALLOW_UNAUTHENTICATED:-1}
       - PORT=8765
       - TOKENSAFE_DATA_DIR=/app/data
       - TOKENSAFE_LICENSE_KEY=${TOKENSAFE_LICENSE_KEY:-}

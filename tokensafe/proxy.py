@@ -8,9 +8,11 @@ Endpoint: http://127.0.0.1:8765/v1
 import sys
 import os
 import re
+import hmac
 import json
 import time
 import queue
+import ipaddress
 import threading
 import urllib.request
 import urllib.error
@@ -61,6 +63,95 @@ def _resolve_bind_host() -> str:
     if legacy and _in_container():
         return legacy
     return "127.0.0.1"
+
+
+# A non-loopback bind puts the proxy on a network interface. Without client
+# authentication, anyone who reaches it can spend the server-side provider
+# keys (proxy.py injects them when the request carries none).
+_PROXY_TOKEN_ENV = "TOKENSAFE_PROXY_TOKEN"
+_ALLOW_UNAUTHENTICATED_ENV = "TOKENSAFE_PROXY_ALLOW_UNAUTHENTICATED"
+_SERVER_KEY_ENVS = (
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "GEMINI_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "TOKENSAFE_UPSTREAM_KEY",
+)
+_CONF_KEY_NAMES = (
+    "openai_api_key",
+    "anthropic_api_key",
+    "gemini_api_key",
+    "deepseek_api_key",
+    "upstream_key",
+)
+
+
+def _is_loopback_host(host: str) -> bool:
+    """True for localhost/loopback literals; an empty bind is every interface."""
+    value = (host or "").strip().lower()
+    if value.startswith("[") and value.endswith("]"):
+        value = value[1:-1]
+    if not value:
+        return False
+    if value == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(value).is_loopback
+    except ValueError:
+        return False
+
+
+def _proxy_token() -> str:
+    return str(os.environ.get(_PROXY_TOKEN_ENV) or "").strip()
+
+
+def _server_side_keys_present() -> bool:
+    if any(str(os.environ.get(name) or "").strip() for name in _SERVER_KEY_ENVS):
+        return True
+    try:
+        conf = _load_proxy_config()
+    except Exception:
+        return False
+    return any(str(conf.get(name) or "").strip() for name in _CONF_KEY_NAMES)
+
+
+def _client_token_ok(headers: Any) -> bool:
+    """Whether a request may use the proxy's own provider keys.
+
+    No token configured keeps the loopback behaviour; when one is set, every
+    caller must present it (Bearer, x-api-key or x-tokensafe-proxy-token).
+    """
+    token = _proxy_token()
+    if not token:
+        return True
+    auth = str(headers.get("Authorization") or "")
+    supplied = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+    supplied = supplied or str(headers.get("x-api-key") or "").strip()
+    supplied = supplied or str(headers.get("x-tokensafe-proxy-token") or "").strip()
+    return bool(supplied) and hmac.compare_digest(supplied, token)
+
+
+def _validate_bind_security(host: str) -> None:
+    """Refuse a non-loopback bind that relays server-side keys unauthenticated."""
+    if _is_loopback_host(host):
+        return
+    allow = str(os.environ.get(_ALLOW_UNAUTHENTICATED_ENV) or "").strip().lower()
+    if allow in ("1", "true", "yes", "on"):
+        print(
+            f"[TokenSafe] WARNING: proxy bound to {host} without client authentication "
+            f"({_ALLOW_UNAUTHENTICATED_ENV} is set). Anyone who can reach the port can "
+            "spend the configured provider keys."
+        )
+        return
+    if not _server_side_keys_present() or _proxy_token():
+        return
+    raise SystemExit(
+        f"TokenSafe proxy: refusing to bind {host} with server-side provider keys and no "
+        f"{_PROXY_TOKEN_ENV}. Bind 127.0.0.1, set {_PROXY_TOKEN_ENV}, or set "
+        f"{_ALLOW_UNAUTHENTICATED_ENV}=1 when a trusted front proxy authenticates callers."
+    )
+
+
 # Ports this process can be serving on: a route pointing here would loop.
 _SELF_PORTS = {DEFAULT_PORT}
 
@@ -1978,6 +2069,32 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
             return False
         return True
 
+    def _authorize_client(self) -> bool:
+        """401 unless the caller presents TOKENSAFE_PROXY_TOKEN (when configured)."""
+        if not _client_token_ok(self.headers):
+            self._send_json_error(401, f"Unauthorized: {_PROXY_TOKEN_ENV} is required")
+            return False
+        self._consume_proxy_token()
+        return True
+
+    def _consume_proxy_token(self) -> None:
+        """Drop a credential that was the proxy token, not a provider key.
+
+        Downstream code treats Authorization/x-api-key as the caller's own
+        provider key; if the token stayed there it would be forwarded upstream
+        instead of the resolved server-side key.
+        """
+        token = _proxy_token()
+        if not token:
+            return
+        for header in ("Authorization", "x-api-key", "x-tokensafe-proxy-token"):
+            value = str(self.headers.get(header) or "").strip()
+            if not value:
+                continue
+            candidate = value[7:].strip() if header == "Authorization" and value.lower().startswith("bearer ") else value
+            if hmac.compare_digest(candidate, token):
+                del self.headers[header]
+
     def _send_status_json(self):
         """Local, network-free view of the daemon and its team-cache state.
 
@@ -2042,6 +2159,9 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(payload_bytes)))
             self.end_headers()
             self.wfile.write(payload_bytes)
+            return
+
+        if not self._authorize_client():
             return
 
         if self.path in ("/v1/models", "/models"):
@@ -2118,6 +2238,9 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         if not self._validate_origin():
+            return
+
+        if not self._authorize_client():
             return
 
         # /v1/messages/count_tokens is a token-count helper, not a completion.
@@ -3709,6 +3832,7 @@ def _warm_graph_background() -> None:
 
 
 def run_proxy(port: int = DEFAULT_PORT, host: str = DEFAULT_HOST):
+    _validate_bind_security(host)
     _warm_graph_background()
 
     server_address = (host, port)
