@@ -291,33 +291,135 @@ function download(url, dest, expectedSize, redirects) {
   });
 }
 
+function ensurePrivateDir(dirPath) {
+  const absDir = path.resolve(dirPath);
+  if (fs.existsSync(absDir)) {
+    const st = fs.lstatSync(absDir);
+    if (st.isSymbolicLink()) {
+      throw new Error(`tools_directory_not_private: directory must not be a symlink (${absDir})`);
+    }
+    if (!st.isDirectory()) {
+      throw new Error(`tools_directory_not_private: path exists and is not a directory (${absDir})`);
+    }
+    if (process.platform !== 'win32' && typeof process.getuid === 'function') {
+      if (st.uid !== process.getuid()) {
+        throw new Error(`tools_directory_not_private: directory owned by uid ${st.uid}, expected ${process.getuid()} (${absDir})`);
+      }
+      if ((st.mode & 0o022) !== 0) {
+        throw new Error(`tools_directory_not_private: directory is writable by group/others (${absDir})`);
+      }
+    }
+    return absDir;
+  }
+  const parent = path.dirname(absDir);
+  if (parent && parent !== absDir && !fs.existsSync(parent)) {
+    fs.mkdirSync(parent, { recursive: true });
+  }
+  if (parent && fs.existsSync(parent) && fs.lstatSync(parent).isSymbolicLink()) {
+    throw new Error(`tools_directory_not_private: parent directory must not be a symlink (${parent})`);
+  }
+  fs.mkdirSync(absDir, { recursive: true, mode: 0o700 });
+  if (process.platform !== 'win32') {
+    fs.chmodSync(absDir, 0o700);
+  }
+  return absDir;
+}
+
+function validateTarArchive(archivePath, maxFiles, maxBytes) {
+  const fileCap = maxFiles || 20000;
+  const byteCap = maxBytes || 1073741824;
+  const dir = path.dirname(archivePath);
+  const res = spawnSync('tar', ['-tvzf', path.basename(archivePath)], {
+    cwd: dir,
+    encoding: 'utf-8',
+    stdio: 'pipe',
+    timeout: 120000,
+    maxBuffer: 32 * 1024 * 1024,
+  });
+  if (res.status !== 0) {
+    const detail = ((res.stderr || '') || (res.error && res.error.message) || '').trim();
+    throw new Error(`archive_unsafe: cannot inspect archive${detail ? `: ${detail}` : ''}`);
+  }
+  const lines = (res.stdout || '').split(/\r?\n/).filter((l) => l.trim().length > 0);
+  if (lines.length > fileCap) {
+    throw new Error(`archive_unsafe: archive contains ${lines.length} entries (limit ${fileCap})`);
+  }
+  let totalBytes = 0;
+  for (const line of lines) {
+    const typeChar = line[0];
+    if (typeChar === 'c' || typeChar === 'b' || typeChar === 'p' || typeChar === 'h') {
+      throw new Error(`archive_unsafe: disallowed device/fifo/hardlink entry (${line.slice(0, 80)})`);
+    }
+    // Extract member path (last token; symlinks have "name -> target")
+    const arrowIdx = typeChar === 'l' ? line.lastIndexOf(' -> ') : -1;
+    const beforeArrow = arrowIdx >= 0 ? line.slice(0, arrowIdx) : line;
+    const parts = beforeArrow.trim().split(/\s+/);
+    const memberName = parts[parts.length - 1] || '';
+    const norm = memberName.replace(/\\/g, '/');
+    if (norm.startsWith('/') || /^[A-Za-z]:/.test(norm) || norm.split('/').includes('..')) {
+      throw new Error(`archive_unsafe: unsafe archive path (${memberName})`);
+    }
+    if (typeChar === 'l' && arrowIdx >= 0) {
+      const target = line.slice(arrowIdx + 4).trim().replace(/\\/g, '/');
+      if (!target || target.startsWith('/') || /^[A-Za-z]:/.test(target)) {
+        throw new Error(`archive_unsafe: symlink points to absolute target (${memberName} -> ${target})`);
+      }
+      const joined = path.posix.normalize(path.posix.join(path.posix.dirname(norm), target));
+      if (joined === '..' || joined.startsWith('../')) {
+        throw new Error(`archive_unsafe: symlink escapes archive root (${memberName} -> ${target})`);
+      }
+    }
+    if (typeChar === '-') {
+      // Standard ls-like tar -tv output puts size in digits before date/name.
+      for (let i = 2; i < parts.length - 1; i++) {
+        if (/^\d+$/.test(parts[i])) {
+          totalBytes += Number(parts[i]);
+          break;
+        }
+      }
+      if (totalBytes > byteCap) {
+        throw new Error(`archive_unsafe: archive uncompressed size exceeds ${byteCap} bytes`);
+      }
+    }
+  }
+}
+
 function extractArchive(archive, destDir) {
-  fs.mkdirSync(destDir, { recursive: true });
+  ensurePrivateDir(path.dirname(destDir));
+  if (fs.existsSync(destDir) && fs.lstatSync(destDir).isSymbolicLink()) {
+    throw new Error(`tools_directory_not_private: destination must not be a symlink (${destDir})`);
+  }
+  fs.mkdirSync(destDir, { recursive: true, mode: 0o700 });
   // Windows: GNU tar (the one Git for Windows ships) reads `D:\...` as a remote
   // host and fails with "Cannot connect to D:". Copying the archive next to the
   // target and extracting it by relative name keeps the drive letter out of the
   // argument list, which works for both GNU tar and bsdtar.
   const localArchive = path.join(destDir, `.runtime${path.extname(archive) || '.tgz'}`);
   fs.copyFileSync(archive, localArchive);
-  const res = spawnSync('tar', ['-xzf', path.basename(localArchive)], {
-    cwd: destDir,
-    encoding: 'utf-8',
-    stdio: 'pipe',
-    timeout: 600000,
-  });
   try {
-    fs.rmSync(localArchive, { force: true });
-  } catch (_) {
-    /* the extraction verdict matters more than the leftover */
-  }
-  if (res.status !== 0) {
-    const detail = ((res.stderr || '') || (res.error && res.error.message) || '').trim();
-    throw new Error(`failed to extract the runtime archive${detail ? `: ${detail}` : ''}`);
+    validateTarArchive(localArchive, 20000, 1073741824);
+    const res = spawnSync('tar', ['-xzf', path.basename(localArchive)], {
+      cwd: destDir,
+      encoding: 'utf-8',
+      stdio: 'pipe',
+      timeout: 600000,
+    });
+    if (res.status !== 0) {
+      const detail = ((res.stderr || '') || (res.error && res.error.message) || '').trim();
+      throw new Error(`failed to extract the runtime archive${detail ? `: ${detail}` : ''}`);
+    }
+  } finally {
+    try {
+      fs.rmSync(localArchive, { force: true });
+    } catch (_) {
+      /* the extraction verdict matters more than the leftover */
+    }
   }
 }
 
 async function provisionManagedRuntime(manifest, target, dir) {
-  fs.mkdirSync(RUNTIME_ROOT, { recursive: true });
+  ensurePrivateDir(TOKENSAFE_HOME);
+  ensurePrivateDir(RUNTIME_ROOT);
   const url = `${manifest.base_url}/${manifest.release}/${encodeURIComponent(target.asset)}`;
   const archive = path.join(RUNTIME_ROOT, `.${target.asset}.part`);
 

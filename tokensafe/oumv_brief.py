@@ -376,6 +376,70 @@ _COMPACT_SKELETON_CHARS = 5000
 _COMPACT_BRIEF_BYTES = 8400
 
 
+_DYNAMIC_DISPATCH_RE = re.compile(r"\b(?:getattr|setattr|importlib\.import_module|eval|exec|__import__)\s*\(")
+_UNTYPED_PY_DEF_RE = re.compile(r"^\s*(?:async\s+)?def\s+([A-Za-z_]\w*)\s*\(([^)]*)\)\s*:")
+_ANY_HINT_RE = re.compile(r"\bAny\b|:\s*any\b")
+
+
+def _detect_static_unknowns(
+    code: str,
+    ext: str,
+    symbols: List[Dict[str, Any]],
+    call_sites: Dict[str, Any],
+    impact: Dict[str, Any],
+) -> List[Dict[str, str]]:
+    """List semantic facts static graph inspection cannot establish on its own."""
+    unknowns: List[Dict[str, str]] = []
+    if code and _DYNAMIC_DISPATCH_RE.search(code):
+        unknowns.append({
+            "area": "dynamic_dispatch",
+            "reason": "Dynamic attribute/module dispatch present; static call graph cannot prove all edges.",
+            "requires": "live_runtime",
+        })
+    if ext == ".py" and code:
+        untyped = [
+            m.group(1)
+            for line in code.splitlines()
+            for m in (_UNTYPED_PY_DEF_RE.match(line),)
+            if m and not m.group(1).startswith("_")
+        ]
+        if untyped:
+            unknowns.append({
+                "area": "return_types",
+                "reason": f"{len(untyped)} public function(s) lack return annotations (e.g. {untyped[0]}).",
+                "requires": "review_or_test",
+            })
+    if code and _ANY_HINT_RE.search(code):
+        unknowns.append({
+            "area": "type_erasure",
+            "reason": "`Any`/`any` annotations leave runtime payload shapes unverified by static signatures.",
+            "requires": "live_runtime",
+        })
+    if not call_sites.get("graph") and call_sites.get("textLevel"):
+        unknowns.append({
+            "area": "caller_resolution",
+            "reason": "Call sites resolved only via text-level scan; import/call edges are unconfirmed.",
+            "requires": "live_runtime",
+        })
+    if (impact.get("textLevelCoverage") or {}).get("partial"):
+        unknowns.append({
+            "area": "bounded_call_scan",
+            "reason": "Text-level caller scan hit coverage cap; additional callers may exist.",
+            "requires": "full_search",
+        })
+    try:
+        from tokensafe.file_kinds import contains_async_work_markers
+        if code and contains_async_work_markers(code):
+            unknowns.append({
+                "area": "async_side_effects",
+                "reason": "Async/background task markers present; execution timing and side effects are unknown statically.",
+                "requires": "live_runtime",
+            })
+    except Exception:
+        pass
+    return unknowns
+
+
 def _compact_brief(brief: Dict[str, Any]) -> Dict[str, Any]:
     """Keeps the brief under the MCP transport cap before the guard sees it.
 
@@ -537,6 +601,8 @@ def _build_brief_from_graph(graph: Any, raw: str, symbol: Optional[str], evidenc
     if impact.get("textLevelCoverage", {}).get("partial"):
         warnings.append("text-level call-site scan was bounded")
 
+    unknowns = _detect_static_unknowns(code, ext, symbols, call_sites, impact)
+
     brief: Dict[str, Any] = {
         "target": rel,
         "targetResolved": True,
@@ -547,6 +613,7 @@ def _build_brief_from_graph(graph: Any, raw: str, symbol: Optional[str], evidenc
         "moduleState": module_state,
         "skeleton": skeleton,
         "callSites": call_sites,
+        "unknowns": unknowns,
         "warnings": warnings + impact.get("warnings", []),
         "coverage": {
             "textLevel": impact.get("textLevelCoverage"),

@@ -778,4 +778,24 @@ def run(path: str, action: str, params: Optional[Dict[str, Any]] = None) -> Dict
         if action == "review_platform_clear":
             return clear_platform(path, platform)
         return test_platform(path, platform)
+    if action == "export_trajectory":
+        from tokensafe.paths import resolve_data_dir
+        from tokensafe.trajectory import record_trajectory
+
+        out_dir = os.path.join(resolve_data_dir(), "trajectories")
+        os.makedirs(out_dir, exist_ok=True)
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        slug = re.sub(r"[^A-Za-z0-9_.-]+", "_", os.path.basename(path) or "project")
+        json_out = os.path.join(out_dir, f"{slug}-{stamp}.json")
+        html_out = os.path.join(out_dir, f"{slug}-{stamp}.html")
+        doc = record_trajectory(
+            transcript_path=params.get("transcript") or None,
+            session_id=params.get("session_id") or None,
+            study_dir=params.get("study_dir") or None,
+            project=os.path.basename(path) or path,
+            label=str(params.get("label") or ""),
+            output_path=json_out,
+            site_path=html_out,
+        )
+        return {"ok": True, "json": json_out, "html": html_out, "run_id": doc["run_id"], "steps": len(doc["steps"])}
     raise ValueError(f"unknown action: {action}")

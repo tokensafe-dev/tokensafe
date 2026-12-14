@@ -147,6 +147,13 @@ COMMANDS: Tuple[Command, ...] = (
        aliases=("transcript",),
        details="Pass --agent NAME, --path FILE, or --session ID to filter; --accuracy "
                "computes command-layer accuracy (invalid_input, masked_exit, smart_read)."),
+    _c("trajectory", "Record a versioned session trajectory JSON and offline HTML viewer.",
+       _ED, "tokensafe trajectory <record|site|show> [options]",
+       details="Consolidates transcripts, SQLite metrics, and study summaries into one "
+               "tokensafe.trajectory v1 JSON file or a self-contained offline HTML viewer "
+               "with side-by-side run comparison.",
+       examples=("tokensafe trajectory record --transcript rollout.jsonl --output run.json --site run.html",
+                 "tokensafe trajectory site a.json b.json --output compare.html")),
     _c("burn", "Live multi-agent burn monitor and quota warnings.",
        _ED, "tokensafe burn [--agent auto|zcode|claude_code|antigravity]",
        aliases=("burn-monitor",)),

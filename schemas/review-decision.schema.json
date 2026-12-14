@@ -45,6 +45,8 @@
     "critic_status": {"type": "string"},
     "tests_check": {"type": "string"},
     "ci_checks": {"type": "string"},
+    "bundle_sha256": {"type": "string"},
+    "bundle_verdict": {"enum": ["passed", "failed", "skipped"]},
     "actor": {
       "type": "object",
       "required": ["type"],

@@ -296,10 +296,11 @@ def _text_of(result: Any) -> str:
 
 
 def _profile_tools(root: str, workspace: str, profile: str, test_cmd: str = "",
-                   skeletons: bool = False):
+                   skeletons: bool = False, firewall: Any = None):
     # The real MCP surface for a profile, dispatched through handle_tool_call, so
     # the schema share the report prints is the product's, not a harness stub.
     from tokensafe.mcp_server import TOOLS, _LEAN_TOOL_NAMES, handle_tool_call
+    from tokensafe.oracle_firewall import wrap_tool_with_firewall
 
     schemas = [item for item in TOOLS if profile != "lean" or item["name"] in _LEAN_TOOL_NAMES]
     registry: Dict[str, Callable[..., Any]] = {}
@@ -318,7 +319,7 @@ def _profile_tools(root: str, workspace: str, profile: str, test_cmd: str = "",
                 args.setdefault("include", "skeleton")
             return _text_of(handle_tool_call(name, args))
 
-        return call
+        return wrap_tool_with_firewall(name, call, firewall) if firewall is not None else call
 
     for item in schemas:
         registry[item["name"]] = _dispatch(item["name"])
@@ -336,11 +337,19 @@ def _profile_tools(root: str, workspace: str, profile: str, test_cmd: str = "",
     return schemas, registry
 
 
-def _plain_tools(root: str, workspace: str, test_cmd: str = "") -> Dict[str, Callable[..., Any]]:
+def _plain_tools(root: str, workspace: str, test_cmd: str = "",
+                 firewall: Any = None) -> Dict[str, Callable[..., Any]]:
     # Plain answers in text too, so neither arm pays for JSON-escaping what a
     # host would deliver as the tool's text.
+    from tokensafe.oracle_firewall import FirewallViolation
+
     def read_file(path: str, **_ignored: Any) -> str:
         target = path if os.path.isabs(path) else os.path.join(root, path)
+        if firewall is not None:
+            try:
+                target = firewall.assert_readable(target)
+            except FirewallViolation as exc:
+                return f"error: {exc.reason}"
         try:
             with open(target, "r", encoding="utf-8", errors="replace") as handle:
                 return handle.read(65_536)
@@ -354,11 +363,17 @@ def _plain_tools(root: str, workspace: str, test_cmd: str = "") -> Dict[str, Cal
             return f"error: bad regex: {exc}"
         matches: List[str] = []
         for base, dirs, files in os.walk(root):
-            dirs[:] = [d for d in dirs if not d.startswith((".", "node_modules", "__pycache__"))]
+            dirs[:] = [
+                d for d in dirs
+                if not d.startswith((".", "node_modules", "__pycache__"))
+                and (firewall is None or not firewall.is_denied(os.path.join(base, d)))
+            ]
             for name in files:
                 if len(matches) >= max_results:
                     break
                 full = os.path.join(base, name)
+                if firewall is not None and firewall.is_denied(full):
+                    continue
                 try:
                     if os.path.getsize(full) > 512 * 1024:
                         continue
@@ -379,6 +394,11 @@ def _plain_tools(root: str, workspace: str, test_cmd: str = "") -> Dict[str, Cal
 
     def write_file(path: str, content: str, **_ignored: Any) -> Dict[str, Any]:
         target = path if os.path.isabs(path) else os.path.join(workspace, path)
+        if firewall is not None:
+            try:
+                target = firewall.assert_writable(target)
+            except FirewallViolation as exc:
+                return {"ok": False, "error": exc.reason}
         os.makedirs(os.path.dirname(target) or ".", exist_ok=True)
         with open(target, "w", encoding="utf-8") as handle:
             handle.write(content or "")
@@ -546,19 +566,26 @@ class _VerifyMeter:
 
 def run_task(client: Any, task: Dict[str, Any], arm: str, root: str,
              max_steps: int, budget_usd: float,
-             rules: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+             rules: Optional[Dict[str, str]] = None,
+             private_paths: Optional[List[str]] = None,
+             weights: Optional[Dict[str, float]] = None) -> Dict[str, Any]:
     return _in_scratch_data_dir(
-        lambda: _run_task_scratch(client, task, arm, root, max_steps, budget_usd, rules)
+        lambda: _run_task_scratch(
+            client, task, arm, root, max_steps, budget_usd, rules,
+            private_paths=private_paths, weights=weights,
+        )
     )
 
 
 def _run_task_scratch(client: Any, task: Dict[str, Any], arm: str, root: str,
                       max_steps: int, budget_usd: float,
-                      rules: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+                      rules: Optional[Dict[str, str]] = None,
+                      private_paths: Optional[List[str]] = None,
+                      weights: Optional[Dict[str, float]] = None) -> Dict[str, Any]:
     workspace = tempfile.mkdtemp(prefix=f"ts_eval_{task['id']}_")
     try:
         return _run_task_in(client, task, arm, root, max_steps, budget_usd, workspace,
-                            rules=rules)
+                            rules=rules, private_paths=private_paths, weights=weights)
     finally:
         # One scratch directory per (task, arm, run): it must not outlive the run.
         TEST_STATE.pop(workspace, None)
@@ -567,8 +594,12 @@ def _run_task_scratch(client: Any, task: Dict[str, Any], arm: str, root: str,
 
 def _run_task_in(client: Any, task: Dict[str, Any], arm: str, root: str, max_steps: int,
                  budget_usd: float, workspace: str,
-                 rules: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+                 rules: Optional[Dict[str, str]] = None,
+                 private_paths: Optional[List[str]] = None,
+                 weights: Optional[Dict[str, float]] = None) -> Dict[str, Any]:
     from tokensafe.bench.driver import run_agent
+    from tokensafe.eval_study import compute_weighted_tokens
+    from tokensafe.oracle_firewall import FirewallPolicy
 
     timings: Dict[str, float] = {}
     for rel, body in (task.get("fixture") or {}).items():
@@ -580,6 +611,8 @@ def _run_task_in(client: Any, task: Dict[str, Any], arm: str, root: str, max_ste
     editable = task.get("kind") == "edit"
     # A fixture task lives in its own workspace, not in the repo under test.
     project_root = workspace if (editable or task.get("fixture")) else root
+    denied = list(private_paths or []) + list(task.get("private_paths") or [])
+    firewall = FirewallPolicy(project_root, denied_paths=denied) if denied else None
     base, mods = parse_arm(arm)
     rule_name = mods["rule"]
     rule_text = ""
@@ -592,14 +625,15 @@ def _run_task_in(client: Any, task: Dict[str, Any], arm: str, root: str, max_ste
                 f"known rules: {known}")
         rule_text = str(mapping[rule_name] or "")
     if base == "plain":
-        registry = _plain_tools(project_root, workspace, test_cmd)
+        registry = _plain_tools(project_root, workspace, test_cmd, firewall=firewall)
         tools = [_TOOL_PLAIN_READ, _TOOL_PLAIN_GREP, _TOOL_WRITE]
         if editable:
             tools += [_TOOL_WRITE_FILE, _TOOL_RUN_TESTS]
     else:
         profile = "lean" if base == "lean" else "default"
         profile_schemas, registry = _profile_tools(
-            project_root, workspace, profile, test_cmd, skeletons=bool(mods["skel"]))
+            project_root, workspace, profile, test_cmd,
+            skeletons=bool(mods["skel"]), firewall=firewall)
         tools = _as_function_tools(profile_schemas) + [_TOOL_WRITE]
         if editable:
             tools += [_TOOL_RUN_TESTS]
@@ -679,6 +713,7 @@ def _run_task_in(client: Any, task: Dict[str, Any], arm: str, root: str, max_ste
     row["arm"] = arm
     row["rule"] = rule_name
     row["rule_tokens"] = count_tokens(rule_text) if rule_text else 0
+    row["weighted_tokens"] = compute_weighted_tokens(result.get("usage"), weights)
     row["failed_checks"] = failed
     if result.get("error"):
         row["error"] = result["error"]
@@ -995,6 +1030,26 @@ def render_markdown(report: Dict[str, Any]) -> str:
         lines.append("## Gates")
         lines.append("")
         lines.append("Not evaluated: no run completed, so there is nothing to compare with a budget.")
+    comparisons = report.get("comparisons") or {}
+    if comparisons:
+        lines.append("")
+        lines.append("## Task-Effort Ratios (95% CI)")
+        lines.append("")
+        lines.append("| comparison | metric | ratio | 95% CI | distinguishable from 1.0 |")
+        lines.append("| --- | --- | ---: | --- | --- |")
+        for label, item in comparisons.items():
+            for metric_key, metric_label in (
+                ("weighted_tokens_ratio", "weighted tokens"),
+                ("cost_usd_ratio", "cost USD"),
+                ("wall_s_ratio", "wall seconds"),
+            ):
+                stat = item.get(metric_key)
+                if not isinstance(stat, dict):
+                    continue
+                lo, hi = stat.get("ci_95_low"), stat.get("ci_95_high")
+                ci_txt = f"{lo} – {hi}" if lo is not None and hi is not None else "n/a"
+                dist = "yes" if stat.get("distinguishable_from_one") else "no"
+                lines.append(f"| {label} | {metric_label} | {stat.get('ratio')} | {ci_txt} | {dist} |")
     verdict = report.get("verdict") or {}
     if verdict.get("blocking") or verdict.get("warnings"):
         lines.append("")
@@ -1030,7 +1085,13 @@ def _in_scratch_data_dir(run: Callable[[], Any]) -> Any:
 def run_matrix(tasks: List[Dict[str, Any]], arms: List[str], root: str, client: Any,
                runs: int = 1, max_steps: int = 12, budget_usd: float = 0.5,
                repos: Optional[List[str]] = None,
-               rules: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+               rules: Optional[Dict[str, str]] = None,
+               study_dir: str = "",
+               private_paths: Optional[List[str]] = None,
+               weights: Optional[Dict[str, float]] = None,
+               include_ci: bool = False) -> Dict[str, Any]:
+    from tokensafe.eval_study import StudyStore, compute_study_comparisons
+
     targets = list(dict.fromkeys(os.path.abspath(item) for item in (repos or [root])))
     # One budget for the whole run, split across repos, so -N targets cannot
     # silently multiply the spend.
@@ -1039,27 +1100,54 @@ def run_matrix(tasks: List[Dict[str, Any]], arms: List[str], root: str, client: 
     # docs/eval/latest.json is published from it.
     names = [os.path.basename(target.rstrip(os.sep)) or target for target in targets]
     labels = [name if names.count(name) == 1 else target for name, target in zip(names, targets)]
+    model_name = getattr(client, "model", "unknown")
+    denied = list(private_paths or [])
+    store: Optional[StudyStore] = None
+    done_keys: set = set()
+    if study_dir:
+        store = StudyStore(study_dir, repo_paths=targets)
+        store.ensure_compatible(
+            tasks=tasks,
+            arms=arms,
+            model=str(model_name),
+            max_steps=max_steps,
+            weights=weights,
+        )
+        denied.append(store.study_dir)
+        done_keys = store.completed_keys()
+
     def _run_all() -> List[Dict[str, Any]]:
         out: List[Dict[str, Any]] = []
         for target, label in zip(targets, labels):
-            for task in tasks:
-                for arm in arms:
-                    for _ in range(max(1, runs)):
-                        row = run_task(client, task, arm, target, max_steps, per_target_budget,
-                                       rules=rules)
+            for run_idx in range(1, max(1, runs) + 1):
+                for task in tasks:
+                    for arm in arms:
+                        if store and (label, run_idx, str(task["id"]), arm) in done_keys:
+                            continue
+                        row = run_task(
+                            client, task, arm, target, max_steps, per_target_budget,
+                            rules=rules, private_paths=denied or None, weights=weights,
+                        )
                         row["repo"] = label
+                        row["run"] = run_idx
                         out.append(row)
+                        if store:
+                            store.append_row(row)
         return out
 
     rows = _run_all()
+    if store is not None:
+        return store.build_report(weights_override=weights)
     report = {
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "repo": labels[0] if len(labels) == 1 else labels,
-        "model": getattr(client, "model", "unknown"),
+        "model": model_name,
         "runs_per_task": max(1, runs),
         "rows": rows,
     }
     report.update(summarize(rows))
+    if include_ci:
+        report["comparisons"] = compute_study_comparisons(rows, weights=weights)
     report["verdict"] = gate_verdict(report)
     return report
 

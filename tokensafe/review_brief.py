@@ -90,6 +90,11 @@ def render_markdown(report: ReviewReport) -> str:
         f"| Public Contracts Unchanged | `{'yes' if ev.contracts_unchanged else 'no (' + str(len(a.contract_changes)) + ' changed)'}` |",
     ])
 
+    if ev.unknowns:
+        lines.extend(["", "#### Unverified / Unknowns"])
+        for unk in ev.unknowns[:5]:
+            lines.append(f"- **`{_md_text(unk.get('area', 'unknown'))}`**: {_md_text(unk.get('reason', ''))} _(requires: `{_md_text(unk.get('requires', ''))}`)_")
+
     lines.extend(["", "#### 3. Attention Hotspots (Where Humans Should Look)"])
     if a.hotspots:
         for idx, h in enumerate(a.hotspots[:3], 1):
@@ -159,6 +164,10 @@ def render_terminal(report: ReviewReport) -> str:
         f"  {bold}Blast Radius:{reset} god_nodes={len(a.god_nodes_hit)}, dependents={len(a.blast_radius_files)}, routes={len(a.routes_affected)}, contracts_changed={len(a.contract_changes)}",
         f"  {bold}Verification:{reset} security={ev.security_guard} | secrets={ev.secret_scan} | syntax={ev.syntax_check} | tests={ev.tests_check} | critic={report.critic_status}",
     ]
+    if ev.unknowns:
+        lines.append(
+            f"  {bold}Unknowns:{reset}     " + "; ".join(f"{u.get('area')}: {u.get('reason')}" for u in ev.unknowns[:3])
+        )
 
     if a.hotspots:
         lines.append(f"\n  {bold}Attention Hotspots:{reset}")

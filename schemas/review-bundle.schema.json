@@ -1,0 +1,44 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://tokensafe.dev/schemas/review-bundle.schema.json",
+  "title": "TokenSafe Portable Verification Bundle",
+  "description": "Portable baseline behavior fingerprint pinned by SHA-256 for cross-branch and CI verification.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "verifier_revision",
+    "test_cmd",
+    "exit_code",
+    "stdout_sha256",
+    "stderr_sha256",
+    "cases",
+    "bundle_sha256"
+  ],
+  "properties": {
+    "schema_version": {"const": 1},
+    "verifier_revision": {"const": "tokensafe-bundle-v1"},
+    "base_sha": {"type": "string"},
+    "test_cmd": {"type": "string", "minLength": 1},
+    "exit_code": {"type": "integer"},
+    "stdout_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "stderr_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "compare_output_digest": {"type": "boolean"},
+    "tree_dependent_output": {
+      "type": "object",
+      "properties": {
+        "stdout": {"type": "boolean"},
+        "stderr": {"type": "boolean"}
+      }
+    },
+    "cases": {
+      "type": "object",
+      "additionalProperties": {"enum": ["passed", "failed", "skipped"]}
+    },
+    "withheld": {
+      "type": "object",
+      "additionalProperties": {"const": "withheld"}
+    },
+    "bundle_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+  },
+  "additionalProperties": false
+}

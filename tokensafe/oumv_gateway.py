@@ -2437,6 +2437,21 @@ class OUMVGateway:
                 "generated files). Start the runtime for a real dispatch, or pass a file path."
             )
 
+        unknowns: List[Dict[str, str]] = [
+            {
+                "area": "runtime_execution",
+                "reason": item,
+                "requires": "live_runtime" if "runtime" in item or "sandbox" in item or "async" in item else "test_execution",
+            }
+            for item in not_executed
+        ]
+        if status == "UNKNOWN":
+            unknowns.insert(0, {
+                "area": "static_target_missing",
+                "reason": "Target was not found in the static graph index (could be dynamic or generated).",
+                "requires": "live_runtime",
+            })
+
         result: Dict[str, Any] = {
             "status": status,
             "mode": "OFFLINE_STATIC_VERIFY",
@@ -2444,6 +2459,7 @@ class OUMVGateway:
             "action": action,
             "checks": checks,
             "scope": {"checked": checked, "notExecuted": not_executed, "mode": "static"},
+            "unknowns": unknowns,
             "requiresRuntime": True,
             "evidence": {
                 "provenance": "static",
