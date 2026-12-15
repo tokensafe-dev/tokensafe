@@ -1,9 +1,11 @@
 """Install hygiene: PATH dedupe and duplicate-channel detection."""
 
+import ctypes
 import os
+import subprocess
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from tokensafe import install_hygiene as hygiene
 
@@ -73,6 +75,7 @@ class ExeUpdateTest(unittest.TestCase):
         with patch.object(hygiene, "is_exe_install", return_value=True), \
              patch.object(hygiene, "_latest_version", return_value="99.0.0"), \
              patch.object(hygiene, "_download", side_effect=fake_download), \
+             patch.object(hygiene, "flush_console_input") as flush, \
              patch.object(hygiene.subprocess, "run", return_value=completed) as run:
             result = hygiene.update_exe(yes=True)
         self.assertTrue(result["ok"])
@@ -81,6 +84,8 @@ class ExeUpdateTest(unittest.TestCase):
         flags = run.call_args[0][0]
         self.assertIn("/VERYSILENT", flags)
         self.assertIn("/SUPPRESSMSGBOXES", flags)
+        self.assertIs(run.call_args.kwargs.get("stdin"), subprocess.DEVNULL)
+        flush.assert_called_once_with()
 
     def test_rejects_a_non_pe_download(self):
         def fake_download(_url, dest):
@@ -284,6 +289,30 @@ class SetupDownloadsTest(unittest.TestCase):
                                                                    "ts_no_such_dir")), [])
 
 
+class FlushConsoleInputTest(unittest.TestCase):
+    def test_noop_on_non_windows(self):
+        with patch.object(hygiene.os, "name", "posix"):
+            self.assertFalse(hygiene.flush_console_input())
+
+    def test_flushes_valid_std_input_handle_on_windows(self):
+        kernel32 = MagicMock()
+        kernel32.GetStdHandle.return_value = 42
+        kernel32.FlushConsoleInputBuffer.return_value = 1
+        with patch.object(hygiene.os, "name", "nt"), \
+             patch.object(ctypes, "WinDLL", return_value=kernel32, create=True):
+            self.assertTrue(hygiene.flush_console_input())
+        kernel32.GetStdHandle.assert_called_once_with(0xFFFFFFF6)
+        kernel32.FlushConsoleInputBuffer.assert_called_once_with(42)
+
+    def test_returns_false_on_invalid_handle_on_windows(self):
+        kernel32 = MagicMock()
+        kernel32.GetStdHandle.return_value = ctypes.c_void_p(-1).value
+        with patch.object(hygiene.os, "name", "nt"), \
+             patch.object(ctypes, "WinDLL", return_value=kernel32, create=True):
+            self.assertFalse(hygiene.flush_console_input())
+        kernel32.FlushConsoleInputBuffer.assert_not_called()
+
+
 class SilentExeUpdateReclaimsTheProxyTest(unittest.TestCase):
     """A silent Setup replaces the tree and provisions Python, then skips its
     interactive postinstall console (skipifsilent). `repair` covers MCP, hooks
@@ -294,7 +323,7 @@ class SilentExeUpdateReclaimsTheProxyTest(unittest.TestCase):
         calls = []
 
         def fake_run(args, **kwargs):
-            calls.append(args)
+            calls.append((args, kwargs))
             return type("P", (), {"returncode": 0})()
 
         with patch.object(hygiene, "canonical_bin_dir", return_value=bin_dir), \
@@ -307,17 +336,39 @@ class SilentExeUpdateReclaimsTheProxyTest(unittest.TestCase):
     def test_proxy_on_runs_before_the_mcp_restart(self):
         ran, calls = self._run(bin_dir=os.path.join("C:", "app", "bin"))
         self.assertEqual(ran, ["proxy on", "MCP restart"])
-        self.assertEqual([c[1:] for c in calls], [["proxy", "on"], ["repair", "--restart-mcp"]])
-        self.assertTrue(calls[0][0].endswith(os.path.join("bin", "tokensafe.cmd")))
+        self.assertEqual([args[1:] for args, _ in calls], [["proxy", "on"], ["repair", "--restart-mcp"]])
+        self.assertTrue(calls[0][0][0].endswith(os.path.join("bin", "tokensafe.cmd")))
+        for _, kwargs in calls:
+            self.assertIs(kwargs.get("stdin"), subprocess.DEVNULL)
 
     def test_no_restart_flag_keeps_the_proxy_step_only(self):
         ran, calls = self._run(restart_mcp=False, bin_dir=os.path.join("C:", "app", "bin"))
         self.assertEqual(ran, ["proxy on"])
         self.assertEqual(len(calls), 1)
+        self.assertIs(calls[0][1].get("stdin"), subprocess.DEVNULL)
 
     def test_no_bin_dir_is_not_a_crash(self):
         ran, calls = self._run(bin_dir="")
         self.assertEqual((ran, calls), ([], []))
+
+    def test_create_no_window_is_passed_when_supported(self):
+        with patch("tokensafe.installer.subprocess.CREATE_NO_WINDOW", 0x08000000, create=True):
+            ran, calls = self._run(restart_mcp=False, bin_dir=os.path.join("C:", "app", "bin"))
+        self.assertEqual(ran, ["proxy on"])
+        self.assertEqual(calls[0][1].get("creationflags"), 0x08000000)
+
+    def test_self_update_flushes_console_input_before_exit(self):
+        from tokensafe.installer import AgentInstaller
+
+        with patch("tokensafe.installer.os.name", "nt"), \
+             patch.object(hygiene, "is_exe_install", return_value=True), \
+             patch.object(hygiene, "update_exe", return_value={"ok": True, "action": "installed", "version": "5.16.10"}), \
+             patch.object(hygiene, "flush_console_input") as flush, \
+             patch.object(AgentInstaller, "_reclaim_after_exe_update", return_value=["proxy on"]):
+            with self.assertRaises(SystemExit) as ctx:
+                AgentInstaller.self_update(yes=True)
+        self.assertEqual(ctx.exception.code, 0)
+        flush.assert_called_once_with()
 
 
 if __name__ == "__main__":

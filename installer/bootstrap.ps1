@@ -255,6 +255,19 @@ function Write-PosixShim {
     [System.IO.File]::WriteAllText($Path, $content, $utf8NoBom)
 }
 
+function Write-CmdShimIfChanged {
+    param([string]$Path, [string]$Content)
+    if (Test-Path $Path) {
+        try {
+            $existing = [System.IO.File]::ReadAllText($Path, [System.Text.Encoding]::ASCII)
+            if ($existing -ceq $Content) { return }
+        } catch {
+            # Fall through and rewrite if the existing shim cannot be read.
+        }
+    }
+    [System.IO.File]::WriteAllText($Path, $Content, [System.Text.Encoding]::ASCII)
+}
+
 function New-CliShims {
     param([string]$Python)
     $bin = Join-Path $AppDir 'bin'
@@ -300,8 +313,8 @@ function New-CliShims {
         '@echo off',
         ('"{0}" "{1}" %*' -f $Python, $agyCmdTarget)
     ) -join "`r`n") + "`r`n"
-    Set-Content -Path (Join-Path $bin 'tokensafe.cmd') -Value $content -Encoding ASCII
-    Set-Content -Path (Join-Path $bin 'agy-tokens.cmd') -Value $agyContent -Encoding ASCII
+    Write-CmdShimIfChanged -Path (Join-Path $bin 'tokensafe.cmd') -Content $content
+    Write-CmdShimIfChanged -Path (Join-Path $bin 'agy-tokens.cmd') -Content $agyContent
     if (-not $isCheckout) {
         Write-PosixShim -Path $cli -Python $Python -Entry $cmdTarget
         Write-PosixShim -Path $agy -Python $Python -Entry $agyCmdTarget

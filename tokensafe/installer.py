@@ -4980,9 +4980,18 @@ WantedBy=default.target
             steps.append(("proxy on", ["proxy", "on"], 600))
         if restart_mcp:
             steps.append(("MCP restart", ["repair", "--restart-mcp"], 300))
+        run_base: Dict[str, Any] = {
+            "capture_output": True,
+            "text": True,
+            "stdin": subprocess.DEVNULL,
+        }
+        create_no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        if create_no_window:
+            run_base["creationflags"] = create_no_window
         for label, args, timeout in steps:
+            print(f"  Re-claiming with the new engine: {label} ...", flush=True)
             try:
-                subprocess.run([cmd, *args], capture_output=True, text=True, timeout=timeout)
+                subprocess.run([cmd, *args], timeout=timeout, **run_base)
                 ran.append(label)
             except Exception as exc:
                 print(f"  {YELLOW}⚠{RESET} {label} failed: {exc}")
@@ -5016,7 +5025,8 @@ WantedBy=default.target
                 elif result.get("ok") and action == "installed":
                     print(f"  {GREEN}✔{RESET} TokenSafe v{result.get('version')} installed.")
                     cls._reclaim_after_exe_update(restart_mcp=restart_mcp)
-                    print(f"  {CYAN}→{RESET} Restart your agent host to load the new engine.")
+                    print(f"  {CYAN}→{RESET} Restart your agent host to load the new engine.", flush=True)
+                    install_hygiene.flush_console_input()
                     sys.exit(0)
                 elif action == "declined":
                     print(f"  {YELLOW}⚠{RESET} Update cancelled.")
