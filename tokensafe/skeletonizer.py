@@ -298,6 +298,9 @@ class Skeletonizer:
             return cls._collapse_import_lines(res, ext) if (collapse_imports and keep_symbols) else res
         elif ext in (".css", ".scss", ".sass", ".less"):
             return cls._skeletonize_css(code, ext, keep_symbols=keep_symbols)
+        elif ext in (".md", ".mdx"):
+            if os.environ.get("TOKENSAFE_MD_SKELETON", "1").strip().lower() not in ("0", "false", "no", "off"):
+                return cls._skeletonize_markdown(code)
         return code
 
     _GD_FUNC_RE = re.compile(r"^(?:@\w+(?:\([^)]*\))?\s+)*(?:static\s+)?func\s+([A-Za-z_]\w*)")
@@ -850,6 +853,120 @@ class Skeletonizer:
         return "\n".join(out)
 
     @classmethod
+    def _skeletonize_markdown(cls, code: str) -> str:
+        """Structural outline for long Markdown/SKILL docs preserving headings, rules, tables & line ranges."""
+        lines = code.splitlines()
+        n = len(lines)
+        if n == 0:
+            return code
+
+        out: List[str] = []
+        i = 0
+
+        # Preserve YAML frontmatter intact
+        if lines[0].strip() == "---":
+            out.append(lines[0])
+            i = 1
+            while i < n:
+                out.append(lines[i])
+                if lines[i].strip() == "---":
+                    i += 1
+                    break
+                i += 1
+
+        heading_indices = [idx for idx in range(i, n) if re.match(r"^#{1,6}\s+\S", lines[idx])]
+        heading_end: dict = {}
+        for pos, h_idx in enumerate(heading_indices):
+            next_h = heading_indices[pos + 1] if pos + 1 < len(heading_indices) else n
+            heading_end[h_idx] = next_h
+
+        rule_kw_re = re.compile(r"\b(?:MUST|NEVER|IMPORTANT|WARNING|CAUTION|REQUIRED|DO NOT|ALWAYS)\b")
+        bullet_re = re.compile(r"^\s*(?:[-*+]|\d+\.)\s+")
+
+        prose_buf: List[Tuple[int, str]] = []
+
+        def flush_prose():
+            if not prose_buf:
+                return
+            if len(prose_buf) <= 4:
+                for _, l in prose_buf:
+                    out.append(l)
+            else:
+                first_ln, first_txt = prose_buf[0]
+                last_ln = prose_buf[-1][0]
+                out.append(first_txt)
+                out.append(f"<!-- ... {len(prose_buf) - 1} prose lines folded [L{first_ln + 1}-L{last_ln}] -->")
+            prose_buf.clear()
+
+        while i < n:
+            line = lines[i]
+            stripped = line.strip()
+
+            fence_m = re.match(r"^(`{3,}|~{3,})(.*)$", stripped)
+            if fence_m:
+                flush_prose()
+                fence_char = fence_m.group(1)[0]
+                fence_len = len(fence_m.group(1))
+                start_ln = i + 1
+                block_lines = [line]
+                i += 1
+                while i < n:
+                    block_lines.append(lines[i])
+                    s2 = lines[i].strip()
+                    if s2.startswith(fence_char * fence_len) and s2 == fence_char * len(s2):
+                        i += 1
+                        break
+                    i += 1
+                if len(block_lines) <= 10:
+                    out.extend(block_lines)
+                else:
+                    end_ln = start_ln + len(block_lines) - 1
+                    out.extend(block_lines[:3])
+                    out.append(f"<!-- ... {len(block_lines) - 4} code lines folded [L{start_ln + 3}-L{end_ln - 1}] -->")
+                    out.append(block_lines[-1])
+                continue
+
+            if re.match(r"^#{1,6}\s+\S", line):
+                flush_prose()
+                end_ln = heading_end.get(i, n)
+                out.append(f"{line} <!-- [L{i + 1}-L{end_ln}] -->")
+                i += 1
+                continue
+
+            if stripped.startswith("|") and "|" in stripped[1:]:
+                flush_prose()
+                tbl_start = i + 1
+                tbl_rows = []
+                while i < n and lines[i].strip().startswith("|"):
+                    tbl_rows.append(lines[i])
+                    i += 1
+                if len(tbl_rows) <= 12:
+                    out.extend(tbl_rows)
+                else:
+                    out.extend(tbl_rows[:8])
+                    out.append(f"| ... ({len(tbl_rows) - 8} more rows [L{tbl_start + 8}-L{tbl_start + len(tbl_rows) - 1}]) |")
+                continue
+
+            if not stripped:
+                flush_prose()
+                if not out or out[-1] != "":
+                    out.append("")
+                i += 1
+                continue
+
+            if (bullet_re.match(line) and len(line) <= 160) or rule_kw_re.search(line):
+                flush_prose()
+                out.append(line)
+                i += 1
+                continue
+
+            prose_buf.append((i + 1, line))
+            i += 1
+
+        flush_prose()
+        return "\n".join(out)
+
+    @classmethod
     def prune(cls, max_files: int = 5000, max_age_days: float = 30.0) -> int:
         """Bounds the rendered-skeleton cache and returns the removed count.
 
@@ -887,7 +1004,13 @@ class Skeletonizer:
         return removed
 
     @classmethod
-    def get_skeleton_file(cls, original_path: str, target_symbol: Optional[str] = None, dep_mode: str = "signature") -> Tuple[Optional[str], int, int]:
+    def get_skeleton_file(
+        cls,
+        original_path: str,
+        target_symbol: Optional[str] = None,
+        dep_mode: str = "signature",
+        max_target_tokens: int = 2200,
+    ) -> Tuple[Optional[str], int, int]:
         """
         Reads original_path, checks mtime cache, generates skeleton if modified or absent.
         If target_symbol is provided, applies Graph-Guided AST skeletonization retaining 1-hop dependencies.
@@ -943,11 +1066,22 @@ class Skeletonizer:
             return None, 0, 0
 
         lines_count = len(code.splitlines())
-        if lines_count < cls.MIN_SKELETON_LINES:
+        ext = os.path.splitext(original_path)[1].lower()
+        is_skill = os.path.basename(original_path).lower() == "skill.md"
+        if ext in (".md", ".mdx"):
+            if os.environ.get("TOKENSAFE_MD_SKELETON", "1").strip().lower() in ("0", "false", "no", "off"):
+                return None, 0, 0
+            if is_skill and os.environ.get("TOKENSAFE_MD_SKELETON_SKILLS", "1").strip().lower() in ("0", "false", "no", "off"):
+                return None, 0, 0
+            min_md_lines = 300 if is_skill else 250
+            if lines_count < min_md_lines:
+                return None, 0, 0
+        elif lines_count < cls.MIN_SKELETON_LINES:
             return None, 0, 0
 
-        ext = os.path.splitext(original_path)[1]
-        
+        orig_tokens = count_tokens(code)
+        budget_capped = False
+
         # If target symbol specified, use Graph-Guided skeletonization only if symbol is present
         if target_symbol:
             try:
@@ -961,6 +1095,9 @@ class Skeletonizer:
                     skeleton_content = cls.skeletonize_code(code, ext)
             except Exception:
                 skeleton_content = cls.skeletonize_code(code, ext)
+            if max_target_tokens > 0 and count_tokens(skeleton_content) > max_target_tokens and count_tokens(skeleton_content) >= orig_tokens * 0.5:
+                skeleton_content = cls.skeletonize_code(code, ext)
+                budget_capped = True
         else:
             skeleton_content = cls.skeletonize_code(code, ext)
 
@@ -968,17 +1105,23 @@ class Skeletonizer:
         from tokensafe.dependency_prefetcher import DependencyPrefetcher
         prefetch_block, saved_dep_tokens = DependencyPrefetcher.prefetch_for_file(original_path)
 
-        orig_tokens = count_tokens(code)
         skel_tokens = count_tokens(skeleton_content)
 
         if skel_tokens >= orig_tokens * 0.7:
             return None, 0, 0
 
-        if target_symbol:
+        if target_symbol and not budget_capped:
+            dep_desc = "1-hop deps as signatures" if dep_mode == "signature" else "target & 1-hop dependencies kept full"
             header_comment = (
-                f"// [TokenSafe Graph-Guided Skeleton for '{target_symbol}': target & 1-hop dependencies kept full]\n\n"
+                f"// [TokenSafe Graph-Guided Skeleton for '{target_symbol}': {dep_desc}]\n\n"
             ) if ext != ".py" else (
-                f"# [TokenSafe Graph-Guided Skeleton for '{target_symbol}': target & 1-hop dependencies kept full]\n\n"
+                f"# [TokenSafe Graph-Guided Skeleton for '{target_symbol}': {dep_desc}]\n\n"
+            )
+        elif budget_capped:
+            header_comment = (
+                f"// [TOCP AST Skeleton: symbol '{target_symbol}' exceeds single-target budget; inspect a specific method or narrow line range]\n\n"
+            ) if ext != ".py" else (
+                f"# [TOCP AST Skeleton: symbol '{target_symbol}' exceeds single-target budget; inspect a specific method or narrow line range]\n\n"
             )
         else:
             header_comment = (

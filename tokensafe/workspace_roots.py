@@ -294,6 +294,49 @@ def resolve_input_path(
     return None, _meta(None, None, raw_s, False), _not_found_error(raw_s, tried, known)
 
 
+_REPO_MARKERS = (".git", "pyproject.toml", "package.json", "go.mod", "Cargo.toml")
+
+
+def _nearest_git_root(path: str) -> Optional[str]:
+    cur = path if os.path.isdir(path) else os.path.dirname(path)
+    home = os.path.realpath(os.path.expanduser("~"))
+    while cur and cur != os.path.dirname(cur):
+        if os.path.realpath(cur) == home or is_plugin_or_system_dir(cur):
+            break
+        if os.path.exists(os.path.join(cur, ".git")):
+            return os.path.realpath(cur)
+        cur = os.path.dirname(cur)
+    return None
+
+
+def _discover_repo_root(paths: List[str]) -> Optional[str]:
+    """Walk up from commonpath(paths) to a single repo/project root, else None."""
+    if not paths:
+        return None
+    try:
+        common = os.path.commonpath([os.path.realpath(os.path.abspath(p)) for p in paths])
+    except ValueError:
+        return None
+    cur = common if os.path.isdir(common) else os.path.dirname(common)
+    home = os.path.realpath(os.path.expanduser("~"))
+    git_roots = {_nearest_git_root(p) for p in paths}
+    git_roots.discard(None)
+    if len(git_roots) > 1:
+        return None
+    while cur and cur != os.path.dirname(cur):
+        real_cur = os.path.realpath(cur)
+        if real_cur == home or is_plugin_or_system_dir(real_cur):
+            break
+        if any(os.path.exists(os.path.join(real_cur, m)) for m in _REPO_MARKERS):
+            if git_roots and real_cur not in git_roots:
+                # Never climb past an inner .git boundary into a parent monorepo dir
+                cur = os.path.dirname(cur)
+                continue
+            return real_cur
+        cur = os.path.dirname(cur)
+    return None
+
+
 def rebase_edits(
     edits: Any,
     *,
@@ -342,11 +385,15 @@ def rebase_edits(
         if candidates:
             base = sorted(candidates, key=len, reverse=True)[0]
         else:
-            return edits, None, (
-                "absolute edit path(s) span no single known root: "
-                f"{', '.join(absolutes)} (known roots: {_fmt_roots(known)}). "
-                "Pass 'cwd' (the repo root) plus repo-relative 'path' values; one call edits one root."
-            )
+            discovered = _discover_repo_root(absolutes)
+            if discovered and all(_within(discovered, p) for p in absolutes):
+                base = discovered
+            else:
+                return edits, None, (
+                    "absolute edit path(s) span no single known root: "
+                    f"{', '.join(absolutes)} (known roots: {_fmt_roots(known)}). "
+                    "Pass 'cwd' (the repo root) plus repo-relative 'path' values; one call edits one root."
+                )
 
     normalized: List[Any] = []
     for item in edits:

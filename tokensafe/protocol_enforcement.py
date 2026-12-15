@@ -16,7 +16,7 @@ import os
 import re
 import shlex
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 MODE_OFF = "off"
 MODE_ADVISE = "advise"
@@ -26,6 +26,7 @@ _MODES = (MODE_OFF, MODE_ADVISE, MODE_DENY)
 DEFAULT_MIN_LINES = 250
 DEFAULT_MIN_BYTES = 8000
 DEFAULT_MAX_DENIALS = 3
+DEFAULT_MAX_BOUNDED_LINES = 200
 # Per-agent defaults for unbounded code reads. ZCode serves a 64-message
 # window and its sessions read 150-400 line TSX files whole; the generic
 # 250-line/8KB bar let all but one slip by (session 37f4b0ab, 2026-12-15).
@@ -39,6 +40,7 @@ CODE_EXTS = {
     ".py", ".ts", ".tsx", ".js", ".jsx", ".go", ".rs", ".java", ".kt", ".swift",
     ".c", ".cpp", ".h", ".hpp", ".cs", ".rb", ".php", ".vue", ".svelte",
 }
+WIDE_READ_EXTS = CODE_EXTS | {".css", ".scss", ".sass", ".less"}
 
 # Modern MCP surface plus the legacy FULL_TOOLS names. Bare ambiguous host
 # names (list_dir, grep, glob) are deliberately excluded: a host's native
@@ -375,21 +377,70 @@ def _repeat_read_in_session(session_id: str, path: str) -> bool:
         return False
 
 
+def _max_bounded_lines() -> int:
+    raw = os.environ.get("TOKENSAFE_MAX_BOUNDED_READ_LINES")
+    try:
+        return max(50, int(raw)) if raw not in (None, "") else DEFAULT_MAX_BOUNDED_LINES
+    except (TypeError, ValueError):
+        return DEFAULT_MAX_BOUNDED_LINES
+
+
+def _extract_read_bounds(tool_input: Dict[str, Any]) -> Tuple[Optional[int], Optional[int], Optional[int]]:
+    def _to_int(val: Any) -> Optional[int]:
+        if val is None or val == "":
+            return None
+        try:
+            return int(val)
+        except (TypeError, ValueError):
+            return None
+
+    start = None
+    for k in ("StartLine", "startLine", "start_line", "offset"):
+        start = _to_int(tool_input.get(k))
+        if start is not None:
+            break
+    end = None
+    for k in ("EndLine", "endLine", "end_line"):
+        end = _to_int(tool_input.get(k))
+        if end is not None:
+            break
+    limit = _to_int(tool_input.get("limit"))
+    return start, end, limit
+
+
 def read_facts(tool_input: Dict[str, Any], cwd: str = "",
                agent: str = "", session_id: str = "") -> Optional[Dict[str, Any]]:
-    """Facts for an unbounded read of a large code file, else None.
+    """Facts for an unbounded or overly wide read of a large code/CSS file, else None.
 
     A repeated Read of the same code file within one session counts as a
     bypass at a lower size floor (REPEAT_READ_MIN_*): the context already
     holds the first copy."""
     if not isinstance(tool_input, dict):
         return None
-    if any(tool_input.get(key) is not None for key in _READ_BOUND_KEYS):
-        return None
+    has_any_bound = any(tool_input.get(key) is not None for key in _READ_BOUND_KEYS)
+    max_bounded = _max_bounded_lines()
+    is_wide_range = False
+    if has_any_bound:
+        start, end, limit = _extract_read_bounds(tool_input)
+        if limit is not None and limit <= max_bounded:
+            return None
+        if start is not None and end is not None:
+            if (end - start + 1) <= max_bounded:
+                return None
+            is_wide_range = True
+        elif start is not None and end is None and limit is None:
+            # StartLine without EndLine/limit reads to EOF unless clamped.
+            is_wide_range = True
+        elif limit is not None and limit > max_bounded:
+            is_wide_range = True
+        else:
+            return None
     path = _resolve_path(tool_input, cwd)
     if not path or not os.path.isfile(path):
         return None
-    if os.path.splitext(path)[1].lower() not in CODE_EXTS:
+    ext = os.path.splitext(path)[1].lower()
+    allowed_exts = WIDE_READ_EXTS if is_wide_range else CODE_EXTS
+    if ext not in allowed_exts:
         return None
     try:
         opts = _options(agent)
@@ -409,6 +460,7 @@ def read_facts(tool_input: Dict[str, Any], cwd: str = "",
             "bytes": size,
             "tokens": max(1, size // 4),
             "repeat": bool(repeat),
+            "wide_range": bool(is_wide_range),
         }
     except Exception:
         return None

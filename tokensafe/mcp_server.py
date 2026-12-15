@@ -1684,8 +1684,7 @@ TOOLS = [{'name': 'smart_read_file',
                                  'command': {'type': 'string'},
                                  'code': {'type': 'string'},
                                  'program': {'type': 'string',
-                                             'description': 'compute: restricted Python; INPUT={root, files}; '
-                                                            'assign RESULT'},
+                                             'description': 'compute: Python; INPUT={root, files:[{path,text}]}; stdlib only (no os); set RESULT'},
                                  'paths': {'type': 'array',
                                            'items': {'type': 'string'}},
                                  'max_result_bytes': {'type': 'integer'},
@@ -3650,7 +3649,7 @@ def _run_compute_action(args: dict) -> dict:
         program,
         paths,
         root=root,
-        timeout_ms=args.get("timeout_ms") or 5000,
+        timeout_ms=args.get("timeout_ms") or 12000,
         max_result_bytes=args.get("max_result_bytes") or 65536,
     )
     ok = bool(result.get("ok"))
@@ -7353,6 +7352,11 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                     verify_timeout = max(1, int(args.get("verify_timeout_sec")))
                 except (TypeError, ValueError):
                     pass
+            try:
+                _outer_budget = _tool_timeout("apply_edits", args)
+                verify_timeout = min(verify_timeout, max(3, int(_outer_budget - 4.0)))
+            except Exception:
+                pass
             strict_verify = bool(args.get("strict_verify", False))
             raw_cwd = args.get("root") or args.get("cwd")
             active_ws = _workspace_root()
@@ -7680,7 +7684,18 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                 if verify_implicit:
                     lines.append("  ↳ verify ran by default (verify='auto'); pass verify='off' to skip it")
                 if v.get("output"):
-                    lines.append("```text\n" + v["output"] + "\n```")
+                    out_txt = str(v["output"])
+                    if len(out_txt) > 1800:
+                        try:
+                            from tokensafe.stash import stash_block
+                            _vh, _ = stash_block(out_txt, source="inline_verify")
+                        except Exception:
+                            _vh = ""
+                        head = out_txt[:900].rstrip()
+                        tail = out_txt[-700:].lstrip()
+                        note_h = f" (full output stashed as #{_vh}; run_helper(action='expand', hash='{_vh}'))" if _vh else ""
+                        out_txt = f"{head}\n... [truncated {len(out_txt) - 1600} chars]{note_h}\n{tail}"
+                    lines.append("```text\n" + out_txt + "\n```")
                 elif v.get("error"):
                     lines.append(f"Error: {v['error']}")
 
@@ -8837,11 +8852,11 @@ def _tool_timeout(tool_name: str, tool_args: dict) -> float:
     """
     if tool_name in ("apply_edits", "edit_file", "delete_range", "move_range", "rename_symbol"):
         raw_verify = tool_args.get("verify")
+        explicit_off = str(raw_verify).strip().lower() in ("off", "false", "0", "no") if raw_verify not in (None, "") else False
         implicit = raw_verify in (None, "") and _verify_default_enabled()
-        has_verify = bool(raw_verify) or implicit
-        # The handler gives an explicit verify the same _default_verify_timeout()
-        # budget as the implicit one; a 30 s fallback here cut a 40-120 s suite at
-        # 35 s while its edits were already on disk and its worker kept running.
+        has_verify = (bool(raw_verify) and not explicit_off) or implicit
+        if explicit_off:
+            return max(MCP_TOOL_TIMEOUT, 15.0)
         fallback = _default_verify_timeout()
         try:
             declared = int(tool_args.get("verify_timeout_sec") or (fallback if has_verify else 0))
@@ -8849,6 +8864,7 @@ def _tool_timeout(tool_name: str, tool_args: dict) -> float:
             declared = fallback if has_verify else 0
         if declared > 0:
             return min(max(MCP_TOOL_TIMEOUT, declared + 5.0), 180.0)
+        return MCP_TOOL_TIMEOUT
     if tool_name in ("review_gatekeeper", "review") or (
         tool_name == "run_helper" and str(tool_args.get("action") or "").strip().lower() == "review"
     ):
@@ -8874,6 +8890,12 @@ def _tool_timeout(tool_name: str, tool_args: dict) -> float:
         # Graph-backed calls may pay a one-time cold crawl; it is cached on disk, so
         # the next call is milliseconds. TOKENSAFE_MCP_GRAPH_TIMEOUT tunes the ceiling.
         return max(MCP_TOOL_TIMEOUT, MCP_GRAPH_TIMEOUT)
+    if tool_name == "run_helper" and str(tool_args.get("action") or "").strip().lower() == "compute":
+        try:
+            declared_ms = int(tool_args.get("timeout_ms") or 12000)
+        except (TypeError, ValueError):
+            declared_ms = 12000
+        return min(max(MCP_TOOL_TIMEOUT, declared_ms / 1000.0 + 5.0), 25.0)
     if tool_name == "run_helper" and str(tool_args.get("action") or "").lower() in ("bundle-probe", "bundle_probe"):
         # Network probe: honour the caller's declared budget plus a margin so the
         # transport never cuts the call after its chunks were already fetched.

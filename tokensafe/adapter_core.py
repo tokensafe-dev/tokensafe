@@ -643,6 +643,54 @@ def record_read_seen(
     except Exception:
         return None
 
+
+def check_and_record_read_dedupe(
+    session_id: str,
+    real_path: str,
+    range_key: str,
+    mtime_ns: int,
+    size: int,
+    *,
+    tokens: int = 0,
+    checkpoint_epoch: int = 0,
+) -> Tuple[bool, int]:
+    """Check and record an unchanged slice/skeleton read for a session.
+
+    Returns ``(is_hit, cached_tokens)``. Invalidates automatically when
+    ``sig`` ([mtime_ns, size]) or ``checkpoint_epoch`` changes.
+    """
+    if not session_id or not real_path or not _read_dedupe_enabled():
+        return False, 0
+    try:
+        dedupe_key = f"{session_id}::{real_path}::{range_key}"
+        state = _load_read_dedupe_state()
+        entry = state.get(dedupe_key)
+        sig = [int(mtime_ns), int(size)]
+        if (
+            isinstance(entry, dict)
+            and entry.get("sig") == sig
+            and int(entry.get("checkpoint_epoch") or 0) == int(checkpoint_epoch)
+        ):
+            cached_tok = int(entry.get("tokens") or tokens or 0)
+            entry["hits"] = int(entry.get("hits") or 1) + 1
+            entry["ts"] = time.time()
+            if tokens > 0 and not entry.get("tokens"):
+                entry["tokens"] = int(tokens)
+            state[dedupe_key] = entry
+            _save_read_dedupe_state(state)
+            return True, cached_tok
+        state[dedupe_key] = {
+            "sig": sig,
+            "checkpoint_epoch": int(checkpoint_epoch),
+            "hits": 1,
+            "tokens": int(tokens or max(1, size // 4)),
+            "ts": time.time(),
+        }
+        _save_read_dedupe_state(state)
+        return False, 0
+    except Exception:
+        return False, 0
+
 def guard_read(
     file_path: str,
     agent: str,
@@ -928,7 +976,7 @@ def _edit_replacements(tool_input: Dict[str, Any]) -> List[str]:
                 return
 
     _take(tool_input)
-    items = tool_input.get("edits")
+    items = tool_input.get("edits") if isinstance(tool_input.get("edits"), list) else tool_input.get("Edits")
     if isinstance(items, list):
         for item in items:
             if isinstance(item, dict):
@@ -949,7 +997,7 @@ def _edit_originals(tool_input: Dict[str, Any]) -> List[str]:
                 return
 
     _take(tool_input)
-    items = tool_input.get("edits")
+    items = tool_input.get("edits") if isinstance(tool_input.get("edits"), list) else tool_input.get("Edits")
     if isinstance(items, list):
         for item in items:
             if isinstance(item, dict):
@@ -988,9 +1036,12 @@ def guard_edit_rewrite(
 
     replacement = "\n".join(replacements)
     replacement_tokens = max(1, count_tokens(replacement))
+    originals = _edit_originals(tool_input)
+    original_tokens = sum(count_tokens(o) for o in originals) if originals else 0
     file_tokens = max(1, count_tokens(existing_text))
     ratio = replacement_tokens / file_tokens
-    if ratio < float(os.environ.get("TOKENSAFE_EDIT_REWRITE_RATIO", "0.6")):
+    abs_threshold = _env_int("TOKENSAFE_EDIT_REWRITE_ABS_TOKENS", 2500)
+    if ratio < float(os.environ.get("TOKENSAFE_EDIT_REWRITE_RATIO", "0.6")) and (replacement_tokens + original_tokens) < abs_threshold:
         return result
 
     mode = output_guard_mode()
@@ -999,7 +1050,6 @@ def guard_edit_rewrite(
     # What hunks carrying only the changed lines would have cost to emit. The
     # old text is not always in the payload; then the overspend is unknown.
     overspend_tokens: Optional[int] = None
-    originals = _edit_originals(tool_input)
     if len(originals) == len(replacements):
         surgical_edit_tokens = sum(
             _changed_lines_tokens(old, new)[1] for old, new in zip(originals, replacements)
@@ -1035,9 +1085,8 @@ def guard_edit_rewrite(
         return _emit("allow", "")
     return _emit(
         "ask",
-        f"TokenSafe Output Guard: this Edit re-emits ~{ratio:.0%} of '{os.path.basename(file_path)}' "
-        f"({replacement_tokens} vs {file_tokens} tokens). Prefer apply_edits with narrow hunks "
-        f"(target + replacement); use a true rewrite only when the file really changes wholesale.",
+        f"TokenSafe Output Guard: this Edit emits ~{replacement_tokens} tokens (~{ratio:.0%} of '{os.path.basename(file_path)}'). "
+        f"Prefer tokensafe:edit_file with start_line/end_line (omits target text) or narrow hunks.",
     )
 
 

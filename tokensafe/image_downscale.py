@@ -115,7 +115,8 @@ class ImageDownscaler:
         cls,
         image_path: str,
         max_edge: int = 1024,
-        cache_dir: Optional[str] = None
+        cache_dir: Optional[str] = None,
+        convert_large_png_to_jpeg: bool = True,
     ) -> Dict[str, Any]:
         """
         Downscales an image if max(width, height) > max_edge.
@@ -187,13 +188,25 @@ class ImageDownscaler:
             with Image.open(image_path) as img:
                 resample_filter = getattr(Image.Resampling, "LANCZOS", Image.LANCZOS if hasattr(Image, "LANCZOS") else 1)
                 resized = img.resize((new_w, new_h), resample=resample_filter)
-                if ext in (".jpg", ".jpeg", ".bmp") and resized.mode in ("RGBA", "LA", "P"):
-                    resized = resized.convert("RGB")
-                resized.save(optimized_path)
+                opaque_large_png = (
+                    convert_large_png_to_jpeg
+                    and ext == ".png"
+                    and orig_bytes > 250 * 1024
+                    and resized.mode not in ("RGBA", "LA", "PA")
+                    and "transparency" not in (img.info or {})
+                )
+                if opaque_large_png:
+                    optimized_path = os.path.join(target_dir, f"{cache_key}.jpg")
+                    if resized.mode != "RGB":
+                        resized = resized.convert("RGB")
+                    resized.save(optimized_path, format="JPEG", quality=80, optimize=True)
+                else:
+                    if ext in (".jpg", ".jpeg", ".bmp") and resized.mode in ("RGBA", "LA", "P"):
+                        resized = resized.convert("RGB")
+                    resized.save(optimized_path)
                 engine_used = "pillow"
         except Exception:
             engine_used = None
-
         # 2. Try macOS sips if Pillow failed or was unavailable
         if not engine_used and shutil.which("sips"):
             try:

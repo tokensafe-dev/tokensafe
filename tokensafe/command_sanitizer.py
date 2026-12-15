@@ -347,22 +347,31 @@ class CommandSanitizer:
             # git status: compact porcelain format + bounded output (a long-lived
             # monorepo branch can list hundreds of untracked files)
             if subcmd == "status":
-                if "--porcelain" not in sub_args and "-s" not in sub_args and "-uno" not in sub_args and "--untracked-files" not in stage:
+                if "--porcelain" not in sub_args and "-s" not in sub_args and "--short" not in sub_args and "-uno" not in sub_args and "--untracked-files" not in stage:
                     new_stage = re.sub(r"\b(git(?:\s+-C\s+\S+)?\s+status)\b", r"\1 --porcelain", stage, count=1)
                     return new_stage, 1500, "Switched git status to compact porcelain output, capped to 200 lines", cls._CAP_LINES_200
+                if ("-s" in sub_args or "--short" in sub_args) and not cls._has_redirect(stage):
+                    return stage, 1200, "Capped short git status output to 200 lines", cls._CAP_LINES_200
 
-            # git diff: exclude lockfiles/bundles when diffing unscoped repository
+            # git diff: exclude lockfiles/bundles and cap oversized diff output
             if subcmd == "diff":
+                has_unified = any(a == "-U" or a.startswith(("-U", "--unified")) for a in sub_args)
                 if not any(a.startswith(":!") for a in sub_args) and ":!" not in stage \
                         and not any(cls._git_diff_reports_files(a) for a in sub_args):
                     has_path = any(not a.startswith("-") and not cls._GIT_REF_RE.match(a) for a in sub_args)
                     if not has_path:
                         excludes_str = " ".join(cls.LOCKFILE_EXCLUDES)
-                        if " -- " in stage or stage.rstrip().endswith(" --"):
-                            new_stage = f"{stage.rstrip()} {excludes_str}"
+                        base_diff = stage.rstrip()
+                        if not has_unified:
+                            base_diff = re.sub(r"\b(git(?:\s+-C\s+\S+)?\s+diff)\b", r"\1 -U1", base_diff, count=1)
+                        if " -- " in base_diff or base_diff.endswith(" --"):
+                            new_stage = f"{base_diff} {excludes_str}"
                         else:
-                            new_stage = f"{stage.rstrip()} -- {excludes_str}"
-                        return new_stage, 3500, "Excluded lockfiles/bundles from git diff", None
+                            new_stage = f"{base_diff} -- {excludes_str}"
+                        return new_stage, 3500, "Excluded lockfiles/bundles from git diff", cls._CAP_LINES_200
+                    if not has_unified and not cls._has_redirect(stage):
+                        new_stage = re.sub(r"\b(git(?:\s+-C\s+\S+)?\s+diff)\b", r"\1 -U1", stage, count=1)
+                        return new_stage, 1800, "Capped scoped git diff context and lines", cls._CAP_LINES_200
 
             # git log: cap unbounded commit history
             elif subcmd == "log":
@@ -455,6 +464,22 @@ class CommandSanitizer:
         py_dev_guard = cls._optimize_python_dev_stage(stage, cwd)
         if py_dev_guard:
             return py_dev_guard
+
+        # Verbose inline scripts (python3 -c / node -e): wrap with tokensafe wrap
+        # to fold >40-line output before host 10.4KB truncation forces output.txt reads.
+        if (
+            cmd_tok in ("python", "python3", "node")
+            and len(stage) >= 80
+            and any(a in ("-c", "-e", "--eval") for a in cmd_args)
+            and not cls._has_redirect(stage)
+            and "|" not in stage
+            and "<<" not in stage
+            and not stage.rstrip().endswith("&")
+            and not cls._TOKENSAFE_WRAP_RE.search(stage)
+            and not cls._TOKENSAFE_TESTS_RE.search(stage)
+            and cls._is_tokensafe_available()
+        ):
+            return f"tokensafe wrap {shlex.quote(stage)}", 1500, "Wrapped verbose inline script with tokensafe wrap to bound output", None
 
         # find: prune unbounded recursion on simple directory crawls (avoid breaking -o / -exec / -delete expressions)
         if cmd_tok == "find" and "node_modules" not in stage and ".git" not in stage:
@@ -978,7 +1003,9 @@ class CommandSanitizer:
     # module has a name here.
     RULES: Dict[str, Tuple[str, str]] = {
         "Switched git status to compact porcelain output, capped to 200 lines": ("git-status-compact", "git"),
+        "Capped short git status output to 200 lines": ("git-status-short-cap", "git"),
         "Excluded lockfiles/bundles from git diff": ("git-diff-no-lockfiles", "git"),
+        "Capped scoped git diff context and lines": ("git-diff-scoped-cap", "git"),
         "Capped unbounded git log to 10 entries": ("git-log-cap", "git"),
         "Excluded lockfiles from git grep and capped output": ("git-grep-no-lockfiles", "git"),
         "Capped git show patch output": ("git-show-patch-cap", "git"),
@@ -999,6 +1026,7 @@ class CommandSanitizer:
         "Capped curl stdout to 4096 bytes": ("curl-stdout-cap", "network"),
         "Piped sensitive config output through `tokensafe redact`": ("sensitive-read-redacted", "secrets"),
         "Routed Vite+React dev server through zero-footprint detached `tokensafe dev --detach` for live OUMV": ("vite-dev-detached", "dev"),
+        "Wrapped verbose inline script with tokensafe wrap to bound output": ("inline-script-wrapped", "script"),
     }
 
     @classmethod

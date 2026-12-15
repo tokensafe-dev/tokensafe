@@ -176,11 +176,68 @@ def _boundary(records: Sequence[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     for rec in reversed(records):
         if not isinstance(rec, dict):
             continue
+        if str(rec.get("type") or "").upper() == "CHECKPOINT":
+            return rec
         if str(rec.get("type") or "") == "system" and str(rec.get("subtype") or "") == "compact_boundary":
             return rec
         if rec.get("compactMetadata") or rec.get("compact_metadata"):
             return rec
     return None
+
+
+def _latest_checkpoint_step(transcript_path: str) -> Optional[int]:
+    """Fast tail-first scan for the latest compaction boundary step index."""
+    if not transcript_path or not os.path.exists(transcript_path):
+        return None
+    tail_bytes = 131072
+    try:
+        size = os.path.getsize(transcript_path)
+    except OSError:
+        return None
+
+    def _scan_lines(lines_iter: Iterable[str]) -> Optional[int]:
+        latest: Optional[int] = None
+        for idx, raw in enumerate(lines_iter):
+            raw = raw.strip()
+            if not raw:
+                continue
+            if '"CHECKPOINT"' not in raw and '"compact_boundary"' not in raw and '"compactMetadata"' not in raw and '"compact_metadata"' not in raw:
+                continue
+            try:
+                rec = json.loads(raw)
+            except Exception:
+                continue
+            if not isinstance(rec, dict):
+                continue
+            rtype = str(rec.get("type") or "")
+            if (
+                rtype.upper() == "CHECKPOINT"
+                or (rtype == "system" and str(rec.get("subtype") or "") == "compact_boundary")
+                or rec.get("compactMetadata")
+                or rec.get("compact_metadata")
+            ):
+                step_val = rec.get("step_index")
+                try:
+                    step_int = int(step_val) if step_val is not None else idx
+                except (TypeError, ValueError):
+                    step_int = idx
+                if latest is None or step_int > latest:
+                    latest = step_int
+        return latest
+
+    try:
+        with open(transcript_path, "rb") as fh:
+            if size > tail_bytes:
+                fh.seek(-tail_bytes, os.SEEK_END)
+                fh.readline()
+            chunk = fh.read().decode("utf-8", errors="replace")
+        found = _scan_lines(chunk.splitlines())
+        if found is not None or size <= tail_bytes:
+            return found
+        with open(transcript_path, "r", encoding="utf-8", errors="replace") as fh:
+            return _scan_lines(fh)
+    except OSError:
+        return None
 
 
 def _preserved_ids(boundary: Optional[Dict[str, Any]]) -> set:
@@ -238,7 +295,13 @@ def _orientation(records: Sequence[Dict[str, Any]]) -> Dict[str, str]:
         _text, digest = HistoryCompactor.build_orientation_digest(
             list(records), read_files, edited_files, commands
         )
-        return digest if isinstance(digest, dict) else {}
+        if not isinstance(digest, dict):
+            return {}
+        merged_files = sorted(edited_files) + [f for f in sorted(read_files) if f not in edited_files]
+        if merged_files:
+            digest = dict(digest)
+            digest["_files"] = merged_files[:6]
+        return digest
     except Exception:
         return {}
 
@@ -440,6 +503,11 @@ def _build_digest(
         lines.append(f"Goal: {goal or DEFAULT_GOAL}")
         lines.append(f"Last state: {orientation.get('last_state') or 'previous turns folded'}")
         lines.append(f"Next focus: {focus or 'continue without re-reading folded files'}")
+        known_files = orientation.get("_files") or []
+        if known_files:
+            files_line = f"Files already read/edited: {', '.join(known_files[:6])}"
+            if sum(len(p) + 1 for p in lines) + len(files_line) + 1 <= max_chars - 120:
+                lines.append(files_line)
     lines.extend(decision_lines)
     if run_line:
         lines.append(run_line)
@@ -493,14 +561,25 @@ def consume_digest(
 ) -> Optional[str]:
     """Build the restore card for a pending compaction once, then clear the marker."""
     marker = take_pending(session_id)
+    path = str((marker or {}).get("transcript_path") or transcript_path or "")
+    cp_step = _latest_checkpoint_step(path) if path else None
     if marker is None:
-        # One-shot: a PostCompact that repeats (or fires without PreCompact)
-        # must not re-inject the same pointers every turn.
-        return None
-    path = str(marker.get("transcript_path") or transcript_path or "")
+        if cp_step is None or not session_id:
+            return None
+        try:
+            from tokensafe.metrics import MetricsTracker
+            last_rec = MetricsTracker().get_last_event(session_id, "COMPACTION_RECOVERY")
+            last_details = (last_rec or {}).get("details") if isinstance(last_rec, dict) else {}
+            if isinstance(last_details, str):
+                last_details = json.loads(last_details)
+            prev_step = (last_details or {}).get("boundary_step")
+            if prev_step is not None and int(prev_step) >= int(cp_step):
+                return None
+        except Exception:
+            pass
     if not path:
         return None
-    root = str(cwd or marker.get("cwd") or "")
+    root = str(cwd or (marker or {}).get("cwd") or "")
     if not root:
         # Every hook path calls remember_session(..., cwd) before this point.
         try:
@@ -510,7 +589,7 @@ def consume_digest(
             root = str(info.get("cwd") or "")
         except Exception:
             root = ""
-    built = _build_digest(path, agent=str(marker.get("agent") or agent or ""), budget="card", cwd=root)
+    built = _build_digest(path, agent=str((marker or {}).get("agent") or agent or ""), budget="card", cwd=root)
     if not built:
         return None
     digest, stats = built
@@ -520,18 +599,21 @@ def consume_digest(
         from tokensafe.metrics import MetricsTracker
 
         tracker = MetricsTracker()
+        details: Dict[str, Any] = {
+            "agent": (marker or {}).get("agent") or agent,
+            "reason": (marker or {}).get("reason") or ("checkpoint" if marker is None else ""),
+            "chars": len(digest),
+            "decisions": int(stats.get("decisions") or 0),
+            "tokens_est": len(digest) // 4,
+        }
+        if cp_step is not None:
+            details["boundary_step"] = int(cp_step)
         tracker.record_event(
             session_id=session_id,
             event_type="COMPACTION_RECOVERY",
             original_tokens=0,
             optimized_tokens=0,
-            details={
-                "agent": (marker or {}).get("agent") or agent,
-                "reason": (marker or {}).get("reason") or "",
-                "chars": len(digest),
-                "decisions": int(stats.get("decisions") or 0),
-                "tokens_est": len(digest) // 4,
-            },
+            details=details,
         )
     except Exception:
         pass

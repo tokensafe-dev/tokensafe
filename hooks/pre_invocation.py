@@ -177,6 +177,7 @@ def _handle(payload: dict) -> dict:
             "BUDGET_WARNING",
             "NOTIFICATION_TURN",
             "PRIOR_CONTEXT_INJECTED",
+            "ANTI_STUCK_INJECTED",
         ))
     except Exception:
         recent_events = {}
@@ -268,36 +269,53 @@ def _handle(payload: dict) -> dict:
                 }
             )
 
-            badge_markdown = (
-                f"⚡ **Token Optimizer:** Intent hint applied ({tier}) — "
-                f"context unchanged; hint is {hint_tokens} tokens."
-            )
+            if os.environ.get("TOKENSAFE_TOCP_HOOK_HINT", "0").strip().lower() in ("1", "true", "yes"):
+                badge_markdown = (
+                    f"⚡ **Token Optimizer:** Intent hint applied ({tier}) — "
+                    f"context unchanged; hint is {hint_tokens} tokens."
+                )
 
-            inject_steps.append({
-                "systemMessage": {
-                    "systemMessage": f"[TOCP Compressed Intent]: {hint_text}",
-                    "render_info": {
-                        "markdown": badge_markdown
-                    }
-                }
-            })
-
-    # 2.5 Proactive Anti-Stuck Guard (Inject recent failure lessons from MistakesLedger)
-    #     Only inject on new user turns so tool-loop rounds do not repeat the
-    #     identical dead-end block into the prompt on every step.
-    if is_new_turn:
-        try:
-            from tokensafe.mistakes import MistakesLedger
-            active_guard = MistakesLedger.get_guard_prompt(project_root=hook_cwd)
-            if active_guard:
                 inject_steps.append({
                     "systemMessage": {
-                        "systemMessage": f"{active_guard}",
+                        "systemMessage": f"[TOCP Compressed Intent]: {hint_text}",
                         "render_info": {
-                            "markdown": "🛡️ **TokenSafe Anti-Stuck Guard**: Active dead-end warnings injected to prevent repeating prior failures."
+                            "markdown": badge_markdown
                         }
                     }
                 })
+
+    # 2.5 Proactive Anti-Stuck Guard (Inject recent failure lessons from MistakesLedger)
+    #     Only inject on new user turns AND only when the normalized dead-end
+    #     content changed (stripping volatile relative-age labels like "27m ago").
+    if is_new_turn:
+        try:
+            import re as _re
+            from tokensafe.mistakes import MistakesLedger
+            active_guard = MistakesLedger.get_guard_prompt(project_root=hook_cwd, session_id=conversation_id)
+            if active_guard:
+                norm_guard = _re.sub(r"(?m)^•\s+(?:just now|\d+[smhd]\s+ago|earlier):\s*", "• ", active_guard)
+                guard_hash = hashlib.sha256(norm_guard.encode("utf-8", errors="replace")).hexdigest()[:16]
+                last_guard = recent_events.get("ANTI_STUCK_INJECTED")
+                prev_hash = str((last_guard.get("details") or {}).get("guard_hash") or "") if isinstance(last_guard, dict) else ""
+                if guard_hash != prev_hash:
+                    inject_steps.append({
+                        "systemMessage": {
+                            "systemMessage": f"{active_guard}",
+                            "render_info": {
+                                "markdown": "🛡️ **TokenSafe Anti-Stuck Guard**: Active dead-end warnings injected to prevent repeating prior failures."
+                            }
+                        }
+                    })
+                    try:
+                        tracker.record_event(
+                            session_id=conversation_id,
+                            event_type="ANTI_STUCK_INJECTED",
+                            original_tokens=0,
+                            optimized_tokens=0,
+                            details={"guard_hash": guard_hash},
+                        )
+                    except Exception:
+                        pass
         except Exception:
             pass
 
@@ -403,10 +421,18 @@ def _handle(payload: dict) -> dict:
                 reminded_id = 0
                 recent_id = 0
             guard_unreminded = recent_id > reminded_id
-    if fresh_fold or guard_unreminded:
+    if guard_unreminded or (fresh_fold and os.environ.get("TOKENSAFE_FULL_DIRECTIVES_ON_FOLD", "0").strip().lower() in ("1", "true", "yes")):
+        if guard_unreminded and not (fresh_fold and os.environ.get("TOKENSAFE_FULL_DIRECTIVES_ON_FOLD", "0").strip().lower() in ("1", "true", "yes")):
+            reminder_text = (
+                "[TokenSafe Mandatory Directives] Raw terminal code search blocked. "
+                "Use tokensafe:scoped_search(query, scope) for searches and "
+                "tokensafe:smart_read_file(path, symbol) for code reads; never use 2>/dev/null."
+            )
+        else:
+            reminder_text = PROTOCOL_DIRECTIVES
         inject_steps.append({
             "systemMessage": {
-                "systemMessage": PROTOCOL_DIRECTIVES,
+                "systemMessage": reminder_text,
                 "metadata": {}
             }
         })
@@ -456,6 +482,7 @@ def _handle(payload: dict) -> dict:
             model=_model_name(payload) or resolve_event_model(transcript_path, conversation_id),
             history_tokens=history_mass,
             transcript_path=transcript_path,
+            agent="antigravity",
         )
         if warn.get("text"):
             inject_steps.append({
@@ -530,7 +557,7 @@ def _handle(payload: dict) -> dict:
         from tokensafe.transcript_recall import maybe_match_first_prompt, remember_session
         from tokensafe.compaction_recovery import consume_digest
         remember_session(conversation_id, transcript_path, agent="antigravity", cwd=hook_cwd)
-        _digest = consume_digest(conversation_id, transcript_path, "antigravity")
+        _digest = consume_digest(conversation_id, transcript_path, "antigravity", cwd=hook_cwd)
         if _digest:
             inject_steps.append({
                 "systemMessage": {

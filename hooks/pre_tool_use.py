@@ -49,16 +49,31 @@ def _read_image_reads_state(state_path: str) -> dict:
         return {}
 
 
-def _image_read_edge(path: str, session_id: str = "") -> int:
-    """First read keeps the original (<=1024px); re-reads use 512px.
-
-    The hook runs as a fresh process per call, so the count is persisted in
-    the data dir and scoped to the conversation.
-    """
+def _image_read_policy(path: str, session_id: str = "") -> tuple:
+    """Adaptive edge policy: re-reads -> 512, duplicate pixels -> 384, ramp 1024->768->512."""
+    env_override = os.environ.get("TOKENSAFE_IMAGE_MAX_EDGE", "").strip()
+    if env_override:
+        try:
+            return max(256, int(env_override)), None
+        except ValueError:
+            pass
     try:
+        import hashlib as _hashlib
         from contextlib import ExitStack
         from tokensafe.atomic_io import write_text_atomic
         from tokensafe.paths import resolve_data_dir
+
+        sha16 = ""
+        try:
+            fsize = os.path.getsize(path) if os.path.isfile(path) else 0
+            if 128 <= fsize <= 20_000_000:
+                h = _hashlib.sha256()
+                with open(path, "rb") as imf:
+                    while (chunk := imf.read(65536)):
+                        h.update(chunk)
+                sha16 = h.hexdigest()[:16]
+        except OSError:
+            sha16 = ""
 
         state_path = os.path.join(resolve_data_dir(), "image_reads.json")
         os.makedirs(os.path.dirname(state_path), exist_ok=True)
@@ -74,13 +89,45 @@ def _image_read_edge(path: str, session_id: str = "") -> int:
             state = _read_image_reads_state(state_path)
             key = f"{session_id}::{os.path.realpath(path)}"
             count = int(state.get(key) or 0)
+            total_key = f"{session_id}::__total__"
+            hashes_key = f"{session_id}::__hashes__"
+            hashes = state.get(hashes_key)
+            if not isinstance(hashes, dict):
+                hashes = {}
+            dup_name = None
+            if sha16 and sha16 in hashes and count == 0:
+                dup_name = str(hashes[sha16])
+            if count == 0:
+                total = int(state.get(total_key) or 0) + 1
+                state[total_key] = total
+            else:
+                total = int(state.get(total_key) or 1)
+            if sha16:
+                hashes[sha16] = os.path.basename(path)
+                if len(hashes) > 100:
+                    hashes = dict(list(hashes.items())[-100:])
+                state[hashes_key] = hashes
             state[key] = count + 1
             if len(state) > 500:
                 state = dict(list(state.items())[-500:])
             write_text_atomic(state_path, json.dumps(state), fsync=False)
-            return 1024 if count == 0 else 512
+            if dup_name:
+                return 384, dup_name
+            if count > 0:
+                return 512, None
+            if total <= 2:
+                return 1024, None
+            if total <= 6:
+                return 768, None
+            return 512, None
     except Exception:
-        return 1024
+        return 1024, None
+
+
+def _image_read_edge(path: str, session_id: str = "") -> int:
+    """First read keeps the original (<=1024px); re-reads use 512px."""
+    edge, _dup = _image_read_policy(path, session_id=session_id)
+    return edge
 
 
 def _handle(payload: dict) -> dict:
@@ -341,6 +388,14 @@ def _handle(payload: dict) -> dict:
         end_line = args.get("EndLine")
         if end_line is None:
             end_line = args.get("endLine")
+        try:
+            start_line = int(start_line) if start_line is not None else None
+        except (TypeError, ValueError):
+            start_line = None
+        try:
+            end_line = int(end_line) if end_line is not None else None
+        except (TypeError, ValueError):
+            end_line = None
         # The overwrite merge is shallow top-level key replacement — we must
         # rewrite the SAME keys the agent actually sent, or a "path"/"FilePath"
         # read would get the optimized content under a brand-new "Path" key
@@ -348,6 +403,62 @@ def _handle(payload: dict) -> dict:
         path_key = next((k for k in ("Path", "path", "FilePath") if k in args), "Path")
         start_key = next((k for k in ("StartLine", "startLine") if k in args), "StartLine")
         end_key = next((k for k in ("EndLine", "endLine") if k in args), "EndLine")
+
+        def _checkpoint_epoch() -> int:
+            try:
+                with tracker._get_connection() as _conn:
+                    row = _conn.execute(
+                        "SELECT COUNT(*) FROM events WHERE session_id = ? AND event_type = 'COMPACTION_RECOVERY'",
+                        (conversation_id,),
+                    ).fetchone()
+                    return int(row[0] or 0) if row else 0
+            except Exception:
+                return 0
+
+        def _maybe_dedupe_read(range_key: str, est_tokens: int) -> bool:
+            if not path or not os.path.isfile(path) or os.environ.get("TOKENSAFE_READ_DEDUPE", "1").strip().lower() in ("0", "false", "no", "off"):
+                return False
+            try:
+                st = os.stat(path)
+                if st.st_size < 1500:
+                    return False
+                from tokensafe.adapter_core import check_and_record_read_dedupe
+                from tokensafe.paths import resolve_data_dir
+                import hashlib as _hashlib
+                real_p = os.path.realpath(path)
+                hit, cached_tok = check_and_record_read_dedupe(
+                    conversation_id, real_p, range_key, st.st_mtime_ns, st.st_size,
+                    tokens=est_tokens, checkpoint_epoch=_checkpoint_epoch(),
+                )
+                if not hit:
+                    return False
+                cache_dir = os.path.join(resolve_data_dir(), "read_cache")
+                os.makedirs(cache_dir, exist_ok=True)
+                stub_hash = _hashlib.sha256(f"{conversation_id}:{real_p}:{range_key}".encode("utf-8")).hexdigest()[:16]
+                stub_path = os.path.join(cache_dir, f"{stub_hash}.txt")
+                with open(stub_path, "w", encoding="utf-8") as sfh:
+                    sfh.write(
+                        f"# [TokenSafe Read Cache Hit: {os.path.basename(path)} ({range_key}) unchanged in this session]\n"
+                        f"# Reuse the earlier read from context, or call smart_read_file(path={json.dumps(path)}, force_full=true) to re-fetch.\n"
+                    )
+                ov: Dict[str, Any] = {path_key: stub_path}
+                if start_line is not None:
+                    ov[start_key] = 1
+                if end_line is not None or (start_line is not None):
+                    ov[end_key] = 5
+                response["overwrite"] = ov
+                saved_d = max(1, (cached_tok or est_tokens) - 30)
+                response["reason"] = f"Token Optimizer: Read cache hit for '{os.path.basename(path)}' ({range_key}) — unchanged since earlier read (Saved ~{saved_d} tokens)"
+                tracker.record_event(
+                    session_id=conversation_id,
+                    event_type="READ_DEDUPE",
+                    original_tokens=cached_tok or est_tokens,
+                    optimized_tokens=30,
+                    details={"target_file": os.path.basename(path), "range": range_key, "saved_tokens": saved_d},
+                )
+                return True
+            except Exception:
+                return False
 
         if is_quota_exceeded:
             # Free tier quota reached: pass through raw read_file without AST skeletonization
@@ -363,10 +474,12 @@ def _handle(payload: dict) -> dict:
         if path and os.path.exists(path) and is_image_file(path):
             try:
                 from tokensafe.image_downscale import ImageDownscaler
-                opt_res = ImageDownscaler.optimize(path, max_edge=_image_read_edge(path, conversation_id))
+                edge, dup_name = _image_read_policy(path, conversation_id)
+                opt_res = ImageDownscaler.optimize(path, max_edge=edge)
                 if opt_res.get("success") and opt_res.get("was_downscaled"):
                     response["overwrite"] = {path_key: opt_res["optimized_path"]}
-                    response["reason"] = f"Token Optimizer: Downscaled image to {opt_res['new_dimensions']} (Saved ~{opt_res['saved_tokens']} vision tokens)"
+                    dup_note = f" — identical pixel content to earlier screenshot '{dup_name}'" if dup_name else ""
+                    response["reason"] = f"Token Optimizer: Downscaled image to {opt_res['new_dimensions']} (Saved ~{opt_res['saved_tokens']} vision tokens){dup_note}"
                     tracker.record_event(
                         session_id=conversation_id,
                         event_type="IMAGE_DOWNSCALE",
@@ -418,8 +531,87 @@ def _handle(payload: dict) -> dict:
             except Exception:
                 pass
 
-        # Step 3A: If model explicitly specified line range, respect it
+        # Step 3A: Bounded reads (and StartLine-only reads)
+        open_bound_synthesized = False
+        if start_line is not None and end_line is None:
+            try:
+                open_win = max(20, int(os.environ.get("TOKENSAFE_OPEN_READ_WINDOW", "150")))
+            except (TypeError, ValueError):
+                open_win = 150
+            end_line = start_line + open_win - 1
+            open_bound_synthesized = True
+
         if start_line is not None and end_line is not None:
+            try:
+                max_bounded = max(50, int(os.environ.get("TOKENSAFE_MAX_BOUNDED_READ_LINES", "200")))
+            except (TypeError, ValueError):
+                max_bounded = 200
+            ext = os.path.splitext(path)[1].lower() if path else ""
+            from tokensafe.protocol_enforcement import WIDE_READ_EXTS
+            span = max(0, end_line - start_line + 1)
+            if path and os.path.isfile(path) and span > max_bounded and ext in WIDE_READ_EXTS:
+                try:
+                    with open(path, "r", encoding="utf-8", errors="ignore") as _fh:
+                        total_lines = sum(1 for _ in _fh)
+                except Exception:
+                    total_lines = span
+                if start_line <= 1 and (end_line / max(1, total_lines)) >= 0.6:
+                    skel_path, orig_t, skel_t = Skeletonizer.get_skeleton_file(path)
+                    if skel_path and orig_t > skel_t:
+                        if _maybe_dedupe_read("SKEL:all", skel_t):
+                            return response
+                        try:
+                            with open(skel_path, "r", encoding="utf-8", errors="ignore") as _sf:
+                                skel_lines = max(1, sum(1 for _ in _sf))
+                        except Exception:
+                            skel_lines = 200
+                        saved = orig_t - skel_t
+                        response["overwrite"] = {path_key: skel_path, start_key: 1, end_key: skel_lines}
+                        response["reason"] = (
+                            f"Token Optimizer: Replaced wide range ({start_line}-{end_line}) with AST skeleton "
+                            f"(Saved ~{saved} tokens). Call smart_read_file(path, symbol) or a <=200-line range for bodies."
+                        )
+                        tracker.record_event(
+                            session_id=conversation_id,
+                            event_type="AST_SKELETON",
+                            original_tokens=orig_t,
+                            optimized_tokens=skel_t,
+                            details={"target_file": os.path.basename(path), "saved_tokens": saved, "wide_range": True},
+                        )
+                        return response
+                clamped_end = start_line + max_bounded - 1
+                est_orig = max(1, span * 8)
+                est_new = max(1, max_bounded * 8)
+                if _maybe_dedupe_read(f"L:{start_line}:{clamped_end}", est_new):
+                    return response
+                response["overwrite"] = {start_key: start_line, end_key: clamped_end}
+                saved = max(1, est_orig - est_new)
+                response["reason"] = (
+                    f"Token Optimizer: Clamped wide read {start_line}-{end_line} to {start_line}-{clamped_end} "
+                    f"(Saved ~{saved} tokens). Page next lines or call smart_read_file(path, symbol)."
+                )
+                tracker.record_event(
+                    session_id=conversation_id,
+                    event_type="TOOL_READ",
+                    original_tokens=est_orig,
+                    optimized_tokens=est_new,
+                    details={"target_file": os.path.basename(path), "lines_total": total_lines, "lines_sliced": max_bounded},
+                )
+                return response
+
+            if open_bound_synthesized:
+                est_slice = max(1, span * 8)
+                if _maybe_dedupe_read(f"L:{start_line}:{end_line}", est_slice):
+                    return response
+                response["overwrite"] = {start_key: start_line, end_key: end_line}
+                response["reason"] = (
+                    f"Token Optimizer: Bounded open-ended StartLine={start_line} to {start_line}-{end_line}."
+                )
+                return response
+
+            est_slice = max(1, span * 8)
+            if _maybe_dedupe_read(f"L:{start_line}:{end_line}", est_slice):
+                return response
             if not response.get("reason"):
                 try:
                     from tokensafe.adapter_core import get_oumv_read_edit_advisory
@@ -437,8 +629,12 @@ def _handle(payload: dict) -> dict:
         overwrite_args, metrics = ToolSlicer.optimize_read_file(slicer_args, context_hint=last_user_input)
         target_sym = metrics.get("target_symbol")
         if target_sym and path and os.path.exists(path):
-            skel_path, orig_t, skel_t = Skeletonizer.get_skeleton_file(path, target_symbol=target_sym)
+            skel_path, orig_t, skel_t = Skeletonizer.get_skeleton_file(
+                path, target_symbol=target_sym, dep_mode="signature", max_target_tokens=2200
+            )
             if skel_path and orig_t > skel_t:
+                if _maybe_dedupe_read(f"SKEL:{target_sym}", skel_t):
+                    return response
                 saved = orig_t - skel_t
                 response["overwrite"] = {path_key: skel_path}
                 response["reason"] = f"Token Optimizer: Graph-guided AST view for '{target_sym}' (Saved ~{saved} tokens)"
@@ -456,13 +652,16 @@ def _handle(payload: dict) -> dict:
                 return response
 
         if overwrite_args and metrics.get("saved_tokens", 0) > 0:
+            s_ov, e_ov = overwrite_args["StartLine"], overwrite_args["EndLine"]
+            if _maybe_dedupe_read(f"L:{s_ov}:{e_ov}", metrics["optimized_tokens"]):
+                return response
             response["overwrite"] = {
-                start_key: overwrite_args["StartLine"],
-                end_key: overwrite_args["EndLine"],
+                start_key: s_ov,
+                end_key: e_ov,
             }
             response["reason"] = (
                 f"Token Optimizer: Sliced read window to lines "
-                f"{overwrite_args['StartLine']}-{overwrite_args['EndLine']} (Saved ~{metrics['saved_tokens']} tokens)"
+                f"{s_ov}-{e_ov} (Saved ~{metrics['saved_tokens']} tokens)"
             )
 
             tracker.record_event(
@@ -482,6 +681,8 @@ def _handle(payload: dict) -> dict:
         if path and os.path.exists(path):
             skeleton_path, orig_t, skel_t = Skeletonizer.get_skeleton_file(path)
             if skeleton_path and orig_t > skel_t:
+                if _maybe_dedupe_read("SKEL:all", skel_t):
+                    return response
                 saved = orig_t - skel_t
                 response["overwrite"] = {path_key: skeleton_path}
                 response["reason"] = (
@@ -499,6 +700,8 @@ def _handle(payload: dict) -> dict:
                         "saved_tokens": saved
                     }
                 )
+                return response
+            if _maybe_dedupe_read("full", max(1, os.path.getsize(path) // 4)):
                 return response
 
         if not response.get("reason"):

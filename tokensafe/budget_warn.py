@@ -12,6 +12,7 @@ per (turn, band), so a turn cannot warn twice while growing past the next band.
 
 from __future__ import annotations
 
+import os
 from typing import Any, Dict
 
 _EVENT = "BUDGET_WARNING"
@@ -20,21 +21,29 @@ _EVENT = "BUDGET_WARNING"
 _KNOWN_AGENTS = ("claude_code", "claude", "kimi", "kimi_code", "zcode")
 
 
+def _proxy_active() -> bool:
+    try:
+        import time as _time
+        from tokensafe.paths import resolve_data_dir
+        marker = os.path.join(resolve_data_dir(), ".proxy_active")
+        return os.path.exists(marker) and (_time.time() - os.path.getmtime(marker) < 120.0)
+    except Exception:
+        return False
+
+
 def budget_warning(tracker: Any, session_id: str, *, model: str = "",
                    history_tokens: int = 0, transcript_path: str = "",
                    agent: str = "auto") -> Dict[str, Any]:
     """The warning for this step as {"text", "band", "budget_pct"}, or {}.
 
     Records the BUDGET_WARNING event itself, so both hooks share one dedupe.
-    `agent` selects the transcript parser: `auto` guesses, and a guess can fall
-    back to a text estimate that never crosses the band — the host's own hook
-    knows which agent it runs under, so it passes the name.
+    Deduplicates per (session_id, band) with at most one escalation when
+    budget_pct crosses 150% in critical band.
     """
     if tracker is None or not session_id:
         return {}
-    hint = (agent or "auto").strip().lower()
-    if hint not in _KNOWN_AGENTS:
-        hint = "auto"
+    host_agent = (agent or "auto").strip().lower()
+    hint = host_agent if host_agent in _KNOWN_AGENTS else "auto"
     try:
         from tokensafe.agent import context as kernel
         budget = kernel.estimate_budget(
@@ -63,11 +72,24 @@ def budget_warning(tracker: Any, session_id: str, *, model: str = "",
     except Exception:
         already = {}
     details = already.get("details") if isinstance(already, dict) else {}
-    if (isinstance(details, dict)
-            and str(details.get("band") or "") == band
-            and int(details.get("turn_id") or 0) == turn_id):
-        return {}
-    if transcript_path:
+    prev_band = str(details.get("band") or "") if isinstance(details, dict) else ""
+    try:
+        prev_pct = float(details.get("budget_pct") or 0.0) if isinstance(details, dict) else 0.0
+    except (TypeError, ValueError):
+        prev_pct = 0.0
+    try:
+        cur_pct = float(budget_pct)
+    except (TypeError, ValueError):
+        cur_pct = 0.0
+    if prev_band == band:
+        if not (band == "critical" and cur_pct >= 150.0 and prev_pct < 150.0):
+            return {}
+    if host_agent == "antigravity" and not _proxy_active():
+        action = (
+            "Context is large; consider running /compact or delegating independent "
+            "subtasks to a subagent before continuing."
+        )
+    elif transcript_path:
         action = (f"Call tokensafe:session_context(action='compact', "
                   f"transcript_path='{transcript_path}') now to fold past turns before continuing.")
     else:
@@ -93,7 +115,7 @@ def budget_warning(tracker: Any, session_id: str, *, model: str = "",
                 "band": band,
                 "turn_id": turn_id,
                 "measurement": budget.get("measurement"),
-                "agent": hint,
+                "agent": host_agent,
             },
         )
     except Exception:
