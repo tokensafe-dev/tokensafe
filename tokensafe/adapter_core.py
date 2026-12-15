@@ -1201,6 +1201,125 @@ def get_oumv_read_edit_advisory(workspace_dir: str, file_path: str, session_id: 
         return None
 
 
+def _transcript_already_smart_read(transcript_path: str, file_path: str, cwd: str = "") -> bool:
+    """True when the session transcript already called smart_read_file on file_path."""
+    if not transcript_path or not file_path or not os.path.isfile(transcript_path):
+        return False
+    try:
+        from tokensafe.protocol_enforcement import normalize_mcp_tool
+
+        abs_target = os.path.abspath(os.path.join(cwd, file_path) if (cwd and not os.path.isabs(file_path)) else file_path)
+        target_real = os.path.realpath(abs_target)
+        # Bound tail read so multi-MB transcripts stay fast on PreToolUse.
+        max_bytes = 2 * 1024 * 1024
+        size = os.path.getsize(transcript_path)
+        with open(transcript_path, "rb") as fh:
+            if size > max_bytes:
+                fh.seek(size - max_bytes)
+                fh.readline()  # discard partial line
+            raw = fh.read().decode("utf-8", errors="ignore")
+        for line in raw.splitlines():
+            if "smart_read_file" not in line:
+                continue
+            try:
+                entry = json.loads(line)
+            except Exception:
+                continue
+            msg = entry.get("message") if isinstance(entry, dict) else None
+            content = (msg.get("content") if isinstance(msg, dict) else None) or (
+                entry.get("content") if isinstance(entry, dict) else None
+            )
+            if not isinstance(content, list):
+                continue
+            for blk in content:
+                if not isinstance(blk, dict) or blk.get("type") != "tool_use":
+                    continue
+                if normalize_mcp_tool(str(blk.get("name") or "")) != "smart_read_file":
+                    continue
+                inp = blk.get("input")
+                if not isinstance(inp, dict):
+                    continue
+                candidates: List[str] = []
+                for k in ("path", "file_path", "Path", "FilePath"):
+                    val = inp.get(k)
+                    if isinstance(val, str) and val.strip():
+                        candidates.append(val.strip())
+                targets = inp.get("targets")
+                if isinstance(targets, list):
+                    for t in targets:
+                        if isinstance(t, dict) and isinstance(t.get("path"), str):
+                            candidates.append(t["path"].strip())
+                for cand in candidates:
+                    cand_abs = os.path.abspath(os.path.join(cwd, cand) if (cwd and not os.path.isabs(cand)) else cand)
+                    if os.path.realpath(cand_abs) == target_real:
+                        return True
+    except Exception:
+        return False
+    return False
+
+
+def _smart_read_reread_advisory(file_path: str, transcript_path: str, cwd: str = "") -> Optional[str]:
+    """Advisory when native Read targets a file already fetched via smart_read_file."""
+    if not file_path or not transcript_path:
+        return None
+    if not _transcript_already_smart_read(transcript_path, file_path, cwd=cwd):
+        return None
+    return (
+        f"[TokenSafe] '{os.path.basename(file_path)}' was already read via tokensafe:smart_read_file "
+        f"in this session — reuse that slice or call tokensafe:smart_read_file(path='{file_path}', symbol=...) "
+        f"instead of re-reading with native Read."
+    )
+
+
+def _advisory_dedupe_state_path() -> str:
+    from tokensafe.paths import resolve_data_dir
+    return os.path.join(resolve_data_dir(), "read_advisory_dedupe.json")
+
+
+def _check_and_record_repeat_advisory(session_id: str, tool: str, tool_input: Dict[str, Any]) -> bool:
+    """Return True if this exact (session, tool, tool_input) just received a read advisory."""
+    if not session_id:
+        return False
+    try:
+        sig = json.dumps({"tool": tool, "input": tool_input}, sort_keys=True, ensure_ascii=False, default=str)
+        path = _advisory_dedupe_state_path()
+        state: Dict[str, str] = {}
+        if os.path.isfile(path):
+            with open(path, "r", encoding="utf-8") as fh:
+                loaded = json.load(fh)
+                if isinstance(loaded, dict):
+                    state = loaded
+        if state.get(session_id) == sig:
+            return True
+        state[session_id] = sig
+        if len(state) > 64:
+            for old_key in list(state.keys())[:-64]:
+                state.pop(old_key, None)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(state, fh)
+    except Exception:
+        return False
+    return False
+
+
+def _clear_repeat_advisory(session_id: str) -> None:
+    if not session_id:
+        return
+    try:
+        path = _advisory_dedupe_state_path()
+        if not os.path.isfile(path):
+            return
+        with open(path, "r", encoding="utf-8") as fh:
+            state = json.load(fh)
+        if isinstance(state, dict) and session_id in state:
+            state.pop(session_id, None)
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump(state, fh)
+    except Exception:
+        pass
+
+
 def _large_read_advisory(file_path: str, tool_input: Dict[str, Any]) -> Optional[str]:
     """Non-blocking advisory when an agent reads an entire large code file unbounded."""
     if not file_path or not os.path.isfile(file_path):
@@ -1229,9 +1348,7 @@ def _large_read_advisory(file_path: str, tool_input: Dict[str, Any]) -> Optional
         )
     except Exception:
         return None
-
-
-def evaluate_cc_pre_tool_use(payload: Dict[str, Any], agent: str) -> Dict[str, Any]:
+def _evaluate_cc_pre_tool_use_impl(payload: Dict[str, Any], agent: str) -> Dict[str, Any]:
     """Shared PreToolUse evaluator for Claude Code, ZCode, and Kimi Code contracts.
 
     Covers LoopDetector, MistakesLedger, TokenSafeGuard (command/write/edit/read),
@@ -1458,31 +1575,95 @@ def evaluate_cc_pre_tool_use(payload: Dict[str, Any], agent: str) -> Dict[str, A
         if verdict["decision"] == "deny":
             return _cc_decision("deny", verdict["reason"])
         enforcement = read_verdict(
-            tool_input, cwd=cwd, workspace=cwd, session_id=session_id, tool=tool
+            tool_input, cwd=cwd, workspace=cwd, session_id=session_id, tool=tool, agent=agent
         )
         if enforcement["decision"] == "deny":
             return _cc_decision("deny", enforcement["reason"])
+        reread_hint = _smart_read_reread_advisory(file_path, tp, cwd=cwd)
         advisories = [
             msg for msg in (
+                reread_hint,
                 _large_read_advisory(file_path, tool_input),
                 get_oumv_read_edit_advisory(cwd, file_path, session_id),
+                enforcement.get("advisory") or "",
             ) if msg
         ]
-        if advisories:
-            # Advisory only: no permissionDecision, so the user's normal Read
-            # permission flow still runs. Returning "allow" here auto-approved
-            # any large read (even outside the project) just because a hint fired,
-            # the same bug the edit branch above already removed.
-            return {
-                "hookSpecificOutput": {
-                    "hookEventName": "PreToolUse",
-                    "additionalContext": "\n".join(advisories),
-                }
+        if not advisories:
+            _clear_repeat_advisory(session_id)
+            return {}
+        if _check_and_record_repeat_advisory(session_id, tool, tool_input):
+            # Same tool+args twice in a row -> suppress repeat hint.
+            return {"_tokensafe_suppressed": True}
+        if enforcement.get("advisory"):
+            # The advisory IS this turn's in-band context, so consume the
+            # one-shot reminder here instead of re-sending it on the next call.
+            try:
+                from tokensafe.protocol_enforcement import protocol_reminder
+                _tr = _get_tracker()
+                if _tr is not None:
+                    protocol_reminder(_tr, session_id)
+            except Exception:
+                pass
+        # Advisory only: no permissionDecision, so the user's normal Read
+        # permission flow still runs. Returning "allow" here auto-approved
+        # any large read (even outside the project) just because a hint fired,
+        # the same bug the edit branch above already removed.
+        return {
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "additionalContext": "\n".join(advisories),
             }
-        return {}
+        }
 
+    _clear_repeat_advisory(session_id)
     return {}
 
+
+def evaluate_cc_pre_tool_use(payload: Dict[str, Any], agent: str) -> Dict[str, Any]:
+    """Public PreToolUse entry: evaluate, then attach the one-shot MCP bypass reminder.
+
+    The bypass is recorded inside the evaluator (advise mode included), so the
+    next PreToolUse carries the reminder in-band. Before this, the reminder only
+    rode UserPromptSubmit, which never fires inside a long single-prompt agent
+    loop, so a ZCode session could read 79 files with zero nudges.
+    """
+    response = _evaluate_cc_pre_tool_use_impl(payload, agent)
+    if isinstance(response, dict) and response.get("_tokensafe_suppressed"):
+        return {}
+    try:
+        if not isinstance(response, dict):
+            return response
+        hso = response.get("hookSpecificOutput")
+        if isinstance(hso, dict) and hso.get("permissionDecision") in ("deny", "ask"):
+            return response
+        existing = str(hso.get("additionalContext") or "") if isinstance(hso, dict) else ""
+        if existing:
+            return response
+        try:
+            from tokensafe.protocol_enforcement import normalize_mcp_tool
+            if normalize_mcp_tool(str(payload.get("tool_name") or "")):
+                return response
+        except Exception:
+            pass
+        from tokensafe.protocol_enforcement import protocol_reminder
+        tracker = _get_tracker()
+        if tracker is None:
+            return response
+        session_id = str(payload.get("session_id") or payload.get("conversationId") or "") or f"hook_{agent}"
+        note = protocol_reminder(tracker, session_id)
+        if not note:
+            return response
+        if isinstance(hso, dict):
+            hso["additionalContext"] = note
+            return response
+        return {
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "additionalContext": note,
+            }
+        }
+    except Exception:
+        return response
 
 def _fmt_tokens(n: int) -> str:
     if n >= 1_000_000:

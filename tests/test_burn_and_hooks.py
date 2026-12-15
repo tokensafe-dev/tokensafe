@@ -92,7 +92,97 @@ class TestPreToolUseAllAgents(unittest.TestCase):
         })
         self.assertEqual(bash_deny["hookSpecificOutput"]["permissionDecision"], "deny")
 
-    def test_pre_tool_use_handles_zcode_cc_payload_without_toolcall(self):
+    def test_zcode_hook_advises_not_to_reread_after_smart_read(self):
+        from hooks import zcode_hook
+
+        big_py = os.path.join(self._tmp, "big_reread.py")
+        with open(big_py, "w", encoding="utf-8") as f:
+            for i in range(320):
+                f.write(f"def fn_{i}(x):\n    return x + {i}  # padding comment for size\n")
+        transcript = os.path.join(self._tmp, "transcript.jsonl")
+        with open(transcript, "w", encoding="utf-8") as f:
+            f.write(json.dumps({"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "name": "mcp__tokensafe__smart_read_file",
+                 "input": {"path": big_py}}]}}) + "\n")
+            f.write(json.dumps({"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "t1", "content": "x"}]}}) + "\n")
+
+        payload = {
+            "tool_name": "Read",
+            "tool_input": {"file_path": big_py},
+            "session_id": "zc_reread",
+            "transcript_path": transcript,
+        }
+        with patch.dict(os.environ, {"TOKENSAFE_READ_DEDUPE": "0"}):
+            first = zcode_hook.handle("PreToolUse", payload)
+            self.assertNotIn("permissionDecision", first["hookSpecificOutput"])
+            ctx = first["hookSpecificOutput"]["additionalContext"]
+            self.assertIn("smart_read_file", ctx)
+            self.assertIn("already read", ctx)
+            # Same tool+args twice in a row (advisory path) -> second one is suppressed.
+            self.assertEqual(zcode_hook.handle("PreToolUse", payload), {})
+
+        # With default READ_DEDUPE enabled, an exact unchanged repeat read is denied.
+        payload_dedupe = dict(payload, session_id="zc_reread_dedupe")
+        first_d = zcode_hook.handle("PreToolUse", payload_dedupe)
+        self.assertNotIn("permissionDecision", first_d["hookSpecificOutput"])
+        self.assertIn("already read", first_d["hookSpecificOutput"]["additionalContext"])
+        second_d = zcode_hook.handle("PreToolUse", payload_dedupe)
+        self.assertEqual(second_d["hookSpecificOutput"]["permissionDecision"], "deny")
+
+        # A transcript with only native Read calls gives no smart-read advice.
+        read_only = os.path.join(self._tmp, "read_only.jsonl")
+        with open(read_only, "w", encoding="utf-8") as f:
+            f.write(json.dumps({"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "name": "Read",
+                 "input": {"file_path": big_py}}]}}) + "\n")
+        res = zcode_hook.handle("PreToolUse", {
+            "tool_name": "Read",
+            "tool_input": {"file_path": big_py},
+            "session_id": "zc_native",
+            "transcript_path": read_only,
+        })
+        self.assertIn("smart_read_file", res["hookSpecificOutput"]["additionalContext"])
+        self.assertNotIn("already read", res["hookSpecificOutput"]["additionalContext"])
+
+    def test_zcode_lower_read_threshold_in_band_advise_and_noncode_skip(self):
+        from hooks import zcode_hook
+
+        # 140-line TSX file (~5.5 KB): below generic 250-line/8KB threshold,
+        # but above ZCode's 120-line/4KB threshold -> triggers in-band advisory.
+        mid_tsx = os.path.join(self._tmp, "HeroSection.tsx")
+        with open(mid_tsx, "w", encoding="utf-8") as f:
+            for i in range(140):
+                f.write(f"export const item_{i} = 'component line content {i:03d}';\n")
+        adv = zcode_hook.handle("PreToolUse", {
+            "tool_name": "Read",
+            "tool_input": {"file_path": mid_tsx},
+            "session_id": "zc_thresh",
+            "cwd": self._tmp,
+        })
+        self.assertNotIn("permissionDecision", adv["hookSpecificOutput"])
+        self.assertIn("smart_read_file", adv["hookSpecificOutput"]["additionalContext"])
+        self.assertIn("include_image=true", adv["hookSpecificOutput"]["additionalContext"])
+
+        # Bounded Read (offset/limit) and PNG screenshots must NOT trigger advisory.
+        bounded = zcode_hook.handle("PreToolUse", {
+            "tool_name": "Read",
+            "tool_input": {"file_path": mid_tsx, "offset": 1, "limit": 40},
+            "session_id": "zc_thresh_bounded",
+            "cwd": self._tmp,
+        })
+        self.assertEqual(bounded, {})
+
+        shot = os.path.join(self._tmp, "preview.png")
+        with open(shot, "wb") as f:
+            f.write(b"\x89PNG\r\n\x1a\n" + b"\x00" * 12000)
+        img_res = zcode_hook.handle("PreToolUse", {
+            "tool_name": "Read",
+            "tool_input": {"file_path": shot},
+            "session_id": "zc_thresh_img",
+            "cwd": self._tmp,
+        })
+        self.assertEqual(img_res, {})
         from hooks import pre_tool_use
 
         # ZCode / CC shape: tool_name without toolCall must return {} on allow

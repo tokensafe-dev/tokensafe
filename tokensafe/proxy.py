@@ -267,10 +267,11 @@ _SESSION_CACHE_WARM: Dict[Tuple[str, str], bool] = {}
 # provider's prompt cache expired (idle gap, model switch, restart). The next
 # request then forces the ledger fold so the cold prompt is billed smaller.
 _COLD_CACHE_PENDING: Dict[Tuple[str, str], bool] = {}
-# Index where the warm-cached prefix ended on the last request (its message
-# count). The ledger may fold on or after it for free; rewriting anything
-# before it buys a full cache rebuild.
-_FROZEN_FROM: Dict[Tuple[str, str], int] = {}
+# Index where the warm-cached prefix ended on the last request, in pre-governor
+# internal OpenAI message coordinates, scoped per (key_fp, model, session_id).
+# The ledger and thinking-fold stages may fold on or after it for free;
+# rewriting anything before it buys a full cache rebuild.
+_FROZEN_FROM: Dict[Tuple[str, str, str], int] = {}
 _CACHE_STATE_LOCK = threading.Lock()
 _cache_obs_lock = threading.Lock()
 
@@ -2670,12 +2671,29 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
         proxy_session_id = _session_id_for_request(
             self.headers, payload, key_fp, active_model
         )
+        frozen_state_key = (key_fp, active_model, proxy_session_id)
         with _CACHE_STATE_LOCK:
             session_cache_warm = _SESSION_CACHE_WARM.get(cache_state_key)
             cold_restart = _COLD_CACHE_PENDING.pop(cache_state_key, False)
-            frozen_from = _FROZEN_FROM.get(cache_state_key)
+            frozen_from = _FROZEN_FROM.get(frozen_state_key)
             if cold_restart:
-                _FROZEN_FROM.pop(cache_state_key, None)
+                _FROZEN_FROM.pop(frozen_state_key, None)
+                frozen_from = None
+        if frozen_from is not None and frozen_from > len(messages):
+            # History shrank (rewind/new turn tree): drop stale boundary.
+            frozen_from = None
+        active_epoch_cut = (
+            ContextGovernor.active_epoch_cut(proxy_session_id, messages)
+            if messages and not is_quota_exceeded
+            else None
+        )
+        # Turns before an active Epoch Ledger cut are discarded by Stage 5 anyway;
+        # folding them wastes work and triggers false mutation flags.
+        stage_frozen_from = (
+            max(frozen_from or 0, active_epoch_cut)
+            if active_epoch_cut is not None
+            else frozen_from
+        )
         if cold_restart:
             print("[TokenSafe] Cold prompt cache detected — forcing a history fold to shrink the uncached bill.")
 
@@ -2689,7 +2707,7 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                     provider=provider,
                     cache_warm=session_cache_warm,
                     force_fold=cold_restart,
-                    frozen_from=frozen_from,
+                    frozen_from=stage_frozen_from,
                 )
                 payload["messages"] = messages
                 if ledger_stats.get("folded"):
@@ -2747,7 +2765,7 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                     model=active_model,
                     provider=provider,
                     cache_warm=session_cache_warm,
-                    frozen_from=frozen_from,
+                    frozen_from=stage_frozen_from,
                 )
                 payload["messages"] = messages
                 if think_stats.get("folded"):
@@ -2814,8 +2832,21 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                     else:
                         # Compact only the user's own text; synthetic frames are
                         # reattached verbatim, never fed to the compactor.
+                        # Never rewrite short conversational prompts in place:
+                        # stripping stopwords saves <25 tokens while mangling
+                        # grammar (e.g. Russian clauses) and breaking next-turn
+                        # KV-cache when the client resends the raw user message.
                         compaction = PromptCompactor.compact(user_only, enable_distill=False)
-                        if compaction["saved_tokens"] > 5:
+                        has_structured_intent = (
+                            compaction.get("action") != "TASK"
+                            or bool(compaction.get("target_file"))
+                            or bool(compaction.get("symbol"))
+                        )
+                        if (
+                            compaction["original_tokens"] >= 80
+                            and compaction["saved_tokens"] >= 25
+                            and has_structured_intent
+                        ):
                             _set_prompt(
                                 _replace_user_text(raw_prompt, compaction["compact_text"])
                                 if has_frames
@@ -2915,6 +2946,7 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                 clamped_effort = None
 
         # 5. Epoch-Aware Context Governor (runs BEFORE cache normalization so breakpoints stay valid)
+        pre_governor_msg_count = len(messages) if isinstance(messages, list) else 0
         if messages and not is_quota_exceeded:
             messages, gov_stats = ContextGovernor.govern_messages(
                 messages,
@@ -3126,9 +3158,9 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                             with _CACHE_STATE_LOCK:
                                 _SESSION_CACHE_WARM[cache_state_key] = bool(sse_cached > 0)
                                 if sse_cached > 0:
-                                    _FROZEN_FROM[cache_state_key] = sent_msg_count
+                                    _FROZEN_FROM[frozen_state_key] = pre_governor_msg_count
                                 else:
-                                    _FROZEN_FROM.pop(cache_state_key, None)
+                                    _FROZEN_FROM.pop(frozen_state_key, None)
                                 if sse_input >= 50000 and sse_cached == 0:
                                     _COLD_CACHE_PENDING[cache_state_key] = True
                                 _bound_cache_state()
@@ -3198,9 +3230,9 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                         with _CACHE_STATE_LOCK:
                             _SESSION_CACHE_WARM[cache_state_key] = bool(int(cached or 0) > 0)
                             if int(cached or 0) > 0:
-                                _FROZEN_FROM[cache_state_key] = sent_msg_count
+                                _FROZEN_FROM[frozen_state_key] = pre_governor_msg_count
                             else:
-                                _FROZEN_FROM.pop(cache_state_key, None)
+                                _FROZEN_FROM.pop(frozen_state_key, None)
                             if in_tok_obs >= 50000 and int(cached or 0) == 0:
                                 _COLD_CACHE_PENDING[cache_state_key] = True
                             _bound_cache_state()

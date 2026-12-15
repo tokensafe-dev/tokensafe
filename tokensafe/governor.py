@@ -120,14 +120,25 @@ class ContextGovernor:
             return any(isinstance(b, dict) and b.get("type") == "tool_result" for b in c)
         return False
 
-    @staticmethod
-    def _first_text_line(content: Any) -> str:
-        """First non-empty line of a message's text, for string or block content.
+    _HARNESS_USER_PREFIXES = (
+        "The TodoWrite tool hasn't been used recently.",
+        "The user hasn't heard from you in a while.",
+        "[Request interrupted by user]",
+        "# Environment\n",
+        "# Environment update\n",
+        "You are powered by the model named",
+        "Available agent types for the Agent tool:",
+        "The following skills are available for use with the Skill tool:",
+        "Codebase and user instructions are shown below.",
+        "Today's date is ",
+        "<task-notification>",
+        "SessionStart hook additional context:",
+        "UserPromptSubmit hook additional context:",
+    )
 
-        `"".splitlines()[0]` raised IndexError on an empty user message (ingest
-        emits one for a message holding only a document block), and the governor
-        is not wrapped in a try, so the proxy request died with no response.
-        """
+    @staticmethod
+    def _extract_clean_user_text(content: Any) -> str:
+        """Extract non-synthetic user text across string or block content."""
         texts: List[str] = []
         if isinstance(content, str):
             texts.append(content)
@@ -135,6 +146,7 @@ class ContextGovernor:
             for blk in content:
                 if isinstance(blk, dict) and blk.get("type") == "text" and isinstance(blk.get("text"), str):
                     texts.append(blk["text"])
+        cleaned_parts: List[str] = []
         for text in texts:
             clean = text
             try:
@@ -143,24 +155,83 @@ class ContextGovernor:
                 clean = extract_user_text(text)
             except Exception:
                 clean = text
-            for line in clean.splitlines():
-                if line.strip():
-                    return line.strip()[:80]
+            if clean.strip():
+                cleaned_parts.append(clean.strip())
+        return "\n".join(cleaned_parts)
+
+    @classmethod
+    def _is_harness_noise(cls, clean_text: str) -> bool:
+        stripped = (clean_text or "").strip()
+        if not stripped:
+            return True
+        return any(stripped.startswith(prefix) for prefix in cls._HARNESS_USER_PREFIXES)
+
+    @classmethod
+    def _is_real_user_message(cls, msg: Dict[str, Any]) -> bool:
+        if not isinstance(msg, dict) or msg.get("role") != "user":
+            return False
+        if cls._starts_with_tool_result(msg):
+            return False
+        clean = cls._extract_clean_user_text(msg.get("content", ""))
+        return not cls._is_harness_noise(clean)
+
+    @staticmethod
+    def _first_text_line(content: Any) -> str:
+        """First non-empty line of a message's text, for string or block content.
+
+        `"".splitlines()[0]` raised IndexError on an empty user message (ingest
+        emits one for a message holding only a document block), and the governor
+        is not wrapped in a try, so the proxy request died with no response.
+        """
+        clean = ContextGovernor._extract_clean_user_text(content)
+        for line in clean.splitlines():
+            if line.strip():
+                return line.strip()[:80]
         return ""
 
     @classmethod
-    def _epoch_summary(cls, middle_turns: List[Dict[str, Any]], label: str) -> str:
+    def _format_user_goal(cls, content: Any, max_chars: int = 240) -> str:
+        """Compact single-line summary preserving multiline user intent (not just line 1)."""
+        clean = cls._extract_clean_user_text(content)
+        if cls._is_harness_noise(clean):
+            return ""
+        collapsed = " ".join(clean.split())
+        if len(collapsed) <= max_chars:
+            return collapsed
+        return collapsed[: max_chars - 1].rstrip() + "…"
+
+    @classmethod
+    def _format_active_user_request(cls, content: Any, max_chars: int = 4000) -> str:
+        """Preserve the active user prompt verbatim (with head+tail guard if oversized)."""
+        clean = cls._extract_clean_user_text(content)
+        if cls._is_harness_noise(clean):
+            return ""
+        if len(clean) <= max_chars:
+            return clean
+        head = int(max_chars * 0.7)
+        tail = max_chars - head
+        return f"{clean[:head].rstrip()}\n... [middle truncated] ...\n{clean[-tail:].lstrip()}"
+
+    @classmethod
+    def _epoch_summary(
+        cls,
+        middle_turns: List[Dict[str, Any]],
+        label: str,
+        has_recent_user: bool = False,
+    ) -> str:
         """Deterministic ledger for folded turns: same turns in, same bytes out."""
         intents: List[str] = []
+        last_real_user_content: Any = None
         tool_counts: Dict[str, int] = {}
         tool_results = 0
         tool_errors = 0
         for m in middle_turns:
             role = m.get("role")
             if role == "user" and not cls._starts_with_tool_result(m):
-                line = cls._first_text_line(m.get("content", ""))
-                if line:
-                    intents.append(f"- {line}")
+                goal = cls._format_user_goal(m.get("content", ""))
+                if goal:
+                    intents.append(f"- {goal}")
+                    last_real_user_content = m.get("content", "")
             for tc in m.get("tool_calls") or []:
                 if isinstance(tc, dict):
                     name = str((tc.get("function") or {}).get("name") or "tool")
@@ -170,7 +241,16 @@ class ContextGovernor:
                 if m.get("_tokensafe_is_error"):
                     tool_errors += 1
         lines = [f"[{label}: Consolidated {len(middle_turns)} turns]", "Historical turn goals:"]
-        lines.extend(intents[:8] or ["- (none recorded)"])
+        if len(intents) > 8:
+            lines.append(f"- (... {len(intents) - 8} earlier user turns omitted)")
+            lines.extend(intents[-8:])
+        else:
+            lines.extend(intents or ["- (none recorded)"])
+        if not has_recent_user and last_real_user_content is not None:
+            active_req = cls._format_active_user_request(last_real_user_content)
+            if active_req:
+                lines.append("Active user request (verbatim):")
+                lines.append(active_req)
         if tool_counts:
             used = ", ".join(f"{n}×{c}" for n, c in sorted(tool_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:12])
             lines.append(f"Tools used: {used}")
@@ -184,12 +264,32 @@ class ContextGovernor:
         return "\n".join(lines)
 
     @classmethod
-    def _rollover_cut(cls, governed_messages: List[Dict[str, Any]]) -> int:
+    def _rollover_cut(
+        cls,
+        governed_messages: List[Dict[str, Any]],
+        max_budget: Optional[int] = None,
+    ) -> int:
         sys_offset = 1 if governed_messages[0].get("role") in ("system", "developer") else 0
         start_idx = max(sys_offset, len(governed_messages) - 3)
         # Never cut inside a tool_use -> tool_result boundary
         while start_idx > sys_offset and cls._starts_with_tool_result(governed_messages[start_idx]):
             start_idx -= 1
+        # Keep the latest real user prompt in recent_turns when it fits within budget,
+        # so multi-step tool loops do not lose sight of the active user request.
+        recent_has_user = any(cls._is_real_user_message(m) for m in governed_messages[start_idx:])
+        if not recent_has_user and start_idx > sys_offset:
+            last_user_idx = None
+            for idx in range(start_idx - 1, sys_offset - 1, -1):
+                if cls._is_real_user_message(governed_messages[idx]):
+                    last_user_idx = idx
+                    break
+            if last_user_idx is not None and last_user_idx > sys_offset:
+                if max_budget is None:
+                    start_idx = last_user_idx
+                else:
+                    kept_slice = (governed_messages[:sys_offset] if sys_offset else []) + governed_messages[last_user_idx:]
+                    if cls._calculate_total_tokens(kept_slice) <= int(max_budget * 0.75):
+                        start_idx = last_user_idx
         return start_idx
 
     @classmethod
@@ -198,20 +298,27 @@ class ContextGovernor:
         governed_messages: List[Dict[str, Any]],
         label: str = "Context Governor Ledger",
         cut: Optional[int] = None,
+        summary_override: Optional[str] = None,
+        max_budget: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
         sys_msg = (
             governed_messages[0]
             if governed_messages[0].get("role") in ("system", "developer")
             else None
         )
-        start_idx = cls._rollover_cut(governed_messages) if cut is None else cut
+        start_idx = cls._rollover_cut(governed_messages, max_budget=max_budget) if cut is None else cut
 
         recent_turns = governed_messages[start_idx:]
         middle_turns = governed_messages[(1 if sys_msg else 0):start_idx]
         if not middle_turns:
             return governed_messages
 
-        summary_note = cls._epoch_summary(middle_turns, label)
+        has_recent_user = any(cls._is_real_user_message(m) for m in recent_turns)
+        summary_note = (
+            summary_override
+            if summary_override is not None
+            else cls._epoch_summary(middle_turns, label, has_recent_user=has_recent_user)
+        )
         consolidated = []
         if sys_msg:
             consolidated.append(sys_msg)
@@ -223,8 +330,9 @@ class ContextGovernor:
     # rollover recomputed per request moved the cut and rewrote the ledger each
     # time ("Consolidated N turns" changed), breaking the prompt cache right after
     # the system prompt on every call. The boundary of the last rollover is kept
-    # per conversation; while the folded prefix is byte-identical, the same cut is
-    # reused and only turns appended after it change.
+    # per conversation; while the folded prefix is structurally unchanged, the
+    # same cut and exact ledger bytes are reused so only turns appended after it
+    # change.
     _EPOCHS: "Dict[str, Dict[str, Any]]" = {}
     _EPOCHS_MAX = 32
 
@@ -236,25 +344,105 @@ class ContextGovernor:
         ).hexdigest()
 
     @classmethod
-    def _conversation_key(cls, session_id: str, messages: List[Dict[str, Any]]) -> str:
-        return f"{session_id}:{cls._digest(messages[:2])}"
+    def _canonical_turn(cls, msg: Dict[str, Any]) -> Dict[str, Any]:
+        """Fold- and hook-invariant identity projection of a message.
+
+        Upstream proxy stages (`fold_tool_results`, `fold_catalog_results`,
+        `fold_aged_thinking`, and dynamic hook/guard frames in system/user
+        messages) may rewrite tool output bodies, thinking blocks, or synthetic
+        frames across requests. Those mutations live inside turns the Epoch
+        Ledger already discards and must not invalidate an active epoch.
+        """
+        if not isinstance(msg, dict):
+            return {"raw": str(msg)}
+        role = str(msg.get("role") or "")
+        if role == "tool":
+            return {
+                "role": "tool",
+                "tool_call_id": str(msg.get("tool_call_id") or ""),
+                "is_error": bool(msg.get("_tokensafe_is_error")),
+            }
+        if role == "assistant":
+            tcalls = []
+            for tc in msg.get("tool_calls") or []:
+                if isinstance(tc, dict):
+                    fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+                    tcalls.append((str(tc.get("id") or ""), str(fn.get("name") or "")))
+            content = msg.get("content")
+            if isinstance(content, list):
+                text_parts = [
+                    str(b.get("text") or "")
+                    for b in content
+                    if isinstance(b, dict) and b.get("type") == "text"
+                ]
+                text = "\n".join(text_parts)
+            else:
+                text = str(content or "")
+            return {"role": "assistant", "text": text, "tool_calls": tcalls}
+        if role == "user":
+            tool_res_ids: List[str] = []
+            content = msg.get("content")
+            if isinstance(content, list):
+                for b in content:
+                    if isinstance(b, dict) and b.get("type") == "tool_result":
+                        tool_res_ids.append(str(b.get("tool_use_id") or ""))
+            return {
+                "role": "user",
+                "text": cls._extract_clean_user_text(content),
+                "tool_result_ids": tool_res_ids,
+            }
+        # system / developer: strip synthetic hook frames (e.g. rotating anti-stuck timestamps)
+        return {
+            "role": role,
+            "text": cls._extract_clean_user_text(msg.get("content", "")),
+        }
 
     @classmethod
-    def _reuse_epoch(cls, key: str, messages: List[Dict[str, Any]]) -> Optional[int]:
+    def _prefix_digest(cls, messages: List[Dict[str, Any]], cut: int) -> str:
+        sys_offset = 1 if messages and messages[0].get("role") in ("system", "developer") else 0
+        return cls._digest([cls._canonical_turn(m) for m in messages[sys_offset:cut]])
+
+    @classmethod
+    def _conversation_key(cls, session_id: str, messages: List[Dict[str, Any]]) -> str:
+        sys_offset = 1 if messages and messages[0].get("role") in ("system", "developer") else 0
+        anchor_slice = messages[sys_offset:sys_offset + 2] or messages[:2]
+        return f"{session_id}:{cls._digest([cls._canonical_turn(m) for m in anchor_slice])}"
+
+    @classmethod
+    def _reuse_epoch(cls, key: str, messages: List[Dict[str, Any]]) -> Optional[Tuple[int, Optional[str]]]:
         epoch = cls._EPOCHS.get(key)
         if not epoch:
             return None
         cut = int(epoch.get("cut", 0))
         if cut <= 0 or cut >= len(messages):
             return None
-        if cls._digest(messages[:cut]) != epoch.get("prefix"):
+        if cls._prefix_digest(messages, cut) != epoch.get("prefix"):
             return None
-        return cut
+        return cut, epoch.get("summary")
 
     @classmethod
-    def _store_epoch(cls, key: str, messages: List[Dict[str, Any]], cut: int) -> None:
+    def active_epoch_cut(cls, session_id: str, messages: List[Dict[str, Any]]) -> Optional[int]:
+        """Return the active epoch cut index for this conversation, if one matches."""
+        if not messages:
+            return None
+        conv_key = cls._conversation_key(session_id, messages)
+        reused = cls._reuse_epoch(conv_key, messages)
+        return reused[0] if reused is not None else None
+
+    @classmethod
+    def _store_epoch(
+        cls,
+        key: str,
+        messages: List[Dict[str, Any]],
+        cut: int,
+        summary: Optional[str] = None,
+    ) -> None:
         cls._EPOCHS.pop(key, None)
-        cls._EPOCHS[key] = {"cut": cut, "prefix": cls._digest(messages[:cut])}
+        cls._EPOCHS[key] = {
+            "cut": cut,
+            "prefix": cls._prefix_digest(messages, cut),
+            "summary": summary,
+        }
         while len(cls._EPOCHS) > cls._EPOCHS_MAX:
             cls._EPOCHS.pop(next(iter(cls._EPOCHS)), None)
 
@@ -318,9 +506,16 @@ class ContextGovernor:
             # only when the reused epoch is itself over the limit again.
             if current_tokens > max_budget and len(governed_messages) > 6:
                 conv_key = cls._conversation_key(session_id, governed_messages)
-                cut = cls._reuse_epoch(conv_key, governed_messages)
+                reused = cls._reuse_epoch(conv_key, governed_messages)
+                cut: Optional[int] = reused[0] if reused is not None else None
+                cached_summary: Optional[str] = reused[1] if reused is not None else None
                 if cut is not None:
-                    candidate = cls._consolidate_middle_turns(governed_messages, label="Epoch Ledger", cut=cut)
+                    candidate = cls._consolidate_middle_turns(
+                        governed_messages,
+                        label="Epoch Ledger",
+                        cut=cut,
+                        summary_override=cached_summary,
+                    )
                     candidate_tokens = cls._calculate_total_tokens(candidate)
                     if candidate_tokens <= max_budget:
                         governed_messages = candidate
@@ -330,12 +525,21 @@ class ContextGovernor:
                     else:
                         cut = None
                 if cut is None:
-                    new_cut = cls._rollover_cut(governed_messages)
+                    new_cut = cls._rollover_cut(governed_messages, max_budget=max_budget)
                     consolidated = cls._consolidate_middle_turns(
-                        governed_messages, label="Epoch Ledger", cut=new_cut
+                        governed_messages,
+                        label="Epoch Ledger",
+                        cut=new_cut,
+                        max_budget=max_budget,
                     )
                     if consolidated is not governed_messages:
-                        cls._store_epoch(conv_key, governed_messages, new_cut)
+                        sys_offset = 1 if governed_messages[0].get("role") in ("system", "developer") else 0
+                        ledger_text = (
+                            str(consolidated[sys_offset].get("content") or "")
+                            if len(consolidated) > sys_offset
+                            else None
+                        )
+                        cls._store_epoch(conv_key, governed_messages, new_cut, summary=ledger_text)
                     governed_messages = consolidated
                     actions_taken.append("epoch_rollover")
                     epoch_rollover = True

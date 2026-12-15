@@ -150,8 +150,170 @@ class TestGovernorEpochs(unittest.TestCase):
         self.assertNotIn(injection_frame.OPEN, summary)
         self.assertNotIn("<system-reminder>", summary)
 
+    def test_multiline_user_task_preserved_in_recent_turns_during_tool_loop(self):
+        """Regression for sess_37f4b0ab: multiline user prompt must not vanish after 2 tool rounds."""
+        msgs = self._history(6)
+        task_prompt = (
+            "Моё сообщение было:\n\n"
+            "[$design-taste-frontend](/skills/design-taste-frontend/SKILL.md)\n"
+            "Мне кажется, что у нас сейчас сайт выглядит как из начала 2000х. "
+            "Ты что-то сможешь с этим сделать?"
+        )
+        msgs.extend([
+            {"role": "user", "content": task_prompt},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "Skill", "arguments": "{}"}},
+            ]},
+            {"role": "tool", "tool_call_id": "c1", "content": "skill loaded"},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "c2", "type": "function", "function": {"name": "Read", "arguments": "{}"}},
+            ]},
+            {"role": "tool", "tool_call_id": "c2", "content": "file contents"},
+        ])
+        out, stats = self._govern(msgs)
+        self.assertIn("epoch_rollover", stats["actions"])
+        # The active multiline user prompt must remain verbatim in recent turns!
+        user_texts = [str(m.get("content") or "") for m in out if m.get("role") == "user"]
+        self.assertTrue(
+            any("Мне кажется, что у нас сейчас сайт" in t for t in user_texts),
+            f"Active multiline user task was dropped from recent turns: {out}",
+        )
 
-class TestReadWindowsFollowEdits(unittest.TestCase):
+    def test_long_tool_loop_keeps_latest_8_goals_and_full_active_request_in_ledger(self):
+        """Regression for sess_bde6d325: >8 user turns + long tool loop must keep recent goals and full active prompt."""
+        msgs = [{"role": "system", "content": "sys"}]
+        for i in range(10):
+            msgs.append({"role": "user", "content": f"user goal {i}"})
+            msgs.append({"role": "assistant", "content": f"reply {i}"})
+        active_task = "Давай сделаем:\n1. Вернуть напоминание в PreToolUse\n2. Свернуть старые скриншоты"
+        msgs.append({"role": "user", "content": active_task})
+        # Inject ZCode harness noise + bulky tool loop that exceeds max_budget on its own.
+        msgs.append({"role": "user", "content": "The TodoWrite tool hasn't been used recently. Consider using it."})
+        for i in range(12):
+            msgs.append({"role": "assistant", "content": "", "tool_calls": [
+                {"id": f"tc_{i}", "type": "function", "function": {"name": "Bash", "arguments": "{}"}},
+            ]})
+            msgs.append({"role": "tool", "tool_call_id": f"tc_{i}", "content": "output " * 450})
+
+        out, stats = self._govern(msgs)
+        self.assertIn("epoch_rollover", stats["actions"])
+        ledger = out[1]["content"]
+        # Keeps the LATEST 8 goals (not the oldest 8), skipping TodoWrite noise.
+        self.assertNotIn("user goal 0", ledger)
+        self.assertIn("user goal 9", ledger)
+        self.assertNotIn("TodoWrite", ledger)
+        # Full multiline active user request survives verbatim inside the ledger.
+        self.assertIn("Active user request (verbatim):", ledger)
+        self.assertIn("1. Вернуть напоминание в PreToolUse", ledger)
+        self.assertIn("2. Свернуть старые скриншоты", ledger)
+
+    def test_epoch_reuse_survives_tool_fold_thinking_fold_and_system_hook_drift(self):
+        """Regression for bde6d325 rollover thrashing: folds in middle_turns or dynamic hooks must not break epoch_reuse."""
+        from tokensafe import injection_frame
+        hook_v1 = injection_frame.frame("[TokenSafe Anti-Stuck Guard]\n• 1m ago: cmd failed")
+        hook_v2 = injection_frame.frame("[TokenSafe Anti-Stuck Guard]\n• 2m ago: cmd failed")
+        msgs = [
+            {"role": "system", "content": f"{hook_v1}\nStatic system prompt."},
+        ]
+        for i in range(6):
+            msgs.append({"role": "user", "content": f"goal {i} " + "a " * 300})
+            msgs.append({
+                "role": "assistant",
+                "content": f"step {i}",
+                "_tokensafe_thinking": [{"type": "thinking", "thinking": "deep thought " * 200}],
+                "tool_calls": [{"id": f"call_{i}", "type": "function", "function": {"name": "Bash", "arguments": "{}"}}],
+            })
+            msgs.append({"role": "tool", "tool_call_id": f"call_{i}", "content": "big output " * 300})
+        msgs.append({"role": "user", "content": "final active question"})
+        msgs.append({"role": "assistant", "content": "working on it"})
+
+        first, st1 = self._govern([dict(m) for m in msgs])
+        self.assertIn("epoch_rollover", st1["actions"])
+
+        # Simulate next turn: system hook timestamp rotated, old tool body folded,
+        # old thinking folded, and a new turn appended at the tail.
+        mutated = [dict(m) for m in msgs]
+        mutated[0]["content"] = f"{hook_v2}\nStatic system prompt."
+        mutated[3]["content"] = "[TokenSafe Ledger: Bash folded]"
+        mutated[2]["_tokensafe_thinking"] = [{"type": "text", "text": "[TokenSafe: aged thinking folded]"}]
+        mutated.append({"role": "user", "content": "follow up"})
+        mutated.append({"role": "assistant", "content": "ok"})
+
+        second, st2 = self._govern(mutated)
+        self.assertIn("epoch_reuse", st2["actions"])
+        # The Epoch Ledger text itself must be byte-identical across turns!
+        self.assertEqual(second[1]["content"], first[1]["content"])
+
+    def test_aged_tool_screenshots_folded_while_recent_survive(self):
+        from tokensafe.result_ledger import FOLD_MARKER, fold_tool_results
+        big_b64 = "A" * 50000
+        msgs = [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "inspect screenshots"},
+            {"role": "assistant", "content": None, "tool_calls": [
+                {"id": "img_old", "type": "function", "function": {"name": "Read", "arguments": '{"file_path": "/tmp/shot1.png"}'}},
+            ]},
+            {"role": "tool", "tool_call_id": "img_old", "content": "image loaded",
+             "_tokensafe_media": [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": big_b64}}]},
+            {"role": "assistant", "content": "looks outdated"},
+            {"role": "user", "content": "check next"},
+            {"role": "assistant", "content": "checking"},
+            {"role": "user", "content": "check final"},
+            {"role": "assistant", "content": None, "tool_calls": [
+                {"id": "img_new", "type": "function", "function": {"name": "Read", "arguments": '{"file_path": "/tmp/shot2.png"}'}},
+            ]},
+            {"role": "tool", "tool_call_id": "img_new", "content": "image loaded",
+             "_tokensafe_media": [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": big_b64}}]},
+        ]
+        out, stats = fold_tool_results(msgs, keep_recent=4, record_metrics=False)
+        self.assertEqual(stats["media_folded"], 1)
+        old_msg = [m for m in out if m.get("tool_call_id") == "img_old"][0]
+        new_msg = [m for m in out if m.get("tool_call_id") == "img_new"][0]
+        self.assertNotIn("_tokensafe_media", old_msg)
+        self.assertIn(FOLD_MARKER, old_msg["content"])
+        self.assertIn("aged image", old_msg["content"])
+        self.assertIn("_tokensafe_media", new_msg)
+
+    def test_short_russian_prompt_not_mangled_by_proxy_replace(self):
+        import io
+        import json
+        from unittest.mock import MagicMock
+
+        captured = []
+
+        class _FakeResp:
+            status = 200
+            def read(self):
+                return json.dumps({"id": "r1", "usage": {"input_tokens": 100, "cache_read_input_tokens": 0}}).encode("utf-8")
+            def getheaders(self):
+                return [("Content-Type", "application/json")]
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+
+        ru_prompt = "Можешь мне дать промпт для другого агента, чтобы он доделал эту задачу?"
+        body = json.dumps({
+            "model": "claude-sonnet-4-5",
+            "messages": [
+                {"role": "system", "content": "Static system prompt."},
+                {"role": "user", "content": ru_prompt},
+            ],
+        }).encode("utf-8")
+        handler = proxy.TokenSafeProxyHandler.__new__(proxy.TokenSafeProxyHandler)
+        handler.headers = {"Content-Length": str(len(body)), "Authorization": "Bearer test-key"}
+        handler.rfile = io.BytesIO(body)
+        handler.wfile = io.BytesIO()
+        handler.send_response = MagicMock()
+        handler.send_header = MagicMock()
+        handler.end_headers = MagicMock()
+
+        with patch.dict(os.environ, {"TOKENSAFE_UPSTREAM_URL": "https://api.anthropic.com/v1/messages"}), \
+             patch("urllib.request.urlopen", side_effect=lambda req, timeout=30.0: (captured.append(json.loads(req.data.decode("utf-8"))), _FakeResp())[1]):
+            handler.handle_chat_completions()
+
+        self.assertEqual(len(captured), 1)
+        self.assertEqual(captured[0]["messages"][0]["content"], ru_prompt)
     def setUp(self):
         from tokensafe import mcp_server
         self.m = mcp_server

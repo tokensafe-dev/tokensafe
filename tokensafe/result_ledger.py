@@ -398,6 +398,66 @@ def _assistant_tool_calls(msg: Dict[str, Any]) -> List[Tuple[str, str, Dict[str,
     return calls
 
 
+def _image_block_info(block: Any) -> Optional[Tuple[str, int]]:
+    """Return (media_type, estimated_tokens) when block is an image, else None."""
+    if not isinstance(block, dict):
+        return None
+    btype = block.get("type")
+    if btype == "image":
+        src = block.get("source") if isinstance(block.get("source"), dict) else {}
+        mt = str(src.get("media_type") or "image")
+        data = str(src.get("data") or "")
+        est = max(300, min(1600, len(data) // 100)) if data else 1000
+        return mt, est
+    if btype == "image_url":
+        iu = block.get("image_url") if isinstance(block.get("image_url"), dict) else {}
+        url = str(iu.get("url") or "")
+        mt = "image"
+        if url.startswith("data:") and ";" in url:
+            mt = url[5:url.index(";")] or "image"
+        est = max(300, min(1600, len(url) // 100)) if url.startswith("data:") else 1000
+        return mt, est
+    return None
+
+
+def _extract_tool_images(msg: Dict[str, Any]) -> List[Tuple[str, int]]:
+    """Collect (media_type, est_tokens) for image blocks on a tool message."""
+    found: List[Tuple[str, int]] = []
+    media = msg.get("_tokensafe_media")
+    if isinstance(media, list):
+        for blk in media:
+            info = _image_block_info(blk)
+            if info is not None:
+                found.append(info)
+    content = msg.get("content")
+    if isinstance(content, list):
+        for blk in content:
+            info = _image_block_info(blk)
+            if info is not None:
+                found.append(info)
+    return found
+
+
+def _strip_tool_images_and_append_note(msg: Dict[str, Any], note: str) -> None:
+    """Remove image blocks from _tokensafe_media/content and attach the fold anchor."""
+    media = msg.get("_tokensafe_media")
+    if isinstance(media, list):
+        kept_media = [b for b in media if _image_block_info(b) is None]
+        if kept_media:
+            msg["_tokensafe_media"] = kept_media
+        else:
+            msg.pop("_tokensafe_media", None)
+    content = msg.get("content")
+    if isinstance(content, list):
+        kept_blocks = [b for b in content if _image_block_info(b) is None]
+        kept_blocks.append({"type": "text", "text": note})
+        msg["content"] = kept_blocks
+    elif isinstance(content, str) and content.strip():
+        msg["content"] = f"{content}\n\n{note}"
+    else:
+        msg["content"] = note
+
+
 def fold_tool_results(
     messages: List[Dict[str, Any]],
     session_id: str = "proxy_session",
@@ -412,8 +472,9 @@ def fold_tool_results(
     frozen_from: Optional[int] = None,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """
-    Folds aged, oversized tool results into compact anchors (in-place on a
-    shallow copy of the message list). Returns (messages, stats).
+    Folds aged, oversized tool results (and aged screenshot/image blocks) into
+    compact anchors (in-place on a shallow copy of the message list).
+    Returns (messages, stats).
 
     Gates: TOKENSAFE_TOOL_LEDGER=0 disables; results inside the last
     `keep_recent` messages are never folded; results under `min_tokens` stay
@@ -426,6 +487,7 @@ def fold_tool_results(
     """
     stats: Dict[str, Any] = {
         "folded": 0,
+        "media_folded": 0,
         "orig_tokens": 0,
         "new_tokens": 0,
         "saved_tokens": 0,
@@ -444,6 +506,7 @@ def fold_tool_results(
 
     protected_from = max(0, len(messages) - keep_recent)
     pending: List[Tuple[int, Dict[str, Any], str, Dict[str, Any], str, int, int, str]] = []
+    pending_media: List[Tuple[int, Dict[str, Any], str, Dict[str, Any], List[Tuple[str, int]], int, str, int]] = []
     for idx, msg in enumerate(messages):
         if idx >= protected_from or not isinstance(msg, dict) or msg.get("role") != "tool":
             continue
@@ -453,6 +516,27 @@ def fold_tool_results(
             continue
         call_id = str(msg.get("tool_call_id") or "")
         tool_name, tool_args = call_meta.get(call_id, ("unknown_tool", {}))
+
+        # Aged image/screenshot blocks inside tool results (e.g. Read of PNGs):
+        # once outside the recent window, replace with a deterministic anchor so
+        # screenshots do not get re-sent for the rest of the session.
+        imgs = _extract_tool_images(msg)
+        if imgs:
+            orig_img_tokens = sum(t for _, t in imgs)
+            mt_counts: Dict[str, int] = {}
+            for mt, _ in imgs:
+                mt_counts[mt] = mt_counts.get(mt, 0) + 1
+            mt_label = ", ".join(f"{mt}×{c}" if c > 1 else mt for mt, c in sorted(mt_counts.items()))
+            preview = _args_preview(tool_args, tool_name)
+            preview_part = f" ({preview})" if preview else ""
+            note_stub = (
+                f"{FOLD_MARKER} {tool_name}{preview_part} {len(imgs)} aged image(s) "
+                f"({mt_label}) viewed earlier — folded to save context; re-read if needed.]"
+            )
+            new_img_tokens = count_tokens(note_stub)
+            if orig_img_tokens > new_img_tokens:
+                pending_media.append((idx, msg, tool_name, tool_args, imgs, orig_img_tokens, note_stub, new_img_tokens))
+
         text = _result_text(msg.get("content"))
         if not text or FOLD_MARKER in text:
             continue  # empty or already folded — idempotence marker
@@ -465,11 +549,19 @@ def fold_tool_results(
         new_tokens = count_tokens(compacted)
         pending.append((idx, msg, tool_name, tool_args, text, orig_tokens, new_tokens, compacted))
 
-    if not pending:
+    if not pending and not pending_media:
         return messages, stats
 
-    total_saved = sum(max(0, orig_t - new_t) for _, _, _, _, _, orig_t, new_t, _ in pending)
-    earliest_idx = pending[0][0]
+    total_saved = (
+        sum(max(0, orig_t - new_t) for _, _, _, _, _, orig_t, new_t, _ in pending)
+        + sum(max(0, orig_t - new_t) for _, _, _, _, _, orig_t, _, new_t in pending_media)
+    )
+    earliest_candidates = []
+    if pending:
+        earliest_candidates.append(pending[0][0])
+    if pending_media:
+        earliest_candidates.append(pending_media[0][0])
+    earliest_idx = min(earliest_candidates)
     # A fold that starts at or after the frozen boundary touches only the
     # uncached tail, so there is no cache break to pay for.
     tail_only = frozen_from is not None and earliest_idx >= frozen_from
@@ -500,6 +592,14 @@ def fold_tool_results(
         stats["new_tokens"] += new_tokens
         stats["saved_tokens"] += max(0, orig_tokens - new_tokens)
 
+    for _, msg, _tool_name, _tool_args, imgs, orig_img_tokens, note_stub, new_img_tokens in pending_media:
+        _strip_tool_images_and_append_note(msg, note_stub)
+        stats["folded"] += 1
+        stats["media_folded"] += len(imgs)
+        stats["orig_tokens"] += orig_img_tokens
+        stats["new_tokens"] += new_img_tokens
+        stats["saved_tokens"] += max(0, orig_img_tokens - new_img_tokens)
+
     if stats["folded"] and record_metrics:
         try:
             from tokensafe.metrics import MetricsTracker
@@ -508,7 +608,7 @@ def fold_tool_results(
                 event_type="TOOL_LEDGER",
                 original_tokens=stats["orig_tokens"],
                 optimized_tokens=stats["new_tokens"],
-                details={"folded": stats["folded"]},
+                details={"folded": stats["folded"], "media_folded": stats["media_folded"]},
                 measurement="measured",
             )
         except Exception:
