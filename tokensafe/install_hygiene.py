@@ -21,6 +21,28 @@ from typing import Any, Dict, List, Optional
 _NAMES = ("tokensafe.cmd", "tokensafe.exe", "tokensafe.bat", "tokensafe")
 
 
+def flush_console_input() -> bool:
+    """Discard queued Windows console input (e.g. Enter presses during a silent wait)."""
+    if os.name != "nt":
+        return False
+    try:
+        import ctypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.GetStdHandle.argtypes = [ctypes.c_uint32]
+        kernel32.GetStdHandle.restype = ctypes.c_void_p
+        kernel32.FlushConsoleInputBuffer.argtypes = [ctypes.c_void_p]
+        kernel32.FlushConsoleInputBuffer.restype = ctypes.c_int
+
+        handle = kernel32.GetStdHandle(0xFFFFFFF6)  # STD_INPUT_HANDLE ((DWORD)-10)
+        invalid_handle = ctypes.c_void_p(-1).value
+        if not handle or handle == invalid_handle:
+            return False
+        return bool(kernel32.FlushConsoleInputBuffer(handle))
+    except Exception:
+        return False
+
+
 def _norm(path: str) -> str:
     try:
         return os.path.normcase(os.path.abspath(os.path.expandvars(path)))
@@ -413,7 +435,7 @@ def dedupe(keep_channel: str, yes: bool = False) -> Dict[str, Any]:
             try:
                 result = subprocess.run(
                     [item["uninstaller"], "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"],
-                    capture_output=True, text=True, timeout=600,
+                    stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=600,
                 )
                 (report["removed"] if result.returncode == 0 else report["skipped"]).append(item)
             except Exception:
@@ -610,12 +632,16 @@ def update_exe(yes: bool = False) -> Dict[str, Any]:
                     error=f"SHA-256 mismatch for {asset_name} (got {actual_sha}, expected {expected_sha})",
                 )
                 return result
-        print(f"  Running {asset_name} /VERYSILENT ...")
-        completed = subprocess.run(
-            [setup, "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART",
-             "/CLOSEAPPLICATIONS", f"/LOG={log}"],
-            timeout=900,
-        )
+        print(f"  Running {asset_name} /VERYSILENT (this can take up to a minute) ...", flush=True)
+        try:
+            completed = subprocess.run(
+                [setup, "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART",
+                 "/CLOSEAPPLICATIONS", f"/LOG={log}"],
+                stdin=subprocess.DEVNULL,
+                timeout=900,
+            )
+        finally:
+            flush_console_input()
         result["log"] = log
         if completed.returncode == 0:
             result.update(ok=True, action="installed", version=latest)

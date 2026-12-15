@@ -161,5 +161,15 @@ class WindowsInstallerAssetsTest(unittest.TestCase):
         # of producing a .cmd that feeds a shell script to python.
         self.assertIn("tokensafe.py is missing", source)
 
+    def test_bootstrap_writes_cmd_shims_only_when_changed(self):
+        source = BOOTSTRAP_PATH.read_text(encoding="utf-8")
+        self.assertIn("function Write-CmdShimIfChanged", source)
+        self.assertIn("$existing -ceq $Content", source)
+        self.assertIn("[System.IO.File]::WriteAllText($Path, $Content, [System.Text.Encoding]::ASCII)", source)
+        self.assertIn("Write-CmdShimIfChanged -Path (Join-Path $bin 'tokensafe.cmd') -Content $content", source)
+        self.assertIn("Write-CmdShimIfChanged -Path (Join-Path $bin 'agy-tokens.cmd') -Content $agyContent", source)
+        self.assertNotIn("Set-Content -Path (Join-Path $bin 'tokensafe.cmd')", source)
+        self.assertNotIn("Set-Content -Path (Join-Path $bin 'agy-tokens.cmd')", source)
+
 if __name__ == "__main__":
     unittest.main()
