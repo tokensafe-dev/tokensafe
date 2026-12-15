@@ -105,7 +105,7 @@ def list_orders():
         res = impact_from_graph("/api/orders", g)
         self.assertTrue(res["frontendCallers"])
         self.assertTrue(res["suggestedVerification"])
-        self.assertTrue(any("oumv_verify" in step for step in res["suggestedVerification"]))
+        self.assertTrue(any("action='verify'" in step for step in res["suggestedVerification"]))
 
     def test_rpc_failure_degrades_gracefully(self):
         def broken_rpc(url, method, params):

@@ -10,6 +10,7 @@ Every node and edge carries EvidenceMetadata (spec §6.2). Missing runtime evide
 is reported explicitly instead of being inferred.
 """
 
+import re
 import time
 from typing import Any, Callable, Dict, List, Optional
 
@@ -97,7 +98,8 @@ def build_unified_graph(
             surface = rpc_call(be["url"], "oumv/observe", {"level": "L1"})
             if isinstance(surface, dict):
                 runtime_be_ok = True
-                for ep in surface.get("endpoints", []) or []:
+                data_obj = surface.get("data") if isinstance(surface.get("data"), dict) else surface
+                for ep in (data_obj.get("endpoints") or surface.get("endpoints") or []):
                     node_id = _endpoint_node_id(ep.get("method"), ep.get("path") or ep.get("route") or "")
                     if not node_id.endswith(":"):
                         if node_id in nodes:
@@ -119,7 +121,15 @@ def build_unified_graph(
             surface = rpc_call(fe["url"], "oumv/observe", {"level": "L1"})
             if isinstance(surface, dict):
                 runtime_fe_ok = True
-                for comp in surface.get("components", []) or surface.get("elements", []) or []:
+                data_obj = surface.get("data") if isinstance(surface.get("data"), dict) else surface
+                comps = (
+                    data_obj.get("components")
+                    or data_obj.get("elements")
+                    or surface.get("components")
+                    or surface.get("elements")
+                    or []
+                )
+                for comp in comps:
                     comp_id = comp.get("id") or comp.get("agentId") or comp.get("componentId")
                     if not comp_id:
                         continue
@@ -171,9 +181,13 @@ def who_depends_on(target: str, graph: Dict[str, Any]) -> Dict[str, Any]:
         return result
 
     t_lower = t.lower()
+    t_variants = {t_lower}
+    if " " in t_lower:
+        verb, rest = t_lower.split(None, 1)
+        t_variants.add(f"{verb.strip()}:{rest.strip()}")
     for edge in graph.get("edges", []):
         target_route = (edge.get("target") or "").lower()
-        if t_lower in target_route:
+        if any(v in target_route for v in t_variants):
             result["frontendCallers"].append({
                 "source": edge["source"],
                 "relation": "calls",
@@ -193,14 +207,15 @@ def who_depends_on(target: str, graph: Dict[str, Any]) -> Dict[str, Any]:
 def impact_from_graph(target: str, graph: Dict[str, Any]) -> Dict[str, Any]:
     """Graph-based impact view: affected cross-stack callers with suggested verification."""
     callers = who_depends_on(target, graph)
+    verify_target = target if re.match(r"^[A-Z]+\s+/", target.strip()) else f"POST {target}"
     verification_steps = [
-        f"oumv_verify(target='POST {target}') — in-memory endpoint check",
+        f"oumv(action='verify', target='{verify_target}') — in-memory endpoint check",
     ]
     for caller in callers.get("frontendCallers", [])[:3]:
         parts = caller["source"].split(":")
         route_hint = parts[2] if len(parts) > 2 else caller["source"]
         verification_steps.append(
-            f"oumv_understand(query='causality', target='{route_hint}') — confirm the calling code still matches"
+            f"oumv(action='understand', query='causality', target='{route_hint}') — confirm the calling code still matches"
         )
     return {
         "query": "impact",

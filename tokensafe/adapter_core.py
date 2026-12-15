@@ -407,11 +407,17 @@ def guard_pre_pr_command(command: str, agent: str, session_id: str = "", cwd: st
             try:
                 from tokensafe.review_waivers import active_waiver, security_blocked
 
+                pr_num = 0
+                try:
+                    pr_num = int(os.environ.get("TOKENSAFE_PR_NUMBER") or 0)
+                except (TypeError, ValueError):
+                    pr_num = 0
                 waiver = None
                 if not security_blocked(report.findings):
                     waiver = active_waiver(
                         ws,
                         diff_hash=report.assessment.diff_hash,
+                        pr=pr_num,
                     )
             except Exception:
                 waiver = None

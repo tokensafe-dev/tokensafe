@@ -97,10 +97,30 @@ def _ensure_python_import_os(text: str) -> str:
     if _IMPORT_OS_RE.search(text):
         return text
     lines = text.splitlines(keepends=True)
-    insert_at = 0
-    if lines and lines[0].startswith("#!"):
-        insert_at = 1
-    return "".join(lines[:insert_at] + ["import os\n"] + lines[insert_at:])
+    idx = 0
+    if idx < len(lines) and lines[idx].startswith("#!"):
+        idx += 1
+    if idx < len(lines) and re.match(r"^#.*coding[:=]", lines[idx]):
+        idx += 1
+    while idx < len(lines) and not lines[idx].strip():
+        idx += 1
+    # Skip leading module docstring
+    if idx < len(lines):
+        stripped = lines[idx].lstrip()
+        for quote in ('"""', "'''"):
+            if stripped.startswith(quote):
+                if stripped.count(quote) >= 2 and len(stripped) > len(quote) * 2:
+                    idx += 1
+                else:
+                    idx += 1
+                    while idx < len(lines) and quote not in lines[idx]:
+                        idx += 1
+                    if idx < len(lines):
+                        idx += 1
+                break
+    while idx < len(lines) and (not lines[idx].strip() or lines[idx].lstrip().startswith("from __future__ import ")):
+        idx += 1
+    return "".join(lines[:idx] + ["import os\n"] + lines[idx:])
 
 
 def _read(path: str) -> str:
@@ -154,8 +174,15 @@ def _secret_fixes(workspace: str, raw_diff: str) -> Tuple[List[Dict[str, Any]], 
                 old_line = next((candidate for candidate in new_text.splitlines() if literal in candidate), "")
                 if not old_line:
                     continue
-                new_line = old_line.replace(literal, expression)
-                new_text = new_text.replace(old_line, new_line)
+                new_line = old_line
+                for q in ('"', "'", "`"):
+                    quoted = f"{q}{literal}{q}"
+                    if quoted in old_line:
+                        new_line = old_line.replace(quoted, expression, 1)
+                        break
+                if new_line == old_line:
+                    new_line = old_line.replace(literal, expression, 1)
+                new_text = new_text.replace(old_line, new_line, 1)
                 changed = True
                 fixes.append(
                     {

@@ -334,11 +334,24 @@ def handle(event: str, payload: dict, agent: str = AGENT) -> dict:
                 # (state persisted across hook processes); the fold below
                 # reuses the same in-process state.
                 turn = HistoryCompactor.transcript_turns(transcript_path, persist=True)
+                min_pct = 0.0
+                try:
+                    raw_pct = (os.environ.get("TOKENSAFE_HISTORY_FOLD_MIN_PCT") or "").strip()
+                    if not raw_pct:
+                        from tokensafe.config_store import get_config
+                        raw_pct = str(get_config("history_fold_min_pct") or "").strip()
+                    if raw_pct:
+                        min_pct = max(0.0, float(raw_pct))
+                except Exception:
+                    min_pct = 0.0
                 if turn >= 3:
                     folded, orig_hist, folded_tok, stats = kernel.fold_history(
                         transcript_path, turn
                     )
-                    if folded and stats.get("saved_tokens", 0) > 0:
+                    window_cap = 200_000
+                    fill_pct = (float(orig_hist or 0) * 100.0) / float(window_cap)
+                    above_floor = orig_hist >= 1500 and (min_pct <= 0.0 or fill_pct >= min_pct)
+                    if folded and above_floor and stats.get("saved_tokens", 0) > 0:
                         if tracker is None:
                             tracker = MetricsTracker()
                         prev_event = tracker.get_last_event(session_id, "HISTORY_FOLD")

@@ -24,12 +24,13 @@ import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 from tokensafe.review_gate import evaluate_review
-from tokensafe.review_owners import approver_allowed, is_bot, parse_codeowners
+from tokensafe.review_owners import all_owners, approver_allowed, is_bot, parse_codeowners
 from tokensafe.review_platform import ReviewPlatform
-from tokensafe.review_policy import load_config_from_dict
+from tokensafe.review_policy import load_config_from_dict, validate_outbound_url
 
 STATUS_NAME = "tokensafe/review-gate"
 _NOTE_MARKER = "<!-- tokensafe-review-brief -->"
@@ -70,6 +71,11 @@ def verify_webhook_token(secret: str, header: str) -> bool:
     return hmac.compare_digest(expected.encode("utf-8"), provided.encode("utf-8"))
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        raise urllib.error.URLError("HTTP redirects are blocked on outbound GitLab API requests")
+
+
 def _gl_request(
     method: str,
     path: str,
@@ -81,6 +87,9 @@ def _gl_request(
 ) -> Tuple[int, Any]:
     base = (base_url or _base_url()).rstrip("/")
     url = f"{base}/api/v4{path}"
+    ok_url, url_err = validate_outbound_url(url, allow_http_loopback=True)
+    if not ok_url:
+        raise ValueError(f"Unsafe GitLab API URL: {url_err}")
     data = json.dumps(body).encode("utf-8") if body is not None else None
     req = urllib.request.Request(url, data=data, method=method)
     req.add_header("PRIVATE-TOKEN", token)
@@ -88,7 +97,11 @@ def _gl_request(
     if data is not None:
         req.add_header("Content-Type", "application/json")
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        if getattr(urllib.request.urlopen, "__module__", "") == "urllib.request":
+            resp_ctx = urllib.request.build_opener(_NoRedirectHandler()).open(req, timeout=timeout)
+        else:
+            resp_ctx = urllib.request.urlopen(req, timeout=timeout)
+        with resp_ctx as resp:
             raw = resp.read()
             return resp.status, json.loads(raw.decode("utf-8")) if raw else {}
     except urllib.error.HTTPError as exc:
@@ -258,15 +271,26 @@ def clone_merge_request(
     git_url = str(project.get("git_http_url") or project.get("http_url_to_repo") or "").strip()
     if not git_url:
         raise ValueError("GitLab project payload has no git_http_url")
+    if git_url.startswith("-") or "ext::" in git_url.lower():
+        raise ValueError(f"Unsafe GitLab clone URL: {git_url}")
+    if not git_url.startswith("file://"):
+        ok_url, url_err = validate_outbound_url(git_url, allow_http_loopback=True)
+        if not ok_url:
+            raise ValueError(f"Unsafe GitLab clone URL: {url_err}")
     env = _git_env(token)
 
     def _git(args: List[str], timeout: float = 90.0) -> subprocess.CompletedProcess:
         return subprocess.run(
-            ["git", *args], capture_output=True, text=True, timeout=timeout, env=env, check=True
+            ["git", "-c", "protocol.ext.allow=never", *args],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env=env,
+            check=True,
         )
 
     _git(["init", target_dir])
-    _git(["-C", target_dir, "remote", "add", "origin", git_url])
+    _git(["-C", target_dir, "remote", "add", "origin", "--", git_url])
     _git(["-C", target_dir, "fetch", "--depth=100", "origin", f"refs/merge-requests/{iid}/head:refs/remotes/origin/mr"])
     _git(["-C", target_dir, "fetch", "--depth=100", "origin", f"{target_branch}:refs/remotes/origin/target"])
     base = _git(["-C", target_dir, "merge-base", "refs/remotes/origin/target", "refs/remotes/origin/mr"]).stdout.strip()
@@ -350,9 +374,10 @@ def handle_merge_request_event(payload: Dict[str, Any], token: Optional[str] = N
 
         base_policy, _policy_note = _load_base_policy(tmp_dir, base_sha)
         policy_cfg = load_config_from_dict(base_policy or {}, source=f"gitlab:{target_branch}")
+        base_url = _base_url(policy_cfg)
         ci_evidence = None
         if bool(policy_cfg.get("check_ci", True)) and head_sha:
-            ci_evidence = fetch_commit_status(project_id, head_sha, token)
+            ci_evidence = fetch_commit_status(project_id, head_sha, token, base_url=base_url)
         report = evaluate_review(
             tmp_dir,
             base=base_sha,
@@ -367,15 +392,17 @@ def handle_merge_request_event(payload: Dict[str, Any], token: Optional[str] = N
         )
         publish: Dict[str, Any] = {}
         if head_sha:
-            publish["status"] = publish_status(project_id, head_sha, token, report)
+            publish["status"] = publish_status(project_id, head_sha, token, report, base_url=base_url)
         from tokensafe.review_brief import render_markdown
 
-        publish["note"] = publish_note(project_id, iid, token, render_markdown(report))
-        publish["label"] = label_mr(project_id, iid, token, report.tier)
+        publish["note"] = publish_note(project_id, iid, token, render_markdown(report), base_url=base_url)
+        publish["label"] = label_mr(project_id, iid, token, report.tier, base_url=base_url)
         if report.routing.get("reviewers"):
-            publish["reviewers"] = request_reviewers(project_id, iid, token, list(report.routing["reviewers"]))
+            publish["reviewers"] = request_reviewers(
+                project_id, iid, token, list(report.routing["reviewers"]), base_url=base_url
+            )
         if report.action == "enable_auto_merge" and head_sha:
-            publish["merge"] = merge_when_pipeline_succeeds(project_id, iid, token, head_sha)
+            publish["merge"] = merge_when_pipeline_succeeds(project_id, iid, token, head_sha, base_url=base_url)
         return {
             "processed": True,
             "platform": "gitlab",
@@ -406,21 +433,36 @@ def handle_approval(payload: Dict[str, Any], token: Optional[str] = None) -> Dic
     decision = store.find_decision(iid)
     if not decision or decision.get("action") != "request_approval":
         return {"ignored": True, "reason": "no approval-pending decision"}
+    head_sha = str((attrs.get("last_commit") or {}).get("id") or "").strip()
+    if not head_sha:
+        return {"auto_merge": False, "approver": approver, "approval_source": "rejected", "reason": "missing head_sha"}
     status, mr = _gl_request("GET", f"/projects/{project_id}/merge_requests/{iid}", token)
     author = str(((mr or {}).get("author") or {}).get("username") or "") if status == 200 else ""
     target_branch = str((attrs.get("target_branch") or (mr or {}).get("target_branch") or "main"))
+    base_policy = fetch_target_policy(project_id, target_branch, token)
+    policy_cfg = load_config_from_dict(base_policy or {}, source=f"gitlab:{target_branch}")
+    if bool((policy_cfg.get("rollout") or {}).get("freeze")):
+        return {"auto_merge": False, "approver": approver, "approval_source": "rejected", "reason": "rollout frozen"}
     owners_text = fetch_target_file(project_id, target_branch, "CODEOWNERS", token) or fetch_target_file(
         project_id, target_branch, ".github/CODEOWNERS", token
     )
-    owners = {owner for _pattern, entries in parse_codeowners(owners_text) for owner in entries}
-    allowed, source = approver_allowed(approver=approver, author=author, owners=owners)
+    entries = parse_codeowners(owners_text)
+    changed_files = [str(f) for f in (decision.get("files") or []) if str(f)]
+    if changed_files:
+        owners = all_owners(entries, changed_files)
+    else:
+        owners = {owner for _pattern, line_owners in entries for owner in line_owners}
+    allowed, source = approver_allowed(
+        approver=approver,
+        author=author,
+        owners=owners,
+        require_codeowner=bool(policy_cfg.get("approval_requires_codeowner", True)),
+    )
     result: Dict[str, Any] = {"approval_source": source, "approver": approver}
     if not allowed:
         result.update({"auto_merge": False, "reason": "approval rejected by CODEOWNER policy"})
         return result
-    head_sha = str((attrs.get("last_commit") or {}).get("id") or "")
-    if head_sha:
-        result["merge"] = merge_when_pipeline_succeeds(project_id, iid, token, head_sha)
+    result["merge"] = merge_when_pipeline_succeeds(project_id, iid, token, head_sha)
     store.record_pr_event(iid, "approval", {"approver": approver, "source": source})
     result["auto_merge"] = bool(result.get("merge", {}).get("armed"))
     return result
@@ -448,6 +490,7 @@ def post_current_repo_mr(
 
     base_policy, policy_note = _load_base_policy(ws, base_ref)
     policy_cfg = load_config_from_dict(base_policy or {}, source=f"gitlab:{base_ref}")
+    base_url = _base_url(policy_cfg)
     try:
         head_sha = subprocess.run(
             ["git", "-C", ws, "rev-parse", "HEAD"], capture_output=True, text=True, check=True
@@ -456,7 +499,7 @@ def post_current_repo_mr(
         head_sha = ""
     ci_evidence = None
     if bool(policy_cfg.get("check_ci", True)) and head_sha:
-        ci_evidence = fetch_commit_status(project_id, head_sha, token)
+        ci_evidence = fetch_commit_status(project_id, head_sha, token, base_url=base_url)
     report = evaluate_review(
         ws,
         base=base_ref,
@@ -471,15 +514,17 @@ def post_current_repo_mr(
     )
     publish: Dict[str, Any] = {}
     if head_sha:
-        publish["status"] = publish_status(project_id, head_sha, token, report)
+        publish["status"] = publish_status(project_id, head_sha, token, report, base_url=base_url)
     from tokensafe.review_brief import render_markdown
 
-    publish["note"] = publish_note(project_id, mr_iid, token, render_markdown(report))
-    publish["label"] = label_mr(project_id, mr_iid, token, report.tier)
+    publish["note"] = publish_note(project_id, mr_iid, token, render_markdown(report), base_url=base_url)
+    publish["label"] = label_mr(project_id, mr_iid, token, report.tier, base_url=base_url)
     if report.routing.get("reviewers"):
-        publish["reviewers"] = request_reviewers(project_id, mr_iid, token, list(report.routing["reviewers"]))
+        publish["reviewers"] = request_reviewers(
+            project_id, mr_iid, token, list(report.routing["reviewers"]), base_url=base_url
+        )
     if report.action == "enable_auto_merge" and head_sha:
-        publish["merge"] = merge_when_pipeline_succeeds(project_id, mr_iid, token, head_sha)
+        publish["merge"] = merge_when_pipeline_succeeds(project_id, mr_iid, token, head_sha, base_url=base_url)
     return {
         "platform": "gitlab",
         "repo": repo_full_name,
@@ -550,7 +595,12 @@ class GitLabPlatform(ReviewPlatform):
         return merge_when_pipeline_succeeds(self.project_id, self.iid, self.token, sha, base_url=self.base_url)
 
     def fetch_outcomes(self, since: int = 0) -> List[Dict[str, Any]]:
-        query = urllib.parse.urlencode({"state": "merged", "updated_after": since or 0, "per_page": 100})
+        params: Dict[str, Any] = {"state": "merged", "per_page": 100}
+        if since and int(since) > 0:
+            params["updated_after"] = datetime.fromtimestamp(int(since), tz=timezone.utc).strftime(
+                "%Y-%m-%dT%H:%M:%SZ"
+            )
+        query = urllib.parse.urlencode(params)
         status, data = _gl_request(
             "GET", f"/projects/{self.project_id}/merge_requests?{query}", self.token, base_url=self.base_url
         )

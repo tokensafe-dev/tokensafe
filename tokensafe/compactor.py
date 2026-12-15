@@ -365,7 +365,7 @@ class PromptCompactor:
         (re.compile(r"\b(mysql)\b", re.I), "mysql"),
         (re.compile(r"\b(prisma|призма)\b", re.I), "prisma"),
         (re.compile(r"\b(docker|докер)\b", re.I), "docker"),
-        (re.compile(r"\b(jwt|токен\w*|auth|авторизац\w*|autenticaci[oó]n|authentification|token)\b|(认证|認証)", re.I), "jwt"),
+        (re.compile(r"\b(jwt|auth|авторизац\w*|autenticaci[oó]n|authentification)\b|(认证|認証)", re.I), "jwt"),
         (re.compile(r"\b(oauth)\b", re.I), "oauth"),
         (re.compile(r"\b(zero_alloc|без\s+аллокаций|sin\s+asignaciones|ohne\s+allokation)\b", re.I), "zero_alloc"),
         (re.compile(r"\b(typesafe|типизац\w*|типобезопасн\w*|типами|типы|tipado|typesécurisé|typsicher)\b|(类型安全|型安全)", re.I), "typesafe"),
@@ -801,18 +801,31 @@ class PromptCompactor:
         # leaving it to ACTION_PATTERNS compiled the prompt to CLEAN and the
         # compactor dropped the actual request.
         negated_destructive = re.search(
-            r"\b(?:not|never|don't|do\s+not|no\s+need\s+to|without)\s+"
-            r"(?:\w+\s+){0,2}(?:delete|remove|clean(?:up)?|prune|drop)\b",
+            r"(?:\b(?:not|never|don't|do\s+not|no\s+need\s+to|without)\s+"
+            r"(?:\w+\s+){0,2}(?:delete|remove|clean(?:up)?|prune|drop)\b"
+            r"|(?:\b(?:не|никогда\s+не|без\s+того\s+чтобы)\s+(?:[^\W\d_]+\s+){0,2}"
+            r"(?:удаля\w*|удал\w*|очищ\w*|чист\w*|снос\w*|сбрас\w*|дроп\w*)\b))",
             raw_text,
             re.I,
         ) is not None
-        for act_name, regex in cls.ACTION_PATTERNS:
+        candidates: List[Tuple[int, str, re.Pattern]] = []
+        for idx, (act_name, regex) in enumerate(cls.ACTION_PATTERNS):
             if act_name == "CLEAN" and negated_destructive:
                 continue
-            if regex.search(raw_text):
-                action = act_name
-                matched_action_regex = regex
-                break
+            m = regex.search(raw_text)
+            if m:
+                candidates.append((idx, act_name, m.start(), regex))
+        if candidates:
+            # Prefer an explicit AUDIT verb over an incidental DEBUG noun (e.g. "ошибки", "bugs")
+            # when the audit action appears earlier in the prompt.
+            chosen = candidates[0]
+            if chosen[1] == "DEBUG":
+                for c in candidates[1:]:
+                    if c[1] == "AUDIT" and c[2] < chosen[2]:
+                        chosen = c
+                        break
+            action = chosen[1]
+            matched_action_regex = chosen[3]
         action, matched_action_regex = cls._demote_question_action(raw_text, action, matched_action_regex)
         if action == "TASK" and any(cls._is_question_sentence(s) for s in cls._sentences(raw_text)):
             action = "EXPLAIN"  # an unclassified question asks for an answer

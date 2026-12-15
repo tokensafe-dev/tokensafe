@@ -877,11 +877,7 @@ def _apply_hunk_to_text(
 
     count = content.count(match_target)
     if count > 1 and not replace_all:
-        # Find line numbers of occurrences
-        occ_lines = []
-        for i, l in enumerate(lines):
-            if match_target in l:
-                occ_lines.append(str(i + 1))
+        occ_lines = _target_occurrence_lines(content, match_target)
         locs = f"lines {', '.join(occ_lines[:5])}" if occ_lines else "multiple locations"
         retry = ""
         if occ_lines:

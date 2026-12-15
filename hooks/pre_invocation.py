@@ -200,7 +200,8 @@ def _handle(payload: dict) -> dict:
     # Turn boundary for the proof-of-savings footer: recorded only when a new
     # user turn begins, never on intermediate tool-loop invocations.
     prompt_hash = _prompt_digest(last_user_input)
-    if _should_record_turn_start(recent_events, prompt_hash, invocation_num):
+    is_new_turn = _should_record_turn_start(recent_events, prompt_hash, invocation_num)
+    if is_new_turn:
         record_turn_start(
             tracker,
             conversation_id,
@@ -223,9 +224,11 @@ def _handle(payload: dict) -> dict:
 
     # 2. Prompt Compaction (Paused completely once 500k Community measured quota is reached).
     #    Skipped while the proxy is in the loop: it already replaced the prompt.
+    #    Only emitted on new user turns so intermediate tool-loop steps do not
+    #    inject duplicate system messages or bust KV-cache prefixes.
     is_quota_exceeded = bool(quota.get("is_quota_exceeded", False))
     if is_quota_exceeded:
-        if LicenseManager.should_emit_quota_banner(tracker, conversation_id, every_n_turns=5) and quota.get("warning"):
+        if is_new_turn and LicenseManager.should_emit_quota_banner(tracker, conversation_id, every_n_turns=5) and quota.get("warning"):
             inject_steps.append({
                 "systemMessage": {
                     "systemMessage": "",
@@ -234,7 +237,7 @@ def _handle(payload: dict) -> dict:
                     }
                 }
             })
-    elif last_user_input and len(last_user_input.strip()) >= 5 and not _proxy_is_active():
+    elif is_new_turn and last_user_input and len(last_user_input.strip()) >= 5 and not _proxy_is_active():
         from tokensafe.agent import context as kernel
         compaction = kernel.compact_prompt(last_user_input)
         hint_text = str(compaction.get("hint_text") or compaction["compact_text"])
@@ -280,20 +283,23 @@ def _handle(payload: dict) -> dict:
             })
 
     # 2.5 Proactive Anti-Stuck Guard (Inject recent failure lessons from MistakesLedger)
-    try:
-        from tokensafe.mistakes import MistakesLedger
-        active_guard = MistakesLedger.get_guard_prompt(project_root=hook_cwd)
-        if active_guard:
-            inject_steps.append({
-                "systemMessage": {
-                    "systemMessage": f"{active_guard}",
-                    "render_info": {
-                        "markdown": "🛡️ **TokenSafe Anti-Stuck Guard**: Active dead-end warnings injected to prevent repeating prior failures."
+    #     Only inject on new user turns so tool-loop rounds do not repeat the
+    #     identical dead-end block into the prompt on every step.
+    if is_new_turn:
+        try:
+            from tokensafe.mistakes import MistakesLedger
+            active_guard = MistakesLedger.get_guard_prompt(project_root=hook_cwd)
+            if active_guard:
+                inject_steps.append({
+                    "systemMessage": {
+                        "systemMessage": f"{active_guard}",
+                        "render_info": {
+                            "markdown": "🛡️ **TokenSafe Anti-Stuck Guard**: Active dead-end warnings injected to prevent repeating prior failures."
+                        }
                     }
-                }
-            })
-    except Exception:
-        pass
+                })
+        except Exception:
+            pass
 
     # 3. Multi-turn History Compaction (Paused when community quota is exceeded)
     #    Only inject into context on first fold or >= 1500 token delta so

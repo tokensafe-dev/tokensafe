@@ -81,6 +81,8 @@ def _normalize_output(raw: str, repo_root: str) -> Tuple[str, bool]:
         if root and root in text:
             tree_dep = True
             text = text.replace(root, "{repo}")
+    # Strip non-deterministic test-runner timings so stdout_sha256 is reproducible.
+    text = re.sub(r"\b(?:in\s+)?\d+\.\d+s\b", "{duration}", text)
     return text, tree_dep
 
 

@@ -296,6 +296,7 @@ def blame_owners(
     max_ranges: int = 40,
     timeout: float = 15.0,
     now: Optional[float] = None,
+    base_ref: str = "",
 ) -> List[str]:
     """Rank logins by how many changed lines they last touched (git blame)."""
     counts: Dict[str, int] = {}
@@ -305,9 +306,13 @@ def blame_owners(
             break
         seen += 1
         for start, end in ranges[:max_ranges]:
+            cmd = ["git", "-C", os.path.abspath(workspace), "blame", "--porcelain", "-L", f"{start},{end}"]
+            if base_ref:
+                cmd.append(base_ref)
+            cmd.extend(["--", rel])
             try:
                 proc = subprocess.run(
-                    ["git", "-C", os.path.abspath(workspace), "blame", "--porcelain", "-L", f"{start},{end}", "--", rel],
+                    cmd,
                     capture_output=True,
                     text=True,
                     timeout=timeout,
@@ -321,6 +326,9 @@ def blame_owners(
                 if line.startswith("author-mail "):
                     email = line[len("author-mail ") :].strip().strip("<>")
                 elif line.startswith("\t") and email:
+                    if email.lower() == "not.committed.yet":
+                        email = ""
+                        continue
                     login = login_for_email(workspace, email, resolver, now=now) if resolver else login_for_email(
                         workspace, email, None, now=now
                     )

@@ -99,34 +99,53 @@ class MistakesLedger:
             "active": True
         }
 
-        entries = cls.list_mistakes(project_root=project_root, active_only=False)
+        import contextlib
 
-        # Deduplicate identical summary + file. Deliberately exact: the hybrid
-        # escalation policy counts the entries for one target, so collapsing
-        # "attempt 2"/"attempt 3" digits here would silently disarm force_ask.
-        # Loop counters are kept out of the summary in record_from_loop instead.
-        filtered = [
-            e for e in entries
-            if not (e.get("file") == entry["file"] and e.get("summary") == entry["summary"])
-        ]
-        filtered.append(entry)
-
-        # Cap to MAX_ENTRIES
-        if len(filtered) > cls.MAX_ENTRIES:
-            filtered = filtered[-cls.MAX_ENTRIES:]
-
-        tmp_path = f"{ledger_path}.tmp.{os.getpid()}"
+        lock_path = f"{ledger_path}.lock"
+        lock_fh = None
         try:
-            with open(tmp_path, "w", encoding="utf-8") as f:
-                for e in filtered:
-                    f.write(json.dumps(e, ensure_ascii=False) + "\n")
-            os.replace(tmp_path, ledger_path)
-        except Exception:
+            lock_fh = open(lock_path, "w", encoding="utf-8")
             try:
-                if os.path.exists(tmp_path):
-                    os.unlink(tmp_path)
-            except OSError:
+                import fcntl
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+            except Exception:
                 pass
+
+            entries = cls.list_mistakes(project_root=project_root, active_only=False)
+
+            # Deduplicate identical summary + file. Deliberately exact: the hybrid
+            # escalation policy counts the entries for one target, so collapsing
+            # "attempt 2"/"attempt 3" digits here would silently disarm force_ask.
+            # Loop counters are kept out of the summary in record_from_loop instead.
+            filtered = [
+                e for e in entries
+                if not (e.get("file") == entry["file"] and e.get("summary") == entry["summary"])
+            ]
+            filtered.append(entry)
+
+            # Cap to MAX_ENTRIES
+            if len(filtered) > cls.MAX_ENTRIES:
+                filtered = filtered[-cls.MAX_ENTRIES:]
+
+            tmp_path = f"{ledger_path}.tmp.{os.getpid()}"
+            try:
+                with open(tmp_path, "w", encoding="utf-8") as f:
+                    for e in filtered:
+                        f.write(json.dumps(e, ensure_ascii=False) + "\n")
+                os.replace(tmp_path, ledger_path)
+            except Exception:
+                with contextlib.suppress(OSError):
+                    if os.path.exists(tmp_path):
+                        os.unlink(tmp_path)
+        finally:
+            if lock_fh is not None:
+                try:
+                    import fcntl
+                    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+                except Exception:
+                    pass
+                with contextlib.suppress(OSError):
+                    lock_fh.close()
 
         # Broadcast to L3 Team Sync (scrubbed, non-blocking)
         try:

@@ -463,9 +463,20 @@ def _compact_brief(brief: Dict[str, Any]) -> Dict[str, Any]:
     if len(skeleton) > _COMPACT_SKELETON_CHARS:
         skeleton = skeleton[:_COMPACT_SKELETON_CHARS] + "\n// [brief: skeleton truncated; pass verbose=true for the full view]"
         brief["skeleton"] = skeleton
-    while len(json.dumps(brief, ensure_ascii=False)) > _COMPACT_BRIEF_BYTES and len(brief.get("skeleton") or "") > 1000:
+    suffix = "\n// [brief: skeleton truncated]"
+    for _ in range(16):
+        raw_json = json.dumps(brief, ensure_ascii=False)
+        if len(raw_json) <= _COMPACT_BRIEF_BYTES:
+            break
         current = str(brief.get("skeleton") or "")
-        brief["skeleton"] = current[:max(1000, len(current) - 1000)] + "\n// [brief: skeleton truncated]"
+        if len(current) <= 1000:
+            break
+        over = len(raw_json) - _COMPACT_BRIEF_BYTES
+        keep = max(200, len(current) - max(over, 1000) - len(suffix))
+        candidate = current[:keep] + suffix
+        if len(candidate) >= len(current):
+            break
+        brief["skeleton"] = candidate
     return brief
 
 

@@ -61,8 +61,44 @@ class ReviewStore:
         self.decisions_path = os.path.join(self.dir, "decisions.ndjson")
         self.outcomes_path = os.path.join(self.dir, "outcomes.ndjson")
         self.db_path = os.path.join(self.dir, "review.db")
+        self._lock_path = os.path.join(self.dir, ".store.lock")
         self._lock = threading.RLock()
         self._init_db()
+
+    @contextlib.contextmanager
+    def _cross_process_lock(self):
+        # Re-entrant: flock on a second descriptor of the same file would
+        # deadlock against ourselves, so only the outermost entry locks.
+        with self._lock:
+            depth = getattr(self, "_lock_depth", 0)
+            if depth > 0:
+                self._lock_depth = depth + 1
+                try:
+                    yield
+                finally:
+                    self._lock_depth -= 1
+                return
+            fh = None
+            self._lock_depth = 1
+            try:
+                os.makedirs(self.dir, exist_ok=True)
+                fh = open(self._lock_path, "w", encoding="utf-8")
+                try:
+                    import fcntl
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+                except Exception:
+                    pass
+                yield
+            finally:
+                self._lock_depth = 0
+                if fh is not None:
+                    try:
+                        import fcntl
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                    except Exception:
+                        pass
+                    with contextlib.suppress(OSError):
+                        fh.close()
 
     # -- infrastructure -------------------------------------------------
     def _connect(self) -> sqlite3.Connection:
@@ -146,16 +182,32 @@ class ReviewStore:
 
     # -- decisions -------------------------------------------------------
     def last_decision_hash(self) -> str:
-        with self._lock:
+        with self._cross_process_lock():
             if not os.path.isfile(self.decisions_path):
                 return ""
             last = ""
             try:
-                with open(self.decisions_path, "r", encoding="utf-8") as fh:
-                    for line in fh:
-                        line = line.strip()
-                        if line:
-                            last = line
+                with open(self.decisions_path, "rb") as fh:
+                    fh.seek(0, os.SEEK_END)
+                    size = fh.tell()
+                    if size <= 0:
+                        return ""
+                    pos = max(0, size - 8192)
+                    while True:
+                        fh.seek(pos)
+                        chunk = fh.read(size - pos)
+                        lines = [ln.strip() for ln in chunk.decode("utf-8", "replace").splitlines() if ln.strip()]
+                        if pos == 0:
+                            last = lines[-1] if lines else ""
+                            break
+                        if len(lines) >= 2:
+                            last = lines[-1]
+                            break
+                        next_pos = max(0, pos - 16384)
+                        if next_pos == pos:
+                            last = lines[-1] if lines else ""
+                            break
+                        pos = next_pos
             except OSError:
                 return ""
             if not last:
@@ -167,7 +219,7 @@ class ReviewStore:
 
     def append_decision(self, record: Dict[str, Any]) -> Dict[str, Any]:
         """Chain and persist one decision; idempotent on ``decision_id``."""
-        with self._lock:
+        with self._cross_process_lock():
             existing = self.get_decision(str(record.get("decision_id") or ""))
             if existing:
                 return existing

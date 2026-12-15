@@ -48,6 +48,11 @@ from tokensafe.tokenizer import count_tokens
 # base ref (review_github_app._load_base_policy); local callers have no
 # prompt of their own, so the repo value is ignored unless the user opts in.
 _UNTRUSTED_REPO_CONFIG_SOURCES = frozenset({"mcp", "acp", "panel", "hook", "hook_pre_push"})
+
+
+def _is_untrusted_repo_config_source(source: Any) -> bool:
+    s = str(source or "").strip().lower()
+    return s in _UNTRUSTED_REPO_CONFIG_SOURCES or s.startswith("hook")
 _REPO_TEST_CMD_OPT_IN_ENV = "TOKENSAFE_REVIEW_ALLOW_REPO_TEST_CMD"
 
 
@@ -246,26 +251,38 @@ def run_deterministic_gate(
                 )
 
         abs_path = os.path.join(ws, cf.path)
-        if os.path.isfile(abs_path) and not cf.is_doc:
+        if not cf.is_doc:
+            full_content = None
+            head_ref = str(getattr(assessment, "head_ref", "") or "")
+            if head_ref == "STAGED":
+                rc_blob, blob = _run_git(ws, ["show", f":{cf.path}"])
+                if rc_blob == 0:
+                    full_content = blob
+            elif head_ref and head_ref not in ("WORKING", "HEAD"):
+                rc_blob, blob = _run_git(ws, ["show", f"{head_ref}:{cf.path}"])
+                if rc_blob == 0:
+                    full_content = blob
             try:
-                with open(abs_path, "r", encoding="utf-8", errors="replace") as fh:
-                    full_content = fh.read()
-                syn = check_syntax(abs_path, full_content)
-                if syn.get("status") == "passed":
-                    syntax_ran = True
-                elif syn.get("status") == "failed":
-                    evidence.syntax_check = "failed"
-                    findings.append(
-                        ReviewFinding(
-                            file=cf.path,
-                            symbol=first_sym,
-                            line=first_line,
-                            severity="blocker",
-                            category="syntax",
-                            message=f"Syntax check failed ({syn.get('tool')}): {syn.get('error')}",
-                            fix_hint=f"Fix syntax error in {cf.path}: {syn.get('error')}",
+                if full_content is None and os.path.isfile(abs_path):
+                    with open(abs_path, "r", encoding="utf-8", errors="replace") as fh:
+                        full_content = fh.read()
+                if full_content is not None:
+                    syn = check_syntax(abs_path, full_content)
+                    if syn.get("status") == "passed":
+                        syntax_ran = True
+                    elif syn.get("status") == "failed":
+                        evidence.syntax_check = "failed"
+                        findings.append(
+                            ReviewFinding(
+                                file=cf.path,
+                                symbol=first_sym,
+                                line=first_line,
+                                severity="blocker",
+                                category="syntax",
+                                message=f"Syntax check failed ({syn.get('tool')}): {syn.get('error')}",
+                                fix_hint=f"Fix syntax error in {cf.path}: {syn.get('error')}",
+                            )
                         )
-                    )
             except OSError:
                 pass
 
@@ -365,6 +382,19 @@ def build_critic_bundle(
         sections.append("HOTSPOT_BRIEFS:\n" + "\n".join(brief_blocks))
 
     diff_part = assessment.sliced_diff or ""
+    if diff_part and assessment.hotspots:
+        hotspot_files = {h.file for h in assessment.hotspots}
+        chunks = re.split(r"(?=^diff --git )", diff_part, flags=re.MULTILINE)
+        prioritized, rest = [], []
+        for chunk in chunks:
+            if not chunk.strip():
+                continue
+            if any(f" b/{hf}" in chunk.splitlines()[0] or f" a/{hf} " in chunk.splitlines()[0] for hf in hotspot_files):
+                prioritized.append(chunk)
+            else:
+                rest.append(chunk)
+        if prioritized:
+            diff_part = "".join(prioritized + rest)
     header_text = "\n\n".join(sections)
     combined = f"{header_text}\n\nSLICED_DIFF:\n{diff_part}".strip()
 
@@ -794,6 +824,13 @@ def evaluate_review(
             source=source,
         )
 
+    if raw_diff is None:
+        from tokensafe.review_router import collect_git_diff
+
+        raw_diff, base, head = collect_git_diff(
+            ws, base=base, head=head, staged=staged, for_push=for_push
+        )
+
     assessment = assess_risk(
         ws,
         raw_diff=raw_diff,
@@ -809,7 +846,7 @@ def evaluate_review(
         effective_test_cmd = test_cmd
     elif (
         configured_test_cmd
-        and (source in _UNTRUSTED_REPO_CONFIG_SOURCES or _is_panel_job())
+        and (_is_untrusted_repo_config_source(source) or _is_panel_job())
         and not _repo_test_command_opt_in()
     ):
         effective_test_cmd = None

@@ -513,7 +513,7 @@ class Skeletonizer:
 
             # 1. If currently skipping a folded function body
             if in_folding:
-                open_b, close_b = lexer.count_braces(count_src)
+                open_b, close_b = clean_line.count("{"), clean_line.count("}")
                 current_depth += open_b - close_b
                 if current_depth <= fold_depth:
                     in_folding = False

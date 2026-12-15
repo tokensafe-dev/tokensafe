@@ -287,46 +287,46 @@ def collect_git_diff(
     pushed, never the dirty working tree (which an agent can leave behind).
     """
     ws = resolve_workspace(workspace)
+    rc, out = _run_git(ws, ["-c", "core.quotepath=false", "diff", "--cached", "-U2"])
     if staged:
-        rc, out = _run_git(ws, ["diff", "--cached", "-U2"])
         return (out if rc == 0 else ""), "INDEX", "STAGED"
 
     if base or head:
         b_ref = _resolve_base_ref(ws, base or "main")
         h_ref = head or "HEAD"
         if b_ref == h_ref:
-            rc, out = _run_git(ws, ["diff", "-U2", "HEAD"])
+            rc, out = _run_git(ws, ["-c", "core.quotepath=false", "diff", "-U2", "HEAD"])
             return (out if rc == 0 else ""), "HEAD", "WORKING"
-        rc, out = _run_git(ws, ["diff", "-U2", f"{b_ref}...{h_ref}"])
+        rc, out = _run_git(ws, ["-c", "core.quotepath=false", "diff", "-U2", f"{b_ref}...{h_ref}"])
         if rc != 0 or not out.strip():
-            rc, out = _run_git(ws, ["diff", "-U2", b_ref, h_ref])
+            rc, out = _run_git(ws, ["-c", "core.quotepath=false", "diff", "-U2", b_ref, h_ref])
         return (out if rc == 0 else ""), b_ref, h_ref
 
     cfg = load_config(ws)
     if for_push:
         b_ref, has_upstream = _push_base_ref(ws, cfg)
         if b_ref and b_ref != "HEAD":
-            rc, out = _run_git(ws, ["diff", "-U2", f"{b_ref}...HEAD"])
+            rc, out = _run_git(ws, ["-c", "core.quotepath=false", "diff", "-U2", f"{b_ref}...HEAD"])
             if rc != 0 or not out.strip():
-                rc, out = _run_git(ws, ["diff", "-U2", b_ref, "HEAD"])
+                rc, out = _run_git(ws, ["-c", "core.quotepath=false", "diff", "-U2", b_ref, "HEAD"])
             if out.strip():
                 return out, b_ref, "HEAD"
             if has_upstream:
                 # Nothing to push: do not fabricate a range from the last commit.
                 return "", b_ref, "HEAD"
         if b_ref == "HEAD~1" or not has_upstream:
-            rc, out = _run_git(ws, ["diff", "-U2", "HEAD~1", "HEAD"])
+            rc, out = _run_git(ws, ["-c", "core.quotepath=false", "diff", "-U2", "HEAD~1", "HEAD"])
             return (out if rc == 0 else ""), "HEAD~1", "HEAD"
         return "", b_ref, "HEAD"
 
     # Default local pre-PR flow: working tree vs HEAD if dirty, else branch vs base
-    rc_wt, out_wt = _run_git(ws, ["diff", "-U2", "HEAD"])
+    rc_wt, out_wt = _run_git(ws, ["-c", "core.quotepath=false", "diff", "-U2", "HEAD"])
     if rc_wt == 0 and out_wt.strip():
         return out_wt, "HEAD", "WORKING"
 
     b_ref = _resolve_base_ref(ws, str(cfg.get("base_branch") or "main"))
     if b_ref != "HEAD":
-        rc, out = _run_git(ws, ["diff", "-U2", f"{b_ref}...HEAD"])
+        rc, out = _run_git(ws, ["-c", "core.quotepath=false", "diff", "-U2", f"{b_ref}...HEAD"])
         if rc == 0 and out.strip():
             return out, b_ref, "HEAD"
     return "", b_ref, "HEAD"
@@ -388,22 +388,21 @@ def parse_unified_diff(raw_diff: str) -> List[ChangedFile]:
             cur_hunk = None
             continue
 
-        if cur_file is None or cur_file.ignored_asset:
+        if cur_file is None:
             continue
 
-        if line.startswith("deleted file mode"):
-            cur_file.status = "deleted"
-            continue
-        if line.startswith("new file mode"):
-            cur_file.status = "added"
-            continue
         if line.startswith("rename from "):
             cur_file.old_path = _decode_git_path(line[len("rename from ") :])
             cur_file.status = "renamed"
+            # Do not stay skipped if renaming FROM non-ignored source TO an ignored ext (e.g. auth.py -> auth.lock).
+            if cur_file.ignored_asset and not cur_file.old_path.endswith((".lock", ".lockb", ".sum", ".map", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".woff2")):
+                cur_file.ignored_asset = False
             continue
         if line.startswith("rename to "):
             cur_file.path = _decode_git_path(line[len("rename to ") :]) or cur_file.path
             cur_file.status = "renamed"
+            continue
+        if cur_file.ignored_asset:
             continue
         if line.startswith("similarity index") or line.startswith("index "):
             continue

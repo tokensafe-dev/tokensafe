@@ -4830,12 +4830,9 @@ def main(argv: Optional[List[str]] = None):
                 fmt = (_opt_val("--format", "jsonl") or "jsonl").lower()
                 for record in reversed(store.decisions(int(_opt_val("--limit", "1000") or 1000))):
                     if fmt == "cef":
-                        print(
-                            "CEF:0|TokenSafe|Review Gatekeeper|1.0|review.decision|"
-                            f"{record.get('tier')}|{record.get('score')}|"
-                            f"repo={record.get('repo')} pr={record.get('pr')} action={record.get('action')} "
-                            f"policy={record.get('policy_hash')} decision={record.get('decision_id')}"
-                        )
+                        from tokensafe.review_audit import _to_cef
+
+                        print(_to_cef(record))
                     else:
                         print(_json.dumps(record, ensure_ascii=False, sort_keys=True))
                 return

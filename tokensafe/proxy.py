@@ -3369,7 +3369,9 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
             return custom_url, (anthropic_key or generic_upstream_key)
         if _host_matches(host, "googleapis.com"):
             return custom_url, (gemini_key or generic_upstream_key)
-        return custom_url, (deepseek_key or generic_upstream_key or openai_key)
+        if _host_matches(host, "deepseek.com"):
+            return custom_url, (deepseek_key or generic_upstream_key)
+        return custom_url, generic_upstream_key
 
 _DEBUG_BODY_ENV = "TOKENSAFE_PROXY_DEBUG_BODY"
 

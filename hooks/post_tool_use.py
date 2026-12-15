@@ -160,9 +160,13 @@ def main():
 
                 cmd = str(args.get("CommandLine") or args.get("command") or "")
                 is_failed = False
-                if exit_code is not None and int(exit_code) != 0:
-                    is_failed = True
-                elif ("FAIL:" in output_str or "FAILED (" in output_str or "Traceback (most recent call last):" in output_str) and len(output_str) > 20:
+                if exit_code is not None:
+                    try:
+                        is_failed = int(exit_code) != 0
+                    except (TypeError, ValueError):
+                        raw_ec = str(exit_code).strip().lower()
+                        is_failed = raw_ec not in ("", "0", "ok", "none", "true")
+                if not is_failed and ("FAIL:" in output_str or "FAILED (" in output_str or "Traceback (most recent call last):" in output_str) and len(output_str) > 20:
                     is_failed = True
 
                 if is_failed and cmd:

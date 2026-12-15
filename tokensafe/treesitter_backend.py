@@ -124,13 +124,26 @@ _SKIP_CALL_NAMES = {
 }
 
 
+import threading
+
+
 class TreeSitterBackend:
     """Lazy, cached wrapper around optional `tree_sitter` language parsers."""
 
     _ts_mod: Any = None
     _ts_checked: bool = False
-    _parsers: Dict[str, Any] = {}
+    _init_lock = threading.Lock()
+    _parser_local = threading.local()
+    _parsers: Dict[str, Any] = {}  # kept for legacy test inspection; live parsers are per-thread
     _unavailable_exts: Set[str] = set()
+
+    @classmethod
+    def _thread_parsers(cls) -> Dict[str, Any]:
+        parsers = getattr(cls._parser_local, "parsers", None)
+        if parsers is None:
+            parsers = {}
+            cls._parser_local.parsers = parsers
+        return parsers
 
     @classmethod
     def is_enabled(cls) -> bool:
@@ -158,16 +171,18 @@ class TreeSitterBackend:
         if not cls.is_enabled():
             return False
         if not cls._ts_checked:
-            cls._ts_checked = True
-            try:
-                cls._ts_mod = importlib.import_module("tree_sitter")
-            except Exception:
-                cls._ts_mod = None
-                try:
-                    if cls._probe_user_site():
+            with cls._init_lock:
+                if not cls._ts_checked:
+                    cls._ts_checked = True
+                    try:
                         cls._ts_mod = importlib.import_module("tree_sitter")
-                except Exception:
-                    cls._ts_mod = None
+                    except Exception:
+                        cls._ts_mod = None
+                        try:
+                            if cls._probe_user_site():
+                                cls._ts_mod = importlib.import_module("tree_sitter")
+                        except Exception:
+                            cls._ts_mod = None
         return cls._ts_mod is not None
 
     @classmethod
@@ -177,19 +192,22 @@ class TreeSitterBackend:
             ext = f".{ext}" if ext else ""
         if not cls.is_available() or ext not in _LANGUAGE_SPECS or ext in cls._unavailable_exts:
             return None
-        if ext in cls._parsers:
-            return cls._parsers[ext]
+        thread_parsers = cls._thread_parsers()
+        if ext in thread_parsers:
+            return thread_parsers[ext]
 
         mod_name, fn_name = _LANGUAGE_SPECS[ext]
         try:
-            lang_mod = importlib.import_module(mod_name)
-            lang_ptr = getattr(lang_mod, fn_name)()
-            lang_obj = cls._ts_mod.Language(lang_ptr)
+            with cls._init_lock:
+                lang_mod = importlib.import_module(mod_name)
+                lang_ptr = getattr(lang_mod, fn_name)()
+                lang_obj = cls._ts_mod.Language(lang_ptr)
             parser = cls._ts_mod.Parser(lang_obj)
-            cls._parsers[ext] = parser
+            thread_parsers[ext] = parser
             return parser
         except Exception:
-            cls._unavailable_exts.add(ext)
+            with cls._init_lock:
+                cls._unavailable_exts.add(ext)
             return None
 
     @classmethod

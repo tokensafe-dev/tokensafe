@@ -35,7 +35,7 @@ STATE_FILENAME = "proxy_tool_subsets.json"
 STATE_TTL_SECONDS = 24 * 3600
 STATE_MAX_KEYS = 64
 DEFAULT_KEEP = 14
-_TOKEN_RE = re.compile(r"[a-zA-Z_][a-zA-Z0-9_\-]{2,}")
+_TOKEN_RE = re.compile(r"[^\W\d_][\w\-]{1,}", re.UNICODE)
 
 _STOPWORDS = {
     "the", "and", "for", "with", "this", "that", "from", "into", "your",
@@ -120,9 +120,11 @@ def _load_state() -> Dict[str, Any]:
 
 def _save_state(state: Dict[str, Any]) -> None:
     try:
-        os.makedirs(os.path.dirname(_state_path()), exist_ok=True)
-        with open(_state_path(), "w", encoding="utf-8") as f:
-            json.dump(state, f)
+        from tokensafe.atomic_io import write_atomic
+
+        path = _state_path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        write_atomic(path, json.dumps(state, ensure_ascii=False))
     except Exception:
         pass
 
@@ -231,15 +233,17 @@ def apply_subset(
     if len(pruned) == len(tools):
         meta["applied"] = False
         return tools, meta
-    meta["saved_tokens"] = max(0, count_tokens(json.dumps(tools, ensure_ascii=False)) - count_tokens(json.dumps(pruned, ensure_ascii=False)))
+    orig_tok = count_tokens(json.dumps(tools, ensure_ascii=False))
+    pruned_tok = count_tokens(json.dumps(pruned, ensure_ascii=False))
+    meta["saved_tokens"] = max(0, orig_tok - pruned_tok)
     if record_metrics and meta.get("saved_tokens"):
         try:
             from tokensafe.metrics import MetricsTracker
             MetricsTracker().record_event(
                 session_id=f"prune_{meta.get('session_key', 'sess')}",
                 event_type="TOOL_PRUNE",
-                original_tokens=count_tokens(json.dumps(tools, ensure_ascii=False)),
-                optimized_tokens=count_tokens(json.dumps(pruned, ensure_ascii=False)),
+                original_tokens=orig_tok,
+                optimized_tokens=pruned_tok,
                 details={"pool": len(tools), "subset": len(pruned), "cached": meta.get("cached", False)},
                 measurement="measured",
             )
@@ -260,6 +264,11 @@ def detect_prune_miss(response_json: Dict[str, Any], sent_tool_names: set) -> Op
                 continue
             fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
             name = str(fn.get("name") or "")
+            if name and name not in sent_tool_names:
+                return name
+    for block in response_json.get("content") or []:
+        if isinstance(block, dict) and block.get("type") == "tool_use":
+            name = str(block.get("name") or "")
             if name and name not in sent_tool_names:
                 return name
     return None

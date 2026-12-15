@@ -88,22 +88,31 @@ def _file_matches(rule: Dict[str, Any], rel: str, all_paths: Iterable[str]) -> b
 
 
 def parse_diff(raw_diff: str) -> Dict[str, Dict[str, List[Tuple[int, str]]]]:
-    """Per-file added/removed lines with new-file line numbers."""
+    """Per-file added/removed lines with new-file (or old-file on delete) line numbers."""
     parsed: Dict[str, Dict[str, List[Tuple[int, str]]]] = {}
     current = ""
+    old_file = ""
     new_line = 0
+    old_line = 0
     for line in str(raw_diff or "").splitlines():
+        if line.startswith("--- "):
+            src = line[4:].strip()
+            if src.startswith("a/"):
+                src = src[2:]
+            old_file = "" if src == "/dev/null" else _norm(src)
+            continue
         if line.startswith("+++ "):
             target = line[4:].strip()
             if target.startswith("b/"):
                 target = target[2:]
-            current = "" if target == "/dev/null" else _norm(target)
+            current = old_file if target == "/dev/null" else _norm(target)
             if current:
                 parsed.setdefault(current, {"added": [], "removed": []})
             continue
-        hunk = re.match(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@", line)
+        hunk = re.match(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@", line)
         if hunk:
-            new_line = int(hunk.group(1))
+            old_line = int(hunk.group(1))
+            new_line = int(hunk.group(2))
             continue
         if not current:
             continue
@@ -112,8 +121,10 @@ def parse_diff(raw_diff: str) -> Dict[str, Dict[str, List[Tuple[int, str]]]]:
             entry["added"].append((new_line, line[1:]))
             new_line += 1
         elif line.startswith("-") and not line.startswith("---"):
-            entry["removed"].append((new_line, line[1:]))
+            entry["removed"].append((old_line or new_line, line[1:]))
+            old_line += 1
         elif line.startswith(" "):
+            old_line += 1
             new_line += 1
     return parsed
 

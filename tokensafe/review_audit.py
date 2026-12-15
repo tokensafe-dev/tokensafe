@@ -56,12 +56,40 @@ def _rewrite(path: str, records: List[Dict[str, Any]]) -> None:
     write_text_atomic(path, payload)
 
 
+def _file_lock(path: str):
+    import contextlib
+
+    @contextlib.contextmanager
+    def _mgr():
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        fh = open(f"{path}.lock", "w", encoding="utf-8")
+        try:
+            try:
+                import fcntl
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            except Exception:
+                pass
+            yield
+        finally:
+            try:
+                import fcntl
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except Exception:
+                pass
+            with contextlib.suppress(OSError):
+                fh.close()
+
+    return _mgr()
+
+
 def enqueue_cloud(store: Any, record: Dict[str, Any], cfg: Dict[str, Any]) -> bool:
     """Queue a decision for the cloud when audit.cloud is enabled and licensed."""
     audit = cfg.get("audit") or {}
     if not bool(audit.get("enabled", True)) or not bool(audit.get("cloud", True)):
         return False
-    _append(_outbox_path(store), record)
+    p = _outbox_path(store)
+    with _file_lock(p):
+        _append(p, record)
     return True
 
 
@@ -70,7 +98,8 @@ def flush_cloud(store: Any, cfg: Dict[str, Any], *, limit: int = 100, timeout: f
     from tokensafe.license_manager import LicenseManager
 
     path = _outbox_path(store)
-    pending = _read_lines(path)
+    with _file_lock(path):
+        pending = _read_lines(path)
     if not pending:
         return {"sent": 0, "pending": 0}
     license_key = LicenseManager.get_active_license_key()
@@ -97,16 +126,21 @@ def flush_cloud(store: Any, cfg: Dict[str, Any], *, limit: int = 100, timeout: f
                 return {"sent": 0, "pending": len(pending), "reason": f"HTTP {resp.status}"}
     except (urllib.error.URLError, OSError, ValueError) as exc:
         return {"sent": 0, "pending": len(pending), "reason": str(exc)}
-    remaining = pending[len(batch):]
-    _rewrite(path, remaining)
+    with _file_lock(path):
+        current = _read_lines(path)
+        remaining = current[len(batch):]
+        _rewrite(path, remaining)
     return {"sent": len(batch), "pending": len(remaining)}
 
 
 def enqueue_sink(store: Any, record: Dict[str, Any], cfg: Dict[str, Any]) -> bool:
     sink = ((cfg.get("audit") or {}).get("sink") or {})
-    if not str(sink.get("url") or "").strip():
+    env_url = str(os.environ.get("TOKENSAFE_AUDIT_SINK_URL") or "").strip()
+    if not (env_url or str(sink.get("url") or "").strip()):
         return False
-    _append(_sink_path(store), record)
+    p = _sink_path(store)
+    with _file_lock(p):
+        _append(p, record)
     return True
 
 
@@ -172,18 +206,36 @@ def flush_sink(store: Any, cfg: Dict[str, Any], *, timeout: float = 10.0) -> Dic
                 return {"sent": 0, "pending": len(records), "reason": f"HTTP {resp.status}"}
     except (urllib.error.URLError, OSError, ValueError) as exc:
         return {"sent": 0, "pending": len(records), "reason": str(exc)}
-    _rewrite(_sink_path(store), records[len(batch):])
-    return {"sent": len(batch), "pending": len(records) - len(batch)}
+    with _file_lock(_sink_path(store)):
+        current = _read_lines(_sink_path(store))
+        remaining = current[len(batch):]
+        _rewrite(_sink_path(store), remaining)
+    return {"sent": len(batch), "pending": len(remaining)}
 
 
 def _to_cef(record: Dict[str, Any]) -> str:
-    def esc(value: Any) -> str:
-        return str(value or "").replace("\\", "\\\\").replace("|", "\\|").replace("\n", " ")
+    def esc_hdr(value: Any) -> str:
+        return (
+            str(value or "")
+            .replace("\r", " ")
+            .replace("\n", " ")
+            .replace("\\", "\\\\")
+            .replace("|", "\\|")
+        )
+
+    def esc_ext(value: Any) -> str:
+        return (
+            str(value or "")
+            .replace("\r", " ")
+            .replace("\n", " ")
+            .replace("\\", "\\\\")
+            .replace("=", "\\=")
+        )
 
     return (
         "CEF:0|TokenSafe|Review Gatekeeper|1.0|review.decision|"
-        f"{esc(record.get('tier'))}|{int(record.get('score') or 0)}|"
-        f"repo={esc(record.get('repo'))} pr={int(record.get('pr') or 0)} "
-        f"action={esc(record.get('action'))} stage={esc(record.get('stage'))} "
-        f"policy={esc(record.get('policy_hash'))} decision={esc(record.get('decision_id'))}"
+        f"{esc_hdr(record.get('tier'))}|{int(record.get('score') or 0)}|"
+        f"repo={esc_ext(record.get('repo'))} pr={int(record.get('pr') or 0)} "
+        f"action={esc_ext(record.get('action'))} stage={esc_ext(record.get('stage'))} "
+        f"policy={esc_ext(record.get('policy_hash'))} decision={esc_ext(record.get('decision_id'))}"
     )

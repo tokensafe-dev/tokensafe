@@ -50,13 +50,13 @@ def _env_float(name: str, default: float) -> float:
     return value if value > 0 else default
 
 
-# Wall-clock budget for one whole batch. It sits below the MCP transport's 8 s
-# timeout so the workers return partial results themselves instead of being
-# abandoned (and left running) by the transport's watchdog thread.
-BATCH_DEADLINE_SECONDS = _env_float("TOKENSAFE_BATCH_SEARCH_BUDGET", 6.0)
+# Wall-clock budget for one whole batch. It sits strictly below the MCP
+# transport's 6.5 s `scoped_search` ceiling (5.0 s + 0.5 s grace = 5.5 s) so
+# workers always return partial results instead of being abandoned by the watchdog.
+BATCH_DEADLINE_SECONDS = _env_float("TOKENSAFE_BATCH_SEARCH_BUDGET", 5.0)
 # Extra time the batch waits for workers that already passed the deadline to
 # notice it and hand back what they found.
-_DEADLINE_GRACE_SECONDS = 1.0
+_DEADLINE_GRACE_SECONDS = 0.5
 # Pure-Python fallback caps (ripgrep has its own native limits).
 FALLBACK_MAX_FILE_BYTES = 1024 * 1024
 FALLBACK_MAX_TOTAL_BYTES = 32 * 1024 * 1024

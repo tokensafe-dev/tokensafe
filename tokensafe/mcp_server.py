@@ -97,6 +97,8 @@ _KNOWN_POINTER_CLIENTS = (
 # so the (hash, epoch) pair is snapshotted per session on disk.
 _DELIVERED_SESSION = ""
 _DELIVERED_MAX_ENTRIES = 400
+_DELIVERED_SESSION_CACHE: "OrderedDict[str, Tuple[int, OrderedDict]]" = OrderedDict()
+_DELIVERED_SESSION_CACHE_MAX = 16
 # Every read records a delivery; rewriting the snapshot each time cost one
 # JSON dump + fsync per read. Writes are coalesced: at most one per
 # _DELIVERED_FLUSH_DELAY seconds, flushed by a timer and at exit. A lost
@@ -132,10 +134,24 @@ def _ensure_delivered_loaded_locked() -> None:
     session_id = str(_delivered_session_id() or "")
     if _DELIVERED_SESSION == session_id:
         return
+    if _DELIVERED_SESSION:
+        # Park previous session's delivered map in memory LRU to avoid disk thrashing
+        # when concurrent subagents / conversations alternate within one MCP process.
+        _DELIVERED_SESSION_CACHE[_DELIVERED_SESSION] = (_EPOCH_GEN, OrderedDict(_IN_PROCESS_DELIVERED))
+        _DELIVERED_SESSION_CACHE.move_to_end(_DELIVERED_SESSION)
+        while len(_DELIVERED_SESSION_CACHE) > _DELIVERED_SESSION_CACHE_MAX:
+            _DELIVERED_SESSION_CACHE.popitem(last=False)
     if _delivered_dirty:
         _save_delivered_snapshot()
     _DELIVERED_SESSION = session_id
     _IN_PROCESS_DELIVERED.clear()
+    cached = _DELIVERED_SESSION_CACHE.get(session_id)
+    if cached is not None:
+        _DELIVERED_SESSION_CACHE.move_to_end(session_id)
+        _EPOCH_GEN = cached[0]
+        _IN_PROCESS_DELIVERED.update(cached[1])
+        return
+    _EPOCH_GEN = 0
     try:
         with open(_delivered_snapshot_path(session_id), "r", encoding="utf-8") as fh:
             data = json.load(fh)
@@ -2314,17 +2330,27 @@ def _fallback_error(tool_name: str, reason: str, hint: str = "") -> dict:
     """Returns a non-blocking, actionable error telling the AI model to try another approach."""
     clean_reason = (reason or "unknown error").strip()
     tail = f" Hint: {hint.strip()}" if hint and hint.strip() else ""
+    if tool_name in ("review_gatekeeper", "review"):
+        advice = (
+            "Try running with a narrower diff or skip slow checks (e.g. test_cmd='false' / "
+            "'tokensafe review --no-tests'), or run 'tokensafe review' directly in the terminal."
+        )
+    elif tool_name in ("apply_edits", "edit_file", "delete_range", "move_range", "rename_symbol"):
+        advice = (
+            "Verify the target file on disk (edits may already be written if verification timed out), "
+            "or retry with verify='off' / a larger verify_timeout_sec."
+        )
+    else:
+        advice = (
+            "Try an alternative approach instead of repeating this exact call: "
+            "narrow the target 'path'/'project_path' or 'depth', inspect a specific file with 'smart_read_file', "
+            "or fall back to standard 'read_file' / bounded 'run_command'."
+        )
     return {
         "isError": True,
         "content": [{
             "type": "text",
-            "text": (
-                f"⚠️ TokenSafe MCP tool '{tool_name}' could not complete ({clean_reason}). "
-                "Try an alternative approach instead of repeating this exact call: "
-                "narrow the target 'path'/'project_path' or 'depth', inspect a specific file with 'smart_read_file', "
-                "or fall back to standard 'read_file' / bounded 'run_command'."
-                + tail
-            )
+            "text": f"⚠️ TokenSafe MCP tool '{tool_name}' could not complete ({clean_reason}). {advice}{tail}"
         }]
     }
 
@@ -5241,6 +5267,8 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
             # OUMV agent matrix: smart_read_file saved zero read tokens).
             scope_plan = None
             raw_for_scope = ""
+            graph_for_scope = None
+            rel_for_scope = ""
             try:
                 with open(path, "r", encoding="utf-8", errors="replace") as _sf:
                     raw_for_scope = _sf.read()
@@ -5269,8 +5297,10 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
             # Team pre-warm hit: a teammate already skeletonized this symbol
             team_skel = _team_skeleton_lookup(path, symbol, dep_mode=eff_dep_mode)
             if team_skel:
-                with open(path, "r", encoding="utf-8", errors="replace") as f:
-                    raw_code = f.read()
+                raw_code = raw_for_scope
+                if not raw_code:
+                    with open(path, "r", encoding="utf-8", errors="replace") as f:
+                        raw_code = f.read()
                 orig_t = count_tokens(raw_code)
                 skel_t = count_tokens(team_skel)
                 tracker.record_event(
@@ -5288,7 +5318,10 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                 return {"content": [{"type": "text", "text": (prefetch_block or "") + header + team_skel}]}
 
             try:
-                graph, rel_path = _graph_for_read(path)
+                if graph_for_scope is not None:
+                    graph, rel_path = graph_for_scope, rel_for_scope
+                else:
+                    graph, rel_path = _graph_for_read(path)
                 graph_skel = graph.graph_guided_skeletonize(
                     path,
                     target_symbol=symbol,
@@ -5297,8 +5330,10 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
                     collapse_imports=(eff_dep_mode != "full"),
                 )
                 if graph_skel:
-                    with open(path, "r", encoding="utf-8", errors="replace") as f:
-                        raw_code = f.read()
+                    raw_code = raw_for_scope
+                    if not raw_code:
+                        with open(path, "r", encoding="utf-8", errors="replace") as f:
+                            raw_code = f.read()
                     orig_t = count_tokens(raw_code)
                     skel_t = count_tokens(graph_skel)
                     saved = max(0, orig_t - skel_t)
@@ -5626,8 +5661,29 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
             invocation_num = max(3, int(args.get("invocation_num", 3) or 3))
         except (TypeError, ValueError):
             invocation_num = 3
-        if not transcript_path or not os.path.exists(transcript_path):
+        if not transcript_path:
             return {"isError": True, "content": [{"type": "text", "text": f"Transcript not found: {transcript_path}"}]}
+        import tempfile as _tempfile
+        from tokensafe.oumv_home import tokensafe_home as _ts_home
+        resolved_transcript = os.path.realpath(str(transcript_path))
+        _allowed_roots = [
+            os.path.realpath(os.path.expanduser("~")),
+            os.path.realpath(_tempfile.gettempdir()),
+            "/tmp",
+            os.path.realpath(_ts_home()),
+        ]
+        _ws_r = _workspace_root()
+        if _ws_r:
+            _allowed_roots.append(os.path.realpath(_ws_r))
+        _parts = set(resolved_transcript.split(os.sep))
+        _sensitive_dirs = {".ssh", ".aws", ".gnupg", ".kube"}
+        if (
+            not any(resolved_transcript == r or resolved_transcript.startswith(r + os.sep) for r in _allowed_roots)
+            or (_parts & _sensitive_dirs)
+            or not os.path.isfile(resolved_transcript)
+        ):
+            return {"isError": True, "content": [{"type": "text", "text": f"Transcript not found or outside allowed paths: {transcript_path}"}]}
+        transcript_path = resolved_transcript
         if is_quota_exceeded:
             LicenseManager.should_emit_quota_banner(tracker, session_id=_mcp_session_id(), every_n_turns=5)
             return {"content": [{"type": "text", "text": json.dumps({
@@ -8779,7 +8835,7 @@ def _tool_timeout(tool_name: str, tool_args: dict) -> float:
     caller "could not complete" about work that did complete. Ask for the declared
     verify budget plus a margin, capped so a hung suite cannot wedge the server.
     """
-    if tool_name == "apply_edits":
+    if tool_name in ("apply_edits", "edit_file", "delete_range", "move_range", "rename_symbol"):
         raw_verify = tool_args.get("verify")
         implicit = raw_verify in (None, "") and _verify_default_enabled()
         has_verify = bool(raw_verify) or implicit
@@ -8793,6 +8849,13 @@ def _tool_timeout(tool_name: str, tool_args: dict) -> float:
             declared = fallback if has_verify else 0
         if declared > 0:
             return min(max(MCP_TOOL_TIMEOUT, declared + 5.0), 180.0)
+    if tool_name in ("review_gatekeeper", "review") or (
+        tool_name == "run_helper" and str(tool_args.get("action") or "").strip().lower() == "review"
+    ):
+        # Review Gatekeeper computes git diff, graph blast radius, syntax checks,
+        # optional test runs, and optional critic calls — well past the 8 s default.
+        fallback = _default_verify_timeout()
+        return min(max(MCP_GRAPH_TIMEOUT, fallback + 10.0), 180.0)
     if tool_name == "oumv_build" or (tool_name == "oumv" and str(tool_args.get("action") or "").lower() == "build"):
         # oumv build forwards timeout_ms to the runtime; the transport must outlive
         # it or the build keeps running after the caller was told it failed.
@@ -9098,7 +9161,7 @@ def _workspace_lock(root: str) -> "_RWLock":
 
 
 def _is_write_call(tool_name: str, args: dict) -> bool:
-    if tool_name == "apply_edits":
+    if tool_name in ("apply_edits", "edit_file", "delete_range", "move_range", "rename_symbol"):
         return not bool(args.get("dry_run"))
     if tool_name == "oumv":
         return str(args.get("action") or "").strip().lower() in _OUMV_WRITE_ACTIONS
@@ -9141,7 +9204,7 @@ def _lock_roots(tool_name: str, args: dict, mode: str) -> List[str]:
         base = os.path.join(fallback, base)
     base = base or fallback
     targets: List[str] = []
-    if tool_name == "apply_edits":
+    if tool_name in ("apply_edits", "edit_file", "delete_range", "move_range", "rename_symbol"):
         top = str(args.get("path") or "").strip()
         if top:
             targets.append(top)

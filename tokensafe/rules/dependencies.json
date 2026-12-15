@@ -10,8 +10,8 @@
         "cargo.toml", "requirements.txt"
       ],
       "requires_no_path_basenames": [
-        "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "poetry.lock",
-        "go.sum", "gemfile.lock", "composer.lock", "cargo.lock"
+        "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "bun.lock", "bun.lockb",
+        "poetry.lock", "uv.lock", "pdm.lock", "go.sum", "gemfile.lock", "composer.lock", "cargo.lock"
       ]
     },
     {

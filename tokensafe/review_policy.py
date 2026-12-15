@@ -161,12 +161,23 @@ def allow_repo_external_sinks() -> bool:
     return raw in _TRUTHY
 
 
+_ALLOWED_TOKEN_ENV_EXACT = frozenset({"TOKENSAFE_AUDIT_TOKEN", "GITLAB_TOKEN"})
+_ALLOWED_TOKEN_ENV_RE = re.compile(
+    r"^(?:(?:TOKENSAFE|REVIEW|AUDIT|SIEM|GITLAB|CI)_[A-Z0-9_]*(?:TOKEN|KEY|SECRET|AUTH)"
+    r"|[A-Z0-9_]*(?:GH|GITHUB|GITLAB)[A-Z0-9_]*(?:TOKEN|PAT))$"
+)
+
+
 def is_safe_token_env(name: str) -> bool:
-    """True when `name` is a valid env var identifier and not a high-risk secret key."""
+    """True when `name` is an explicit audit/VCS env var and not a high-risk secret key."""
     candidate = str(name or "").strip()
     if not _TOKEN_ENV_NAME_RE.fullmatch(candidate):
         return False
-    return not bool(_BLOCKED_TOKEN_ENV_RE.search(candidate))
+    if _BLOCKED_TOKEN_ENV_RE.search(candidate):
+        return False
+    if candidate in _ALLOWED_TOKEN_ENV_EXACT:
+        return True
+    return bool(_ALLOWED_TOKEN_ENV_RE.fullmatch(candidate))
 
 
 def _is_public_ip(ip: ipaddress._BaseAddress) -> bool:
@@ -564,7 +575,10 @@ def save_config(workspace: str, cfg: Dict[str, Any]) -> str:
     """Persist repo review config atomically to .tokensafe/review.json."""
     path = config_path(workspace)
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    normalized = _deep_merge_config(DEFAULT_CONFIG, cfg)
+    cleaned = {k: v for k, v in (cfg or {}).items() if k not in ("policy_hash", "policy_source")}
+    normalized = _deep_merge_config(DEFAULT_CONFIG, cleaned)
+    normalized.pop("policy_hash", None)
+    normalized.pop("policy_source", None)
     normalized["mode"] = _normalize_mode(normalized.get("mode"), "dry_run")
     write_atomic(path, json.dumps(normalized, indent=2, ensure_ascii=False) + "\n")
     return path

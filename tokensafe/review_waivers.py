@@ -7,6 +7,7 @@ a bounded time, with a mandatory reason.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import time
@@ -19,7 +20,10 @@ _MAX_TTL_HOURS = 168
 
 
 def waivers_path(workspace: str) -> str:
-    return os.path.join(os.path.abspath(workspace or "."), ".tokensafe", "review_waivers.json")
+    ws_real = os.path.realpath(os.path.abspath(workspace or "."))
+    ws_hash = hashlib.sha256(ws_real.encode("utf-8")).hexdigest()[:16]
+    home = os.environ.get("TOKENSAFE_HOME") or os.path.expanduser("~/.tokensafe")
+    return os.path.join(os.path.abspath(home), "waivers", f"{ws_hash}.json")
 
 
 def load_waivers(workspace: str) -> List[Dict[str, Any]]:
@@ -95,7 +99,12 @@ def active_waiver(
     ts = float(now if now is not None else time.time())
     matches = []
     for waiver in load_waivers(workspace):
-        if int(waiver.get("expires_at") or 0) <= ts:
+        created_at = int(waiver.get("created_at") or 0)
+        expires_at = int(waiver.get("expires_at") or 0)
+        reason_text = str(waiver.get("reason") or "").strip()
+        if len(reason_text) < 10 or created_at <= 0 or expires_at <= ts:
+            continue
+        if (expires_at - created_at) > (_MAX_TTL_HOURS * 3600):
             continue
         if diff_hash and str(waiver.get("diff_hash") or "") == str(diff_hash):
             matches.append(waiver)
@@ -108,8 +117,10 @@ def active_waiver(
 
 def security_blocked(findings: List[Any]) -> bool:
     for finding in findings or []:
-        if getattr(finding, "severity", "") != "blocker":
+        sev = finding.get("severity", "") if isinstance(finding, dict) else getattr(finding, "severity", "")
+        cat = finding.get("category", "") if isinstance(finding, dict) else getattr(finding, "category", "")
+        if sev != "blocker":
             continue
-        if getattr(finding, "category", "") in ("security", "secret"):
+        if cat in ("security", "secret", "syntax"):
             return True
     return False

@@ -517,6 +517,28 @@ class OUMVGateway:
                     st["be"] = found_be
 
     @staticmethod
+    def _is_sensitive_path(ws: str, abs_path: str) -> bool:
+        """True for credentials, keys, and VCS internals blocked by SPEC §12."""
+        try:
+            rel = os.path.relpath(os.path.realpath(abs_path), os.path.realpath(ws)).replace("\\", "/")
+        except Exception:
+            rel = abs_path.replace("\\", "/")
+        parts = [p.lower() for p in rel.split("/") if p]
+        base = parts[-1] if parts else ""
+        if ".git" in parts:
+            return True
+        if base in (".npmrc", ".pypirc", ".netrc", "credentials.json", "secrets.json"):
+            return True
+        if base == ".env" or base.startswith(".env."):
+            if base not in (".env.example", ".env.sample", ".env.template"):
+                return True
+        if base.startswith(("id_rsa", "id_dsa", "id_ecdsa", "id_ed25519")):
+            return True
+        if base.endswith((".pem", ".key", ".p12", ".pfx", ".jks", ".keystore")):
+            return True
+        return False
+
+    @staticmethod
     def global_runtime_file(workspace_dir: str) -> str:
         """Zero-footprint global runtime descriptor path outside the target repo."""
         # oumv_home.ws_id / tokensafe_home key policy, backups and tokens the same way.
@@ -611,7 +633,15 @@ class OUMVGateway:
                 data = json.load(f)
             # §9.2 liveness (revision v1.36): a crashed run must not pin clients to
             # a dead endpoint, and its token must not be read from a corpse.
-            if not OUMVGateway._pid_is_alive(data.get("pid")):
+            pids = [
+                p for p in (
+                    data.get("pid"),
+                    (data.get("frontend") or {}).get("pid") if isinstance(data.get("frontend"), dict) else None,
+                    (data.get("backend") or {}).get("pid") if isinstance(data.get("backend"), dict) else None,
+                )
+                if p is not None
+            ]
+            if pids and not any(OUMVGateway._pid_is_alive(p) for p in pids):
                 return False
             recorded = (
                 data.get("workspaceRoot")
@@ -667,17 +697,19 @@ class OUMVGateway:
                     )
                 except Exception as exc:
                     cls._record_stale(st, None, None, f"runtime.json is unreadable: {exc}")
-        else:
-            # A monorepo bridge usually lives in the nested frontend package.
-            for child in cls._child_runtime_files(workspace_dir):
-                try:
-                    with open(child, "r", encoding="utf-8") as f:
-                        child_data = json.load(f)
-                    child_root = cls._descriptor_workspace_root(child_data if isinstance(child_data, dict) else {})
-                    if child_root and cls._descriptor_path_is_trusted(child, child_root):
-                        lock_paths.append(child)
-                except Exception:
-                    continue
+        # Also pick up monorepo child descriptors even when the root descriptor
+        # exists (e.g. root holds backend while frontend lives in packages/web).
+        for child in cls._child_runtime_files(workspace_dir):
+            if child in lock_paths:
+                continue
+            try:
+                with open(child, "r", encoding="utf-8") as f:
+                    child_data = json.load(f)
+                child_root = cls._descriptor_workspace_root(child_data if isinstance(child_data, dict) else {})
+                if child_root and cls._descriptor_path_is_trusted(child, child_root):
+                    lock_paths.append(child)
+            except Exception:
+                continue
         now = time.time()
         for lp in lock_paths:
             if not os.path.isfile(lp):
@@ -880,15 +912,20 @@ class OUMVGateway:
         up — a long build or verify used to run to completion unobserved.
         """
         try:
+            headers = {"Content-Type": "application/json", "User-Agent": "TokenSafe-Gateway/1.0"}
+            if token:
+                headers["X-OUMV-Auth-Token"] = token
+                headers["X-OUMV-Session-Token"] = token
+            params_obj: Dict[str, Any] = {"requestId": request_id}
+            cached = cls._handshake_cache.get((url, token or ""))
+            if cached and isinstance(cached[1], dict) and cached[1].get("sessionId"):
+                params_obj["sessionId"] = cached[1]["sessionId"]
             payload = json.dumps({
                 "jsonrpc": "2.0",
                 "id": next(_RPC_IDS),
                 "method": "oumv/cancel",
-                "params": {"requestId": request_id},
+                "params": params_obj,
             }).encode("utf-8")
-            headers = {"Content-Type": "application/json", "User-Agent": "TokenSafe-Gateway/1.0"}
-            if token:
-                headers["X-OUMV-Session-Token"] = token
             req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
             with _RPC_OPENER.open(req, timeout=1.0):
                 pass
@@ -927,14 +964,7 @@ class OUMVGateway:
 
     @classmethod
     def _probed_runtime_belongs_to(cls, handshake: Dict[str, Any], url: str, workspace_dir: str) -> bool:
-        """Whether a runtime found by a well-known-port probe may serve `workspace_dir`.
-
-        Port probes (5173, 3000, …) find whatever dev server listens there, which
-        may belong to another checkout: workspace B then observed and mutated
-        workspace A's runtime. A runtime that reports its root must match; one that
-        reports none is refused when another workspace in this process already
-        adopted that URL (one dev server serves one root).
-        """
+        """Whether a runtime found by a well-known-port probe may serve `workspace_dir`."""
         want = cls._ws_key(workspace_dir)
         info = handshake.get("runtimeInfo") if isinstance(handshake.get("runtimeInfo"), dict) else {}
         reported = None
@@ -951,14 +981,70 @@ class OUMVGateway:
                 return os.path.realpath(os.path.abspath(reported)) == want
             except Exception:
                 return False
+
+        want_id = hashlib.sha256(want.encode("utf-8")).hexdigest()[:16]
+        reported_id = info.get("workspaceId") or handshake.get("workspaceId")
+        if isinstance(reported_id, str) and reported_id.strip():
+            return reported_id.strip().lower().startswith(want_id.lower()) or want_id.lower().startswith(reported_id.strip().lower())
+
+        def _host_port(u: Optional[str]) -> Optional[Tuple[str, Optional[int]]]:
+            if not u:
+                return None
+            try:
+                p = urllib.parse.urlsplit(str(u))
+                host = (p.hostname or "").lower()
+                if host in ("127.0.0.1", "::1", "0.0.0.0"):
+                    host = "localhost"
+                return (host, p.port)
+            except ValueError:
+                return None
+
+        target_hp = _host_port(url)
+        matched_self = False
         for ws_key, st in cls._states_snapshot():
-            if ws_key == want:
-                continue
             for slot in ("fe", "be"):
                 entry = st.get(slot)
-                if entry and entry.get("url") == url:
-                    return False
-        return True
+                if not entry:
+                    continue
+                entry_url = entry.get("url")
+                if entry_url == url or (target_hp and _host_port(entry_url) == target_hp):
+                    if ws_key == want:
+                        matched_self = True
+                    else:
+                        return False
+        if matched_self:
+            return True
+
+        # Check persisted global runtime descriptors so one checkout never
+        # hijacks a port owned by another checkout's dev server.
+        tokensafe_home = os.environ.get("TOKENSAFE_HOME") or os.path.expanduser("~/.tokensafe")
+        runtimes_dir = os.path.join(tokensafe_home, "runtimes")
+        if target_hp and os.path.isdir(runtimes_dir):
+            try:
+                for fname in os.listdir(runtimes_dir):
+                    if not fname.endswith(".json"):
+                        continue
+                    fpath = os.path.join(runtimes_dir, fname)
+                    try:
+                        with open(fpath, "r", encoding="utf-8") as fh:
+                            ddata = json.load(fh)
+                    except Exception:
+                        continue
+                    if not isinstance(ddata, dict):
+                        continue
+                    rec = cls._descriptor_workspace_root(ddata)
+                    rec_key = cls._ws_key(rec) if rec else ""
+                    for prof in ("frontend", "backend"):
+                        purl = (ddata.get(prof) or {}).get("url") if isinstance(ddata.get(prof), dict) else None
+                        if _host_port(purl) == target_hp:
+                            if rec_key and rec_key != want:
+                                return False
+                            if rec_key == want and cls._descriptor_path_is_trusted(fpath, want):
+                                return True
+            except OSError:
+                pass
+
+        return str(os.environ.get("TOKENSAFE_OUMV_ALLOW_UNBOUND_PROBE") or "").strip().lower() in ("1", "true", "yes")
 
     @classmethod
     def _runtime_is_reachable(cls, url: Optional[str], token: Optional[str] = None) -> bool:
@@ -1005,6 +1091,7 @@ class OUMVGateway:
                     break
 
         if token:
+            headers["X-OUMV-Auth-Token"] = token
             headers["X-OUMV-Session-Token"] = token
 
         # Reuse the session the handshake issued instead of opening a new one on
@@ -1016,25 +1103,38 @@ class OUMVGateway:
                 if isinstance(session_id, str) and session_id:
                     params.setdefault("sessionId", session_id)
 
-        payload = json.dumps({
-            "jsonrpc": "2.0",
-            "id": next(_RPC_IDS),
-            "method": method,
-            "params": params,
-        }).encode("utf-8")
-
-        req = urllib.request.Request(
-            endpoint_url,
-            data=payload,
-            headers=headers,
-            method="POST",
-        )
+        def _send_once() -> Any:
+            payload_bytes = json.dumps({
+                "jsonrpc": "2.0",
+                "id": next(_RPC_IDS),
+                "method": method,
+                "params": params,
+            }).encode("utf-8")
+            req = urllib.request.Request(
+                endpoint_url,
+                data=payload_bytes,
+                headers=headers,
+                method="POST",
+            )
+            return cls._rpc_send(req, endpoint_url, timeout)
 
         ws_key = scope["ws"] if scope else "_global"
         if tracked_id:
             _inflight_add(ws_key, tracked_id, endpoint_url, method)
         try:
-            result = cls._rpc_send(req, endpoint_url, timeout)
+            try:
+                result = _send_once()
+            except OUMVRpcError as exc:
+                if exc.code == -32011 and method != "oumv/handshake":
+                    cls._handshake_cache.pop((endpoint_url, token or ""), None)
+                    hs = cls._handshake(endpoint_url, token)
+                    if isinstance(hs, dict) and isinstance(hs.get("sessionId"), str):
+                        params["sessionId"] = hs["sessionId"]
+                        result = _send_once()
+                    else:
+                        raise
+                else:
+                    raise
         except OUMVRpcError as exc:
             # A local timeout must tell the runtime to stop: without cancel it
             # kept running a request whose caller had already given up.
@@ -1585,7 +1685,11 @@ class OUMVGateway:
 
         try:
             url = cls._resolve_client_url(runtime=runtime, target=target, workspace_dir=workspace_dir)
-            res = cls._rpc_call(url, "oumv/observe", {"level": level, "target": target, "componentId": target})
+            obs_params: Dict[str, Any] = {"level": level}
+            if target is not None:
+                obs_params["target"] = target
+                obs_params["componentId"] = target
+            res = cls._rpc_call(url, "oumv/observe", obs_params)
             if isinstance(res, dict) and "evidence" not in res:
                 res["evidence"] = {"provenance": "runtime", "confidence": "confirmed", "sourceAdapter": "live-devserver"}
             return res
@@ -1746,7 +1850,11 @@ class OUMVGateway:
         try:
             # A live adapter may accept queries beyond the offline contract.
             url = cls._resolve_client_url(runtime=runtime, target=target, workspace_dir=workspace_dir)
-            return cls._rpc_call(url, "oumv/understand", {"query": query, "target": target, "componentId": target})
+            und_params: Dict[str, Any] = {"query": query}
+            if target is not None:
+                und_params["target"] = target
+                und_params["componentId"] = target
+            return cls._rpc_call(url, "oumv/understand", und_params)
         except RuntimeError as exc:
             if isinstance(exc, OUMVRpcError) and exc.transport is None and not _is_method_missing(exc):
                 # The runtime answered this query with an error: report that, not
@@ -1964,8 +2072,8 @@ class OUMVGateway:
                 abs_path = os.path.normpath(os.path.join(ws, path))
                 # Real-path containment: a raw prefix test accepts sibling
                 # directories whose names share a prefix (`app` vs `application`).
-                if not is_within(ws, abs_path):
-                    raise RuntimeError(f"[OUMV SECURITY_VIOLATION: -32003] Path traversal blocked: {path}")
+                if not is_within(ws, abs_path) or cls._is_sensitive_path(ws, abs_path):
+                    raise RuntimeError(f"[OUMV SECURITY_VIOLATION: -32003] Sensitive or out-of-workspace path blocked: {path}")
 
                 # Read -> OCC check -> write under TokenSafe's per-file lock.
                 with oumv_home.file_write_lock(abs_path):
@@ -2273,7 +2381,7 @@ class OUMVGateway:
             # and parsing whatever absolute path was passed.
             real_ws = os.path.realpath(ws)
             real_target = os.path.realpath(abs_path)
-            if real_target != real_ws and not real_target.startswith(real_ws + os.sep):
+            if (real_target != real_ws and not real_target.startswith(real_ws + os.sep)) or cls._is_sensitive_path(ws, abs_path):
                 return {
                     "status": "FAILED",
                     "mode": "OFFLINE_STATIC_VERIFY",
@@ -2638,15 +2746,24 @@ class OUMVGateway:
         # Same wire shape as mutate (spec §4.3): an explicit mode, no deprecated
         # aliases and no null fields, so a symbol preview cannot degrade into a
         # whole-file diff.
-        params: Dict[str, Any] = {"path": path, "mode": "symbol" if symbol else "replace"}
-        if symbol:
-            params["symbol"] = symbol
-        if replacement is not None:
-            params["replacement"] = replacement
-        if expected_version:
-            params["expectedVersion"] = expected_version
         if batch:
-            params["edits"] = batch
+            params: Dict[str, Any] = {"edits": batch}
+        else:
+            params = {"path": path, "mode": "symbol" if symbol else "replace"}
+            if symbol:
+                params["symbol"] = symbol
+            if replacement is not None:
+                params["replacement"] = replacement
+            if expected_version:
+                params["expectedVersion"] = expected_version
+        if not batch:
+            preview_abs = os.path.normpath(os.path.join(ws, path))
+            if not is_within(ws, preview_abs) or cls._is_sensitive_path(ws, preview_abs):
+                return {
+                    "mode": "OFFLINE_FULL_FILE_PREVIEW",
+                    "error": "SECURITY_VIOLATION",
+                    "detail": f"Sensitive or out-of-workspace path blocked: {path}",
+                }
         try:
             url = cls._resolve_client_url(runtime=runtime, target=path, workspace_dir=workspace_dir)
             res = cls._rpc_call(url, "oumv/previewEdit", params)
@@ -2661,7 +2778,12 @@ class OUMVGateway:
                                    runtime=runtime, workspace_dir=workspace_dir)
             if not _is_method_missing(e):
                 raise  # explicit protocol rejection (conflict/syntax/permission) — obey it
-            raise OUMVUnsupportedMethodError(str(e), code=e.code)
+            return {
+                "mode": "OFFLINE_FULL_FILE_PREVIEW",
+                "path": path,
+                "error": "UNSUPPORTED_OFFLINE",
+                "detail": "runtime does not implement oumv/previewEdit",
+            }
         except RuntimeError as e:
             if not any(hint in str(e).lower() for hint in _UNSUPPORTED_HINTS):
                 offline = {
@@ -2683,8 +2805,8 @@ class OUMVGateway:
                     offline["detail"] = "offline preview requires 'replacement' (whole-file content)"
                     return offline
                 abs_path = os.path.normpath(os.path.join(ws, path))
-                if not is_within(ws, abs_path):
-                    return {"mode": "OFFLINE_FULL_FILE_PREVIEW", "error": "SECURITY_VIOLATION", "detail": f"Path traversal blocked: {path}"}
+                if not is_within(ws, abs_path) or cls._is_sensitive_path(ws, abs_path):
+                    return {"mode": "OFFLINE_FULL_FILE_PREVIEW", "error": "SECURITY_VIOLATION", "detail": f"Sensitive or out-of-workspace path blocked: {path}"}
                 current = ""
                 if os.path.isfile(abs_path):
                     with open(abs_path, "r", encoding="utf-8", errors="replace") as f:

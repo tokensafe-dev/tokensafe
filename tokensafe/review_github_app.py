@@ -552,19 +552,23 @@ def _store_for(repo_full: str):
 def _pr_file_names(owner: str, repo: str, pr_number: int, token: str) -> List[str]:
     if not token or not pr_number:
         return []
-    status, data = _gh_request(
-        "GET",
-        f"{_github_api_base()}/repos/{owner}/{repo}/pulls/{pr_number}/files?per_page=100",
-        token,
-    )
-    if status != 200 or not isinstance(data, list):
-        return []
     names: List[str] = []
-    for item in data:
-        if isinstance(item, dict):
-            name = str(item.get("filename") or "")
-            if name:
-                names.append(name)
+    for page in range(1, 31):
+        suffix = f"&page={page}" if page > 1 else ""
+        status, data = _gh_request(
+            "GET",
+            f"{_github_api_base()}/repos/{owner}/{repo}/pulls/{pr_number}/files?per_page=100{suffix}",
+            token,
+        )
+        if status != 200 or not isinstance(data, list):
+            break
+        for item in data:
+            if isinstance(item, dict):
+                name = str(item.get("filename") or "")
+                if name:
+                    names.append(name)
+        if len(data) < 100:
+            break
     return names
 
 
@@ -749,6 +753,11 @@ def handle_review_event(payload: Dict[str, Any], token: Optional[str] = None) ->
     except json.JSONDecodeError:
         policy = {}
     cfg = load_config_from_dict(policy if isinstance(policy, dict) else {})
+    if (cfg.get("rollout") or {}).get("freeze"):
+        result["approval_source"] = "frozen"
+        result["auto_merge"] = False
+        result["reason"] = "rollout frozen"
+        return result
     require_codeowner = bool(cfg["rollout"].get("approval_requires_codeowner", True))
     allowed, source = approver_allowed(
         approver=login,

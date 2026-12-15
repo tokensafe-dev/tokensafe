@@ -184,7 +184,7 @@ def wait_live(project: str, timeout: float = 20.0) -> Dict[str, Any]:
     last: Dict[str, Any] = status(project)
     while time.time() < deadline:
         last = status(project)
-        if last.get("live") or last.get("url"):
+        if last.get("live"):
             return last
         if not last.get("running"):
             return last

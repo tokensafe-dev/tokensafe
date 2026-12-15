@@ -61,10 +61,26 @@ _RUN_HELPER_ASK_ACTIONS = frozenset({"image", "review"})
 _REVIEW_TOOL_NAMES = frozenset({"review_gatekeeper", "review"})
 
 
+def _is_dict_write_call(arguments: Any) -> bool:
+    """True when run_helper(action='dict') mutates string catalog files."""
+    if not isinstance(arguments, dict):
+        return False
+    action = str(arguments.get("action") or "").strip().lower()
+    if action != "dict":
+        return False
+    raw_cmd = str(arguments.get("command") or "")
+    tokens = raw_cmd.split()
+    if not tokens or tokens[0].lower() != "apply":
+        return False
+    return "--dry-run" not in tokens and "--dry_run" not in tokens
+
+
 def _permission_cache_key(name: str, arguments: Any) -> str:
     """Scope allow_always/reject_always by (tool, action) for multiplexed tools."""
     if isinstance(arguments, dict) and name in ("run_helper", "oumv"):
         action = str(arguments.get("action") or "").strip().lower()
+        if name == "run_helper" and _is_dict_write_call(arguments):
+            return "run_helper:dict:apply"
         if action:
             return f"{name}:{action}"
     return name
@@ -88,7 +104,7 @@ def _requires_permission(name: str, arguments: Any) -> bool:
         action = str(arguments.get("action") or "").strip().lower()
         if name == "oumv" and action in _OUMV_WRITE_ACTIONS:
             return True
-        if name == "run_helper" and action in _RUN_HELPER_ASK_ACTIONS:
+        if name == "run_helper" and (action in _RUN_HELPER_ASK_ACTIONS or _is_dict_write_call(arguments)):
             return True
     return False
 

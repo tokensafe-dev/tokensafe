@@ -1757,20 +1757,20 @@ def format_oumv_workspace_brief(workspace_dir: str, include_live: bool = False) 
             continue
         seen_labels.add(label)
         if pkg.get("oumvSupported"):
-            run_hint = "; start live bridge via 'tokensafe dev'" if pkg.get("vite") else ""
-            parts.append(
-                f"{label}: OUMV SUPPORTED (read actions are free of charge — use the oumv tool: "
-                f"action='brief' for a known file/symbol first; action='status' only when the "
-                f"root/stack is unknown; 'observe'/'understand' for live state and impact; write "
-                f"actions verify/mutate/preview/build need Solo or higher{run_hint})"
-            )
+            run_hint = "; start via 'tokensafe dev'" if pkg.get("vite") else ""
+            parts.append(f"{label}: OUMV SUPPORTED{run_hint}")
         else:
             parts.append(
-                f"{label}: OUMV UNSUPPORTED yet (planned — use repo_map/smart_read_file/scoped_search instead of oumv)"
+                f"{label}: OUMV UNSUPPORTED yet (planned — use repo_map/smart_read_file/scoped_search)"
             )
 
     if not parts:
         return ""
+    if any(": OUMV SUPPORTED" in p for p in parts):
+        parts.append(
+            "OUMV usage: reads are free of charge — use the oumv tool (action='brief' for file/symbol, "
+            "'status' if root unknown, 'observe'/'understand' for live state/impact); write verify/mutate/preview/build need Solo+"
+        )
 
     if include_live:
         try:

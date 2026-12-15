@@ -618,10 +618,19 @@ def update_exe(yes: bool = False) -> Dict[str, Any]:
         if magic != b"MZ" or size < 1_000_000:
             result.update(action="invalid-download", error=f"unexpected installer ({size} bytes)")
             return result
-        # Verify release SHA-256 manifest whenever available (skip real GitHub fetch only if _download is mocked and _fetch_release_sha256 is not).
+        # Verify release SHA-256 manifest fail-closed for real downloads (skip real
+        # GitHub fetch only when _download is mocked and _fetch_release_sha256 is not).
         download_is_real = getattr(_download, "__module__", "") == __name__
         sha_fetch_is_mocked = getattr(_fetch_release_sha256, "__module__", "") != __name__
-        expected_sha = _fetch_release_sha256(latest, asset_name) if (download_is_real or sha_fetch_is_mocked) else None
+        must_verify_sha = download_is_real or sha_fetch_is_mocked
+        expected_sha = _fetch_release_sha256(latest, asset_name) if must_verify_sha else None
+        if must_verify_sha and not expected_sha:
+            if os.environ.get("TOKENSAFE_ALLOW_UNVERIFIED_UPDATE", "").strip().lower() not in ("1", "true", "yes"):
+                result.update(
+                    action="invalid-download",
+                    error=f"SHA-256 manifest unavailable for {asset_name}; refusing unverified silent install",
+                )
+                return result
         if expected_sha:
             import hmac
 

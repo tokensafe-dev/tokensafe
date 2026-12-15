@@ -59,10 +59,13 @@ def _strip_heredocs(command: str) -> str:
     lines = command.splitlines()
     kept = []
     i = 0
+    _heredoc_re = re.compile(
+        r"""^(?:[^'"\\]|\\.|'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*")*?<<-?\s*['"]?([A-Za-z_]\w*)['"]?"""
+    )
     while i < len(lines):
         line = lines[i]
         kept.append(line)
-        match = re.search(r"<<-?\s*['\"]?([A-Za-z_]\w*)['\"]?", line)
+        match = _heredoc_re.match(line)
         if match:
             tag = match.group(1)
             i += 1
