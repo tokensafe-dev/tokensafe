@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+## 5.16.10 — 2026-12-15
+
+### Fixed — audit hardening across TokenSafe core, OUMV gateway, and Review Gatekeeper
+
+- **OUMV brief compaction (`tokensafe/oumv_brief.py`)**: replaced unbounded `while` truncation in `_compact_brief` with a monotonic 16-step bound so oversized non-skeleton fields cannot spin CPU at 100%.
+- **Cross-process review store lock (`tokensafe/review_store.py`)**: made `_cross_process_lock` re-entrant via per-thread depth tracking so `append_decision` calling `last_decision_hash` cannot self-deadlock `flock`.
+- **SQLite connection & autoprune lifecycle (`tokensafe/metrics.py`)**: made `_maybe_autoprune` synchronous to avoid tempdir teardown races and closed stale handles before reopening in `_acquire_connection`.
+- **Review Gatekeeper & GitLab hardening (`tokensafe/review_gitlab.py`, `tokensafe/review_router.py`, `tokensafe/review_gate.py`, `tokensafe/review_waivers.py`, `tokensafe/review_policy.py`)**: disabled HTTP redirects with SSRF validation on outbound GitLab requests, hardened `clone_merge_request` against `ext::` and flag injection, enforced `head_sha`, rollout freeze checks, and changed-file `CODEOWNERS` scoping on approvals, normalized non-ASCII git paths with `-c core.quotepath=false`, fixed error handling indentation in `review_gate.py`, handled both `dict` and `ReviewFinding` in waivers, and allowed GitHub/GitLab token env names in `is_safe_token_env`.
+- **MCP path validation & cross-stack graph (`tokensafe/mcp_server.py`, `tokensafe/cross_stack.py`, `tokensafe/treesitter_backend.py`)**: constrained `compact_conversation` transcript paths to permitted roots (blocking sensitive dotfiles), fixed cross-stack regex imports and `oumv` verify hints, and isolated tree-sitter parser state per thread.
+
 ### Fixed — the footer reminder no longer blames a call that happened
 
 A model that called `session_context(action='turn')` and then ended its message
