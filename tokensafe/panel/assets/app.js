@@ -425,22 +425,23 @@ function renderSpark(daily) {
   svg.innerHTML = `
     <defs>
       <linearGradient id="sparkGrad" x1="0" y1="0" x2="0" y2="1">
-        <stop offset="0%" stop-color="#10b981" stop-opacity="0.22"></stop>
-        <stop offset="100%" stop-color="#10b981" stop-opacity="0.01"></stop>
+        <stop offset="0%" stop-color="#34d399" stop-opacity="0.26"></stop>
+        <stop offset="100%" stop-color="#34d399" stop-opacity="0.01"></stop>
       </linearGradient>
     </defs>
-    <line x1="${pad}" y1="${(height / 2).toFixed(1)}" x2="${width - pad}" y2="${(height / 2).toFixed(1)}" stroke="rgba(11, 18, 20, 0.08)" stroke-dasharray="3 4"></line>
+    <line x1="${pad}" y1="${(height / 2).toFixed(1)}" x2="${width - pad}" y2="${(height / 2).toFixed(1)}" stroke="rgba(242, 248, 247, 0.12)" stroke-dasharray="3 4"></line>
     <path d="${area}" fill="url(#sparkGrad)"></path>
-    <path d="${line}" fill="none" stroke="#047857" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"></path>
-    <circle cx="${last.x.toFixed(1)}" cy="${last.y.toFixed(1)}" r="3.5" fill="#10b981" stroke="#ffffff" stroke-width="1.75"></circle>
+    <path d="${line}" fill="none" stroke="#34d399" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"></path>
+    <circle cx="${last.x.toFixed(1)}" cy="${last.y.toFixed(1)}" r="3.5" fill="#34d399" stroke="#071214" stroke-width="2"></circle>
   `;
   $("#spark-start").textContent = daily.length ? fmtDate(daily[0].date) : "—";
   $("#spark-end").textContent = "today";
 }
 
-function smoothPath(points) {
+function smoothPath(points, minY = 8, maxY = 124) {
   if (!points.length) return "";
   if (points.length < 3) return points.map((p, i) => `${i ? "L" : "M"} ${p.x.toFixed(1)} ${p.y.toFixed(1)}`).join(" ");
+  const clampY = (y) => Math.max(minY, Math.min(maxY, y));
   let d = `M ${points[0].x.toFixed(1)} ${points[0].y.toFixed(1)}`;
   for (let i = 0; i < points.length - 1; i += 1) {
     const p0 = points[Math.max(0, i - 1)];
@@ -448,9 +449,9 @@ function smoothPath(points) {
     const p2 = points[i + 1];
     const p3 = points[Math.min(points.length - 1, i + 2)];
     const c1x = p1.x + (p2.x - p0.x) / 6;
-    const c1y = p1.y + (p2.y - p0.y) / 6;
+    const c1y = clampY(p1.y + (p2.y - p0.y) / 6);
     const c2x = p2.x - (p3.x - p1.x) / 6;
-    const c2y = p2.y - (p3.y - p1.y) / 6;
+    const c2y = clampY(p2.y - (p3.y - p1.y) / 6);
     d += ` C ${c1x.toFixed(1)} ${c1y.toFixed(1)}, ${c2x.toFixed(1)} ${c2y.toFixed(1)}, ${p2.x.toFixed(1)} ${p2.y.toFixed(1)}`;
   }
   return d;
@@ -474,7 +475,7 @@ function renderWeek(stats) {
     const height = Math.max(3, Math.round((value / max) * 100));
     const isToday = index === daily.length - 1;
     return `<div class="bar${isToday ? " today" : ""}" title="${esc(fmtTokens(value))} tokens · ${esc(fmtDate(point.date))}">
-      <i style="height:${height}%"></i><span>${esc(dayLetter(point.date))}</span>
+      <span class="bar-track"><i style="transform:scaleY(${(height / 100).toFixed(3)})"></i></span><span>${esc(dayLetter(point.date))}</span>
     </div>`;
   }).join("");
 }
@@ -711,7 +712,7 @@ function renderLicense(license, health) {
     meter.hidden = false;
     const pct = Math.max(0, Math.min(100, (saved / limit) * 100));
     const fill = $("#quota-fill");
-    fill.style.width = pct.toFixed(1) + "%";
+    fill.style.transform = "scaleX(" + (pct / 100).toFixed(4) + ")";
     fill.className = "meter-fill" + (pct >= 100 ? " bad" : pct >= 70 ? " warn" : "");
     $("#quota-note").textContent = `${fmtTokens(saved)} / ${fmtTokens(limit)} tokens this month`;
   } else {
