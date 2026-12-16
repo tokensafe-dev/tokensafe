@@ -41,12 +41,30 @@ VERSION_FILES = [
 ]
 
 
+_CACHE_SUFFIXES = (".pyc", ".pyo")
+
+
+def _is_bytecode_cache(status_line: str) -> bool:
+    """A changed/untracked path inside `__pycache__` or a `.pyc`/`.pyo` file.
+
+    Python regenerates these on every import/test run; they are never a source
+    edit, so they must not block a release or count as unexpected dirt."""
+    line = (status_line or "").rstrip("\n")
+    path = line[3:].strip() if len(line) >= 3 else line.strip()
+    if " -> " in path:
+        path = path.split(" -> ", 1)[1]
+    path = path.strip('"').replace("\\", "/")
+    return "__pycache__" in path.split("/") or path.endswith(_CACHE_SUFFIXES)
+
+
 def _unexpected_dirty(status_text: str, allowed: List[str]) -> List[str]:
     """Dirty paths the release does not own (build/data outputs excepted)."""
     allowed_set = {os.path.normpath(path) for path in allowed}
     unexpected: List[str] = []
     for line in (status_text or "").splitlines():
         if not line.strip():
+            continue
+        if _is_bytecode_cache(line):
             continue
         path = line[3:].strip()
         if " -> " in path:
@@ -842,7 +860,7 @@ def run_release(target: str, otp: Optional[str] = None, no_bump: bool = False, s
     status = subprocess.run(["git", "status", "--porcelain"],
                             cwd=PROJECT_ROOT, capture_output=True, text=True).stdout.strip()
     # data/ runtime artifacts don't block
-    blocking = [l for l in status.split("\n") if l.strip() and not l.startswith("?? data/")]
+    blocking = [l for l in status.split("\n") if l.strip() and not l.startswith("?? data/") and not _is_bytecode_cache(l)]
     if blocking:
         print("❌ Working tree has uncommitted changes (commit first):")
         for l in blocking[:10]:
@@ -862,7 +880,7 @@ def run_release(target: str, otp: Optional[str] = None, no_bump: bool = False, s
             print(f"❌ Sibling tokensafe-api must be on main (currently {a_branch}). Pass --skip-cloud to bypass.")
             sys.exit(1)
         a_status = _sh(["git", "status", "--porcelain"], cwd=api_root)[1].strip()
-        a_blocking = [l for l in a_status.splitlines() if l.strip()]
+        a_blocking = [l for l in a_status.splitlines() if l.strip() and not _is_bytecode_cache(l)]
         if a_blocking:
             print("❌ Sibling tokensafe-api has uncommitted changes (commit/stash or pass --skip-cloud):")
             for l in a_blocking[:10]:

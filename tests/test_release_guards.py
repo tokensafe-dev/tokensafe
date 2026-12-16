@@ -33,6 +33,18 @@ class DirtyGuardTest(unittest.TestCase):
         status = "R  old.py -> new.py\n"
         self.assertEqual(release._unexpected_dirty(status, []), ["R  old.py -> new.py"])
 
+    def test_bytecode_caches_do_not_block(self):
+        status = (
+            " M internal/__pycache__/__init__.cpython-313.pyc\n"
+            "?? internal/qa/__pycache__/test_x.cpython-313-pytest-9.2.0.pyc\n"
+            " M tokensafe/mod.pyc\n"
+        )
+        self.assertEqual(release._unexpected_dirty(status, release.VERSION_FILES), [])
+
+    def test_a_source_file_is_not_mistaken_for_a_cache(self):
+        status = " M tokensafe/pycache_loader.py\n"
+        self.assertEqual(release._unexpected_dirty(status, []), [" M tokensafe/pycache_loader.py"])
+
 
 class EvalGateTest(unittest.TestCase):
     """The gate reads the harness verdict; nothing here reaches a provider."""
