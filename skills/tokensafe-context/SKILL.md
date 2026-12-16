@@ -44,9 +44,11 @@ coding agents. This skill is the working reference for its tools.
    A repeated `target` is rejected with its occurrence lines — retry scoped to them. For
    delete/move/rename use `delete_range`/`move_range`/`rename_symbol`: they carry no source text,
    so a JSON escaping slip cannot break the call.
-4. **`verify` is not optional by accident**: it defaults to the project-declared test command
-   and returns the verdict in the same call, so do not run the suite again. Use
-   `verify='off'` only for a suite you know is slow; `strict_verify=true` restores files on failure.
+4. **`verify` defaults to `auto`**: it runs the project-declared test command narrowed to the tests
+   mapped from the edited files and returns the verdict in the same call — do not run the suite again.
+   When no test maps, auto reports it instead of running the whole suite: pass a targeted
+   `verify='<command>'`, use `verify='off'` only for intermediate edits of a series, and run the
+   full suite separately; `strict_verify=true` restores files on failure.
 5. **Tests**: `tokensafe tests [cmd]` or `tokensafe wrap '<cmd>'` gives a one-line verdict with
    rc preserved and the traceback on failure. Never leave `vitest`/`jest`/`bun` in watch mode.
 6. **Secrets**: never hardcode keys, tokens or webhook secrets as `os.environ.get()` /

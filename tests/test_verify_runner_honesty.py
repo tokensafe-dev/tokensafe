@@ -73,6 +73,33 @@ class TestAutoVerifyRunnerChoice(_Workspace):
         self.assertIsNone(argv)
         self.assertIn("pytest", note)
 
+    def test_unmapped_source_skips_the_whole_suite_in_a_unittest_project(self):
+        _write(os.path.join(self.ws, "tests", "test_other.py"), UNITTEST_CASE)
+        with patch("tokensafe.project_commands._python_module_available", return_value=False):
+            argv, note = resolve_auto_verify(self.ws, files=["pkg/orphan.py"])
+        self.assertIsNone(argv)
+        self.assertIn("no test file maps", note)
+        self.assertIn("pkg/orphan.py", note)
+
+    def test_policy_command_still_decides_when_nothing_maps(self):
+        _write(os.path.join(self.ws, "tests", "test_other.py"), UNITTEST_CASE)
+        _write(os.path.join(self.ws, ".tokensafe", "oumv.json"),
+               '{"commands": {"test": "python3 -m unittest -q"}}')
+        argv, _note, source = resolve_auto_verify(
+            self.ws, files=["pkg/orphan.py"], with_source=True
+        )
+        self.assertEqual(argv, ["python3", "-m", "unittest", "-q"])
+        self.assertEqual(source, "policy")
+
+    def test_end_to_end_unmapped_edit_is_unverified_not_a_full_run(self):
+        _write(os.path.join(self.ws, "tests", "test_other.py"), UNITTEST_CASE)
+        with patch("tokensafe.project_commands._python_module_available", return_value=False):
+            res = execute_batch_edits(edits=self._edit(), verify="auto", cwd=self.ws)
+        self.assertTrue(res["success"], res.get("verify"))
+        self.assertTrue(res["edits_applied"])
+        self.assertIsNone(res["verify"]["passed"])
+        self.assertIn("no test file maps", res["verify"]["note"])
+
     def test_pytest_is_kept_when_installed(self):
         _write(os.path.join(self.ws, "tests", "test_mod.py"), UNITTEST_CASE)
         # A declared pytest outranks the unittest import in the tests.

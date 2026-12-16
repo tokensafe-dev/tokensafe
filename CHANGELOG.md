@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Fixed — auto-verify no longer runs the whole suite for unmapped Python edits
+
+- **`apply_edits` unittest auto-verify (`tokensafe/batch_editor.py`)**: `resolve_auto_verify` fell back to whole-suite `unittest discover` when no test file mapped to the edited Python source (the pytest branch already skipped). It now skips with the resolver's `no test file maps ...` note, so a one-file edit no longer runs thousands of tests; an explicitly declared command (`.tokensafe/oumv.json` policy or `.tokensafe/verify.json`) still wins, and `conftest.py` / non-Python edits keep the full-suite contract.
+- **Rule text (`tokensafe/agent_rules.py`, `tokensafe/adapter_core.py`, `skills/tokensafe-context/SKILL.md`)**: replaced the “use `verify='off'` for a slow suite” wording with the narrowed-auto contract — auto maps tests to the edited files, a targeted `verify='<command>'` when nothing maps, `verify='off'` only for intermediate edits of a series, full suite separately.
+
 ## 5.16.11 — 2026-12-16
 
 ### Performance — hook, MCP and core hot paths

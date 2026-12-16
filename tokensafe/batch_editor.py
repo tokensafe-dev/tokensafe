@@ -1065,7 +1065,7 @@ def resolve_auto_verify(
     if _is_unittest_argv(argv) and edited:
         # A unittest project resolves to whole-suite discovery; run only the
         # tests mapped from the edited files instead of the whole suite.
-        targets, _target_note = _select_python_test_targets(base_dir, edited)
+        targets, target_note = _select_python_test_targets(base_dir, edited)
         if targets:
             interpreter = argv[0] if os.path.basename(argv[0]).lower().startswith("python") else "python3"
             mapped = _unittest_argv(base_dir, targets, interpreter)
@@ -1074,6 +1074,12 @@ def resolve_auto_verify(
                 note = "; ".join(
                     part for part in ("mapped to the edited files' tests", note) if part
                 )
+        elif targets is None and source not in ("policy", "override"):
+            # A Python source no test maps to: whole-suite discovery meant the
+            # project's entire suite on a one-file edit (the pytest branch above
+            # already skips with this note). A command the project declared
+            # explicitly (policy / verify.json) stays the project's decision.
+            return (None, target_note, source) if with_source else (None, target_note)
     return (argv, note, source) if with_source else (argv, note)
 
 
