@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Fixed — auto-verify scopes to the edited file's project, not the session folder
+
+- **`resolve_for_files` (`tokensafe/project_commands.py`, `tokensafe/batch_editor.py`)**: auto-verify resolved its test command at the workspace root even when the edit belonged to a nested project, and ran it from that root. In a folder of repos (a Python root with `tests/`, a JS site beside it) a `.mjs` edit ran the root's `python3 -m pytest -q`, which collected every repo's tests and failed on unrelated imports. Resolution now scopes to the edited files' own project (nearest ancestor with a manifest, walking up for a monorepo root declaration), workspace policy / `.tokensafe/verify.json` still win, edits spanning several projects run no single project's suite, and the command runs with `cwd` at the project it was resolved in.
+- **`_python_declared` (`tokensafe/project_commands.py`)**: an existing `tests/` directory is a Python declaration only when it actually holds Python test files — a stray `tests/__pycache__` no longer declares pytest for the whole folder.
+
 ### Fixed — strict MCP enforcement redirects native Edit to `apply_edits`
 
 - **Native edit redirect (`tokensafe/protocol_enforcement.py`, `tokensafe/adapter_core.py`, `hooks/pre_tool_use.py`, `hooks/cursor_hook.py`)**: in `mcp_enforcement: deny` the native `Edit`/`MultiEdit`/`edit_file`/`replace_file_content` of a workspace file is denied and redirected to `tokensafe:apply_edits` / `tokensafe:edit_file` (which applies the hunk and runs the project's tests in the same call). `apply_patch`/`applypatch` now go through the same multi-edit verdict. Opt out with `mcp_enforcement.deny_native_edit: false`; files outside the workspace and `advise` mode are unchanged.

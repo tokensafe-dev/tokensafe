@@ -204,11 +204,32 @@ def _python_interpreter(workspace: str) -> str:
     return "python3"
 
 
+def _dir_has_python_file(root: str, limit: int = 500) -> bool:
+    """Whether a test directory holds a Python test file, not just `__pycache__`."""
+    seen = 0
+    for dirpath, dirs, names in os.walk(root):
+        dirs[:] = [d for d in dirs if d not in ("__pycache__", "node_modules", ".git", ".venv", "venv")]
+        for name in names:
+            if name.endswith(".py") and name != "__init__.py":
+                return True
+            seen += 1
+            if seen >= limit:
+                return False
+    return False
+
+
 def _python_declared(workspace: str) -> bool:
     for marker in ("pytest.ini", "tox.ini", "pyproject.toml", "setup.cfg", "conftest.py", "setup.py"):
         if os.path.exists(os.path.join(workspace, marker)):
             return True
-    return os.path.isdir(os.path.join(workspace, "tests"))
+    # A `tests/` directory alone is not a declaration: a folder of repos can
+    # hold a `tests/` with only `__pycache__` in it. The suite is declared when
+    # that directory actually contains Python test files.
+    for test_dir in ("tests", "test"):
+        root = os.path.join(workspace, test_dir)
+        if os.path.isdir(root) and _dir_has_python_file(root):
+            return True
+    return False
 
 
 def _pyproject_text(workspace: str) -> str:
@@ -457,6 +478,123 @@ def _dotnet_command(workspace: str, kind: str) -> Optional[ResolvedCommand]:
     if not shutil.which("dotnet"):
         return ResolvedCommand(None, "project", "a .NET solution/project exists, but 'dotnet' is not on PATH")
     return ResolvedCommand(["dotnet", kind], "project", "*.sln/*.csproj")
+
+
+_PROJECT_MARKERS = (
+    "package.json", "pyproject.toml", "setup.py", "setup.cfg", "pytest.ini", "tox.ini",
+    "noxfile.py", "conftest.py", "go.mod", "Cargo.toml", "composer.json", "pom.xml",
+    "build.gradle", "build.gradle.kts", "Makefile", "makefile", "uv.lock", "poetry.lock",
+)
+
+
+def _has_project_marker(directory: str) -> bool:
+    for marker in _PROJECT_MARKERS:
+        if os.path.isfile(os.path.join(directory, marker)):
+            return True
+    try:
+        return any(
+            name.endswith((".sln", ".csproj")) and os.path.isfile(os.path.join(directory, name))
+            for name in os.listdir(directory)
+        )
+    except OSError:
+        return False
+
+
+def _nearest_project_root(workspace: str, abs_path: str) -> Optional[str]:
+    """The closest strict descendant of ``workspace`` holding a project manifest."""
+    ws_norm = os.path.normcase(workspace)
+    current = os.path.dirname(abs_path)
+    while True:
+        if os.path.normcase(current) != ws_norm and not current.startswith(workspace + os.sep):
+            return None
+        if os.path.normcase(current) == ws_norm:
+            return None
+        if _has_project_marker(current):
+            return current
+        parent = os.path.dirname(current)
+        if parent == current:
+            return None
+        current = parent
+
+
+def project_roots(workspace: str, files: Optional[Sequence[str]] = None) -> List[str]:
+    """Distinct sub-projects the edited files belong to (each file's nearest manifest dir).
+
+    Empty when every file lies in the workspace root's own project (or under no
+    manifest at all); more than one when the edit spans projects.
+    """
+    ws = os.path.abspath(workspace or ".")
+    roots: List[str] = []
+    for f in files or []:
+        if not str(f).strip():
+            continue
+        abs_path = os.path.abspath(os.path.join(ws, str(f)))
+        rel = os.path.relpath(abs_path, ws)
+        if rel.startswith(".."):
+            continue
+        root = _nearest_project_root(ws, abs_path)
+        if root and root not in roots:
+            roots.append(root)
+    return roots
+
+
+def _files_relative_to(workspace: str, target_dir: str, files: Optional[Sequence[str]]) -> List[str]:
+    out: List[str] = []
+    for f in files or []:
+        abs_path = os.path.abspath(os.path.join(workspace, str(f)))
+        rel = os.path.relpath(abs_path, target_dir).replace("\\", "/")
+        out.append(rel if not rel.startswith("..") else str(f))
+    return out
+
+
+def resolve_for_files(
+    workspace: str, kind: str = TEST, files: Optional[Sequence[str]] = None
+) -> 'tuple[ResolvedCommand, str, List[str]]':
+    """``resolve()`` scoped to the project the edited files belong to.
+
+    A workspace can be a folder of repos or a monorepo. Resolving only at its
+    root ran one project's suite for an edit in another project (a Python root
+    collected every repo's tests for a `site/scripts/*.mjs` edit). Policy and
+    `.tokensafe/verify.json` at the workspace root still win — they are an
+    explicit workspace decision — and the edited files' own project (nearest
+    ancestor with a manifest, walking up to the workspace for a monorepo root
+    that declares the suite) supplies the rest. Returns
+    ``(resolved, scope_dir, files_relative_to_scope_dir)``; ``scope_dir`` is
+    both where tests map from and where the command must run.
+    """
+    ws = os.path.abspath(workspace or ".")
+    originals = [str(f) for f in (files or [])]
+    ws_resolved = resolve(ws, kind, files=files)
+    if ws_resolved.argv is not None and ws_resolved.source in ("policy", "override"):
+        return ws_resolved, ws, originals
+    roots = project_roots(ws, files)
+    if len(roots) != 1:
+        # No sub-project (the workspace root is the project), or the edit spans
+        # several projects: only a workspace-level declaration covers it all.
+        return ws_resolved, ws, originals
+    chain: List[str] = []
+    current = roots[0]
+    while True:
+        chain.append(current)
+        if os.path.normcase(current) == os.path.normcase(ws):
+            break
+        parent = os.path.dirname(current)
+        if parent == current:
+            break
+        current = parent
+    first: Optional['tuple[ResolvedCommand, str, List[str]]'] = None
+    for cand in chain:
+        if os.path.normcase(cand) == os.path.normcase(ws):
+            resolved, rel_files = ws_resolved, originals
+        else:
+            rel_files = _files_relative_to(ws, cand, files)
+            resolved = resolve(cand, kind, files=rel_files)
+        if first is None:
+            first = (resolved, cand, rel_files)
+        if resolved.argv is not None:
+            return resolved, cand, rel_files
+    assert first is not None
+    return first
 
 
 def resolve(workspace: str, kind: str = TEST, files: Optional[Sequence[str]] = None) -> ResolvedCommand:

@@ -996,6 +996,36 @@ def _select_python_test_targets(base_dir: str, files: List[str]) -> Tuple[Option
     return targets, note
 
 
+def _resolve_with_scope(
+    base_dir: str, files: Optional[List[str]] = None
+) -> Tuple[Optional[List[str]], str, str, str, List[str]]:
+    """`(argv, note, source, scope_dir, scope_files)` for auto-verify.
+
+    Resolution runs in the edited files' own project (``resolve_for_files``),
+    not blindly in the workspace root: in a folder of repos / monorepo the
+    workspace root can belong to a different project, and running its suite for
+    an edit in another project collected unrelated tests. ``scope_dir`` is where
+    the command must run and where edited paths are relative to.
+    """
+    from tokensafe.project_commands import resolve_for_files
+
+    resolved, scope_dir, scope_files = resolve_for_files(base_dir, "test", files=files)
+    if resolved.argv is None:
+        skip_note = _python_verify_skip_note(scope_dir, list(scope_files))
+        return None, skip_note or resolved.note, resolved.source, scope_dir, scope_files
+    argv = list(resolved.argv)
+    note = resolved.note
+    if _is_pytest_argv(argv):
+        # Tests, not the edited sources: `pytest -q pkg/module.py` collects
+        # nothing and exits 5, which used to be reported as a failed verify.
+        targets, target_note = _select_python_test_targets(scope_dir, list(scope_files))
+        if targets is None:
+            return None, target_note, resolved.source, scope_dir, scope_files
+        argv = argv + targets
+        note = target_note or note
+    return argv, note, resolved.source, scope_dir, scope_files
+
+
 def _resolve_test_command(
     base_dir: str, files: Optional[List[str]] = None
 ) -> Tuple[Optional[List[str]], str, str]:
@@ -1005,23 +1035,8 @@ def _resolve_test_command(
     project's own declaration. Nothing here invents a runner — ``argv=None``
     means the project declared no test command and the caller must say so.
     """
-    from tokensafe.project_commands import resolve as resolve_project_command
-
-    resolved = resolve_project_command(base_dir, "test", files=files)
-    if resolved.argv is None:
-        skip_note = _python_verify_skip_note(base_dir, files)
-        return None, skip_note or resolved.note, resolved.source
-    argv = list(resolved.argv)
-    note = resolved.note
-    if _is_pytest_argv(argv):
-        # Tests, not the edited sources: `pytest -q pkg/module.py` collects
-        # nothing and exits 5, which used to be reported as a failed verify.
-        targets, target_note = _select_python_test_targets(base_dir, list(files or []))
-        if targets is None:
-            return None, target_note, resolved.source
-        argv = argv + targets
-        note = target_note or note
-    return argv, note, resolved.source
+    argv, note, source, _scope_dir, _scope_files = _resolve_with_scope(base_dir, files)
+    return argv, note, source
 
 
 def resolve_auto_verify(
@@ -1042,16 +1057,17 @@ def resolve_auto_verify(
             "(pass verify='<command>' to run tests anyway)"
         )
         return (None, note, "none") if with_source else (None, note)
-    argv, note, source = _resolve_test_command(base_dir, files)
+    argv, note, source, scope_dir, scope_files = _resolve_with_scope(base_dir, files)
     if argv is None:
         return (None, note, source) if with_source else (None, note)
+    scoped_edited = [str(f) for f in (scope_files or []) if str(f).strip()]
     if _is_pytest_argv(argv):
         interpreter = argv[0] if os.path.basename(argv[0]).lower().startswith("python") else "python3"
-        if _python_module_available("pytest", base_dir, interpreter) is False:
+        if _python_module_available("pytest", scope_dir, interpreter) is False:
             # The project's interpreter has no pytest: running it only produced
             # "No module named pytest", reported as a failed verify of a good edit.
-            targets, _target_note = _select_python_test_targets(base_dir, list(files or []))
-            fallback = _unittest_argv(base_dir, targets or [], interpreter)
+            targets, _target_note = _select_python_test_targets(scope_dir, scoped_edited)
+            fallback = _unittest_argv(scope_dir, targets or [], interpreter)
             if fallback is None:
                 message = (
                     "pytest is not installed for the project interpreter and the tests are not "
@@ -1062,13 +1078,13 @@ def resolve_auto_verify(
             note = "; ".join(
                 part for part in ("pytest is not installed for the project interpreter: ran unittest", note) if part
             )
-    if _is_unittest_argv(argv) and edited:
+    if _is_unittest_argv(argv) and scoped_edited:
         # A unittest project resolves to whole-suite discovery; run only the
         # tests mapped from the edited files instead of the whole suite.
-        targets, target_note = _select_python_test_targets(base_dir, edited)
+        targets, target_note = _select_python_test_targets(scope_dir, scoped_edited)
         if targets:
             interpreter = argv[0] if os.path.basename(argv[0]).lower().startswith("python") else "python3"
-            mapped = _unittest_argv(base_dir, targets, interpreter)
+            mapped = _unittest_argv(scope_dir, targets, interpreter)
             if mapped:
                 argv = mapped
                 note = "; ".join(
@@ -1180,10 +1196,9 @@ def _python_verify_skip_note(base_dir: str, files: Optional[List[str]]) -> str:
 
 
 def _python_project_declared(base_dir: str) -> bool:
-    for marker in ("pytest.ini", "tox.ini", "pyproject.toml", "setup.cfg", "conftest.py"):
-        if os.path.exists(os.path.join(base_dir, marker)):
-            return True
-    return os.path.isdir(os.path.join(base_dir, "tests"))
+    from tokensafe.project_commands import _python_declared
+
+    return _python_declared(base_dir)
 
 
 def _is_pytest_argv(argv: Optional[List[str]]) -> bool:
@@ -1454,6 +1469,7 @@ def _execute_batch_edits_impl(
         }
 
     verified_argv: Optional[List[str]] = None
+    verify_cwd = real_base
     auto_verify_note = ""
     auto_run_note = ""
     auto_source = ""
@@ -1467,6 +1483,12 @@ def _execute_batch_edits_impl(
                 real_base, files=requested, with_source=True
             )
             if verified_argv:
+                from tokensafe.project_commands import resolve_for_files
+
+                # Run in the edited files' own project: a scoped command (`npm test`
+                # in a nested package) would fail from the workspace root, and the
+                # root may belong to an unrelated project.
+                verify_cwd = resolve_for_files(real_base, "test", files=requested)[1]
                 # shlex.join round-trips through validate_verify_command's shlex.split
                 # (a test path with a space stays one argument).
                 verify = shlex.join(verified_argv)
@@ -2176,7 +2198,7 @@ def _execute_batch_edits_impl(
         try:
             from tokensafe import verify_cache
 
-            _verify_cache_key = verify_cache.key_for(real_base, verified_argv, applied_files_info)
+            _verify_cache_key = verify_cache.key_for(verify_cwd, verified_argv, applied_files_info)
             _verify_cache_hit = verify_cache.lookup(_verify_cache_key)
         except Exception:
             _verify_cache_hit = None
@@ -2202,7 +2224,7 @@ def _execute_batch_edits_impl(
             from tokensafe.proc_run import run_cancellable
             proc = run_cancellable(
                 verified_argv,
-                cwd=real_base,
+                cwd=verify_cwd,
                 env=_verify_env(),
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
