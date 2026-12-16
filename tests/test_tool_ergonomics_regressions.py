@@ -16,6 +16,7 @@ The same calls with a directory ``path`` ("tokensafe", "tests") worked, which is
 why the failure looked intermittent.
 """
 
+import json
 import os
 import shutil
 import tempfile
@@ -274,6 +275,107 @@ class TestResolverNeverUsesSlash(unittest.TestCase):
         resolved, _meta, err = resolve_input_path("pkg/mod.py", base="file://" + self.repo)
         self.assertIsNone(err)
         self.assertEqual(resolved, os.path.join(self.repo, "pkg", "mod.py"))
+
+
+class TestSmartReadMissingPathRetryExample(_RepoFixture):
+    """The not-found error must not echo the call that just failed as retry."""
+
+    def setUp(self):
+        super().setUp()
+        self.ws = os.path.realpath(tempfile.mkdtemp(prefix="ts_ergo_ws_"))
+        self.addCleanup(shutil.rmtree, self.ws, ignore_errors=True)
+        _write(
+            os.path.join(self.ws, "tokensafe", "tokensafe", "graph", "slicer.py"),
+            "def _fast_slice():\n    return 1\n",
+        )
+        self._ws_patch = patch.object(mcp, "_workspace_root", return_value=self.ws)
+        self._ws_patch.start()
+        self.addCleanup(self._ws_patch.stop)
+
+    @staticmethod
+    def _retry_example(text):
+        for line in text.splitlines():
+            if line.startswith("Retry with:"):
+                return json.loads(line.split("Retry with:", 1)[1].strip())
+        return None
+
+    def test_missing_repo_relative_path_suggests_the_subrepo_root(self):
+        res = mcp.handle_tool_call("smart_read_file", {"path": "tokensafe/graph/slicer.py"})
+        text = _text(res)
+        self.assertTrue(res.get("isError"), text)
+        example = self._retry_example(text)
+        self.assertEqual(example["path"], "tokensafe/graph/slicer.py")
+        self.assertEqual(example["root"], os.path.join(self.ws, "tokensafe"))
+        # The suggested call actually resolves and reads the file.
+        retried = mcp.handle_tool_call("smart_read_file", example)
+        self.assertFalse(retried.get("isError"), _text(retried))
+        self.assertIn("_fast_slice", _text(retried))
+
+    def test_explicit_wrong_root_gets_a_corrected_retry(self):
+        res = mcp.handle_tool_call("smart_read_file", {
+            "path": "tokensafe/graph/slicer.py", "root": self.ws,
+        })
+        example = self._retry_example(_text(res))
+        self.assertEqual(example["root"], os.path.join(self.ws, "tokensafe"))
+
+    def test_no_candidate_is_no_retry_line(self):
+        res = mcp.handle_tool_call("smart_read_file", {"path": "tokensafe/nope.py"})
+        text = _text(res)
+        self.assertTrue(res.get("isError"), text)
+        self.assertIn("does not exist", text)
+        self.assertIsNone(self._retry_example(text))
+
+    def test_absolute_missing_path_gets_no_repeating_retry(self):
+        res = mcp.handle_tool_call("smart_read_file", {
+            "path": os.path.join(self.ws, "missing.py"),
+        })
+        text = _text(res)
+        self.assertTrue(res.get("isError"), text)
+        self.assertIsNone(self._retry_example(text))
+
+    def test_ambiguous_subrepo_matches_are_not_guessed(self):
+        _write(
+            os.path.join(self.ws, "tokensafe-api", "tokensafe", "graph", "slicer.py"),
+            "def _other():\n    return 2\n",
+        )
+        res = mcp.handle_tool_call("smart_read_file", {"path": "tokensafe/graph/slicer.py"})
+        text = _text(res)
+        self.assertTrue(res.get("isError"), text)
+        self.assertIsNone(self._retry_example(text))
+
+    def test_dotdot_cannot_escape_the_probed_subdirectory(self):
+        _write(os.path.join(self.ws, "secret.py"), "SECRET = 1\n")
+        res = mcp.handle_tool_call("smart_read_file", {"path": "../secret.py"})
+        text = _text(res)
+        self.assertTrue(res.get("isError"), text)
+        self.assertIsNone(self._retry_example(text))
+
+    def test_registered_known_root_is_probed_when_session_root_is_empty(self):
+        reset_roots([self.ws])
+        with patch.object(mcp, "_workspace_root", return_value=None):
+            res = mcp.handle_tool_call("smart_read_file", {"path": "tokensafe/graph/slicer.py"})
+        example = self._retry_example(_text(res))
+        self.assertEqual(example["root"], os.path.join(self.ws, "tokensafe"))
+
+    def test_directory_candidate_is_not_suggested_as_a_read_retry(self):
+        res = mcp.handle_tool_call("smart_read_file", {"path": "tokensafe/graph"})
+        text = _text(res)
+        self.assertTrue(res.get("isError"), text)
+        self.assertIsNone(self._retry_example(text))
+
+    def test_file_uri_root_is_probed(self):
+        res = mcp.handle_tool_call("smart_read_file", {
+            "path": "tokensafe/graph/slicer.py", "root": "file://" + self.ws,
+        })
+        example = self._retry_example(_text(res))
+        self.assertEqual(example["root"], os.path.join(self.ws, "tokensafe"))
+
+    def test_dot_prefix_path_resolves_after_retry(self):
+        res = mcp.handle_tool_call("smart_read_file", {"path": "./tokensafe/graph/slicer.py"})
+        example = self._retry_example(_text(res))
+        self.assertIsNotNone(example)
+        retried = mcp.handle_tool_call("smart_read_file", example)
+        self.assertFalse(retried.get("isError"), _text(retried))
 
 
 if __name__ == "__main__":

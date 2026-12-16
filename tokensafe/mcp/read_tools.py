@@ -935,6 +935,74 @@ def _render_image_peek(path: str, args: dict, tracker=None) -> dict:
     return payload
 
 
+_RETRY_SUBDIR_PROBE_CAP = 400
+
+
+def _missing_path_retry_example(path: Any, bases: List[Any], known: Optional[List[Any]] = None) -> Optional[Dict[str, Any]]:
+    """A retry example that can actually resolve, or None when none is suggested.
+
+    The not-found error used to echo ``{"path": path, "root": active_ws}``,
+    which was the exact call that had just failed whenever the workspace root
+    was the only base. When the workspace is a folder of repositories the file
+    lives one level down (``<ws>/<repo>/<repo-relative path>``), so probe each
+    base's immediate subdirectories for ``<sub>/<path>`` and use that
+    subdirectory as ``root`` with the original repo-relative path. Ambiguity
+    is not guessed at, absolute paths get no retry, and containment is checked
+    so ``..`` never escapes a probed base.
+    """
+    raw = str(path or "").strip()
+    os_mod = fget("os", os)
+    if not raw or os_mod.path.isabs(raw):
+        return None
+    probe_dirs: List[str] = []
+    for item in list(bases or []) + list(known or []):
+        if not item:
+            continue
+        text = str(item).strip()
+        if text.lower().startswith("file://"):
+            from urllib.parse import unquote, urlparse
+            text = unquote(urlparse(text).path or "")
+        try:
+            base = os_mod.path.realpath(os_mod.path.abspath(os_mod.path.expanduser(text)))
+        except (OSError, ValueError):
+            continue
+        if base not in probe_dirs and os_mod.path.isdir(base):
+            probe_dirs.append(base)
+    is_within_fn = fget("is_within", is_within)
+    matches: List[str] = []
+    seen_sub_reals = set()
+    for base in probe_dirs:
+        try:
+            names = sorted(os_mod.listdir(base))
+        except OSError:
+            continue
+        checked = 0
+        for name in names:
+            if name.startswith("."):
+                continue
+            if checked >= _RETRY_SUBDIR_PROBE_CAP:
+                break
+            sub = os_mod.path.join(base, name)
+            if not os_mod.path.isdir(sub):
+                continue
+            checked += 1
+            cand = os_mod.path.abspath(os_mod.path.join(sub, raw))
+            if not is_within_fn(sub, cand):
+                continue
+            if not os_mod.path.isfile(cand):
+                continue
+            try:
+                real_sub = os_mod.path.realpath(sub)
+            except OSError:
+                real_sub = sub
+            if real_sub not in seen_sub_reals:
+                seen_sub_reals.add(real_sub)
+                matches.append(sub)
+    if len(matches) == 1:
+        return {"path": raw, "root": matches[0]}
+    return None
+
+
 def handle_smart_read_file(name: str, args: dict, tracker: Any, quota: dict, is_quota_exceeded: bool) -> dict:
     path = args.get("path") or args.get("file_path") or args.get("file") or ""
     symbol = args.get("symbol") or args.get("sym") or args.get("target") or ""
@@ -994,18 +1062,26 @@ def handle_smart_read_file(name: str, args: dict, tracker: Any, quota: dict, is_
 
     active_ws = fget("_workspace_root", _workspace_root)()
     if path:
+        bases = [args.get("root") or args.get("cwd"), active_ws]
         resolved, _meta_info, resolve_err = fget("resolve_input_path", resolve_input_path)(
             path,
-            base=[args.get("root") or args.get("cwd"), active_ws],
+            base=bases,
             mode="read",
             must_exist=True,
         )
         if resolve_err:
+            # Never echo the call that just failed back as "Retry with": only
+            # offer a base/path pair that was found to resolve (see helper).
+            example = None
+            if "does not exist" in resolve_err:
+                example = _missing_path_retry_example(
+                    path, bases, fget("known_roots", known_roots)()
+                )
             return fget("_input_error", _input_error)(
                 "smart_read_file",
                 f"File not found: {path}. {resolve_err}",
                 fix="pass a valid repository-relative path with root='/abs/repo' or an existing absolute path",
-                example={"path": path, "root": active_ws or "/abs/repo"},
+                example=example,
             )
         path = resolved
 

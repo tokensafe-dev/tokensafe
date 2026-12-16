@@ -47,6 +47,19 @@ CONFIG_FILENAMES = {
     "vite.config.ts", "vite.config.js", "next.config.js", "webpack.config.js"
 }
 
+# File-name shapes: a query that names a file leads with path hits instead of
+# lines whose text merely contains the name (a filename is not line content).
+PATH_LIKE_EXTENSIONS = CODE_EXTENSIONS | CONFIG_EXTENSIONS | {
+    ".md", ".markdown", ".txt", ".rst", ".html", ".htm", ".css", ".scss",
+    ".less", ".sql", ".proto", ".graphql", ".lock", ".csv", ".svg",
+}
+
+PATH_LIKE_FILENAMES = {
+    "dockerfile", "makefile", "license", "licence", "readme", "gemfile",
+    "rakefile", "procfile", "jenkinsfile", "vagrantfile", "brewfile",
+    "justfile", "codeowners",
+}
+
 
 class ScopedSearch:
     """Safe, bounded search engine replacing terminal grep/find."""
@@ -152,6 +165,61 @@ class ScopedSearch:
         if re.search(r"\\[dwsbDWSB]", query):
             return True
         return False
+
+    @classmethod
+    def _looks_like_path_query(cls, query: str) -> bool:
+        """True when the query names a file path rather than file content.
+
+        `OumvSandbox.php`, `php/laravel/OumvSandbox.php`, `package.json`,
+        `Dockerfile` -> path lookup first. `OumvSandbox`, `config.get`,
+        `process charge` -> content search: a dotted access is not a file name
+        because its suffix is not a known file extension.
+        """
+        q = (query or "").strip().replace("\\", "/")
+        if not q or any(ch.isspace() for ch in q):
+            return False
+        if "/" in q:
+            return True
+        base = q.lower()
+        if base in PATH_LIKE_FILENAMES or base in {n.lower() for n in CONFIG_FILENAMES}:
+            return True
+        ext = os.path.splitext(base)[1]
+        return bool(ext) and ext in PATH_LIKE_EXTENSIONS
+
+    @classmethod
+    def _fts_path_hits(cls, fts: Any, query: str, scope: str, max_results: int) -> List[str]:
+        """Scope-filtered file paths matching a query, exact path/basename first."""
+        try:
+            raw = fts.search_paths(query, limit=min(200, max(max_results * 4, 50)))
+        except Exception:
+            return []
+        want = query.strip().replace("\\", "/").lower()
+        best = want.rsplit("/", 1)[-1]
+        out: List[str] = []
+        seen = set()
+        for item in raw:
+            rel = str(item).replace("\\", "/")
+            if rel in seen:
+                continue
+            if not cls.is_match_file(os.path.basename(rel), rel, scope):
+                continue
+            seen.add(rel)
+            out.append(rel)
+
+        def _rank(rel: str) -> Tuple[int, int, str]:
+            low = rel.lower()
+            if low == want:
+                return (0, len(rel), rel)
+            if low.endswith("/" + want):
+                return (1, len(rel), rel)
+            if os.path.basename(low) == best:
+                return (1, len(rel), rel)
+            if best in os.path.basename(low):
+                return (2, len(rel), rel)
+            return (3, len(rel), rel)
+
+        out.sort(key=_rank)
+        return out
 
     @classmethod
     def _resolve_per_file(cls, per_file: int, max_results: int) -> int:
@@ -549,75 +617,105 @@ class ScopedSearch:
         timeout_seconds: float = 4.0,
     ) -> Dict[str, Any]:
         """Plain-text answer: the FTS trigram index first, then the bounded disk walk."""
+        path_like = cls._looks_like_path_query(query)
         # Fast-path: SQLite FTS5 trigram BM25 search for plain case-insensitive queries
         if not regex_mode and not case_sensitive and len(query) >= 3 and not any(c in query for c in "*?[]{}()^$+\\|"):
             try:
                 from tokensafe.fts_index import CodeFTSIndex
                 fts = CodeFTSIndex(root_dir)
-                fts_results = fts.search(query, limit=max_results)
-                if fts_results:
-                    per_file_cap = cls._resolve_per_file(per_file, max_results)
-                    per_file_counts: Dict[str, int] = {}
-                    overflow: Dict[str, int] = {}
-                    fts_matches = []
-                    fts_hit_files = set()
-                    for r in fts_results:
-                        f_rel = r["file"]
-                        if cls.is_match_file(os.path.basename(f_rel), f_rel, scope):
-                            seen = per_file_counts.get(f_rel, 0)
-                            if seen >= per_file_cap:
-                                overflow[f_rel] = overflow.get(f_rel, 0) + 1
-                                continue
-                            clean_line = str(r.get("content") or "").strip()
-                            if len(clean_line) > 100:
-                                clean_line = clean_line[:97] + "..."
-                            per_file_counts[f_rel] = seen + 1
-                            fts_matches.append({
-                                "file": f_rel,
-                                "line": r["line"],
-                                "text": clean_line
-                            })
-                            fts_hit_files.add(f_rel)
-                    if fts_matches:
-                        try:
-                            indexed_count = int(fts.indexed_file_count() or 0)
-                        except Exception:
-                            indexed_count = 0
-                        coverage_files = indexed_count or len(fts_hit_files)
-                        return {
-                            "success": True,
-                            "query": query,
-                            "scope": scope,
+                path_rels = cls._fts_path_hits(fts, query, scope, max_results)
+                fts_results = fts.search(query, limit=min(1000, max(max_results * 8, 100)))
+                per_file_cap = cls._resolve_per_file(per_file, max_results)
+                per_file_counts: Dict[str, int] = {}
+                overflow: Dict[str, int] = {}
+                # A filename query leads with its path hits; those occupy the
+                # first per-file slot so the cap still bounds what one file costs.
+                include_paths = path_like and bool(path_rels)
+                if include_paths:
+                    for rel in path_rels[:max_results]:
+                        per_file_counts[rel] = per_file_counts.get(rel, 0) + 1
+                content_matches: List[Dict[str, Any]] = []
+                for r in fts_results:
+                    f_rel = r["file"]
+                    if not cls.is_match_file(os.path.basename(f_rel), f_rel, scope):
+                        continue
+                    if len(content_matches) >= max_results:
+                        break
+                    seen = per_file_counts.get(f_rel, 0)
+                    if seen >= per_file_cap:
+                        overflow[f_rel] = overflow.get(f_rel, 0) + 1
+                        continue
+                    clean_line = str(r.get("content") or "").strip()
+                    if len(clean_line) > 100:
+                        clean_line = clean_line[:97] + "..."
+                    per_file_counts[f_rel] = seen + 1
+                    content_matches.append({
+                        "file": f_rel,
+                        "line": r["line"],
+                        "text": clean_line
+                    })
+                # A bare filename that has no content mentions still answers
+                # from the path index instead of falling through to a 0-hit walk.
+                if not include_paths and path_rels and not content_matches:
+                    include_paths = True
+                fts_matches: List[Dict[str, Any]] = []
+                fts_hit_files = set()
+                if include_paths:
+                    for rel in path_rels[:max_results]:
+                        fts_matches.append({
+                            "file": rel,
+                            "line": 1,
+                            "text": "file path match",
+                            "path_match": True,
+                        })
+                        fts_hit_files.add(rel)
+                room = max_results - len(fts_matches)
+                for m in content_matches[:max(room, 0)]:
+                    fts_matches.append(m)
+                    fts_hit_files.add(m["file"])
+                dropped = content_matches[max(room, 0):]
+                for m in dropped:
+                    overflow[m["file"]] = overflow.get(m["file"], 0) + 1
+                if fts_matches:
+                    try:
+                        indexed_count = int(fts.indexed_file_count() or 0)
+                    except Exception:
+                        indexed_count = 0
+                    coverage_files = indexed_count or len(fts_hit_files)
+                    return {
+                        "success": True,
+                        "query": query,
+                        "scope": scope,
+                        "source": "fts_trigram",
+                        "path_is_file": False,
+                        "files_matched": len(fts_hit_files),
+                        "scanned_files": coverage_files,
+                        "total_files": coverage_files,
+                        "total_matches": len(fts_matches),
+                        "overflow_matches": sum(overflow.values()),
+                        "overflow_by_file": dict(overflow),
+                        "per_file_cap": per_file_cap,
+                        "timed_out": False,
+                        "partial": False,
+                        "truncated": len(fts_matches) >= max_results,
+                        "coverage": {
+                            "complete": False,
+                            "stopped_reason": "index_only",
                             "source": "fts_trigram",
-                            "path_is_file": False,
-                            "files_matched": len(fts_hit_files),
-                            "scanned_files": coverage_files,
-                            "total_files": coverage_files,
-                            "total_matches": len(fts_matches),
-                            "overflow_matches": sum(overflow.values()),
-                            "overflow_by_file": dict(overflow),
-                            "per_file_cap": per_file_cap,
-                            "timed_out": False,
-                            "partial": False,
-                            "truncated": len(fts_matches) >= max_results,
-                            "coverage": {
-                                "complete": False,
-                                "stopped_reason": "index_only",
-                                "source": "fts_trigram",
-                                "index_only": True,
-                                "indexed_files": indexed_count,
-                            },
-                            "matches": fts_matches,
-                            "markdown": cls._render_markdown(
-                                query, fts_matches, coverage_files, False, max_results,
-                                hit_files=fts_hit_files, scope=scope, root_dir=root_dir,
-                                overflow=overflow, per_file_cap=per_file_cap,
-                                total_files=coverage_files,
-                                stopped_reason="index_only",
-                                coverage_complete=False,
-                                coverage_source="fts_trigram",
-                            ),
-                        }
+                            "index_only": True,
+                            "indexed_files": indexed_count,
+                        },
+                        "matches": fts_matches,
+                        "markdown": cls._render_markdown(
+                            query, fts_matches, coverage_files, False, max_results,
+                            hit_files=fts_hit_files, scope=scope, root_dir=root_dir,
+                            overflow=overflow, per_file_cap=per_file_cap,
+                            total_files=coverage_files,
+                            stopped_reason="index_only",
+                            coverage_complete=False,
+                            coverage_source="fts_trigram",
+                        ),
+                    }
             except Exception:
                 pass  # Seamless fallback to disk scan
 
@@ -625,6 +723,8 @@ class ScopedSearch:
         # corpus; prose that found no declaration continues to the disk walk.
 
         matches: List[Dict[str, Any]] = []
+        path_matches: List[Dict[str, Any]] = []
+        seen_path_rels = set()
         total_scanned_files = 0
         hit_files = set()
         per_file_cap = cls._resolve_per_file(per_file, max_results)
@@ -673,6 +773,14 @@ class ScopedSearch:
                     continue
                 if ignored_paths and cls._is_gitignored(rel_path, ignored_paths):
                     continue
+                if rel_path not in seen_path_rels and pattern.search(rel_path):
+                    seen_path_rels.add(rel_path)
+                    path_matches.append({
+                        "file": rel_path,
+                        "line": 1,
+                        "text": "file path match",
+                        "path_match": True,
+                    })
 
                 # Skip non-regular files (FIFOs/pipes/devices), >1MB files, and binary files (NUL byte probe)
                 try:
@@ -752,6 +860,29 @@ class ScopedSearch:
         partial = stopped_reason in ("file_budget", "time_budget")
         coverage_complete = (not partial) and coverage_complete
         truncated = stopped_reason == "max_results"
+
+        # A query shaped like a file name leads with the files whose path it
+        # names; a bare path match also rescues a query with zero content hits.
+        include_paths = bool(path_matches) and (path_like or not matches)
+        if include_paths:
+            if path_like:
+                combined = list(path_matches[:max_results])
+                merged_counts = {m["file"]: 1 for m in combined}
+                for m in matches:
+                    if len(combined) >= max_results:
+                        overflow[m["file"]] = overflow.get(m["file"], 0) + 1
+                        continue
+                    if merged_counts.get(m["file"], 0) >= per_file_cap:
+                        overflow[m["file"]] = overflow.get(m["file"], 0) + 1
+                        continue
+                    merged_counts[m["file"]] = merged_counts.get(m["file"], 0) + 1
+                    combined.append(m)
+                matches = combined
+            else:
+                matches = list(path_matches[:max_results])
+            hit_files.update(m["file"] for m in matches)
+            if len(matches) >= max_results:
+                truncated = True
 
         markdown = cls._render_markdown(
             query,
@@ -1137,6 +1268,12 @@ class ScopedSearch:
                 if multi_file:
                     lines.append(f"**{fpath}**")
                 for m in file_matches:
+                    if m.get("path_match"):
+                        if multi_file:
+                            lines.append("  - file path match")
+                        else:
+                            lines.append(f"- `{fpath}` (file path match)")
+                        continue
                     txt = m.get("text") if "text" in m else m.get("content", "")
                     if multi_file:
                         lines.append(f"  - L{m['line']}: `{txt}`")
@@ -1145,6 +1282,8 @@ class ScopedSearch:
                 hidden = overflow.get(fpath, 0)
                 if hidden:
                     lines.append(f"  … +{hidden} more in this file")
+            if any(m.get("path_match") for m in matches):
+                lines.append("_Path match: open the file with `smart_read_file(path=...)` or pass it as `path` with a content query._")
 
         if len(matches) >= max_results:
             lines.append(f"_Results capped at {max_results} matches._")

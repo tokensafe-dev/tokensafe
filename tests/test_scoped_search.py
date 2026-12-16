@@ -269,5 +269,117 @@ class TestScopedSearch(unittest.TestCase):
         self.assertFalse(ScopedSearch.is_match_file("a.py", "a.py", "unknown/scope"))
 
 
+    def test_filename_query_returns_path_hits_not_line_noise(self):
+        import shutil
+        import tempfile
+        from tokensafe.fts_index import CodeFTSIndex
+        root = tempfile.mkdtemp(prefix="tokensafe_ss_path_")
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        os.makedirs(os.path.join(root, "php", "laravel"), exist_ok=True)
+        os.makedirs(os.path.join(root, "scripts"), exist_ok=True)
+        with open(os.path.join(root, "php", "laravel", "OumvSandbox.php"), "w", encoding="utf-8") as f:
+            f.write("/**\n * In-process dry-run sandbox.\n *\n */\nclass OumvSandbox\n{\n    public function handle()\n    {\n        return 1;\n    }\n}\n")
+        with open(os.path.join(root, "scripts", "selftest.sh"), "w", encoding="utf-8") as f:
+            f.write("require laravel/OumvSandbox.php\n")
+        CodeFTSIndex(root).index_files()
+
+        res = ScopedSearch.search("OumvSandbox.php", project_path=root, scope="all")
+        self.assertTrue(res["success"])
+        self.assertEqual(res["source"], "fts_trigram")
+        self.assertEqual(res["matches"][0]["file"], "php/laravel/OumvSandbox.php")
+        self.assertTrue(res["matches"][0].get("path_match"))
+        # The content mention in selftest.sh follows the path hit.
+        files = [m["file"] for m in res["matches"]]
+        self.assertIn("scripts/selftest.sh", files)
+        self.assertLess(files.index("php/laravel/OumvSandbox.php"), files.index("scripts/selftest.sh"))
+        # No junk docblock/brace lines from the file's own line rows.
+        self.assertFalse(any(m.get("text") in ("*", "{", "}") for m in res["matches"]))
+        md = res["markdown"]
+        self.assertIn("php/laravel/OumvSandbox.php", md)
+        self.assertIn("file path match", md)
+        self.assertIn("smart_read_file", md)
+
+        # Case-insensitive filename lookup hits the same path.
+        res_ci = ScopedSearch.search("OUMVSANDBOX.PHP", project_path=root, scope="all")
+        self.assertTrue(res_ci["matches"][0].get("path_match"))
+        # Config scope excludes a .php path hit.
+        res_cfg = ScopedSearch.search("OumvSandbox.php", project_path=root, scope="config")
+        self.assertNotIn("php/laravel/OumvSandbox.php", [m["file"] for m in res_cfg["matches"]])
+
+    def test_filename_query_without_index_uses_disk_path_hits(self):
+        import shutil
+        import tempfile
+        root = tempfile.mkdtemp(prefix="tokensafe_ss_path_disk_")
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        os.makedirs(os.path.join(root, "pkg"), exist_ok=True)
+        with open(os.path.join(root, "pkg", "runner.py"), "w", encoding="utf-8") as f:
+            f.write("print('*')\n{ }\n")
+        res = ScopedSearch.search("runner.py", project_path=root, scope="all")
+        self.assertEqual(res["source"], "disk_scan")
+        self.assertTrue(res["matches"])
+        self.assertEqual(res["matches"][0]["file"], "pkg/runner.py")
+        self.assertTrue(res["matches"][0].get("path_match"))
+        self.assertIn("file path match", res["markdown"])
+
+    def test_path_like_query_heuristics(self):
+        for q in ("OumvSandbox.php", "php/laravel/OumvSandbox.php", "package.json",
+                  "Dockerfile", "README.md", "vite.config.ts"):
+            self.assertTrue(ScopedSearch._looks_like_path_query(q), q)
+        for q in ("OumvSandbox", "config.get", "process charge", "e.g.", "a|b"):
+            self.assertFalse(ScopedSearch._looks_like_path_query(q), q)
+
+    def test_fts_per_file_cap_does_not_starve_other_files(self):
+        import shutil
+        import tempfile
+        from tokensafe.fts_index import CodeFTSIndex
+        root = tempfile.mkdtemp(prefix="tokensafe_ss_fts_diverse_")
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        with open(os.path.join(root, "hot.py"), "w", encoding="utf-8") as f:
+            f.write("".join(f"needle_{i} = 'needle'\n" for i in range(30)))
+        with open(os.path.join(root, "cold.py"), "w", encoding="utf-8") as f:
+            f.write("value = 'needle'\n")
+        CodeFTSIndex(root).index_files()
+        res = ScopedSearch.search("needle", project_path=root, scope="code", max_results=10, per_file=2)
+        self.assertEqual(res["source"], "fts_trigram")
+        hot = [m for m in res["matches"] if m["file"] == "hot.py"]
+        cold = [m for m in res["matches"] if m["file"] == "cold.py"]
+        self.assertEqual(len(hot), 2)
+        self.assertEqual(len(cold), 1)
+
+    def test_non_filename_query_falls_back_to_path_hits_when_content_empty(self):
+        import shutil
+        import tempfile
+        from tokensafe.fts_index import CodeFTSIndex
+        root = tempfile.mkdtemp(prefix="tokensafe_ss_path_fallback_")
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        with open(os.path.join(root, "banana.py"), "w", encoding="utf-8") as f:
+            f.write("x = 1\n")
+        with open(os.path.join(root, "gateway.py"), "w", encoding="utf-8") as f:
+            f.write("gateway handler = 1\n")
+        CodeFTSIndex(root).index_files()
+        # "banana" is not path-shaped; with zero content hits the path match rescues it.
+        res = ScopedSearch.search("banana", project_path=root, scope="all")
+        self.assertEqual(res["matches"][0]["file"], "banana.py")
+        self.assertTrue(res["matches"][0].get("path_match"))
+        # "gateway" has content hits and is not path-shaped -> no path hit injected.
+        res2 = ScopedSearch.search("gateway", project_path=root, scope="all")
+        self.assertEqual(res2["source"], "fts_trigram")
+        self.assertFalse(any(m.get("path_match") for m in res2["matches"]))
+
+    def test_fts_content_only_identifier_unchanged(self):
+        import shutil
+        import tempfile
+        from tokensafe.fts_index import CodeFTSIndex
+        root = tempfile.mkdtemp(prefix="tokensafe_ss_fts_id_")
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        with open(os.path.join(root, "mod.py"), "w", encoding="utf-8") as f:
+            f.write("def uniqueSymbol():\n    return 'mod.py'\n")
+        CodeFTSIndex(root).index_files()
+        res = ScopedSearch.search("uniqueSymbol", project_path=root, scope="code")
+        self.assertEqual(res["source"], "fts_trigram")
+        self.assertEqual(res["matches"][0]["file"], "mod.py")
+        self.assertFalse(res["matches"][0].get("path_match"))
+
+
 if __name__ == "__main__":
     unittest.main()

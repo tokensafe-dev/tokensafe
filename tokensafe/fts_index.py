@@ -224,17 +224,23 @@ class CodeFTSIndex:
         path_filter: Optional[str] = None
     ) -> List[Dict[str, Any]]:
         """
-        Performs BM25-ranked full-text search.
+        Performs BM25-ranked full-text search over line CONTENT only.
         Returns matching lines with relevance ranking.
+
+        MATCH is scoped to the `content` column on purpose: rel_path is indexed
+        too, so an unscoped `code_lines MATCH '"OumvSandbox.php"'` matched every
+        line of that file through its path and ranked the shortest junk lines
+        (`*`, `{`, `}`) first. Path lookups belong to `search_paths`.
         """
         clean_q = query.strip()
         if not clean_q:
             return []
 
-        # Format FTS5 query
+        # Format FTS5 query, scoped to the content column so a filename query
+        # never matches every line of that file through its rel_path.
         # If query has spaces, search as a phrase or AND expression
         escaped_q = clean_q.replace('"', '""')
-        fts_query = f'"{escaped_q}"'
+        fts_query = f'content : "{escaped_q}"'
 
         def _escape_like(val: str) -> str:
             return val.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
@@ -275,7 +281,8 @@ class CodeFTSIndex:
                 # only runs when the exact-phrase pass returned nothing.
                 if not results and " " in clean_q.strip():
                     and_query = " AND ".join(
-                        f'"{term.replace(chr(34), chr(34) * 2)}"' for term in clean_q.split()
+                        f'content : "{term.replace(chr(34), chr(34) * 2)}"'
+                        for term in clean_q.split()
                     )
                     params2 = ([f"%{_escape_like(path_filter)}%"] if path_filter else []) + [limit]
                     cur = con.execute(sql, (and_query, *params2))
@@ -318,6 +325,81 @@ class CodeFTSIndex:
             return []
 
         return results
+
+    def search_paths(
+        self,
+        query: str,
+        limit: int = 25,
+        path_filter: Optional[str] = None
+    ) -> List[str]:
+        """Files whose rel_path contains ``query`` (case-insensitive).
+
+        One row per file (not per line — rel_path repeats on every line row),
+        ranked exact-path first, then path-suffix matches, then substring
+        matches, with shorter paths ahead of nested ones. Uses file_meta with
+        LIKE rather than a trigram MATCH so dots, underscores, slashes and
+        case stay literal.
+        """
+        clean_q = query.strip().replace("\\", "/").lower()
+        if not clean_q:
+            return []
+
+        def _escape_like(val: str) -> str:
+            return val.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+        q_like = _escape_like(clean_q)
+        exact = clean_q
+        suffix = f"%/{q_like}"
+        contains = f"%{q_like}%"
+        sql = """
+            SELECT rel_path FROM file_meta
+            WHERE LOWER(REPLACE(rel_path, '\\', '/')) LIKE ? ESCAPE '\\'
+            ORDER BY
+              CASE
+                WHEN LOWER(REPLACE(rel_path, '\\', '/')) = ? THEN 0
+                WHEN LOWER(REPLACE(rel_path, '\\', '/')) LIKE ? ESCAPE '\\' THEN 1
+                ELSE 2
+              END,
+              LENGTH(rel_path), rel_path
+            LIMIT ?;
+        """
+        params: List[Any] = [contains, exact, suffix]
+        if path_filter:
+            sql = sql.replace(
+                "LIMIT ?;",
+                "AND rel_path LIKE ? ESCAPE '\\'\n            LIMIT ?;",
+            )
+            params.append(f"%{_escape_like(path_filter)}%")
+        params.append(limit)
+        try:
+            con = self._get_connection()
+            try:
+                cur = con.execute(sql, tuple(params))
+                return [row[0] for row in cur.fetchall()]
+            except sqlite3.OperationalError:
+                # Older indexes without file_meta rows / schema: derive from
+                # code_lines rel_path, one row per file.
+                fallback_sql = (
+                    "SELECT DISTINCT rel_path FROM code_lines "
+                    "WHERE LOWER(rel_path) LIKE ? ESCAPE '\\' "
+                    "ORDER BY LENGTH(rel_path), rel_path LIMIT ?;"
+                )
+                params_fb: List[Any] = [contains]
+                if path_filter:
+                    fallback_sql = (
+                        "SELECT DISTINCT rel_path FROM code_lines "
+                        "WHERE LOWER(rel_path) LIKE ? ESCAPE '\\' "
+                        "AND rel_path LIKE ? ESCAPE '\\' "
+                        "ORDER BY LENGTH(rel_path), rel_path LIMIT ?;"
+                    )
+                    params_fb.append(f"%{_escape_like(path_filter)}%")
+                params_fb.append(limit)
+                cur = con.execute(fallback_sql, tuple(params_fb))
+                return [row[0] for row in cur.fetchall()]
+            finally:
+                con.close()
+        except Exception:
+            return []
 
     def clear(self):
         """Clears the text corpus; graph rows in the same file stay intact."""

@@ -94,6 +94,56 @@ class TestFTSIndex(unittest.TestCase):
         self.assertEqual(len(del_res), 1)
         self.assertEqual(del_res[0]["file"], "src/user.py")
 
+    def test_search_content_only_never_matches_rel_path(self):
+        """A filename query must not match every line through indexed rel_path."""
+        os.makedirs(os.path.join(self.tmp_dir, "php"), exist_ok=True)
+        with open(os.path.join(self.tmp_dir, "php", "OumvSandbox.php"), "w") as f:
+            f.write("/**\n * Sandbox docs.\n *\n */\nclass OumvSandbox\n{\n}\n")
+        index = CodeFTSIndex(self.tmp_dir)
+        index.index_files()
+        # The filename occurs only in rel_path -> zero content matches.
+        self.assertEqual(index.search("OumvSandbox.php"), [])
+        self.assertEqual(index.search_paths("OumvSandbox.php"), ["php/OumvSandbox.php"])
+        # Content search still returns the real declaration, not `*` / `{`.
+        hits = index.search("OumvSandbox")
+        self.assertTrue(hits)
+        self.assertTrue(any("class OumvSandbox" in h["content"] for h in hits))
+        self.assertFalse(any(h["content"].strip() in ("*", "{", "}") for h in hits))
+
+    def test_search_paths_case_insensitive_and_like_escaped(self):
+        with open(os.path.join(self.tmp_dir, "src", "a_b.py"), "w") as f:
+            f.write("x = 1\n")
+        with open(os.path.join(self.tmp_dir, "src", "axb.py"), "w") as f:
+            f.write("y = 2\n")
+        index = CodeFTSIndex(self.tmp_dir)
+        index.index_files()
+        # `_` is a literal, not a LIKE wildcard.
+        self.assertEqual(index.search_paths("A_B.PY"), ["src/a_b.py"])
+        # Case-insensitive path lookup.
+        self.assertEqual(index.search_paths("gateway.PY"), ["src/gateway.py"])
+
+    def test_search_paths_ranks_exact_basename_before_substring(self):
+        os.makedirs(os.path.join(self.tmp_dir, "nested", "deep"), exist_ok=True)
+        with open(os.path.join(self.tmp_dir, "nested", "deep", "xgateway.py"), "w") as f:
+            f.write("a = 1\n")
+        with open(os.path.join(self.tmp_dir, "nested", "gateway.py"), "w") as f:
+            f.write("b = 2\n")
+        index = CodeFTSIndex(self.tmp_dir)
+        index.index_files()
+        paths = index.search_paths("gateway.py")
+        self.assertEqual(paths[0], "src/gateway.py")
+        self.assertIn("nested/gateway.py", paths)
+        self.assertIn("nested/deep/xgateway.py", paths)
+
+    def test_search_special_characters_do_not_error(self):
+        with open(os.path.join(self.tmp_dir, "src", "special.py"), "w") as f:
+            f.write('TOKEN = "a:b-c"\n')
+        index = CodeFTSIndex(self.tmp_dir)
+        index.index_files()
+        self.assertTrue(index.search("a:b-c"))
+        self.assertTrue(index.search('TOKEN = "a:b-c"'))
+        self.assertEqual(index.search("no-such:thing"), [])
+
     def test_scoped_search_fts_integration(self):
         # Index project first
         index = CodeFTSIndex(self.tmp_dir)
