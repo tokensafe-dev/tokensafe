@@ -560,18 +560,23 @@ class TestSyncTimeoutBudget(unittest.TestCase):
         import ast
         import pathlib
 
-        cli_path = os.path.join(os.path.dirname(os.path.abspath(ts_mod.__file__)), "cli.py")
-        tree = ast.parse(pathlib.Path(cli_path).read_text(encoding="utf-8"))
+        base_dir = os.path.dirname(os.path.abspath(ts_mod.__file__))
+        cli_files = [pathlib.Path(os.path.join(base_dir, "cli.py"))]
+        cmd_dir = pathlib.Path(os.path.join(base_dir, "commands"))
+        if cmd_dir.is_dir():
+            cli_files.extend(sorted(cmd_dir.glob("*.py")))
         budgets = []
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
-                continue
-            if node.func.attr != "sync":
-                continue
-            kwargs = {word.arg: word.value for word in node.keywords}
-            if "license_key" not in kwargs or "timeout" not in kwargs:
-                continue
-            budgets.append(kwargs["timeout"].value)
+        for cli_file in cli_files:
+            tree = ast.parse(cli_file.read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+                    continue
+                if node.func.attr != "sync":
+                    continue
+                kwargs = {word.arg: word.value for word in node.keywords}
+                if "license_key" not in kwargs or "timeout" not in kwargs:
+                    continue
+                budgets.append(kwargs["timeout"].value)
         self.assertTrue(budgets, "expected the login/activate sync call sites")
         for budget in budgets:
             self.assertGreaterEqual(budget, 10.0, "activation sync must fit a full batch")

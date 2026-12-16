@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 from typing import Any, Dict, List, Optional
 
 from tokensafe.graph_engine import GraphEngine
@@ -489,6 +490,103 @@ def _runtime_live(workspace: str) -> bool:
         return False
 
 
+def _enrich_live_brief(workspace: str, brief: Dict[str, Any], timeout: float = 0.6) -> None:
+    """Attach compact live runtime facts to `brief` under a strict time budget."""
+    started = time.monotonic()
+    rel = str(brief.get("target") or "")
+    ext = os.path.splitext(rel)[1].lower()
+    is_fe = ext in (".tsx", ".jsx", ".vue", ".svelte")
+    is_js_ts = ext in (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs")
+    runtime_hint = "frontend" if is_fe else ("auto" if is_js_ts else "backend")
+    try:
+        from tokensafe.oumv_gateway import OUMVGateway
+        fe, be = OUMVGateway.get_endpoints(workspace_dir=workspace)
+        if runtime_hint == "auto":
+            runtime_hint = "frontend" if fe and not be else ("backend" if be and not fe else "frontend")
+        target_url = (fe if runtime_hint == "frontend" else be) or fe or be
+        if not target_url or not target_url.get("url"):
+            return
+        if (time.monotonic() - started) > timeout:
+            brief.setdefault("evidence", {})["liveSkippedReason"] = "timeout"
+            return
+
+        endpoint_url = target_url["url"]
+        token = target_url.get("authToken") or target_url.get("sessionToken")
+        params: Dict[str, Any] = {"level": "surface"}
+        if brief.get("symbol"):
+            params["target"] = str(brief["symbol"])
+        surface = OUMVGateway._rpc_call(
+            endpoint_url, "oumv/observe", params, timeout=max(0.15, timeout - (time.monotonic() - started)), token=token
+        )
+        if not isinstance(surface, dict):
+            return
+        data = surface.get("data") if isinstance(surface.get("data"), dict) else surface
+        live_info: Dict[str, Any] = {}
+        export_names = {str(e.get("name") or "") for e in (brief.get("exports") or []) if isinstance(e, dict)}
+        if brief.get("symbol"):
+            export_names.add(str(brief["symbol"]))
+
+        if runtime_hint == "frontend":
+            comps = data.get("components") or data.get("nodes") or []
+            matched = []
+            if isinstance(comps, list):
+                for comp in comps:
+                    if not isinstance(comp, dict):
+                        continue
+                    cname = str(comp.get("name") or comp.get("component") or "")
+                    cfile = str(comp.get("file") or comp.get("source") or "")
+                    if (cname and cname in export_names) or (cfile and rel and rel.endswith(cfile.lstrip("./"))):
+                        matched.append(comp)
+            if matched:
+                first = matched[0]
+                props_val = first.get("props") if "props" in first else first.get("signals")
+                live_info["mounted"] = bool(first.get("mounted", True))
+                if props_val is not None:
+                    live_info["activeProps"] = json.dumps(props_val, ensure_ascii=False)[:512]
+            route_val = data.get("route") or data.get("url") or surface.get("route")
+            if route_val:
+                live_info["renderedRoute"] = str(route_val)[:200]
+        else:
+            endpoints = data.get("endpoints") or []
+            matched_routes = []
+            if isinstance(endpoints, list):
+                for ep in endpoints:
+                    if not isinstance(ep, dict):
+                        continue
+                    efile = str(ep.get("file") or ep.get("handlerFile") or "")
+                    ehandler = str(ep.get("handler") or ep.get("symbol") or "")
+                    if (efile and rel and rel.endswith(efile.lstrip("./"))) or (ehandler and any(n in ehandler for n in export_names if n)):
+                        matched_routes.append(
+                            {
+                                "method": ep.get("method"),
+                                "path": ep.get("path"),
+                                "middleware": (ep.get("middleware") or [])[:6],
+                            }
+                        )
+            if matched_routes:
+                live_info["matchedRoutes"] = matched_routes[:5]
+                mws = matched_routes[0].get("middleware") or []
+                if mws:
+                    live_info["middleware"] = mws[:8]
+            traces = data.get("traces") or data.get("recentTraces") or []
+            if isinstance(traces, list) and traces and isinstance(traces[0], dict):
+                t0 = traces[0]
+                live_info["lastTrace"] = {
+                    k: t0.get(k)
+                    for k in ("status", "latencyMs", "sqlCount", "error")
+                    if k in t0
+                }
+
+        if live_info:
+            brief["live"] = live_info
+            ev = brief.setdefault("evidence", {})
+            ev["provenance"] = "hybrid"
+            sections = ev.setdefault("sections", {})
+            sections["live"] = "runtime-confirmed"
+    except Exception as exc:
+        brief.setdefault("evidence", {})["liveSkippedReason"] = type(exc).__name__
+
+
 def build_brief(workspace: str, target: str, symbol: Optional[str] = None,
                 verbose: bool = False) -> Dict[str, Any]:
     """Builds the single-call brief for one file or symbol."""
@@ -528,6 +626,12 @@ def build_brief(workspace: str, target: str, symbol: Optional[str] = None,
     # The brief is static either way; this says whether a live dev server was
     # reachable, so the caller knows a runtime-confirmed answer exists.
     brief["runtime"] = "LIVE" if _runtime_live(workspace) else "STATIC"
+    if (
+        brief["runtime"] == "LIVE"
+        and brief.get("targetResolved")
+        and os.environ.get("TOKENSAFE_OUMV_BRIEF_LIVE", "1").strip().lower() not in ("0", "false", "no")
+    ):
+        _enrich_live_brief(workspace, brief, timeout=0.6)
     return brief if verbose else _compact_brief(brief)
 
 

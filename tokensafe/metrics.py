@@ -353,6 +353,30 @@ class MetricsTracker:
         except Exception:
             pass
 
+    @classmethod
+    def run_maintenance(cls, db_path: Optional[str] = None) -> Dict[str, Any]:
+        """Run periodic retention + passive WAL checkpoint off the hot write path."""
+        if db_path is None:
+            data_dir = resolve_data_dir()
+            os.makedirs(data_dir, exist_ok=True)
+            db_path = os.environ.get("TOKENSAFE_DB_PATH", os.path.join(data_dir, "metrics.db"))
+        resolved = os.path.abspath(db_path)
+        ran_prune = False
+        wal_checkpointed = False
+        try:
+            cls._maybe_autoprune(resolved)
+            ran_prune = True
+        except Exception:
+            pass
+        try:
+            tracker = cls(resolved)
+            conn = tracker._acquire_connection()
+            conn.execute("PRAGMA wal_checkpoint(PASSIVE);")
+            wal_checkpointed = True
+        except Exception:
+            pass
+        return {"db_path": resolved, "pruned": ran_prune, "wal_checkpointed": wal_checkpointed}
+
     @staticmethod
     def _ensure_spend_tables(cursor) -> None:
         """Creates the per-model-call ledger (user_version 10).
@@ -1025,13 +1049,8 @@ class MetricsTracker:
             except Exception:
                 pass
 
-        # Wall-clock auto-retention (marker-file gated, cross-process safe).
-        # Run asynchronously off the hot path unless explicitly forced synchronous,
-        # so short-lived hooks and MCP calls never block on bulk DELETE contention.
-        # The marker check is a cheap stat when retention is not due; the prune
-        # itself runs at most once per interval, so it stays synchronous (a
-        # detached thread raced temp-dir cleanup and test teardown).
-        self._maybe_autoprune(self.db_path)
+        # Retention / autoprune moved off the hot write path into Stop hooks
+        # (MetricsTracker.run_maintenance) so record_event never blocks on bulk DELETEs.
 
         return {
             "saved_tokens": saved_tokens,

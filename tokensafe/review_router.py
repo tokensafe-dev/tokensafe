@@ -144,6 +144,7 @@ class RiskAssessment:
     sliced_diff: str
     sliced_diff_tokens: int
     file_operations: List[Dict[str, Any]] = field(default_factory=list)
+    score_breakdown: Dict[str, int] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -165,6 +166,7 @@ class RiskAssessment:
             "orig_diff_tokens": self.orig_diff_tokens,
             "sliced_diff_tokens": self.sliced_diff_tokens,
             "file_operations": self.file_operations,
+            "score_breakdown": self.score_breakdown,
         }
 
 
@@ -450,14 +452,93 @@ def parse_unified_diff(raw_diff: str) -> List[ChangedFile]:
     return files
 
 
+_CAMEL_SPLIT_1 = re.compile(r"([a-z0-9])([A-Z])")
+_CAMEL_SPLIT_2 = re.compile(r"([A-Z]+)([A-Z][a-z])")
+_TOKEN_SEP_RE = re.compile(r"[_\-.]+")
+
+
+def _segment_tokens(segment: str) -> List[str]:
+    """Split a path segment on _, -, ., digits/camelCase and include adjacent camel pairs."""
+    decamel = _CAMEL_SPLIT_2.sub(r"\1_\2", _CAMEL_SPLIT_1.sub(r"\1_\2", segment))
+    raw_parts = [p.lower() for p in _TOKEN_SEP_RE.split(decamel) if p]
+    tokens = list(raw_parts)
+    for i in range(len(raw_parts) - 1):
+        tokens.append(raw_parts[i] + raw_parts[i + 1])
+    return tokens
+
+
+def _match_glob_pattern(rel_low: str, pat_low: str) -> bool:
+    import fnmatch
+
+    if "**" not in pat_low:
+        base = rel_low.rsplit("/", 1)[-1]
+        if "/" in pat_low:
+            return fnmatch.fnmatchcase(rel_low, pat_low.lstrip("/"))
+        return fnmatch.fnmatchcase(base, pat_low) or fnmatch.fnmatchcase(rel_low, pat_low)
+    # Translate recursive ** glob to regex
+    regex_parts: List[str] = ["^"]
+    i = 0
+    n = len(pat_low)
+    while i < n:
+        ch = pat_low[i]
+        if ch == "*" and i + 1 < n and pat_low[i + 1] == "*":
+            if i + 2 < n and pat_low[i + 2] == "/":
+                regex_parts.append("(?:.*/)?")
+                i += 3
+            else:
+                regex_parts.append(".*")
+                i += 2
+        elif ch == "*":
+            regex_parts.append("[^/]*")
+            i += 1
+        elif ch == "?":
+            regex_parts.append("[^/]")
+            i += 1
+        else:
+            regex_parts.append(re.escape(ch))
+            i += 1
+    regex_parts.append("$")
+    return bool(re.match("".join(regex_parts), rel_low))
+
+
 def _is_critical_path(rel_path: str, patterns: Sequence[str]) -> List[str]:
-    low = rel_path.lower().replace("\\", "/")
+    norm_orig = str(rel_path or "").replace("\\", "/").strip("/")
+    while norm_orig.startswith("./"):
+        norm_orig = norm_orig[2:]
+    low = norm_orig.lower()
+    segments_orig = [s for s in norm_orig.split("/") if s]
+    segments_low = [s.lower() for s in segments_orig]
+    base_low = segments_low[-1] if segments_low else ""
+    stem_low = base_low.rsplit(".", 1)[0] if "." in base_low else base_low
+
+    seg_tokens: List[List[str]] = [_segment_tokens(seg) for seg in segments_orig]
+
     hits: List[str] = []
-    for pat in patterns:
-        p = str(pat or "").strip().lower()
+    for raw_pat in patterns:
+        p = str(raw_pat or "").strip().lower().replace("\\", "/")
         if not p:
             continue
-        if p in low:
+        matched = False
+        if any(ch in p for ch in ("*", "?", "[")):
+            matched = _match_glob_pattern(low, p)
+        elif "/" in p:
+            clean_p = p.strip("/")
+            matched = bool(clean_p and (f"/{clean_p}/" in f"/{low}/"))
+        else:
+            if p in segments_low or p == base_low or p == stem_low:
+                matched = True
+            else:
+                for idx, seg in enumerate(segments_low):
+                    if seg == p + "s" or seg == p + "es":
+                        matched = True
+                        break
+                    for tok in seg_tokens[idx]:
+                        if tok == p or tok == p + "s" or tok == p + "es":
+                            matched = True
+                            break
+                    if matched:
+                        break
+        if matched and p not in hits:
             hits.append(p)
     return hits
 
@@ -700,7 +781,10 @@ def assess_risk(
     from tokensafe.graph_engine import GraphEngine
 
     graph = GraphEngine.get_instance(ws)
-    graph.scan()
+    if graph.file_stats:
+        graph.update_files([cf.path for cf in changed_files])
+    else:
+        graph.scan()
 
     critical_patterns = cfg.get("critical_paths") or []
     god_top_n = int(cfg.get("god_node_top_n") or 10)
@@ -867,31 +951,44 @@ def assess_risk(
 
     # Compute deterministic risk score (0..100) + hard escalators
     score = 0
+    score_breakdown: Dict[str, int] = {}
     reasons: List[str] = []
     escalated_by: List[str] = []
 
     if god_nodes_hit:
-        score += min(35, 15 + 10 * len(god_nodes_hit))
+        pts = min(35, 15 + 10 * len(god_nodes_hit))
+        score += pts
+        score_breakdown["god_nodes"] = pts
         reasons.append(f"Touched {len(god_nodes_hit)} architectural God Node(s).")
     if blast_radius_set:
-        score += min(20, len(blast_radius_set) * 2)
+        pts = min(20, len(blast_radius_set) * 2)
+        score += pts
+        score_breakdown["blast_radius"] = pts
         reasons.append(f"Blast radius spans {len(blast_radius_set)} dependent file(s).")
     if contract_changes:
-        score += min(25, 12 + 5 * len(contract_changes))
+        pts = min(25, 12 + 5 * len(contract_changes))
+        score += pts
+        score_breakdown["contract_changes"] = pts
         reasons.append(f"Modified {len(contract_changes)} public signature/contract(s).")
     if routes_affected:
-        score += min(25, 15 + 5 * len(routes_affected))
+        pts = min(25, 15 + 5 * len(routes_affected))
+        score += pts
+        score_breakdown["routes_affected"] = pts
         reasons.append(f"Impacts {len(routes_affected)} API route registration(s).")
     if any(cf.is_schema for cf in changed_files):
         score += 35
+        score_breakdown["schema_or_migration"] = 35
         escalated_by.append("schema_or_migration_change")
         reasons.append("Modifies schema or migration definition.")
     if critical_paths_hit:
         score += 40
+        score_breakdown["critical_paths"] = 40
         escalated_by.append("critical_path_touched")
         reasons.append(f"Touches critical path(s): {', '.join(critical_paths_hit[:4])}.")
     if file_operations:
-        score += min(30, 15 + 5 * len(file_operations))
+        pts = min(30, 15 + 5 * len(file_operations))
+        score += pts
+        score_breakdown["file_operations"] = pts
         reasons.append(
             "Deletes or renames "
             + ", ".join(f"{op['status']} `{op['old_path']}`" for op in file_operations[:3])
@@ -907,6 +1004,7 @@ def assess_risk(
     if prod_code_files and score == 0:
         total_changed_lines = sum(len(h.added_lines) + len(h.removed_lines) for cf in prod_code_files for h in cf.hunks)
         score = min(15, max(4, total_changed_lines // 8))
+        score_breakdown["isolated_leaf"] = score
         reasons.append("Isolated leaf code change with low dependency fan-in.")
     elif not prod_code_files:
         reasons.append("Only tests, docs, or ignored assets modified.")
@@ -991,4 +1089,5 @@ def assess_risk(
         sliced_diff=sliced_diff,
         sliced_diff_tokens=sliced_tokens,
         file_operations=file_operations,
+        score_breakdown=score_breakdown,
     )

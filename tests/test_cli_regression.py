@@ -22,7 +22,7 @@ class TestCliInstallerCallSurface(unittest.TestCase):
             self.assertNotIn(name, cli_src, f"cli.py references retired installer method {name!r}")
 
     def test_install_all_still_asserts_proxy_default(self):
-        installer_path = os.path.join(PROJECT_ROOT, "tokensafe", "installer.py")
+        installer_path = os.path.join(PROJECT_ROOT, "tokensafe", "install", "repair.py")
         with open(installer_path, encoding="utf-8") as f:
             installer_src = f.read()
         self.assertIn('_ensure_proxy_default("install")', installer_src)

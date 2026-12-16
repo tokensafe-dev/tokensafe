@@ -781,3 +781,97 @@ def summarize_roi(workspace: str, limit: int = 50) -> Dict[str, Any]:
         "gate_pass_rate_pct": round((gate_passed_count / total) * 100, 1) if total else 0.0,
         "latest": recent[-1] if recent else None,
     }
+
+
+def validate_policy_config(raw: Any, workspace: str = ".") -> Dict[str, Any]:
+    """Validate a raw review policy dict/object and compute its canonical hash."""
+    from tokensafe.review_contracts import STAGES, canonical_policy_hash
+    from tokensafe.review_rules import DEFAULT_PACKS
+
+    errors: List[str] = []
+    warnings: List[str] = []
+    if not isinstance(raw, dict):
+        return {"valid": False, "errors": ["policy root must be a JSON object"], "warnings": [], "policy_hash": ""}
+
+    known_top = set(DEFAULT_CONFIG.keys()) | {"policy_hash", "policy_source"}
+    for key in sorted(raw.keys()):
+        if key not in known_top:
+            warnings.append(f"unknown top-level key '{key}' will be ignored or normalized")
+
+    mode_val = raw.get("mode")
+    if mode_val is not None and str(mode_val).strip().lower() not in VALID_MODES:
+        errors.append(f"invalid mode '{mode_val}'; expected one of {sorted(VALID_MODES)}")
+
+    t0 = raw.get("tier0_max_score")
+    t1 = raw.get("tier1_max_score")
+    if t0 is not None and (not isinstance(t0, int) or isinstance(t0, bool) or not (0 <= t0 <= 100)):
+        errors.append("tier0_max_score must be an integer 0..100")
+    if t1 is not None and (not isinstance(t1, int) or isinstance(t1, bool) or not (0 <= t1 <= 100)):
+        errors.append("tier1_max_score must be an integer 0..100")
+    if isinstance(t0, int) and isinstance(t1, int) and t0 > t1:
+        errors.append(f"tier0_max_score ({t0}) cannot exceed tier1_max_score ({t1})")
+
+    rollout = raw.get("rollout")
+    if rollout is not None:
+        if not isinstance(rollout, dict):
+            errors.append("rollout must be an object")
+        else:
+            stage = rollout.get("stage")
+            if stage is not None and str(stage).strip().lower() not in STAGES:
+                errors.append(f"invalid rollout.stage '{stage}'; expected {STAGES}")
+
+    rules_cfg = raw.get("rules")
+    if rules_cfg is not None:
+        if not isinstance(rules_cfg, dict):
+            errors.append("rules must be an object")
+        else:
+            packs = rules_cfg.get("packs")
+            if packs is not None:
+                if not isinstance(packs, list):
+                    errors.append("rules.packs must be an array of strings")
+                else:
+                    known_packs = set(DEFAULT_PACKS)
+                    for pack in packs:
+                        p = str(pack or "").strip()
+                        if p and p not in known_packs:
+                            warnings.append(f"custom/unknown rule pack '{p}'")
+
+    crit = raw.get("critical_paths")
+    if crit is not None:
+        if not isinstance(crit, list):
+            errors.append("critical_paths must be an array of strings")
+        else:
+            for item in crit:
+                pat = str(item or "").strip()
+                if not pat:
+                    warnings.append("empty pattern in critical_paths")
+                elif len(pat) <= 3 and "*" not in pat and "/" not in pat:
+                    warnings.append(f"short critical_paths token '{pat}' only matches whole path segments/tokens; use '*{pat}*' for substring matching")
+
+    audit_cfg = raw.get("audit")
+    if isinstance(audit_cfg, dict) and isinstance(audit_cfg.get("sink"), dict):
+        sink = audit_cfg["sink"]
+        tenv = str(sink.get("token_env") or "").strip()
+        if tenv and not is_safe_token_env(tenv):
+            errors.append(f"audit.sink.token_env '{tenv}' is not in the allowlist")
+        surl = str(sink.get("url") or "").strip()
+        if surl:
+            ok_url, url_err = validate_outbound_url(surl)
+            if not ok_url:
+                errors.append(f"audit.sink.url rejected: {url_err}")
+
+    plat_gl = ((raw.get("platforms") or {}).get("gitlab") or {}) if isinstance(raw.get("platforms"), dict) else {}
+    if isinstance(plat_gl, dict):
+        gl_env = str(plat_gl.get("token_env") or "").strip()
+        if gl_env and not is_safe_token_env(gl_env):
+            errors.append(f"platforms.gitlab.token_env '{gl_env}' is not in the allowlist")
+
+    normalized = load_config_from_dict(raw, source="validate")
+    return {
+        "valid": len(errors) == 0,
+        "errors": errors,
+        "warnings": warnings,
+        "policy_hash": canonical_policy_hash(normalized),
+        "normalized": normalized,
+        "workspace": os.path.abspath(workspace or "."),
+    }

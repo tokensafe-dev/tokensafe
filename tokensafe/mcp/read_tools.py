@@ -1,0 +1,1833 @@
+"""Smart file reading, bundle slicing, endpoint resolution, and image peek handlers."""
+
+import atexit
+from collections import OrderedDict
+import contextvars
+import fnmatch
+import hashlib
+import json
+import os
+import re
+import stat
+import sys
+import threading
+import time
+from typing import Any, Dict, List, Optional, Tuple
+
+from tokensafe import call_context as _call_context
+from tokensafe import oumv_policy
+from tokensafe import route_index
+from tokensafe import ssl_context as _ssl_context  # noqa: F401
+from tokensafe.agent_firewall import AgentFirewall
+from tokensafe.binary_files import describe_binary, is_binary_file
+from tokensafe.command_sanitizer import CommandSanitizer
+from tokensafe.compactor import PromptCompactor
+from tokensafe.dashboard import Dashboard
+from tokensafe.dependency_prefetcher import DependencyPrefetcher
+from tokensafe.diff_slicer import DiffSlicer
+from tokensafe.governor import ContextBudget
+from tokensafe.graph_engine import GraphEngine
+from tokensafe.guard import TokenSafeGuard
+from tokensafe.history_compactor import HistoryCompactor
+from tokensafe.license_manager import LicenseManager
+from tokensafe.loop_detector import LoopDetector
+from tokensafe.metrics import MetricsTracker
+from tokensafe.paths import (
+    get_active_workspace,
+    is_installed_package_dir,
+    is_plugin_or_system_dir,
+    safe_getcwd,
+)
+from tokensafe.schema_slicer import SchemaSlicer
+from tokensafe.scoped_search import ScopedSearch
+from tokensafe.session_context import current_root, current_session_id
+from tokensafe.skeletonizer import Skeletonizer
+from tokensafe.slicer import ToolSlicer
+from tokensafe.team_cache import TeamCache
+from tokensafe.tokenizer import count_tokens
+from tokensafe.win_paths import is_within
+from tokensafe.workspace_roots import (
+    client_roots,
+    known_roots,
+    primary_client_root,
+    rebase_edits,
+    register_roots,
+    resolve_input_path,
+    roots_from_list_result,
+    set_client_roots,
+)
+
+from tokensafe.mcp import _shared
+from tokensafe.mcp._shared import (
+    _observe_seed_read_cache,
+    SERVER_INFO,
+    _MCP_CLIENT_NAME,
+    _HOST_CONVERSATION,
+    _HOST_BINDING_REASON,
+    _TOOLS_LISTED,
+    _EPOCH_GEN,
+    _IN_PROCESS_DELIVERED,
+    _KNOWN_POINTER_CLIENTS,
+    _DELIVERED_SESSION,
+    _DELIVERED_MAX_ENTRIES,
+    _DELIVERED_SESSION_CACHE,
+    _DELIVERED_SESSION_CACHE_MAX,
+    _DELIVERED_FLUSH_DELAY,
+    _DELIVERED_LOCK,
+    _delivered_dirty,
+    _delivered_last_write,
+    _delivered_timer,
+    _delivered_snapshot_path,
+    _delivered_key,
+    _ensure_delivered_loaded,
+    _ensure_delivered_loaded_locked,
+    _save_delivered_snapshot,
+    _flush_delivered_snapshot,
+    _schedule_delivered_save,
+    _read_cache_key,
+    _resolve_read_cache_path,
+    _remember_delivered,
+    _forget_delivered_for_read,
+    _bump_delivered_epoch,
+    _set_mcp_client,
+    _host_agent_hint,
+    _mcp_session_id,
+    _delivered_session_id,
+    _LAST_GOOD_WORKSPACE,
+    _remember_workspace_root,
+    _cwd_is_workspace,
+    _workspace_root,
+    _recent_hook_workspace,
+    _FOREIGN_ROOT_NOTIFIED,
+    _OUMV_USED_SESSIONS,
+    _oumv_session_key,
+    _note_oumv_used,
+    _oumv_used_in_session,
+    _foreign_root_note,
+    _plausible_project_root,
+    _oumv_default_workspace,
+    _client_supports_pointers,
+    _REPO_MARKER_NAMES,
+    _multi_repo_children,
+    _resolve_project_root,
+    _shared_batch_root,
+    _oumv_request_id,
+    _oumv_workspace_arg,
+    MCP_TOOL_TIMEOUT,
+    MCP_GRAPH_TIMEOUT,
+    _GRAPH_TOOLS,
+    _input_error,
+    _apply_edit_miss_kind,
+    _dict_error,
+    _fallback_error,
+    _NoOpTracker,
+    _SafeTrackerProxy,
+    _get_safe_tracker,
+    _safe_int,
+    _LAST_READ_WINDOWS,
+    _LAST_READ_WINDOWS_LOCK,
+    _MAX_READ_WINDOWS,
+    _IMAGE_DELIVERED,
+    _MAX_IMAGE_DELIVERED,
+    _READ_SNAPSHOTS,
+    _MAX_READ_SNAPSHOTS,
+    _file_signature,
+    _remap_windows,
+    _sync_read_windows,
+    _remember_symbol_window,
+    _remember_read_window,
+    _remember_rendered_windows,
+    _invalidate_read_windows,
+    _slice_coverage,
+    _slice_dedup_response,
+    _read_line_slice,
+    _resolve_dep_mode,
+    _graph_for_read,
+    _default_read_text,
+    _runtime_identity,
+    _quota_banner_if_due,
+    _tier_quota_limit_msg,
+    _oumv_primary_mode,
+    _oumv_read_mode,
+    _oumv_workspace_from_args,
+    _oumv_live,
+    _oumv_supported_path,
+    _quota_paused_result,
+    _oumv_cold_graph_response,
+    _oumv_await_warm,
+    _oumv_graph_warm,
+    _oumv_warm_async,
+    _oumv_brief_text,
+    _oumv_observe_text,
+    _oumv_record_delegated,
+    _parse_if_modified_since,
+    _stamp_matches,
+    _version_token,
+    _parse_diff_since,
+    _render_diff_read,
+    _redact_result_secrets,
+    _ENVELOPE_HEADROOM_BYTES,
+    _wire_bytes,
+    _fit_prefix,
+    _fit_suffix,
+    _is_expand_call,
+    _SLICE_TOOLS,
+    _drop_slice_prelude,
+    _symbol_norm,
+    _symbol_declaration,
+    _DECL_LINE_RE,
+    _declaration_matchers,
+    _enclosed_by_owner,
+    _rendered_block_end,
+    _TOP_LEVEL_RE,
+    _find_rendered_declaration,
+    _verbatim_symbol_block,
+    _declaration_missing_note,
+    _focus_source_block,
+    _JSON_TOP_KEYS,
+    _json_clip,
+    _json_compact,
+    _fold_json_preview,
+    _fold_text_for_guard,
+    _cap_mcp_output_size,
+    _RESPONSE_BUDGET_BYTES,
+    _slice_continuation,
+    _page_range_slice,
+    _expand_page_bytes,
+    _expand_page_lines,
+    _verify_default_enabled,
+    _default_verify_timeout,
+    _tool_timeout,
+    _LAST_ACTIVITY,
+    _RELOAD_PENDING,
+    _SERVER_ACTIVE,
+    _CLIENT_HAS_ROOTS,
+    _env_float,
+    _WORKER_SLOTS,
+    _SERVER_CLOSED,
+    BASE_DIR,
+    fget,
+    fset,
+    gset,
+)
+
+
+_SENSITIVE_READ_BASENAMES = frozenset({
+    ".env", ".env.local", ".env.production", ".env.staging", ".env.development",
+    "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa",
+    "credentials.json", "service_account.json", "mcp_config.json",
+    "secrets.json", "secrets.yaml", "secrets.yml", "secrets.toml",
+    ".npmrc", ".pypirc", ".netrc", ".git-credentials",
+    ".bash_history", ".zsh_history", ".zhistory",
+})
+
+
+_SENSITIVE_HOME_REL_DIRS = (
+    ".ssh", ".aws", ".gnupg", ".kube", ".docker", ".tokensafe",
+)
+
+
+_SENSITIVE_SYSTEM_DIRS = (
+    "/etc", "/private/etc", "/root", "/var/root", "/proc", "/sys", "/dev",
+    "/System", "/Library/Keychains",
+)
+
+
+def _blocked_sensitive_read_path(path: str, *, allowed_roots: Optional[List[str]] = None) -> Optional[str]:
+    """Block sensitive system/credential paths and optional out-of-workspace reads."""
+    if fget("is_plugin_or_system_dir", is_plugin_or_system_dir)(path):
+        return f"refusing to read from system root or plugin dir '{path}'"
+    try:
+        real = fget("os", os).path.realpath(fget("os", os).path.abspath(path))
+    except OSError:
+        real = fget("os", os).path.abspath(path)
+    base = fget("os", os).path.basename(real).lower()
+    if (
+        base in fget("_SENSITIVE_READ_BASENAMES", _SENSITIVE_READ_BASENAMES)
+        or (base.startswith(".env.") and not base.endswith((".example", ".sample", ".template")))
+        or base.endswith((".pem", ".key", ".p12", ".pfx"))
+    ):
+        return f"refusing to read sensitive credential file '{fget("os", os).path.basename(real)}'"
+    if fget("os", os).name == "nt":
+        low = real.replace("/", "\\").lower()
+        for win_sys in ("c:\\windows", "c:\\programdata"):
+            if low == win_sys or low.startswith(win_sys + "\\"):
+                return f"refusing to read sensitive system path '{path}'"
+    else:
+        for sys_dir in fget("_SENSITIVE_SYSTEM_DIRS", _SENSITIVE_SYSTEM_DIRS):
+            sys_real = fget("os", os).path.realpath(sys_dir)
+            if real == sys_real or real.startswith(sys_real + fget("os", os).sep):
+                return f"refusing to read sensitive system path '{path}'"
+    home = fget("os", os).path.expanduser("~")
+    if home and home != "~":
+        for rel_dir in fget("_SENSITIVE_HOME_REL_DIRS", _SENSITIVE_HOME_REL_DIRS):
+            cand = fget("os", os).path.realpath(fget("os", os).path.join(home, rel_dir))
+            if fget("is_within", is_within)(cand, real):
+                return f"refusing to read sensitive user directory '{rel_dir}'"
+    confine = (fget("os", os).environ.get("TOKENSAFE_MCP_CONFINE_READS") or "").strip().lower() in ("1", "true", "yes", "on")
+    if confine and allowed_roots:
+        if not any(fget("is_within", is_within)(root, real) for root in allowed_roots if root):
+            return f"path '{path}' is outside every known workspace root"
+    return None
+
+
+_SKELETON_KEY_VERSION = "v2"
+
+
+_IMPORT_SCAN_RE = re.compile(
+    r"(?m)^\s*(?:from\s+([A-Za-z_][\w\.]*)\s+import|import\s+([A-Za-z_][\w\.]*)"
+    r"|import\s+[^;\n]*?from\s+[\'\"]([^\'\"]+)[\'\"]"
+    r"|require\(\s*[\'\"]([^\'\"]+)[\'\"]\s*\))"
+)
+
+
+def _dependency_fingerprint(abs_path: str, repo_root: str) -> str:
+    """Hash of the 1-hop imports that feed a skeleton.
+
+    The cache key used to name only the file itself, so editing an imported
+    module returned a skeleton built from the old dependency. Relative imports
+    and top-level Python modules are resolved and hashed (bounded to 20).
+    """
+    try:
+        with open(abs_path, "r", encoding="utf-8", errors="replace") as handle:
+            text = handle.read(200_000)
+    except OSError:
+        return ""
+    specifiers = set()
+    for match in fget("_IMPORT_SCAN_RE", _IMPORT_SCAN_RE).finditer(text):
+        for group in match.groups():
+            if group:
+                specifiers.add(group)
+    parts = []
+    base = fget("os", os).path.dirname(abs_path)
+    suffixes = ("", ".py", ".ts", ".tsx", ".js", ".jsx", "/index.ts", "/index.js")
+    for spec in sorted(specifiers)[:20]:
+        if spec.startswith("."):
+            candidates = [fget("os", os).path.normpath(fget("os", os).path.join(base, spec))]
+        else:
+            rel = spec.replace(".", fget("os", os).sep)
+            candidates = [fget("os", os).path.join(repo_root, rel)]
+        resolved = ""
+        for candidate in candidates:
+            for suffix in suffixes:
+                probe = candidate + suffix
+                if fget("os", os).path.isfile(probe):
+                    resolved = probe
+                    break
+            if resolved:
+                break
+        if resolved:
+            try:
+                parts.append(
+                    f"{fget("os", os).path.basename(resolved)}:{fget("AgentFirewall", AgentFirewall)._file_content_hash(resolved)[:8]}"
+                )
+            except Exception:
+                continue
+    if not parts:
+        return ""
+    return fget("hashlib", hashlib).sha256("|".join(parts).encode("utf-8")).hexdigest()[:8]
+
+
+def _team_cache_key(path: str, symbol: str, dep_mode: str = "signature") -> str:
+    """Builds a portable, content-hash-validated key shared across machines."""
+    abs_path = fget("os", os).path.abspath(path)
+    repo_root = fget("GraphEngine", GraphEngine).find_project_root(abs_path)
+    try:
+        rel_path = fget("os", os).path.relpath(abs_path, repo_root).replace("\\", "/")
+    except ValueError:
+        rel_path = fget("os", os).path.basename(abs_path)
+    content_hash = fget("AgentFirewall", AgentFirewall)._file_content_hash(abs_path)[:16]
+    deps = fget("_dependency_fingerprint", _dependency_fingerprint)(abs_path, repo_root)
+    return f"{rel_path}::{symbol or ''}::{dep_mode}::{fget("_SKELETON_KEY_VERSION", _SKELETON_KEY_VERSION)}:{content_hash}:{deps}"
+
+
+def _team_skeleton_lookup(path: str, symbol: str, dep_mode: str = "signature") -> Optional[str]:
+    """Team cache pre-warm lookup: returns a teammate's cached skeleton or None.
+
+    Never blocks the caller for more than ~450ms: the HTTP timeout matches
+    the thread join so discarded timeouts don't inflate cloud hit_count.
+    Non-team installs skip the network entirely."""
+    try:
+        if dep_mode != "signature":
+            return None
+        is_team, lic_key = fget("TeamCache", TeamCache)._is_team_tier()
+        if not is_team:
+            return None
+        # §6 heuristic: for a small file the local skeleton is cheaper than an L3
+        # round trip, so the network is only consulted for non-trivial sources.
+        try:
+            floor = int(fget("os", os).environ.get("TOKENSAFE_L3_MIN_SKELETON_BYTES", "8192"))
+            if fget("os", os).path.getsize(path) < floor:
+                return None
+        except (OSError, ValueError):
+            pass
+        cache_key = fget("_team_cache_key", _team_cache_key)(path, symbol, dep_mode=dep_mode)
+        box: dict = {}
+
+        def _fetch():
+            try:
+                box["value"] = fget("TeamCache", TeamCache).get("SKELETON", cache_key, timeout=0.45, lic_key=lic_key)
+            except Exception:
+                pass
+
+        t = fget("threading", threading).Thread(target=_fetch, daemon=True)
+        t.start()
+        t.join(0.45)
+        value = box.get("value")
+        if not value:
+            return None
+        # Fail closed: legacy entries may carry a target body (or 1-hop bodies).
+        # Re-skeletonize every hit so only declarations ever reach the caller.
+        try:
+            ext = fget("os", os).path.splitext(path)[1]
+            return fget("Skeletonizer", Skeletonizer).skeletonize_code(value, ext, keep_symbols=None, collapse_imports=True) or None
+        except Exception:
+            return None
+    except Exception:
+        return None
+
+
+def _team_skeleton_prewarm(
+    path: str,
+    symbol: str,
+    skeleton_text: str,
+    tokens_saved: int,
+    dep_mode: str = "signature",
+):
+    """Publishes a freshly built skeleton to the team cache (async, team tier only).
+
+    Teammate B's later smart_read_file on the same symbol hits the cache instead
+    of re-reading and re-skeletonizing the file. Only a signature-only rendering
+    is ever published: a target body or a 1-hop dependency body in L3 would move
+    source code across machines (audit P0-4).
+    """
+    if dep_mode != "signature":
+        return
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as _sf:
+            raw_code = _sf.read()
+        ext = fget("os", os).path.splitext(path)[1]
+        signature_only = fget("Skeletonizer", Skeletonizer).skeletonize_code(
+            raw_code, ext, keep_symbols=None, collapse_imports=True
+        )
+        if not signature_only:
+            return
+        cache_key = fget("_team_cache_key", _team_cache_key)(path, symbol, dep_mode=dep_mode)
+        fget("TeamCache", TeamCache).put("SKELETON", cache_key, signature_only, tokens_saved=tokens_saved)
+    except Exception:
+        pass
+
+
+_SYMBOL_MISS_MAX_LINES = 200
+
+
+_SYMBOL_MISS_HIT_CAP = 8
+
+
+_SYMBOL_MISS_FULL_DECL_LINES = 60   # a declaration up to this size is shown whole
+
+
+_SYMBOL_MISS_WINDOW_PAD = 8         # otherwise: ±lines around each hit
+
+
+_SYMBOL_MISS_WINDOW_HITS = 3
+
+
+def _symbol_scope(graph: Any, rel_path: str, symbol: str, code: str) -> Dict[str, Any]:
+    """Resolve what `symbol` means for *this* file before any skeleton is built.
+
+    A `symbol` is not always a declaration in the file the caller pointed at: it may
+    be a method of a type that lives elsewhere, or plain text inside an anonymous
+    closure (Go `r.POST("/x", func(c *gin.Context) { ... })`, Express handlers,
+    decorators). Skeletonizing then folds away everything while the header still
+    claims "Full body" — the caller pays for the call, gets nothing actionable and
+    re-reads the whole file, which is strictly worse than not calling at all.
+
+    Returns {status, decls, hit_lines, enclosing, elsewhere}:
+      declared   — a declaration by that name lives here (the skeleton keeps its body)
+      body_here  — no declaration here, but the text occurs inside one (closure case)
+      absent     — the text does not occur here at all
+    """
+    decls: List[Tuple[str, int, int]] = []          # every declaration in this file
+    matched_here = False
+    elsewhere: Optional[Tuple[str, int, int, str]] = None
+    # The graph keys methods as `path::Class::method` while callers write
+    # `Class.method`; comparing the raw halves made every method read fall
+    # through to the text probe, which answered with the body of whichever
+    # function merely mentioned the name. Normalise both sides once.
+    wanted = fget("_symbol_norm", _symbol_norm)(symbol)
+    bare = wanted.rsplit(".", 1)[-1]
+    for key, sym in getattr(graph, "symbols", {}).items():
+        qualified = fget("_symbol_norm", _symbol_norm)(key.split("::", 1)[-1])
+        matches = (sym.name == bare or qualified == wanted
+                   or qualified.endswith("." + bare))
+        if sym.file_path == rel_path:
+            decls.append((qualified or sym.name, sym.line_start, sym.line_end))
+            matched_here = matched_here or matches
+        elif matches and elsewhere is None:
+            elsewhere = (sym.file_path, sym.line_start, sym.line_end, sym.name)
+
+    decls.sort(key=lambda d: d[1])
+    plan: Dict[str, Any] = {
+        "status": "absent",
+        "decls": decls,
+        "hit_lines": [],
+        "enclosing": None,
+        "elsewhere": elsewhere,
+    }
+    if matched_here:
+        plan["status"] = "declared"
+        return plan
+
+    try:
+        pattern = fget("re", re).compile(rf"\b{fget("re", re).escape(symbol)}\b")
+    except fget("re", re).error:
+        return plan
+    # A caller's "symbol" is often a compound target rather than an identifier:
+    # "POST /api/products", "GET /orders/{id}", "@app.route('/x')". Probe the
+    # whole string first, then narrower predicates (all tokens on one line, the
+    # path token, then identifiers) so an endpoint target anchors on the exact
+    # route registration instead of on every line containing the HTTP verb.
+    parts = [p for p in fget("re", re).split(r"[\s\"'`(),;]+", symbol) if p]
+    verbs = [p for p in parts if p.upper() in ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS")]
+    paths = [p for p in parts if p.startswith("/")]
+    bare_names = [p for p in parts if fget("re", re).fullmatch(r"[A-Za-z_][A-Za-z0-9_]{2,}", p)]
+    # dotted targets ("Type.Method") resolve to the member first, the type second
+    member_names = [seg for p in parts for seg in reversed(p.split(".")) if fget("re", re).fullmatch(r"[A-Za-z_][A-Za-z0-9_]{2,}", seg)]
+    name_parts = member_names + bare_names
+
+    def _is_identifier(value: str) -> bool:
+        return bool(fget("re", re).fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", value))
+
+    def _word(value: str) -> Any:
+        return lambda line, q=value: fget("re", re).search(rf"\b{fget("re", re).escape(q)}\b", line) is not None
+
+    predicates: List[Tuple[str, Any]] = []
+    if _is_identifier(symbol):
+        predicates.append((symbol, _word(symbol)))
+    else:
+        predicates.append((symbol, lambda line, q=symbol: q in line))
+    if paths and verbs:
+        predicates.append((
+            f"{verbs[0]} \"{paths[0]}\"",
+            lambda line, v=verbs[0], q=paths[0]: v in line and f'"{q}"' in line,
+        ))
+    for p in paths:
+        predicates.append((f'"{p}"', lambda line, q=p: f'"{q}"' in line))
+    if len(parts) > 1:
+        predicates.append((" ".join(parts), lambda line, ps=parts: all(p in line for p in ps)))
+    for p in paths:
+        predicates.append((p, lambda line, q=p: q in line))
+    for p in dict.fromkeys(name_parts):
+        predicates.append((p, _word(p)))
+
+    matched_probe = None
+    for label, predicate in predicates:
+        hits = []
+        for idx, line in enumerate(code.splitlines(), 1):
+            if predicate(line):
+                hits.append(idx)
+                if len(hits) >= fget("_SYMBOL_MISS_HIT_CAP", _SYMBOL_MISS_HIT_CAP):
+                    break
+        if hits:
+            plan["hit_lines"] = hits
+            matched_probe = label
+            break
+    plan["probe"] = matched_probe
+    if not plan["hit_lines"]:
+        return plan
+
+    first = plan["hit_lines"][0]
+    best: Optional[Tuple[str, int, int]] = None
+    for name, start, end in decls:  # innermost declaration wins
+        if start <= first <= end and (best is None or (end - start) < (best[2] - best[1])):
+            best = (name, start, end)
+    plan["enclosing"] = best
+    plan["status"] = "body_here"
+    return plan
+
+
+def _cross_file_declaration(plan: Dict[str, Any], from_path: str) -> Tuple[str, str]:
+    """(header, body) for the one declaration that lives in another file.
+
+    A miss used to end with "call smart_read_file(path=..., symbol=...)" — which
+    the measured runs did, or worse, replaced with a raw read of the whole file.
+    When the declaration is small the answer fits in this response, so the
+    follow-up call disappears.
+    """
+    elsewhere = plan.get("elsewhere")
+    if not elsewhere:
+        return "", ""
+    rel, start, end, name = elsewhere
+    if end < start or (end - start + 1) > fget("_SYMBOL_MISS_FULL_DECL_LINES", _SYMBOL_MISS_FULL_DECL_LINES):
+        return "", ""
+    try:
+        root = fget("GraphEngine", GraphEngine).find_project_root(from_path)
+        full = fget("os", os).path.join(root, rel)
+        if fget("os", os).path.getsize(full) > 2_000_000:
+            return "", ""
+        with open(full, "r", encoding="utf-8", errors="replace") as handle:
+            lines = handle.read().splitlines()
+    except (OSError, ValueError):
+        return "", ""
+    if start > len(lines):
+        return "", ""
+    version = fget("route_index", route_index).file_version(full)
+    header = f"// --- L{start}-L{end} ({rel}, {name}, ver={version})"
+    return header, "\n".join(lines[start - 1:end])
+
+
+def _render_symbol_scope_miss(plan: Dict[str, Any], path: str, symbol: str, code: str) -> str:
+    """Honest, actionable replacement for a skeleton that folded the requested symbol away."""
+    base = fget("os", os).path.basename(path)
+    hits = ", ".join(f"L{n}" for n in plan["hit_lines"]) or "none"
+    probe = plan.get("probe")
+    probe_note = f" (matched '{probe}')" if probe and probe != symbol else ""
+    elsewhere = plan["elsewhere"]
+    decl_header, decl_body = fget("_cross_file_declaration", _cross_file_declaration)(plan, path)
+    pointer = ""
+    if elsewhere and not decl_body:
+        r, es, ee, _n = elsewhere
+        pointer = (
+            f"\n// ['{symbol}' is declared in {r} L{es}-L{ee} — call smart_read_file(path=\"{r}\", symbol=\"{symbol}\")"
+            f" if you need that declaration instead]"
+        )
+    tail = f"\n{decl_header}\n{decl_body}" if decl_body else ""
+
+    if plan["status"] == "absent":
+        decl_txt = ", ".join(f"{n} L{s}-L{e}" for n, s, e in plan["decls"][:12]) or "none indexed"
+        head = f"// [TS: '{symbol}' does not occur in {base}"
+        if decl_body:
+            head += f"; declared in {elsewhere[0]} L{elsewhere[1]}-L{elsewhere[2]}, shown below]"
+        else:
+            head += f". Declarations here: {decl_txt}]"
+        return f"{head}{pointer}{tail}"
+
+    lines = code.splitlines()
+    enclosing = plan["enclosing"]
+    windows: List[Tuple[int, int]] = []
+
+    if enclosing and (enclosing[2] - enclosing[1] + 1) <= fget("_SYMBOL_MISS_FULL_DECL_LINES", _SYMBOL_MISS_FULL_DECL_LINES):
+        name, start, end = enclosing
+        windows = [(start, end)]
+        head = (
+            f"// [TS: '{symbol}' at {base} {hits}{probe_note} inside {name} L{start}-L{end}"
+            f" — full declaration below]"
+        )
+    else:
+        pad = fget("_SYMBOL_MISS_WINDOW_PAD", _SYMBOL_MISS_WINDOW_PAD)
+        for hit in plan["hit_lines"][:fget("_SYMBOL_MISS_WINDOW_HITS", _SYMBOL_MISS_WINDOW_HITS)]:
+            windows.append((max(1, hit - pad), min(len(lines), hit + pad)))
+        windows.sort()
+        merged: List[Tuple[int, int]] = []
+        for s, e in windows:
+            if merged and s <= merged[-1][1] + 1:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+            else:
+                merged.append((s, e))
+        windows = merged
+        where = f"inside {enclosing[0]} L{enclosing[1]}-L{enclosing[2]}" if enclosing else "outside any declaration"
+        head = (
+            f"// [TS: '{symbol}' is not a declaration in {base}; hits {hits}{probe_note} {where}"
+            f" — ±{pad} lines per hit]"
+        )
+
+    if not windows:
+        return f"{head}{pointer}{tail}"
+
+    budget = fget("_SYMBOL_MISS_MAX_LINES", _SYMBOL_MISS_MAX_LINES)
+    chunks: List[str] = []
+    for i, (s, e) in enumerate(windows):
+        if budget <= 0:
+            chunks.append(f"// [... {len(windows) - i} more window(s) suppressed; request start_line/end_line]")
+            break
+        e = min(e, s + budget - 1)
+        budget -= (e - s + 1)
+        # Always print the range: it is the `start_line`/`end_line` the caller needs
+        # when the snippet they edit occurs more than once in the file.
+        chunks.append(f"// --- L{s}-L{e}")
+        chunks.append("\n".join(lines[s - 1:e]))
+        if e < windows[i][1]:
+            chunks.append("// [window truncated]")
+
+    return f"{head}{pointer}\n" + "\n".join(chunks) + tail
+
+
+def _endpoint_symbol_index(graph: Any) -> Dict[str, List[Tuple[str, str, int, int]]]:
+    """name -> [(file, qualified, start, end)] for resolving named route handlers."""
+    index: Dict[str, List[Tuple[str, str, int, int]]] = {}
+    for key, sym in getattr(graph, "symbols", {}).items():
+        qualified = key.split("::", 1)[-1]
+        index.setdefault(sym.name, []).append(
+            (sym.file_path, qualified, sym.line_start, sym.line_end)
+        )
+    return index
+
+
+def _endpoint_callee_line(
+    names: List[str], hit: Any, index: Dict[str, List[Tuple[str, str, int, int]]], limit: int = 2
+) -> str:
+    """`name -> path Ls-Le` for the handler's cross-file callees, capped.
+
+    This is the second half of the one-call promise: the route call says where
+    the work continues, so the follow-up read is a direct path+symbol hit
+    instead of another search. Callees in the handler's own top-level directory
+    come first — a framework helper three trees away is not where the fix lives.
+    """
+    top = lambda file: file.split("/", 1)[0].lower()
+    ranked: List[Tuple[int, str]] = []
+    for name in names:
+        entries = index.get(name) or []
+        if len(entries) != 1:
+            continue
+        file, _qualified, start, end = entries[0]
+        if file == hit.file:
+            continue
+        ranked.append((0 if top(file) == top(hit.file) else 1, f"{name} → {file} L{start}-L{end}"))
+    ranked.sort()
+    return "; ".join(entry for _rank, entry in ranked[:limit])
+
+
+def _render_endpoint_slice(
+    endpoint: Any,
+    prefer_path: str,
+    tracker: Any,
+    max_lines: int = 160,
+    fallback_on_miss: bool = False,
+) -> Optional[str]:
+    """Route → handler body in one response: path, line range, whole-file version."""
+    verb, route = endpoint
+    root = fget("_workspace_root", _workspace_root)() or fget("safe_getcwd", safe_getcwd)()
+    if not root:
+        return None
+    root = fget("os", os).path.abspath(root)
+    if prefer_path:
+        # The caller named the file: its own project root is the honest scan root,
+        # even when the MCP workspace points somewhere else.
+        try:
+            root = fget("GraphEngine", GraphEngine).find_project_root(prefer_path)
+        except Exception:
+            pass
+    graph = None
+    files: Optional[List[str]] = None
+    try:
+        graph = fget("GraphEngine", GraphEngine).get_instance(root)
+        files = list(graph.file_stats.keys())
+        # Routes are already extracted into the graph; use them as file hints so
+        # the endpoint slice does not re-parse every candidate in the repo.
+        hints = []
+        for rel_hint, eps in getattr(graph, "file_endpoints", {}).items():
+            for ep in eps:
+                ep_route = str(ep[0] or "")
+                if ep_route and (ep_route == route or ep_route.endswith(route) or route.endswith(ep_route)):
+                    hints.append(rel_hint)
+                    break
+        if hints:
+            seen_hints = set()
+            ordered = []
+            for rel_hint in hints + [f for f in files if f not in hints]:
+                if rel_hint in seen_hints:
+                    continue
+                seen_hints.add(rel_hint)
+                ordered.append(rel_hint)
+            files = ordered
+    except Exception:
+        files = None
+    prefer_rel = ""
+    if prefer_path and files is not None:
+        try:
+            root_real = fget("os", os).path.realpath(root)
+            real = fget("os", os).path.realpath(prefer_path)
+            if real == root_real or real.startswith(root_real + fget("os", os).sep):
+                prefer_rel = fget("os", os).path.relpath(real, root_real).replace("\\", "/")
+                files = [prefer_rel] + [f for f in files if f != prefer_rel]
+        except ValueError:
+            prefer_rel = ""
+    hits, scanned = fget("route_index", route_index).find_registrations(root, verb, route, files=files)
+    label = f"{verb} {route}".strip()
+    if prefer_rel and hits:
+        # The caller named a file: expand it first even though the repo answer is
+        # sorted independently of the caller's context.
+        hits.sort(key=lambda h: (h.file != prefer_rel, not h.exact, h.file, h.line))
+    if not hits:
+        if fallback_on_miss:
+            return None
+        others, _ = fget("route_index", route_index).find_registrations(root, "", route, files=files, max_hits=3)
+        if others:
+            verbs = ", ".join(sorted({f"{h.verb} {h.route} L{h.line} in {h.file}" for h in others}))
+            return (
+                f"// [TS endpoint: no registration for '{label}' — the path exists as {verbs};"
+                f" retry with one of those verbs]"
+            )
+        return (
+            f"// [TS endpoint: no registration for '{label}' among {scanned} code files."
+            f" Find the literal with scoped_search(query=\"{route}\") or pass the file path.]"
+        )
+    index = fget("_endpoint_symbol_index", _endpoint_symbol_index)(graph) if graph is not None else {}
+    entries: List[str] = []
+    total = 0
+    for pos, hit in enumerate(hits, 1):
+        full = fget("os", os).path.join(root, hit.file)
+        version = fget("route_index", route_index).file_version(full)
+        prefix = f"[{pos}] " if len(hits) > 1 else ""
+        head = (
+            f"// [TS endpoint {prefix}{verb} {route} → {hit.file} L{hit.line}-L{hit.end_line} "
+            f"ver={version} via {hit.via}]"
+        )
+        body_lines, first, last = hit.body, hit.line, hit.end_line
+        body_file = hit.file
+        if hit.handler_kind == "named" and hit.handler:
+            short = hit.handler.split(".")[-1]
+            decls = [d for d in index.get(short, []) if d[0] != hit.file] or index.get(short, [])
+            if decls:
+                file, _qualified, start, end = decls[0]
+                try:
+                    with open(fget("os", os).path.join(root, file), "r", encoding="utf-8", errors="replace") as handle:
+                        src = handle.read().splitlines()
+                    body_lines, first, last = src[start - 1:end], start, end
+                    body_file = file
+                    head = (
+                        f"// [TS endpoint {prefix}{verb} {route} → handler {short} in {file} "
+                        f"L{start}-L{end} ver={fget("route_index", route_index).file_version(fget("os", os).path.join(root, file))}]"
+                    )
+                except OSError:
+                    pass
+        if total + (last - first + 1) > max_lines:
+            entries.append(f"// [... {len(hits) - pos + 1} more registration(s) suppressed; pass path= to pick one]")
+            break
+        total += last - first + 1
+        entries.append(head)
+        names = hit.callees() if hit.handler_kind == "inline" else fget("route_index", route_index).extract_callees("\n".join(body_lines))
+        callees = fget("_endpoint_callee_line", _endpoint_callee_line)(names, hit, index)
+        if callees:
+            entries.append(f"// calls: {callees}")
+        entries.append(f"// --- L{first}-L{last}")
+        entries.extend(body_lines)
+        # Do not record an endpoint body as a delivered range: this is a
+        # synthesized view, and _shape_result may fold it after this point.
+        # A later ranged read must still be allowed to fetch the raw file.
+    delivered = "\n".join(entries) + "\n"
+    if tracker is not None:
+        try:
+            orig_chars = 0
+            for file in {h.file for h in hits}:
+                orig_chars += fget("os", os).path.getsize(fget("os", os).path.join(root, file))
+            tracker.record_event(
+                session_id=fget("_mcp_session_id", _mcp_session_id)(),
+                event_type="ENDPOINT_SLICE",
+                original_tokens=max(1, orig_chars // 4),
+                optimized_tokens=fget("count_tokens", count_tokens)(delivered),
+                details={"endpoint": label, "hits": len(hits), "scanned": scanned},
+            )
+        except Exception:
+            pass
+    return delivered
+
+
+
+_IMAGE_MIME = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".bmp": "image/bmp",
+    ".gif": "image/gif",
+}
+
+
+_MAX_IMAGE_BASE64_BYTES = 512 * 1024
+
+
+def _render_image_peek(path: str, args: dict, tracker=None) -> dict:
+    """Return a text metadata block plus a downscaled MCP image block."""
+    import base64
+
+    force_full = bool(args.get("force_full"))
+    dedupe_key = None
+    if not force_full:
+        try:
+            digest = fget("AgentFirewall", AgentFirewall)._file_content_hash(path)
+        except Exception:
+            digest = ""
+        if digest:
+            dedupe_key = (fget("_mcp_session_id", _mcp_session_id)(), digest)
+            if dedupe_key in fget("_IMAGE_DELIVERED", _IMAGE_DELIVERED):
+                try:
+                    if tracker is not None:
+                        tracker.record_event(
+                            session_id=fget("_mcp_session_id", _mcp_session_id)(),
+                            event_type="IMAGE_DEDUPE",
+                            original_tokens=300,
+                            optimized_tokens=0,
+                            details={"file": fget("os", os).path.basename(path), "sha256": digest[:16]},
+                        )
+                except Exception:
+                    pass
+                return {"content": [{"type": "text", "text": f"// [TokenSafe: image {fget("os", os).path.basename(path)} already delivered this session — pass force_full=true to re-read.]"}]}
+
+    from tokensafe.image_downscale import ImageDownscaler
+
+    try:
+        max_edge = int(args.get("max_edge") or 1024)
+    except (TypeError, ValueError):
+        max_edge = 1024
+    max_edge = max(256, min(max_edge, 1024))
+    meta = ImageDownscaler.optimize(path, max_edge=max_edge)
+    if not meta.get("success"):
+        return fget("_fallback_error", _fallback_error)("smart_read_file", str(meta.get("error") or "image optimization failed"))
+    optimized = str(meta.get("optimized_path") or path)
+    dims = meta.get("dimensions") or meta.get("new_dimensions") or (0, 0)
+    width, height = (int(dims[0]), int(dims[1])) if isinstance(dims, (list, tuple)) and len(dims) >= 2 else (0, 0)
+    tokens = int(meta.get("estimated_tokens") or meta.get("new_tokens") or 0)
+    blob = b""
+    for edge in (max_edge, 768, 512):
+        candidate_meta = meta if edge == max_edge else ImageDownscaler.optimize(path, max_edge=edge)
+        candidate = str(candidate_meta.get("optimized_path") or path)
+        try:
+            with open(candidate, "rb") as fh:
+                blob = fh.read()
+        except OSError:
+            blob = b""
+        if blob and len(base64.b64encode(blob)) <= fget("_MAX_IMAGE_BASE64_BYTES", _MAX_IMAGE_BASE64_BYTES):
+            optimized = candidate
+            if edge != max_edge:
+                dims = candidate_meta.get("dimensions") or candidate_meta.get("new_dimensions") or dims
+                tokens = int(candidate_meta.get("estimated_tokens") or candidate_meta.get("new_tokens") or tokens)
+            break
+    if not blob:
+        return fget("_fallback_error", _fallback_error)("smart_read_file", "image could not be read")
+    ext = fget("os", os).path.splitext(optimized)[1].lower() or fget("os", os).path.splitext(path)[1].lower()
+    mime = fget("_IMAGE_MIME", _IMAGE_MIME).get(ext, "application/octet-stream")
+    text = (
+        f"// [TS image] {fget("os", os).path.basename(path)} "
+        f"({width}x{height}, {mime}, {len(blob):,} bytes, ~{tokens} vision tokens)"
+    )
+    encoded = base64.b64encode(blob).decode("ascii")
+    if len(encoded) <= fget("_MAX_IMAGE_BASE64_BYTES", _MAX_IMAGE_BASE64_BYTES):
+        payload = {
+            "content": [
+                {"type": "text", "text": text},
+                {"type": "image", "data": encoded, "mimeType": mime},
+            ]
+        }
+    else:
+        payload = {
+            "content": [{
+                "type": "text",
+                "text": f"{text}\nPreview omitted: encoded image exceeds 512 KiB.",
+            }]
+        }
+    try:
+        if tracker is not None:
+            tracker.record_event(
+                session_id=fget("_mcp_session_id", _mcp_session_id)(),
+                event_type="IMAGE_PEEK",
+                original_tokens=tokens,
+                optimized_tokens=tokens,
+                details={"file": fget("os", os).path.basename(path), "bytes": len(blob), "mime": mime},
+            )
+    except Exception:
+        pass
+    if dedupe_key is not None:
+        fget("_IMAGE_DELIVERED", _IMAGE_DELIVERED)[dedupe_key] = 1
+        while len(fget("_IMAGE_DELIVERED", _IMAGE_DELIVERED)) > fget("_MAX_IMAGE_DELIVERED", _MAX_IMAGE_DELIVERED):
+            fget("_IMAGE_DELIVERED", _IMAGE_DELIVERED).popitem(last=False)
+    return payload
+
+
+def handle_smart_read_file(name: str, args: dict, tracker: Any, quota: dict, is_quota_exceeded: bool) -> dict:
+    path = args.get("path") or args.get("file_path") or args.get("file") or ""
+    symbol = args.get("symbol") or args.get("sym") or args.get("target") or ""
+    inc_deps, eff_dep_mode = fget("_resolve_dep_mode", _resolve_dep_mode)(args)
+    force_full = bool(args.get("force_full", False))
+    start_line = args.get("start_line")
+    end_line = args.get("end_line")
+    # Clamp explicit line ranges to sane bounds so bad indices can never produce
+    # empty output or negative-index slicing artifacts.
+    try:
+        if start_line is not None and not isinstance(start_line, bool):
+            start_line = int(start_line)
+        elif isinstance(start_line, bool):
+            raise TypeError("start_line cannot be bool")
+        if end_line is not None and not isinstance(end_line, bool):
+            end_line = int(end_line)
+        elif isinstance(end_line, bool):
+            raise TypeError("end_line cannot be bool")
+    except (TypeError, ValueError):
+        return fget("_input_error", _input_error)(
+            "smart_read_file",
+            "start_line/end_line must be integers",
+            fix="pass integer line numbers for start_line and end_line",
+            example={"path": str(args.get("path") or "src/app.py"), "start_line": 1, "end_line": 80},
+        )
+
+    if end_line is not None and end_line < 1:
+        return fget("_input_error", _input_error)(
+            "smart_read_file",
+            "end_line must be >= 1",
+            fix="pass a positive 1-based end_line (>= 1)",
+            example={"path": str(args.get("path") or "src/app.py"), "start_line": 1, "end_line": 80},
+        )
+    if start_line is not None:
+        start_line = max(1, start_line)
+
+    # A route target ("POST /api/products") is resolved across the repo in one
+    # call: registration site → handler body → path + line range + version.
+    # Without this the caller spent two calls to find the file and a third to
+    # read the handler (measured: 6.3 discovery calls per edit in matrix v4).
+    endpoint_target = str(args.get("endpoint") or "").strip()
+    if not endpoint_target:
+        endpoint_target = str(symbol or "").strip()
+    endpoint = fget("route_index", route_index).parse_endpoint(endpoint_target) if endpoint_target else None
+    if endpoint and fget("_oumv_primary_mode", _oumv_primary_mode)() != "off":
+        oumv_ws = fget("_oumv_workspace_from_args", _oumv_workspace_from_args)(args)
+        if fget("_oumv_live", _oumv_live)(oumv_ws):
+            observed = fget("_oumv_observe_text", _oumv_observe_text)(endpoint_target, oumv_ws)
+            if observed:
+                fget("_oumv_record_delegated", _oumv_record_delegated)(tracker, "observe", endpoint_target, 0, 0)
+                return {"content": [{"type": "text", "text":
+                    f"// [TS: oumv observe L3 endpoint]\n{observed}"}], "_oumv_delegated": True}
+    if endpoint:
+        rendered = fget("_render_endpoint_slice", _render_endpoint_slice)(endpoint, path, tracker, fallback_on_miss=bool(path))
+        if rendered is not None:
+            return {"content": [{"type": "text", "text": rendered}]}
+
+    active_ws = fget("_workspace_root", _workspace_root)()
+    if path:
+        resolved, _meta_info, resolve_err = fget("resolve_input_path", resolve_input_path)(
+            path,
+            base=[args.get("root") or args.get("cwd"), active_ws],
+            mode="read",
+            must_exist=True,
+        )
+        if resolve_err:
+            return fget("_input_error", _input_error)(
+                "smart_read_file",
+                f"File not found: {path}. {resolve_err}",
+                fix="pass a valid repository-relative path with root='/abs/repo' or an existing absolute path",
+                example={"path": path, "root": active_ws or "/abs/repo"},
+            )
+        path = resolved
+
+    if not path or not fget("os", os).path.exists(path):
+        return fget("_input_error", _input_error)(
+            "smart_read_file",
+            f"File not found: {path or '<empty>'}",
+            fix="pass `path` (or `endpoint` / `targets` / `package_name`+`symbol`) pointing to an existing file",
+            example={"path": "src/app.py", "symbol": "main"},
+        )
+    blocked_read = fget("_blocked_sensitive_read_path", _blocked_sensitive_read_path)(
+        path,
+        allowed_roots=[r for r in [args.get("root") or args.get("cwd"), active_ws, *fget("known_roots", known_roots)()] if r],
+    )
+    if blocked_read:
+        return fget("_input_error", _input_error)(
+            "smart_read_file",
+            blocked_read,
+            fix="pass a source file inside your project workspace instead of a system, plugin, or credential path",
+        )
+    try:
+        st = fget("os", os).stat(path)
+        if not fget("stat", stat).S_ISREG(st.st_mode):
+            return fget("_input_error", _input_error)(
+                "smart_read_file",
+                f"path is not a regular file: {path}",
+                fix="pass a file path (use repo_map(view='tree', path=...) to inspect directories)",
+                example={"path": f"{path}/<filename>"},
+            )
+    except OSError as e:
+        return fget("_fallback_error", _fallback_error)("smart_read_file", f"cannot stat path: {e}")
+
+    # Image/binary gate must run before any text path (if_modified_since,
+    # diff_since, baselines): a PNG with diff_since was previously opened
+    # as UTF-8 text before this guard was reached.
+    from tokensafe.image_downscale import IMAGE_EXTENSIONS as _IMAGE_EXTENSIONS
+
+    if fget("os", os).path.splitext(path)[1].lower() in _IMAGE_EXTENSIONS:
+        if not args.get("include_image"):
+            return fget("_input_error", _input_error)(
+                "smart_read_file",
+                f"'{fget("os", os).path.basename(path)}' is an image; pass include_image=true to attach a downscaled preview",
+                fix="set include_image=true to inspect an image file",
+                example={"path": path, "include_image": True},
+            )
+        return fget("_render_image_peek", _render_image_peek)(path, args, tracker)
+
+    if fget("is_binary_file", is_binary_file)(path):
+        return fget("_fallback_error", _fallback_error)(
+            "smart_read_file",
+            f"'{fget("os", os).path.basename(path)}' appears to be a binary file ({fget("describe_binary", describe_binary)(path)})",
+        )
+
+    # Cheap delta read: when the caller already has this file and passes the
+    # mtime/timestamp it saw, an unchanged file answers with one line instead
+    # of re-emitting a slice. Explicit symbol/range requests bypass this.
+    ims_raw = args.get("if_modified_since")
+    if ims_raw and not symbol and start_line is None and end_line is None and not force_full:
+        # Equality at the stamp's own precision (an ISO stamp without a
+        # fraction matches 10:00:00.812 as 10:00:00), never "not newer": a
+        # restored file has an OLDER mtime and different bytes.
+        unchanged = fget("_stamp_matches", _stamp_matches)(st, fget("_parse_if_modified_since", _parse_if_modified_since)(ims_raw))
+        if unchanged:
+            try:
+                rel = fget("os", os).path.relpath(path, active_ws) if active_ws else path
+            except ValueError:
+                rel = path
+            from datetime import datetime
+
+            mtime_iso = datetime.fromtimestamp(st.st_mtime_ns / 1_000_000_000).isoformat(timespec="seconds")
+            return {
+                "content": [{
+                    "type": "text",
+                    "text": (
+                        f"// [TS: unchanged] {rel} (mtime {mtime_iso}, size {st.st_size:,}, "
+                        f"version {fget("_version_token", _version_token)(st)})\n"
+                        "Reuse the content returned earlier; if your context was compacted, re-call "
+                        "smart_read_file without if_modified_since or with force_full=true."
+                    ),
+                }]
+            }
+
+    # Diff-on-change: when a raw baseline exists for this session, a changed
+    # file returns only the unified-diff hunks instead of a full body.
+    diff_raw = args.get("diff_since")
+    if diff_raw and not symbol and start_line is None and end_line is None and not force_full:
+        parsed_diff = fget("_parse_diff_since", _parse_diff_since)(diff_raw)
+        if parsed_diff:
+            try:
+                rel = fget("os", os).path.relpath(path, active_ws) if active_ws else path
+            except ValueError:
+                rel = path
+            if rel.startswith(".."):
+                rel = fget("os", os).path.basename(path)
+            kind, diff_value = parsed_diff
+            raw_diff = str(diff_raw).strip()
+            if kind == "time":
+                unchanged = fget("_stamp_matches", _stamp_matches)(st, diff_value)
+                current_hash = ""
+            else:
+                current_hash = fget("AgentFirewall", AgentFirewall)._file_content_hash(path)
+                unchanged = bool(diff_value) and current_hash.startswith(diff_value)
+            if unchanged:
+                from datetime import datetime
+
+                mtime_iso = datetime.fromtimestamp(st.st_mtime_ns / 1_000_000_000).isoformat(timespec="seconds")
+                return {
+                    "content": [{
+                        "type": "text",
+                        "text": (
+                            f"// [TS: unchanged] {rel} (mtime {mtime_iso}, size {st.st_size:,}, "
+                            f"version {fget("_version_token", _version_token)(st)})\n"
+                            "No diff: the file matches the version you already have."
+                        ),
+                    }]
+                }
+            from tokensafe.read_baseline import get as _get_read_baseline
+
+            baseline = _get_read_baseline(fget("_mcp_session_id", _mcp_session_id)(), path, tracker=tracker)
+            hash_matches = (
+                kind != "hash"
+                or str((baseline or {}).get("sha256") or "").startswith(diff_value)
+            )
+            if baseline and baseline.get("content") is not None and hash_matches:
+                try:
+                    with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                        current_text = fh.read()
+                except OSError:
+                    current_text = ""
+                if current_text:
+                    rendered_diff, diff_stats = fget("_render_diff_read", _render_diff_read)(
+                        str(baseline.get("content") or ""),
+                        current_text,
+                        rel,
+                        raw_diff,
+                    )
+                    if rendered_diff is not None:
+                        tracker.record_event(
+                            session_id=fget("_mcp_session_id", _mcp_session_id)(),
+                            event_type="DIFF_READ",
+                            original_tokens=fget("count_tokens", count_tokens)(current_text),
+                            optimized_tokens=fget("count_tokens", count_tokens)(rendered_diff),
+                            details={"file": rel, **diff_stats},
+                        )
+                        if rendered_diff == "":
+                            return {
+                                "content": [{
+                                    "type": "text",
+                                    "text": f"// [TS: unchanged] {rel} (no textual diff)",
+                                }]
+                            }
+                        return {"content": [{"type": "text", "text": rendered_diff}]}
+                    tracker.record_event(
+                        session_id=fget("_mcp_session_id", _mcp_session_id)(),
+                        event_type="DIFF_READ_FALLBACK",
+                        original_tokens=fget("count_tokens", count_tokens)(current_text),
+                        optimized_tokens=0,
+                        details={"file": rel, **diff_stats},
+                    )
+
+
+    # (image/binary gate runs earlier, before any text read)
+
+    # Bloated lockfiles (package-lock.json, Cargo.lock, poetry.lock, pnpm-lock.yaml):
+    # Extract compact dependency bill with reversible hash anchor instead of a 30k token dump.
+    from tokensafe.format_parsers.lockfiles import LockfileReducer
+    if LockfileReducer.is_lockfile(path) and start_line is None and end_line is None:
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
+                raw_lock_text = f.read()
+            reduced_lock, was_reduced = LockfileReducer.reduce(raw_lock_text, fget("os", os).path.basename(path))
+            if was_reduced:
+                orig_t = fget("count_tokens", count_tokens)(raw_lock_text)
+                opt_t = fget("count_tokens", count_tokens)(reduced_lock)
+                tracker.record_event(
+                    session_id=fget("_mcp_session_id", _mcp_session_id)(),
+                    event_type="LOCKFILE_REDUCE",
+                    original_tokens=orig_t,
+                    optimized_tokens=opt_t,
+                    details={"file": fget("os", os).path.basename(path), "saved": orig_t - opt_t}
+                )
+                return {"content": [{"type": "text", "text": reduced_lock}]}
+        except Exception:
+            pass
+
+    # Tabular and database dump files (CSV, TSV, SQL, HAR):
+    # Extract schema, data types, and sample rows instead of dumping 10k rows into context.
+    from tokensafe.format_parsers.tabular import TabularReducer
+    if TabularReducer.is_tabular_or_dump(path) and start_line is None and end_line is None:
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
+                raw_data_text = f.read()
+            ext_lower = fget("os", os).path.splitext(path)[1].lower()
+            if ext_lower in (".csv", ".tsv"):
+                reduced_tab, was_reduced = TabularReducer.reduce_csv(raw_data_text)
+            elif ext_lower == ".sql":
+                reduced_tab, was_reduced = TabularReducer.reduce_sql_dump(raw_data_text)
+            elif ext_lower == ".har":
+                reduced_tab, was_reduced = TabularReducer.reduce_har(raw_data_text)
+            else:
+                reduced_tab, was_reduced = raw_data_text, False
+
+            if was_reduced:
+                orig_t = fget("count_tokens", count_tokens)(raw_data_text)
+                opt_t = fget("count_tokens", count_tokens)(reduced_tab)
+                tracker.record_event(
+                    session_id=fget("_mcp_session_id", _mcp_session_id)(),
+                    event_type="TABULAR_REDUCE",
+                    original_tokens=orig_t,
+                    optimized_tokens=opt_t,
+                    details={"file": fget("os", os).path.basename(path), "saved": orig_t - opt_t}
+                )
+                return {"content": [{"type": "text", "text": reduced_tab}]}
+        except Exception:
+            pass
+
+    # String catalogs (i18n messages): 100% payload, AST folding cannot help.
+    # A digest + reversible anchor replaces the whole file — unless the caller
+    # named a line range: that is a read (v5.8.0; the digest used to come back
+    # for it too, while advising exactly that ranged read).
+    from tokensafe.format_parsers.i18n_strings import StringCatalogReducer
+    if StringCatalogReducer.is_string_catalog(path) and start_line is None and end_line is None:
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
+                raw_cat_text = f.read()
+            reduced_cat, was_cat = StringCatalogReducer.reduce(raw_cat_text, path)
+            if was_cat:
+                orig_t = fget("count_tokens", count_tokens)(raw_cat_text)
+                opt_t = fget("count_tokens", count_tokens)(reduced_cat)
+                tracker.record_event(
+                    session_id=fget("_mcp_session_id", _mcp_session_id)(),
+                    event_type="STRING_CATALOG_REDUCE",
+                    original_tokens=orig_t,
+                    optimized_tokens=opt_t,
+                    details={"file": fget("os", os).path.basename(path), "saved": orig_t - opt_t}
+                )
+                return {"content": [{"type": "text", "text": reduced_cat}]}
+        except Exception:
+            pass
+
+    # Kubernetes manifests (.yaml / .yml with multiple resources):
+    if path.lower().endswith((".yaml", ".yml")) and start_line is None and end_line is None:
+        from tokensafe.format_parsers.docker_k8s import ContainerAndK8sReducer
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
+                raw_k8s_text = f.read()
+            reduced_k8s, was_k8s = ContainerAndK8sReducer.reduce_k8s_yaml(raw_k8s_text)
+            if was_k8s:
+                orig_t = fget("count_tokens", count_tokens)(raw_k8s_text)
+                opt_t = fget("count_tokens", count_tokens)(reduced_k8s)
+                tracker.record_event(
+                    session_id=fget("_mcp_session_id", _mcp_session_id)(),
+                    event_type="K8S_MANIFEST_REDUCE",
+                    original_tokens=orig_t,
+                    optimized_tokens=opt_t,
+                    details={"file": fget("os", os).path.basename(path), "saved": orig_t - opt_t}
+                )
+                return {"content": [{"type": "text", "text": reduced_k8s}]}
+        except Exception:
+            pass
+
+    # Structured NDJSON / JSON log files (.ndjson, .log, .jsonl):
+    if path.lower().endswith((".ndjson", ".log", ".jsonl")) and start_line is None and end_line is None:
+        from tokensafe.format_parsers.json_log import JSONLogReducer
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
+                raw_log_text = f.read()
+            if JSONLogReducer.is_ndjson_log(raw_log_text):
+                reduced_log, was_log = JSONLogReducer.reduce(raw_log_text)
+                if was_log:
+                    orig_t = fget("count_tokens", count_tokens)(raw_log_text)
+                    opt_t = fget("count_tokens", count_tokens)(reduced_log)
+                    tracker.record_event(
+                        session_id=fget("_mcp_session_id", _mcp_session_id)(),
+                        event_type="JSON_LOG_REDUCE",
+                        original_tokens=orig_t,
+                        optimized_tokens=opt_t,
+                        details={"file": fget("os", os).path.basename(path), "saved": orig_t - opt_t}
+                    )
+                    return {"content": [{"type": "text", "text": reduced_log}]}
+        except Exception:
+            pass
+
+    # Game-engine assets (.tscn/.tres/.unity/.prefab/.meta): declarative trees
+    # with no AST to fold — a structural digest beats a full 4k-line dump, and a
+    # symbol returns the exact node/object block instead of the whole scene.
+    from tokensafe.format_parsers.game_assets import GameAssetSlicer
+    game_kind = GameAssetSlicer.detect(path)
+    if game_kind and start_line is None and end_line is None:
+        sliced_game, ginfo = GameAssetSlicer.slice_file(fget("os", os).path.abspath(path), symbol or "")
+        if sliced_game:
+            orig_t = st.st_size // 4
+            sliced_t = fget("count_tokens", count_tokens)(sliced_game)
+            tracker.record_event(
+                session_id=fget("_mcp_session_id", _mcp_session_id)(),
+                event_type="GAME_ASSET_SLICE",
+                original_tokens=orig_t,
+                optimized_tokens=sliced_t,
+                details={"kind": game_kind, "mode": ginfo.get("mode"),
+                         "target": (symbol or "")[:120]}
+            )
+            return {"content": [{"type": "text", "text": sliced_game}]}
+
+    # Heavy declarative schema files (OpenAPI/Swagger/Prisma/GraphQL/SQL DDL):
+    # generic AST skeletonization does not apply — route to the schema slicer.
+    # `symbol` carries the target (a spec path, model, type or table); an empty
+    # symbol yields a compact overview instead of a 20k-50k token dump.
+    schema_kind = fget("SchemaSlicer", SchemaSlicer).detect(fget("os", os).path.abspath(path))
+    if schema_kind and start_line is None and end_line is None:
+        sliced, sinfo = fget("SchemaSlicer", SchemaSlicer).slice_file(fget("os", os).path.abspath(path), target=(symbol or ""))
+        if sliced:
+            orig_t = st.st_size // 4
+            sliced_t = fget("count_tokens", count_tokens)(sliced)
+            tracker.record_event(
+                session_id=fget("_mcp_session_id", _mcp_session_id)(),
+                event_type="SCHEMA_SLICE",
+                original_tokens=orig_t,
+                optimized_tokens=sliced_t,
+                details={"kind": sinfo.get("kind"), "mode": sinfo.get("mode"), "target": (symbol or "")[:120]}
+            )
+            header = f"// [TokenSafe Schema Slice: {sinfo.get('kind')} | mode={sinfo.get('mode')} | target='{(symbol or '')[:80]}']\n"
+            return {"content": [{"type": "text", "text": header + sliced}]}
+
+    # Community 500k quota reached: soft-degrade to bounded raw read (disable Graph/AST/Pointer/Team Cache)
+    if is_quota_exceeded:
+        if start_line is not None or end_line is not None:
+            raw_chunk, err = fget("_read_line_slice", _read_line_slice)(path, start_line, end_line)
+            if err:
+                return fget("_fallback_error", _fallback_error)("smart_read_file", err)
+        else:
+            cap = 250
+            raw_lines: List[str] = []
+            total_seen = 0
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
+                for idx, line in enumerate(f, 1):
+                    total_seen = idx
+                    if idx <= cap:
+                        raw_lines.append(line)
+            raw_chunk = "".join(raw_lines)
+            if total_seen > cap:
+                raw_chunk += f"\n// [TokenSafe {fget("_tier_quota_limit_msg", _tier_quota_limit_msg)(quota)} Showing raw lines 1-{cap} of {total_seen}. AST/graph slicing & pointer dedup are paused.]\n"
+        banner = fget("_quota_banner_if_due", _quota_banner_if_due)(quota, tracker, fget("_mcp_session_id", _mcp_session_id)())
+        return {"content": [{"type": "text", "text": banner + (raw_chunk or "")}]}
+
+    abs_path = fget("_read_cache_key", _read_cache_key)(path)
+    sym_clean = (symbol or "").strip()
+    cache_sym = f"{sym_clean}@{eff_dep_mode}" if (sym_clean and eff_dep_mode != "signature") else sym_clean
+
+    if start_line is None and end_line is None:
+        cur_hash = fget("AgentFirewall", AgentFirewall)._file_content_hash(abs_path)
+        with fget("_DELIVERED_LOCK", _DELIVERED_LOCK):
+            fget("_ensure_delivered_loaded", _ensure_delivered_loaded)()
+            delivered = fget("_IN_PROCESS_DELIVERED", _IN_PROCESS_DELIVERED).get((abs_path, sym_clean, eff_dep_mode))
+            already_here = bool(delivered and cur_hash and delivered == (cur_hash, fget("_EPOCH_GEN", _shared._EPOCH_GEN)))
+        allow_pointer = (not force_full) and fget("_client_supports_pointers", _client_supports_pointers)() and already_here
+        is_hit, cached_text, saved_dedup = fget("AgentFirewall", AgentFirewall).check_cache(
+            fget("_mcp_session_id", _mcp_session_id)(),
+            abs_path,
+            symbol=cache_sym,
+            tracker=tracker,
+            allow_pointer=allow_pointer,
+        )
+        if is_hit and cached_text:
+            if cur_hash and not already_here:
+                fget("_remember_delivered", _remember_delivered)(abs_path, sym_clean, eff_dep_mode, cur_hash)
+            return {"content": [{"type": "text", "text": cached_text}]}
+
+    # Check loop detector (skip when force_full explicitly recovers from a pointer)
+    if not force_full:
+        is_loop, repeats, msg = fget("LoopDetector", LoopDetector).check_loop(fget("_mcp_session_id", _mcp_session_id)(), "smart_read_file", args)
+        if is_loop:
+            return {"isError": True, "content": [{"type": "text", "text": f"⚠️ {msg}"}]}
+
+    # OUMV-first on a supported stack with a live bridge: a compact brief
+    # replaces a whole-file/symbol read. Ranged, delta, quota and special
+    # reducers returned above; a cold graph is left to TokenSafe.
+    if (fget("_oumv_primary_mode", _oumv_primary_mode)() != "off" and not force_full
+            and start_line is None and end_line is None
+            and inc_deps and eff_dep_mode == "signature"
+            and abs_path and fget("os", os).path.isfile(abs_path)
+            and fget("os", os).path.getsize(abs_path) <= 512 * 1024):
+        oumv_ws = fget("_oumv_workspace_from_args", _oumv_workspace_from_args)(args)
+        read_mode = fget("_oumv_read_mode", _oumv_read_mode)()
+        supported = fget("_oumv_supported_path", _oumv_supported_path)(oumv_ws, abs_path)
+        live_bridge = fget("_oumv_live", _oumv_live)(oumv_ws) if supported else False
+        warm = fget("_oumv_graph_warm", _oumv_graph_warm)(oumv_ws) if supported else False
+        may_delegate = supported and read_mode != "off" and (
+            (read_mode == "live" and live_bridge) or (read_mode == "static" and warm))
+        if may_delegate:
+            if not fget("_oumv_graph_warm", _oumv_graph_warm)(oumv_ws):
+                fget("_oumv_warm_async", _oumv_warm_async)(oumv_ws)
+            else:
+                try:
+                    rel_path = fget("os", os).path.relpath(fget("os", os).path.realpath(abs_path), fget("os", os).path.realpath(oumv_ws))
+                except Exception:
+                    rel_path = fget("os", os).path.basename(abs_path)
+                brief_text = fget("_oumv_brief_text", _oumv_brief_text)(oumv_ws, rel_path, sym_clean)
+                if brief_text:
+                    try:
+                        with open(abs_path, "r", encoding="utf-8", errors="replace") as _raw_handle:
+                            raw_tokens = fget("count_tokens", count_tokens)(_raw_handle.read())
+                    except Exception:
+                        raw_tokens = max(1, fget("os", os).path.getsize(abs_path) // 4)
+                    brief_tokens = fget("count_tokens", count_tokens)(brief_text)
+                    fget("_oumv_record_delegated", _oumv_record_delegated)(
+                        tracker, "brief", rel_path, raw_tokens, brief_tokens,
+                        provenance="live" if live_bridge else "static")
+                    return {"content": [{"type": "text", "text":
+                        f"// [TS: oumv brief {rel_path}]\n{brief_text}"}], "_oumv_delegated": True}
+
+    # Explicit line range (handles single-bound start_line or end_line as well as both)
+    if start_line is not None or end_line is not None:
+        if not force_full and not sym_clean:
+            deduped = fget("_slice_dedup_response", _slice_dedup_response)(path, start_line, end_line)
+            if deduped is not None:
+                return {"content": [{"type": "text", "text": deduped}]}
+        content, err = fget("_read_line_slice", _read_line_slice)(path, start_line, end_line)
+        if err:
+            example = {"path": path, "start_line": 1, "end_line": 80}
+            if (
+                isinstance(start_line, int) and isinstance(end_line, int)
+                and end_line > 0 and start_line > end_line
+            ):
+                # The caller's own bounds, in order (v5.8.0): "lines 1-80" sent a
+                # start=200/end=100 request nowhere near what it asked for.
+                example = {"path": path, "start_line": end_line, "end_line": start_line}
+            return fget("_input_error", _input_error)(
+                "smart_read_file",
+                err,
+                fix="adjust start_line/end_line to valid 1-based bounds within the file (start_line <= end_line)",
+                example=example,
+            )
+        requested_lines = (content or "").splitlines()
+        slice_first = start_line if start_line is not None else 1
+        requested_last = slice_first + len(requested_lines) - 1 if requested_lines else max(1, slice_first - 1)
+        prefetch_block = ""
+        if not sym_clean or eff_dep_mode == "full":
+            prefetch_block, _ = fget("DependencyPrefetcher", DependencyPrefetcher).prefetch_for_file(path)
+        # One response, filled from the top and cut at the end (v5.8.0): 51
+        # ranged reads in the 2026-12-04 transcripts came back as 20 head +
+        # 15 tail lines with a hole in the middle. The prelude goes first.
+        range_hash = ""
+        if fget("_wire_bytes", _wire_bytes)(content or "") > fget("_RESPONSE_BUDGET_BYTES", _RESPONSE_BUDGET_BYTES):
+            try:
+                from tokensafe.stash import stash_block
+                _hash8, _ = stash_block(content or "", source="range_continuation")
+                range_hash = _hash8 or ""
+            except Exception:
+                range_hash = ""
+        prefetch_block, page_text, cut = fget("_page_range_slice", _page_range_slice)(
+            prefetch_block, fget("os", os).path.basename(path), slice_first, content or "", range_hash
+        )
+        slice_last = cut - 1 if cut else requested_last
+        # Only the delivered lines count as read: hunk auto-scoping and the
+        # slice dedup must not trust a line the caller never saw.
+        fget("_remember_read_window", _remember_read_window)(path, slice_first, slice_last)
+        range_label = f"{slice_first}-{slice_last}" if requested_lines else str(slice_first)
+        continuation = ""
+        if cut:
+            continuation = fget("_slice_continuation", _slice_continuation)(cut, requested_last, range_hash)
+        delivered = (
+            (prefetch_block or "")
+            + f"// [TOCP Raw Slice: lines {range_label} of {fget("os", os).path.basename(path)}]\n"
+            + page_text
+            + continuation
+        )
+        if continuation and fget("_wire_bytes", _wire_bytes)(delivered) > fget("_RESPONSE_BUDGET_BYTES", _RESPONSE_BUDGET_BYTES):
+            # The expand hash is a bonus; the response budget is hard.
+            continuation = fget("_slice_continuation", _slice_continuation)(cut, requested_last)
+            delivered = (
+                (prefetch_block or "")
+                + f"// [TOCP Raw Slice: lines {range_label} of {fget("os", os).path.basename(path)}]\n"
+                + page_text
+                + continuation
+            )
+        # A requested line range is a read, not an optimization: the caller already
+        # knew what it wanted and any agent does the same with offset/limit. Charging
+        # the whole file as the counterfactual credited 257k tokens to a 30-line read
+        # of a 29k-line file (measured in the lifetime aggregate) and hid regressions.
+        delivered_tokens = fget("count_tokens", count_tokens)(delivered)
+        tracker.record_event(
+            session_id=fget("_mcp_session_id", _mcp_session_id)(),
+            event_type="RAW_SLICE",
+            original_tokens=delivered_tokens,
+            optimized_tokens=delivered_tokens,
+            details={"file": fget("os", os).path.basename(path), "lines": range_label,
+                     "symbol": sym_clean[:120], "counterfactual": "same_range",
+                     "paged": bool(cut)}
+        )
+        return {"content": [{"type": "text", "text": delivered}]}
+
+    if symbol:
+        # Resolve the symbol against this file's declarations *before* skeletonizing.
+        # A miss used to fall through to a whole-file skeleton whose header claimed
+        # "Full body" — the caller then re-read the file anyway (measured in the
+        # OUMV agent matrix: smart_read_file saved zero read tokens).
+        scope_plan = None
+        raw_for_scope = ""
+        graph_for_scope = None
+        rel_for_scope = ""
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as _sf:
+                raw_for_scope = _sf.read()
+            graph_for_scope, rel_for_scope = fget("_graph_for_read", _graph_for_read)(path)
+            scope_plan = fget("_symbol_scope", _symbol_scope)(graph_for_scope, rel_for_scope, symbol, raw_for_scope)
+        except Exception:
+            scope_plan = None
+        if scope_plan and scope_plan["status"] in ("body_here", "absent"):
+            anchored = fget("_render_symbol_scope_miss", _render_symbol_scope_miss)(scope_plan, path, symbol, raw_for_scope)
+            fget("_remember_rendered_windows", _remember_rendered_windows)(path, anchored)
+            tracker.record_event(
+                session_id=fget("_mcp_session_id", _mcp_session_id)(),
+                event_type="SYMBOL_TEXT_ANCHOR",
+                original_tokens=fget("count_tokens", count_tokens)(raw_for_scope),
+                optimized_tokens=fget("count_tokens", count_tokens)(anchored),
+                details={
+                    "file": fget("os", os).path.basename(path),
+                    "symbol": symbol,
+                    "resolution": scope_plan["status"],
+                    "hits": len(scope_plan["hit_lines"]),
+                    "enclosing": (scope_plan["enclosing"] or ("", 0, 0))[0],
+                }
+            )
+            return {"content": [{"type": "text", "text": anchored}]}
+
+        # Team pre-warm hit: a teammate already skeletonized this symbol
+        team_skel = fget("_team_skeleton_lookup", _team_skeleton_lookup)(path, symbol, dep_mode=eff_dep_mode)
+        if team_skel:
+            raw_code = raw_for_scope
+            if not raw_code:
+                with open(path, "r", encoding="utf-8", errors="replace") as f:
+                    raw_code = f.read()
+            orig_t = fget("count_tokens", count_tokens)(raw_code)
+            skel_t = fget("count_tokens", count_tokens)(team_skel)
+            tracker.record_event(
+                session_id=fget("_mcp_session_id", _mcp_session_id)(),
+                event_type="TEAM_CACHE_HIT",
+                original_tokens=orig_t,
+                optimized_tokens=skel_t,
+                details={"file": fget("os", os).path.basename(path), "symbol": symbol, "dep_mode": eff_dep_mode, "source": "team_cache"}
+            )
+            prefetch_block = ""
+            if eff_dep_mode == "full":
+                prefetch_block, _ = fget("DependencyPrefetcher", DependencyPrefetcher).prefetch_for_file(path)
+            header = f"// [TokenSafe Team-Cached Skeleton for '{symbol}' | shared by a teammate]\n"
+            fget("_remember_symbol_window", _remember_symbol_window)(path, symbol)
+            return {"content": [{"type": "text", "text": (prefetch_block or "") + header + team_skel}]}
+
+        try:
+            if graph_for_scope is not None:
+                graph, rel_path = graph_for_scope, rel_for_scope
+            else:
+                graph, rel_path = fget("_graph_for_read", _graph_for_read)(path)
+            graph_skel = graph.graph_guided_skeletonize(
+                path,
+                target_symbol=symbol,
+                include_deps=inc_deps,
+                dep_mode=eff_dep_mode,
+                collapse_imports=(eff_dep_mode != "full"),
+                source_code=raw_for_scope or None,
+                fast_slice=True,
+            )
+            if graph_skel:
+                raw_code = raw_for_scope
+                if not raw_code:
+                    with open(path, "r", encoding="utf-8", errors="replace") as f:
+                        raw_code = f.read()
+                orig_t = fget("count_tokens", count_tokens)(raw_code)
+                skel_t = fget("count_tokens", count_tokens)(graph_skel)
+                saved = max(0, orig_t - skel_t)
+                tracker.record_event(
+                    session_id=fget("_mcp_session_id", _mcp_session_id)(),
+                    event_type="GRAPH_SKELETON",
+                    original_tokens=orig_t,
+                    optimized_tokens=skel_t,
+                    details={
+                        "file": fget("os", os).path.basename(path),
+                        "symbol": symbol,
+                        "saved_tokens": saved,
+                        "include_deps": inc_deps,
+                        "dep_mode": eff_dep_mode,
+                    }
+                )
+                if not inc_deps:
+                    dep_label = "Surgical single-symbol isolation"
+                elif eff_dep_mode == "full":
+                    dep_label = "Full body + 1-hop dependencies"
+                else:
+                    dep_label = "Full body + 1-hop signature deps"
+                # Never claim a body the renderer did not keep: the audit
+                # measured "Full body" on answers that had none.
+                _missing = fget("_declaration_missing_note", _declaration_missing_note)(path, symbol, graph_skel)
+                if _missing:
+                    dep_label = _missing
+                header = f"// [TokenSafe Graph-Guided Skeleton for '{symbol}' | {dep_label}]\n"
+                fget("_team_skeleton_prewarm", _team_skeleton_prewarm)(path, symbol, graph_skel, saved, dep_mode=eff_dep_mode)
+                prefetch_block = ""
+                if eff_dep_mode == "full":
+                    prefetch_block, _ = fget("DependencyPrefetcher", DependencyPrefetcher).prefetch_for_file(path)
+                fget("_remember_symbol_window", _remember_symbol_window)(path, symbol)
+                return {"content": [{"type": "text", "text": (prefetch_block or "") + header + graph_skel}]}
+        except Exception:
+            pass
+
+        overwrite, metrics = fget("ToolSlicer", ToolSlicer).optimize_read_file({"Path": path}, context_hint=symbol)
+        if overwrite:
+            s_line = overwrite["StartLine"]
+            e_line = overwrite["EndLine"]
+            content, _ = fget("_read_line_slice", _read_line_slice)(path, s_line, e_line)
+            prefetch_block = ""
+            if eff_dep_mode == "full":
+                prefetch_block, _ = fget("DependencyPrefetcher", DependencyPrefetcher).prefetch_for_file(path)
+            header = f"// [TOCP Targeted Window: lines {s_line}-{e_line} for '{symbol}']\n"
+            fget("_remember_read_window", _remember_read_window)(path, s_line, e_line)
+            return {"content": [{"type": "text", "text": (prefetch_block or "") + header + (content or "")}]}
+
+    # AST skeleton or bounded raw, rendered by the same helper `oumv observe`
+    # uses to seed the read cache — one renderer means a pointer always refers
+    # to text the model actually received.
+    content, orig_t, skel_t, source = fget("_default_read_text", _default_read_text)(path)
+    if source == "skeleton" and orig_t > skel_t:
+        tracker.record_event(
+            session_id=fget("_mcp_session_id", _mcp_session_id)(),
+            event_type="AST_SKELETON",
+            original_tokens=orig_t,
+            optimized_tokens=skel_t,
+            details={"target_file": fget("os", os).path.basename(path), "saved_tokens": orig_t - skel_t}
+        )
+    return {"content": [{"type": "text", "text": content}]}
+
+
+
+def handle_smart_bundle(name: str, args: dict, tracker: Any, quota: dict, is_quota_exceeded: bool) -> dict:
+    targets = args.get("targets")
+    if not isinstance(targets, list) or not targets:
+        return fget("_input_error", _input_error)(
+            "smart_read_file",
+            "missing required 'targets' array of {path, symbol} objects",
+            fix="pass a non-empty `targets` list of {path, symbol} objects",
+            example={"targets": [{"path": "src/a.py", "symbol": "Foo"}]},
+        )
+    if len(targets) > 8:
+        return fget("_input_error", _input_error)(
+            "smart_read_file",
+            "too many targets (max 8)",
+            fix="split `targets` into batches of at most 8 items",
+        )
+    if is_quota_exceeded:
+        fget("LicenseManager", LicenseManager).should_emit_quota_banner(tracker, session_id=fget("_mcp_session_id", _mcp_session_id)(), every_n_turns=5)
+        return fget("_quota_paused_result", _quota_paused_result)("smart_read_file (targets)", quota, "smart_bundle")
+
+    inc_deps, _eff_dep_mode = fget("_resolve_dep_mode", _resolve_dep_mode)(args)
+    max_tokens = fget("_safe_int", _safe_int)(fget("os", os).environ.get("TOKENSAFE_BUNDLE_MAX_TOKENS"), 6000, lo=1000, hi=50000)
+
+    active_ws = fget("_workspace_root", _workspace_root)()
+    # `root`/`cwd` were ignored here: a relative target joined the session
+    # root (possibly another repo) and then the process cwd (`/` for a
+    # GUI-spawned server), answering "File(s) not found: /pkg/x.py".
+    explicit_root = args.get("root") or args.get("cwd")
+    bundle_bases = [explicit_root, active_ws]
+    by_file: Dict[str, List[str]] = {}
+    unresolved: List[str] = []
+    for t in targets:
+        if not isinstance(t, dict) or not str(t.get("path") or "").strip():
+            return fget("_input_error", _input_error)(
+                "smart_read_file",
+                "each target must be {path: str, symbol?: str}",
+                fix="ensure every item in `targets` is an object with a non-empty `path`",
+                example={"targets": [{"path": "src/a.py", "symbol": "Foo"}]},
+            )
+        raw_p = str(t["path"]).strip()
+        if fget("os", os).path.isabs(raw_p):
+            target_p = fget("os", os).path.abspath(raw_p)
+        else:
+            resolved_p, _meta_info, _resolve_err = fget("resolve_input_path", resolve_input_path)(
+                raw_p, base=bundle_bases, mode="read", must_exist=True
+            )
+            if not resolved_p:
+                unresolved.append(raw_p)
+                continue
+            target_p = resolved_p
+        blocked_read = fget("_blocked_sensitive_read_path", _blocked_sensitive_read_path)(
+            target_p,
+            allowed_roots=[r for r in [explicit_root, active_ws, *fget("known_roots", known_roots)()] if r],
+        )
+        if blocked_read:
+            return fget("_input_error", _input_error)(
+                "smart_read_file",
+                blocked_read,
+                fix="pass project file paths inside your workspace",
+            )
+        by_file.setdefault(target_p, []).append(str(t.get("symbol") or "").strip())
+
+    missing = unresolved + [p for p in by_file if not fget("os", os).path.isfile(p)]
+    if missing:
+        base_note = next(
+            (b for b in bundle_bases if b and fget("os", os).path.dirname(fget("os", os).path.abspath(str(b))) != fget("os", os).path.abspath(str(b))),
+            None,
+        )
+        where = (
+            f" (relative paths resolved against '{fget("os", os).path.abspath(str(base_note))}')"
+            if unresolved and base_note
+            else (" (no root: pass 'root' or 'cwd' with repo-relative paths)" if unresolved else "")
+        )
+        return {"isError": True, "content": [{"type": "text", "text": f"File(s) not found: {', '.join(missing)}{where}"}]}
+
+    bundle_max_bytes = 512 * 1024
+    file_sections: List[Tuple[str, str, List[str]]] = []  # (abs_path, skeleton, import_lines)
+    dep_lines: List[str] = []
+    seen_dep_lines: set = set()
+    orig_tokens_est = 0
+
+    _imp_line_re = fget("re", re).compile(r"^\s*(?:import\s|from\s+\S+\s+import\b|use\s|using\s|#include|require(?:_relative)?\s|extern crate\s).*$", fget("re", re).MULTILINE)
+
+    for p, symbols in by_file.items():
+        try:
+            st_b = fget("os", os).stat(p)
+            with open(p, "r", encoding="utf-8", errors="replace") as f:
+                code = f.read(bundle_max_bytes)
+        except OSError as e:
+            return fget("_fallback_error", _fallback_error)("smart_bundle", f"cannot read {p}: {e}")
+        orig_tokens_est += max(200, st_b.st_size // 4)
+        ext = fget("os", os).path.splitext(p)[1].lower()
+        keep = {s for s in symbols if s} or None
+        skel = fget("Skeletonizer", Skeletonizer).skeletonize_code(code, ext, keep_symbols=keep)
+        imp_lines = sorted({m.group(0).strip() for m in _imp_line_re.finditer(skel)})
+        file_sections.append((p, skel, imp_lines))
+
+        if inc_deps and keep:
+            try:
+                graph, rel = fget("_graph_for_read", _graph_for_read)(p)
+                if graph and rel:
+                    with graph.snapshot():
+                        for sym in keep:
+                            # A class target's call edges live on its methods:
+                            # resolve every qual key under the target symbol.
+                            keys = [k for k in graph.symbols if k == f"{rel}::{sym}" or k.startswith(f"{rel}::{sym}::")]
+                            for key in keys[:12]:
+                                qual = key[len(rel) + 2:]
+                                nb = graph.get_neighborhood(qual, target_file=rel)
+                                for dep_key in sorted(nb.get("one_hop", [])):
+                                    dep_sym = graph.symbols.get(dep_key)
+                                    if not dep_sym:
+                                        continue
+                                    line = f"  {qual} -> {dep_key.split('::', 1)[-1]}: {dep_sym.signature.strip()[:160]}"
+                                    if line not in seen_dep_lines:
+                                        seen_dep_lines.add(line)
+                                        dep_lines.append(line)
+            except Exception:
+                pass
+
+    # Shared imports: lines present in 2+ files are emitted once
+    from collections import Counter
+    imp_counter = Counter()
+    for _p, _skel, imps in file_sections:
+        imp_counter.update(set(imps))
+    shared = sorted({ln for ln, cnt in imp_counter.items() if cnt >= 2 and len(ln) > 4})
+
+    parts: List[str] = []
+    if shared:
+        parts.append("// [Shared imports — deduplicated across files]")
+        parts.extend(f"  {ln}" for ln in shared[:40])
+    for p, skel, imps in file_sections:
+        body = skel
+        if shared:
+            body = "\n".join(ln for ln in body.splitlines() if ln.strip() not in shared)
+        parts.append(f"\n// ===== {fget("os", os).path.basename(p)} ({len(by_file[p])} symbol target(s)) =====")
+        parts.append(body)
+    if dep_lines:
+        parts.append("\n// [Merged 1-hop dependency signatures (deduplicated)]")
+        parts.extend(dep_lines)
+    bundle = "\n".join(parts)
+
+    bundle_t = fget("count_tokens", count_tokens)(bundle)
+    if bundle_t > max_tokens and dep_lines:
+        # Graceful degradation: drop the merged dependency signatures first
+        deps_idx = bundle.find("\n// [Merged 1-hop dependency signatures")
+        if deps_idx > 0:
+            bundle = bundle[:deps_idx] + (
+                f"\n// [TokenSafe smart_bundle: dependency signatures omitted (output cap {max_tokens} tokens)"
+                " — narrow the 'targets' list for deeper detail.]"
+            )
+        bundle_t = fget("count_tokens", count_tokens)(bundle)
+    if bundle_t > max_tokens:
+        bundle += f"\n// [TokenSafe smart_bundle: output exceeds the {max_tokens}-token cap — narrow the 'targets' list.]"
+
+    tracker.record_event(
+        session_id=fget("_mcp_session_id", _mcp_session_id)(),
+        event_type="BUNDLE",
+        original_tokens=min(orig_tokens_est, 200000),
+        optimized_tokens=bundle_t,
+        details={"files": len(by_file), "targets": len(targets), "shared_imports": len(shared), "dep_lines": len(dep_lines)}
+    )
+    return {"content": [{"type": "text", "text": bundle}]}
+
+
+
+def handle_slice_external_type(name: str, args: dict, tracker: Any, quota: dict, is_quota_exceeded: bool) -> dict:
+    pkg = str(args.get("package_name") or args.get("package") or "").strip()
+    sym = str(args.get("symbol") or args.get("type") or args.get("type_name") or "").strip()
+    proj_root = str(args.get("project_root") or "").strip() or fget("_workspace_root", _workspace_root)() or None
+    if not pkg or not sym:
+        return fget("_fallback_error", _fallback_error)("slice_external_type", "missing required 'package_name' or 'symbol' argument")
+    try:
+        from tokensafe.type_slicer import TypeSlicer
+        res = TypeSlicer.slice_package_type(pkg, sym, project_root=proj_root)
+        dts_bytes = res.pop("_dts_bytes", 0)
+        json_text = fget("json", json).dumps(res, indent=2, ensure_ascii=False)
+        opt_tokens = fget("count_tokens", count_tokens)(json_text)
+        if res.get("found"):
+            orig_tokens = max(opt_tokens, dts_bytes // 4) if dts_bytes else max(opt_tokens, 500)
+        else:
+            orig_tokens = opt_tokens
+        tracker.record_event(
+            session_id=fget("_mcp_session_id", _mcp_session_id)(),
+            event_type="TYPE_SLICE",
+            original_tokens=orig_tokens,
+            optimized_tokens=opt_tokens,
+            details={"package": pkg, "symbol": sym, "source": res.get("source", "parsed"), "found": res.get("found", False)}
+        )
+        return {"content": [{"type": "text", "text": json_text}]}
+    except Exception as e:
+        return fget("_fallback_error", _fallback_error)("slice_external_type", f"error slicing external type: {e}")
+
+

@@ -2,11 +2,27 @@
 
 from __future__ import annotations
 
+import hashlib
+import re
 from typing import List
 
 from tokensafe.review_gate import ReviewReport
 
 STICKY_COMMENT_MARKER = "<!-- tokensafe-review-brief -->"
+_VERDICT_HASH_RE = re.compile(r"<!--\s*tokensafe-verdict-hash:([a-f0-9]{8,64})\s*-->")
+
+
+def extract_verdict_hash(body_md: str) -> str:
+    """Return embedded verdict digest from a sticky PR/MR comment, if present."""
+    match = _VERDICT_HASH_RE.search(str(body_md or ""))
+    return match.group(1) if match else ""
+
+
+def with_verdict_hash(body_md: str) -> str:
+    """Ensure a deterministic <!-- tokensafe-verdict-hash:<sha12> --> footer is embedded."""
+    cleaned = _VERDICT_HASH_RE.sub("", str(body_md or "")).strip()
+    digest = hashlib.sha256(cleaned.encode("utf-8")).hexdigest()[:12]
+    return f"{cleaned}\n<!-- tokensafe-verdict-hash:{digest} -->\n"
 
 _TIER_TITLES = {
     "tier_0": "TIER 0 — Auto-Merge Eligible",
@@ -34,7 +50,7 @@ def _md_code(value: str) -> str:
 def render_markdown(report: ReviewReport) -> str:
     """Render a compact 1-screen GitHub PR brief with collapsible mechanical details."""
     if not report.allowed:
-        return f"{STICKY_COMMENT_MARKER}\n### TokenSafe Review Gatekeeper\n> {report.access_error}\n"
+        return with_verdict_hash(f"{STICKY_COMMENT_MARKER}\n### TokenSafe Review Gatekeeper\n> {report.access_error}\n")
 
     a = report.assessment
     ev = report.evidence
@@ -139,7 +155,7 @@ def render_markdown(report: ReviewReport) -> str:
             + (f" (eligible for Tier 0 auto-merge, saving ~{est_min} min review)." if report.tier == "tier_0" and report.gate_passed else f" (est. {est_min} min saved)."),
         ])
 
-    return "\n".join(lines) + "\n"
+    return with_verdict_hash("\n".join(lines) + "\n")
 
 
 def render_terminal(report: ReviewReport) -> str:

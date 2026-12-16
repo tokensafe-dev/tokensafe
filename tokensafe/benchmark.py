@@ -220,21 +220,21 @@ class BenchmarkSuite:
         ]
 
         plan_candidates = [
-            ("proxy.py", "_normalize_and_govern"),
+            ("proxy_pkg/server.py", "_normalize_and_govern"),
             ("governor.py", "resolve_epoch_limit"),
             ("cache_normalizer.py", "normalize_messages"),
             ("agent_firewall.py", "check_cache"),
-            ("proxy.py", "_normalize_and_govern"),
+            ("proxy_pkg/server.py", "_normalize_and_govern"),
             ("distiller_cache.py", "_extract_template"),
             ("skeletonizer.py", "_collapse_import_lines"),
             ("governor.py", "resolve_epoch_limit"),
-            ("graph_engine.py", "get_god_nodes"),
+            ("graph/indexer.py", "get_god_nodes"),
             ("history_compactor.py", "fold_history"),
             ("agent_firewall.py", "check_cache"),
             ("adapter_core.py", "build_context_hud"),
-            ("cli.py", "cmd_doctor"),
-            ("proxy.py", "_normalize_and_govern"),
-            ("installer.py", "install_all"),
+            ("commands/misc.py", "cmd_doctor"),
+            ("proxy_pkg/redaction.py", "model_route"),
+            ("install/repair.py", "install_all"),
             ("guard.py", "check_command"),
             ("compactor.py", "compact"),
             ("slicer.py", "slice_file"),
@@ -320,7 +320,11 @@ class BenchmarkSuite:
                     opt_chunk = (
                         graph.graph_guided_skeletonize(fpath, sym or None, dep_mode="signature", collapse_imports=True)
                         if sym
-                        else Skeletonizer.skeletonize(raw_code, fpath, collapse_imports=True)
+                        else Skeletonizer.skeletonize_code(
+                            raw_code,
+                            os.path.splitext(fpath)[1],
+                            collapse_imports=True,
+                        )
                     )
                     AgentFirewall.record_cache("kv-bench", fpath, opt_chunk, symbol=sym, tracker=tracker)
                     opt_chunk = f"(Dedup Hit #1, Saved 4,200 tokens)\nConversation ID: deadbeef-1234-5678-90ab-cdef12345678\n{opt_chunk}"

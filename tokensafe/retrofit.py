@@ -1468,7 +1468,44 @@ def _detected_entries(stack: Dict[str, Any]) -> List[Tuple[str, Dict[str, Any]]]
     ]
 
 
-def run_doctor(workspace_dir: str) -> Dict[str, Any]:
+def _probe_origin_guard(url: str) -> str:
+    """Return 'pass' if runtime rejects evil Origin (-32007/403), 'fail' if allowed, or 'error'."""
+    import urllib.request
+    import urllib.error
+
+    body = json.dumps({
+        "jsonrpc": "2.0",
+        "id": 999999,
+        "method": "oumv/handshake",
+        "params": {"protocolVersion": "1.11.0", "minVersion": "1.6.0"},
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=body,
+        headers={"Content-Type": "application/json", "Origin": "http://evil.invalid"},
+        method="POST",
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=0.6) as resp:
+            raw = resp.read(65536).decode("utf-8", "replace")
+            if resp.status in (401, 403):
+                return "pass"
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict) and isinstance(parsed.get("error"), dict):
+                    if parsed["error"].get("code") in (-32007, -32003):
+                        return "pass"
+            except Exception:
+                pass
+            return "fail"
+    except urllib.error.HTTPError as exc:
+        return "pass" if exc.code in (401, 403) else "error"
+    except Exception:
+        return "error"
+
+
+def run_doctor(workspace_dir: str, deep_check: bool = False) -> Dict[str, Any]:
     """Diagnostics for OUMV configuration, detected adapters and agent readiness."""
     stack = detect_project_stack(workspace_dir)
     conf_path = os.path.join(workspace_dir, ".tokensafe", "oumv.json")
@@ -1554,7 +1591,7 @@ def run_doctor(workspace_dir: str) -> Dict[str, Any]:
         blocking.insert(0, "OUMV is disabled (.tokensafe/oumv.json: oumv.enabled=false)")
 
     live_kinds = sorted(kind for kind, rt in runtimes.items() if rt["state"] == "live")
-    return {
+    report = {
         "workspace": workspace_dir,
         "detected_stack": stack,
         "config_present": has_config,
@@ -1570,6 +1607,71 @@ def run_doctor(workspace_dir: str) -> Dict[str, Any]:
         "ready_for_agent": ready_for_agent,
         "blocking": blocking,
     }
+    if deep_check:
+        from tokensafe.oumv_gateway import OUMVGateway
+        issues: List[str] = []
+        ws_real = os.path.realpath(os.path.abspath(workspace_dir))
+        deep: Dict[str, Any] = {
+            "descriptors": {},
+            "origin_guard": {},
+            "workspace_mismatch": False,
+        }
+        try:
+            gfile = OUMVGateway.global_runtime_file(workspace_dir)
+            if os.path.isfile(gfile):
+                with open(gfile, "r", encoding="utf-8") as fh:
+                    gdata = json.load(fh)
+                if isinstance(gdata, dict):
+                    for slot in ("frontend", "backend"):
+                        item = gdata.get(slot)
+                        if isinstance(item, dict):
+                            pid = item.get("pid")
+                            alive = OUMVGateway._pid_is_alive(pid) if pid else None
+                            deep["descriptors"][slot] = {"pid": pid, "pid_alive": alive, "url": item.get("url")}
+                            if pid and alive is False:
+                                issues.append(f"{slot} descriptor PID {pid} is dead")
+        except Exception as exc:
+            issues.append(f"descriptor check failed: {exc}")
+
+        for kind, rt in runtimes.items():
+            if rt.get("state") == "stale":
+                issues.append(f"stale runtime ({kind}): {rt.get('reason')}")
+            elif rt.get("state") == "live" and rt.get("url"):
+                url = str(rt["url"])
+                try:
+                    hs = OUMVGateway._handshake(url)
+                    if isinstance(hs, dict):
+                        info = hs.get("runtimeInfo") if isinstance(hs.get("runtimeInfo"), dict) else {}
+                        rep = info.get("workspaceRoot") or hs.get("workspaceRoot") or info.get("root") or ""
+                        if rep and os.path.realpath(os.path.abspath(rep)) != ws_real:
+                            deep["workspace_mismatch"] = True
+                            issues.append(f"{kind} workspaceRoot mismatch: expected {ws_real}, got {rep}")
+                except Exception:
+                    pass
+                og = _probe_origin_guard(url)
+                deep["origin_guard"][kind] = og
+                if og == "fail":
+                    issues.append(f"{kind} Host/Origin guard accepted untrusted Origin")
+
+        lic_info: Dict[str, Any] = {"tier": "free", "write_allowed": False}
+        try:
+            from tokensafe.license_manager import LicenseManager
+            status = LicenseManager.get_status()
+            tier = str(status.get("tier") or "free").lower()
+            lic_info = {
+                "tier": tier,
+                "active": bool(status.get("active")),
+                "write_allowed": tier in ("solo", "pro", "team", "enterprise", "unlimited"),
+            }
+        except Exception:
+            pass
+        deep["license"] = lic_info
+        if blocking:
+            issues.extend(blocking)
+        report["deep_check"] = deep
+        report["issues"] = issues
+        report["checks_passed"] = len(issues) == 0
+    return report
 
 
 class OUMVProjectContext:

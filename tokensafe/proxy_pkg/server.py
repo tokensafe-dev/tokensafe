@@ -1,0 +1,1732 @@
+"""HTTP proxy daemon, bind/origin security, request handler, and entrypoint."""
+
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import ipaddress
+import json
+import os
+import queue
+import re
+import hmac
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from typing import Any, Dict, List, Optional, Tuple
+
+from tokensafe.cache_normalizer import PromptCacheNormalizer
+from tokensafe.compactor import PromptCompactor
+from tokensafe.dashboard import Dashboard
+from tokensafe.governor import ContextGovernor
+from tokensafe.graph_engine import GraphEngine
+from tokensafe.metrics import MetricsTracker
+from tokensafe.paths import resolve_data_dir
+from tokensafe.result_ledger import fold_catalog_results, fold_tool_results
+from tokensafe.secret_redactor import SecretRedactor
+from tokensafe.thinking_fold import fold_aged_thinking
+from tokensafe.tool_pruner import _tool_name, apply_subset, detect_prune_miss
+
+from tokensafe.proxy_pkg._shared import (
+    BASE_DIR,
+    DEFAULT_PORT,
+    DEFAULT_UPSTREAM,
+    _LOOPBACK_ORIGIN_HOSTS,
+    _SELF_PORTS,
+    fget,
+    fset,
+)
+from tokensafe.proxy_pkg.governor import (
+    _CACHE_STATE_LOCK,
+    _COLD_CACHE_PENDING,
+    _FROZEN_FROM,
+    _SESSION_CACHE_WARM,
+    _apply_effort_clamp,
+    _bound_cache_state,
+    _ensure_stream_usage,
+    _record_cache_obs,
+)
+from tokensafe.proxy_pkg.providers import (
+    _anthropic_upstream_headers,
+    _endpoint_for,
+    _strip_anthropic_side_channels,
+    _translate_anthropic_error_body,
+    _translate_anthropic_json_to_openai,
+    _translate_anthropic_payload_to_openai,
+    _translate_error_body_to_responses,
+    _translate_openai_completion_to_responses,
+    _translate_openai_error_body_to_anthropic,
+    _translate_openai_json_to_anthropic,
+    _translate_openai_payload_to_anthropic,
+    _translate_responses_payload_to_openai,
+    _upstream_timeout,
+)
+from tokensafe.proxy_pkg.redaction import (
+    _TEAM_BANNER_STATS,
+    _apply_route_override,
+    _debug_payload_line,
+    _is_self_url,
+    _key_fingerprint,
+    _load_proxy_config,
+    _proxy_team_cache_allowed,
+    _proxy_team_memory_allowed,
+    _record_proxy_audit,
+    _session_id_for_request,
+    _shared_metrics_tracker,
+    _system_context_blocks,
+    _workspace_banner,
+    _workspace_brief_cached,
+    _workspace_guard_cached,
+    prepend_system_context,
+    unrouted_reason,
+    unwrap_user_prompt,
+)
+from tokensafe.proxy_pkg.streaming import (
+    BROADCASTER,
+    _AnthropicSSETranslator,
+    _ChainedSSETranslator,
+    _OpenAISSEToAnthropicTranslator,
+    _OpenAISSEToResponsesTranslator,
+)
+
+
+def _in_container() -> bool:
+    if os.path.exists("/.dockerenv") or os.path.exists("/run/.containerenv"):
+        return True
+    try:
+        with open("/proc/1/cgroup", "r", encoding="utf-8") as fh:
+            data = fh.read()
+        return any(k in data for k in ("docker", "containerd", "kubepods", "podman"))
+    except OSError:
+        return False
+
+
+def _resolve_bind_host() -> str:
+    """Interface the proxy listens on: loopback unless explicitly widened.
+
+    TOKENSAFE_HOST is the explicit switch. The generic HOST variable is set by
+    many dev setups (HOST=0.0.0.0 for a front-end dev server); honoring it on a
+    workstation turned the proxy into a LAN relay that injects the server-side
+    API keys. It is still honored inside a container, where the published-port
+    mapping is the boundary (the shipped Dockerfile uses it).
+    """
+    explicit = fget("os", os).environ.get("TOKENSAFE_HOST", "").strip()
+    if explicit:
+        return explicit
+    legacy = fget("os", os).environ.get("HOST", "").strip()
+    if legacy and fget("_in_container", _in_container)():
+        return legacy
+    return "127.0.0.1"
+
+
+_PROXY_TOKEN_ENV = "TOKENSAFE_PROXY_TOKEN"
+
+
+_ALLOW_UNAUTHENTICATED_ENV = "TOKENSAFE_PROXY_ALLOW_UNAUTHENTICATED"
+
+
+_SERVER_KEY_ENVS = (
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "GEMINI_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "TOKENSAFE_UPSTREAM_KEY",
+)
+
+
+_CONF_KEY_NAMES = (
+    "openai_api_key",
+    "anthropic_api_key",
+    "gemini_api_key",
+    "deepseek_api_key",
+    "upstream_key",
+)
+
+
+def _is_loopback_host(host: str) -> bool:
+    """True for localhost/loopback literals; an empty bind is every interface."""
+    value = (host or "").strip().lower()
+    if value.startswith("[") and value.endswith("]"):
+        value = value[1:-1]
+    if not value:
+        return False
+    if value == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(value).is_loopback
+    except ValueError:
+        return False
+
+
+def _proxy_token() -> str:
+    return str(os.environ.get(_PROXY_TOKEN_ENV) or "").strip()
+
+
+def _server_side_keys_present() -> bool:
+    if any(str(os.environ.get(name) or "").strip() for name in _SERVER_KEY_ENVS):
+        return True
+    try:
+        conf = fget("_load_proxy_config", _load_proxy_config)()
+    except Exception:
+        return False
+    return any(str(conf.get(name) or "").strip() for name in _CONF_KEY_NAMES)
+
+
+def _client_token_ok(headers: Any) -> bool:
+    """Whether a request may use the proxy's own provider keys.
+
+    No token configured keeps the loopback behaviour; when one is set, every
+    caller must present it (Bearer, x-api-key or x-tokensafe-proxy-token).
+    """
+    token = _proxy_token()
+    if not token:
+        return True
+    auth = str(headers.get("Authorization") or "")
+    supplied = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+    supplied = supplied or str(headers.get("x-api-key") or "").strip()
+    supplied = supplied or str(headers.get("x-tokensafe-proxy-token") or "").strip()
+    return bool(supplied) and hmac.compare_digest(supplied, token)
+
+
+def _validate_bind_security(host: str) -> None:
+    """Refuse a non-loopback bind that relays server-side keys unauthenticated."""
+    if _is_loopback_host(host):
+        return
+    allow = str(os.environ.get(_ALLOW_UNAUTHENTICATED_ENV) or "").strip().lower()
+    if allow in ("1", "true", "yes", "on"):
+        print(
+            f"[TokenSafe] WARNING: proxy bound to {host} without client authentication "
+            f"({_ALLOW_UNAUTHENTICATED_ENV} is set). Anyone who can reach the port can "
+            "spend the configured provider keys."
+        )
+        return
+    if not _server_side_keys_present() or _proxy_token():
+        return
+    raise SystemExit(
+        f"TokenSafe proxy: refusing to bind {host} with server-side provider keys and no "
+        f"{_PROXY_TOKEN_ENV}. Bind 127.0.0.1, set {_PROXY_TOKEN_ENV}, or set "
+        f"{_ALLOW_UNAUTHENTICATED_ENV}=1 when a trusted front proxy authenticates callers."
+    )
+
+
+_MAX_BODY_BYTES = int(os.environ.get("TOKENSAFE_PROXY_MAX_BODY_MB", "64")) * 1024 * 1024
+
+
+_MAX_CONCURRENT_REQUESTS = int(os.environ.get("TOKENSAFE_PROXY_MAX_CONCURRENCY", "64"))
+
+
+_REQUEST_SEMAPHORE = threading.BoundedSemaphore(_MAX_CONCURRENT_REQUESTS)
+
+
+_CLIENT_IDLE_TIMEOUT_S = float(os.environ.get("TOKENSAFE_PROXY_CLIENT_TIMEOUT", "60"))
+
+
+class _BodyTooLarge(Exception):
+    """Request body exceeded the daemon cap; answered with 413."""
+
+
+DEFAULT_HOST = _resolve_bind_host()
+
+
+def _origin_allowed(origin: str, custom_origins: str = "") -> bool:
+    """Exact scheme+host match for the browser Origin header (port free on loopback).
+
+    A `startswith("http://localhost")` test also accepted
+    `http://localhost.evil.com`, a host the attacker controls.
+    """
+    try:
+        parsed = urllib.parse.urlsplit(origin.strip())
+    except ValueError:
+        return False
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").lower()
+    if not scheme or not host:
+        return False
+    if scheme == "http" and host in _LOOPBACK_ORIGIN_HOSTS:
+        return True
+    if scheme == "https" and host == "tokensafe.dev":
+        return True
+    origin_norm = f"{scheme}://{parsed.netloc.lower()}"
+    for allowed in (o.strip() for o in (custom_origins or "").split(",")):
+        if not allowed:
+            continue
+        try:
+            a = urllib.parse.urlsplit(allowed)
+        except ValueError:
+            continue
+        if a.scheme and a.netloc and origin_norm == f"{a.scheme.lower()}://{a.netloc.lower()}":
+            return True
+    return False
+
+
+def _host_matches(host: str, domain: str) -> bool:
+    """Exact domain or subdomain match (never substring match)."""
+    clean = (host or "").strip().lower().rstrip(".")
+    target = (domain or "").strip().lower().rstrip(".")
+    return bool(clean and target) and (clean == target or clean.endswith("." + target))
+
+
+def _is_http_upstream_url(url: str) -> bool:
+    """True only for http:// or https:// URLs with a non-empty hostname."""
+    try:
+        parsed = urllib.parse.urlsplit(str(url or "").strip())
+    except ValueError:
+        return False
+    return (parsed.scheme or "").lower() in ("http", "https") and bool(parsed.hostname)
+
+
+class TokenSafeProxyHandler(BaseHTTPRequestHandler):
+    """Handles HTTP requests and proxies /v1/chat/completions with token optimization."""
+    # A client that stops reading must not park a handler thread for the
+    # lifetime of the process; BaseHTTPRequestHandler applies this to the
+    # client socket (reads of the request and writes of the response).
+    timeout = _CLIENT_IDLE_TIMEOUT_S
+    # Set once a status line has gone out: later error paths must not try a
+    # second response on an already-started stream.
+    _headers_sent = False
+    def log_message(self, format, *args):
+        # Mute noisy default server logs
+        pass
+
+    def _valid_host(self) -> bool:
+        """Reject DNS-rebinding Host headers when bound to a loopback address."""
+        raw_host = (self.headers.get("Host") or "").strip().lower()
+        if not raw_host:
+            return True
+        server = getattr(self, "server", None)
+        addr = getattr(server, "server_address", None)
+        if not addr or len(addr) < 2:
+            return True
+        bound_host, port = str(addr[0]), addr[1]
+        if not _is_loopback_host(bound_host):
+            return True
+        allowed_hosts = {"127.0.0.1", "localhost", "[::1]", "::1"}
+        for custom in (os.environ.get("TOKENSAFE_ALLOWED_ORIGINS") or "").split(","):
+            custom = custom.strip()
+            if not custom:
+                continue
+            try:
+                h = (urllib.parse.urlsplit(custom).hostname or "").lower()
+                if h:
+                    allowed_hosts.add(h)
+            except ValueError:
+                continue
+        allowed = set()
+        for h in allowed_hosts:
+            allowed.add(h)
+            allowed.add(f"{h}:{port}")
+        if raw_host not in allowed:
+            self._send_json_error(403, "Forbidden: Untrusted Host header rejected")
+            return False
+        return True
+
+    def _validate_origin(self) -> bool:
+        """Protects against DNS rebinding and cross-origin attacks from arbitrary browser origins."""
+        origin = self.headers.get("Origin", "")
+        if origin and not _origin_allowed(origin, os.environ.get("TOKENSAFE_ALLOWED_ORIGINS", "")):
+            self.send_response(403)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"error": "Forbidden: Untrusted cross-origin request rejected"}')
+            return False
+        return True
+
+    def _authorize_client(self) -> bool:
+        """401 unless the caller presents TOKENSAFE_PROXY_TOKEN (when configured)."""
+        if not _client_token_ok(self.headers):
+            self._send_json_error(401, f"Unauthorized: {_PROXY_TOKEN_ENV} is required")
+            return False
+        self._consume_proxy_token()
+        return True
+
+    def _consume_proxy_token(self) -> None:
+        """Drop a credential that was the proxy token, not a provider key.
+
+        Downstream code treats Authorization/x-api-key as the caller's own
+        provider key; if the token stayed there it would be forwarded upstream
+        instead of the resolved server-side key.
+        """
+        token = _proxy_token()
+        if not token:
+            return
+        for header in ("Authorization", "x-api-key", "x-tokensafe-proxy-token"):
+            value = str(self.headers.get(header) or "").strip()
+            if not value:
+                continue
+            candidate = value[7:].strip() if header == "Authorization" and value.lower().startswith("bearer ") else value
+            if hmac.compare_digest(candidate, token):
+                del self.headers[header]
+
+    def _send_status_json(self):
+        """Local, network-free view of the daemon and its team-cache state.
+
+        `/metrics` answers what the proxy saved. What an operator could not see
+        is whether the proxy participates in Team Cloud at all and, when it
+        does not, which of the three gates (kill switch, consent, tier) closed
+        — each fails silently on the request path by design."""
+        try:
+            port = self.server.server_address[1]
+        except Exception:
+            port = DEFAULT_PORT
+        team: Dict[str, Any] = {
+            "enabled": fget("_proxy_team_cache_allowed", _proxy_team_cache_allowed)(),
+            "kill_switch": os.environ.get("TOKENSAFE_PROXY_TEAM_CACHE", "1"),
+            "shares": [
+                "ARCH_INDEX: architecture banner, repo + commit scoped",
+                "TEAM_MISTAKE: read-only, the team half of the anti-stuck guard",
+            ],
+            "banner": dict(_TEAM_BANNER_STATS),
+            "team_memory": {
+                "enabled": fget("_proxy_team_memory_allowed", _proxy_team_memory_allowed)(),
+                "kill_switch": os.environ.get("TOKENSAFE_PROXY_TEAM_MEMORY", "1"),
+                "injects": "local dead-ends always; the team half only when enabled",
+            },
+        }
+        try:
+            from tokensafe.team_cache import TeamCache
+
+            team["consent"] = bool(TeamCache._consent_allowed("ARCH_INDEX"))
+            team["team_tier"] = bool(TeamCache._is_team_tier()[0])
+            team["team_memory"]["consent"] = bool(TeamCache._consent_allowed("TEAM_MISTAKE"))
+        except Exception:
+            team["consent"] = None
+            team["team_tier"] = None
+        body = json.dumps(
+            {
+                "proxy": {
+                    "state": "active",
+                    "port": port,
+                    "max_body_bytes": _MAX_BODY_BYTES,
+                    "max_concurrency": _MAX_CONCURRENT_REQUESTS,
+                    "client_timeout_s": _CLIENT_IDLE_TIMEOUT_S,
+                },
+                "team_cache": team,
+            },
+            indent=2,
+        ).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        if not self._valid_host():
+            return
+        if not self._validate_origin():
+            return
+
+        if self.path == "/health":
+            payload_bytes = json.dumps({"status": "active", "proxy": "tokensafe"}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload_bytes)))
+            self.end_headers()
+            self.wfile.write(payload_bytes)
+            return
+
+        if not self._authorize_client():
+            return
+
+        if self.path in ("/v1/models", "/models"):
+            # Some agent harnesses probe /v1/models on connect before chatting.
+            # The proxy is transparent about upstream models, so we serve a
+            # minimal OpenAI-shaped empty catalog instead of a 404.
+            body = json.dumps({"object": "list", "data": []}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        if self.path in ("/", "/dashboard", "/dashboard.html"):
+            tracker = fget("_shared_metrics_tracker", _shared_metrics_tracker)()
+            html_bytes = Dashboard(tracker).render_html().encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(html_bytes)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header(
+                "Content-Security-Policy",
+                "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
+                "img-src data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+            )
+            self.end_headers()
+            self.wfile.write(html_bytes)
+
+        elif self.path in ("/metrics", "/api/metrics"):
+            tracker = fget("_shared_metrics_tracker", _shared_metrics_tracker)()
+            summary = tracker.get_summary()
+            summary_bytes = json.dumps(summary, indent=2).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(summary_bytes)))
+            self.end_headers()
+            self.wfile.write(summary_bytes)
+
+        elif self.path in ("/api/events", "/events"):
+            tracker = fget("_shared_metrics_tracker", _shared_metrics_tracker)()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "keep-alive")
+            req_origin = (self.headers.get("Origin") or "").strip()
+            if req_origin:
+                self.send_header("Access-Control-Allow-Origin", req_origin)
+                self.send_header("Vary", "Origin")
+            self.end_headers()
+
+            q = BROADCASTER.subscribe()
+            try:
+                initial_summary = tracker.get_summary()
+                init_msg = f"event: init\ndata: {json.dumps(initial_summary, ensure_ascii=False)}\n\n"
+                self.wfile.write(init_msg.encode("utf-8"))
+                self.wfile.flush()
+
+                while True:
+                    try:
+                        msg = q.get(timeout=15.0)
+                        self.wfile.write(msg.encode("utf-8"))
+                        self.wfile.flush()
+                    except queue.Empty:
+                        self.wfile.write(b": heartbeat\n\n")
+                        self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            finally:
+                BROADCASTER.unsubscribe(q)
+            return
+
+        elif self.path in ("/api/status", "/status"):
+            self._send_status_json()
+
+        else:
+            err_bytes = b'{"error": "Not found"}'
+            self.send_response(404)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(err_bytes)))
+            self.end_headers()
+            self.wfile.write(err_bytes)
+
+    def do_POST(self):
+        if not self._valid_host():
+            return
+        if not self._validate_origin():
+            return
+
+        if not self._authorize_client():
+            return
+
+        # /v1/messages/count_tokens is a token-count helper, not a completion.
+        # It used to match the /v1/messages branch, run the whole optimization
+        # pipeline and return a real (billed) completion where the client
+        # expected {"input_tokens": n}. Forward it untouched.
+        if self.path.split("?", 1)[0].rstrip("/").endswith("/v1/messages/count_tokens"):
+            self._touch_proxy_heartbeat()
+            self.handle_count_tokens()
+            return
+
+        if self.path.startswith("/v1/chat/completions"):
+            self._touch_proxy_heartbeat()
+            self.handle_chat_completions()
+        elif self.path.startswith("/v1/messages"):
+            # Anthropic-shape ingest (Claude Code points ANTHROPIC_BASE_URL here):
+            # translate to the internal OpenAI form, run the same optimization
+            # pipeline, and translate the response back to Anthropic shape.
+            if not self._ingest_anthropic_body():
+                return
+            self._touch_proxy_heartbeat()
+            self.handle_chat_completions()
+        elif self.path.startswith("/v1/responses"):
+            # Codex (`wire_api = "responses"`) talks only this dialect: fold the
+            # request into the chat form the pipeline uses, then rebuild the
+            # answer as Responses items and events.
+            if not self._ingest_responses_body():
+                return
+            self._touch_proxy_heartbeat()
+            self.handle_chat_completions()
+        else:
+            self.send_response(404)
+            self.end_headers()
+
+    def _ingest_anthropic_body(self) -> bool:
+        """Translates the request body from Anthropic /v1/messages shape to the
+        internal OpenAI chat-completions shape. Returns False after sending an
+        error response when the payload is invalid."""
+        try:
+            body = self._read_request_body()
+            payload = json.loads(body.decode("utf-8"))
+            if not isinstance(payload, dict) or not isinstance(payload.get("messages"), list):
+                raise ValueError("JSON body must be an Anthropic messages object")
+        except _BodyTooLarge:
+            self._send_json_error(413, "Request body too large")
+            return False
+        except Exception as e:
+            self._send_json_error(400, f"Invalid /v1/messages payload: {e}")
+            return False
+        try:
+            openai_payload = _translate_anthropic_payload_to_openai(payload)
+        except Exception as e:
+            try:
+                sys.stderr.write(_debug_payload_line("translate fail", payload, preview_chars=800))
+            except Exception:
+                pass
+            self._send_json_error(400, f"Failed to translate Anthropic payload: {e}")
+            return False
+        self._client_shape = "anthropic"
+        # Hand the translated body to handle_chat_completions directly: the
+        # original Content-Length header no longer matches the new bytes.
+        self._ingested_body = json.dumps(openai_payload, ensure_ascii=False).encode("utf-8")
+        return True
+
+    def _ingest_responses_body(self) -> bool:
+        """Translates a /v1/responses request into the internal chat shape.
+
+        Returns False after sending an error response when the payload is
+        invalid. Empty `input` with no messages is refused the way the upstream
+        would refuse it, instead of forwarding a request that cannot answer.
+        """
+        try:
+            body = self._read_request_body()
+            payload = json.loads(body.decode("utf-8"))
+            if not isinstance(payload, dict):
+                raise ValueError("JSON body must be a Responses object")
+            if payload.get("input") is None and payload.get("messages") is None:
+                raise ValueError("`input` is required")
+        except _BodyTooLarge:
+            self._send_json_error(413, "Request body too large")
+            return False
+        except Exception as e:
+            self._send_json_error(400, f"Invalid /v1/responses payload: {e}")
+            return False
+        try:
+            openai_payload = _translate_responses_payload_to_openai(payload)
+        except Exception as e:
+            try:
+                sys.stderr.write(_debug_payload_line("responses translate fail", payload, preview_chars=800))
+            except Exception:
+                pass
+            self._send_json_error(400, f"Failed to translate Responses payload: {e}")
+            return False
+        self._client_shape = "responses"
+        self._ingested_body = json.dumps(openai_payload, ensure_ascii=False).encode("utf-8")
+        return True
+
+    def handle_count_tokens(self):
+        """Forwards POST /v1/messages/count_tokens to the routed upstream.
+
+        The response is a small {"input_tokens": n} object and must never be
+        turned into a chat completion. Routing, key precedence and the
+        misroute guard are the same as for /v1/messages.
+        """
+        try:
+            body = self._read_request_body()
+        except _BodyTooLarge:
+            self._send_json_error(413, "Request body too large")
+            return
+        except Exception as e:
+            self._send_json_error(400, f"Invalid request body: {e}")
+            return
+        try:
+            payload = json.loads(body.decode("utf-8")) if body else {}
+        except Exception as e:
+            self._send_json_error(400, f"Invalid JSON payload: {e}")
+            return
+        if not isinstance(payload, dict):
+            self._send_json_error(400, "JSON body must be an object")
+            return
+        auth_header = self.headers.get("Authorization", "")
+        incoming_key = auth_header[7:].strip() if auth_header.lower().startswith("bearer ") else ""
+        if not incoming_key:
+            try:
+                incoming_key = self.headers.get("x-api-key", "") or ""
+            except Exception:
+                incoming_key = ""
+        active_model = str(payload.get("model") or "")
+        custom_url = fget("_apply_route_override", _apply_route_override)(
+            incoming_key, os.environ.get("TOKENSAFE_UPSTREAM_URL", ""), active_model
+        )
+        unrouted = fget("unrouted_reason", unrouted_reason)(custom_url, incoming_key, active_model)
+        if unrouted:
+            self._send_json_error(502, unrouted)
+            return
+        upstream_url, resolved_key = self._resolve_upstream(fget("_load_proxy_config", _load_proxy_config)(), custom_url)
+        if not _is_http_upstream_url(upstream_url):
+            self._send_json_error(502, "TokenSafe proxy: invalid upstream URL scheme")
+            return
+        if _is_self_url(upstream_url):
+            self._send_json_error(502, "TokenSafe proxy: upstream route points at the proxy itself")
+            return
+        if self._detect_provider(upstream_url) != "anthropic":
+            self._send_json_error(400, "count_tokens requires an Anthropic-compatible upstream")
+            return
+        endpoint = _endpoint_for(upstream_url, "anthropic").rstrip("/") + "/count_tokens"
+        headers = {"Content-Type": "application/json", "Accept-Encoding": "identity"}
+        headers.update(_anthropic_upstream_headers(self.headers, auth_header, resolved_key))
+        req = urllib.request.Request(
+            endpoint,
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            headers=headers,
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=_upstream_timeout(False)) as resp:
+                data = resp.read()
+                self.send_response(resp.status)
+                self._headers_sent = True
+                for k, v in resp.getheaders():
+                    if k.lower() in ("content-type", "content-length"):
+                        self.send_header(k, v)
+                self.end_headers()
+                self.wfile.write(data)
+        except urllib.error.HTTPError as e:
+            with e:
+                err_body = e.read()
+                ctype = e.headers.get("Content-Type", "application/json") if e.headers else "application/json"
+            self.send_response(e.code)
+            self._headers_sent = True
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(err_body)))
+            self.end_headers()
+            try:
+                self.wfile.write(err_body)
+            except (BrokenPipeError, ConnectionResetError):
+                self.close_connection = True
+        except Exception as e:
+            self._send_json_error(502, f"Upstream proxy error: {type(e).__name__}")
+
+    @staticmethod
+    def _touch_proxy_heartbeat():
+        """Marks the proxy as actively serving agent traffic.
+
+        Lifecycle hooks read this marker to skip their own prompt compaction:
+        when the proxy is in the loop it REPLACES the last user message with the
+        TOCP form, so hook-side injection would double-count the same prompt."""
+        try:
+            marker = fget("os", os).path.join(fget("resolve_data_dir", resolve_data_dir)(), ".proxy_active")
+            with open(marker, "w", encoding="utf-8") as f:
+                f.write(str(int(__import__("time").time())))
+        except Exception:
+            pass
+        fget("_rotate_proxy_log_if_needed", _rotate_proxy_log_if_needed)()
+
+    def _read_request_body(self) -> bytes:
+        """Reads the request body, refusing anything larger than the daemon cap.
+
+        A local service any process can reach must not allocate a body of
+        arbitrary size, and a chunked stream must not run forever: both used to
+        grow without a bound. Raises `_BodyTooLarge` so the caller can answer
+        413 instead of reading the body into memory first.
+        """
+        te = str(self.headers.get("Transfer-Encoding", "")).lower()
+        if "chunked" in te:
+            chunks: List[bytes] = []
+            total = 0
+            while True:
+                line = self.rfile.readline(1024)
+                if not line:
+                    break
+                size_str = line.split(b";", 1)[0].strip()
+                try:
+                    chunk_size = int(size_str, 16)
+                except ValueError:
+                    raise ValueError("invalid chunk size")
+                if chunk_size < 0:
+                    raise ValueError("negative chunk size")
+                if chunk_size == 0:
+                    while True:
+                        trailer = self.rfile.readline(1024)
+                        if not trailer or trailer in (b"\r\n", b"\n"):
+                            break
+                    break
+                total += chunk_size
+                if total > fget("_MAX_BODY_BYTES", _MAX_BODY_BYTES):
+                    raise _BodyTooLarge()
+                chunks.append(self.rfile.read(chunk_size))
+                self.rfile.readline()  # trailing CRLF
+            return b"".join(chunks)
+        try:
+            content_len = int(self.headers.get("Content-Length", 0))
+        except (TypeError, ValueError):
+            raise ValueError("invalid Content-Length")
+        if content_len < 0:
+            raise ValueError("negative Content-Length")
+        if content_len > fget("_MAX_BODY_BYTES", _MAX_BODY_BYTES):
+            raise _BodyTooLarge()
+        return self.rfile.read(content_len)
+
+    def _send_json_error(self, status_code: int, message: str):
+        try:
+            sys.stderr.write(f"[TokenSafe] {self.command} {self.path} -> {status_code}: {message}\n")
+        except Exception:
+            pass
+        if getattr(self, "_headers_sent", False):
+            # The response has already started (an SSE stream, or a partially
+            # written body): a second status line raises CannotSendHeader and
+            # buries the real cause under a socketserver traceback. Close
+            # instead, and leave the diagnosis in the log line above.
+            self.close_connection = True
+            return
+        # Anthropic-dialect clients (ZCode /v1/messages) expect the Anthropic
+        # error envelope; OpenAI-shape clients keep the flat {"error": ...} form.
+        client_shape = getattr(self, "_client_shape", "") or (
+            "anthropic" if self.path.rstrip("/").endswith("/v1/messages")
+            else "responses" if "/v1/responses" in self.path
+            else ""
+        )
+        if client_shape == "anthropic":
+            err_type = "api_error" if status_code >= 500 else "invalid_request_error"
+            err_body: Dict[str, Any] = {"type": "error", "error": {"type": err_type, "message": message}}
+        elif client_shape == "responses":
+            # Codex reads `error.message`; a flat {"error": "..."} string breaks
+            # its parser and surfaces as "unexpected error" with no cause.
+            err_type = "server_error" if status_code >= 500 else "invalid_request_error"
+            err_body = {"error": {"message": message, "type": err_type, "code": None}}
+        else:
+            err_body = {"error": message}
+        err_bytes = json.dumps(err_body).encode("utf-8")
+        # Client may have already hung up (BrokenPipeError in the traceback log
+        # used to bury the real cause under a full socketserver dump).
+        try:
+            self.send_response(status_code)
+            self._headers_sent = True
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(err_bytes)))
+            self.end_headers()
+            self.wfile.write(err_bytes)
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
+
+    def handle_chat_completions(self):
+        try:
+            body = getattr(self, "_ingested_body", None)
+            if body is None:
+                body = self._read_request_body()
+            payload = json.loads(body.decode("utf-8"))
+            if not isinstance(payload, dict):
+                raise ValueError("JSON body must be an object")
+        except _BodyTooLarge:
+            self._send_json_error(413, "Request body too large")
+            return
+        except Exception as e:
+            self._send_json_error(400, f"Invalid JSON payload: {e}")
+            return
+
+        proxy_tracker = fget("_shared_metrics_tracker", _shared_metrics_tracker)()
+        from tokensafe.license_manager import LicenseManager
+        quota = LicenseManager.check_quota(proxy_tracker)
+        is_quota_exceeded = bool(quota.get("is_quota_exceeded", False))
+
+        # 1. Local Secret Redaction: Scrub credentials across all messages before dispatch (always active)
+        messages = payload.get("messages", [])
+        # messages, the Anthropic `system` field and tool schemas: a secret in
+        # tool_calls arguments or a tool description used to go upstream in
+        # clear because only text blocks were walked.
+        secrets_scrubbed = SecretRedactor.redact_payload(payload)
+        if secrets_scrubbed > 0:
+            print(f"[TokenSafe] Scrubbed {secrets_scrubbed} sensitive secret(s) from payload before transmission.")
+
+        # Stage-local stats init: kept defined even when the quota gate skips
+        # the stages below (the CACHE_OBS signature reads them afterwards).
+        ledger_stats: Dict[str, Any] = {}
+        think_stats: Dict[str, Any] = {}
+        gov_stats: Dict[str, Any] = {}
+        prompt_mutated = False
+        clamped_effort: Optional[str] = None
+
+        # 1.2 Resolve Multi-Provider Upstream & API Key early so ROI gates and
+        #     effort clamping know the exact upstream provider, model, and warm-cache state.
+        auth_header = self.headers.get("Authorization", "")
+        incoming_key = auth_header[7:].strip() if auth_header.lower().startswith("bearer ") else ""
+        if not incoming_key:
+            try:
+                incoming_key = self.headers.get("x-api-key", "") or ""
+            except Exception:
+                incoming_key = ""
+        active_model = str(payload.get("model") or "")
+        custom_url = fget("_apply_route_override", _apply_route_override)(
+            incoming_key, os.environ.get("TOKENSAFE_UPSTREAM_URL", ""), active_model
+        )
+        # A wired proxy that cannot place this request must say so. Falling back
+        # to DEFAULT_UPSTREAM (api.deepseek.com) forwards another provider's
+        # traffic — and model — to an unrelated account, which answers an opaque
+        # 400 instead of "this key has no route".
+        unrouted = fget("unrouted_reason", unrouted_reason)(custom_url, incoming_key, active_model)
+        if unrouted:
+            self._send_json_error(502, unrouted)
+            return
+
+        conf_keys = fget("_load_proxy_config", _load_proxy_config)()
+
+        upstream_url, resolved_key = self._resolve_upstream(conf_keys, custom_url)
+        if not _is_http_upstream_url(upstream_url):
+            self._send_json_error(502, "TokenSafe proxy: invalid upstream URL scheme")
+            return
+        provider = self._detect_provider(upstream_url)
+        client_anthropic = getattr(self, "_client_shape", "") == "anthropic"
+        client_responses = getattr(self, "_client_shape", "") == "responses"
+        # Routes and provider bases name a base URL; the request needs one
+        # endpoint. Anthropic-dialect upstreams take /v1/messages, everything
+        # else /chat/completions — the proxy translates the client's dialect.
+        upstream_url = _endpoint_for(upstream_url, "anthropic" if provider == "anthropic" else "openai")
+        upstream_model = os.environ.get("TOKENSAFE_UPSTREAM_MODEL", "").strip()
+        if upstream_model:
+            payload["model"] = upstream_model
+
+        # `active_model` is resolved above (before the routing guard); a
+        # TOKENSAFE_UPSTREAM_MODEL override may still rewrite it here.
+        active_model = str(payload.get("model") or "")
+        cache_state_key = (_key_fingerprint(incoming_key or resolved_key), active_model)
+        key_fp = cache_state_key[0]
+        proxy_session_id = _session_id_for_request(
+            self.headers, payload, key_fp, active_model
+        )
+        frozen_state_key = (key_fp, active_model, proxy_session_id)
+        with _CACHE_STATE_LOCK:
+            session_cache_warm = _SESSION_CACHE_WARM.get(cache_state_key)
+            cold_restart = _COLD_CACHE_PENDING.pop(cache_state_key, False)
+            frozen_from = _FROZEN_FROM.get(frozen_state_key)
+            if cold_restart:
+                _FROZEN_FROM.pop(frozen_state_key, None)
+                frozen_from = None
+        if frozen_from is not None and frozen_from > len(messages):
+            # History shrank (rewind/new turn tree): drop stale boundary.
+            frozen_from = None
+        active_epoch_cut = (
+            ContextGovernor.active_epoch_cut(proxy_session_id, messages)
+            if messages and not is_quota_exceeded
+            else None
+        )
+        # Turns before an active Epoch Ledger cut are discarded by Stage 5 anyway;
+        # folding them wastes work and triggers false mutation flags.
+        stage_frozen_from = (
+            max(frozen_from or 0, active_epoch_cut)
+            if active_epoch_cut is not None
+            else frozen_from
+        )
+        if cold_restart:
+            print("[TokenSafe] Cold prompt cache detected — forcing a history fold to shrink the uncached bill.")
+
+        # 1.5 Tool Result Ledger: fold aged, oversized tool results into compact
+        #     anchors + local archive (idempotent via marker; cache-aware ROI gate).
+        if messages and not is_quota_exceeded:
+            try:
+                messages, ledger_stats = fold_tool_results(
+                    messages,
+                    model=active_model,
+                    provider=provider,
+                    cache_warm=session_cache_warm,
+                    force_fold=cold_restart,
+                    frozen_from=stage_frozen_from,
+                )
+                payload["messages"] = messages
+                if ledger_stats.get("folded"):
+                    print(
+                        f"[TokenSafe] Tool Result Ledger: folded {ledger_stats['folded']} result(s), "
+                        f"~{ledger_stats['saved_tokens']} input tokens lighter."
+                    )
+            except Exception:
+                pass
+
+        # 1.55 String Catalog Policy: a tool result that is an i18n catalog is
+        #      replaced by a digest immediately, regardless of age. This is the
+        #      only stage that sees native host reads (read_file), so it runs
+        #      even when the license quota is exhausted — it lowers the bill.
+        if messages:
+            try:
+                messages, catalog_stats = fold_catalog_results(messages)
+                payload["messages"] = messages
+                if catalog_stats.get("folded"):
+                    print(
+                        f"[TokenSafe] String catalogs: folded {catalog_stats['folded']} result(s), "
+                        f"~{catalog_stats['saved_tokens']} input tokens lighter."
+                    )
+            except Exception:
+                pass
+
+        # 1.56 OUMV read advisory: the result that just came back is a whole file
+        #      in a stack OUMV can answer without re-reading it. Appended to the
+        #      trailing result only — the tail is not a cached prefix, so the
+        #      KV-cache still holds — and once per session per workspace. This
+        #      informs and never executes OUMV: the proxy stays a pass-through.
+        if messages:
+            try:
+                from tokensafe.proxy_oumv_nudge import append_read_advisory
+
+                messages, oumv_nudge_stats = append_read_advisory(
+                    messages, session_id=proxy_session_id
+                )
+                if oumv_nudge_stats.get("nudged"):
+                    payload["messages"] = messages
+                    print(
+                        f"[TokenSafe] OUMV advisory: {oumv_nudge_stats.get('provider')}/"
+                        f"{oumv_nudge_stats.get('framework')} read result annotated."
+                    )
+            except Exception:
+                pass
+
+        # 1.6 Aged Thinking Fold (enabled by default; opt-out TOKENSAFE_FOLD_THINKING=0):
+        #     collapse extended-thinking payloads of aged assistant turns into
+        #     one-line stubs, gated by the same cache-break ROI check.
+        if messages and not is_quota_exceeded:
+            try:
+                messages, think_stats = fold_aged_thinking(
+                    messages,
+                    model=active_model,
+                    provider=provider,
+                    cache_warm=session_cache_warm,
+                    frozen_from=stage_frozen_from,
+                )
+                payload["messages"] = messages
+                if think_stats.get("folded"):
+                    print(
+                        f"[TokenSafe] Aged thinking folded: {think_stats['folded']} turn(s), "
+                        f"~{think_stats['saved_tokens']} input tokens lighter."
+                    )
+            except Exception:
+                pass
+
+        # 2. Ingress Optimization: REPLACE the last message with its TOCP form
+        #    ONLY when the latest message is an actual user prompt (never mutate an
+        #    older cached user turn mid-tool-loop).
+        if messages and not is_quota_exceeded and messages[-1].get("role") == "user":
+            msg = messages[-1]
+            # Anthropic messages carry a block list; the prompt text lives in the
+            # non-synthetic text block and must be staged/compacted in place, leaving
+            # tool_result, <system-reminder>, and [TokenSafe hook output] blocks untouched.
+            raw_prompt, _set_prompt = fget("unwrap_user_prompt", unwrap_user_prompt)(msg)
+            if _set_prompt is not None and raw_prompt:
+                from tokensafe.injection_frame import (
+                    extract_user_text as _extract_user_text,
+                    has_synthetic_frames as _has_synthetic_frames,
+                    replace_user_text as _replace_user_text,
+                )
+
+                has_frames = _has_synthetic_frames(raw_prompt)
+                user_only = _extract_user_text(raw_prompt) if has_frames else raw_prompt
+                if user_only.strip():
+                    staged = None
+                    try:
+                        from tokensafe.ingress_staging import stage as _stage_ingress
+
+                        staged = _stage_ingress(user_only, agent="proxy", session_id=proxy_session_id)
+                    except Exception:
+                        staged = None
+                    if staged:
+                        # The proxy is the one ingress path that discards the original
+                        # in place; the handle is what keeps it recoverable.
+                        _set_prompt(
+                            _replace_user_text(raw_prompt, staged["context_text"])
+                            if has_frames
+                            else staged["context_text"]
+                        )
+                        prompt_mutated = True
+                        try:
+                            proxy_tracker.record_event(
+                                session_id=proxy_session_id,
+                                event_type="PROMPT",
+                                original_tokens=staged["original_tokens"],
+                                optimized_tokens=staged["injected_tokens"],
+                                details={
+                                    "mode": "proxy_ingress",
+                                    "hash": staged["hash"],
+                                    "sections": len(staged["sections"]),
+                                    "tier": "INGRESS",
+                                },
+                                measurement="measured",
+                            )
+                            from tokensafe.telemetry_sync import TelemetrySync
+                            TelemetrySync.sync_background(throttle_seconds=5.0)
+                        except Exception:
+                            pass
+                    else:
+                        # Compact only the user's own text; synthetic frames are
+                        # reattached verbatim, never fed to the compactor.
+                        # Never rewrite short conversational prompts in place:
+                        # stripping stopwords saves <25 tokens while mangling
+                        # grammar (e.g. Russian clauses) and breaking next-turn
+                        # KV-cache when the client resends the raw user message.
+                        compaction = PromptCompactor.compact(user_only, enable_distill=False)
+                        has_structured_intent = (
+                            compaction.get("action") != "TASK"
+                            or bool(compaction.get("target_file"))
+                            or bool(compaction.get("symbol"))
+                        )
+                        if (
+                            compaction["original_tokens"] >= 80
+                            and compaction["saved_tokens"] >= 25
+                            and has_structured_intent
+                        ):
+                            _set_prompt(
+                                _replace_user_text(raw_prompt, compaction["compact_text"])
+                                if has_frames
+                                else compaction["compact_text"]
+                            )
+                            prompt_mutated = True
+                            try:
+                                proxy_tracker.record_event(
+                                    session_id=proxy_session_id,
+                                    event_type="PROMPT",
+                                    original_tokens=compaction["original_tokens"],
+                                    optimized_tokens=compaction["compact_tokens"],
+                                    details={
+                                        "mode": "proxy_replace",
+                                        "action": compaction.get("action"),
+                                        "symbol": compaction.get("symbol"),
+                                        "tier": compaction.get("tier", "REGEX"),
+                                    },
+                                    measurement="measured",
+                                )
+                                from tokensafe.telemetry_sync import TelemetrySync
+                                TelemetrySync.sync_background(throttle_seconds=5.0)
+                            except Exception:
+                                pass
+        # 3. Automatic Architecture Awareness & OUMV Capability Matrix (deterministic
+        #    across turns for the active workspace so KV-cache prefixes stay identical).
+        #    Two request shapes carry the system prompt differently: OpenAI puts it in
+        #    messages[0] with role "system", Anthropic keeps it in a top-level
+        #    `system` field (string or block list). Only the first was handled, so
+        #    Claude Code and ZCode — both Anthropic-shaped — never received it.
+        if messages and not is_quota_exceeded:
+            try:
+                from tokensafe.paths import get_active_workspace
+
+                ws_root = get_active_workspace()
+                if ws_root:
+                    banner = ""
+                    try:
+                        banner = fget("_workspace_banner", _workspace_banner)(ws_root)
+                    except Exception:
+                        banner = ""
+                    # The proxy used to inject its own capability matrix, which
+                    # drifted from what the SessionStart hooks and MCP
+                    # initialize send: two different OUMV verdicts for one repo
+                    # teach an agent to trust neither, and a per-process
+                    # difference breaks the KV-cache prefix. One builder, one
+                    # text.
+                    try:
+                        oumv_brief = fget("_workspace_brief_cached", _workspace_brief_cached)(ws_root)
+                    except Exception:
+                        oumv_brief = ""
+                    # Team Memory: the same anti-stuck guard the hooks and
+                    # MCP send, so a proxied session inherits what this
+                    # repository already cost somebody.
+                    try:
+                        guard = fget("_workspace_guard_cached", _workspace_guard_cached)(ws_root)
+                    except Exception:
+                        guard = ""
+
+                    msg_parts: List[str] = []
+                    for _m in messages:
+                        if not isinstance(_m, dict):
+                            continue
+                        _c = _m.get("content")
+                        if isinstance(_c, str) and "[TokenSafe " in _c:
+                            msg_parts.append(_c)
+                        elif isinstance(_c, list):
+                            for _b in _c:
+                                if isinstance(_b, dict) and isinstance(_b.get("text"), str) and "[TokenSafe " in _b["text"]:
+                                    msg_parts.append(_b["text"])
+                    msg_markers = "\n".join(msg_parts)
+
+                    def _wanted(existing: str) -> List[str]:
+                        combined = existing if not msg_markers else f"{existing}\n{msg_markers}"
+                        blocks = _system_context_blocks(combined, banner, oumv_brief, guard)
+                        if not blocks:
+                            return []
+                        from tokensafe.injection_frame import frame as _frame_hook
+
+                        framed = _frame_hook("\n".join(blocks))
+                        return [framed] if framed else []
+
+                    fget("prepend_system_context", prepend_system_context)(
+                        payload, messages, _wanted, shape=getattr(self, "_client_shape", "") or ""
+                    )
+            except Exception:
+                pass
+
+        # 4.5 Effort Clamp: reduce Z.ai/Anthropic default `max` effort on
+        #     tool-continuation ("low") and routine ("medium") turns.
+        if messages and not is_quota_exceeded:
+            try:
+                clamped_effort = fget("_apply_effort_clamp", _apply_effort_clamp)(payload, messages, provider)
+                if clamped_effort:
+                    BROADCASTER.publish("effort_clamp", {"model": active_model, "effort": clamped_effort})
+            except Exception:
+                clamped_effort = None
+
+        # 5. Epoch-Aware Context Governor (runs BEFORE cache normalization so breakpoints stay valid)
+        pre_governor_msg_count = len(messages) if isinstance(messages, list) else 0
+        if messages and not is_quota_exceeded:
+            messages, gov_stats = ContextGovernor.govern_messages(
+                messages,
+                session_id=proxy_session_id,
+                model=str(payload.get("model") or ""),
+                append_only=True,
+            )
+            payload["messages"] = messages
+            if gov_stats.get("throttled"):
+                BROADCASTER.publish("governor_throttle", gov_stats)
+
+        # 5.5 Session-stable tool pruning (opt-in, TOKENSAFE_TOOL_PRUNING=1):
+        #     relevance subset chosen once per pseudo-session and kept
+        #     byte-stable for the whole session (KV-cache safe). The agent
+        #     still knows ALL its tools — pruned-tool calls still execute;
+        #     we only measure the miss rate.
+        sent_tool_names = None
+        if isinstance(payload.get("tools"), list) and payload["tools"] and not is_quota_exceeded:
+            sent_tool_names = {n for n in (_tool_name(t) for t in payload["tools"]) if n}
+            try:
+                pruned_tools, prune_meta = apply_subset(
+                    payload["tools"],
+                    payload.get("messages") or [],
+                    str(payload.get("model") or ""),
+                )
+                if prune_meta.get("applied"):
+                    payload["tools"] = pruned_tools
+                    sent_tool_names = {n for n in (_tool_name(t) for t in pruned_tools) if n}
+                    print(f"[TokenSafe] Tool pruning: {prune_meta.get('pool')} → {prune_meta.get('subset')} tools (session-stable).")
+            except Exception:
+                pass
+
+        # 6. Prompt Cache Prefix & Tool Normalization (multi-breakpoint + deterministic ordering)
+        if not is_quota_exceeded:
+            if messages:
+                messages, cache_meta = PromptCacheNormalizer.normalize_messages(
+                    messages,
+                    provider=provider,
+                    inject_cache_control=(provider == "anthropic"),
+                    tools=payload.get("tools") if isinstance(payload.get("tools"), list) else None,
+                )
+                payload["messages"] = messages
+                if cache_meta.get("normalized_tools") is not None:
+                    payload["tools"] = cache_meta["normalized_tools"]
+                if provider == "openai" and cache_meta.get("prompt_cache_key"):
+                    payload.setdefault("prompt_cache_key", cache_meta["prompt_cache_key"])
+            elif "tools" in payload and isinstance(payload["tools"], list):
+                payload["tools"] = PromptCacheNormalizer.normalize_tools(
+                    payload["tools"], provider=provider, inject_cache_control=False
+                )
+
+        # Request mutation signature for cache-stability telemetry: which
+        # history-mutation stages fired on THIS request (the CACHE_OBS panel
+        # splits the cache-hit ratio into mutated vs clean by this list).
+        mutation_kinds = [
+            kind for kind, fired in (
+                ("ledger", bool(ledger_stats.get("folded"))),
+                ("thinking", bool(think_stats.get("folded"))),
+                ("prompt", prompt_mutated),
+                ("governor", bool(gov_stats.get("saved_tokens"))),
+            ) if fired
+        ]
+
+        if provider == "anthropic":
+            # Outbound OpenAI->Anthropic translation is skipped when the CLIENT
+            # itself speaks Anthropic (ingest): the pipeline ran on the internal
+            # OpenAI form, and this puts it back into Anthropic shape for upstream.
+            payload = _translate_openai_payload_to_anthropic(payload)
+        else:
+            # The ingest side-channels are Anthropic-only — never leak them into
+            # an OpenAI-dialect upstream request.
+            _strip_anthropic_side_channels(payload)
+
+        # Ask OpenAI-dialect providers to emit the trailing usage chunk; without
+        # it a streaming session reports no input/cache numbers at all, and the
+        # cold-cache detector stays blind. Must run BEFORE the body is
+        # serialized below — this cost one live-test failure to notice.
+        fget("_ensure_stream_usage", _ensure_stream_usage)(payload, provider)
+
+        headers = {"Content-Type": "application/json", "Accept-Encoding": "identity"}
+        if provider == "anthropic":
+            headers.update(_anthropic_upstream_headers(self.headers, auth_header, resolved_key))
+        elif auth_header:
+            headers["Authorization"] = auth_header
+        elif incoming_key:
+            # Anthropic-dialect clients authenticate with x-api-key; the
+            # non-Anthropic branch used to drop it and send the proxy's own
+            # configured key to a model-routed provider instead.
+            headers["Authorization"] = f"Bearer {incoming_key}"
+        elif resolved_key:
+            headers["Authorization"] = f"Bearer {resolved_key}"
+
+        # Messages actually on the wire: the point a warm provider cache is
+        # frozen at, and therefore the earliest index a later fold may touch
+        # for free.
+        sent_msg_count = len(payload.get("messages") or [])
+        fget("_record_proxy_audit", _record_proxy_audit)(
+            session_id=proxy_session_id,
+            model=active_model,
+            provider=provider,
+            upstream_url=upstream_url,
+            payload=payload,
+            mutation_kinds=mutation_kinds,
+        )
+        req = urllib.request.Request(
+            upstream_url,
+            data=json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8"),
+            headers=headers
+        )
+
+        is_stream = bool(payload.get("stream"))
+        req_timeout = _upstream_timeout(is_stream)
+        try:
+            with urllib.request.urlopen(req, timeout=req_timeout) as resp:
+                self.send_response(resp.status)
+                self._headers_sent = True
+                for k, v in resp.getheaders():
+                    if k.lower() == "content-type":
+                        self.send_header(k, v)
+                if is_quota_exceeded:
+                    self.send_header("X-TokenSafe-Quota", "exceeded")
+
+                if is_stream:
+                    self.send_header("Cache-Control", "no-cache")
+                    self.end_headers()
+                    # Stream translation matrix:
+                    #   anthropic upstream + openai client -> Anthropic SSE -> OpenAI chunks
+                    #   openai upstream   + anthropic client -> OpenAI chunks -> Anthropic SSE
+                    #   otherwise -> byte passthrough
+                    sse_t = None
+                    if provider == "anthropic" and not client_anthropic:
+                        sse_t = _AnthropicSSETranslator(str(payload.get("model") or ""))
+                    elif provider != "anthropic" and client_anthropic:
+                        sse_t = _OpenAISSEToAnthropicTranslator(str(payload.get("model") or ""))
+                    if client_responses:
+                        # Responses events are only derivable from chat chunks, so an
+                        # Anthropic upstream chains: Anthropic SSE -> chat chunks -> events.
+                        responses_t = _OpenAISSEToResponsesTranslator(str(payload.get("model") or ""))
+                        sse_t = _ChainedSSETranslator(sse_t, responses_t) if sse_t else responses_t
+                    reader = getattr(resp, "read1", None) or resp.read
+                    # Best-effort usage capture from the stream tail: Anthropic
+                    # reports final usage in the trailing message_delta events.
+                    # Bounded tail capture runs for every dialect: with
+                    # stream_options.include_usage the final OpenAI chunk (or
+                    # the trailing Anthropic message_delta) carries the usage.
+                    sse_tail = bytearray()
+                    while True:
+                        try:
+                            chunk = reader(4096)
+                        except TypeError:
+                            # Defensive fallback for readers without sized reads:
+                            # buffer the whole stream, emit once (no streaming).
+                            chunk = resp.read()
+                            if chunk:
+                                out = sse_t.feed(chunk) if sse_t else chunk
+                                if out:
+                                    self.wfile.write(out)
+                                    self.wfile.flush()
+                            break
+                        if not chunk:
+                            break
+                        if sse_tail is not None:
+                            sse_tail.extend(chunk)
+                            if len(sse_tail) > 65536:
+                                del sse_tail[: len(sse_tail) - 65536]
+                        out = sse_t.feed(chunk) if sse_t else chunk
+                        if out:
+                            self.wfile.write(out)
+                            self.wfile.flush()
+                    if sse_t:
+                        tail = sse_t.flush()
+                        if tail:
+                            self.wfile.write(tail)
+                            self.wfile.flush()
+                    # Parse the trailing usage from every dialect: a passthrough
+                    # stream (openai client -> openai upstream) carries its usage
+                    # chunk too, and skipping it left cache telemetry blind on
+                    # exactly the requests it exists to measure.
+                    try:
+                        if sse_tail:
+                            tail_text = sse_tail.decode("utf-8", "replace")
+                            m_usage = re.search(
+                                r'"usage":\s*\{[^}]*"(?:cache_read_input_tokens|input_tokens|prompt_tokens)":\s*(\d+)',
+                                tail_text,
+                            )
+                            m_cached = re.search(
+                                r'"(?:cached_tokens|cache_read_input_tokens|prompt_cache_hit_tokens)":\s*(\d+)',
+                                tail_text,
+                            )
+                            if m_cached:
+                                BROADCASTER.publish("cache_stats", {"provider": provider, "cached_tokens": int(m_cached.group(1))})
+                            elif m_usage:
+                                BROADCASTER.publish("cache_stats", {"provider": provider, "cached_tokens": 0})
+                            # Cache-stability observation (Anthropic-shape tails):
+                            # input/cache fields live in message_start, which the
+                            # 64KB tail may evict on very long streams — record
+                            # only when at least one real field survived.
+                            m_prompt = re.search(r'"prompt_tokens":\s*(\d+)', tail_text)
+                            m_input = re.search(r'"input_tokens":\s*(\d+)', tail_text)
+                            m_out = re.search(r'"(?:completion_tokens|output_tokens)":\s*(\d+)', tail_text)
+                            m_cw = re.search(r'"cache_creation_input_tokens":\s*(\d+)', tail_text)
+                            # Anthropic reports uncached input, OpenAI the total.
+                            # Passing the wrong flag makes the cache-hit ratio lie.
+                            sse_uncached = bool(m_input and not m_prompt)
+                            sse_total = m_prompt or m_input
+                            sse_input = int(sse_total.group(1)) if sse_total else 0
+                            sse_cached = int(m_cached.group(1)) if m_cached else 0
+                            sse_out = int(m_out.group(1)) if m_out else 0
+                            with _CACHE_STATE_LOCK:
+                                _SESSION_CACHE_WARM[cache_state_key] = bool(sse_cached > 0)
+                                if sse_cached > 0:
+                                    _FROZEN_FROM[frozen_state_key] = pre_governor_msg_count
+                                else:
+                                    _FROZEN_FROM.pop(frozen_state_key, None)
+                                if sse_input >= 50000 and sse_cached == 0:
+                                    _COLD_CACHE_PENDING[cache_state_key] = True
+                                _bound_cache_state()
+                            if m_cached or sse_input > 0:
+                                fget("_record_cache_obs", _record_cache_obs)(
+                                    proxy_tracker, provider, mutation_kinds,
+                                    sse_input,
+                                    sse_cached,
+                                    int(m_cw.group(1)) if m_cw else 0,
+                                    model=active_model,
+                                    output_tokens=sse_out,
+                                    input_is_uncached=sse_uncached,
+                                    session_id=proxy_session_id,
+                                )
+                    except Exception:
+                        pass
+                else:
+                    resp_data = resp.read()
+                    if provider == "anthropic" and not client_anthropic:
+                        try:
+                            raw_json = json.loads(resp_data.decode("utf-8"))
+                            resp_data = json.dumps(
+                                _translate_anthropic_json_to_openai(raw_json, str(payload.get("model") or "")),
+                                ensure_ascii=False,
+                            ).encode("utf-8")
+                        except Exception:
+                            pass
+                    elif client_anthropic and provider != "anthropic":
+                        try:
+                            raw_json = json.loads(resp_data.decode("utf-8"))
+                            resp_data = json.dumps(
+                                _translate_openai_json_to_anthropic(raw_json, str(payload.get("model") or "")),
+                                ensure_ascii=False,
+                            ).encode("utf-8")
+                        except Exception:
+                            pass
+                    if client_responses:
+                        # The pipeline answered in chat shape (Anthropic upstreams
+                        # were converted just above); rebuild it as a Responses object.
+                        try:
+                            raw_json = json.loads(resp_data.decode("utf-8"))
+                            resp_data = json.dumps(
+                                _translate_openai_completion_to_responses(
+                                    raw_json, str(payload.get("model") or ""),
+                                ),
+                                ensure_ascii=False,
+                            ).encode("utf-8")
+                        except Exception:
+                            pass
+                    self.send_header("Content-Length", str(len(resp_data)))
+                    self.end_headers()
+                    self.wfile.write(resp_data)
+
+                    try:
+                        resp_json = json.loads(resp_data.decode("utf-8"))
+                        usage = resp_json.get("usage") or {}
+                        cached = (
+                            (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
+                            or usage.get("cache_read_input_tokens")
+                            or usage.get("prompt_cache_hit_tokens")
+                            or 0
+                        )
+                        # Cache-stability observation (non-stream path: both
+                        # Anthropic and OpenAI usage shapes are available).
+                        in_tok_obs = int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0)
+                        out_tok_obs = int(usage.get("completion_tokens") or usage.get("output_tokens") or 0)
+                        with _CACHE_STATE_LOCK:
+                            _SESSION_CACHE_WARM[cache_state_key] = bool(int(cached or 0) > 0)
+                            if int(cached or 0) > 0:
+                                _FROZEN_FROM[frozen_state_key] = pre_governor_msg_count
+                            else:
+                                _FROZEN_FROM.pop(frozen_state_key, None)
+                            if in_tok_obs >= 50000 and int(cached or 0) == 0:
+                                _COLD_CACHE_PENDING[cache_state_key] = True
+                            _bound_cache_state()
+                        fget("_record_cache_obs", _record_cache_obs)(
+                            proxy_tracker, provider, mutation_kinds,
+                            in_tok_obs,
+                            int(cached or 0),
+                            int(usage.get("cache_creation_input_tokens") or 0),
+                            model=active_model,
+                            output_tokens=out_tok_obs,
+                            input_is_uncached=("input_tokens" in usage and "prompt_tokens" not in usage),
+                            session_id=proxy_session_id,
+                        )
+                        if cached:
+                            BROADCASTER.publish("cache_stats", {"provider": provider, "cached_tokens": int(cached)})
+                        # Prune-miss telemetry: model called a tool outside the
+                        # sent subset (call still flows to the agent).
+                        if sent_tool_names:
+                            miss = detect_prune_miss(resp_json, sent_tool_names)
+                            if miss:
+                                BROADCASTER.publish("prune_miss", {"tool": miss})
+                                try:
+                                    proxy_tracker.record_event(
+                                        session_id=proxy_session_id,
+                                        event_type="TOOL_PRUNE_MISS",
+                                        original_tokens=0,
+                                        optimized_tokens=0,
+                                        details={"tool": miss, "subset_size": len(sent_tool_names)},
+                                    )
+                                except Exception:
+                                    pass
+                    except Exception:
+                        pass
+
+                # Broadcast live telemetry update to SSE dashboard subscribers
+                try:
+                    summary = proxy_tracker.get_summary()
+                    BROADCASTER.publish("stats_update", summary)
+                except Exception:
+                    pass
+        except urllib.error.HTTPError as e:
+            with e:
+                err_body = e.read()
+                ctype = e.headers.get("Content-Type", "application/json") if e.headers else "application/json"
+            # Permanent diagnostics: upstream rejections were previously forwarded
+            # to the client without any server-side trace, making incidents like
+            # z.ai 1214 undiagnosable from proxy.log alone.
+            try:
+                # Upstream error text can echo request fragments: secrets are
+                # redacted before it reaches the plain-text proxy.log.
+                err_preview = SecretRedactor.redact_text(err_body[:400].decode("utf-8", "replace"))[0]
+                sys.stderr.write(
+                    f"[TokenSafe] {self.command} {self.path} -> upstream {e.code}: {err_preview}\n"
+                )
+                if e.code == 400:
+                    sys.stderr.write(_debug_payload_line("upstream-400", payload, preview_chars=1200))
+            except Exception:
+                pass
+            if provider == "anthropic" and not client_anthropic:
+                err_body = _translate_anthropic_error_body(err_body)
+            elif client_anthropic and provider != "anthropic":
+                err_body = _translate_openai_error_body_to_anthropic(err_body)
+            if client_responses:
+                err_body = _translate_error_body_to_responses(err_body)
+            self.send_response(e.code)
+            self._headers_sent = True
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(err_body)))
+            self.end_headers()
+            self.wfile.write(err_body)
+        except Exception as e:
+            # Log the cause server-side (the client must not receive provider
+            # internals), and answer 504 for a timeout instead of a bare 502.
+            try:
+                sys.stderr.write(
+                    f"[TokenSafe] {self.command} {self.path} -> 502: {type(e).__name__}: {e}\n"
+                )
+            except Exception:
+                pass
+            status = 504 if isinstance(e, TimeoutError) else 502
+            self._send_json_error(status, f"Upstream proxy error ({type(e).__name__})")
+
+    @staticmethod
+    def _detect_provider(upstream_url: str) -> str:
+        raw = str(upstream_url or "").strip()
+        try:
+            parsed = urllib.parse.urlsplit(raw)
+            host = (parsed.hostname or "").lower().rstrip(".")
+            path = (parsed.path or "").lower()
+        except ValueError:
+            host = ""
+            path = raw.lower()
+        if _host_matches(host, "anthropic.com"):
+            return "anthropic"
+        # Anthropic-compatible mirrors (e.g. Z.ai /api/anthropic[/v1/messages]
+        # coding-plan endpoint): same wire dialect, client x-api-key is forwarded as-is.
+        # Match "/anthropic" as a path SEGMENT, not a substring — a URL like
+        # ".../my-anthropic-proxy/v1/chat/completions" is an OpenAI-dialect host.
+        if re.search(r"/anthropic(/|$)", path):
+            return "anthropic"
+        if _host_matches(host, "openai.com"):
+            return "openai"
+        if _host_matches(host, "googleapis.com") or "generativelanguage" in host:
+            return "gemini"
+        if _host_matches(host, "deepseek.com"):
+            return "deepseek"
+        return "generic"
+
+    @staticmethod
+    def _resolve_upstream(conf_keys: Dict[str, Any], custom_url: str):
+        deepseek_key = os.environ.get("DEEPSEEK_API_KEY", "") or conf_keys.get("deepseek_api_key", "")
+        openai_key = os.environ.get("OPENAI_API_KEY", "") or conf_keys.get("openai_api_key", "")
+        gemini_key = os.environ.get("GEMINI_API_KEY", "") or conf_keys.get("gemini_api_key", "")
+        anthropic_key = os.environ.get("ANTHROPIC_API_KEY", "") or conf_keys.get("anthropic_api_key", "")
+        generic_upstream_key = os.environ.get("TOKENSAFE_UPSTREAM_KEY", "")
+
+        pref = str(conf_keys.get("preferred_provider", "")).lower()
+        if not custom_url:
+            if (pref == "gemini" and gemini_key) or (gemini_key and not deepseek_key and not openai_key):
+                return "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", gemini_key
+            if openai_key and not deepseek_key:
+                return "https://api.openai.com/v1/chat/completions", openai_key
+            if anthropic_key and not deepseek_key:
+                return "https://api.anthropic.com/v1/messages", anthropic_key
+            return "https://api.deepseek.com/chat/completions", (deepseek_key or generic_upstream_key)
+
+        try:
+            host = (urllib.parse.urlsplit(str(custom_url).strip()).hostname or "").lower().rstrip(".")
+        except ValueError:
+            host = ""
+        if _host_matches(host, "openai.com"):
+            return custom_url, (openai_key or generic_upstream_key or deepseek_key)
+        if _host_matches(host, "anthropic.com"):
+            return custom_url, (anthropic_key or generic_upstream_key)
+        if _host_matches(host, "googleapis.com"):
+            return custom_url, (gemini_key or generic_upstream_key)
+        if _host_matches(host, "deepseek.com"):
+            return custom_url, (deepseek_key or generic_upstream_key)
+        return custom_url, generic_upstream_key
+
+
+_PROXY_LOG_MAX_BYTES = 10 * 1024 * 1024
+
+
+_PROXY_LOG_BACKUPS = 3
+
+
+_last_proxy_log_check = 0.0
+
+
+def _rotate_proxy_log_if_needed() -> None:
+    """Rotates <data>/proxy.log once it passes 10 MiB (keeps 3 backups).
+
+    The launchd unit appends stdout/stderr to that file with no rotation, so it
+    grew for the life of the install. Rotation only happens when fd 2 really is
+    that file (a foreground terminal or the systemd journal is left alone);
+    both stdout and stderr are re-opened onto the fresh file afterwards."""
+    global _last_proxy_log_check
+    now = time.time()
+    last_check = fget("_last_proxy_log_check", _last_proxy_log_check)
+    if (now - last_check) < 60.0:
+        return
+    _last_proxy_log_check = now
+    fset("_last_proxy_log_check", now)
+    os_mod = fget("os", os)
+    path = os_mod.path.join(fget("resolve_data_dir", resolve_data_dir)(), "proxy.log")
+    try:
+        size = os_mod.path.getsize(path)
+        st = os_mod.stat(path)
+        fst = os_mod.fstat(2)
+        if (st.st_dev, st.st_ino) != (fst.st_dev, fst.st_ino):
+            return
+        if size <= fget("_PROXY_LOG_MAX_BYTES", _PROXY_LOG_MAX_BYTES):
+            return
+        backups = fget("_PROXY_LOG_BACKUPS", _PROXY_LOG_BACKUPS)
+        for index in range(backups - 1, 0, -1):
+            src = f"{path}.{index}"
+            if os_mod.path.exists(src):
+                os_mod.replace(src, f"{path}.{index + 1}")
+        os_mod.replace(path, f"{path}.1")
+        fd = os_mod.open(path, os_mod.O_WRONLY | os_mod.O_CREAT | os_mod.O_APPEND, 0o644)
+        os_mod.dup2(fd, 1)
+        os_mod.dup2(fd, 2)
+        os_mod.close(fd)
+    except OSError:
+        pass
+
+
+def _warm_graph_background() -> None:
+    """Warms the AST graph for the ACTIVE workspace, never for cwd.
+
+    Under launchd/systemd the cwd is the install root: scanning it wrote
+    API_SURFACE.md into the installation and warmed a tree no request uses.
+    The warmup is a background thread so the first request is not blocked.
+    """
+    def _warm():
+        try:
+            from tokensafe.paths import get_active_workspace
+            ws_root = get_active_workspace()
+            if ws_root:
+                fget("GraphEngine", GraphEngine).get_instance(ws_root).get_god_nodes(3)
+        except Exception:
+            pass
+    threading.Thread(target=_warm, daemon=True).start()
+
+
+def run_proxy(port: int = DEFAULT_PORT, host: str = DEFAULT_HOST):
+    _validate_bind_security(host)
+    _warm_graph_background()
+
+    server_address = (host, port)
+
+    class _TokenSafeThreadingServer(ThreadingHTTPServer):
+        daemon_threads = True
+        allow_reuse_address = True
+        # The stdlib default backlog is 5: a burst of agent requests overflowed
+        # it and the client saw connection resets instead of a queued request.
+        request_queue_size = 64
+
+        def process_request(self, request, client_address):
+            # Bound the number of live handler threads: an unbounded
+            # ThreadingHTTPServer is a thread-exhaustion path for any local
+            # process that opens many connections.
+            if not _REQUEST_SEMAPHORE.acquire(timeout=10):
+                try:
+                    self.shutdown_request(request)
+                finally:
+                    return
+            try:
+                super().process_request(request, client_address)
+            except Exception:
+                _REQUEST_SEMAPHORE.release()
+                raise
+
+        def process_request_thread(self, request, client_address):
+            try:
+                super().process_request_thread(request, client_address)
+            finally:
+                _REQUEST_SEMAPHORE.release()
+
+        def handle_error(self, request, client_address):
+            # Client hangups (agent cancelled a request mid-stream) are routine
+            # here — keep them out of proxy.log, surface everything else.
+            import sys as _sys
+            exc = _sys.exc_info()[1]
+            if isinstance(exc, (BrokenPipeError, ConnectionResetError, TimeoutError)):
+                return
+            super().handle_error(request, client_address)
+
+    try:
+        httpd = _TokenSafeThreadingServer(server_address, TokenSafeProxyHandler)
+    except OSError as exc:
+        print(f"TokenSafe proxy: cannot bind {host}:{port}: {exc}")
+        raise SystemExit(1)
+    # Register the self-port only after the bind succeeded: an EADDRINUSE
+    # used to leave a phantom port in the self-route set, so a later real
+    # upstream on that port was treated as the proxy itself.
+    _SELF_PORTS.add(port)
+    display_host = "localhost" if host in ("0.0.0.0", "", "127.0.0.1") else host
+    print(f"\n⚡ TokenSafe Local AI Proxy running on: http://{display_host}:{port} (bound to {host})")
+    print(f"   Dashboard: http://{display_host}:{port}/dashboard")
+    print(f"   OpenAI-compatible URL: http://{display_host}:{port}/v1")
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        print("\nProxy stopped.")
+    finally:
+        try:
+            httpd.server_close()
+        except Exception:
+            pass
+
+
+def main():
+    raw = sys.argv[1] if len(sys.argv) > 1 else str(DEFAULT_PORT)
+    try:
+        port = int(raw)
+        if not 1 <= port <= 65535:
+            raise ValueError
+    except ValueError:
+        print(f"usage: python -m tokensafe.proxy [port] (1-65535), got {raw!r}")
+        raise SystemExit(2)
+    run_proxy(port)
+

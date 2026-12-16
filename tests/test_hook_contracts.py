@@ -334,12 +334,12 @@ class TestSessionStartHook(unittest.TestCase):
         with _session_tmpdir() as tmp:
             _fresh_env(tmp)
             payload = {"conversationId": "ss_topo", "workspacePaths": [tmp]}
-            with patch("tokensafe.graph_engine.GraphEngine.get_instance") as mock_get_inst, \
+            with patch("tokensafe.graph_engine.GraphEngine.get_cached") as mock_get_cached, \
                  patch("tokensafe.license_manager.LicenseManager.check_quota", return_value={"is_quota_exceeded": False}), \
                  patch("tokensafe.version_checker.VersionChecker.notify_os_update_background"), \
                  patch("sys.stdin", io.StringIO(json.dumps(payload))), \
                  patch("sys.stdout", new_callable=io.StringIO) as out:
-                mock_graph = mock_get_inst.return_value
+                mock_graph = mock_get_cached.return_value
                 mock_graph.format_topology_banner.return_value = "[TokenSafe Architecture Map | Core Hubs: foo.py (10 deps)]"
                 session_start.main()
             data = json.loads(out.getvalue())
