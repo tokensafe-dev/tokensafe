@@ -58,7 +58,7 @@ del _k, _v
 
 SERVER_INFO = {
     "name": "tokensafe-mcp",
-    "version": "5.16.11",
+    "version": "5.16.12",
 }
 __all__ = [
     "BASE_DIR",
