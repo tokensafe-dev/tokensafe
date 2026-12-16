@@ -247,7 +247,7 @@ def _blocked_sensitive_read_path(path: str, *, allowed_roots: Optional[List[str]
         or (base.startswith(".env.") and not base.endswith((".example", ".sample", ".template")))
         or base.endswith((".pem", ".key", ".p12", ".pfx"))
     ):
-        return f"refusing to read sensitive credential file '{fget("os", os).path.basename(real)}'"
+        return f"refusing to read sensitive credential file '{fget('os', os).path.basename(real)}'"
     if fget("os", os).name == "nt":
         low = real.replace("/", "\\").lower()
         for win_sys in ("c:\\windows", "c:\\programdata"):
@@ -319,7 +319,7 @@ def _dependency_fingerprint(abs_path: str, repo_root: str) -> str:
         if resolved:
             try:
                 parts.append(
-                    f"{fget("os", os).path.basename(resolved)}:{fget("AgentFirewall", AgentFirewall)._file_content_hash(resolved)[:8]}"
+                    f"{fget('os', os).path.basename(resolved)}:{fget('AgentFirewall', AgentFirewall)._file_content_hash(resolved)[:8]}"
                 )
             except Exception:
                 continue
@@ -338,7 +338,7 @@ def _team_cache_key(path: str, symbol: str, dep_mode: str = "signature") -> str:
         rel_path = fget("os", os).path.basename(abs_path)
     content_hash = fget("AgentFirewall", AgentFirewall)._file_content_hash(abs_path)[:16]
     deps = fget("_dependency_fingerprint", _dependency_fingerprint)(abs_path, repo_root)
-    return f"{rel_path}::{symbol or ''}::{dep_mode}::{fget("_SKELETON_KEY_VERSION", _SKELETON_KEY_VERSION)}:{content_hash}:{deps}"
+    return f"{rel_path}::{symbol or ''}::{dep_mode}::{fget('_SKELETON_KEY_VERSION', _SKELETON_KEY_VERSION)}:{content_hash}:{deps}"
 
 
 def _team_skeleton_lookup(path: str, symbol: str, dep_mode: str = "signature") -> Optional[str]:
@@ -480,7 +480,7 @@ def _symbol_scope(graph: Any, rel_path: str, symbol: str, code: str) -> Dict[str
         return plan
 
     try:
-        pattern = fget("re", re).compile(rf"\b{fget("re", re).escape(symbol)}\b")
+        pattern = fget("re", re).compile(rf"\b{fget('re', re).escape(symbol)}\b")
     except fget("re", re).error:
         return plan
     # A caller's "symbol" is often a compound target rather than an identifier:
@@ -500,7 +500,7 @@ def _symbol_scope(graph: Any, rel_path: str, symbol: str, code: str) -> Dict[str
         return bool(fget("re", re).fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", value))
 
     def _word(value: str) -> Any:
-        return lambda line, q=value: fget("re", re).search(rf"\b{fget("re", re).escape(q)}\b", line) is not None
+        return lambda line, q=value: fget("re", re).search(rf"\b{fget('re', re).escape(q)}\b", line) is not None
 
     predicates: List[Tuple[str, Any]] = []
     if _is_identifier(symbol):
@@ -788,7 +788,7 @@ def _render_endpoint_slice(
                     body_file = file
                     head = (
                         f"// [TS endpoint {prefix}{verb} {route} → handler {short} in {file} "
-                        f"L{start}-L{end} ver={fget("route_index", route_index).file_version(fget("os", os).path.join(root, file))}]"
+                        f"L{start}-L{end} ver={fget('route_index', route_index).file_version(fget('os', os).path.join(root, file))}]"
                     )
                 except OSError:
                     pass
@@ -863,7 +863,7 @@ def _render_image_peek(path: str, args: dict, tracker=None) -> dict:
                         )
                 except Exception:
                     pass
-                return {"content": [{"type": "text", "text": f"// [TokenSafe: image {fget("os", os).path.basename(path)} already delivered this session — pass force_full=true to re-read.]"}]}
+                return {"content": [{"type": "text", "text": f"// [TokenSafe: image {fget('os', os).path.basename(path)} already delivered this session — pass force_full=true to re-read.]"}]}
 
     from tokensafe.image_downscale import ImageDownscaler
 
@@ -899,7 +899,7 @@ def _render_image_peek(path: str, args: dict, tracker=None) -> dict:
     ext = fget("os", os).path.splitext(optimized)[1].lower() or fget("os", os).path.splitext(path)[1].lower()
     mime = fget("_IMAGE_MIME", _IMAGE_MIME).get(ext, "application/octet-stream")
     text = (
-        f"// [TS image] {fget("os", os).path.basename(path)} "
+        f"// [TS image] {fget('os', os).path.basename(path)} "
         f"({width}x{height}, {mime}, {len(blob):,} bytes, ~{tokens} vision tokens)"
     )
     encoded = base64.b64encode(blob).decode("ascii")
@@ -1047,7 +1047,7 @@ def handle_smart_read_file(name: str, args: dict, tracker: Any, quota: dict, is_
         if not args.get("include_image"):
             return fget("_input_error", _input_error)(
                 "smart_read_file",
-                f"'{fget("os", os).path.basename(path)}' is an image; pass include_image=true to attach a downscaled preview",
+                f"'{fget('os', os).path.basename(path)}' is an image; pass include_image=true to attach a downscaled preview",
                 fix="set include_image=true to inspect an image file",
                 example={"path": path, "include_image": True},
             )
@@ -1056,7 +1056,7 @@ def handle_smart_read_file(name: str, args: dict, tracker: Any, quota: dict, is_
     if fget("is_binary_file", is_binary_file)(path):
         return fget("_fallback_error", _fallback_error)(
             "smart_read_file",
-            f"'{fget("os", os).path.basename(path)}' appears to be a binary file ({fget("describe_binary", describe_binary)(path)})",
+            f"'{fget('os', os).path.basename(path)}' appears to be a binary file ({fget('describe_binary', describe_binary)(path)})",
         )
 
     # Cheap delta read: when the caller already has this file and passes the
@@ -1081,7 +1081,7 @@ def handle_smart_read_file(name: str, args: dict, tracker: Any, quota: dict, is_
                     "type": "text",
                     "text": (
                         f"// [TS: unchanged] {rel} (mtime {mtime_iso}, size {st.st_size:,}, "
-                        f"version {fget("_version_token", _version_token)(st)})\n"
+                        f"version {fget('_version_token', _version_token)(st)})\n"
                         "Reuse the content returned earlier; if your context was compacted, re-call "
                         "smart_read_file without if_modified_since or with force_full=true."
                     ),
@@ -1117,7 +1117,7 @@ def handle_smart_read_file(name: str, args: dict, tracker: Any, quota: dict, is_
                         "type": "text",
                         "text": (
                             f"// [TS: unchanged] {rel} (mtime {mtime_iso}, size {st.st_size:,}, "
-                            f"version {fget("_version_token", _version_token)(st)})\n"
+                            f"version {fget('_version_token', _version_token)(st)})\n"
                             "No diff: the file matches the version you already have."
                         ),
                     }]
@@ -1346,7 +1346,7 @@ def handle_smart_read_file(name: str, args: dict, tracker: Any, quota: dict, is_
                         raw_lines.append(line)
             raw_chunk = "".join(raw_lines)
             if total_seen > cap:
-                raw_chunk += f"\n// [TokenSafe {fget("_tier_quota_limit_msg", _tier_quota_limit_msg)(quota)} Showing raw lines 1-{cap} of {total_seen}. AST/graph slicing & pointer dedup are paused.]\n"
+                raw_chunk += f"\n// [TokenSafe {fget('_tier_quota_limit_msg', _tier_quota_limit_msg)(quota)} Showing raw lines 1-{cap} of {total_seen}. AST/graph slicing & pointer dedup are paused.]\n"
         banner = fget("_quota_banner_if_due", _quota_banner_if_due)(quota, tracker, fget("_mcp_session_id", _mcp_session_id)())
         return {"content": [{"type": "text", "text": banner + (raw_chunk or "")}]}
 
@@ -1468,7 +1468,7 @@ def handle_smart_read_file(name: str, args: dict, tracker: Any, quota: dict, is_
             continuation = fget("_slice_continuation", _slice_continuation)(cut, requested_last, range_hash)
         delivered = (
             (prefetch_block or "")
-            + f"// [TOCP Raw Slice: lines {range_label} of {fget("os", os).path.basename(path)}]\n"
+            + f"// [TOCP Raw Slice: lines {range_label} of {fget('os', os).path.basename(path)}]\n"
             + page_text
             + continuation
         )
@@ -1477,7 +1477,7 @@ def handle_smart_read_file(name: str, args: dict, tracker: Any, quota: dict, is_
             continuation = fget("_slice_continuation", _slice_continuation)(cut, requested_last)
             delivered = (
                 (prefetch_block or "")
-                + f"// [TOCP Raw Slice: lines {range_label} of {fget("os", os).path.basename(path)}]\n"
+                + f"// [TOCP Raw Slice: lines {range_label} of {fget('os', os).path.basename(path)}]\n"
                 + page_text
                 + continuation
             )
@@ -1706,7 +1706,7 @@ def handle_smart_bundle(name: str, args: dict, tracker: Any, quota: dict, is_quo
             None,
         )
         where = (
-            f" (relative paths resolved against '{fget("os", os).path.abspath(str(base_note))}')"
+            f" (relative paths resolved against '{fget('os', os).path.abspath(str(base_note))}')"
             if unresolved and base_note
             else (" (no root: pass 'root' or 'cwd' with repo-relative paths)" if unresolved else "")
         )
@@ -1772,7 +1772,7 @@ def handle_smart_bundle(name: str, args: dict, tracker: Any, quota: dict, is_quo
         body = skel
         if shared:
             body = "\n".join(ln for ln in body.splitlines() if ln.strip() not in shared)
-        parts.append(f"\n// ===== {fget("os", os).path.basename(p)} ({len(by_file[p])} symbol target(s)) =====")
+        parts.append(f"\n// ===== {fget('os', os).path.basename(p)} ({len(by_file[p])} symbol target(s)) =====")
         parts.append(body)
     if dep_lines:
         parts.append("\n// [Merged 1-hop dependency signatures (deduplicated)]")

@@ -240,7 +240,7 @@ class _McpWiringMixin:
                 models = {}
             models[model] = url
             routes[cls._models_key()] = models
-            tmp_path = f"{path}.tmp.{fget("os", os).getpid()}"
+            tmp_path = f"{path}.tmp.{fget('os', os).getpid()}"
             with open(tmp_path, "w", encoding="utf-8") as f:
                 fget("json", json).dump(routes, f, indent=2)
             fget("os", os).replace(tmp_path, path)
@@ -275,7 +275,7 @@ class _McpWiringMixin:
             routes[cls._models_key()] = models
         else:
             routes.pop(cls._models_key(), None)
-        tmp_path = f"{path}.tmp.{fget("os", os).getpid()}"
+        tmp_path = f"{path}.tmp.{fget('os', os).getpid()}"
         with open(tmp_path, "w", encoding="utf-8") as f:
             fget("json", json).dump(routes, f, indent=2)
         fget("os", os).replace(tmp_path, path)
@@ -370,7 +370,7 @@ class _McpWiringMixin:
             routes[fp] = {"upstream_url": upstream_url, "label": label, "added_at": int(fget("time", time).time())}
             # Atomic write: a truncated routes file makes the proxy silently fall
             # back to its default upstream (the live 400-incident class).
-            tmp_path = f"{path}.tmp.{fget("os", os).getpid()}"
+            tmp_path = f"{path}.tmp.{fget('os', os).getpid()}"
             with open(tmp_path, "w", encoding="utf-8") as f:
                 fget("json", json).dump(routes, f, indent=2)
             fget("os", os).replace(tmp_path, path)
@@ -634,7 +634,7 @@ class _McpWiringMixin:
             lines.append("")
         lines.extend(cls._codex_block())
         try:
-            tmp_path = f"{path}.tmp.{fget("os", os).getpid()}"
+            tmp_path = f"{path}.tmp.{fget('os', os).getpid()}"
             with open(tmp_path, "w", encoding="utf-8") as f:
                 f.write("\n".join(lines) + "\n")
             fget("os", os).replace(tmp_path, path)
@@ -683,7 +683,7 @@ class _McpWiringMixin:
             out.append(line)
         try:
             cls._backup_config(path)
-            tmp_path = f"{path}.tmp.{fget("os", os).getpid()}"
+            tmp_path = f"{path}.tmp.{fget('os', os).getpid()}"
             with open(tmp_path, "w", encoding="utf-8") as f:
                 f.write("\n".join(out) + ("\n" if out else ""))
             fget("os", os).replace(tmp_path, path)
@@ -864,7 +864,7 @@ class _McpWiringMixin:
     <string>tokensafe.proxy</string>
     <string>{cls.PROXY_PORT}</string>
   </array>
-  <key>WorkingDirectory</key><string>{fget("PROJECT_ROOT", PROJECT_ROOT)}</string>
+  <key>WorkingDirectory</key><string>{fget('PROJECT_ROOT', PROJECT_ROOT)}</string>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
   <key>StandardOutPath</key><string>{log_path}</string>
@@ -889,7 +889,7 @@ After=network.target
 
 [Service]
 ExecStart={python_bin} -m tokensafe.proxy {cls.PROXY_PORT}
-WorkingDirectory={fget("PROJECT_ROOT", PROJECT_ROOT)}
+WorkingDirectory={fget('PROJECT_ROOT', PROJECT_ROOT)}
 Restart=always
 RestartSec=3
 
@@ -944,7 +944,7 @@ WantedBy=default.target
             with open(cmd_path, "w", encoding="utf-8", newline="") as f:
                 f.write(
                     "@echo off\r\n"
-                    f'cd /d "{fget("PROJECT_ROOT", PROJECT_ROOT)}"\r\n'
+                    f'cd /d "{fget('PROJECT_ROOT', PROJECT_ROOT)}"\r\n'
                     f'"{run_bin}" -m tokensafe.proxy {cls.PROXY_PORT} >> "{log_path}" 2>&1\r\n'
                 )
             with open(vbs_path, "w", encoding="utf-8", newline="") as f:

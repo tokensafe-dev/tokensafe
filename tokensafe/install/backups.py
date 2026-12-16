@@ -217,7 +217,7 @@ class _BackupsMixin:
             if not fget("os", os).path.exists(candidate):
                 return candidate
             i += 1
-        return f"{first}.{int(fget("time", time).time())}"
+        return f"{first}.{int(fget('time', time).time())}"
 
     @staticmethod
     def _load_json_with_backup(config_file: str) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
@@ -267,7 +267,7 @@ class _BackupsMixin:
             mode = _stat.S_IMODE(fget("os", os).stat(target).st_mode)
         except OSError:
             mode = None
-        tmp = f"{target}.tmp.{fget("os", os).getpid()}"
+        tmp = f"{target}.tmp.{fget('os', os).getpid()}"
         try:
             with open(tmp, "w", encoding="utf-8") as f:
                 f.write(content)

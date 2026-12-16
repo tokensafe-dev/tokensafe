@@ -2141,7 +2141,7 @@ def _request_client_roots() -> None:
     The answer is handled in the serve loop; until it arrives the previous
     precedence applies (session scope, spawn cwd, then the marker)."""
     fget("_ROOTS_REQUEST_SEQ", _ROOTS_REQUEST_SEQ)[0] += 1
-    req_id = f"tokensafe-roots-{fget("_ROOTS_REQUEST_SEQ", _ROOTS_REQUEST_SEQ)[0]}"
+    req_id = f"tokensafe-roots-{fget('_ROOTS_REQUEST_SEQ', _ROOTS_REQUEST_SEQ)[0]}"
     fget("_PENDING_ROOTS_REQUEST_ID", _PENDING_ROOTS_REQUEST_ID)[0] = req_id
     if not fget("_write_message", _write_message)({"jsonrpc": "2.0", "id": req_id, "method": "roots/list"}):
         fget("_PENDING_ROOTS_REQUEST_ID", _PENDING_ROOTS_REQUEST_ID)[0] = None
@@ -2717,7 +2717,7 @@ def _supervise_call(call: _ToolCall) -> None:
                 else:
                     reason = "all MCP worker slots stayed busy"
                 result = fget("_shape_result", _shape_result)(tool_name, fget("_fallback_error", _fallback_error)(
-                    tool_name, f"{reason} (queued {fget("_queue_wait_seconds", _queue_wait_seconds)():.1f}s); nothing was run",
+                    tool_name, f"{reason} (queued {fget('_queue_wait_seconds', _queue_wait_seconds)():.1f}s); nothing was run",
                     hint="retry after the running call finishes",
                 ), call.args, conversation_id=fget("_call_conversation", _call_conversation)(call))
             return
@@ -3002,12 +3002,12 @@ def _watchdog_tick(now: Optional[float] = None) -> bool:
         if not due:
             return False
         return fget("_exit_for_restart", _exit_for_restart)(
-            f"stuck handler past timeout + {fget("_hard_kill_seconds", _hard_kill_seconds)():.0f}s: {', '.join(names)}"
+            f"stuck handler past timeout + {fget('_hard_kill_seconds', _hard_kill_seconds)():.0f}s: {', '.join(names)}"
         )
     try:
         fget("sys", sys).stderr.write(
             f"tokensafe-mcp: abandoning stuck handler(s) past timeout + "
-            f"{fget("_hard_kill_seconds", _hard_kill_seconds)():.0f}s: {', '.join(names)}\n"
+            f"{fget('_hard_kill_seconds', _hard_kill_seconds)():.0f}s: {', '.join(names)}\n"
         )
         fget("sys", sys).stderr.flush()
     except Exception:

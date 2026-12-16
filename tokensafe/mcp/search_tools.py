@@ -634,7 +634,7 @@ def handle_scoped_search(name: str, args: dict, tracker: Any, quota: dict, is_qu
             retried["markdown"] = (
                 f"_⚠️ No matches in `{os.path.basename(target_path) or target_path}` "
                 f"(MCP server root); retried in the recent hook workspace "
-                f"`{fget("os", os).path.basename(fallback) or fallback}`._\n" + retried["markdown"]
+                f"`{fget('os', os).path.basename(fallback) or fallback}`._\n" + retried["markdown"]
             )
             res = retried
             target_path = fallback
