@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed — strict MCP enforcement redirects native Edit to `apply_edits`
+
+- **Native edit redirect (`tokensafe/protocol_enforcement.py`, `tokensafe/adapter_core.py`, `hooks/pre_tool_use.py`, `hooks/cursor_hook.py`)**: in `mcp_enforcement: deny` the native `Edit`/`MultiEdit`/`edit_file`/`replace_file_content` of a workspace file is denied and redirected to `tokensafe:apply_edits` / `tokensafe:edit_file` (which applies the hunk and runs the project's tests in the same call). `apply_patch`/`applypatch` now go through the same multi-edit verdict. Opt out with `mcp_enforcement.deny_native_edit: false`; files outside the workspace and `advise` mode are unchanged.
+
 ### Fixed — auto-verify no longer runs the whole suite for unmapped Python edits
 
 - **`apply_edits` unittest auto-verify (`tokensafe/batch_editor.py`)**: `resolve_auto_verify` fell back to whole-suite `unittest discover` when no test file mapped to the edited Python source (the pytest branch already skipped). It now skips with the resolver's `no test file maps ...` note, so a one-file edit no longer runs thousands of tests; an explicitly declared command (`.tokensafe/oumv.json` policy or `.tokensafe/verify.json`) still wins, and `conftest.py` / non-Python edits keep the full-suite contract.

@@ -263,6 +263,16 @@ def _handle(payload: dict) -> dict:
             return {"decision": "deny", "reason": batch["reason"]}
         return response
 
+    # 1.4 Native edit redirect: in strict mode Edit/edit_file go through
+    #     tokensafe:apply_edits, which verifies the edit in the same call.
+    if canon_tool == "edit":
+        from tokensafe.protocol_enforcement import native_edit_verdict
+        enforcement = native_edit_verdict(tool_name, args, workspace=hook_cwd,
+                                          session_id=conversation_id)
+        if enforcement["decision"] == "deny":
+            _trigger_bg_sync()
+            return {"decision": "deny", "reason": enforcement["reason"]}
+
     tracker = MetricsTracker()
     quota = LicenseManager.check_quota(tracker)
     is_quota_exceeded = bool(quota.get("is_quota_exceeded", False))

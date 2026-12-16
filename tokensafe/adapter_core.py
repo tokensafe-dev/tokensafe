@@ -23,6 +23,7 @@ from tokensafe.tokenizer import count_tokens
 from tokensafe.protocol_enforcement import (
     CODE_EXTS as _CODE_EXTS,
     multi_edit_verdict,
+    native_edit_verdict,
     normalize_mcp_tool,
     read_verdict,
     search_verdict,
@@ -1571,6 +1572,9 @@ def _evaluate_cc_pre_tool_use_impl(payload: Dict[str, Any], agent: str) -> Dict[
                 return _cc_decision("ask", f"[TokenSafe Anti-Stuck Guard] {m_reason}")
         except Exception:
             pass
+        native = native_edit_verdict(tool, tool_input, workspace=cwd, session_id=session_id)
+        if native["decision"] == "deny":
+            return _cc_decision("deny", native["reason"])
         try:
             from tokensafe.file_state import FileState
             if file_path and FileState.guard_enabled():

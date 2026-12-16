@@ -70,7 +70,8 @@ _READ_BOUND_KEYS = (
 _READ_PATH_KEYS = ("file_path", "Path", "path", "FilePath", "TargetFile")
 _SHELL_READ_TOKENS = ("cat", "bat", "less", "more")
 _NATIVE_SEARCH_NAMES = frozenset({"grep_search", "grep", "search_codebase", "codebase_search"})
-_MULTI_FILE_EDIT_NAMES = frozenset({"multi_replace_file_content", "multi_file_edit"})
+_MULTI_FILE_EDIT_NAMES = frozenset({"multi_replace_file_content", "multi_file_edit", "apply_patch", "applypatch"})
+_NATIVE_EDIT_NAMES = frozenset({"edit", "multiedit", "edit_file", "replace_file_content"})
 
 _EVENT_BYPASS = "MCP_BYPASS"
 _EVENT_MCP_USED = "MCP_TOOL_USED"
@@ -145,6 +146,7 @@ def _options(agent: str = "") -> Dict[str, Any]:
         "deny_native_search": _as_bool(block.get("deny_native_search"), True),
         "deny_shell_read": _as_bool(block.get("deny_shell_read"), True),
         "deny_multi_file_edit": _as_bool(block.get("deny_multi_file_edit"), True),
+        "deny_native_edit": _as_bool(block.get("deny_native_edit"), True),
     }
 
 
@@ -611,6 +613,46 @@ def multi_edit_verdict(tool_name: str, tool_input: Dict[str, Any] = None,
     )
     return _deny_or_advise(tracker, session_id, "edit", reason, None,
                            workspace, str(tool_name or ""))
+
+
+def native_edit_verdict(tool_name: str, tool_input: Dict[str, Any] = None,
+                        workspace: str = "", session_id: str = "",
+                        tracker: Optional[Any] = None) -> Dict[str, Any]:
+    """Native Edit family redirected to tokensafe:apply_edits in strict mode.
+
+    One editing path keeps every edit reportable and verified: apply_edits
+    applies the hunks and runs the project's tests in the same call. A file
+    outside the active workspace stays allowed — the redirect is about the
+    project's code, not about the host's own files.
+    """
+    raw = str(tool_name or "").strip()
+    if not raw or is_tokensafe_mcp_tool(raw):
+        return _allow()
+    tail = re.split(r"[:/]+|__", raw.lower())[-1].strip()
+    if tail not in _NATIVE_EDIT_NAMES:
+        return _allow()
+    if not _options()["deny_native_edit"]:
+        return _allow()
+    if enforcement_mode() != MODE_DENY:
+        # Strict-only: advising on every native Edit would spam default-mode
+        # sessions; the shipped rule already names apply_edits for editing.
+        return _allow()
+    payload = tool_input if isinstance(tool_input, dict) else {}
+    path = ""
+    for key in ("file_path", "Path", "path", "FilePath", "TargetFile", "notebook_path"):
+        val = payload.get(key)
+        if isinstance(val, str) and val.strip():
+            path = val.strip()
+            break
+    if path and not _in_workspace(os.path.abspath(os.path.join(workspace or os.getcwd(), path)), workspace):
+        return _allow()
+    reason = (
+        "[TokenSafe MCP enforcement] Native edit blocked. Use "
+        "tokensafe:apply_edits(edits=[{path, hunks:[{target, replacement}]}]) or "
+        "tokensafe:edit_file — the same hunk applies there and the project's tests "
+        "run in the same call."
+    )
+    return _deny_or_advise(tracker, session_id, "edit", reason, None, workspace, raw)
 
 
 def note_mcp_tool_used(tool_name: str, session_id: str = "",

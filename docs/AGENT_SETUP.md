@@ -139,11 +139,12 @@ All adapters **fail open**: an internal error never stalls the host agent. Hook 
 The MCP protocol directives are advisory unless enforcement is enabled. Two modes, resolved as **env var → `~/.tokensafe/data/config.json` → `advise`**:
 
 - `advise` (default): raw reads, native searches and shell dumps are allowed, but each large-code bypass is recorded as an `MCP_BYPASS` event and the next turn receives one compact reminder.
-- `deny`: the PreToolUse hook blocks four high-cost bypasses and redirects to the MCP tools:
+- `deny`: the PreToolUse hook blocks five high-cost bypasses and redirects to the MCP tools:
   1. unbounded `read_file`/`view_file` of a code file ≥250 lines and ≥8 KB inside the workspace → `smart_read_file(path, symbol)` (bounded reads and `force_full=true` remain available);
   2. native `grep_search`/`Grep` → `scoped_search(query, path='.', scope='code')`;
   3. a lone `cat`/`bat`/`less`/`more` of such a file through `run_command` → `smart_read_file` (piped/bounded commands stay allowed);
-  4. `multi_replace_file_content` (multi-file raw edit) → `apply_edits(edits=[...])`.
+  4. `multi_replace_file_content` (multi-file raw edit) → `apply_edits(edits=[...])`;
+  5. native `Edit`/`MultiEdit`/`edit_file` of a workspace file → `apply_edits(edits=[...])` or `edit_file` (set `deny_native_edit: false` in `mcp_enforcement` to keep native edits allowed).
 
 Small files, non-code files, bounded line ranges and paths outside the opened workspace always pass. If the MCP server never answers (no fresh `~/.tokensafe/data/.mcp_alive*` marker), the third denial degrades the session to `advise` and records `MCP_ENFORCEMENT_DEGRADED`, so a dead MCP server cannot brick the agent. On Stop, a session with bypasses and zero MCP calls records `MCP_PROTOCOL_AUDIT` and surfaces a one-shot note at the next SessionStart.
 
@@ -157,7 +158,8 @@ Small files, non-code files, bounded line ranges and paths outside the opened wo
     "max_denials_before_degrade": 3,
     "deny_native_search": true,
     "deny_shell_read": true,
-    "deny_multi_file_edit": true
+    "deny_multi_file_edit": true,
+    "deny_native_edit": true
   }
 }
 ```

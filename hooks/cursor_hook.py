@@ -100,6 +100,14 @@ def handle(event: str, payload: dict) -> dict:
                 return {"permission": "deny", "user_message": f"[TokenSafe Anti-Stuck Guard] {m_reason}"}
         except Exception:
             pass
+        try:
+            from tokensafe.protocol_enforcement import native_edit_verdict
+            enforcement = native_edit_verdict(tool_hint, payload, workspace=cwd or os.getcwd(),
+                                              session_id=session_id)
+            if enforcement["decision"] == "deny":
+                return {"permission": "deny", "user_message": enforcement["reason"]}
+        except Exception:
+            pass
         return {"permission": "allow"}
 
     if event == "beforeSubmitPrompt":

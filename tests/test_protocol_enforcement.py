@@ -206,6 +206,57 @@ class TestStrictVerdicts(_EnvTest):
             self.assertEqual(pe.multi_edit_verdict("edit_file", {}, workspace=ws,
                                                    session_id="s6")["decision"], "allow")
 
+    def test_native_edit_denied_only_in_strict(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _fresh_env(tmp)
+            ws = os.path.join(tmp, "ws")
+            os.makedirs(ws)
+            target = os.path.join(ws, "mod.py")
+            with open(target, "w", encoding="utf-8") as f:
+                f.write("x = 1\n")
+            self.assertEqual(pe.native_edit_verdict("Edit", {"file_path": target}, workspace=ws,
+                                                    session_id="s9")["decision"], "allow")
+            os.environ["TOKENSAFE_MCP_ENFORCEMENT"] = "deny"
+            verdict = pe.native_edit_verdict("Edit", {"file_path": target}, workspace=ws, session_id="s9")
+            self.assertEqual(verdict["decision"], "deny")
+            self.assertIn("apply_edits", verdict["reason"])
+
+    def test_native_edit_allows_mcp_tools_and_outside_workspace(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _fresh_env(tmp)
+            ws = os.path.join(tmp, "ws")
+            other = os.path.join(tmp, "other")
+            os.makedirs(ws)
+            os.makedirs(other)
+            target = os.path.join(ws, "mod.py")
+            with open(target, "w", encoding="utf-8") as f:
+                f.write("x = 1\n")
+            outside = os.path.join(other, "mod.py")
+            os.environ["TOKENSAFE_MCP_ENFORCEMENT"] = "deny"
+            for name in ("mcp__tokensafe__apply_edits", "mcp__tokensafe__edit_file", "tokensafe:edit_file"):
+                self.assertEqual(pe.native_edit_verdict(name, {"path": target}, workspace=ws,
+                                                        session_id="s10")["decision"], "allow", name)
+            self.assertEqual(pe.native_edit_verdict("Edit", {"file_path": outside}, workspace=ws,
+                                                    session_id="s10")["decision"], "allow")
+            self.assertEqual(pe.native_edit_verdict("Read", {"file_path": target}, workspace=ws,
+                                                    session_id="s10")["decision"], "allow")
+
+    def test_native_edit_toggle_off_in_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _fresh_env(tmp)
+            data = os.path.join(tmp, "data")
+            os.makedirs(data, exist_ok=True)
+            os.environ["TOKENSAFE_DATA_DIR"] = data
+            with open(os.path.join(data, "config.json"), "w", encoding="utf-8") as f:
+                json.dump({"mcp_enforcement": {"mode": "deny", "deny_native_edit": False}}, f)
+            ws = os.path.join(tmp, "ws")
+            os.makedirs(ws)
+            target = os.path.join(ws, "mod.py")
+            with open(target, "w", encoding="utf-8") as f:
+                f.write("x = 1\n")
+            self.assertEqual(pe.native_edit_verdict("Edit", {"file_path": target}, workspace=ws,
+                                                    session_id="s11")["decision"], "allow")
+
     def test_circuit_breaker_degrades_without_live_mcp(self):
         with tempfile.TemporaryDirectory() as tmp:
             _fresh_env(tmp)
@@ -320,6 +371,20 @@ class TestAntigravityHook(_EnvTest):
             self.assertEqual(res["decision"], "deny")
             self.assertIn("apply_edits", res["reason"])
 
+    def test_native_edit_denied_in_strict(self):
+        from hooks.pre_tool_use import _handle
+        with tempfile.TemporaryDirectory() as tmp:
+            _fresh_env(tmp)
+            ws = os.path.join(tmp, "ws")
+            os.makedirs(ws)
+            target = os.path.join(ws, "mod.py")
+            with open(target, "w", encoding="utf-8") as f:
+                f.write("x = 1\n")
+            os.environ["TOKENSAFE_MCP_ENFORCEMENT"] = "deny"
+            res = _handle(self._payload(ws, "edit_file", {"Path": target, "old_string": "x = 1", "new_string": "x = 2"}))
+            self.assertEqual(res["decision"], "deny")
+            self.assertIn("apply_edits", res["reason"])
+
     def test_shell_cat_denied_in_strict(self):
         from hooks.pre_tool_use import _handle
         with tempfile.TemporaryDirectory() as tmp:
@@ -355,6 +420,45 @@ class TestClaudeCodePath(_EnvTest):
                  "tool_input": {"path": big}, "cwd": ws, "session_id": "cc1"},
                 agent="claude_code")
             self.assertEqual(mcp, {})
+
+    def test_native_edit_denied_and_mcp_edit_allowed(self):
+        from tokensafe.adapter_core import evaluate_cc_pre_tool_use
+        with tempfile.TemporaryDirectory() as tmp:
+            _fresh_env(tmp)
+            ws = os.path.join(tmp, "ws")
+            os.makedirs(ws)
+            target = os.path.join(ws, "mod.py")
+            with open(target, "w", encoding="utf-8") as f:
+                f.write("x = 1\n")
+            os.environ["TOKENSAFE_MCP_ENFORCEMENT"] = "deny"
+            edit = evaluate_cc_pre_tool_use(
+                {"tool_name": "Edit",
+                 "tool_input": {"file_path": target, "old_string": "x = 1", "new_string": "x = 2"},
+                 "cwd": ws, "session_id": "cc2"}, agent="claude_code")
+            self.assertEqual(edit["hookSpecificOutput"]["permissionDecision"], "deny")
+            self.assertIn("apply_edits", edit["hookSpecificOutput"]["permissionDecisionReason"])
+            mcp = evaluate_cc_pre_tool_use(
+                {"tool_name": "mcp__tokensafe__apply_edits",
+                 "tool_input": {"edits": [{"path": target, "hunks": [{"target": "x = 1", "replacement": ["x = 2"]}]}]},
+                 "cwd": ws, "session_id": "cc2"}, agent="claude_code")
+            self.assertEqual(mcp, {})
+
+
+class TestCursorHookNativeEdit(_EnvTest):
+    def test_before_edit_file_denied_in_strict(self):
+        from hooks import cursor_hook
+        with tempfile.TemporaryDirectory() as tmp:
+            _fresh_env(tmp)
+            ws = os.path.join(tmp, "ws")
+            os.makedirs(ws)
+            target = os.path.join(ws, "mod.py")
+            with open(target, "w", encoding="utf-8") as f:
+                f.write("x = 1\n")
+            os.environ["TOKENSAFE_MCP_ENFORCEMENT"] = "deny"
+            res = cursor_hook.handle("beforeEditFile", {"file_path": target, "cwd": ws,
+                                                       "conversation_id": "cur1"})
+            self.assertEqual(res["permission"], "deny")
+            self.assertIn("apply_edits", res["user_message"])
 
 
 class TestAccountingAndAudit(_EnvTest):
