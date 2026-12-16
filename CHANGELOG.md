@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+## 5.16.11 — 2026-12-16
+
+### Performance — hook, MCP and core hot paths
+
+- **Hooks & MCP (`tokensafe/skeletonizer.py`, `tokensafe/workspace_roots.py`, …)**: eliminated hook noise, guarded wide reads, fixed MCP edit/compute handling and verbose command wrapping.
+- **Core, OUMV & Review (Waves 1–3)**: optimized hot paths across the core, OUMV gateway and Review Gatekeeper, and split five monolithic modules into focused ones for faster imports and smaller edits.
+
+### Fixed — Python 3.10 / 3.11 compatibility
+
+- **PEP 701 nested f-string quotes (`tokensafe/mcp/read_tools.py`, `tokensafe/mcp/search_tools.py`, `tokensafe/install/mcp_wiring.py`)**: removed single-quoted f-string nesting so the MCP tool layer imports cleanly on Python 3.10 and 3.11.
+
 ## 5.16.10 — 2026-12-15
 
 ### Fixed — audit hardening across TokenSafe core, OUMV gateway, and Review Gatekeeper
