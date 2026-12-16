@@ -941,10 +941,11 @@ WantedBy=default.target
             candidate = fget("os", os).path.join(fget("os", os).path.dirname(python_bin), "pythonw.exe")
             if fget("os", os).path.exists(candidate):
                 run_bin = candidate
+            proj_root = fget("PROJECT_ROOT", PROJECT_ROOT)
             with open(cmd_path, "w", encoding="utf-8", newline="") as f:
                 f.write(
                     "@echo off\r\n"
-                    f'cd /d "{fget('PROJECT_ROOT', PROJECT_ROOT)}"\r\n'
+                    f'cd /d "{proj_root}"\r\n'
                     f'"{run_bin}" -m tokensafe.proxy {cls.PROXY_PORT} >> "{log_path}" 2>&1\r\n'
                 )
             with open(vbs_path, "w", encoding="utf-8", newline="") as f:
