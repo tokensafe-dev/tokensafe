@@ -391,7 +391,7 @@ def _mcp_session_id() -> str:
     scoped = fget("current_session_id", current_session_id)()
     if scoped:
         return scoped
-    return f"mcp:{fget("_MCP_CLIENT_NAME", _MCP_CLIENT_NAME)}" if fget("_MCP_CLIENT_NAME", _MCP_CLIENT_NAME) else "mcp_session"
+    return f"mcp:{fget('_MCP_CLIENT_NAME', _MCP_CLIENT_NAME)}" if fget("_MCP_CLIENT_NAME", _MCP_CLIENT_NAME) else "mcp_session"
 
 
 def _delivered_session_id() -> str:
@@ -690,11 +690,11 @@ def _resolve_project_root(args: dict) -> Tuple[Optional[str], Optional[str]]:
             # timeout (2026-12-11 audit). Naming the children is one cheap
             # answer that points at the right call.
             return None, (
-                f"Error: '{fget("os", os).path.basename(target_abs)}' is a folder of {len(repo_children)} "
+                f"Error: '{fget('os', os).path.basename(target_abs)}' is a folder of {len(repo_children)} "
                 f"repositories, not a project. Pass one of: "
                 + ", ".join(repo_children[:8])
                 + (" …" if len(repo_children) > 8 else "")
-                + f". Example: project_path='{fget("os", os).path.join(target_abs, repo_children[0])}'"
+                + f". Example: project_path='{fget('os', os).path.join(target_abs, repo_children[0])}'"
             )
         return target_abs, None
 
@@ -724,7 +724,7 @@ def _resolve_project_root(args: dict) -> Tuple[Optional[str], Optional[str]]:
             subdirs = [d for d in fget("os", os).listdir(projects_dir) if not d.startswith(".") and fget("os", os).path.isdir(fget("os", os).path.join(projects_dir, d))]
             if subdirs:
                 examples = ", ".join([f"'{d}'" for d in subdirs[:4]])
-                return None, f"Error: Please specify 'project_path' explicitly. Available projects in ~/Documents/projects: {examples}. Example: project_path='{fget("os", os).path.join(projects_dir, subdirs[0])}'"
+                return None, f"Error: Please specify 'project_path' explicitly. Available projects in ~/Documents/projects: {examples}. Example: project_path='{fget('os', os).path.join(projects_dir, subdirs[0])}'"
         except Exception:
             pass
 
@@ -842,7 +842,7 @@ def _input_error(
     clean_fix = (fix or "check the tool parameters and retry").strip()
     lines = [f"✖ {tool_name}: {clean_reason}", f"Fix: {clean_fix}"]
     if example is not None:
-        lines.append(f"Retry with: {fget("json", json).dumps(example, ensure_ascii=False)}")
+        lines.append(f"Retry with: {fget('json', json).dumps(example, ensure_ascii=False)}")
     try:
         fget("_get_safe_tracker", _get_safe_tracker)().record_event(
             session_id=fget("_mcp_session_id", _mcp_session_id)(),
@@ -1432,7 +1432,7 @@ def _quota_paused_result(tool: str, quota: Dict[str, Any], what: str) -> dict:
     diff) keep answering normally.
     """
     warning = str(quota.get("warning") or "").strip()
-    text = f"{warning}\n\n{what} is paused: {fget("_tier_quota_limit_msg", _tier_quota_limit_msg)(quota)}".strip()
+    text = f"{warning}\n\n{what} is paused: {fget('_tier_quota_limit_msg', _tier_quota_limit_msg)(quota)}".strip()
     return {
         "isError": True,
         "content": [{"type": "text", "text": text}],
@@ -1459,7 +1459,7 @@ def _oumv_cold_graph_response(tool: str, workspace: str, detail: str) -> dict:
         "workspace": workspace,
         "status": "warming",
         "action": tool,
-        "retry": f"call the same action again in a few seconds; indexing {fget("os", os).path.basename(workspace)} in the background",
+        "retry": f"call the same action again in a few seconds; indexing {fget('os', os).path.basename(workspace)} in the background",
         "detail": detail,
     }
     return {"content": [{"type": "text", "text": fget("json", json).dumps(payload, ensure_ascii=False)}],
@@ -1938,7 +1938,7 @@ def _find_rendered_declaration(text: str, name: str,
         offsets.append(pos)
         pos += len(line) + 1
     owner_line: Optional[int] = None
-    owner_re = fget("re", re).compile(rf"^(\s*)class\s+{fget("re", re).escape(owner)}\b") if owner else None
+    owner_re = fget("re", re).compile(rf"^(\s*)class\s+{fget('re', re).escape(owner)}\b") if owner else None
     owner_lines: List[Tuple[int, int]] = []   # (line index, class indent)
     if owner_re is not None:
         for idx, line in enumerate(lines):
@@ -2628,7 +2628,7 @@ def _repo_fingerprint_from_root(root: str) -> str:
             except OSError:
                 continue
             rel = fget("os", os).path.relpath(full, root)
-            h.update(f"{rel}:{st.st_size}:{fget("_file_digest", _file_digest)(full, st.st_size)};".encode("utf-8", "ignore"))
+            h.update(f"{rel}:{st.st_size}:{fget('_file_digest', _file_digest)(full, st.st_size)};".encode("utf-8", "ignore"))
             seen += 1
             if seen >= 20000:
                 break

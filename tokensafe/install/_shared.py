@@ -320,7 +320,7 @@ def _replace_dir_link(link: str, target: str) -> bool:
     Windows cannot rename over an existing directory link and may lack the
     symlink privilege: the old link is removed first there, and a junction
     (no privilege needed) is the fallback."""
-    tmp = f"{link}.tmp.{fget("os", os).getpid()}"
+    tmp = f"{link}.tmp.{fget('os', os).getpid()}"
     try:
         if fget("os", os).path.lexists(tmp):
             fget("_remove_dir_link", _remove_dir_link)(tmp)

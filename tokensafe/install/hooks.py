@@ -677,7 +677,7 @@ class _HooksMixin:
         wrapped = cls._wrapped_rule(rule_snippet, version or cls._rule_version())
         if wrapped in content:
             return False, "current"
-        pattern = fget("re", re).compile(rf"{fget("re", re).escape(start_tag)}.*?{fget("re", re).escape(end_tag)}", fget("re", re).DOTALL)
+        pattern = fget("re", re).compile(rf"{fget('re', re).escape(start_tag)}.*?{fget('re', re).escape(end_tag)}", fget("re", re).DOTALL)
         matches = list(pattern.finditer(content))
         if matches:
             parts, cursor = [], 0
@@ -738,13 +738,13 @@ class _HooksMixin:
 
         start_tag = f"<!-- {tag} -->"
         end_tag = f"<!-- /{tag} -->"
-        pattern = fget("re", re).compile(rf"[ \t]*{fget("re", re).escape(start_tag)}.*?{fget("re", re).escape(end_tag)}[ \t]*\n?", fget("re", re).DOTALL)
+        pattern = fget("re", re).compile(rf"[ \t]*{fget('re', re).escape(start_tag)}.*?{fget('re', re).escape(end_tag)}[ \t]*\n?", fget("re", re).DOTALL)
         if not fget("re", re).search(pattern, content) and start_tag not in content:
             return False
 
         new_content = pattern.sub("", content)
         if start_tag in new_content:
-            new_content = fget("re", re).sub(rf"[ \t]*{fget("re", re).escape(start_tag)}.*", "", new_content)
+            new_content = fget("re", re).sub(rf"[ \t]*{fget('re', re).escape(start_tag)}.*", "", new_content)
 
         cleaned = new_content.strip()
         if not cleaned:

@@ -101,7 +101,7 @@ class _RepairMixin:
             try:
                 fd = fget("os", os).open(lock, fget("os", os).O_CREAT | fget("os", os).O_EXCL | fget("os", os).O_WRONLY, 0o600)
                 with fget("os", os).fdopen(fd, "w") as f:
-                    f.write(f"{fget("os", os).getpid()} {int(fget("time", time).time())}\n")
+                    f.write(f"{fget('os', os).getpid()} {int(fget('time', time).time())}\n")
                 return lock
             except FileExistsError:
                 try:
@@ -109,7 +109,7 @@ class _RepairMixin:
                         return None
                     # Atomically claim the stale lock via rename before inspecting/unlinking,
                     # avoiding a stat-then-unlink race against a concurrent acquirer.
-                    claimed = f"{lock}.stale.{fget("os", os).getpid()}.{fget("time", time).monotonic_ns()}"
+                    claimed = f"{lock}.stale.{fget('os', os).getpid()}.{fget('time', time).monotonic_ns()}"
                     fget("os", os).replace(lock, claimed)
                 except OSError:
                     continue
@@ -926,7 +926,7 @@ class _RepairMixin:
             current_path = env.get("PATH", "")
             path_parts = [p for p in current_path.split(fget("os", os).pathsep) if p]
             if not path_parts or fget("os", os).path.normpath(path_parts[0]) != fget("os", os).path.normpath(bin_dir):
-                env["PATH"] = f"{bin_dir}{fget("os", os).pathsep}{current_path}" if current_path else bin_dir
+                env["PATH"] = f"{bin_dir}{fget('os', os).pathsep}{current_path}" if current_path else bin_dir
         return env
 
     @staticmethod
