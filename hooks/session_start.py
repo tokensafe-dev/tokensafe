@@ -174,26 +174,21 @@ def main():
                 pass
             if declared_workspace or is_project_root(explicit_root):
                 from tokensafe.graph_engine import GraphEngine
-                # A warm index answers without a rescan; only a repo that has never
-                # been indexed pays the one-time crawl (the banner is the product).
+                # Use the warm cache only: on a cold repo, warm_async() already builds
+                # the graph in the background, so running get_instance() synchronously
+                # here would race the child process and stall SessionStart.
                 graph = GraphEngine.get_cached(explicit_root)
-                if graph is None:
-                    graph = GraphEngine.get_instance(explicit_root)
-                banner = graph.format_topology_banner()
+                banner = graph.format_topology_banner() if graph is not None else ""
                 if banner:
                     extra.append(
                         f"{banner}\n"
                         "⚡ Core God Nodes and dependency hubs mapped above. "
                         "Call 'tokensafe:repo_map(view=\"graph\", project_path=...)' for full dependency trees."
                     )
-                # Separate try: an OUMV brief failure must not drop the God-Nodes banner.
-                try:
-                    from tokensafe.retrofit import format_oumv_workspace_brief
-                    oumv_brief = format_oumv_workspace_brief(explicit_root, include_live=True)
-                    if oumv_brief:
-                        extra.append(oumv_brief)
-                except Exception:
-                    pass
+                elif graph is None:
+                    extra.append(
+                        "⚡ Graph index warming in background; call 'tokensafe:repo_map(view=\"graph\", project_path=...)' if needed immediately."
+                    )
             # Routing brief was built before the directives (its verdicts
             # decide which conditional bullets apply).
             if routing:

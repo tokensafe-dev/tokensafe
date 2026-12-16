@@ -267,6 +267,7 @@ class TestMetricsAutoprune(unittest.TestCase):
             db = os.path.join(tmp, "metrics.db")
             tracker = MetricsTracker(db_path=db)
             tracker.record_event("s", "PROMPT", 100, 40)
+            MetricsTracker.run_maintenance(db_path=db)
             marker = os.path.join(tmp, ".metrics_last_prune")
             claim = marker + ".claim"
             self.assertTrue(os.path.exists(marker))

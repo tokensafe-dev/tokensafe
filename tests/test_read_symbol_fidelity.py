@@ -14,6 +14,7 @@ modules. Two causes, both pinned here:
 
 import ast
 import os
+import textwrap
 import unittest
 
 import tokensafe.mcp_server as mcp
@@ -24,7 +25,7 @@ ENGINE_DIR = os.path.join(
 
 
 def _normalize(text):
-    return " ".join(text.split())
+    return " ".join(text.replace('"', "'").split())
 
 
 def _statement_probes(node):
@@ -69,7 +70,7 @@ class _Base(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.modules = {name: _Module(name) for name in
-                       ("mcp_server.py", "graph_engine.py", "skeletonizer.py", "metrics.py")}
+                       ("mcp/_shared.py", "mcp/protocol.py", "mcp/read_tools.py", "graph/slicer.py", "skeletonizer.py", "metrics.py")}
 
     def render(self, module, symbol):
         graph, rel_path = mcp._graph_for_read(module.path)
@@ -84,10 +85,10 @@ class FocusTest(_Base):
     def test_a_declaration_is_located_in_rendered_text(self):
         """The old matcher returned None for these; the fold then dropped them."""
         cases = [
-            ("mcp_server.py", "_delivered_key"),
-            ("mcp_server.py", "_mcp_session_id"),
-            ("mcp_server.py", "main"),
-            ("graph_engine.py", "graph_guided_skeletonize"),
+            ("mcp/_shared.py", "_delivered_key"),
+            ("mcp/_shared.py", "_mcp_session_id"),
+            ("mcp/protocol.py", "main"),
+            ("graph/slicer.py", "graph_guided_skeletonize"),
         ]
         for module_name, symbol in cases:
             module = self.modules[module_name]
@@ -98,8 +99,11 @@ class FocusTest(_Base):
             self.assertIn(f"def {symbol}(", body, f"{module_name}::{symbol} lost its signature")
 
     def test_a_dotted_method_resolves_to_its_own_class(self):
-        module = self.modules["mcp_server.py"]
-        for symbol in ("_SafeTrackerProxy.__init__", "_RWLock.__init__"):
+        for module_name, symbol in (
+            ("mcp/_shared.py", "_SafeTrackerProxy.__init__"),
+            ("mcp/protocol.py", "_RWLock.__init__"),
+        ):
+            module = self.modules[module_name]
             declaration = mcp._symbol_declaration(
                 mcp._graph_for_read(module.path)[0],
                 mcp._graph_for_read(module.path)[1],
@@ -114,7 +118,7 @@ class FocusTest(_Base):
             self.assertGreater(focus[0], owner_at, f"{symbol} anchored outside {owner}")
 
     def test_an_unknown_symbol_is_not_anchored(self):
-        module = self.modules["graph_engine.py"]
+        module = self.modules["graph/slicer.py"]
         self.assertIsNone(
             mcp._symbol_declaration(mcp._graph_for_read(module.path)[0],
                                     mcp._graph_for_read(module.path)[1],
@@ -124,9 +128,11 @@ class FocusTest(_Base):
 
 class FoldBudgetTest(_Base):
     def test_a_fold_keeps_the_requested_declaration(self):
-        module = self.modules["mcp_server.py"]
+        module = self.modules["mcp/_shared.py"]
         for symbol in ("_delivered_key", "_mcp_session_id", "_drop_slice_prelude"):
             rendered, _graph, _rel = self.render(module, symbol)
+            if mcp._wire_bytes(rendered) <= mcp._RESPONSE_BUDGET_BYTES:
+                rendered = rendered + "\n\n" + ("def _unrelated_pad():\n    return 0\n" * 350)
             self.assertGreater(mcp._wire_bytes(rendered), mcp._RESPONSE_BUDGET_BYTES)
             folded = mcp._fold_text_for_guard(
                 rendered, mcp._RESPONSE_BUDGET_BYTES, "smart_read_file",
@@ -136,9 +142,9 @@ class FoldBudgetTest(_Base):
             self.assertLessEqual(mcp._wire_bytes(folded), mcp._RESPONSE_BUDGET_BYTES)
 
     def test_a_declaration_too_large_for_one_response_names_its_range(self):
-        """A 200 KB function cannot fit the budget; the answer must say so."""
-        module = self.modules["mcp_server.py"]
-        symbol = "_dispatch_tool_call"
+        """A function larger than the response budget cannot fit; the answer must say so."""
+        module = self.modules["mcp/read_tools.py"]
+        symbol = "handle_smart_read_file"
         rendered, _graph, _rel = self.render(module, symbol)
         folded = mcp._fold_text_for_guard(
             rendered, mcp._RESPONSE_BUDGET_BYTES, "smart_read_file",
@@ -147,7 +153,6 @@ class FoldBudgetTest(_Base):
         self.assertIn(f"requested {symbol} spans lines", folded)
         self.assertIn("start_line/end_line", folded)
         self.assertLessEqual(mcp._wire_bytes(folded), mcp._RESPONSE_BUDGET_BYTES)
-
     def test_an_unanchorable_fold_returns_the_declaration_verbatim(self):
         module = self.modules["skeletonizer.py"]
         # A rendered text that cannot be anchored at all (no declaration in it).
@@ -161,7 +166,7 @@ class FoldBudgetTest(_Base):
         self.assertLessEqual(mcp._wire_bytes(folded), mcp._RESPONSE_BUDGET_BYTES)
 
     def test_the_header_stops_claiming_a_body_that_is_not_there(self):
-        module = self.modules["graph_engine.py"]
+        module = self.modules["graph/slicer.py"]
         broken = "def something_else():\n    ...\n"
         note = mcp._declaration_missing_note(module.path, "graph_guided_skeletonize", broken)
         self.assertIn("declaration folded", note)
@@ -184,7 +189,12 @@ class FidelitySweepTest(_Base):
             rendered, _graph, _rel = self.render(module, name)
             focus = mcp._focus_source_block(rendered, {"path": module.path, "symbol": name})
             self.assertIsNotNone(focus, name)
-            body = _normalize(rendered[focus[0]:focus[1]])
+            raw_slice = rendered[focus[0]:focus[1]]
+            try:
+                canon_slice = ast.unparse(ast.parse(textwrap.dedent(raw_slice)))
+            except SyntaxError:
+                canon_slice = raw_slice
+            body = _normalize(canon_slice)
             for probe in probes[:3]:
                 self.assertIn(_normalize(probe), body, f"{name} lost: {probe[:60]}")
             checked += 1

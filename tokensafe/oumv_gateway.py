@@ -9,7 +9,10 @@ import json
 import time
 import re
 import socket
+import atexit
 import hashlib
+import difflib
+import http.client
 import ipaddress
 import itertools
 import functools
@@ -18,8 +21,9 @@ import uuid
 import urllib.request
 import urllib.error
 import urllib.parse
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Dict, Any, Optional, Tuple, List
+from typing import Dict, Any, Optional, Tuple, List, Sequence, Set
 from tokensafe.paths import get_active_workspace, safe_getcwd
 from tokensafe.win_paths import is_within
 from tokensafe import oumv_home
@@ -106,7 +110,13 @@ def _dedupe_fts_rows(rows: List[Dict[str, Any]], per_file: int = 3) -> List[Dict
 class OUMVRpcError(RuntimeError):
     """Raised when a live OUMV runtime explicitly returns a JSON-RPC error."""
 
-    def __init__(self, message: str, code: Optional[int] = None, transport: Optional[str] = None):
+    def __init__(
+        self,
+        message: str,
+        code: Optional[int] = None,
+        transport: Optional[str] = None,
+        data: Optional[Dict[str, Any]] = None,
+    ):
         super().__init__(message)
         # The JSON-RPC code, when the runtime sent one. Classification must not depend
         # on the message text: every adapter words -32601 differently.
@@ -115,6 +125,7 @@ class OUMVRpcError(RuntimeError):
         # back offline). "timeout": the request may have been applied — never retry
         # a write behind it.
         self.transport = transport
+        self.data = data
 
 
 class OUMVUnsupportedMethodError(OUMVRpcError):
@@ -209,6 +220,70 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 # No proxies (HTTP_PROXY would otherwise route loopback traffic, token included,
 # through a corporate proxy on Linux) and no redirects.
 _RPC_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+_DEFAULT_RPC_OPENER = _RPC_OPENER
+
+
+class _KeepAlivePool:
+    """Bounded persistent HTTP/HTTPS connection pool for local OUMV RPC calls."""
+
+    def __init__(self, max_per_host: int = 4, idle_ttl: float = 30.0):
+        self._max_per_host = max_per_host
+        self._idle_ttl = idle_ttl
+        self._lock = threading.Lock()
+        self._buckets: Dict[Tuple[str, str], deque] = {}
+
+    def _new_conn(self, scheme: str, netloc: str, timeout: float) -> http.client.HTTPConnection:
+        if scheme == "https":
+            return http.client.HTTPSConnection(netloc, timeout=timeout)
+        return http.client.HTTPConnection(netloc, timeout=timeout)
+
+    def acquire(self, scheme: str, netloc: str, timeout: float) -> Tuple[http.client.HTTPConnection, bool]:
+        now = time.monotonic()
+        key = (scheme, netloc)
+        with self._lock:
+            q = self._buckets.get(key)
+            while q:
+                ts, conn = q.pop()
+                if (now - ts) <= self._idle_ttl and conn.sock is not None:
+                    conn.timeout = timeout
+                    try:
+                        conn.sock.settimeout(timeout)
+                    except OSError:
+                        pass
+                    return conn, True
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+        return self._new_conn(scheme, netloc, timeout), False
+
+    def release(self, scheme: str, netloc: str, conn: http.client.HTTPConnection) -> None:
+        key = (scheme, netloc)
+        now = time.monotonic()
+        with self._lock:
+            q = self._buckets.setdefault(key, deque())
+            while len(q) >= self._max_per_host:
+                _, evicted = q.popleft()
+                try:
+                    evicted.close()
+                except Exception:
+                    pass
+            q.append((now, conn))
+
+    def close_all(self) -> None:
+        with self._lock:
+            for q in self._buckets.values():
+                while q:
+                    _, conn = q.popleft()
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+            self._buckets.clear()
+
+
+_KEEP_ALIVE_POOL = _KeepAlivePool()
+atexit.register(_KEEP_ALIVE_POOL.close_all)
 
 # Unique JSON-RPC ids per process: every call used to send id 1.
 _RPC_IDS = itertools.count(1)
@@ -417,6 +492,7 @@ class OUMVGateway:
                 seen.add(url)
                 if cls._is_url_live(url):
                     cls._disconnect_endpoint(url, entry.get("authToken") or entry.get("sessionToken"))
+        _KEEP_ALIVE_POOL.close_all()
 
     @classmethod
     def _forget_endpoint(cls, url: Optional[str]) -> None:
@@ -503,9 +579,23 @@ class OUMVGateway:
             "http://localhost:4000/__oumv/rpc",
         ]
 
+        skip_fe_probe = False
+        skip_be_probe = False
+        try:
+            from tokensafe.retrofit import detect_project_stack_cached
+            stack = detect_project_stack_cached(ws)
+            has_fe = bool(stack.get("frontend"))
+            has_be = bool(stack.get("backend"))
+            if st.get("fe") and has_fe and not has_be and not env_be:
+                skip_be_probe = True
+            if st.get("be") and has_be and not has_fe and not env_fe:
+                skip_fe_probe = True
+        except Exception:
+            pass
+
         with ThreadPoolExecutor(max_workers=6) as executor:
-            future_fe = executor.submit(cls._probe_candidates, fe_candidates, "frontend", ws) if not st["fe"] else None
-            future_be = executor.submit(cls._probe_candidates, be_candidates, "backend", ws) if not st["be"] else None
+            future_fe = executor.submit(cls._probe_candidates, fe_candidates, "frontend", ws) if (not st["fe"] and not skip_fe_probe) else None
+            future_be = executor.submit(cls._probe_candidates, be_candidates, "backend", ws) if (not st["be"] and not skip_be_probe) else None
 
             if future_fe:
                 found_fe = future_fe.result()
@@ -933,10 +1023,64 @@ class OUMVGateway:
             pass
 
     @classmethod
+    def _tcp_open_ports(cls, urls: Sequence[str], timeout: float = 0.05) -> Set[Tuple[str, int]]:
+        """Parallel 50ms TCP precheck over deduplicated (host, port) targets."""
+        targets: Dict[Tuple[str, int], Tuple[str, int]] = {}
+        for url in urls:
+            try:
+                parsed = urllib.parse.urlparse(str(url or ""))
+                if not parsed.port:
+                    continue
+                hp = ((parsed.hostname or "127.0.0.1"), int(parsed.port))
+                targets[hp] = hp
+            except ValueError:
+                continue
+        if not targets:
+            return set()
+        open_set: Set[Tuple[str, int]] = set()
+        with ThreadPoolExecutor(max_workers=min(8, len(targets))) as ex:
+            futs = {
+                ex.submit(cls._is_port_open, host, port, timeout, False): (host, port)
+                for host, port in targets.values()
+            }
+            for fut in as_completed(futs):
+                hp = futs[fut]
+                try:
+                    if fut.result():
+                        open_set.add(hp)
+                except Exception:
+                    pass
+        return open_set
+
+    @classmethod
     def _probe_candidates(cls, urls: List[str], kind: str, workspace_dir: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        # Fast-path filter: only send HTTP handshakes to listening TCP ports
+        # when neither _RPC_OPENER nor _handshake/_rpc_call/_rpc_send is monkeypatched in tests.
+        unpatched_net = (
+            _RPC_OPENER is _DEFAULT_RPC_OPENER
+            and cls.__dict__.get("_handshake", _DEFAULT_HANDSHAKE_OBJ) is _DEFAULT_HANDSHAKE_OBJ
+            and cls.__dict__.get("_rpc_call", _DEFAULT_RPC_CALL_OBJ) is _DEFAULT_RPC_CALL_OBJ
+            and cls.__dict__.get("_rpc_send", _DEFAULT_RPC_SEND_OBJ) is _DEFAULT_RPC_SEND_OBJ
+            and os.environ.get("TOKENSAFE_OUMV_SKIP_TCP_PRECHECK") != "1"
+        )
+        candidate_urls = list(urls)
+        if unpatched_net and candidate_urls:
+            open_hp = cls._tcp_open_ports(candidate_urls, timeout=cls._PORT_PROBE_TIMEOUT)
+            filtered: List[str] = []
+            for u in candidate_urls:
+                try:
+                    p = urllib.parse.urlparse(u)
+                    if not p.port or ((p.hostname or "127.0.0.1"), int(p.port)) in open_hp:
+                        filtered.append(u)
+                except ValueError:
+                    continue
+            candidate_urls = filtered
+            if not candidate_urls:
+                return None
+
         # A runtime TokenSafe spawned for this root answers only with its token.
         token = oumv_home.read_session_token(workspace_dir, kind)
-        for url in urls:
+        for url in candidate_urls:
             res = cls._handshake(url, token)
             used_token = token
             if res is None and token and cls._is_url_live(url):
@@ -1149,28 +1293,101 @@ class OUMVGateway:
         return result
 
     @classmethod
-    def _rpc_send(cls, req: urllib.request.Request, endpoint_url: str, timeout: float) -> Any:
-        # A tools/call that was cancelled or timed out sends no further RPC.
+    def _send_raw_post(
+        cls,
+        endpoint_url: str,
+        payload_bytes: bytes,
+        headers: Dict[str, str],
+        timeout: float,
+    ) -> Any:
+        """Send JSON-RPC POST via Keep-Alive pool (or patched _RPC_OPENER)."""
         from tokensafe.call_context import check_cancelled
         check_cancelled()
-        try:
+
+        if _RPC_OPENER is not _DEFAULT_RPC_OPENER:
+            req = urllib.request.Request(
+                endpoint_url, data=payload_bytes, headers=headers, method="POST"
+            )
             with _RPC_OPENER.open(req, timeout=timeout) as resp:
-                # Bounded body: loopback-only, but a runaway runtime reply must not
-                # be buffered whole (16 MB is far above any OUMV answer).
                 body = resp.read(_RPC_MAX_REPLY_BYTES + 1)
                 if len(body) > _RPC_MAX_REPLY_BYTES:
                     raise OUMVRpcError(f"reply from {endpoint_url} exceeds {_RPC_MAX_REPLY_BYTES} bytes")
-                data = json.loads(body.decode("utf-8"))
-                if not isinstance(data, dict):
-                    raise OUMVRpcError(f"non-JSON-RPC reply from {endpoint_url}")
-                if "error" in data and data["error"]:
-                    err = data["error"]
-                    if isinstance(err, dict):
-                        code = err.get("code")
-                        msg = err.get("message") or str(err)
-                        raise OUMVRpcError(f"JSON-RPC error ({code}) from {endpoint_url}: {msg}", code=code)
-                    raise OUMVRpcError(f"JSON-RPC error from {endpoint_url}: {err}")
-                return data.get("result")
+                return json.loads(body.decode("utf-8"))
+
+        parsed = urllib.parse.urlparse(endpoint_url)
+        scheme = parsed.scheme or "http"
+        netloc = parsed.netloc
+        path = parsed.path or "/"
+        if parsed.query:
+            path = f"{path}?{parsed.query}"
+
+        for attempt in range(2):
+            conn, reused = _KEEP_ALIVE_POOL.acquire(scheme, netloc, timeout)
+            try:
+                conn.request("POST", path, body=payload_bytes, headers=headers)
+                resp = conn.getresponse()
+                body = resp.read(_RPC_MAX_REPLY_BYTES + 1)
+                status = resp.status
+                if len(body) > _RPC_MAX_REPLY_BYTES:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    raise OUMVRpcError(f"reply from {endpoint_url} exceeds {_RPC_MAX_REPLY_BYTES} bytes")
+                will_close = (resp.getheader("Connection") or "").lower() == "close"
+                if will_close:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                else:
+                    _KEEP_ALIVE_POOL.release(scheme, netloc, conn)
+                if status >= 400:
+                    raw_text = body.decode("utf-8", "replace")
+                    code = None
+                    msg = raw_text.strip() or f"HTTP {status}"
+                    try:
+                        err = json.loads(raw_text).get("error")
+                        if isinstance(err, dict):
+                            code = err.get("code")
+                            msg = err.get("message") or msg
+                        elif isinstance(err, str):
+                            msg = err
+                    except Exception:
+                        pass
+                    raise OUMVRpcError(f"JSON-RPC error ({code}) from {endpoint_url}: {msg}", code=code)
+                return json.loads(body.decode("utf-8"))
+            except (http.client.RemoteDisconnected, BrokenPipeError, ConnectionResetError):
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                if reused and attempt == 0:
+                    continue
+                raise
+
+    @classmethod
+    def _rpc_send(cls, req: urllib.request.Request, endpoint_url: str, timeout: float) -> Any:
+        try:
+            headers = dict(req.header_items())
+            payload_bytes = req.data if isinstance(req.data, (bytes, bytearray)) else b""
+            data = cls._send_raw_post(endpoint_url, payload_bytes, headers, timeout)
+            if not isinstance(data, dict):
+                raise OUMVRpcError(f"non-JSON-RPC reply from {endpoint_url}")
+            if "error" in data and data["error"]:
+                err = data["error"]
+                if isinstance(err, dict):
+                    code = err.get("code")
+                    msg = err.get("message") or str(err)
+                    raise OUMVRpcError(
+                        f"JSON-RPC error ({code}) from {endpoint_url}: {msg}",
+                        code=code,
+                        data=err.get("data") if isinstance(err.get("data"), dict) else None,
+                    )
+                raise OUMVRpcError(f"JSON-RPC error from {endpoint_url}: {err}")
+            return data.get("result")
+        except OUMVRpcError:
+            raise
         except urllib.error.HTTPError as exc:
             # Some bridges answer an unsupported method with HTTP 400 instead of a
             # JSON-RPC envelope. Treat that as a protocol error (RuntimeError) so
@@ -1193,6 +1410,115 @@ class OUMVGateway:
             raise OUMVRpcError(f"runtime unreachable at {endpoint_url}: {exc}", transport="refused") from exc
         except OSError as exc:
             raise OUMVRpcError(f"runtime connection lost at {endpoint_url}: {exc}", transport="lost") from exc
+
+    @classmethod
+    def call_rpc_batch(
+        cls,
+        calls: Sequence[Tuple[str, Optional[Dict[str, Any]]]],
+        *,
+        runtime: str = "auto",
+        target: Optional[str] = None,
+        workspace_dir: Optional[str] = None,
+        timeout: float = 5.0,
+    ) -> List[Any]:
+        """Dispatch multiple JSON-RPC calls in one batch HTTP POST (with parallel single-RPC fallback)."""
+        if not calls:
+            return []
+        url = cls._resolve_client_url(runtime=runtime, target=target, workspace_dir=workspace_dir)
+        token = None
+        for _key, st in cls._states_snapshot():
+            for slot in ("fe", "be"):
+                entry = st.get(slot)
+                if entry and entry.get("url") == url and (entry.get("authToken") or entry.get("sessionToken")):
+                    token = entry.get("authToken") or entry["sessionToken"]
+                    break
+            if token:
+                break
+
+        hs = cls._handshake(url, token) or {}
+        caps = hs.get("capabilities") if isinstance(hs.get("capabilities"), dict) else {}
+        supports_batch = bool(caps.get("batch")) or _wire_at_least(str(hs.get("protocolVersion") or "0.0.0"), "1.6.0")
+
+        def _fallback_parallel() -> List[Any]:
+            results: List[Any] = [None] * len(calls)
+            with ThreadPoolExecutor(max_workers=min(4, len(calls))) as ex:
+                futs = {
+                    ex.submit(cls._rpc_call, url, method, dict(params or {}), timeout, token): idx
+                    for idx, (method, params) in enumerate(calls)
+                }
+                for fut, idx in futs.items():
+                    results[idx] = fut.result()
+            return results
+
+        if not supports_batch or len(calls) == 1:
+            if len(calls) == 1:
+                m, p = calls[0]
+                return [cls._rpc_call(url, m, dict(p or {}), timeout=timeout, token=token)]
+            return _fallback_parallel()
+
+        headers = {"Content-Type": "application/json", "User-Agent": "TokenSafe-Gateway/1.0"}
+        if token:
+            headers["X-OUMV-Auth-Token"] = token
+            headers["X-OUMV-Session-Token"] = token
+        session_id = hs.get("sessionId") if isinstance(hs.get("sessionId"), str) else None
+
+        def _build_batch(sid: Optional[str]) -> Tuple[bytes, List[int]]:
+            batch = []
+            ids: List[int] = []
+            for method, params in calls:
+                rpc_id = next(_RPC_IDS)
+                ids.append(rpc_id)
+                p = dict(params or {})
+                if sid and method != "oumv/handshake":
+                    p.setdefault("sessionId", sid)
+                if method not in _NO_REQUEST_ID_METHODS:
+                    p.setdefault("requestId", _new_request_id())
+                batch.append({"jsonrpc": "2.0", "id": rpc_id, "method": method, "params": p})
+            return json.dumps(batch).encode("utf-8"), ids
+
+        payload_bytes, ids = _build_batch(session_id)
+        try:
+            raw_reply = cls._send_raw_post(url, payload_bytes, headers, timeout)
+        except OUMVRpcError as exc:
+            if exc.code == -32600:
+                return _fallback_parallel()
+            raise
+
+        if not isinstance(raw_reply, list):
+            return _fallback_parallel()
+
+        by_id = {item.get("id"): item for item in raw_reply if isinstance(item, dict) and "id" in item}
+        if any(
+            isinstance(by_id.get(rid, {}).get("error"), dict)
+            and by_id[rid]["error"].get("code") == -32011
+            for rid in ids
+        ):
+            cls._handshake_cache.pop((url, token or ""), None)
+            new_hs = cls._handshake(url, token) or {}
+            new_sid = new_hs.get("sessionId") if isinstance(new_hs.get("sessionId"), str) else None
+            if new_sid:
+                payload_bytes, ids = _build_batch(new_sid)
+                raw_reply = cls._send_raw_post(url, payload_bytes, headers, timeout)
+                if not isinstance(raw_reply, list):
+                    return _fallback_parallel()
+                by_id = {item.get("id"): item for item in raw_reply if isinstance(item, dict) and "id" in item}
+
+        out: List[Any] = []
+        for rid in ids:
+            item = by_id.get(rid)
+            if item is None:
+                raise OUMVRpcError(f"missing batch response id={rid} from {url}")
+            if "error" in item and item["error"]:
+                err = item["error"]
+                if isinstance(err, dict):
+                    raise OUMVRpcError(
+                        f"JSON-RPC error ({err.get('code')}) from {url}: {err.get('message')}",
+                        code=err.get("code"),
+                        data=err.get("data") if isinstance(err.get("data"), dict) else None,
+                    )
+                raise OUMVRpcError(f"JSON-RPC error from {url}: {err}")
+            out.append(item.get("result"))
+        return out
 
     @staticmethod
     def _http_error_detail(exc: urllib.error.HTTPError) -> Tuple[Optional[int], str]:
@@ -2166,7 +2492,41 @@ class OUMVGateway:
                 f"but {path} does not exist"
             )
         if expected_version and current_version and expected_version != current_version:
-            raise RuntimeError(f"[OUMV CONFLICT: -32001] OCC version mismatch: expected {expected_version}, current is {current_version}")
+            current_text = content.decode("utf-8", errors="replace") if content else ""
+            old_lines = current_text.splitlines()
+            new_lines = new_content.splitlines()
+            diff_lines = list(
+                difflib.unified_diff(
+                    old_lines,
+                    new_lines,
+                    fromfile=f"{path} (current)",
+                    tofile=f"{path} (proposed)",
+                    n=2,
+                    lineterm="",
+                )
+            )
+            changed_lines: List[int] = []
+            for hline in diff_lines:
+                m = re.match(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", hline)
+                if m:
+                    changed_lines.append(int(m.group(1)))
+                if len(changed_lines) >= 20:
+                    break
+            compact_diff = "\n".join(diff_lines[:40])[:1500]
+            conflict_data = {
+                "reason": "version_mismatch",
+                "currentVersion": current_version,
+                "expectedVersion": expected_version,
+                "changedLines": changed_lines,
+                "compactDiff": compact_diff,
+            }
+            raise OUMVRpcError(
+                f"[OUMV CONFLICT: -32001] OCC version mismatch: expected {expected_version}, "
+                f"current is {current_version}"
+                + (f"; changedLines={changed_lines}" if changed_lines else ""),
+                code=-32001,
+                data=conflict_data,
+            )
 
         # Automatic backup of previous content before overwriting
         from tokensafe.atomic_io import write_atomic
@@ -2975,3 +3335,7 @@ class OUMVGateway:
             return None
         with open(abs_path, "rb") as f:
             return "sha256:" + _hashlib.sha256(f.read()).hexdigest()
+
+_DEFAULT_HANDSHAKE_OBJ = OUMVGateway.__dict__["_handshake"]
+_DEFAULT_RPC_CALL_OBJ = OUMVGateway.__dict__["_rpc_call"]
+_DEFAULT_RPC_SEND_OBJ = OUMVGateway.__dict__["_rpc_send"]

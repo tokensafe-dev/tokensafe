@@ -135,6 +135,7 @@ MAX_USAGE_TAIL_BYTES = 8 * 1024 * 1024
 # 8 s transport budget.
 _USAGE_CACHE: Dict[Tuple[str, float, int], Optional[Dict[str, Any]]] = {}
 _USAGE_CACHE_MAX = 32
+_USAGE_INCREMENTAL_STATE: Dict[str, Dict[str, Any]] = {}
 
 
 def _read_usage_tail(file_path: str, size: int) -> Tuple[List[str], bool]:
@@ -147,12 +148,61 @@ def _read_usage_tail(file_path: str, size: int) -> Tuple[List[str], bool]:
         return handle.readlines(), truncated
 
 
-def usage_from_transcript(file_path: str) -> Optional[Dict[str, Any]]:
-    """Sum/peak the Antigravity PLANNER_RESPONSE usage fields.
+def _accumulate_usage_lines(lines: List[str], state: Dict[str, Any]) -> None:
+    """Parse JSONL lines and update incremental PLANNER_RESPONSE counters in place."""
+    for line in lines:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(record, dict):
+            continue
+        if str(record.get("type") or "") != "PLANNER_RESPONSE":
+            continue
+        try:
+            inp = int(record.get("input_tokens") or 0)
+            cache = int(record.get("cache_read_tokens") or 0)
+            out = int(record.get("output_tokens") or 0)
+        except (TypeError, ValueError):
+            continue
+        state["input_tokens"] += inp
+        state["cache_read_tokens"] += cache
+        state["output_tokens"] += out
+        state["steps"] += 1
+        last = inp + cache
+        state["last"] = last
+        if last > state["peak"]:
+            state["peak"] = last
 
-    The 2026-12-08 session burned 27M tokens (25.7M cache reads, peak 261k) and
-    the turn footer showed none of it. These fields are already in the host
-    transcript; this is the smallest honest source for a `context` block.
+
+def _complete_tail_byte_offset(file_path: str, size: int) -> int:
+    """Return byte offset immediately after the last newline in the file."""
+    if size <= 0:
+        return 0
+    with open(file_path, "rb") as fb:
+        fb.seek(0, os.SEEK_END)
+        end_pos = fb.tell()
+        pos = end_pos
+        while pos > 0:
+            step = min(4096, pos)
+            pos -= step
+            fb.seek(pos)
+            chunk = fb.read(step)
+            idx = chunk.rfind(b"\n")
+            if idx != -1:
+                return pos + idx + 1
+    return 0
+
+
+def usage_from_transcript(file_path: str) -> Optional[Dict[str, Any]]:
+    """Sum/peak the Antigravity PLANNER_RESPONSE usage fields incrementally.
+
+    Reads only newly appended complete lines since the last byte offset for
+    unrotated transcripts, falling back to a bounded tail read on rotation or
+    truncation.
     """
     if not file_path or not os.path.isfile(file_path):
         return None
@@ -160,54 +210,76 @@ def usage_from_transcript(file_path: str) -> Optional[Dict[str, Any]]:
         stat_result = os.stat(file_path)
     except OSError:
         return None
-    cache_key = (os.path.abspath(file_path), stat_result.st_mtime, stat_result.st_size)
+    abs_path = os.path.abspath(file_path)
+    if not _USAGE_CACHE:
+        _USAGE_INCREMENTAL_STATE.clear()
+    cache_key = (abs_path, stat_result.st_mtime, stat_result.st_size)
     if cache_key in _USAGE_CACHE:
         return _USAGE_CACHE[cache_key]
 
-    input_tokens = cache_read_tokens = output_tokens = 0
-    peak = last = steps = 0
-    try:
-        lines, tail_truncated = _read_usage_tail(file_path, stat_result.st_size)
-        for line in lines:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                record = json.loads(line)
-            except ValueError:
-                continue
-            if not isinstance(record, dict):
-                continue
-            if str(record.get("type") or "") != "PLANNER_RESPONSE":
-                continue
-            try:
-                inp = int(record.get("input_tokens") or 0)
-                cache = int(record.get("cache_read_tokens") or 0)
-                out = int(record.get("output_tokens") or 0)
-            except (TypeError, ValueError):
-                continue
-            input_tokens += inp
-            cache_read_tokens += cache
-            output_tokens += out
-            steps += 1
-            last = inp + cache
-            peak = max(peak, last)
-    except OSError:
-        return None
-    if not steps:
+    prev = _USAGE_INCREMENTAL_STATE.get(abs_path)
+    # Use incremental delta read when inode matches and file grew past last committed offset.
+    if (
+        prev is not None
+        and prev.get("ino") == stat_result.st_ino
+        and stat_result.st_size >= prev.get("offset", 0)
+    ):
+        state = dict(prev)
+        state["size"] = stat_result.st_size
+        try:
+            with open(abs_path, "rb") as fb:
+                fb.seek(int(state["offset"]))
+                delta = fb.read()
+        except OSError:
+            return None
+        last_nl = delta.rfind(b"\n")
+        if last_nl != -1:
+            complete_bytes = delta[: last_nl + 1]
+            state["offset"] = int(state["offset"]) + last_nl + 1
+            new_lines = complete_bytes.decode("utf-8", errors="replace").splitlines()
+            _accumulate_usage_lines(new_lines, state)
+    else:
+        state = {
+            "ino": stat_result.st_ino,
+            "size": stat_result.st_size,
+            "offset": _complete_tail_byte_offset(abs_path, stat_result.st_size),
+            "input_tokens": 0,
+            "cache_read_tokens": 0,
+            "output_tokens": 0,
+            "peak": 0,
+            "last": 0,
+            "steps": 0,
+            "tail_truncated": False,
+        }
+        try:
+            lines, tail_truncated = _read_usage_tail(abs_path, stat_result.st_size)
+            state["tail_truncated"] = bool(tail_truncated)
+            # Strip trailing incomplete line so it is parsed once completed later
+            if stat_result.st_size > 0 and state["offset"] < stat_result.st_size and lines:
+                if not lines[-1].endswith(("\n", "\r")):
+                    lines = lines[:-1]
+            _accumulate_usage_lines(lines, state)
+        except OSError:
+            return None
+
+    if len(_USAGE_INCREMENTAL_STATE) >= _USAGE_CACHE_MAX and abs_path not in _USAGE_INCREMENTAL_STATE:
+        _USAGE_INCREMENTAL_STATE.clear()
+    _USAGE_INCREMENTAL_STATE[abs_path] = state
+
+    if not state["steps"]:
         _remember_usage(cache_key, None)
         return None
     result = {
-        "input_tokens": input_tokens,
-        "cache_read_tokens": cache_read_tokens,
-        "output_tokens": output_tokens,
-        "peak_context_tokens": peak,
-        "last_context_tokens": last,
-        "steps": steps,
+        "input_tokens": state["input_tokens"],
+        "cache_read_tokens": state["cache_read_tokens"],
+        "output_tokens": state["output_tokens"],
+        "peak_context_tokens": state["peak"],
+        "last_context_tokens": state["last"],
+        "steps": state["steps"],
         "measurement": "measured",
         "source": f"transcript_usage:{os.path.basename(file_path)}",
     }
-    if tail_truncated:
+    if state["tail_truncated"]:
         # Honest label: the totals cover the tail window, not the whole file.
         result["tail_truncated"] = True
         result["tail_bytes"] = MAX_USAGE_TAIL_BYTES

@@ -35,6 +35,15 @@ def _init_repo(tmp: str) -> None:
 
 
 class TestReviewGateAndBrief(unittest.TestCase):
+    def setUp(self):
+        self._thome = tempfile.TemporaryDirectory()
+        self._env_patch = patch.dict(os.environ, {"TOKENSAFE_HOME": self._thome.name})
+        self._env_patch.start()
+
+    def tearDown(self):
+        self._env_patch.stop()
+        self._thome.cleanup()
+
     def test_license_required_blocks_eval(self):
         with tempfile.TemporaryDirectory() as tmp:
             _init_repo(tmp)

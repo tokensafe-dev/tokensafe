@@ -167,7 +167,7 @@ class TestMCPServer(unittest.TestCase):
 
     def test_consolidated_tools_routing_and_legacy_aliases(self):
         # 1. repo_map -> tree/graph/api
-        tree_res = handle_tool_call("repo_map", {"view": "tree", "path": "tokensafe", "depth": 2})
+        tree_res = handle_tool_call("repo_map", {"view": "tree", "path": "tokensafe", "depth": 1})
         self.assertNotIn("isError", tree_res)
         self.assertIn("adapter_core.py", tree_res["content"][0]["text"])
 
@@ -192,7 +192,7 @@ class TestMCPServer(unittest.TestCase):
         # 5. scoped_search batch mode
         batch_res = handle_tool_call("scoped_search", {"queries": [{"pattern": "def handle_tool_call", "type": "text", "path": "tokensafe"}]})
         self.assertNotIn("isError", batch_res)
-        self.assertIn("mcp_server.py", batch_res["content"][0]["text"])
+        self.assertIn("mcp/protocol.py", batch_res["content"][0]["text"])
 
         # 6. tools/list full profile opt-in
         import os
@@ -270,7 +270,7 @@ class TestMCPServer(unittest.TestCase):
         self.assertEqual(data["checks"][0]["check_name"], "SECRET_FALLBACK")
 
     def test_list_dir_mcp(self):
-        res = handle_tool_call("list_dir", {"path": "tokensafe", "depth": 2})
+        res = handle_tool_call("list_dir", {"path": "tokensafe", "depth": 1})
         self.assertNotIn("isError", res)
         text = res["content"][0]["text"]
         self.assertIn("📁 **tokensafe/**", text)

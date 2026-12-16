@@ -175,6 +175,10 @@ def main():
                         clear_conversation(conversation_id)
                     except Exception:
                         pass
+                    try:
+                        tracker.run_maintenance(tracker.db_path)
+                    except Exception:
+                        pass
     except Exception:
         response = {}
 

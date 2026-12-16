@@ -194,17 +194,54 @@ def publish_status(project_id: int, sha: str, token: str, report: Any, *, base_u
     return {"status": status, "state": state, "name": STATUS_NAME, "response": data}
 
 
+def fetch_mr_diffs(
+    project_id: int,
+    iid: int,
+    token: str,
+    *,
+    base_url: str = "",
+    max_pages: int = 10,
+) -> Dict[str, Any]:
+    """Fetch paginated MR diffs via /diffs with fail-closed overflow detection."""
+    diffs: List[Dict[str, Any]] = []
+    truncated = False
+    for page in range(1, max_pages + 1):
+        path = f"/projects/{project_id}/merge_requests/{iid}/diffs?per_page=100&page={page}"
+        status, data = _gl_request("GET", path, token, base_url=base_url)
+        if status != 200 or not isinstance(data, list):
+            return {"status": status, "files": diffs, "truncated": truncated or status != 200}
+        for item in data:
+            if not isinstance(item, dict):
+                continue
+            if item.get("too_large") or (item.get("collapsed") and not item.get("diff")):
+                truncated = True
+            diffs.append(item)
+        if len(data) < 100:
+            break
+        if page == max_pages:
+            truncated = True
+    return {"status": 200, "files": diffs, "truncated": truncated}
+
+
 def publish_note(project_id: int, iid: int, token: str, body_md: str, *, base_url: str = "") -> Dict[str, Any]:
+    from tokensafe.review_brief import extract_verdict_hash
+
     notes_path = f"/projects/{project_id}/merge_requests/{iid}/notes"
     status, notes = _gl_request("GET", f"{notes_path}?per_page=100", token, base_url=base_url)
     existing = ""
+    existing_body = ""
     if status == 200 and isinstance(notes, list):
         for note in notes:
             if isinstance(note, dict) and _NOTE_MARKER in str(note.get("body") or ""):
                 existing = str(note.get("id") or "")
+                existing_body = str(note.get("body") or "")
                 break
     text = body_md if _NOTE_MARKER in body_md else f"{_NOTE_MARKER}\n{body_md}"
     if existing:
+        old_hash = extract_verdict_hash(existing_body)
+        new_hash = extract_verdict_hash(text)
+        if (old_hash and new_hash and old_hash == new_hash) or existing_body.strip() == text.strip():
+            return {"status": 200, "updated": False, "unchanged": True, "id": existing}
         status, data = _gl_request("PUT", f"{notes_path}/{existing}", token, {"body": text}, base_url=base_url)
         return {"status": status, "updated": True, "response": data}
     status, data = _gl_request("POST", notes_path, token, {"body": text}, base_url=base_url)

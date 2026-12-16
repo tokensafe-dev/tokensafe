@@ -1,0 +1,1223 @@
+"""Scoped search, batch search, repo map, and dependency query handlers."""
+
+import atexit
+from collections import OrderedDict
+import contextvars
+import fnmatch
+import hashlib
+import json
+import os
+import re
+import stat
+import sys
+import threading
+import time
+from typing import Any, Dict, List, Optional, Tuple
+
+from tokensafe import call_context as _call_context
+from tokensafe import oumv_policy
+from tokensafe import route_index
+from tokensafe import ssl_context as _ssl_context  # noqa: F401
+from tokensafe.agent_firewall import AgentFirewall
+from tokensafe.binary_files import describe_binary, is_binary_file
+from tokensafe.command_sanitizer import CommandSanitizer
+from tokensafe.compactor import PromptCompactor
+from tokensafe.dashboard import Dashboard
+from tokensafe.dependency_prefetcher import DependencyPrefetcher
+from tokensafe.diff_slicer import DiffSlicer
+from tokensafe.governor import ContextBudget
+from tokensafe.graph_engine import GraphEngine
+from tokensafe.guard import TokenSafeGuard
+from tokensafe.history_compactor import HistoryCompactor
+from tokensafe.license_manager import LicenseManager
+from tokensafe.loop_detector import LoopDetector
+from tokensafe.metrics import MetricsTracker
+from tokensafe.paths import (
+    get_active_workspace,
+    is_installed_package_dir,
+    is_plugin_or_system_dir,
+    safe_getcwd,
+)
+from tokensafe.schema_slicer import SchemaSlicer
+from tokensafe.scoped_search import ScopedSearch
+from tokensafe.session_context import current_root, current_session_id
+from tokensafe.skeletonizer import Skeletonizer
+from tokensafe.slicer import ToolSlicer
+from tokensafe.team_cache import TeamCache
+from tokensafe.tokenizer import count_tokens
+from tokensafe.win_paths import is_within
+from tokensafe.workspace_roots import (
+    client_roots,
+    known_roots,
+    primary_client_root,
+    rebase_edits,
+    register_roots,
+    resolve_input_path,
+    roots_from_list_result,
+    set_client_roots,
+)
+
+from tokensafe.mcp import _shared
+from tokensafe.mcp._shared import (
+    _DIGEST_CACHE, _FINGERPRINT_EXTS, _FINGERPRINT_SKIP, _file_digest, _repo_fingerprint, _repo_fingerprint_from_root,
+    SERVER_INFO,
+    _MCP_CLIENT_NAME,
+    _HOST_CONVERSATION,
+    _HOST_BINDING_REASON,
+    _TOOLS_LISTED,
+    _EPOCH_GEN,
+    _IN_PROCESS_DELIVERED,
+    _KNOWN_POINTER_CLIENTS,
+    _DELIVERED_SESSION,
+    _DELIVERED_MAX_ENTRIES,
+    _DELIVERED_SESSION_CACHE,
+    _DELIVERED_SESSION_CACHE_MAX,
+    _DELIVERED_FLUSH_DELAY,
+    _DELIVERED_LOCK,
+    _delivered_dirty,
+    _delivered_last_write,
+    _delivered_timer,
+    _delivered_snapshot_path,
+    _delivered_key,
+    _ensure_delivered_loaded,
+    _ensure_delivered_loaded_locked,
+    _save_delivered_snapshot,
+    _flush_delivered_snapshot,
+    _schedule_delivered_save,
+    _read_cache_key,
+    _resolve_read_cache_path,
+    _remember_delivered,
+    _forget_delivered_for_read,
+    _bump_delivered_epoch,
+    _set_mcp_client,
+    _host_agent_hint,
+    _mcp_session_id,
+    _delivered_session_id,
+    _LAST_GOOD_WORKSPACE,
+    _remember_workspace_root,
+    _cwd_is_workspace,
+    _workspace_root,
+    _recent_hook_workspace,
+    _FOREIGN_ROOT_NOTIFIED,
+    _OUMV_USED_SESSIONS,
+    _oumv_session_key,
+    _note_oumv_used,
+    _oumv_used_in_session,
+    _foreign_root_note,
+    _plausible_project_root,
+    _oumv_default_workspace,
+    _client_supports_pointers,
+    _REPO_MARKER_NAMES,
+    _multi_repo_children,
+    _resolve_project_root,
+    _shared_batch_root,
+    _oumv_request_id,
+    _oumv_workspace_arg,
+    MCP_TOOL_TIMEOUT,
+    MCP_GRAPH_TIMEOUT,
+    _GRAPH_TOOLS,
+    _input_error,
+    _apply_edit_miss_kind,
+    _dict_error,
+    _fallback_error,
+    _NoOpTracker,
+    _SafeTrackerProxy,
+    _get_safe_tracker,
+    _safe_int,
+    _LAST_READ_WINDOWS,
+    _LAST_READ_WINDOWS_LOCK,
+    _MAX_READ_WINDOWS,
+    _IMAGE_DELIVERED,
+    _MAX_IMAGE_DELIVERED,
+    _READ_SNAPSHOTS,
+    _MAX_READ_SNAPSHOTS,
+    _file_signature,
+    _remap_windows,
+    _sync_read_windows,
+    _remember_symbol_window,
+    _remember_read_window,
+    _remember_rendered_windows,
+    _invalidate_read_windows,
+    _slice_coverage,
+    _slice_dedup_response,
+    _read_line_slice,
+    _resolve_dep_mode,
+    _graph_for_read,
+    _default_read_text,
+    _runtime_identity,
+    _quota_banner_if_due,
+    _tier_quota_limit_msg,
+    _oumv_primary_mode,
+    _oumv_read_mode,
+    _oumv_workspace_from_args,
+    _oumv_live,
+    _oumv_supported_path,
+    _quota_paused_result,
+    _oumv_cold_graph_response,
+    _oumv_await_warm,
+    _oumv_graph_warm,
+    _oumv_warm_async,
+    _oumv_brief_text,
+    _oumv_observe_text,
+    _oumv_record_delegated,
+    _parse_if_modified_since,
+    _stamp_matches,
+    _version_token,
+    _parse_diff_since,
+    _render_diff_read,
+    _redact_result_secrets,
+    _ENVELOPE_HEADROOM_BYTES,
+    _wire_bytes,
+    _fit_prefix,
+    _fit_suffix,
+    _is_expand_call,
+    _SLICE_TOOLS,
+    _drop_slice_prelude,
+    _symbol_norm,
+    _symbol_declaration,
+    _DECL_LINE_RE,
+    _declaration_matchers,
+    _enclosed_by_owner,
+    _rendered_block_end,
+    _TOP_LEVEL_RE,
+    _find_rendered_declaration,
+    _verbatim_symbol_block,
+    _declaration_missing_note,
+    _focus_source_block,
+    _JSON_TOP_KEYS,
+    _json_clip,
+    _json_compact,
+    _fold_json_preview,
+    _fold_text_for_guard,
+    _cap_mcp_output_size,
+    _RESPONSE_BUDGET_BYTES,
+    _slice_continuation,
+    _page_range_slice,
+    _expand_page_bytes,
+    _expand_page_lines,
+    _verify_default_enabled,
+    _default_verify_timeout,
+    _tool_timeout,
+    _LAST_ACTIVITY,
+    _RELOAD_PENDING,
+    _SERVER_ACTIVE,
+    _CLIENT_HAS_ROOTS,
+    _env_float,
+    _WORKER_SLOTS,
+    _SERVER_CLOSED,
+    BASE_DIR,
+    fget,
+    fset,
+    gset,
+)
+
+
+_REPO_MAP_PENDING: Dict[tuple, str] = {}
+
+
+_REPO_MAP_GRAPH_SEEN: set = set()
+
+
+_REPO_MAP_HINTED: set = set()
+
+
+def _repo_map_key() -> tuple:
+    try:
+        conv = fget("_HOST_CONVERSATION", _HOST_CONVERSATION).get()[0]
+    except Exception:
+        conv = ""
+    return (fget("_mcp_session_id", _mcp_session_id)(), conv or fget("_workspace_root", _workspace_root)() or "")
+
+
+def format_file_size(size_bytes: int) -> str:
+    if size_bytes < 1024:
+        return f"{size_bytes} B"
+    elif size_bytes < 1024 * 1024:
+        return f"{size_bytes / 1024:.1f} KB"
+    else:
+        return f"{size_bytes / (1024 * 1024):.1f} MB"
+
+
+def build_dir_tree(dir_path: str, max_depth: int = 2, max_entries: int = 80) -> str:
+    """
+    Builds a clean, compact markdown tree for dir_path.
+    Ignores heavy folders (node_modules, dist, .git, etc.) and redacts sensitive files (.env*).
+    """
+    IGNORE_DIRS = {
+        'node_modules', '.git', 'dist', 'build', '.next', 'coverage',
+        '__pycache__', '.turbo', '.vite', '.output', 'data',
+        '.venv', 'venv', '.cache', '.idea', '.vscode',
+        'Library', 'Applications', 'Movies', 'Music', 'Pictures'
+    }
+    IGNORE_FILES = {
+        '*.lock', '*.lockb', '*.map', '.DS_Store', 'Thumbs.db', 'package-lock.json',
+        'pnpm-lock.yaml', 'yarn.lock', 'Cargo.lock', 'composer.lock'
+    }
+    SECRET_FILES = {
+        '.env', '.env.local', '.env.production', '.env.staging', '.env.development'
+    }
+
+    if not fget("os", os).path.exists(dir_path):
+        return f"Error: Directory not found: {dir_path}"
+    if not fget("os", os).path.isdir(dir_path):
+        return f"Error: Path is not a directory: {dir_path}"
+
+    dirs_ignore_dots = {
+        ".git", ".hg", ".svn", ".venv", ".cache", ".idea", ".vscode",
+        ".next", ".turbo", ".pytest_cache", ".mypy_cache", ".DS_Store",
+        ".system_generated", ".Trash",
+    }
+    safe_dot_prefixes = (".env.example", ".env.sample", ".env.template")
+
+    base_name = fget("os", os).path.basename(fget("os", os).path.abspath(dir_path)) or dir_path
+    lines = [f"📁 **{base_name}/** (max depth: {max_depth})"]
+    entries_count = 0
+    start_time = fget("time", time).monotonic()
+    visited_real_dirs = {fget("os", os).path.realpath(dir_path)}
+
+    def _traverse(curr_dir: str, prefix: str, current_depth: int):
+        nonlocal entries_count
+        if current_depth > max_depth or entries_count >= max_entries:
+            return
+        if fget("time", time).monotonic() - start_time > 3.0:
+            return
+
+        try:
+            items = sorted(fget("os", os).listdir(curr_dir))
+        except Exception as e:
+            lines.append(f"{prefix}└── [Permission Denied: {e}]")
+            return
+
+        dirs = []
+        files = []
+        for it in items:
+            full_p = fget("os", os).path.join(curr_dir, it)
+            if fget("os", os).path.isdir(full_p):
+                if it in IGNORE_DIRS or it in dirs_ignore_dots:
+                    continue
+                if it.startswith('.') and it not in (".github", ".gitlab", ".claude", ".gemini", ".agents", ".cursor", ".vscode-test"):
+                    continue
+                dirs.append(it)
+            else:
+                if it in SECRET_FILES or it.startswith(".env.") and not it.endswith((".example", ".sample", ".template")):
+                    files.append(it)
+                    continue
+                if any(fget("fnmatch", fnmatch).fnmatch(it, pat) for pat in IGNORE_FILES):
+                    continue
+                if it.startswith('.') and it not in ('.gitignore', '.gitattributes', '.dockerignore', '.editorconfig', '.npmrc', '.nvmrc', '.python-version', '.prettierrc', '.eslintrc', '.eslintrc.json', '.eslintrc.js') and not any(it.startswith(p) for p in safe_dot_prefixes):
+                    continue
+                files.append(it)
+
+        all_items = [(d, True) for d in dirs] + [(f, False) for f in files]
+        total_items = len(all_items)
+
+        for i, (name, is_dir) in enumerate(all_items):
+            if entries_count >= max_entries:
+                lines.append(f"{prefix}└── ... ({total_items - i} more items omitted for token efficiency)")
+                break
+
+            is_last = (i == total_items - 1)
+            pointer = "└── " if is_last else "├── "
+            extension_prefix = "    " if is_last else "│   "
+            item_path = fget("os", os).path.join(curr_dir, name)
+
+            if is_dir:
+                entries_count += 1
+                real_sub = fget("os", os).path.realpath(item_path)
+                if real_sub in visited_real_dirs:
+                    lines.append(f"{prefix}{pointer}📁 {name}/ [symlink cycle]")
+                    continue
+                lines.append(f"{prefix}{pointer}📁 {name}/")
+                visited_real_dirs.add(real_sub)
+                _traverse(item_path, prefix + extension_prefix, current_depth + 1)
+            else:
+                if name in SECRET_FILES or (name.startswith(".env.") and not name.endswith((".example", ".sample", ".template"))):
+                    lines.append(f"{prefix}{pointer}🔒 {name} [PROTECTED SECRET]")
+                    entries_count += 1
+                    continue
+                try:
+                    sz = fget("os", os).path.getsize(item_path)
+                    sz_str = fget("format_file_size", format_file_size)(sz)
+                except Exception:
+                    sz_str = ""
+                entries_count += 1
+                size_label = f" ({sz_str})" if sz_str else ""
+                lines.append(f"{prefix}{pointer}{name}{size_label}")
+
+    _traverse(dir_path, "", 1)
+    lines.append("\n*Pruned noisy directories (node_modules, dist, .git) & lockfiles to conserve tokens.*")
+    return "\n".join(lines)
+
+
+_REPO_MAP_ACTIONS = {
+    "graph": "get_architecture_graph",
+    "api": "get_api_surface",
+    "tree": "list_dir",
+    "importers": "get_import_neighborhood",
+}
+
+
+def _search_skeleton_block(matches, base_dir, budget_bytes, top_n):
+    """Opt-in skeletons for the top hit files of a search.
+
+    Returns ``(block, warmed)``. The block is empty when nothing fit; ``warmed``
+    carries ``(abs_path, text)`` pairs so the caller records exactly the text that
+    was delivered — the pointer path must never claim content the model did not
+    see (it would answer the next read with "already delivered").
+    """
+    if not matches or top_n <= 0 or budget_bytes <= 200:
+        return "", []
+    files: List[str] = []
+    for match in matches:
+        if not isinstance(match, dict):
+            continue
+        rel = str(match.get("file") or match.get("path") or "").strip()
+        if not rel or rel in files:
+            continue
+        files.append(rel)
+        if len(files) >= top_n:
+            break
+    if not files:
+        return "", []
+    parts: List[str] = ["\n\n### Skeletons for the top hit files"]
+    used = len(parts[0].encode("utf-8", errors="replace"))
+    warmed: List[Any] = []
+    for rel in files:
+        abs_path = rel if fget("os", os).path.isabs(rel) else fget("os", os).path.join(base_dir, rel)
+        try:
+            text, _orig_t, _skel_t, _source = fget("_default_read_text", _default_read_text)(abs_path)
+        except Exception:
+            continue
+        if not text:
+            continue
+        block = f"\n\n#### {rel}\n{text}"
+        cost = len(block.encode("utf-8", errors="replace"))
+        if used + cost > budget_bytes:
+            break
+        parts.append(block)
+        used += cost
+        warmed.append((abs_path, text))
+    if len(parts) == 1:
+        return "", []
+    return "".join(parts), warmed
+
+
+def _warm_delivered_from_search(warmed) -> None:
+    """Records search-delivered skeletons so the follow-up read is a pointer hit."""
+    if not warmed:
+        return
+    try:
+        from tokensafe.agent_firewall import AgentFirewall
+    except Exception:
+        return
+    session_id = fget("_mcp_session_id", _mcp_session_id)()
+    for abs_path, text in warmed:
+        try:
+            fget("_remember_delivered", _remember_delivered)(
+                abs_path, "", "signature", AgentFirewall._file_content_hash(abs_path)
+            )
+            AgentFirewall.record_cache(session_id=session_id, file_path=abs_path, content=text)
+        except Exception:
+            continue
+
+
+def handle_scoped_search(name: str, args: dict, tracker: Any, quota: dict, is_quota_exceeded: bool) -> dict:
+    query_alias_regex = bool(args.get("regex")) and not (
+        args.get("query") or args.get("q") or args.get("pattern") or args.get("text")
+    )
+    query = (args.get("query") or args.get("q") or args.get("pattern")
+             or args.get("text") or args.get("regex") or "")
+    if not query:
+        return fget("_input_error", _input_error)(
+            "scoped_search",
+            "missing required 'query' argument",
+            fix="pass a non-empty `query` string (or `queries=[...]` for batch search)",
+            example={"query": "MySymbol", "scope": "code"},
+        )
+
+    raw_scope = str(args.get("scope") or "all").strip()
+    raw_path = (args.get("project_path") or args.get("path") or args.get("root_dir")
+                or args.get("directory") or args.get("file_path"))
+    active_ws = fget("_workspace_root", _workspace_root)()
+
+    # `cwd` is the single-mode base as well, not just batch mode: agents editing a
+    # repo outside the session workspace pass cwd + a repo-relative path, and
+    # anchoring that path to the active workspace used to surface as a bare
+    # "Invalid project path" for a directory that exists under cwd.
+    raw_cwd = args.get("root") or args.get("cwd")
+    if raw_cwd:
+        if not fget("os", os).path.isabs(str(raw_cwd)) and active_ws and fget("os", os).path.isdir(fget("os", os).path.join(active_ws, str(raw_cwd))):
+            base_dir = fget("os", os).path.abspath(fget("os", os).path.join(active_ws, str(raw_cwd)))
+        else:
+            base_dir = fget("os", os).path.abspath(str(raw_cwd))
+        if not fget("os", os).path.isdir(base_dir):
+            return fget("_input_error", _input_error)(
+                "scoped_search",
+                f"invalid 'cwd': '{raw_cwd}' is not a directory",
+                fix="pass an existing repository root directory in `root`/`cwd`",
+                example={"query": query, "root": active_ws or "/abs/repo"},
+            )
+    else:
+        base_dir = active_ws
+
+    # 1. Resolve base directory safely without scanning plugin or system roots
+    single_file: Optional[str] = None
+    if raw_path:
+        if not fget("os", os).path.isabs(raw_path):
+            # A FILE path used to join `cwd` only when the join was a
+            # directory and otherwise fell back to the process cwd, which is
+            # `/` for a GUI-spawned server: `tokensafe/x.py` became
+            # `/tokensafe/x.py`. Files and directories now resolve the same
+            # way: explicit cwd/root, then the session root, never `/`.
+            resolved, _meta_info, _resolve_err = fget("resolve_input_path", resolve_input_path)(
+                raw_path, base=[base_dir, active_ws], mode="read", must_exist=True
+            )
+            if not resolved:
+                scope_root = next(
+                    (b for b in (base_dir, active_ws) if b and fget("os", os).path.dirname(fget("os", os).path.abspath(b)) != fget("os", os).path.abspath(b)),
+                    None,
+                )
+                tried = fget("os", os).path.abspath(fget("os", os).path.join(scope_root, raw_path)) if scope_root else raw_path
+                return fget("_input_error", _input_error)(
+                    "scoped_search",
+                    f"path '{raw_path}' does not exist (resolved to '{tried}' from '{scope_root or 'no root'}'). "
+                    + (f"{_resolve_err}" if _resolve_err and "ambiguous" in _resolve_err else ""),
+                    fix="pass the repo root as 'root'/'cwd' plus a repo-relative 'path', or an absolute path",
+                    example={"query": query, "path": ".", "root": scope_root or "/abs/repo"},
+                )
+            target_path = resolved
+        else:
+            target_path = fget("os", os).path.abspath(raw_path)
+
+        if fget("os", os).path.isfile(target_path):
+            single_file = target_path
+            # Keep repo-relative display paths when the file sits inside the
+            # explicit root; otherwise fall back to its parent directory.
+            try:
+                inside_base = bool(base_dir) and fget("os", os).path.commonpath(
+                    [fget("os", os).path.abspath(str(base_dir)), fget("os", os).path.abspath(single_file)]
+                ) == fget("os", os).path.abspath(str(base_dir))
+            except ValueError:
+                inside_base = False
+            target_path = fget("os", os).path.abspath(str(base_dir)) if inside_base else fget("os", os).path.dirname(single_file)
+        if fget("is_plugin_or_system_dir", is_plugin_or_system_dir)(target_path):
+            return fget("_input_error", _input_error)(
+                "scoped_search",
+                f"refusing to search system root or plugin dir '{raw_path}'",
+                fix="pass a file or directory inside your project workspace",
+            )
+    elif raw_cwd and base_dir:
+        # An explicit cwd/root is the search root. `_resolve_project_root`
+        # never reads `cwd`, so `scoped_search(cwd=X, query=...)` searched
+        # the session root (possibly another repo) instead of X.
+        target_path = base_dir
+        if fget("is_plugin_or_system_dir", is_plugin_or_system_dir)(target_path):
+            return fget("_input_error", _input_error)(
+                "scoped_search",
+                f"refusing to search system root or plugin dir '{raw_cwd}'",
+                fix="pass a project root directory in `root`/`cwd`",
+            )
+    else:
+        resolved_path, err = fget("_resolve_project_root", _resolve_project_root)(args)
+        if err or not resolved_path:
+            return fget("_input_error", _input_error)(
+                "scoped_search",
+                err or "unspecified project_path",
+                fix="pass `root` or `project_path` pointing to the repository directory",
+                example={"query": query, "root": "/abs/path/to/repo"},
+            )
+        target_path = resolved_path
+
+    # 2. Smart scope routing: handle agents passing subdirectories or extensions in `scope`
+    scope = raw_scope
+    if raw_scope and raw_scope.lower() not in ("code", "config", "all"):
+        real_base = fget("os", os).path.realpath(target_path)
+        candidate_subdir = fget("os", os).path.realpath(fget("os", os).path.normpath(fget("os", os).path.join(target_path, raw_scope)))
+        try:
+            within_base = fget("os", os).path.commonpath([real_base, candidate_subdir]) == real_base
+        except ValueError:
+            within_base = False
+        if fget("os", os).path.isdir(candidate_subdir):
+            if not within_base or fget("is_plugin_or_system_dir", is_plugin_or_system_dir)(candidate_subdir):
+                return fget("_input_error", _input_error)(
+                    "scoped_search",
+                    f"refusing to search outside target directory via scope '{raw_scope}'",
+                    fix="use scope='code'|'config'|'all' or a relative subdirectory inside the repo root",
+                    example={"query": query, "scope": "code"},
+                )
+            target_path = candidate_subdir
+            scope = "all"
+        elif "/" in raw_scope or "\\" in raw_scope:
+            if fget("os", os).path.exists(candidate_subdir):
+                if not within_base or fget("is_plugin_or_system_dir", is_plugin_or_system_dir)(candidate_subdir):
+                    return fget("_input_error", _input_error)(
+                        "scoped_search",
+                        f"refusing to search outside target directory via scope '{raw_scope}'",
+                        fix="use scope='code'|'config'|'all' or a relative path inside the repo root",
+                        example={"query": query, "scope": "code"},
+                    )
+                target_path = candidate_subdir
+                if fget("os", os).path.isfile(target_path):
+                    single_file = target_path
+                    target_path = fget("os", os).path.dirname(target_path)
+                scope = "all"
+
+    # Explicit `glob` / `file_type` are the typed form of the open-ended
+    # `scope` values (an extension or a glob). They win over `scope`, which
+    # the schema now limits to code|config|all; `ScopedSearch.search` takes
+    # one filter, so the value is translated here.
+    explicit_glob = str(args.get("glob") or "").strip()
+    explicit_type = str(args.get("file_type") or "").strip().lstrip(".")
+    if explicit_glob:
+        scope = explicit_glob
+    elif explicit_type:
+        scope = explicit_type
+
+    max_res = fget("_safe_int", _safe_int)(args.get("max_results"), 25, lo=1, hi=100)
+    c_sens = bool(args.get("case_sensitive", False))
+    raw_regex = args.get("use_regex")
+    if query_alias_regex and raw_regex is None and not str(args.get("mode") or "").strip():
+        # The `regex` key is a pattern, not a literal text query.
+        raw_regex = True
+    u_regex = None if raw_regex is None else bool(raw_regex)
+
+    # Quota degradation: when monthly quota is reached, softly degrade scoped_search
+    # to top 3 matches with an upgrade header rather than returning an empty block,
+    # preventing the agent from deadlocking or panicking into blocked raw terminal grep.
+    if is_quota_exceeded:
+        max_res = min(max_res, 3)
+
+    # One budget for the whole call (gitignore + walk + coverage), below the
+    # transport's 8 s so the answer arrives instead of the timeout text.
+    search_started = fget("time", time).monotonic()
+    search_budget = min(fget("_tool_timeout", _tool_timeout)("scoped_search", args), 6.5)
+    res = fget("ScopedSearch", ScopedSearch).search(
+        query=query,
+        project_path=target_path,
+        scope=scope,
+        max_results=max_res,
+        case_sensitive=c_sens,
+        use_regex=u_regex,
+        per_file=fget("_safe_int", _safe_int)(args.get("per_file"), 0, lo=0, hi=100),
+        target_file=single_file,
+        timeout_seconds=search_budget,
+    )
+    # Wrong-root rescue: no explicit root and zero hits is exactly the
+    # signature of a shared MCP server whose cwd belongs to another repo.
+    # Retry once in the hook-recorded workspace (only if it had a TURN_START
+    # in the last 10 minutes) and label the switch; otherwise tell the caller
+    # how to pin the root. `path="."` / `root="."` mean "the session root",
+    # not a deliberate second repo, so they stay eligible for the rescue.
+    implicit_target = (
+        str(raw_path or "").strip() in ("", ".", "./")
+        and str(raw_cwd or "").strip() in ("", ".", "./")
+    )
+    # A second full scan is only worth starting when a usable slice of the
+    # budget is left; otherwise one call pays 4 s twice and dies at 8 s.
+    rescue_left = search_budget - (fget("time", time).monotonic() - search_started)
+    if not res.get("total_matches") and implicit_target and rescue_left >= 2.0:
+        fallback = fget("_recent_hook_workspace", _recent_hook_workspace)(target_path)
+        retried = None
+        if fallback:
+            retried = fget("ScopedSearch", ScopedSearch).search(
+                query=query,
+                project_path=fallback,
+                scope=scope,
+                max_results=max_res,
+                case_sensitive=c_sens,
+                use_regex=u_regex,
+                per_file=fget("_safe_int", _safe_int)(args.get("per_file"), 0, lo=0, hi=100),
+                target_file=single_file,
+                timeout_seconds=max(1.0, min(2.5, rescue_left - 0.5)),
+            )
+        if retried is not None and retried.get("success", True) and retried.get("total_matches"):
+            retried["markdown"] = (
+                f"_⚠️ No matches in `{os.path.basename(target_path) or target_path}` "
+                f"(MCP server root); retried in the recent hook workspace "
+                f"`{fget("os", os).path.basename(fallback) or fallback}`._\n" + retried["markdown"]
+            )
+            res = retried
+            target_path = fallback
+        else:
+            tried = f"`{target_path}`"
+            if fallback:
+                tried += f" or `{fallback}`"
+            res["markdown"] += (
+                f"\n_No matches in {tried}. If you meant another repo, "
+                f"pass root='/abs/repo'._"
+            )
+    md_text = res["markdown"]
+    if str(args.get("include") or "").strip().lower() == "skeleton":
+        block, warmed = fget("_search_skeleton_block", _search_skeleton_block)(
+            res.get("matches") or [],
+            target_path,
+            max(0, fget("_RESPONSE_BUDGET_BYTES", _RESPONSE_BUDGET_BYTES) - len(md_text.encode("utf-8", errors="replace")) - 120),
+            fget("_safe_int", _safe_int)(args.get("skeleton_top"), 3, 1, 5),
+        )
+        if block:
+            md_text += block
+            fget("_warm_delivered_from_search", _warm_delivered_from_search)(warmed)
+    if not res.get("success", True):
+        return fget("_fallback_error", _fallback_error)("scoped_search", md_text)
+
+    if is_quota_exceeded:
+        banner = fget("_quota_banner_if_due", _quota_banner_if_due)(quota, tracker, fget("_mcp_session_id", _mcp_session_id)())
+        current_tier = str(quota.get("tier") or "guest").lower()
+        limit_val = int(quota.get("monthly_limit") or fget("LicenseManager", LicenseManager).tier_monthly_limit(current_tier))
+        free_limit = fget("LicenseManager", LicenseManager).tier_monthly_limit("free")
+        if current_tier == "guest":
+            cta_note = f"Run 'tokensafe login' in your terminal to unlock {free_limit:,} free tokens/month!"
+        else:
+            cta_note = "Upgrade to Solo for unlimited optimization: https://tokensafe.dev/pricing"
+        degraded_header = (
+            f"// [TokenSafe Quota Notice: {current_tier.upper()} limit of {limit_val:,} tokens reached. "
+            f"Showing top {max_res} matches in degraded mode.]\n"
+            f"// [{cta_note}]\n\n"
+        )
+        return {"content": [{"type": "text", "text": banner + degraded_header + md_text}]}
+
+    res_tokens = fget("count_tokens", count_tokens)(md_text)
+    est_orig = max(1500, res_tokens * 8)
+    tracker.record_event(
+        session_id=fget("_mcp_session_id", _mcp_session_id)(),
+        event_type="SCOPED_SEARCH",
+        original_tokens=est_orig,
+        optimized_tokens=res_tokens,
+        details={"query": query, "scope": scope, "matches": res["total_matches"]}
+    )
+    return {"content": [{"type": "text", "text": md_text}]}
+
+
+
+def handle_batch_search(name: str, args: dict, tracker: Any, quota: dict, is_quota_exceeded: bool) -> dict:
+    try:
+        from tokensafe.batch_search import execute_batch_search
+        queries = args.get("queries")
+        if isinstance(queries, dict):
+            queries = [queries]
+        elif not queries and (args.get("query") or args.get("pattern") or args.get("regex")):
+            # Shorthand: forward every per-query knob instead of silently
+            # dropping glob/case_sensitive/max_results/output_mode/scope.
+            # `path` is a sub-query scope ONLY when an explicit project root
+            # is supplied; otherwise it is the legacy cwd and must not be
+            # joined twice.
+            q_spec: Dict[str, Any] = {
+                "pattern": args.get("query") or args.get("pattern") or args.get("regex"),
+            }
+            if args.get("regex") and not (args.get("query") or args.get("pattern")):
+                q_spec.setdefault("type", "regex")
+            if args.get("type") is not None:
+                q_spec["type"] = args.get("type")
+            has_explicit_root = bool(args.get("root") or args.get("cwd") or args.get("project_path"))
+            for key in ("path", "glob", "file_type", "scope", "output_mode",
+                        "case_sensitive", "max_results", "use_regex"):
+                if key == "path" and not has_explicit_root:
+                    continue
+                if args.get(key) is not None:
+                    q_spec[key] = args.get(key)
+            if q_spec.get("use_regex") is not None:
+                q_spec["type"] = "regex" if q_spec.pop("use_regex") else "text"
+            queries = [q_spec]
+        if not queries:
+            return fget("_input_error", _input_error)(
+                "batch_search",
+                "missing required 'queries' list",
+                fix="pass a non-empty `queries` list of {pattern, type?, path?, glob?} objects",
+                example={"queries": [{"pattern": "MySymbol", "type": "text"}]},
+            )
+
+        raw_cwd = args.get("root") or args.get("cwd") or args.get("project_path") or args.get("path")
+        active_ws = fget("_workspace_root", _workspace_root)()
+        if raw_cwd:
+            resolved, _meta_info, resolve_err = fget("resolve_input_path", resolve_input_path)(
+                raw_cwd, base=active_ws, mode="read", must_exist=True
+            )
+            if resolve_err:
+                return fget("_input_error", _input_error)(
+                    "batch_search",
+                    resolve_err,
+                    fix="pass a valid repository root directory in `root`/`cwd`",
+                    example={"queries": queries, "root": active_ws or "/abs/repo"},
+                )
+            cwd = fget("os", os).path.dirname(resolved) if fget("os", os).path.isfile(resolved) else resolved
+        else:
+            cwd, err = fget("_resolve_project_root", _resolve_project_root)(args)
+            if err or not cwd:
+                return fget("_input_error", _input_error)(
+                    "batch_search",
+                    err or "unspecified project_path",
+                    fix="pass `root` or `project_path` pointing to the repository root",
+                    example={"queries": queries, "root": "/abs/repo"},
+                )
+        if fget("is_plugin_or_system_dir", is_plugin_or_system_dir)(cwd):
+            return fget("_input_error", _input_error)(
+                "batch_search",
+                f"refusing to search system root or plugin dir '{cwd}'",
+                fix="pass `root`/`cwd` pointing to your project workspace",
+            )
+
+        safe_queries: List[Dict[str, Any]] = []
+        real_cwd = fget("os", os).path.realpath(cwd)
+        # Pass 1: resolve every sub-query path. A relative path that climbs out
+        # of the root is still a hard error (traversal); absolute paths are an
+        # explicit intent to search elsewhere, so they may be rebased below.
+        q_copies: List[Any] = []
+        path_abs: Dict[int, str] = {}
+        outside: List[str] = []
+        for q_item in queries:
+            if not isinstance(q_item, dict):
+                q_copies.append(q_item)
+                continue
+            q_copy = dict(q_item)
+            sub_p = q_copy.get("path")
+            if sub_p:
+                sub_abs = fget("os", os).path.realpath(fget("os", os).path.normpath(fget("os", os).path.join(cwd, str(sub_p))))
+                if fget("is_plugin_or_system_dir", is_plugin_or_system_dir)(sub_abs):
+                    return fget("_input_error", _input_error)(
+                        "batch_search",
+                        f"refusing subquery path in a system/plugin dir '{sub_abs}' (project root '{real_cwd}')",
+                        fix="pass subquery paths inside your project root",
+                    )
+                try:
+                    inside = fget("os", os).path.commonpath([real_cwd, sub_abs]) == real_cwd
+                except ValueError:
+                    inside = False
+                if not inside:
+                    if not fget("os", os).path.isabs(str(sub_p)):
+                        return fget("_input_error", _input_error)(
+                            "batch_search",
+                            f"subquery path '{sub_p}' resolves to '{sub_abs}', outside project root '{real_cwd}'.",
+                            fix="pass that repo as `root`/`cwd` with repo-relative subquery paths, and split other repos into separate calls",
+                            example={"root": real_cwd, "queries": [{"pattern": "foo", "path": "."}]},
+                        )
+                    outside.append(sub_abs)
+                path_abs[len(q_copies)] = sub_abs
+            q_copies.append(q_copy)
+
+        rebased_from: Optional[str] = None
+        if outside:
+            shared_root = fget("_shared_batch_root", _shared_batch_root)(outside, real_cwd) if len(outside) == len(path_abs) else None
+            if not shared_root:
+                detail = (
+                    "queries mix paths inside and outside it"
+                    if len(outside) != len(path_abs)
+                    else "they share no single enclosing project directory"
+                )
+                return fget("_input_error", _input_error)(
+                    "batch_search",
+                    f"subquery paths resolve outside project root '{real_cwd}' and {detail}.",
+                    fix="pass that repo as `root`/`cwd` with repo-relative paths, and split queries for other repos into separate calls",
+                    example={"root": real_cwd, "queries": [{"pattern": "foo", "path": "."}]},
+                )
+            rebased_from = cwd
+            cwd = shared_root
+            real_cwd = fget("os", os).path.realpath(shared_root)
+            for idx, sub_abs in path_abs.items():
+                if isinstance(q_copies[idx], dict):
+                    q_copies[idx]["path"] = fget("os", os).path.relpath(sub_abs, shared_root)
+
+        for q_copy in q_copies:
+            if not isinstance(q_copy, dict):
+                safe_queries.append(q_copy)
+                continue
+            # `query` is the scoped_search spelling; batch items use `pattern`.
+            if not q_copy.get("pattern") and q_copy.get("query"):
+                q_copy["pattern"] = q_copy.pop("query")
+            if is_quota_exceeded:
+                q_copy["max_results"] = min(fget("_safe_int", _safe_int)(q_copy.get("max_results"), 3, lo=1, hi=100), 3)
+            safe_queries.append(q_copy)
+
+        # Keep the workers' shared deadline (plus its 1 s grace) inside the
+        # transport timeout, so they stop on their own instead of running on
+        # in a thread this call has already abandoned.
+        from tokensafe.batch_search import BATCH_DEADLINE_SECONDS
+        deadline_s = max(1.0, min(BATCH_DEADLINE_SECONDS, fget("_tool_timeout", _tool_timeout)("scoped_search", args) - 2.0))
+        res = execute_batch_search(queries=safe_queries, cwd=cwd, deadline_s=deadline_s)
+        summary_md = res.get("summary_md", "")
+        if str(args.get("include") or "").strip().lower() == "skeleton":
+            batch_matches: List[Any] = []
+            for item in res.get("results") or []:
+                if isinstance(item, dict):
+                    batch_matches.extend(item.get("matches") or [])
+            block, warmed = fget("_search_skeleton_block", _search_skeleton_block)(
+                batch_matches,
+                cwd,
+                max(0, fget("_RESPONSE_BUDGET_BYTES", _RESPONSE_BUDGET_BYTES) - len(summary_md.encode("utf-8", errors="replace")) - 120),
+                fget("_safe_int", _safe_int)(args.get("skeleton_top"), 3, 1, 5),
+            )
+            if block:
+                summary_md += block
+                fget("_warm_delivered_from_search", _warm_delivered_from_search)(warmed)
+        if rebased_from:
+            summary_md = (
+                f"// [TokenSafe: batch root auto-rebased to '{cwd}' (was '{rebased_from}') — "
+                f"every subquery path lives there]\n" + summary_md
+            )
+        if is_quota_exceeded:
+            banner = fget("_quota_banner_if_due", _quota_banner_if_due)(quota, tracker, fget("_mcp_session_id", _mcp_session_id)())
+            current_tier = str(quota.get("tier") or "guest").lower()
+            limit_val = int(quota.get("monthly_limit") or fget("LicenseManager", LicenseManager).tier_monthly_limit(current_tier))
+            free_limit = fget("LicenseManager", LicenseManager).tier_monthly_limit("free")
+            cta_note = (
+                f"Run 'tokensafe login' in your terminal to unlock {free_limit:,} free tokens/month!"
+                if current_tier == "guest"
+                else "Upgrade to Solo for unlimited optimization: https://tokensafe.dev/pricing"
+            )
+            degraded_header = (
+                f"// [TokenSafe Quota Notice: {current_tier.upper()} limit of {limit_val:,} tokens reached. "
+                f"Showing up to 3 matches per query in degraded mode.]\n"
+                f"// [{cta_note}]\n\n"
+            )
+            return {"content": [{"type": "text", "text": banner + degraded_header + summary_md}]}
+        res_tokens = fget("count_tokens", count_tokens)(summary_md)
+        est_orig = max(1500, res_tokens * 8)
+        tracker.record_event(
+            session_id=fget("_mcp_session_id", _mcp_session_id)(),
+            event_type="SCOPED_SEARCH",
+            original_tokens=est_orig,
+            optimized_tokens=res_tokens,
+            details={"query_count": len(safe_queries), "mode": "batch_search"},
+        )
+        out = {"content": [{"type": "text", "text": summary_md}]}
+        if not res.get("success"):
+            # Every query errored: report a failed tool call instead of a
+            # successful one whose body silently contains only errors.
+            out["isError"] = True
+        return out
+    except Exception as e:
+        return fget("_fallback_error", _fallback_error)("batch_search", f"failed to execute batch search: {e}")
+
+
+
+def handle_get_import_neighborhood(name: str, args: dict, tracker: Any, quota: dict, is_quota_exceeded: bool) -> dict:
+    target_abs, err = fget("_resolve_project_root", _resolve_project_root)(args)
+    if err or not target_abs:
+        return {
+            "isError": True,
+            "content": [{"type": "text", "text": err or "Error: Invalid project_path."}]
+        }
+    target_file = str(args.get("path") or args.get("file_path") or "").strip()
+    if not target_file:
+        return fget("_input_error", _input_error)(
+            "repo_map",
+            "importers needs `path` (the file to inspect)",
+            fix="pass `path` pointing to a repository file",
+            example={"view": "importers", "path": "src/index.ts"},
+        )
+    graph = fget("GraphEngine", GraphEngine).get_instance(target_abs)
+    limit = args.get("limit")
+    try:
+        limit = int(limit) if limit is not None else 40
+    except (TypeError, ValueError):
+        limit = 40
+    payload = graph.get_import_neighborhood(target_file, limit=limit)
+    payload["project_root"] = graph.root_dir
+    return {"content": [{"type": "text", "text": fget("json", json).dumps(payload, indent=2, ensure_ascii=False)}]}
+
+
+
+def handle_get_architecture_graph(name: str, args: dict, tracker: Any, quota: dict, is_quota_exceeded: bool) -> dict:
+    target_abs, err = fget("_resolve_project_root", _resolve_project_root)(args)
+    if err or not target_abs:
+        return {
+            "isError": True,
+            "content": [{"type": "text", "text": err or "Error: Invalid project_path."}]
+        }
+    if is_quota_exceeded:
+        fget("LicenseManager", LicenseManager).should_emit_quota_banner(tracker, session_id=fget("_mcp_session_id", _mcp_session_id)(), every_n_turns=5)
+        return {"content": [{"type": "text", "text": fget("json", json).dumps({
+            "quota_exceeded": True,
+            "monthly_saved": quota.get("monthly_saved"),
+            "monthly_limit": quota.get("monthly_limit"),
+            "fallback": "Use free list_dir / scoped_search or activate a Solo/Team license: tokensafe activate <key>",
+            "warning": quota.get("warning"),
+        }, indent=2, ensure_ascii=False)}]}
+    topo_tokens = 250
+
+    # Shared Team Symbol Index: look the repo up *before* indexing it. The
+    # fingerprint is a tree digest, so this walk is far cheaper than building
+    # the AST graph and the saving is real rather than reported after the fact.
+    fp = fget("_repo_fingerprint_from_root", _repo_fingerprint_from_root)(target_abs)
+    team_cached = None
+    # §6 heuristic: a warm local graph answers for free, so the L3 prefetch
+    # would only add latency. Cold roots still get the cross-machine index.
+    if not fget("GraphEngine", GraphEngine).is_warm(target_abs):
+        try:
+            raw_cached = fget("TeamCache", TeamCache).get("arch_index", fp)
+            if raw_cached:
+                team_cached = fget("json", json).loads(raw_cached)
+        except Exception:
+            team_cached = None
+    if isinstance(team_cached, dict) and team_cached.get("god_nodes") is not None:
+        payload = dict(team_cached)
+        payload["source"] = "team_symbol_index"
+        hit_text = fget("json", json).dumps(payload, indent=2, ensure_ascii=False)
+        hit_original = 20000
+        files_hint = int(payload.get("total_files") or 0)
+        if files_hint > 0:
+            hit_original = min(50000, max(5000, min(80, files_hint) * 600))
+        tracker.record_event(
+            session_id=fget("_mcp_session_id", _mcp_session_id)(),
+            event_type="TEAM_CACHE_HIT",
+            original_tokens=hit_original,
+            optimized_tokens=topo_tokens,
+            details={"source": "team_symbol_index"}
+        )
+        return {"content": [{"type": "text", "text": hit_text}]}
+
+    graph = fget("GraphEngine", GraphEngine).get_instance(target_abs)
+    # Cap estimated crawl tokens to max 50,000 to prevent runaway spikes on large/root dirs
+    capped_files = min(80, len(graph.file_symbols))
+    est_crawl_tokens = min(50000, max(5000, capped_files * 600))
+    god_nodes = graph.get_god_nodes(7)
+    banner = graph.format_topology_banner()
+    payload = {
+        # Never share the contributor's absolute path: the payload travels to
+        # teammates (and through the cache).
+        "project": fget("os", os).path.basename(graph.root_dir),
+        "banner": banner,
+        "total_files": len(graph.file_symbols),
+        "total_symbols": len(graph.symbols),
+        "god_nodes": god_nodes
+    }
+    tracker.record_event(
+        session_id=fget("_mcp_session_id", _mcp_session_id)(),
+        event_type="GRAPH_TOPOLOGY",
+        original_tokens=est_crawl_tokens,
+        optimized_tokens=topo_tokens,
+        details={"hubs_count": len(god_nodes), "indexed_files": len(graph.file_symbols)}
+    )
+    try:
+        fget("TeamCache", TeamCache).put("arch_index", fp, fget("json", json).dumps(payload, ensure_ascii=False, default=str))
+    except Exception:
+        pass
+    return {"content": [{"type": "text", "text": fget("json", json).dumps(payload, indent=2, ensure_ascii=False)}]}
+
+
+
+def handle_get_api_surface(name: str, args: dict, tracker: Any, quota: dict, is_quota_exceeded: bool) -> dict:
+    target_abs, err = fget("_resolve_project_root", _resolve_project_root)(args)
+    if err or not target_abs:
+        return {
+            "isError": True,
+            "content": [{"type": "text", "text": err or "Error: Invalid project_path."}]
+        }
+    if is_quota_exceeded:
+        fget("LicenseManager", LicenseManager).should_emit_quota_banner(tracker, session_id=fget("_mcp_session_id", _mcp_session_id)(), every_n_turns=5)
+        return fget("_quota_paused_result", _quota_paused_result)(
+            "repo_map (api)", quota, "API surface map generation")
+    # Shared Team Symbol Index surface variant (separate key from the graph
+    # payload): consult it *before* building the graph. Indexing first made a
+    # cold cache hit pay the full crawl it was supposed to avoid.
+    fp = fget("_repo_fingerprint_from_root", _repo_fingerprint_from_root)(target_abs) + ":surface"
+    team_cached_md = None
+    if not fget("GraphEngine", GraphEngine).is_warm(target_abs):
+        try:
+            team_cached_md = fget("TeamCache", TeamCache).get("arch_index", fp)
+        except Exception:
+            team_cached_md = None
+    if team_cached_md:
+        tracker.record_event(
+            session_id=fget("_mcp_session_id", _mcp_session_id)(),
+            event_type="TEAM_CACHE_HIT",
+            original_tokens=fget("count_tokens", count_tokens)(team_cached_md),
+            optimized_tokens=fget("count_tokens", count_tokens)(team_cached_md),
+            details={"source": "team_symbol_index", "type": "API_SURFACE"}
+        )
+        return {"content": [{"type": "text", "text": team_cached_md}]}
+
+    graph = fget("GraphEngine", GraphEngine).get_instance(target_abs)
+    # Cap estimated crawl tokens to max 60,000
+    capped_files = min(100, len(graph.file_symbols))
+    est_orig_tokens = min(60000, max(10000, capped_files * 600))
+
+    surface_md = graph.generate_api_surface()
+    surface_tokens = fget("count_tokens", count_tokens)(surface_md)
+    tracker.record_event(
+        session_id=fget("_mcp_session_id", _mcp_session_id)(),
+        event_type="GRAPH_TOPOLOGY",
+        original_tokens=est_orig_tokens,
+        optimized_tokens=surface_tokens,
+        details={"type": "API_SURFACE", "symbols_count": len(graph.symbols)}
+    )
+    try:
+        fget("TeamCache", TeamCache).put("arch_index", fp, surface_md[:200000])
+    except Exception:
+        pass
+    return {"content": [{"type": "text", "text": surface_md}]}
+
+
+
+def handle_list_dir(name: str, args: dict, tracker: Any, quota: dict, is_quota_exceeded: bool) -> dict:
+    path = args.get("path") or args.get("directory") or ""
+    # `root` is the same repo-scope argument every other file tool accepts;
+    # omitting it here made repo_map(view='tree', root=..., path=...) join a
+    # relative path to the server cwd instead of the requested repo.
+    explicit_root = (
+        args.get("root") or args.get("project_path") or args.get("root_dir")
+    )
+    if not path and not explicit_root:
+        return fget("_input_error", _input_error)(
+            "list_dir",
+            "missing required 'path' argument",
+            fix="pass `path` (or `project_path`/`root`) pointing to a directory",
+            example={"path": "."},
+        )
+
+    # An explicit project_path is the base for a relative path. Before this,
+    # `path` shadowed it and joined to the session workspace, so repo_map
+    # view='tree' on a second repo reported "directory not found".
+    active_ws = fget("_workspace_root", _workspace_root)()
+
+    def _abs_candidate(value: str) -> str:
+        if fget("os", os).path.isabs(value):
+            return fget("os", os).path.abspath(value)
+        if active_ws and fget("os", os).path.isdir(fget("os", os).path.join(active_ws, value)):
+            return fget("os", os).path.abspath(fget("os", os).path.join(active_ws, value))
+        resolved, _meta, _resolve_err = fget("resolve_input_path", resolve_input_path)(
+            value, base=active_ws, mode="read", must_exist=False
+        )
+        return resolved or fget("os", os).path.abspath(value)
+
+    base_dir = _abs_candidate(str(explicit_root)) if explicit_root else None
+    if base_dir and not fget("os", os).path.isdir(base_dir):
+        return fget("_input_error", _input_error)(
+            "list_dir",
+            f"project_path not found or not a directory: '{explicit_root}'",
+            fix="pass an existing directory path in `project_path` or `root`",
+            example={"path": ".", "project_path": "/abs/path/to/repo"},
+        )
+
+    if not path:
+        abs_path = base_dir
+    elif fget("os", os).path.isabs(path):
+        abs_path = fget("os", os).path.abspath(path)
+    elif base_dir:
+        abs_path = fget("os", os).path.abspath(fget("os", os).path.join(base_dir, path))
+    else:
+        abs_path = _abs_candidate(path)
+
+    if not fget("os", os).path.isdir(abs_path):
+        where = f" (resolved from '{path}' under '{base_dir}')" if base_dir and not fget("os", os).path.isabs(path) else ""
+        return fget("_input_error", _input_error)(
+            "list_dir",
+            f"directory not found: {abs_path}{where}",
+            fix="pass an existing directory in `path` (with `root` if relative to another repo)",
+            example={"path": ".", "root": str(base_dir or active_ws or "/abs/repo")},
+        )
+    if fget("is_plugin_or_system_dir", is_plugin_or_system_dir)(abs_path):
+        return fget("_input_error", _input_error)(
+            "list_dir",
+            f"refusing to inspect system root or plugin dir '{path}'",
+            fix="pass a directory inside your project workspace",
+        )
+    system_roots = {"/", "/Users", "/home", "/root", fget("os", os).path.expanduser("~")}
+    raw_depth = args.get("depth")
+    if raw_depth is not None and not isinstance(raw_depth, bool):
+        try:
+            if int(raw_depth) < 1:
+                # depth=0/-1 used to be clamped to 1 in silence, so the answer
+                # looked like the request was honoured.
+                return fget("_input_error", _input_error)(
+                    "repo_map",
+                    f"depth must be >= 1 (got {raw_depth})",
+                    fix="pass depth=1 for one level, depth=2 to include files",
+                    example={"view": "tree", "depth": 2},
+                )
+        except (TypeError, ValueError):
+            return fget("_input_error", _input_error)(
+                "repo_map",
+                f"depth must be an integer (got {raw_depth!r})",
+                fix="pass depth=1 for one level, depth=2 to include files",
+                example={"view": "tree", "depth": 2},
+            )
+    depth = fget("_safe_int", _safe_int)(raw_depth, 2, lo=1, hi=4)
+    if abs_path in system_roots:
+        # Do not walk entire home dir or filesystem root deeply
+        depth = 1
+    max_entries = fget("_safe_int", _safe_int)(args.get("max_entries"), 80, lo=10, hi=150)
+
+    tree_output = fget("build_dir_tree", build_dir_tree)(abs_path, max_depth=depth, max_entries=max_entries)
+    try:
+        _rm_key = fget("_repo_map_key", _repo_map_key)()
+        if (fget("_REPO_MAP_PENDING", _REPO_MAP_PENDING).pop(_rm_key, "") == "tree"
+                and _rm_key not in fget("_REPO_MAP_GRAPH_SEEN", _REPO_MAP_GRAPH_SEEN)
+                and _rm_key not in fget("_REPO_MAP_HINTED", _REPO_MAP_HINTED)):
+            fget("_REPO_MAP_HINTED", _REPO_MAP_HINTED).add(_rm_key)
+            tree_output += ("\n↳ God Nodes: call repo_map(view='graph', project_path=...) "
+                            "for the highest-centrality symbols.\n")
+            tracker.record_event(
+                session_id=fget("_mcp_session_id", _mcp_session_id)(),
+                event_type="REPO_MAP_HINT",
+                original_tokens=0,
+                optimized_tokens=0,
+                details={"view": "tree"},
+            )
+    except Exception:
+        pass
+    tree_tokens = fget("count_tokens", count_tokens)(tree_output)
+    # Estimate equivalent tokens from multiple verbose ls -la calls (at least ~800 tokens)
+    est_orig_tokens = tree_tokens * 6  # counterfactual multiplier, labelled estimated; no constant floor
+    tracker.record_event(
+        session_id=fget("_mcp_session_id", _mcp_session_id)(),
+        event_type="DIR_LIST",
+        original_tokens=est_orig_tokens,
+        optimized_tokens=tree_tokens,
+        details={"path": fget("os", os).path.basename(abs_path) or abs_path, "depth": depth, "tokens_saved": est_orig_tokens - tree_tokens}
+    )
+    return {"content": [{"type": "text", "text": tree_output}]}
+
+
+
+def handle_query_dependency(name: str, args: dict, tracker: Any, quota: dict, is_quota_exceeded: bool) -> dict:
+    pkg = str(args.get("package_name") or args.get("package") or "").strip()
+    lock_p = str(args.get("lockfile_path") or "").strip() or None
+    # `root`/`cwd` are documented deps arguments but were never consulted:
+    # a lockfile relative to the project the caller named resolved against
+    # the session workspace instead, or stayed relative and reported
+    # "No lockfile found in <cwd>" (2026-12-11 audit).
+    dep_root = str(args.get("root") or args.get("cwd") or "").strip()
+    if lock_p and not fget("os", os).path.isabs(lock_p):
+        for base in (dep_root, fget("_workspace_root", _workspace_root)()):
+            if base and fget("os", os).path.exists(fget("os", os).path.join(base, lock_p)):
+                lock_p = fget("os", os).path.abspath(fget("os", os).path.join(base, lock_p))
+                break
+    if not pkg:
+        return fget("_input_error", _input_error)(
+            "run_helper",
+            "action='deps' needs `package_name` (the package whose version you want)",
+            fix="pass package_name, e.g. 'react'; the lockfile is found from `root`/`cwd` or the workspace",
+            example={"action": "deps", "package_name": "react", "root": "/abs/repo"},
+        )
+    try:
+        from tokensafe.format_parsers.lockfiles import LockfileReducer
+        if not lock_p:
+            search_root = dep_root or fget("_workspace_root", _workspace_root)()
+            if search_root and hasattr(LockfileReducer, "find_lockfile"):
+                # Never os.chdir here: the cwd is process-wide and tool calls
+                # run concurrently, so every parallel call resolving a relative
+                # path would briefly see this workspace as its cwd.
+                try:
+                    lock_p = LockfileReducer.find_lockfile(directory=search_root)
+                except Exception:
+                    lock_p = None
+        res = LockfileReducer.query_dependency(lock_p, pkg)
+        lock_bytes = res.pop("_lockfile_bytes", 0)
+        json_text = fget("json", json).dumps(res, indent=2, ensure_ascii=False)
+        opt_tokens = fget("count_tokens", count_tokens)(json_text)
+        if res.get("found"):
+            orig_tokens = max(1000, lock_bytes // 4) if lock_bytes else max(opt_tokens, 1000)
+        else:
+            orig_tokens = opt_tokens
+        tracker.record_event(
+            session_id=fget("_mcp_session_id", _mcp_session_id)(),
+            event_type="LOCKFILE_QUERY",
+            original_tokens=orig_tokens,
+            optimized_tokens=opt_tokens,
+            details={"package": pkg, "source": res.get("source", "parsed"), "found": res.get("found", False)}
+        )
+        return {"content": [{"type": "text", "text": json_text}]}
+    except Exception as e:
+        return fget("_fallback_error", _fallback_error)("query_dependency", f"error resolving dependency: {e}")
+
+

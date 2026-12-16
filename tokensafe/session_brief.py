@@ -618,6 +618,21 @@ def build_workspace_brief(
         if entry:
             entries.append((1 if kind == "backend" else 3, _routing_line(kind, entry)))
 
+    packages = stack.get("packages") or []
+    if len(packages) > 1:
+        pkg_bits: List[str] = []
+        seen_pkg = set()
+        for pkg in packages[:8]:
+            loc = f"({pkg['path']})" if pkg.get("path") and pkg.get("path") != "." else ""
+            label = f"{pkg.get('provider')}/{pkg.get('framework')}{loc}"
+            if label in seen_pkg:
+                continue
+            seen_pkg.add(label)
+            status_tag = "OUMV" if pkg.get("oumvSupported") else "static"
+            pkg_bits.append(f"{label}[{status_tag}]")
+        if pkg_bits:
+            entries.append((4, "- packages: " + ", ".join(pkg_bits)))
+
     if extra_lines:
         entries.append((5, "- other workspace roots:"))
         entries.extend((6, line) for line in extra_lines)

@@ -161,17 +161,19 @@ def handle(event: str, payload: dict, agent: str = AGENT) -> dict:
                 except Exception:
                     pass
                 from tokensafe.graph_engine import GraphEngine
-                # A warm index answers without a rescan; only a repo that has
-                # never been indexed pays the one-time crawl (the banner is the product).
+                # Use warm cache only so SessionStart does not race warm_async().
                 graph = GraphEngine.get_cached(start_cwd)
-                if graph is None:
-                    graph = GraphEngine.get_instance(start_cwd)
-                banner = graph.format_topology_banner()
+                banner = graph.format_topology_banner() if graph is not None else ""
                 if banner:
                     extra = (
                         f"{extra}\n\n{banner}\n"
                         "⚡ Core God Nodes and dependency hubs mapped above. "
                         "Call 'tokensafe:repo_map(view=\"graph\", project_path=...)' for full dependency trees."
+                    )
+                elif graph is None:
+                    extra = (
+                        f"{extra}\n\n"
+                        "⚡ Graph index warming in background; call 'tokensafe:repo_map(view=\"graph\", project_path=...)' if needed immediately."
                     )
         except Exception:
             pass
@@ -640,6 +642,11 @@ def handle(event: str, payload: dict, agent: str = AGENT) -> dict:
             final_text = last_assistant_text(
                 session_id, str(payload.get("transcript_path") or ""))
             audit_footer(MetricsTracker(), session_id, final_text=final_text or None)
+        except Exception:
+            pass
+        try:
+            from tokensafe.metrics import MetricsTracker
+            MetricsTracker.run_maintenance()
         except Exception:
             pass
         return {}

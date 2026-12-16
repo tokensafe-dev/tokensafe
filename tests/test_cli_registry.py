@@ -24,9 +24,11 @@ CLI_PATH = PROJECT_ROOT / "tokensafe" / "cli.py"
 
 
 def _dispatch_names():
-    """String literals the `command` variable is compared against in main()."""
+    """Command names dispatched by main() (via COMMAND_HANDLERS plus inline fast paths)."""
+    from tokensafe.commands import COMMAND_HANDLERS
+
     tree = ast.parse(CLI_PATH.read_text(encoding="utf-8"))
-    names = set()
+    names = {k for k in COMMAND_HANDLERS if not k.startswith("-")}
     for node in ast.walk(tree):
         if not isinstance(node, ast.Compare):
             continue
