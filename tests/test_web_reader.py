@@ -1,5 +1,6 @@
 import unittest
 import urllib.error
+from unittest.mock import patch
 from tokensafe.web_reader import WebReader, _SafeRedirectHandler
 
 
@@ -45,7 +46,12 @@ class TestWebReader(unittest.TestCase):
         self.assertFalse(WebReader.is_safe_url("http://127.0.0.1/secret"))
         self.assertFalse(WebReader.is_safe_url("http://169.254.169.254/latest/meta-data"))
         self.assertFalse(WebReader.is_safe_url("ftp://example.com"))
-        self.assertTrue(WebReader.is_safe_url("https://docs.python.org/3/library/ast.html"))
+        # A public hostname needs DNS; stub the lookup so a slow resolver under
+        # load cannot fail the suite. Fail-closed on gaierror is covered in
+        # tests/test_security_regressions.py.
+        public_dns = [(None, None, None, None, ("151.101.64.223", 0))]
+        with patch("tokensafe.web_reader._getaddrinfo_bounded", return_value=public_dns):
+            self.assertTrue(WebReader.is_safe_url("https://docs.python.org/3/library/ast.html"))
 
     def test_ssrf_private_ranges_exact(self):
         """Exact IP-range checks: the old string-prefix rule missed 172.17-172.31 and IPv6."""
