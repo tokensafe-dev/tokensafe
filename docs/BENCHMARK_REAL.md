@@ -1,18 +1,18 @@
 # TokenSafe Real-Repo Benchmark (measured)
 
-> Pre-registered real-repo benchmark. Scenarios are committed BEFORE any measurement (anti cherry-picking; v1/v2 rows stay frozen). All token counts are measured with the calibrated BPE tokenizer on real repository bytes. Every scenario carries deterministic zero-loss gates; a gate failure disqualifies the scenario from the savings table. v3 adds: API surface map, KV-cache prefix locking replay, secret-guard interception, junk-read guard, prompt compaction (TOCP). v4 adds: 10 auto-mode repositories across 10 supported languages (TypeScript, JavaScript, Go, Rust, Java, Ruby, PHP, C#, Swift, C) with pre-registered god-node targeting. v5 renames the kv_cache gate prefix_hit_rate_ge_80 -> prefix_stability_ge_95. v6 adds: Tree-sitter polyglot AST extraction (13 languages, exact byte-range slicing), Reversible Hash Stashing (#hash + expand_ref zero-loss byte restoration), and Context Tax & Ghost Token Audit (tokensafe doctor S-F quality score & redundant multi-IDE rule detection). v7 re-measures every scenario on a fresh pass (2026-12-17) and pins the context_tax_audit row to a committed rule-file fixture — one AGENTS.md copied into CLAUDE.md, .cursorrules and GEMINI.md plus dead comment blocks, fixed to AGENTS.md pointer stubs by fix_ghost_rules — so the row is reproducible on any host instead of reading the measuring machine's MCP/skill config.
+> Pre-registered real-repo benchmark. Scenarios are committed BEFORE any measurement (anti cherry-picking; v1/v2 rows stay frozen). All token counts are measured with the calibrated BPE tokenizer on real repository bytes. Every scenario carries deterministic zero-loss gates; a gate failure disqualifies the scenario from the savings table. v3 adds: API surface map, KV-cache prefix locking replay, secret-guard interception, junk-read guard, prompt compaction (TOCP). v4 adds: 10 auto-mode repositories across 10 supported languages (TypeScript, JavaScript, Go, Rust, Java, Ruby, PHP, C#, Swift, C) with pre-registered god-node targeting. v5 renames the kv_cache gate prefix_hit_rate_ge_80 -> prefix_stability_ge_95. v6 adds: Tree-sitter polyglot AST extraction (13 languages, exact byte-range slicing), Reversible Hash Stashing (#hash + expand_ref zero-loss byte restoration), and Context Tax & Ghost Token Audit (tokensafe doctor S-F quality score & redundant multi-IDE rule detection). v8 widens two rows honestly: test_output gains vitest and go runners beside pytest (zod, gin) and the fastapi suite collects cleanly (its dependency-groups tests extras + asyncio loop-scope option), and git_diff measures a window of the last 10 commits, skips lockfile-only diffs and reports the median per-commit reduction (window totals published alongside) instead of the single HEAD~1 diff that a lockfile-only commit used to turn into a zero row. v7 re-measures every scenario on a fresh pass (2026-12-17) and pins the context_tax_audit row to a committed rule-file fixture — one AGENTS.md copied into CLAUDE.md, .cursorrules and GEMINI.md plus dead comment blocks, fixed to AGENTS.md pointer stubs by fix_ghost_rules — so the row is reproducible on any host instead of reading the measuring machine's MCP/skill config.
 
 | Repo | Scenario | Baseline tok | Optimized tok | Saved | % | USD (Sonnet input) | Gates |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | :--- |
 | flask | symbol_read | 18,864 | 3,489 | 15,375 | 81.5% | $0.0461 | PASS |
-| flask | test_output | 6,402 | 6,191 | 211 | 3.3% | $0.0006 | PASS |
+| flask | test_output | 6,400 | 6,189 | 211 | 3.3% | $0.0006 | PASS |
 | flask | multiturn | 45,336 | 4,624 | 40,712 | 89.8% | $0.1221 | PASS |
-| flask | architecture | 48,504 | 175 | 48,329 | 99.6% | $0.145 | PASS |
+| flask | architecture | 51,009 | 175 | 50,834 | 99.7% | $0.1525 | PASS |
 | flask | raw_search | 7,967 | 523 | 7,444 | 93.4% | $0.0223 | PASS |
 | flask | git_diff | 2,456 | 2,236 | 220 | 9.0% | $0.0007 | PASS |
 | flask | write_egress | 11,049 | 49 | 11,000 | 99.6% | $0.165 | PASS |
-| flask | api_surface | 48,504 | 12,932 | 35,572 | 73.3% | $0.1067 | PASS |
-| flask | kv_cache | 460,790 | 114,480 | 346,310 | 75.2% | $1.0389 | PASS |
+| flask | api_surface | 51,009 | 12,932 | 38,077 | 74.6% | $0.1142 | PASS |
+| flask | kv_cache | 520,666 | 120,727 | 399,939 | 76.8% | $1.1998 | PASS |
 | flask | secret_guard | 153 | 82 | 71 | 46.4% | $0.0002 | PASS |
 | flask | junk_read | 133,015 | 780 | 132,235 | 99.4% | $0.3967 | PASS |
 | flask | prompt_compaction | 134 | 98 | 36 | 26.9% | $0.0001 | PASS |
@@ -20,11 +20,11 @@
 | flask | hash_stash_expand | 7,605 | 52 | 7,553 | 99.3% | $0.0227 | PASS |
 | flask | context_tax_audit | 4,468 | 1,106 | 3,362 | 75.2% | $0.0101 | PASS |
 | requests | symbol_read | 9,743 | 1,895 | 7,848 | 80.6% | $0.0235 | PASS |
-| requests | test_output | 43,159 | 42,755 | 404 | 0.9% | $0.0012 | PASS |
+| requests | test_output | 43,162 | 42,757 | 405 | 0.9% | $0.0012 | PASS |
 | requests | multiturn | 59,380 | 6,697 | 52,683 | 88.7% | $0.158 | PASS |
 | requests | architecture | 40,244 | 180 | 40,064 | 99.6% | $0.1202 | PASS |
 | requests | raw_search | 737 | 614 | 123 | 16.7% | $0.0004 | PASS |
-| requests | git_diff | 1,295 | 1,295 | 0 | 0.0% | $0.0 | PASS |
+| requests | git_diff | 150 | 149 | 1 | 0.7% | $0.0 | PASS |
 | requests | write_egress | 9,752 | 37 | 9,715 | 99.6% | $0.1457 | PASS |
 | requests | api_surface | 40,244 | 9,210 | 31,034 | 77.1% | $0.0931 | PASS |
 | requests | kv_cache | 421,201 | 97,151 | 324,050 | 76.9% | $0.9722 | PASS |
@@ -34,11 +34,11 @@
 | requests | hash_stash_expand | 7,605 | 52 | 7,553 | 99.3% | $0.0227 | PASS |
 | requests | context_tax_audit | 4,468 | 1,106 | 3,362 | 75.2% | $0.0101 | PASS |
 | fastapi | symbol_read | 79,166 | 42,080 | 37,086 | 46.8% | $0.1113 | PASS |
-| fastapi | test_output | 751 | 750 | 1 | 0.1% | $0.0 | FAIL |
+| fastapi | test_output | 27,639 | 25,088 | 2,551 | 9.2% | $0.0077 | PASS |
 | fastapi | multiturn | 158,332 | 42,080 | 116,252 | 73.4% | $0.3488 | PASS |
 | fastapi | architecture | 139,037 | 171 | 138,866 | 99.9% | $0.4166 | PASS |
 | fastapi | raw_search | 1,207 | 630 | 577 | 47.8% | $0.0017 | PASS |
-| fastapi | git_diff | 216 | 216 | 0 | 0.0% | $0.0 | PASS |
+| fastapi | git_diff | 294 | 267 | 27 | 9.2% | $0.0001 | PASS |
 | fastapi | write_egress | 2,257 | 50 | 2,207 | 97.8% | $0.0331 | PASS |
 | fastapi | api_surface | 139,037 | 21,381 | 117,656 | 84.6% | $0.353 | PASS |
 | fastapi | kv_cache | 1,531,468 | 309,999 | 1,221,469 | 79.8% | $3.6644 | PASS |
@@ -53,7 +53,7 @@
 | rich | multiturn | 80,036 | 11,618 | 68,418 | 85.5% | $0.2053 | PASS |
 | rich | architecture | 76,172 | 158 | 76,014 | 99.8% | $0.228 | PASS |
 | rich | raw_search | 3,658 | 502 | 3,156 | 86.3% | $0.0095 | PASS |
-| rich | git_diff | 384 | 383 | 1 | 0.3% | $0.0 | PASS |
+| rich | git_diff | 290 | 281 | 9 | 3.1% | $0.0 | PASS |
 | rich | write_egress | 14,134 | 37 | 14,097 | 99.7% | $0.2115 | PASS |
 | rich | api_surface | 76,172 | 21,246 | 54,926 | 72.1% | $0.1648 | PASS |
 | rich | kv_cache | 841,410 | 194,023 | 647,387 | 76.9% | $1.9422 | PASS |
@@ -64,11 +64,11 @@
 | rich | hash_stash_expand | 7,605 | 52 | 7,553 | 99.3% | $0.0227 | PASS |
 | rich | context_tax_audit | 4,468 | 1,106 | 3,362 | 75.2% | $0.0101 | PASS |
 | httpie | symbol_read | 2,933 | 687 | 2,246 | 76.6% | $0.0067 | PASS |
-| httpie | test_output | 20,398 | 20,143 | 255 | 1.3% | $0.0008 | PASS |
+| httpie | test_output | 20,371 | 20,117 | 254 | 1.2% | $0.0008 | PASS |
 | httpie | multiturn | 5,866 | 687 | 5,179 | 88.3% | $0.0155 | PASS |
 | httpie | architecture | 17,439 | 165 | 17,274 | 99.1% | $0.0518 | PASS |
 | httpie | raw_search | 9,568 | 462 | 9,106 | 95.2% | $0.0273 | PASS |
-| httpie | git_diff | 131 | 131 | 0 | 0.0% | $0.0 | PASS |
+| httpie | git_diff | 912 | 899 | 13 | 1.4% | $0.0 | PASS |
 | httpie | write_egress | 2,874 | 49 | 2,825 | 98.3% | $0.0424 | PASS |
 | httpie | api_surface | 17,439 | 18,944 | 0 | 0.0% | $0.0 | FAIL |
 | httpie | kv_cache | 184,968 | 46,995 | 137,973 | 74.6% | $0.4139 | PASS |
@@ -78,10 +78,11 @@
 | httpie | hash_stash_expand | 7,605 | 52 | 7,553 | 99.3% | $0.0227 | PASS |
 | httpie | context_tax_audit | 4,468 | 1,106 | 3,362 | 75.2% | $0.0101 | PASS |
 | zod | symbol_read | 107,018 | 63,025 | 43,993 | 41.1% | $0.132 | PASS |
+| zod | test_output | 11,796 | 11,794 | 2 | 0.0% | $0.0 | PASS |
 | zod | multiturn | 339,672 | 96,177 | 243,495 | 71.7% | $0.7305 | PASS |
 | zod | architecture | 163,922 | 224 | 163,698 | 99.9% | $0.4911 | PASS |
 | zod | raw_search | 171,011 | 669 | 170,342 | 99.6% | $0.511 | PASS |
-| zod | git_diff | 372 | 372 | 0 | 0.0% | $0.0 | PASS |
+| zod | git_diff | 3,220 | 3,164 | 56 | 1.7% | $0.0002 | PASS |
 | zod | write_egress | 15,648 | 63 | 15,585 | 99.6% | $0.2338 | PASS |
 | zod | api_surface | 163,922 | 20,670 | 143,252 | 87.4% | $0.4298 | PASS |
 | zod | kv_cache | 1,510,712 | 351,908 | 1,158,804 | 76.7% | $3.4764 | PASS |
@@ -95,7 +96,7 @@
 | lodash | multiturn | 1,640,674 | 1,893 | 1,638,781 | 99.9% | $4.9163 | PASS |
 | lodash | architecture | 538,481 | 175 | 538,306 | 100.0% | $1.6149 | PASS |
 | lodash | raw_search | 193,803 | 506 | 193,297 | 99.7% | $0.5799 | PASS |
-| lodash | git_diff | 3,428 | 3,428 | 0 | 0.0% | $0.0 | PASS |
+| lodash | git_diff | 302 | 299 | 3 | 1.0% | $0.0 | PASS |
 | lodash | write_egress | 21,952 | 43 | 21,909 | 99.8% | $0.3286 | PASS |
 | lodash | api_surface | 538,481 | 18,049 | 520,432 | 96.6% | $1.5613 | PASS |
 | lodash | kv_cache | 6,799,147 | 1,498,642 | 5,300,505 | 78.0% | $15.9015 | PASS |
@@ -105,11 +106,12 @@
 | lodash | treesitter_polyglot | 173,101 | 166 | 172,935 | 99.9% | $0.5188 | PASS |
 | lodash | hash_stash_expand | 7,605 | 52 | 7,553 | 99.3% | $0.0227 | PASS |
 | lodash | context_tax_audit | 4,468 | 1,106 | 3,362 | 75.2% | $0.0101 | PASS |
+| gin | test_output | 190 | 189 | 1 | 0.5% | $0.0 | PASS |
 | gin | architecture | 3,902 | 166 | 3,736 | 95.7% | $0.0112 | PASS |
 | gin | raw_search | 14,550 | 387 | 14,163 | 97.3% | $0.0425 | PASS |
-| gin | git_diff | 111 | 111 | 0 | 0.0% | $0.0 | PASS |
+| gin | git_diff | 65,298 | 63,623 | 1,675 | 2.6% | $0.005 | PASS |
 | gin | write_egress | 1,565 | 33 | 1,532 | 97.9% | $0.023 | PASS |
-| gin | api_surface | 3,902 | 20,485 | 0 | 0.0% | $0.0 | FAIL |
+| gin | api_surface | 3,902 | 20,301 | 0 | 0.0% | $0.0 | FAIL |
 | gin | kv_cache | 48,409 | 10,899 | 37,510 | 77.5% | $0.1125 | PASS |
 | gin | secret_guard | 153 | 82 | 71 | 46.4% | $0.0002 | PASS |
 | gin | prompt_compaction | 131 | 95 | 36 | 27.5% | $0.0001 | PASS |
@@ -118,7 +120,7 @@
 | serde | symbol_read | 90,959 | 47,024 | 43,935 | 48.3% | $0.1318 | PASS |
 | serde | multiturn | 209,910 | 56,192 | 153,718 | 73.2% | $0.4612 | PASS |
 | serde | architecture | 134,768 | 191 | 134,577 | 99.9% | $0.4037 | PASS |
-| serde | git_diff | 1,416 | 1,264 | 152 | 10.7% | $0.0005 | PASS |
+| serde | git_diff | 1,017 | 911 | 106 | 10.4% | $0.0003 | PASS |
 | serde | write_egress | 16,971 | 78 | 16,893 | 99.5% | $0.2534 | PASS |
 | serde | api_surface | 134,768 | 22,036 | 112,732 | 83.6% | $0.3382 | PASS |
 | serde | kv_cache | 1,307,053 | 299,283 | 1,007,770 | 77.1% | $3.0233 | PASS |
@@ -142,7 +144,7 @@
 | retrofit | context_tax_audit | 4,468 | 1,106 | 3,362 | 75.2% | $0.0101 | PASS |
 | sinatra | architecture | 28,101 | 199 | 27,902 | 99.3% | $0.0837 | PASS |
 | sinatra | raw_search | 5,055 | 413 | 4,642 | 91.8% | $0.0139 | PASS |
-| sinatra | git_diff | 499 | 499 | 0 | 0.0% | $0.0 | PASS |
+| sinatra | git_diff | 1,236 | 1,216 | 20 | 1.6% | $0.0001 | PASS |
 | sinatra | write_egress | 2,190 | 45 | 2,145 | 97.9% | $0.0322 | PASS |
 | sinatra | api_surface | 28,101 | 18,235 | 9,866 | 35.1% | $0.0296 | PASS |
 | sinatra | kv_cache | 304,102 | 63,584 | 240,518 | 79.1% | $0.7216 | PASS |
@@ -153,11 +155,11 @@
 | composer | symbol_read | 15,265 | 8,312 | 6,953 | 45.5% | $0.0209 | PASS |
 | composer | multiturn | 75,160 | 15,046 | 60,114 | 80.0% | $0.1803 | PASS |
 | composer | architecture | 22,039 | 203 | 21,836 | 99.1% | $0.0655 | PASS |
-| composer | raw_search | 111,547 | 862 | 110,685 | 99.2% | $0.3321 | PASS |
-| composer | git_diff | 1,907 | 1,694 | 213 | 11.2% | $0.0006 | PASS |
+| composer | raw_search | 111,663 | 862 | 110,801 | 99.2% | $0.3324 | PASS |
+| composer | git_diff | 243 | 231 | 12 | 4.9% | $0.0 | PASS |
 | composer | write_egress | 3,528 | 52 | 3,476 | 98.5% | $0.0521 | PASS |
 | composer | api_surface | 22,039 | 19,328 | 2,711 | 12.3% | $0.0081 | PASS |
-| composer | kv_cache | 370,514 | 114,389 | 256,125 | 69.1% | $0.7684 | PASS |
+| composer | kv_cache | 397,434 | 117,449 | 279,985 | 70.4% | $0.84 | PASS |
 | composer | secret_guard | 153 | 84 | 69 | 45.1% | $0.0002 | PASS |
 | composer | junk_read | 33,166 | 1,655 | 31,511 | 95.0% | $0.0945 | PASS |
 | composer | prompt_compaction | 138 | 104 | 34 | 24.6% | $0.0001 | PASS |
@@ -167,7 +169,7 @@
 | newtonsoft | multiturn | 71,374 | 12,445 | 58,929 | 82.6% | $0.1768 | PASS |
 | newtonsoft | architecture | 111,464 | 235 | 111,229 | 99.8% | $0.3337 | PASS |
 | newtonsoft | raw_search | 364,201 | 798 | 363,403 | 99.8% | $1.0902 | PASS |
-| newtonsoft | git_diff | 113 | 113 | 0 | 0.0% | $0.0 | PASS |
+| newtonsoft | git_diff | 1,082 | 1,057 | 25 | 2.3% | $0.0001 | PASS |
 | newtonsoft | write_egress | 4,124 | 72 | 4,052 | 98.3% | $0.0608 | PASS |
 | newtonsoft | api_surface | 111,464 | 20,346 | 91,118 | 81.7% | $0.2734 | PASS |
 | newtonsoft | kv_cache | 1,082,848 | 270,753 | 812,095 | 75.0% | $2.4363 | PASS |
@@ -190,8 +192,8 @@
 | alamofire | hash_stash_expand | 7,605 | 52 | 7,553 | 99.3% | $0.0227 | PASS |
 | alamofire | context_tax_audit | 4,468 | 1,106 | 3,362 | 75.2% | $0.0101 | PASS |
 | curl | architecture | 40,199 | 164 | 40,035 | 99.6% | $0.1201 | PASS |
-| curl | raw_search | 151,275 | 402 | 150,873 | 99.7% | $0.4526 | PASS |
-| curl | git_diff | 4,431 | 4,408 | 23 | 0.5% | $0.0001 | PASS |
+| curl | raw_search | 151,409 | 402 | 151,007 | 99.7% | $0.453 | PASS |
+| curl | git_diff | 9,131 | 9,131 | 0 | 0.0% | $0.0 | PASS |
 | curl | write_egress | 14,871 | 66 | 14,805 | 99.6% | $0.2221 | PASS |
 | curl | api_surface | 40,199 | 19,286 | 20,913 | 52.0% | $0.0627 | PASS |
 | curl | kv_cache | 410,075 | 91,398 | 318,677 | 77.7% | $0.956 | PASS |

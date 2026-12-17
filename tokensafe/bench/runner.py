@@ -276,6 +276,7 @@ def _provenance(target: str, tasks: List[str], arms: List[str]) -> Dict[str, Any
     harness_repo = Path(__file__).resolve().parents[2]
     systems = {
         "baseline": getattr(module, "SYSTEM_BASELINE", getattr(module, "SYSTEM", "")),
+        "baseline-parity": getattr(module, "SYSTEM_BASELINE_PARITY", ""),
         "tokensafe": getattr(module, "SYSTEM_TOKENSAFE", ""),
         "oumv": getattr(module, "SYSTEM_OUMV", ""),
     }

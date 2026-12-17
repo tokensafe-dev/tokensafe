@@ -39,6 +39,19 @@ BENCH_CACHE_DIR = os.path.join(resolve_data_dir(), "bench")
 REPOS_DIR = os.path.join(BENCH_CACHE_DIR, "repos")
 VENV_DIR = os.path.join(BENCH_CACHE_DIR, ".venv-bench")
 INJECTED_TEST_NAME = "test_bench_injected_regression"
+DEFAULT_VITEST_INJECTED_TEST = (
+    'import { expect, test } from "vitest";' + "\n\n"
+    'test("bench injected regression", () => {'  + "\n"
+    '  expect(1).toBe(2);' + "\n"
+    '});' + "\n"
+)
+DEFAULT_GO_INJECTED_TEST = (
+    'package bench_injected' + "\n\n"
+    'import "testing"' + "\n\n"
+    'func TestBenchInjectedRegression(t *testing.T) {' + "\n"
+    '\tt.Fatal("bench: pre-registered injected regression")' + "\n"
+    '}' + "\n"
+)
 
 
 def load_registry(path: str = REGISTRY_PATH) -> Dict[str, Any]:
@@ -129,11 +142,15 @@ def symbol_read_gates(full_text: str, skel_text: str, symbol: str, ext: str = ".
     return gates
 
 
-def test_output_gates(compacted: str) -> Dict[str, bool]:
+def test_output_gates(compacted: str, cfg: Optional[Dict[str, Any]] = None) -> Dict[str, bool]:
+    cfg = cfg or {}
+    name = cfg.get("injected_test_name", INJECTED_TEST_NAME)
+    marker = cfg.get("error_marker", "AssertionError")
+    frame = cfg.get("injected_file_name", "test_bench_injected.py")
     return {
-        "failing_test_name_present": INJECTED_TEST_NAME in compacted,
-        "error_type_present": "AssertionError" in compacted,
-        "first_traceback_frame_present": "test_bench_injected.py" in compacted,
+        "failing_test_name_present": name in compacted,
+        "error_type_present": marker in compacted,
+        "first_traceback_frame_present": frame in compacted,
     }
 
 
@@ -218,38 +235,30 @@ class RealRepoBenchmark:
                 f.write(str(int(time.time())))
         return venv_py
 
-    def measure_test_output(self, repo_root: str, pytest_cfg: Dict[str, Any]) -> Dict[str, Any]:
-        venv_py = self._venv_python(repo_root, pytest_cfg.get("deps", []))
-        if not venv_py:
-            return {"status": "skipped", "reason": "venv unavailable"}
-        # Pre-registered injected regression (temp clone only, never upstream)
-        inj = self.reg.get("injected_failure", {})
-        inj_path = os.path.join(repo_root, inj.get("file", "tests/test_bench_injected.py"))
-        os.makedirs(os.path.dirname(inj_path), exist_ok=True)
-        with open(inj_path, "w", encoding="utf-8") as f:
-            f.write(inj.get("test_source", "def test_bench_injected_regression():\n    assert False\n"))
-        targets = [inj.get("file", "tests/test_bench_injected.py")]
-        if os.path.isdir(os.path.join(repo_root, "tests")):
-            # Full suite: "run the tests" is what an agent actually does.
-            # subset_glob in the registry stays documented for deps context.
-            targets.append("tests/")
-        proc = subprocess.run(
-            [venv_py, "-m", "pytest", *targets, "-q", "--tb=long", "--no-header", "-p", "no:cacheprovider"],
-            cwd=repo_root, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300,
-        )
-        raw = (proc.stdout or "") + (proc.stderr or "")
-        if not raw.strip():
-            return {"status": "skipped", "reason": "pytest produced no output (deps missing?)"}
+    def measure_test_output(self, repo_root: str, cfg: Dict[str, Any]) -> Dict[str, Any]:
+        cfg = cfg or {}
+        runner = cfg.get("runner") or "pytest"
+        if runner == "pytest":
+            return self._measure_test_output_pytest(repo_root, cfg)
+        if runner == "vitest":
+            return self._measure_test_output_vitest(repo_root, cfg)
+        if runner == "go":
+            return self._measure_test_output_go(repo_root, cfg)
+        return {"status": "skipped", "reason": f"unknown test runner: {runner}"}
+
+    def _finish_test_output(self, repo_root: str, raw: str, exit_code: int, cfg: Dict[str, Any],
+                            extra: Dict[str, Any]) -> Dict[str, Any]:
+        runner = cfg.get("runner") or "pytest"
         baseline = count_tokens(raw)
-        compacted = CommandSanitizer.compact_test_output(raw, proc.returncode)
+        compacted = CommandSanitizer.compact_test_output(raw, exit_code)
         optimized = count_tokens(compacted)
-        gates = test_output_gates(compacted)
-        extra: Dict[str, Any] = {"pytest_targets": targets, "exit_code": proc.returncode}
+        gates = test_output_gates(compacted, cfg)
+        payload: Dict[str, Any] = {"exit_code": exit_code, **extra}
         if not all(gates.values()):
             # Transparency: publish WHY the gates rejected this scenario
-            extra["fail_reason"] = "gate rejection: " + ", ".join(
+            payload["fail_reason"] = "gate rejection: " + ", ".join(
                 g for g, ok in gates.items() if not ok
-            ) + f" (pytest exit={proc.returncode} — suite could not be collected/run cleanly; see excerpt)"
+            ) + f" ({runner} exit={exit_code} — suite could not be collected/run cleanly; see excerpt)"
             excerpt = compacted[:400]
             for raw_prefix, safe in ((BENCH_CACHE_DIR, "<bench-cache>"), (repo_root, "<repo>"),
                                      (os.path.expanduser("~"), "~")):
@@ -257,9 +266,84 @@ class RealRepoBenchmark:
                     excerpt = excerpt.replace(raw_prefix, safe)
             # Never publish local usernames / machine paths in the public dataset.
             excerpt = re.sub(r"(?:/Users/|/home/|[A-Za-z]:\\Users\\)[^/\\\s\"']+", "~", excerpt)
-            extra["output_excerpt"] = excerpt
-        result = self._finish(baseline, optimized, gates, extra=extra)
-        return result
+            payload["output_excerpt"] = excerpt
+        return self._finish(baseline, optimized, gates, extra=payload)
+
+    def _measure_test_output_pytest(self, repo_root: str, pytest_cfg: Dict[str, Any]) -> Dict[str, Any]:
+        venv_py = self._venv_python(repo_root, pytest_cfg.get("deps", []))
+        if not venv_py:
+            return {"status": "skipped", "reason": "venv unavailable"}
+        # Pre-registered injected regression (temp clone only, never upstream)
+        inj = self.reg.get("injected_failure", {})
+        inj_file = inj.get("file", "tests/test_bench_injected.py")
+        inj_path = os.path.join(repo_root, inj_file)
+        os.makedirs(os.path.dirname(inj_path), exist_ok=True)
+        with open(inj_path, "w", encoding="utf-8") as f:
+            f.write(inj.get("test_source", "def test_bench_injected_regression():\n    assert False\n"))
+        targets = [inj_file]
+        if os.path.isdir(os.path.join(repo_root, "tests")):
+            # Full suite: "run the tests" is what an agent actually does.
+            # subset_glob in the registry stays documented for deps context.
+            targets.append("tests/")
+        proc = subprocess.run(
+            [venv_py, "-m", "pytest", *targets, "-q", "--tb=long", "--no-header", "-p", "no:cacheprovider",
+             *pytest_cfg.get("args", [])],
+            cwd=repo_root, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300,
+        )
+        raw = (proc.stdout or "") + (proc.stderr or "")
+        if not raw.strip():
+            return {"status": "skipped", "reason": "pytest produced no output (deps missing?)"}
+        return self._finish_test_output(repo_root, raw, proc.returncode, pytest_cfg, {"pytest_targets": targets})
+
+    def _measure_test_output_vitest(self, repo_root: str, cfg: Dict[str, Any]) -> Dict[str, Any]:
+        inject = cfg.get("inject") or {}
+        inj_file = inject.get("file") or "bench-injected.test.ts"
+        inj_path = os.path.join(repo_root, inj_file)
+        os.makedirs(os.path.dirname(inj_path) or repo_root, exist_ok=True)
+        with open(inj_path, "w", encoding="utf-8") as f:
+            f.write(inject.get("source") or DEFAULT_VITEST_INJECTED_TEST)
+        vitest_bin = os.path.join(repo_root, "node_modules", ".bin", "vitest")
+        if not os.path.exists(vitest_bin):
+            for cmd in cfg.get("install", []):
+                try:
+                    subprocess.run(cmd, cwd=repo_root, capture_output=True, timeout=900)
+                except (OSError, subprocess.SubprocessError):
+                    pass
+        if not os.path.exists(vitest_bin):
+            return {"status": "skipped", "reason": "vitest not installed (repo install command failed or not configured)"}
+        targets = [inj_file, *cfg.get("subset", [])]
+        args = cfg.get("args") or ["run", "--typecheck.enabled=false"]
+        try:
+            proc = subprocess.run(
+                [vitest_bin, *args, *targets],
+                cwd=repo_root, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            return {"status": "skipped", "reason": f"vitest unavailable: {exc}"}
+        raw = (proc.stdout or "") + (proc.stderr or "")
+        if not raw.strip():
+            return {"status": "skipped", "reason": "vitest produced no output"}
+        return self._finish_test_output(repo_root, raw, proc.returncode, cfg, {"vitest_targets": targets})
+
+    def _measure_test_output_go(self, repo_root: str, cfg: Dict[str, Any]) -> Dict[str, Any]:
+        inject = cfg.get("inject") or {}
+        inj_file = inject.get("file") or "bench_injected/bench_injected_test.go"
+        inj_path = os.path.join(repo_root, inj_file)
+        os.makedirs(os.path.dirname(inj_path), exist_ok=True)
+        with open(inj_path, "w", encoding="utf-8") as f:
+            f.write(inject.get("source") or DEFAULT_GO_INJECTED_TEST)
+        args = cfg.get("args") or ["-count=1", "./..."]
+        try:
+            proc = subprocess.run(
+                ["go", "test", *args], cwd=repo_root,
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            return {"status": "skipped", "reason": f"go toolchain unavailable: {exc}"}
+        raw = (proc.stdout or "") + (proc.stderr or "")
+        if not raw.strip():
+            return {"status": "skipped", "reason": "go test produced no output"}
+        return self._finish_test_output(repo_root, raw, proc.returncode, cfg, {"go_targets": args})
 
     # -- scenario 3: multi-turn with repeat reads ---------------------------
     def measure_multiturn(self, repo_root: str, reads: List[Dict[str, Any]]) -> Dict[str, Any]:
@@ -515,30 +599,61 @@ class RealRepoBenchmark:
                 return {"status": "skipped", "reason": "insufficient history for git diff"}
         except ValueError:
             return {"status": "skipped", "reason": "no commit history"}
-        proc = subprocess.run(["git", "diff", "HEAD~1", "HEAD"], cwd=root,
-                              capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180)
-        raw = proc.stdout or ""
-        if not raw.strip():
-            return {"status": "skipped", "reason": "empty diff at HEAD~1"}
-        # Zero-loss degenerate case: when the last commit touches ONLY
-        # lockfiles/binary assets there is nothing non-ignorable to preserve —
-        # that is a skip, not a gate rejection (QA sweep: ~10/150 real repos
-        # have asset-only HEAD~1 commits).
-        if not [p for p in self._changed_paths(raw) if "lock" not in p.lower()]:
-            return {"status": "skipped", "reason": "last commit only touches lockfiles/assets — nothing to slice"}
-        baseline = count_tokens(raw)
-        sliced, _orig, _new = DiffSlicer.slice_diff(raw)
-        optimized = count_tokens(sliced)
-        gates = self.git_diff_gates(raw, sliced)
-        return self._finish(baseline, optimized, gates, extra={"changed_bytes": len(raw)})
+        # A window of recent single-commit diffs, not only HEAD~1: one
+        # lockfile-only commit at HEAD used to zero the row, and a single commit
+        # is a noisy sample. Lockfile-only commits are skipped; the row reports
+        # the median per-commit reduction (robust to one giant commit), and the
+        # window totals are published alongside for transparency.
+        window = 10
+        revs = subprocess.run(["git", "rev-list", "-n", str(window), "HEAD"], cwd=root,
+                              capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
+        commits = [c.strip() for c in (revs.stdout or "").splitlines() if c.strip()]
+        changed_bytes = 0
+        measured = 0
+        skipped_lock = 0
+        gate_results: List[bool] = []
+        pairs: List[Any] = []  # (baseline, optimized, reduction_pct) per commit
+        for rev in commits:
+            proc = subprocess.run(["git", "diff", f"{rev}~1", rev], cwd=root,
+                                  capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180)
+            if proc.returncode != 0:
+                continue  # root commit: no parent to diff against
+            raw = proc.stdout or ""
+            if not raw.strip():
+                continue
+            if not [p for p in self._changed_paths(raw) if "lock" not in p.lower()]:
+                skipped_lock += 1
+                continue
+            sliced, _orig, _new = DiffSlicer.slice_diff(raw)
+            b = count_tokens(raw)
+            o = count_tokens(sliced)
+            if b <= 0:
+                continue
+            changed_bytes += len(raw)
+            measured += 1
+            gates = self.git_diff_gates(raw, sliced)
+            gate_results.append(all(gates.values()))
+            pairs.append((b, o, (b - o) / b * 100.0))
+        if measured == 0:
+            return {"status": "skipped",
+                    "reason": f"no non-lockfile diffs in the last {len(commits)} commits"}
 
-    # -- scenario 7: write-egress (OUTPUT-token axis) ------------------------
-    @staticmethod
-    def write_egress_gates(modified_text: str, edit_block: str) -> Dict[str, bool]:
-        return {
-            "inserted_line_present": "bench-probe" in modified_text,
-            "original_signature_in_target": True,  # replaced per-call with real check
-        }
+        ordered = sorted(pairs, key=lambda p: p[2])
+        rep_b, rep_o, rep_pct = ordered[len(ordered) // 2]  # the median-reduction commit
+        median_b, median_o, median_pct = int(rep_b), int(rep_o), round(float(rep_pct), 1)
+        total_b = sum(p[0] for p in pairs)
+        total_o = sum(p[1] for p in pairs)
+        gates = {"changed_files_preserved": all(gate_results)}
+        return self._finish(median_b, median_o, gates, extra={
+            "changed_bytes": changed_bytes,
+            "commits_window": len(commits),
+            "commits_measured": measured,
+            "commits_skipped_lock_only": skipped_lock,
+            "reduction_pct": median_pct,
+            "window_total_baseline_tokens": total_b,
+            "window_total_optimized_tokens": total_o,
+            "window_total_reduction_pct": round((1 - total_o / total_b) * 100.0, 1) if total_b else 0.0,
+        })
 
     def measure_write_egress(self, root: str) -> Dict[str, Any]:
         for f in self._hub_files(root, limit=8):
@@ -967,12 +1082,16 @@ class RealRepoBenchmark:
                     entry["symbol_read"] = read_results[0]
             else:
                 entry.setdefault("symbol_read", {"status": "skipped", "reason": "no measurable symbols found"})
-            entry["test_output"] = {"status": "skipped", "reason": "language test runner not configured for this repo (bench v4)"}
+            test_cfg = repo.get("test_output") or repo.get("pytest")
+            entry["test_output"] = (
+                self.measure_test_output(root, test_cfg) if test_cfg
+                else {"status": "skipped", "reason": "language test runner not configured for this repo (bench v4)"}
+            )
             entry["multiturn"] = self.measure_multiturn(root, [{"file": f, "symbol": s} for f, s in reads] if reads else [])
             entry["prompt_compaction"] = self.measure_prompt_compaction(root, {"file": reads[0][0], "symbol": reads[0][1]} if reads else {})
         else:
             entry["symbol_read"] = self.measure_symbol_read(root, **repo["symbol_read"])
-            entry["test_output"] = self.measure_test_output(root, repo.get("pytest", {}))
+            entry["test_output"] = self.measure_test_output(root, repo.get("test_output") or repo.get("pytest", {}))
             entry["multiturn"] = self.measure_multiturn(root, repo.get("multiturn_reads", []))
             entry["prompt_compaction"] = self.measure_prompt_compaction(root, repo["symbol_read"])
         entry["architecture"] = self.measure_architecture(root)

@@ -1,7 +1,7 @@
 {
- "version": 7,
- "created": "2026-12-17",
- "methodology": "Pre-registered real-repo benchmark. Scenarios are committed BEFORE any measurement (anti cherry-picking; v1/v2 rows stay frozen). All token counts are measured with the calibrated BPE tokenizer on real repository bytes. Every scenario carries deterministic zero-loss gates; a gate failure disqualifies the scenario from the savings table. v3 adds: API surface map, KV-cache prefix locking replay, secret-guard interception, junk-read guard, prompt compaction (TOCP). v4 adds: 10 auto-mode repositories across 10 supported languages (TypeScript, JavaScript, Go, Rust, Java, Ruby, PHP, C#, Swift, C) with pre-registered god-node targeting. v5 renames the kv_cache gate prefix_hit_rate_ge_80 -> prefix_stability_ge_95. v6 adds: Tree-sitter polyglot AST extraction (13 languages, exact byte-range slicing), Reversible Hash Stashing (#hash + expand_ref zero-loss byte restoration), and Context Tax & Ghost Token Audit (tokensafe doctor S-F quality score & redundant multi-IDE rule detection). v7 re-measures every scenario on a fresh pass (2026-12-17) and pins the context_tax_audit row to a committed rule-file fixture — one AGENTS.md copied into CLAUDE.md, .cursorrules and GEMINI.md plus dead comment blocks, fixed to AGENTS.md pointer stubs by fix_ghost_rules — so the row is reproducible on any host instead of reading the measuring machine's MCP/skill config.",
+ "version": 8,
+ "created": "2026-12-18",
+ "methodology": "Pre-registered real-repo benchmark. Scenarios are committed BEFORE any measurement (anti cherry-picking; v1/v2 rows stay frozen). All token counts are measured with the calibrated BPE tokenizer on real repository bytes. Every scenario carries deterministic zero-loss gates; a gate failure disqualifies the scenario from the savings table. v3 adds: API surface map, KV-cache prefix locking replay, secret-guard interception, junk-read guard, prompt compaction (TOCP). v4 adds: 10 auto-mode repositories across 10 supported languages (TypeScript, JavaScript, Go, Rust, Java, Ruby, PHP, C#, Swift, C) with pre-registered god-node targeting. v5 renames the kv_cache gate prefix_hit_rate_ge_80 -> prefix_stability_ge_95. v6 adds: Tree-sitter polyglot AST extraction (13 languages, exact byte-range slicing), Reversible Hash Stashing (#hash + expand_ref zero-loss byte restoration), and Context Tax & Ghost Token Audit (tokensafe doctor S-F quality score & redundant multi-IDE rule detection). v8 widens two rows honestly: test_output gains vitest and go runners beside pytest (zod, gin) and the fastapi suite collects cleanly (its dependency-groups tests extras + asyncio loop-scope option), and git_diff measures a window of the last 10 commits, skips lockfile-only diffs and reports the median per-commit reduction (window totals published alongside) instead of the single HEAD~1 diff that a lockfile-only commit used to turn into a zero row. v7 re-measures every scenario on a fresh pass (2026-12-17) and pins the context_tax_audit row to a committed rule-file fixture — one AGENTS.md copied into CLAUDE.md, .cursorrules and GEMINI.md plus dead comment blocks, fixed to AGENTS.md pointer stubs by fix_ghost_rules — so the row is reproducible on any host instead of reading the measuring machine's MCP/skill config.",
  "pricing": {
   "sonnet_input_usd_per_mtok": 3.0,
   "sonnet_cached_usd_per_mtok": 0.3,
@@ -20,7 +20,7 @@
     "reduction_pct": 81.5,
     "usd_saved": 0.0461,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "symbol_present": true,
      "valid_python": true,
@@ -30,23 +30,23 @@
    },
    "test_output": {
     "status": "ok",
-    "baseline_tokens": 6402,
-    "optimized_tokens": 6191,
+    "baseline_tokens": 6400,
+    "optimized_tokens": 6189,
     "saved_tokens": 211,
     "reduction_pct": 3.3,
     "usd_saved": 0.0006,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "failing_test_name_present": true,
      "error_type_present": true,
      "first_traceback_frame_present": true
     },
+    "exit_code": 1,
     "pytest_targets": [
      "tests/test_bench_injected.py",
      "tests/"
-    ],
-    "exit_code": 1
+    ]
    },
    "multiturn": {
     "status": "ok",
@@ -56,7 +56,7 @@
     "reduction_pct": 89.8,
     "usd_saved": 0.1221,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "all_reads_lossless": true,
      "reads_measured": 2
@@ -79,7 +79,7 @@
       "reduction_pct": 63.9,
       "usd_saved": 0.005,
       "usd_model": "saved_tokens_x_input_rate_upper_bound",
-      "price_snapshot": "2026-11-16",
+      "price_snapshot": "2026-12-18",
       "gates": {
        "symbol_present": true,
        "valid_python": true,
@@ -105,7 +105,7 @@
     "reduction_pct": 26.9,
     "usd_saved": 0.0001,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "action_extracted": true,
      "target_file_preserved": true,
@@ -116,23 +116,23 @@
    },
    "architecture": {
     "status": "ok",
-    "baseline_tokens": 48504,
+    "baseline_tokens": 51009,
     "optimized_tokens": 175,
-    "saved_tokens": 48329,
-    "reduction_pct": 99.6,
-    "usd_saved": 0.145,
+    "saved_tokens": 50834,
+    "reduction_pct": 99.7,
+    "usd_saved": 0.1525,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "hub_files_listed": true,
      "compact_bound": true
     },
     "hub_files": [
      "src/flask/cli.py",
-     "src/flask/__init__.py",
      "src/flask/helpers.py",
      "src/flask/app.py",
-     "src/flask/sansio/app.py"
+     "src/flask/sansio/app.py",
+     "src/flask/testing.py"
     ]
    },
    "raw_search": {
@@ -143,7 +143,7 @@
     "reduction_pct": 93.4,
     "usd_saved": 0.0223,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "matches_exist": true,
      "paths_preserved": true
@@ -159,11 +159,17 @@
     "reduction_pct": 9.0,
     "usd_saved": 0.0007,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "changed_files_preserved": true
     },
-    "changed_bytes": 8381
+    "changed_bytes": 264345,
+    "commits_window": 10,
+    "commits_measured": 10,
+    "commits_skipped_lock_only": 0,
+    "window_total_baseline_tokens": 115924,
+    "window_total_optimized_tokens": 13985,
+    "window_total_reduction_pct": 87.9
    },
    "write_egress": {
     "status": "ok",
@@ -173,7 +179,7 @@
     "reduction_pct": 99.6,
     "usd_saved": 0.165,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "inserted_line_present": true,
      "original_signature_in_target": true
@@ -183,34 +189,34 @@
    },
    "api_surface": {
     "status": "ok",
-    "baseline_tokens": 48504,
+    "baseline_tokens": 51009,
     "optimized_tokens": 12932,
-    "saved_tokens": 35572,
-    "reduction_pct": 73.3,
-    "usd_saved": 0.1067,
+    "saved_tokens": 38077,
+    "reduction_pct": 74.6,
+    "usd_saved": 0.1142,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "hub_files_listed": true,
      "smaller_than_crawl": true
     },
     "hub_files": [
      "src/flask/cli.py",
-     "src/flask/__init__.py",
      "src/flask/helpers.py",
      "src/flask/app.py",
-     "src/flask/sansio/app.py"
+     "src/flask/sansio/app.py",
+     "src/flask/testing.py"
     ]
    },
    "kv_cache": {
     "status": "ok",
-    "baseline_tokens": 460790,
-    "optimized_tokens": 114480,
-    "saved_tokens": 346310,
-    "reduction_pct": 75.2,
-    "kv_cache_hit_rate_pct": 83.5,
+    "baseline_tokens": 520666,
+    "optimized_tokens": 120727,
+    "saved_tokens": 399939,
+    "reduction_pct": 76.8,
+    "kv_cache_hit_rate_pct": 85.3,
     "prefix_stability_pct": 100.0,
-    "usd_saved": 1.0389,
+    "usd_saved": 1.1998,
     "gates": {
      "prefix_stability_ge_95": true,
      "input_reduction_positive": true
@@ -226,7 +232,7 @@
     "reduction_pct": 46.4,
     "usd_saved": 0.0002,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "deny_decision": true,
      "no_secret_leak": true
@@ -243,7 +249,7 @@
     "reduction_pct": 99.4,
     "usd_saved": 0.3967,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "capped_output": true,
      "junk_file_named": true
@@ -259,7 +265,7 @@
     "reduction_pct": 81.5,
     "usd_saved": 0.0461,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "treesitter_active": true,
      "valid_syntax": true,
@@ -278,7 +284,7 @@
     "reduction_pct": 99.3,
     "usd_saved": 0.0227,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "hash_anchor_generated": true,
      "lossless_roundtrip_verified": true,
@@ -296,7 +302,7 @@
     "reduction_pct": 75.2,
     "usd_saved": 0.0101,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "ghost_tokens_detected": true,
      "post_fix_no_ghosts": true,
@@ -323,7 +329,7 @@
     "reduction_pct": 80.6,
     "usd_saved": 0.0235,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "symbol_present": true,
      "valid_python": true,
@@ -333,23 +339,23 @@
    },
    "test_output": {
     "status": "ok",
-    "baseline_tokens": 43159,
-    "optimized_tokens": 42755,
-    "saved_tokens": 404,
+    "baseline_tokens": 43162,
+    "optimized_tokens": 42757,
+    "saved_tokens": 405,
     "reduction_pct": 0.9,
     "usd_saved": 0.0012,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "failing_test_name_present": true,
      "error_type_present": true,
      "first_traceback_frame_present": true
     },
+    "exit_code": 1,
     "pytest_targets": [
      "tests/test_bench_injected.py",
      "tests/"
-    ],
-    "exit_code": 1
+    ]
    },
    "multiturn": {
     "status": "ok",
@@ -359,7 +365,7 @@
     "reduction_pct": 88.7,
     "usd_saved": 0.158,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "all_reads_lossless": true,
      "reads_measured": 3
@@ -396,7 +402,7 @@
     "reduction_pct": 27.1,
     "usd_saved": 0.0001,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "action_extracted": true,
      "target_file_preserved": true,
@@ -413,7 +419,7 @@
     "reduction_pct": 99.6,
     "usd_saved": 0.1202,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "hub_files_listed": true,
      "compact_bound": true
@@ -434,7 +440,7 @@
     "reduction_pct": 16.7,
     "usd_saved": 0.0004,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "matches_exist": true,
      "paths_preserved": true
@@ -444,17 +450,23 @@
    },
    "git_diff": {
     "status": "ok",
-    "baseline_tokens": 1295,
-    "optimized_tokens": 1295,
-    "saved_tokens": 0,
-    "reduction_pct": 0.0,
+    "baseline_tokens": 150,
+    "optimized_tokens": 149,
+    "saved_tokens": 1,
+    "reduction_pct": 0.7,
     "usd_saved": 0.0,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "changed_files_preserved": true
     },
-    "changed_bytes": 3233
+    "changed_bytes": 11562,
+    "commits_window": 10,
+    "commits_measured": 9,
+    "commits_skipped_lock_only": 1,
+    "window_total_baseline_tokens": 4578,
+    "window_total_optimized_tokens": 4525,
+    "window_total_reduction_pct": 1.2
    },
    "write_egress": {
     "status": "ok",
@@ -464,7 +476,7 @@
     "reduction_pct": 99.6,
     "usd_saved": 0.1457,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "inserted_line_present": true,
      "original_signature_in_target": true
@@ -480,7 +492,7 @@
     "reduction_pct": 77.1,
     "usd_saved": 0.0931,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "hub_files_listed": true,
      "smaller_than_crawl": true
@@ -517,7 +529,7 @@
     "reduction_pct": 45.1,
     "usd_saved": 0.0002,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "deny_decision": true,
      "no_secret_leak": true
@@ -538,7 +550,7 @@
     "reduction_pct": 80.6,
     "usd_saved": 0.0235,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "treesitter_active": true,
      "valid_syntax": true,
@@ -557,7 +569,7 @@
     "reduction_pct": 99.3,
     "usd_saved": 0.0227,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "hash_anchor_generated": true,
      "lossless_roundtrip_verified": true,
@@ -575,7 +587,7 @@
     "reduction_pct": 75.2,
     "usd_saved": 0.0101,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "ghost_tokens_detected": true,
      "post_fix_no_ghosts": true,
@@ -602,7 +614,7 @@
     "reduction_pct": 46.8,
     "usd_saved": 0.1113,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "symbol_present": true,
      "valid_python": true,
@@ -611,26 +623,24 @@
     }
    },
    "test_output": {
-    "status": "gate_failed",
-    "baseline_tokens": 751,
-    "optimized_tokens": 750,
-    "saved_tokens": 1,
-    "reduction_pct": 0.1,
-    "usd_saved": 0.0,
+    "status": "ok",
+    "baseline_tokens": 27639,
+    "optimized_tokens": 25088,
+    "saved_tokens": 2551,
+    "reduction_pct": 9.2,
+    "usd_saved": 0.0077,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
-     "failing_test_name_present": false,
-     "error_type_present": false,
-     "first_traceback_frame_present": false
+     "failing_test_name_present": true,
+     "error_type_present": true,
+     "first_traceback_frame_present": true
     },
-    "fail_reason": "gate rejection: failing_test_name_present, error_type_present, first_traceback_frame_present (pytest exit=3 — suite could not be collected/run cleanly; see excerpt)",
+    "exit_code": 1,
     "pytest_targets": [
      "tests/test_bench_injected.py",
      "tests/"
-    ],
-    "exit_code": 3,
-    "output_excerpt": "INTERNALERROR> Traceback (most recent call last):\nINTERNALERROR>   File \"/Users/olegsavelev/.tokensafe/data/bench/.venv-fastapi/lib/python3.13/site-packages/_pytest/main.py\", line 329, in wrap_session\nINTERNALERROR>     config._do_configure()\nINTERNALERROR>     ~~~~~~~~~~~~~~~~~~~~^^\nINTERNALERROR>   File \"/Users/olegsavelev/.tokensafe/data/bench/.venv-fastapi/lib/python3.13/site-packages/_pytest/"
+    ]
    },
    "multiturn": {
     "status": "ok",
@@ -640,7 +650,7 @@
     "reduction_pct": 73.4,
     "usd_saved": 0.3488,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "all_reads_lossless": true,
      "reads_measured": 1
@@ -669,7 +679,7 @@
       "reduction_pct": 54.9,
       "usd_saved": 0.0147,
       "usd_model": "saved_tokens_x_input_rate_upper_bound",
-      "price_snapshot": "2026-11-16",
+      "price_snapshot": "2026-12-18",
       "gates": {
        "symbol_present": true,
        "valid_python": true,
@@ -688,7 +698,7 @@
     "reduction_pct": 26.0,
     "usd_saved": 0.0001,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "action_extracted": true,
      "target_file_preserved": true,
@@ -705,7 +715,7 @@
     "reduction_pct": 99.9,
     "usd_saved": 0.4166,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "hub_files_listed": true,
      "compact_bound": true
@@ -726,7 +736,7 @@
     "reduction_pct": 47.8,
     "usd_saved": 0.0017,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "matches_exist": true,
      "paths_preserved": true
@@ -736,17 +746,23 @@
    },
    "git_diff": {
     "status": "ok",
-    "baseline_tokens": 216,
-    "optimized_tokens": 216,
-    "saved_tokens": 0,
-    "reduction_pct": 0.0,
-    "usd_saved": 0.0,
+    "baseline_tokens": 294,
+    "optimized_tokens": 267,
+    "saved_tokens": 27,
+    "reduction_pct": 9.2,
+    "usd_saved": 0.0001,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "changed_files_preserved": true
     },
-    "changed_bytes": 568
+    "changed_bytes": 14214,
+    "commits_window": 10,
+    "commits_measured": 10,
+    "commits_skipped_lock_only": 0,
+    "window_total_baseline_tokens": 4499,
+    "window_total_optimized_tokens": 4230,
+    "window_total_reduction_pct": 6.0
    },
    "write_egress": {
     "status": "ok",
@@ -756,7 +772,7 @@
     "reduction_pct": 97.8,
     "usd_saved": 0.0331,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "inserted_line_present": true,
      "original_signature_in_target": true
@@ -772,7 +788,7 @@
     "reduction_pct": 84.6,
     "usd_saved": 0.353,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "hub_files_listed": true,
      "smaller_than_crawl": true
@@ -809,7 +825,7 @@
     "reduction_pct": 46.4,
     "usd_saved": 0.0002,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "deny_decision": true,
      "no_secret_leak": true
@@ -826,7 +842,7 @@
     "reduction_pct": 99.8,
     "usd_saved": 1.1254,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "capped_output": true,
      "junk_file_named": true
@@ -842,7 +858,7 @@
     "reduction_pct": 46.8,
     "usd_saved": 0.1113,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "treesitter_active": true,
      "valid_syntax": true,
@@ -861,7 +877,7 @@
     "reduction_pct": 99.3,
     "usd_saved": 0.0227,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "hash_anchor_generated": true,
      "lossless_roundtrip_verified": true,
@@ -879,7 +895,7 @@
     "reduction_pct": 75.2,
     "usd_saved": 0.0101,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "ghost_tokens_detected": true,
      "post_fix_no_ghosts": true,
@@ -893,7 +909,7 @@
     "fixture": "AGENTS.md / CLAUDE.md / .cursorrules / GEMINI.md",
     "note": "consolidates duplicate multi-IDE rules (.cursorrules, CLAUDE.md, GEMINI.md) into AGENTS.md pointer stubs and strips dead comment blocks"
    },
-   "status": "partial"
+   "status": "ok"
   },
   {
    "key": "rich",
@@ -906,7 +922,7 @@
     "reduction_pct": 73.1,
     "usd_saved": 0.0629,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "symbol_present": true,
      "valid_python": true,
@@ -922,17 +938,17 @@
     "reduction_pct": 48.4,
     "usd_saved": 0.0011,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "failing_test_name_present": true,
      "error_type_present": true,
      "first_traceback_frame_present": true
     },
+    "exit_code": 1,
     "pytest_targets": [
      "tests/test_bench_injected.py",
      "tests/"
-    ],
-    "exit_code": 1
+    ]
    },
    "multiturn": {
     "status": "ok",
@@ -942,7 +958,7 @@
     "reduction_pct": 85.5,
     "usd_saved": 0.2053,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "all_reads_lossless": true,
      "reads_measured": 2
@@ -972,7 +988,7 @@
       "reduction_pct": 66.0,
       "usd_saved": 0.0063,
       "usd_model": "saved_tokens_x_input_rate_upper_bound",
-      "price_snapshot": "2026-11-16",
+      "price_snapshot": "2026-12-18",
       "gates": {
        "symbol_present": true,
        "valid_python": true,
@@ -991,7 +1007,7 @@
     "reduction_pct": 27.9,
     "usd_saved": 0.0001,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "action_extracted": true,
      "target_file_preserved": true,
@@ -1008,7 +1024,7 @@
     "reduction_pct": 99.8,
     "usd_saved": 0.228,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "hub_files_listed": true,
      "compact_bound": true
@@ -1029,7 +1045,7 @@
     "reduction_pct": 86.3,
     "usd_saved": 0.0095,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "matches_exist": true,
      "paths_preserved": true
@@ -1039,17 +1055,23 @@
    },
    "git_diff": {
     "status": "ok",
-    "baseline_tokens": 384,
-    "optimized_tokens": 383,
-    "saved_tokens": 1,
-    "reduction_pct": 0.3,
+    "baseline_tokens": 290,
+    "optimized_tokens": 281,
+    "saved_tokens": 9,
+    "reduction_pct": 3.1,
     "usd_saved": 0.0,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "changed_files_preserved": true
     },
-    "changed_bytes": 1476
+    "changed_bytes": 1146464,
+    "commits_window": 10,
+    "commits_measured": 9,
+    "commits_skipped_lock_only": 1,
+    "window_total_baseline_tokens": 461571,
+    "window_total_optimized_tokens": 280651,
+    "window_total_reduction_pct": 39.2
    },
    "write_egress": {
     "status": "ok",
@@ -1059,7 +1081,7 @@
     "reduction_pct": 99.7,
     "usd_saved": 0.2115,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "inserted_line_present": true,
      "original_signature_in_target": true
@@ -1075,7 +1097,7 @@
     "reduction_pct": 72.1,
     "usd_saved": 0.1648,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "hub_files_listed": true,
      "smaller_than_crawl": true
@@ -1112,7 +1134,7 @@
     "reduction_pct": 46.4,
     "usd_saved": 0.0002,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "deny_decision": true,
      "no_secret_leak": true
@@ -1129,7 +1151,7 @@
     "reduction_pct": 97.9,
     "usd_saved": 0.3767,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "capped_output": true,
      "junk_file_named": true
@@ -1145,7 +1167,7 @@
     "reduction_pct": 73.1,
     "usd_saved": 0.0629,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "treesitter_active": true,
      "valid_syntax": true,
@@ -1164,7 +1186,7 @@
     "reduction_pct": 99.3,
     "usd_saved": 0.0227,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "hash_anchor_generated": true,
      "lossless_roundtrip_verified": true,
@@ -1182,7 +1204,7 @@
     "reduction_pct": 75.2,
     "usd_saved": 0.0101,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "ghost_tokens_detected": true,
      "post_fix_no_ghosts": true,
@@ -1209,7 +1231,7 @@
     "reduction_pct": 76.6,
     "usd_saved": 0.0067,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "symbol_present": true,
      "valid_python": true,
@@ -1219,23 +1241,23 @@
    },
    "test_output": {
     "status": "ok",
-    "baseline_tokens": 20398,
-    "optimized_tokens": 20143,
-    "saved_tokens": 255,
-    "reduction_pct": 1.3,
+    "baseline_tokens": 20371,
+    "optimized_tokens": 20117,
+    "saved_tokens": 254,
+    "reduction_pct": 1.2,
     "usd_saved": 0.0008,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "failing_test_name_present": true,
      "error_type_present": true,
      "first_traceback_frame_present": true
     },
+    "exit_code": 1,
     "pytest_targets": [
      "tests/test_bench_injected.py",
      "tests/"
-    ],
-    "exit_code": 1
+    ]
    },
    "multiturn": {
     "status": "ok",
@@ -1245,7 +1267,7 @@
     "reduction_pct": 88.3,
     "usd_saved": 0.0155,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "all_reads_lossless": true,
      "reads_measured": 1
@@ -1280,7 +1302,7 @@
     "reduction_pct": 27.9,
     "usd_saved": 0.0001,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "action_extracted": true,
      "target_file_preserved": true,
@@ -1297,7 +1319,7 @@
     "reduction_pct": 99.1,
     "usd_saved": 0.0518,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "hub_files_listed": true,
      "compact_bound": true
@@ -1318,7 +1340,7 @@
     "reduction_pct": 95.2,
     "usd_saved": 0.0273,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "matches_exist": true,
      "paths_preserved": true
@@ -1328,17 +1350,23 @@
    },
    "git_diff": {
     "status": "ok",
-    "baseline_tokens": 131,
-    "optimized_tokens": 131,
-    "saved_tokens": 0,
-    "reduction_pct": 0.0,
+    "baseline_tokens": 912,
+    "optimized_tokens": 899,
+    "saved_tokens": 13,
+    "reduction_pct": 1.4,
     "usd_saved": 0.0,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "changed_files_preserved": true
     },
-    "changed_bytes": 380
+    "changed_bytes": 13414,
+    "commits_window": 10,
+    "commits_measured": 10,
+    "commits_skipped_lock_only": 0,
+    "window_total_baseline_tokens": 4579,
+    "window_total_optimized_tokens": 4374,
+    "window_total_reduction_pct": 4.5
    },
    "write_egress": {
     "status": "ok",
@@ -1348,7 +1376,7 @@
     "reduction_pct": 98.3,
     "usd_saved": 0.0424,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "inserted_line_present": true,
      "original_signature_in_target": true
@@ -1364,7 +1392,7 @@
     "reduction_pct": 0.0,
     "usd_saved": 0.0,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "hub_files_listed": true,
      "smaller_than_crawl": false
@@ -1402,7 +1430,7 @@
     "reduction_pct": 46.4,
     "usd_saved": 0.0002,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "deny_decision": true,
      "no_secret_leak": true
@@ -1423,7 +1451,7 @@
     "reduction_pct": 76.6,
     "usd_saved": 0.0067,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "treesitter_active": true,
      "valid_syntax": true,
@@ -1442,7 +1470,7 @@
     "reduction_pct": 99.3,
     "usd_saved": 0.0227,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "hash_anchor_generated": true,
      "lossless_roundtrip_verified": true,
@@ -1460,7 +1488,7 @@
     "reduction_pct": 75.2,
     "usd_saved": 0.0101,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "ghost_tokens_detected": true,
      "post_fix_no_ghosts": true,
@@ -1487,15 +1515,31 @@
     "reduction_pct": 41.1,
     "usd_saved": 0.132,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "symbol_present": true
     },
     "reads": 3
    },
    "test_output": {
-    "status": "skipped",
-    "reason": "language test runner not configured for this repo (bench v4)"
+    "status": "ok",
+    "baseline_tokens": 11796,
+    "optimized_tokens": 11794,
+    "saved_tokens": 2,
+    "reduction_pct": 0.0,
+    "usd_saved": 0.0,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-18",
+    "gates": {
+     "failing_test_name_present": true,
+     "error_type_present": true,
+     "first_traceback_frame_present": true
+    },
+    "exit_code": 1,
+    "vitest_targets": [
+     "packages/zod/src/v4/classic/tests/bench-injected.test.ts",
+     "packages/zod/src/v4/classic/tests"
+    ]
    },
    "multiturn": {
     "status": "ok",
@@ -1505,7 +1549,7 @@
     "reduction_pct": 71.7,
     "usd_saved": 0.7305,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "all_reads_lossless": true,
      "reads_measured": 6
@@ -1563,7 +1607,7 @@
     "reduction_pct": 24.1,
     "usd_saved": 0.0001,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "action_extracted": true,
      "target_file_preserved": true,
@@ -1580,7 +1624,7 @@
     "reduction_pct": 99.9,
     "usd_saved": 0.4911,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "hub_files_listed": true,
      "compact_bound": true
@@ -1601,7 +1645,7 @@
     "reduction_pct": 99.6,
     "usd_saved": 0.511,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "matches_exist": true,
      "paths_preserved": true
@@ -1611,17 +1655,23 @@
    },
    "git_diff": {
     "status": "ok",
-    "baseline_tokens": 372,
-    "optimized_tokens": 372,
-    "saved_tokens": 0,
-    "reduction_pct": 0.0,
-    "usd_saved": 0.0,
+    "baseline_tokens": 3220,
+    "optimized_tokens": 3164,
+    "saved_tokens": 56,
+    "reduction_pct": 1.7,
+    "usd_saved": 0.0002,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "changed_files_preserved": true
     },
-    "changed_bytes": 1343
+    "changed_bytes": 154972,
+    "commits_window": 10,
+    "commits_measured": 10,
+    "commits_skipped_lock_only": 0,
+    "window_total_baseline_tokens": 49579,
+    "window_total_optimized_tokens": 48294,
+    "window_total_reduction_pct": 2.6
    },
    "write_egress": {
     "status": "ok",
@@ -1631,7 +1681,7 @@
     "reduction_pct": 99.6,
     "usd_saved": 0.2338,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "inserted_line_present": true,
      "original_signature_in_target": true
@@ -1647,7 +1697,7 @@
     "reduction_pct": 87.4,
     "usd_saved": 0.4298,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "hub_files_listed": true,
      "smaller_than_crawl": true
@@ -1684,7 +1734,7 @@
     "reduction_pct": 46.4,
     "usd_saved": 0.0002,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "deny_decision": true,
      "no_secret_leak": true
@@ -1701,7 +1751,7 @@
     "reduction_pct": 99.4,
     "usd_saved": 0.5945,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "capped_output": true,
      "junk_file_named": true
@@ -1717,7 +1767,7 @@
     "reduction_pct": 45.9,
     "usd_saved": 0.0215,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "treesitter_active": true,
      "valid_syntax": true,
@@ -1736,7 +1786,7 @@
     "reduction_pct": 99.3,
     "usd_saved": 0.0227,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "hash_anchor_generated": true,
      "lossless_roundtrip_verified": true,
@@ -1754,7 +1804,7 @@
     "reduction_pct": 75.2,
     "usd_saved": 0.0101,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "ghost_tokens_detected": true,
      "post_fix_no_ghosts": true,
@@ -1768,7 +1818,7 @@
     "fixture": "AGENTS.md / CLAUDE.md / .cursorrules / GEMINI.md",
     "note": "consolidates duplicate multi-IDE rules (.cursorrules, CLAUDE.md, GEMINI.md) into AGENTS.md pointer stubs and strips dead comment blocks"
    },
-   "status": "partial"
+   "status": "ok"
   },
   {
    "key": "lodash",
@@ -1781,7 +1831,7 @@
     "reduction_pct": 99.8,
     "usd_saved": 1.545,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "symbol_present": true
     },
@@ -1799,7 +1849,7 @@
     "reduction_pct": 99.9,
     "usd_saved": 4.9163,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "all_reads_lossless": true,
      "reads_measured": 6
@@ -1857,7 +1907,7 @@
     "reduction_pct": 27.9,
     "usd_saved": 0.0001,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "action_extracted": true,
      "target_file_preserved": true,
@@ -1874,7 +1924,7 @@
     "reduction_pct": 100.0,
     "usd_saved": 1.6149,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "hub_files_listed": true,
      "compact_bound": true
@@ -1895,7 +1945,7 @@
     "reduction_pct": 99.7,
     "usd_saved": 0.5799,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "matches_exist": true,
      "paths_preserved": true
@@ -1905,17 +1955,23 @@
    },
    "git_diff": {
     "status": "ok",
-    "baseline_tokens": 3428,
-    "optimized_tokens": 3428,
-    "saved_tokens": 0,
-    "reduction_pct": 0.0,
+    "baseline_tokens": 302,
+    "optimized_tokens": 299,
+    "saved_tokens": 3,
+    "reduction_pct": 1.0,
     "usd_saved": 0.0,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "changed_files_preserved": true
     },
-    "changed_bytes": 8905
+    "changed_bytes": 19942,
+    "commits_window": 10,
+    "commits_measured": 10,
+    "commits_skipped_lock_only": 0,
+    "window_total_baseline_tokens": 7518,
+    "window_total_optimized_tokens": 7425,
+    "window_total_reduction_pct": 1.2
    },
    "write_egress": {
     "status": "ok",
@@ -1925,7 +1981,7 @@
     "reduction_pct": 99.8,
     "usd_saved": 0.3286,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "inserted_line_present": true,
      "original_signature_in_target": true
@@ -1941,7 +1997,7 @@
     "reduction_pct": 96.6,
     "usd_saved": 1.5613,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "hub_files_listed": true,
      "smaller_than_crawl": true
@@ -1978,7 +2034,7 @@
     "reduction_pct": 46.4,
     "usd_saved": 0.0002,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "deny_decision": true,
      "no_secret_leak": true
@@ -1995,7 +2051,7 @@
     "reduction_pct": 98.0,
     "usd_saved": 0.2572,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "capped_output": true,
      "junk_file_named": true
@@ -2011,7 +2067,7 @@
     "reduction_pct": 99.9,
     "usd_saved": 0.5188,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "treesitter_active": true,
      "valid_syntax": true,
@@ -2030,7 +2086,7 @@
     "reduction_pct": 99.3,
     "usd_saved": 0.0227,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "hash_anchor_generated": true,
      "lossless_roundtrip_verified": true,
@@ -2048,7 +2104,7 @@
     "reduction_pct": 75.2,
     "usd_saved": 0.0101,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "ghost_tokens_detected": true,
      "post_fix_no_ghosts": true,
@@ -2074,8 +2130,24 @@
     "reason": "no skeleton produced — target symbol is >=70% of the file (product refusal threshold) or file unparseable"
    },
    "test_output": {
-    "status": "skipped",
-    "reason": "language test runner not configured for this repo (bench v4)"
+    "status": "ok",
+    "baseline_tokens": 190,
+    "optimized_tokens": 189,
+    "saved_tokens": 1,
+    "reduction_pct": 0.5,
+    "usd_saved": 0.0,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-18",
+    "gates": {
+     "failing_test_name_present": true,
+     "error_type_present": true,
+     "first_traceback_frame_present": true
+    },
+    "exit_code": 1,
+    "go_targets": [
+     "-count=1",
+     "./..."
+    ]
    },
    "multiturn": {
     "status": "skipped",
@@ -2089,7 +2161,7 @@
     "reduction_pct": 27.5,
     "usd_saved": 0.0001,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "action_extracted": true,
      "target_file_preserved": true,
@@ -2106,7 +2178,7 @@
     "reduction_pct": 95.7,
     "usd_saved": 0.0112,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "hub_files_listed": true,
      "compact_bound": true
@@ -2127,7 +2199,7 @@
     "reduction_pct": 97.3,
     "usd_saved": 0.0425,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "matches_exist": true,
      "paths_preserved": true
@@ -2137,17 +2209,23 @@
    },
    "git_diff": {
     "status": "ok",
-    "baseline_tokens": 111,
-    "optimized_tokens": 111,
-    "saved_tokens": 0,
-    "reduction_pct": 0.0,
-    "usd_saved": 0.0,
+    "baseline_tokens": 65298,
+    "optimized_tokens": 63623,
+    "saved_tokens": 1675,
+    "reduction_pct": 2.6,
+    "usd_saved": 0.005,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "changed_files_preserved": true
     },
-    "changed_bytes": 309
+    "changed_bytes": 198695,
+    "commits_window": 10,
+    "commits_measured": 10,
+    "commits_skipped_lock_only": 0,
+    "window_total_baseline_tokens": 72326,
+    "window_total_optimized_tokens": 67973,
+    "window_total_reduction_pct": 6.0
    },
    "write_egress": {
     "status": "ok",
@@ -2157,7 +2235,7 @@
     "reduction_pct": 97.9,
     "usd_saved": 0.023,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "inserted_line_present": true,
      "original_signature_in_target": true
@@ -2168,12 +2246,12 @@
    "api_surface": {
     "status": "gate_failed",
     "baseline_tokens": 3902,
-    "optimized_tokens": 20485,
+    "optimized_tokens": 20301,
     "saved_tokens": 0,
     "reduction_pct": 0.0,
     "usd_saved": 0.0,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "hub_files_listed": true,
      "smaller_than_crawl": false
@@ -2211,7 +2289,7 @@
     "reduction_pct": 46.4,
     "usd_saved": 0.0002,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "deny_decision": true,
      "no_secret_leak": true
@@ -2236,7 +2314,7 @@
     "reduction_pct": 99.3,
     "usd_saved": 0.0227,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "hash_anchor_generated": true,
      "lossless_roundtrip_verified": true,
@@ -2254,7 +2332,7 @@
     "reduction_pct": 75.2,
     "usd_saved": 0.0101,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "ghost_tokens_detected": true,
      "post_fix_no_ghosts": true,
@@ -2281,7 +2359,7 @@
     "reduction_pct": 48.3,
     "usd_saved": 0.1318,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "symbol_present": true
     },
@@ -2299,7 +2377,7 @@
     "reduction_pct": 73.2,
     "usd_saved": 0.4612,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "all_reads_lossless": true,
      "reads_measured": 4
@@ -2355,7 +2433,7 @@
     "reduction_pct": 26.7,
     "usd_saved": 0.0001,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "action_extracted": true,
      "target_file_preserved": true,
@@ -2372,7 +2450,7 @@
     "reduction_pct": 99.9,
     "usd_saved": 0.4037,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "hub_files_listed": true,
      "compact_bound": true
@@ -2391,17 +2469,23 @@
    },
    "git_diff": {
     "status": "ok",
-    "baseline_tokens": 1416,
-    "optimized_tokens": 1264,
-    "saved_tokens": 152,
-    "reduction_pct": 10.7,
-    "usd_saved": 0.0005,
+    "baseline_tokens": 1017,
+    "optimized_tokens": 911,
+    "saved_tokens": 106,
+    "reduction_pct": 10.4,
+    "usd_saved": 0.0003,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "changed_files_preserved": true
     },
-    "changed_bytes": 3786
+    "changed_bytes": 45786,
+    "commits_window": 10,
+    "commits_measured": 10,
+    "commits_skipped_lock_only": 0,
+    "window_total_baseline_tokens": 16583,
+    "window_total_optimized_tokens": 15642,
+    "window_total_reduction_pct": 5.7
    },
    "write_egress": {
     "status": "ok",
@@ -2411,7 +2495,7 @@
     "reduction_pct": 99.5,
     "usd_saved": 0.2534,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "inserted_line_present": true,
      "original_signature_in_target": true
@@ -2427,7 +2511,7 @@
     "reduction_pct": 83.6,
     "usd_saved": 0.3382,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "hub_files_listed": true,
      "smaller_than_crawl": true
@@ -2464,7 +2548,7 @@
     "reduction_pct": 46.4,
     "usd_saved": 0.0002,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "deny_decision": true,
      "no_secret_leak": true
@@ -2485,7 +2569,7 @@
     "reduction_pct": 31.3,
     "usd_saved": 0.0314,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "treesitter_active": true,
      "valid_syntax": true,
@@ -2504,7 +2588,7 @@
     "reduction_pct": 99.3,
     "usd_saved": 0.0227,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "hash_anchor_generated": true,
      "lossless_roundtrip_verified": true,
@@ -2522,7 +2606,7 @@
     "reduction_pct": 75.2,
     "usd_saved": 0.0101,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "ghost_tokens_detected": true,
      "post_fix_no_ghosts": true,
@@ -2549,7 +2633,7 @@
     "reduction_pct": 48.2,
     "usd_saved": 0.0181,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "symbol_present": true
     },
@@ -2567,7 +2651,7 @@
     "reduction_pct": 74.1,
     "usd_saved": 0.0555,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "all_reads_lossless": true,
      "reads_measured": 2
@@ -2621,7 +2705,7 @@
     "reduction_pct": 25.4,
     "usd_saved": 0.0001,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "action_extracted": true,
      "target_file_preserved": true,
@@ -2638,7 +2722,7 @@
     "reduction_pct": 99.9,
     "usd_saved": 1.0403,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "hub_files_listed": true,
      "compact_bound": true
@@ -2659,7 +2743,7 @@
     "reduction_pct": 85.2,
     "usd_saved": 0.0153,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "matches_exist": true,
      "paths_preserved": true
@@ -2675,11 +2759,17 @@
     "reduction_pct": 1.8,
     "usd_saved": 0.0002,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "changed_files_preserved": true
     },
-    "changed_bytes": 14376
+    "changed_bytes": 76249,
+    "commits_window": 10,
+    "commits_measured": 10,
+    "commits_skipped_lock_only": 0,
+    "window_total_baseline_tokens": 23785,
+    "window_total_optimized_tokens": 23457,
+    "window_total_reduction_pct": 1.4
    },
    "write_egress": {
     "status": "ok",
@@ -2689,7 +2779,7 @@
     "reduction_pct": 99.4,
     "usd_saved": 0.1222,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "inserted_line_present": true,
      "original_signature_in_target": true
@@ -2705,7 +2795,7 @@
     "reduction_pct": 94.1,
     "usd_saved": 0.9798,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "hub_files_listed": true,
      "smaller_than_crawl": true
@@ -2742,7 +2832,7 @@
     "reduction_pct": 45.1,
     "usd_saved": 0.0002,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "deny_decision": true,
      "no_secret_leak": true
@@ -2763,7 +2853,7 @@
     "reduction_pct": 44.9,
     "usd_saved": 0.011,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "treesitter_active": true,
      "valid_syntax": true,
@@ -2782,7 +2872,7 @@
     "reduction_pct": 99.3,
     "usd_saved": 0.0227,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "hash_anchor_generated": true,
      "lossless_roundtrip_verified": true,
@@ -2800,7 +2890,7 @@
     "reduction_pct": 75.2,
     "usd_saved": 0.0101,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "ghost_tokens_detected": true,
      "post_fix_no_ghosts": true,
@@ -2841,7 +2931,7 @@
     "reduction_pct": 27.5,
     "usd_saved": 0.0001,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "action_extracted": true,
      "target_file_preserved": true,
@@ -2858,7 +2948,7 @@
     "reduction_pct": 99.3,
     "usd_saved": 0.0837,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "hub_files_listed": true,
      "compact_bound": true
@@ -2879,7 +2969,7 @@
     "reduction_pct": 91.8,
     "usd_saved": 0.0139,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "matches_exist": true,
      "paths_preserved": true
@@ -2889,17 +2979,23 @@
    },
    "git_diff": {
     "status": "ok",
-    "baseline_tokens": 499,
-    "optimized_tokens": 499,
-    "saved_tokens": 0,
-    "reduction_pct": 0.0,
-    "usd_saved": 0.0,
+    "baseline_tokens": 1236,
+    "optimized_tokens": 1216,
+    "saved_tokens": 20,
+    "reduction_pct": 1.6,
+    "usd_saved": 0.0001,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "changed_files_preserved": true
     },
-    "changed_bytes": 1493
+    "changed_bytes": 52447,
+    "commits_window": 10,
+    "commits_measured": 10,
+    "commits_skipped_lock_only": 0,
+    "window_total_baseline_tokens": 16480,
+    "window_total_optimized_tokens": 16080,
+    "window_total_reduction_pct": 2.4
    },
    "write_egress": {
     "status": "ok",
@@ -2909,7 +3005,7 @@
     "reduction_pct": 97.9,
     "usd_saved": 0.0322,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "inserted_line_present": true,
      "original_signature_in_target": true
@@ -2925,7 +3021,7 @@
     "reduction_pct": 35.1,
     "usd_saved": 0.0296,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "hub_files_listed": true,
      "smaller_than_crawl": true
@@ -2962,7 +3058,7 @@
     "reduction_pct": 46.4,
     "usd_saved": 0.0002,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "deny_decision": true,
      "no_secret_leak": true
@@ -2987,7 +3083,7 @@
     "reduction_pct": 99.3,
     "usd_saved": 0.0227,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "hash_anchor_generated": true,
      "lossless_roundtrip_verified": true,
@@ -3005,7 +3101,7 @@
     "reduction_pct": 75.2,
     "usd_saved": 0.0101,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "ghost_tokens_detected": true,
      "post_fix_no_ghosts": true,
@@ -3032,7 +3128,7 @@
     "reduction_pct": 45.5,
     "usd_saved": 0.0209,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "symbol_present": true
     },
@@ -3050,7 +3146,7 @@
     "reduction_pct": 80.0,
     "usd_saved": 0.1803,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "all_reads_lossless": true,
      "reads_measured": 5
@@ -3107,7 +3203,7 @@
     "reduction_pct": 24.6,
     "usd_saved": 0.0001,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "action_extracted": true,
      "target_file_preserved": true,
@@ -3124,7 +3220,7 @@
     "reduction_pct": 99.1,
     "usd_saved": 0.0655,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "hub_files_listed": true,
      "compact_bound": true
@@ -3139,33 +3235,39 @@
    },
    "raw_search": {
     "status": "ok",
-    "baseline_tokens": 111547,
+    "baseline_tokens": 111663,
     "optimized_tokens": 862,
-    "saved_tokens": 110685,
+    "saved_tokens": 110801,
     "reduction_pct": 99.2,
-    "usd_saved": 0.3321,
+    "usd_saved": 0.3324,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "matches_exist": true,
      "paths_preserved": true
     },
-    "matches": 3202,
+    "matches": 3204,
     "pattern": "function "
    },
    "git_diff": {
     "status": "ok",
-    "baseline_tokens": 1907,
-    "optimized_tokens": 1694,
-    "saved_tokens": 213,
-    "reduction_pct": 11.2,
-    "usd_saved": 0.0006,
+    "baseline_tokens": 243,
+    "optimized_tokens": 231,
+    "saved_tokens": 12,
+    "reduction_pct": 4.9,
+    "usd_saved": 0.0,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "changed_files_preserved": true
     },
-    "changed_bytes": 5796
+    "changed_bytes": 29243,
+    "commits_window": 10,
+    "commits_measured": 10,
+    "commits_skipped_lock_only": 0,
+    "window_total_baseline_tokens": 9345,
+    "window_total_optimized_tokens": 8791,
+    "window_total_reduction_pct": 5.9
    },
    "write_egress": {
     "status": "ok",
@@ -3175,7 +3277,7 @@
     "reduction_pct": 98.5,
     "usd_saved": 0.0521,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "inserted_line_present": true,
      "original_signature_in_target": true
@@ -3191,7 +3293,7 @@
     "reduction_pct": 12.3,
     "usd_saved": 0.0081,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "hub_files_listed": true,
      "smaller_than_crawl": true
@@ -3206,13 +3308,13 @@
    },
    "kv_cache": {
     "status": "ok",
-    "baseline_tokens": 370514,
-    "optimized_tokens": 114389,
-    "saved_tokens": 256125,
-    "reduction_pct": 69.1,
-    "kv_cache_hit_rate_pct": 76.8,
+    "baseline_tokens": 397434,
+    "optimized_tokens": 117449,
+    "saved_tokens": 279985,
+    "reduction_pct": 70.4,
+    "kv_cache_hit_rate_pct": 78.3,
     "prefix_stability_pct": 100.0,
-    "usd_saved": 0.7684,
+    "usd_saved": 0.84,
     "gates": {
      "prefix_stability_ge_95": true,
      "input_reduction_positive": true
@@ -3228,7 +3330,7 @@
     "reduction_pct": 45.1,
     "usd_saved": 0.0002,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "deny_decision": true,
      "no_secret_leak": true
@@ -3245,7 +3347,7 @@
     "reduction_pct": 95.0,
     "usd_saved": 0.0945,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "capped_output": true,
      "junk_file_named": true
@@ -3265,7 +3367,7 @@
     "reduction_pct": 99.3,
     "usd_saved": 0.0227,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "hash_anchor_generated": true,
      "lossless_roundtrip_verified": true,
@@ -3283,7 +3385,7 @@
     "reduction_pct": 75.2,
     "usd_saved": 0.0101,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "ghost_tokens_detected": true,
      "post_fix_no_ghosts": true,
@@ -3310,7 +3412,7 @@
     "reduction_pct": 65.1,
     "usd_saved": 0.0697,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "symbol_present": true
     },
@@ -3328,7 +3430,7 @@
     "reduction_pct": 82.6,
     "usd_saved": 0.1768,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "all_reads_lossless": true,
      "reads_measured": 3
@@ -3383,7 +3485,7 @@
     "reduction_pct": 25.7,
     "usd_saved": 0.0001,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "action_extracted": true,
      "target_file_preserved": true,
@@ -3400,7 +3502,7 @@
     "reduction_pct": 99.8,
     "usd_saved": 0.3337,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "hub_files_listed": true,
      "compact_bound": true
@@ -3421,7 +3523,7 @@
     "reduction_pct": 99.8,
     "usd_saved": 1.0902,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "matches_exist": true,
      "paths_preserved": true
@@ -3431,17 +3533,23 @@
    },
    "git_diff": {
     "status": "ok",
-    "baseline_tokens": 113,
-    "optimized_tokens": 113,
-    "saved_tokens": 0,
-    "reduction_pct": 0.0,
-    "usd_saved": 0.0,
+    "baseline_tokens": 1082,
+    "optimized_tokens": 1057,
+    "saved_tokens": 25,
+    "reduction_pct": 2.3,
+    "usd_saved": 0.0001,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "changed_files_preserved": true
     },
-    "changed_bytes": 288
+    "changed_bytes": 99233,
+    "commits_window": 10,
+    "commits_measured": 9,
+    "commits_skipped_lock_only": 1,
+    "window_total_baseline_tokens": 30122,
+    "window_total_optimized_tokens": 29909,
+    "window_total_reduction_pct": 0.7
    },
    "write_egress": {
     "status": "ok",
@@ -3451,7 +3559,7 @@
     "reduction_pct": 98.3,
     "usd_saved": 0.0608,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "inserted_line_present": true,
      "original_signature_in_target": true
@@ -3467,7 +3575,7 @@
     "reduction_pct": 81.7,
     "usd_saved": 0.2734,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "hub_files_listed": true,
      "smaller_than_crawl": true
@@ -3504,7 +3612,7 @@
     "reduction_pct": 45.1,
     "usd_saved": 0.0002,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "deny_decision": true,
      "no_secret_leak": true
@@ -3525,7 +3633,7 @@
     "reduction_pct": 53.2,
     "usd_saved": 0.0066,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "treesitter_active": true,
      "valid_syntax": true,
@@ -3544,7 +3652,7 @@
     "reduction_pct": 99.3,
     "usd_saved": 0.0227,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "hash_anchor_generated": true,
      "lossless_roundtrip_verified": true,
@@ -3562,7 +3670,7 @@
     "reduction_pct": 75.2,
     "usd_saved": 0.0101,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "ghost_tokens_detected": true,
      "post_fix_no_ghosts": true,
@@ -3589,7 +3697,7 @@
     "reduction_pct": 38.3,
     "usd_saved": 0.0245,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "symbol_present": true
     },
@@ -3607,7 +3715,7 @@
     "reduction_pct": 69.1,
     "usd_saved": 0.0885,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "all_reads_lossless": true,
      "reads_measured": 2
@@ -3661,7 +3769,7 @@
     "reduction_pct": 26.9,
     "usd_saved": 0.0001,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "action_extracted": true,
      "target_file_preserved": true,
@@ -3678,7 +3786,7 @@
     "reduction_pct": 99.7,
     "usd_saved": 0.1638,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "hub_files_listed": true,
      "compact_bound": true
@@ -3699,7 +3807,7 @@
     "reduction_pct": 97.2,
     "usd_saved": 0.0767,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "matches_exist": true,
      "paths_preserved": true
@@ -3715,11 +3823,17 @@
     "reduction_pct": 3.6,
     "usd_saved": 0.0503,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "changed_files_preserved": true
     },
-    "changed_bytes": 1540545
+    "changed_bytes": 2391660,
+    "commits_window": 10,
+    "commits_measured": 7,
+    "commits_skipped_lock_only": 3,
+    "window_total_baseline_tokens": 756919,
+    "window_total_optimized_tokens": 738089,
+    "window_total_reduction_pct": 2.5
    },
    "write_egress": {
     "status": "ok",
@@ -3729,7 +3843,7 @@
     "reduction_pct": 99.4,
     "usd_saved": 0.1572,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "inserted_line_present": true,
      "original_signature_in_target": true
@@ -3745,7 +3859,7 @@
     "reduction_pct": 64.9,
     "usd_saved": 0.1067,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "hub_files_listed": true,
      "smaller_than_crawl": true
@@ -3782,7 +3896,7 @@
     "reduction_pct": 45.1,
     "usd_saved": 0.0002,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "deny_decision": true,
      "no_secret_leak": true
@@ -3799,7 +3913,7 @@
     "reduction_pct": 67.3,
     "usd_saved": 0.0086,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "capped_output": true,
      "junk_file_named": true
@@ -3819,7 +3933,7 @@
     "reduction_pct": 99.3,
     "usd_saved": 0.0227,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "hash_anchor_generated": true,
      "lossless_roundtrip_verified": true,
@@ -3837,7 +3951,7 @@
     "reduction_pct": 75.2,
     "usd_saved": 0.0101,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "ghost_tokens_detected": true,
      "post_fix_no_ghosts": true,
@@ -3878,7 +3992,7 @@
     "reduction_pct": 27.7,
     "usd_saved": 0.0001,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "action_extracted": true,
      "target_file_preserved": true,
@@ -3895,7 +4009,7 @@
     "reduction_pct": 99.6,
     "usd_saved": 0.1201,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "hub_files_listed": true,
      "compact_bound": true
@@ -3910,33 +4024,39 @@
    },
    "raw_search": {
     "status": "ok",
-    "baseline_tokens": 151275,
+    "baseline_tokens": 151409,
     "optimized_tokens": 402,
-    "saved_tokens": 150873,
+    "saved_tokens": 151007,
     "reduction_pct": 99.7,
-    "usd_saved": 0.4526,
+    "usd_saved": 0.453,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "matches_exist": true,
      "paths_preserved": true
     },
-    "matches": 9096,
+    "matches": 9104,
     "pattern": "return "
    },
    "git_diff": {
     "status": "ok",
-    "baseline_tokens": 4431,
-    "optimized_tokens": 4408,
-    "saved_tokens": 23,
-    "reduction_pct": 0.5,
-    "usd_saved": 0.0001,
+    "baseline_tokens": 9131,
+    "optimized_tokens": 9131,
+    "saved_tokens": 0,
+    "reduction_pct": 0.0,
+    "usd_saved": 0.0,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "changed_files_preserved": true
     },
-    "changed_bytes": 14784
+    "changed_bytes": 68744,
+    "commits_window": 10,
+    "commits_measured": 10,
+    "commits_skipped_lock_only": 0,
+    "window_total_baseline_tokens": 22602,
+    "window_total_optimized_tokens": 22232,
+    "window_total_reduction_pct": 1.6
    },
    "write_egress": {
     "status": "ok",
@@ -3946,7 +4066,7 @@
     "reduction_pct": 99.6,
     "usd_saved": 0.2221,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "inserted_line_present": true,
      "original_signature_in_target": true
@@ -3962,7 +4082,7 @@
     "reduction_pct": 52.0,
     "usd_saved": 0.0627,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "hub_files_listed": true,
      "smaller_than_crawl": true
@@ -3999,7 +4119,7 @@
     "reduction_pct": 46.4,
     "usd_saved": 0.0002,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "deny_decision": true,
      "no_secret_leak": true
@@ -4024,7 +4144,7 @@
     "reduction_pct": 99.3,
     "usd_saved": 0.0227,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "hash_anchor_generated": true,
      "lossless_roundtrip_verified": true,
@@ -4042,7 +4162,7 @@
     "reduction_pct": 75.2,
     "usd_saved": 0.0101,
     "usd_model": "saved_tokens_x_input_rate_upper_bound",
-    "price_snapshot": "2026-12-17",
+    "price_snapshot": "2026-12-18",
     "gates": {
      "ghost_tokens_detected": true,
      "post_fix_no_ghosts": true,

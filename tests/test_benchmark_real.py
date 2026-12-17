@@ -294,3 +294,81 @@ class TestKVCacheStabilityGate(unittest.TestCase):
         totals = [100, 110, 120, 130, 140, 150, 160, 170, 180, 900]
         ceiling = sum(totals[:-1]) / sum(totals)
         self.assertLess(ceiling, 0.80)  # v4 gate unreachable with perfect stability
+
+
+class TestMultiRunnerTestOutput(unittest.TestCase):
+    """v8: test_output covers vitest and go beside pytest; each runner states
+    its own failure vocabulary for the same three zero-loss gates."""
+
+    def test_gates_use_per_runner_expectations(self):
+        go_cfg = {
+            "injected_test_name": "TestBenchInjectedRegression",
+            "error_marker": "bench: pre-registered injected regression",
+            "injected_file_name": "bench_injected_test.go",
+        }
+        go_out = (
+            "--- FAIL: TestBenchInjectedRegression (0.00s)\n"
+            "    bench_injected_test.go:7: bench: pre-registered injected regression\n"
+            "FAIL\n"
+        )
+        self.assertTrue(all(test_output_gates(go_out, go_cfg).values()))
+        self.assertFalse(all(test_output_gates(go_out).values()))  # pytest defaults reject it
+        vitest_cfg = {
+            "injected_test_name": "bench injected regression",
+            "error_marker": "AssertionError",
+            "injected_file_name": "bench-injected.test.ts",
+        }
+        vitest_out = (
+            " FAIL  src/bench-injected.test.ts > bench injected regression\n"
+            "AssertionError: expected 1 to be 2\n"
+        )
+        self.assertTrue(all(test_output_gates(vitest_out, vitest_cfg).values()))
+
+    def test_unknown_runner_is_skipped(self):
+        bench = RealRepoBenchmark()
+        res = bench.measure_test_output(tempfile.gettempdir(), {"runner": "mystery"})
+        self.assertEqual(res["status"], "skipped")
+        self.assertIn("unknown test runner", res["reason"])
+
+    def test_registry_configures_vitest_and_go(self):
+        reg = load_registry()
+        by = {r["key"]: r for r in reg["repos"]}
+        self.assertEqual(by["zod"]["test_output"]["runner"], "vitest")
+        self.assertEqual(by["gin"]["test_output"]["runner"], "go")
+        self.assertIn("asyncio_default_fixture_loop_scope", " ".join(by["fastapi"]["pytest"]["args"]))
+
+
+class TestGitDiffWindow(unittest.TestCase):
+    """v8: git_diff measures a window of recent commits and skips lockfile-only
+    ones, so a lockfile commit at HEAD no longer zeroes the row."""
+
+    @staticmethod
+    def _git(cwd, *args):
+        import subprocess
+        return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=True)
+
+    def test_median_commit_skips_lockfile_only_head(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self._git(tmp, "init", "-q")
+            self._git(tmp, "config", "user.email", "bench@example.invalid")
+            self._git(tmp, "config", "user.name", "bench")
+            with open(os.path.join(tmp, "app.py"), "w") as f:
+                f.write("base = 0\n")
+            self._git(tmp, "add", "app.py")
+            self._git(tmp, "commit", "-q", "-m", "base")
+            for i in range(3):
+                with open(os.path.join(tmp, "app.py"), "a") as f:
+                    f.write("".join(f"value_{i}_{j} = {j}\n" for j in range(30)))
+                self._git(tmp, "add", "app.py")
+                self._git(tmp, "commit", "-q", "-m", f"change {i}")
+            with open(os.path.join(tmp, "poetry.lock"), "w") as f:
+                f.write("lockfile content\n" * 50)
+            self._git(tmp, "add", "poetry.lock")
+            self._git(tmp, "commit", "-q", "-m", "lock only")
+            res = RealRepoBenchmark().measure_git_diff(tmp)
+        self.assertEqual(res["status"], "ok", res.get("reason"))
+        self.assertEqual(res["commits_measured"], 3)
+        self.assertEqual(res["commits_skipped_lock_only"], 1)
+        self.assertGreater(res["baseline_tokens"], 0)
+        self.assertIn("window_total_reduction_pct", res)
+

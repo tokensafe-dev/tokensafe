@@ -945,6 +945,8 @@ def build_arm(ws: GoWorkspace, arm: str) -> Tuple[str, List[Dict[str, Any]], Dic
         return SYSTEM_TOKENSAFE, tools, dispatcher
     if arm == "oumv":
         return SYSTEM_OUMV, OUMV_TOOLS, registry(ws, arm)
+    if arm == "baseline-parity":
+        return SYSTEM_BASELINE_PARITY, BASE_TOOLS, registry(ws, arm)
     return SYSTEM_BASELINE, BASE_TOOLS, registry(ws, arm)
 
 
@@ -1007,6 +1009,23 @@ SYSTEM_BASELINE = (
     "You are a senior Go engineer working in a small Go module. Use search_files to locate code, "
     "read_file to inspect it, write_file to fix it, and run_command to verify. Tests and the oracle are "
     "read-only. Make the smallest correct change; stop as soon as the oracle passes."
+)
+# Same procedural guidance the tokensafe arm gets (loop, exact slices, stop rule, read-only
+# tests/oracle), phrased for the bare toolset: the parity baseline arm isolates how much of
+# the measured gap is the tool versus knowing this workflow.
+SYSTEM_BASELINE_PARITY = (
+    "You are a senior Go engineer working in a small Go module. The bug report has a repro; "
+    "stop as soon as the oracle passes. Loop: (1) find the route handler from the repro in ONE "
+    "search_files call (search for the METHOD and path), then read the handler file once with read_file; "
+    "the handler body and the names it calls are in that slice — locate a callee declared in another "
+    "file by name with search_files, one call is enough. Every slice is exact file text: copy it "
+    "verbatim, without re-reading to check. "
+    "(2) fix the handler with write_file (smallest correct change; never rewrite the whole file); "
+    "(3) run_command the oracle command printed in the task; stop when it passes; if it fails, read "
+    "the reported line and repeat (1)-(2). "
+    "The oracle and the tests are READ-ONLY and do not show the fix: never open benchmark_test.go, "
+    "any *_test.go file, or anything under benchmark/ — the oracle command already prints its verdict. "
+    "Do not search for a callee already located."
 )
 SYSTEM_TOKENSAFE = (
     "You are a senior Go engineer working in a small Go module. The bug report has a repro; "

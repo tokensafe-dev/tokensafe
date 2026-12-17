@@ -250,13 +250,18 @@ class TestGoTargetBreaks(unittest.TestCase):
         from tokensafe.bench import go_target as g
         ws = g.GoWorkspace("product-create-status")
         try:
-            for arm in ("baseline", "tokensafe", "oumv"):
+            for arm in ("baseline", "baseline-parity", "tokensafe", "oumv"):
                 system, tools, dispatcher = g.build_arm(ws, arm)
                 self.assertGreater(len(system), 100)
                 self.assertTrue(tools)
                 seen = {t["function"]["name"] for t in tools}
                 missing = seen - set(dispatcher)
                 self.assertFalse(missing, f"{arm}: {missing} advertised but not dispatchable")
+            # parity arm carries the workflow prompt but only the bare toolset
+            base_sys, base_tools, _ = g.build_arm(ws, "baseline")
+            par_sys, par_tools, _ = g.build_arm(ws, "baseline-parity")
+            self.assertNotEqual(base_sys, par_sys)
+            self.assertEqual(par_tools, base_tools)
         finally:
             ws.cleanup()
 
