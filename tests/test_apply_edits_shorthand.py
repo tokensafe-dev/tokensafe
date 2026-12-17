@@ -150,7 +150,7 @@ class ApplyEditsShorthandTest(unittest.TestCase):
         self.assertIn("top-level `path`", text)
         self.assertIn("Retry with:", text)
 
-    def test_missing_file_reports_base_dir_and_known_root_hint(self):
+    def test_missing_file_hints_a_known_root_without_absolute_paths(self):
         from tokensafe.workspace_roots import known_roots, reset_roots
         prev = known_roots()
         self.addCleanup(reset_roots, prev)
@@ -166,18 +166,21 @@ class ApplyEditsShorthandTest(unittest.TestCase):
         )
         self.assertTrue(result.get("isError"))
         text = result["content"][0]["text"]
-        self.assertIn("base_dir=", text)
-        self.assertIn("real_base=", text)
-        self.assertIn("did you mean", text)
-        self.assertIn(f"re-send with cwd='{os.path.realpath(self.tmp)}'", text)
+        self.assertIn("does not exist", text)
+        self.assertIn("did you mean 'app.py'", text)
+        self.assertNotIn("base_dir=", text)
+        self.assertNotIn("real_base=", text)
+        self.assertNotIn(os.path.realpath(self.tmp), text)
+        self.assertNotIn(os.path.realpath(other_root), text)
 
-    def test_missing_file_hints_a_single_nested_match_under_the_base(self):
+    def test_missing_file_auto_resolves_a_unique_nested_match_in_the_workspace(self):
         # The session case: `path` omitted a repo prefix, so the file sat one level
-        # down. known_roots() alone never saw it; the base_dir subtree does.
+        # down. A unique match under the workspace is applied there, with a warning.
         base = tempfile.mkdtemp(prefix="tokensafe_nested_")
         self.addCleanup(shutil.rmtree, base, ignore_errors=True)
         os.makedirs(os.path.join(base, "pkg"), exist_ok=True)
-        with open(os.path.join(base, "pkg", "app.py"), "w", encoding="utf-8") as handle:
+        nested = os.path.join(base, "pkg", "app.py")
+        with open(nested, "w", encoding="utf-8") as handle:
             handle.write(SOURCE)
         from tokensafe.workspace_roots import reset_roots
         self.addCleanup(reset_roots, [])
@@ -190,9 +193,10 @@ class ApplyEditsShorthandTest(unittest.TestCase):
             },
         )
         text = result["content"][0]["text"]
-        self.assertTrue(result.get("isError"), text)
-        self.assertIn("did you mean", text)
-        self.assertIn("pkg/app.py", text)
+        self.assertFalse(result.get("isError"), text)
+        self.assertIn("resolved to 'pkg/app.py'", text)
+        with open(nested, encoding="utf-8") as handle:
+            self.assertIn("return 3", handle.read())
 
 if __name__ == "__main__":
     unittest.main()

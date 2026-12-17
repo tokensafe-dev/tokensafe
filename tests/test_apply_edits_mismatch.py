@@ -61,6 +61,16 @@ class TestMismatchDiagnosis(_TmpCase):
         self.assertIn("+.rule-7 { color: red; }", error)
         self.assertNotIn("match_whitespace", error)
 
+    def test_top_level_error_carries_the_per_file_reason(self):
+        # A model reading only `error` saw just "validation failed" and retried
+        # the same hunk blind; the reason must be in the top-level text too.
+        _rel, target = _css_file(self.tmp)
+        result = self._run({"target": target.replace(".rule-7", ".rule-seven"), "replacement": ["REPL"]})
+        top = result["error"]
+        self.assertIn("Batch edit validation failed on 1 file(s).", top)
+        self.assertIn("index.css:", top)
+        self.assertIn("closest block is lines", top)
+
     def test_diff_is_capped_at_twenty_lines(self):
         path = os.path.join(self.tmp, "index.css")
         with open(path, "w", encoding="utf-8") as handle:

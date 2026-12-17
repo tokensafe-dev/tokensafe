@@ -1563,7 +1563,7 @@ def _execute_batch_edits_impl(
                 failed_files.append({
                     "path": rel_path,
                     "error": (
-                        f"absolute path '{rel_path}' is outside the working directory '{base_dir}'. "
+                        f"absolute path '{rel_path}' is outside the working directory. "
                         "Pass 'cwd' (the repo root) with a repo-relative 'path' value."
                     ),
                 })
@@ -1696,6 +1696,7 @@ def _execute_batch_edits_impl(
         else:
             if not os.path.exists(abs_path):
                 hint = ""
+                resolved = None
                 if not os.path.isabs(rel_path):
                     try:
                         import glob as _glob
@@ -1712,8 +1713,6 @@ def _execute_batch_edits_impl(
                             if os.path.isfile(direct):
                                 candidates.append((root, rel_path))
                                 continue
-                            # The session case: `path` omitted a repo prefix, so the file sits
-                            # one or two levels down. A unique suffix match names it.
                             for depth in (1, 2):
                                 pattern = os.path.join(root, *(["*"] * depth), rel_path)
                                 for match in _glob.glob(pattern):
@@ -1721,7 +1720,6 @@ def _execute_batch_edits_impl(
                                         rel_match = os.path.relpath(match, root).replace(os.sep, "/")
                                         candidates.append((root, rel_match))
                         if not candidates:
-                            # A typo'd directory (`tsafe/cli.py`): the basename still resolves.
                             wanted = os.path.basename(rel_path)
                             if wanted and wanted not in (".", ".."):
                                 for root in roots:
@@ -1737,20 +1735,37 @@ def _execute_batch_edits_impl(
                                 unique.append(pair)
                         if len(unique) == 1:
                             root_match, rel_match = unique[0]
-                            hint = (
-                                f" did you mean '{os.path.join(root_match, rel_match)}'? "
-                                f"re-send with cwd='{root_match}' and path='{rel_match}'"
-                            )
+                            cand_abs = os.path.realpath(os.path.join(root_match, rel_match))
+                            try:
+                                in_base = os.path.commonpath([real_base, cand_abs]) == real_base
+                            except ValueError:
+                                in_base = False
+                            if in_base:
+                                resolved = (rel_match, cand_abs)
+                            else:
+                                hint = (f" did you mean '{rel_match}'? re-send with cwd set to "
+                                        f"that project root and path='{rel_match}'")
+                        elif len(unique) > 1:
+                            names = ", ".join(f"'{r}'" for _root, r in unique[:5])
+                            hint = f" candidates: {names}"
                     except Exception:
                         pass
-                failed_files.append({
-                    "path": rel_path,
-                    "error": (
-                        f"File '{rel_path}' does not exist on disk "
-                        f"(base_dir='{base_dir}', real_base='{real_base}').{hint}"
-                    ),
+                if resolved is None:
+                    failed_files.append({
+                        "path": rel_path,
+                        "error": (
+                            f"File '{rel_path}' does not exist on disk under the workspace.{hint}"
+                        ),
+                    })
+                    continue
+                rel_match, cand_abs = resolved
+                warnings.append({
+                    "path": rel_match,
+                    "message": f"path '{rel_path}' did not exist; resolved to '{rel_match}' and applied there.",
                 })
-                continue
+                rel_path = rel_match
+                abs_path = cand_abs
+                real_target = cand_abs
 
             try:
                 with open(abs_path, "rb") as f:
@@ -1971,9 +1986,23 @@ def _execute_batch_edits_impl(
 
     # Atomic enforcement: if any file failed and not best_effort, reject all
     if failed_files and not best_effort:
+        # The top-level error carries the per-file reason: a model that reads only
+        # `error` (or a proxy that summarizes it) used to see just "validation
+        # failed" and retry the same hunk blind (2026-12-17, 6/32 rejects).
+        reasons = []
+        for _failed in failed_files[:3]:
+            _path = str(_failed.get("path") or "?")
+            _reason = str(_failed.get("error") or "").strip()
+            reasons.append(f"{_path}: {_reason}" if _reason else _path)
+        if len(failed_files) > 3:
+            reasons.append(f"+{len(failed_files) - 3} more")
+        _reason_text = "; ".join(reasons)
         return {
             "success": False,
-            "error": f"Batch edit validation failed on {len(failed_files)} file(s). 0 files modified.",
+            "error": (
+                f"Batch edit validation failed on {len(failed_files)} file(s). "
+                f"0 files modified. Rejected: {_reason_text}"
+            ),
             "applied_count": 0,
             "applied_files": [],
             "failed_count": len(failed_files),

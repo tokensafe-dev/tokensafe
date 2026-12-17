@@ -291,11 +291,16 @@ def _provenance(target: str, tasks: List[str], arms: List[str]) -> Dict[str, Any
         )
     except Exception:
         commit, dirty = "", False
+    tasks_sha256 = hashlib.sha256(
+        json.dumps(getattr(module, "TASKS", {}), sort_keys=True, ensure_ascii=False).encode()
+    ).hexdigest()
     return {
         "prompt_sha256": {task: hashlib.sha256(prompt.encode()).hexdigest() for task, prompt in prompts.items()},
         "system_sha256": {
             arm: hashlib.sha256(systems.get(arm, "").encode()).hexdigest() for arm in arms
         },
+        "task_set_id": f"{target}:{tasks_sha256[:12]}",
+        "task_set_sha256": tasks_sha256,
         "harness_commit": commit,
         "harness_dirty": dirty,
         "price_snapshot": "2026-11-26",

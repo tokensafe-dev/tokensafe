@@ -1440,6 +1440,8 @@ def _resolve_dep_mode(args: dict) -> Tuple[bool, str]:
     raw_mode = str(args.get("dep_mode") or "").strip().lower()
     if raw_mode in ("signature", "full"):
         return True, raw_mode
+    if raw_mode == "none":
+        return False, "none"
     return True, "signature"
 
 
