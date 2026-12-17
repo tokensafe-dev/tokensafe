@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Fixed — timestamps are stored, compared and shown in the right timezone
+
+- **`tokensafe/timeutil.py` + `tokensafe/metrics.py`**: the metrics DB stored naive local wall-clock timestamps and readers interpreted them as UTC (and vice versa on telemetry sync / protocol-enforcement epoch conversion), shifting events by the machine's UTC offset. Instants are now written as naive UTC (`utc_now_iso` / `utc_cutoff_iso`), legacy local rows are migrated once (`_migrate_timestamps_to_utc`), and `stored_ts_epoch` / `parse_stored_ts` read them back consistently. The dashboard renders stored UTC in local wall-clock time; the statusline day boundary is local midnight converted to UTC; `smart_read_file` unchanged stubs carry an offset-bearing `mtime` (`...Z`/`+00:00`) that round-trips through `if_modified_since`. Covered by `tests/test_timezone_utc.py` and `tests/test_read_verify_regressions.py`.
+
+### Fixed — the MCP handshake reports the real version
+
+- **`_package_version` / `SERVER_INFO` (`tokensafe/mcp/_shared.py`)**: the MCP `initialize` result announced `5.16.10` while the release was 5.16.13. The monolith split left a version literal in `_shared.py` (the copy `protocol.py` actually sends) while `mcp_server.py` kept the bumped one, and `release.py` only verified the facade. The version is now derived from `tokensafe.__version__`, the facade literal is gone, and the preflight reports a hardcoded `"version": "X.Y.Z"` in either file (`tests/test_release_guards.py`).
+
 ### Changed — the turn footer arrives with the tool result (no extra round-trip)
 
 - **`_attach_turn_footer` (`tokensafe/mcp/protocol.py`)**: the `⚡ **TokenSafe**` footer now ends the result of every TokenSafe MCP tool call bound to a host conversation, so the model quotes the footer from the last result it already has instead of spending a dedicated `session_context(action='turn')` call after its work (398 such calls in the 84-session ZCode sample). `session_context(action='turn')` still returns the same `footer` field (and the full JSON); `TOKENSAFE_FOOTER_PIGGYBACK=0` restores the old behaviour. The footer and step reminders (`tokensafe/protocol_enforcement.py`) and the installed rules (`tokensafe/agent_rules.py`, `tokensafe/adapter_core.py`, `tokensafe/install/_shared.py`) now say the footer already arrives with every result.

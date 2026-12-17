@@ -390,7 +390,9 @@ class DistillationCache:
         h = cls._hash_prompt(prompt_text)
         norm_prompt = cls._normalize_prompt(prompt_text)
         clean_distilled = distilled_text.strip()
-        now_iso = datetime.now().isoformat()
+        from tokensafe.timeutil import utc_now_iso
+
+        now_iso = utc_now_iso()
 
         tmpl_prompt = ""
         slots: Dict[str, str] = {}

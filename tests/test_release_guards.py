@@ -126,5 +126,55 @@ class PackageCompletenessTest(unittest.TestCase):
         self.assertTrue(ok, problems)
 
 
+class McpServerVersionTest(unittest.TestCase):
+    """The MCP handshake version must be the canonical one.
+
+    After the monolith split, SERVER_INFO in tokensafe/mcp/_shared.py carried
+    a literal that stayed at 5.16.10 while the facade in mcp_server.py was
+    bumped by the release; hosts were told the stale version and the preflight
+    check only watched the facade."""
+
+    def test_handshake_version_matches_canonical(self):
+        from tokensafe.mcp._shared import SERVER_INFO
+        from tokensafe.version_checker import CURRENT_VERSION
+        self.assertEqual(SERVER_INFO["version"], CURRENT_VERSION)
+
+    def test_facade_reexports_the_same_server_info(self):
+        import tokensafe.mcp_server as facade
+        from tokensafe.mcp._shared import SERVER_INFO
+        self.assertIs(facade.SERVER_INFO, SERVER_INFO)
+
+    def test_verify_reports_a_hardcoded_mcp_version_literal(self):
+        files = [
+            "package.json", "pyproject.toml", "plugin.json",
+            ".codex-plugin/plugin.json", "kimi.plugin.json",
+            ".claude-plugin/plugin.json", ".claude-plugin/marketplace.json",
+            "tokensafe/version_checker.py", "tokensafe/mcp_server.py",
+            "tokensafe/mcp/_shared.py", "tokensafe/telemetry_sync.py",
+            "server.json",
+        ]
+        version = release.get_current_version()
+        with tempfile.TemporaryDirectory() as tmp:
+            for rel in files:
+                dst = os.path.join(tmp, rel)
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                shutil.copy2(os.path.join(REPO, rel), dst)
+            shared = os.path.join(tmp, "tokensafe", "mcp", "_shared.py")
+            with open(shared, "a", encoding="utf-8") as fh:
+                fh.write('\nSTALE = {"name": "tokensafe-mcp", "version": "5.16.10"}\n')
+            with patch.object(release, "PROJECT_ROOT", tmp):
+                ok, problems = release.verify_version_consistency(version)
+        self.assertFalse(ok)
+        self.assertTrue(
+            any("tokensafe/mcp/_shared.py" in p and "hardcoded" in p for p in problems),
+            problems,
+        )
+
+    def test_verify_passes_without_the_literal(self):
+        version = release.get_current_version()
+        ok, problems = release.verify_version_consistency(version)
+        self.assertTrue(ok, problems)
+
+
 if __name__ == "__main__":
     unittest.main()

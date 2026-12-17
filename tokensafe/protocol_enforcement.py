@@ -297,8 +297,10 @@ def _first_event_epoch(tracker: Optional[Any], session_id: str) -> float:
         raw = tr.get_first_event_timestamp(session_id)
         if not raw:
             return 0.0
-        from datetime import datetime
-        return datetime.fromisoformat(str(raw)).timestamp()
+        from tokensafe.timeutil import stored_ts_epoch
+
+        epoch = stored_ts_epoch(raw)
+        return epoch if epoch is not None else 0.0
     except Exception:
         return 0.0
 

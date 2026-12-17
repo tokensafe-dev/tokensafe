@@ -15,7 +15,7 @@ from __future__ import annotations
 import json
 import math
 import os
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from tokensafe.metrics import MetricsTracker
@@ -576,7 +576,7 @@ def compute_output_budgets(
             "budget": max(500, int(math.ceil(p90 / 100.0) * 100)),
         }
     return {
-        "generated_at": datetime.now().isoformat(),
+        "generated_at": datetime.now(timezone.utc).isoformat(),
         "method": "p90 of output per model call across measured sessions (hundred-rounded, 500 floor)",
         "default": 2000,
         "agents": agents,

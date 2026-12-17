@@ -56,10 +56,10 @@ for _k, _v in vars(_mcp).items():
         globals()[_k] = _v
 del _k, _v
 
-SERVER_INFO = {
-    "name": "tokensafe-mcp",
-    "version": "5.16.13",
-}
+# SERVER_INFO comes from tokensafe.mcp (-> tokensafe.mcp._shared), which
+# derives its version from tokensafe.__version__. A second literal here would
+# be the copy the MCP protocol never reads and the release verify cannot see
+# drift in.
 __all__ = [
     "BASE_DIR",
     "FULL_TOOLS",

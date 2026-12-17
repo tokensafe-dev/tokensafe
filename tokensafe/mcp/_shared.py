@@ -87,9 +87,23 @@ if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
 
+def _package_version() -> str:
+    """The package version announced in the MCP initialize handshake.
+
+    Derived from ``tokensafe.__version__`` (version_checker.CURRENT_VERSION,
+    which the release bumper owns) rather than a literal here: after the
+    monolith split this literal stayed at 5.16.10 while the facade moved on
+    and hosts were told the wrong version."""
+    try:
+        import tokensafe
+        return str(getattr(tokensafe, "__version__", "") or "0.0.0")
+    except Exception:
+        return "0.0.0"
+
+
 SERVER_INFO = {
     "name": "tokensafe-mcp",
-    "version": "5.16.10"
+    "version": _package_version(),
 }
 
 
