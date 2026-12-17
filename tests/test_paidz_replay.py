@@ -23,7 +23,9 @@ from tokensafe.transcript_recall import remember_session
 
 class PaidzReplayTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="ts_paidz_replay_")
+        # SessionStart/telemetry workers keep writing into the temp HOME while
+        # cleanup walks it; a non-empty dir is a teardown race, not a failure.
+        self.tmp = tempfile.TemporaryDirectory(prefix="ts_paidz_replay_", ignore_cleanup_errors=True)
         self.root = os.path.join(self.tmp.name, "paidz")
         os.makedirs(self.root, exist_ok=True)
         self.env = patch.dict(os.environ, {
