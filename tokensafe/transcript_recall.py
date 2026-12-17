@@ -55,7 +55,7 @@ _TOOL_RESULT_TYPES = (
     "tool-output",
     "tool_output",
 )
-_NOISE_RE = re.compile(r"(system-reminder|task-notification|local-command-caveat|protocolVersion)", re.IGNORECASE)
+_NOISE_RE = re.compile(r"(system-reminder|system_message|task-notification|local-command-caveat|protocolVersion|not actually sent by the user)", re.IGNORECASE)
 _META_NOISE_RE = re.compile(r"^\s*(created at:|completed at:|step_index|[\[{])", re.IGNORECASE)
 _USER_ROLES = ("user", "human", "user_input", "user_explicit", "user_request")
 _ASSISTANT_ROLES = ("assistant", "ai", "model", "planner_response", "model_response")

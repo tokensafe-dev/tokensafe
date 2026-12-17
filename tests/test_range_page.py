@@ -109,7 +109,7 @@ class RangePageTest(unittest.TestCase):
 
     def test_only_the_delivered_lines_count_as_read(self):
         last = self._last_line_of(self._read(1, 600))
-        windows = mcp._LAST_READ_WINDOWS[os.path.realpath(self.path)]
+        windows = mcp._LAST_READ_WINDOWS[mcp._window_key(self.path)]
         self.assertEqual([tuple(window) for window in windows], [(1, last)])
 
     def test_a_range_that_fits_is_returned_untouched(self):

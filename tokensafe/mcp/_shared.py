@@ -345,7 +345,7 @@ def _forget_delivered_for_read(tool_args: Optional[Dict[str, Any]]) -> None:
     # conservative: a later read may re-deliver some bytes, but it can never
     # answer "already delivered" for lines the model did not receive.
     try:
-        key = fget("os", os).path.realpath(abs_path)
+        key = fget("_window_key", _window_key)(abs_path)
         with fget("_LAST_READ_WINDOWS_LOCK", _LAST_READ_WINDOWS_LOCK):
             fget("_LAST_READ_WINDOWS", _LAST_READ_WINDOWS).pop(key, None)
             fget("_READ_SNAPSHOTS", _READ_SNAPSHOTS).pop(key, None)
@@ -407,6 +407,30 @@ def _delivered_session_id() -> str:
     if conversation:
         return f"conv:{conversation}"
     return fget("_mcp_session_id", _mcp_session_id)()
+
+
+def _window_key(path: str) -> str:
+    """Bucket key for remembered read windows, one per conversation.
+
+    Keyed by realpath alone the windows were shared by every window of the
+    same client inside one MCP process, so a second conversation was answered
+    "lines N-M were already delivered this session" for lines only the other
+    conversation had read. The realpath stays after the NUL separator.
+    """
+    try:
+        real = fget("os", os).path.realpath(path)
+    except OSError:
+        real = fget("os", os).path.abspath(path)
+    try:
+        session = str(fget("_delivered_session_id", _delivered_session_id)() or "")
+    except Exception:
+        session = ""
+    return f"{session}\x00{real}" if session else real
+
+
+def _window_realpath(key: str) -> str:
+    """The filesystem path behind a `_window_key` bucket key."""
+    return key.split("\x00", 1)[1] if "\x00" in key else key
 
 
 _LAST_GOOD_WORKSPACE: Optional[str] = None
@@ -658,6 +682,59 @@ def _multi_repo_children(path: str, limit: int = 40) -> List[str]:
     return children
 
 
+def _multi_repo_child_hint(bases: Any, raw_path: Any) -> Tuple[Optional[Dict[str, str]], Optional[str]]:
+    """(retry example, note) for a relative path that missed under a multi-repo base.
+
+    A host opens the folder that holds every repo and the caller then passes a
+    repo-relative path: ``<base>/<raw>`` does not exist while
+    ``<base>/<child>/<raw>`` does. One such child becomes a retry example
+    ``{"root": <child>, "path": raw}``. When the first segment of ``raw`` is a
+    near-miss of a child repo name (``site/src/app.ts`` for ``tokensafe-site``)
+    the note names the corrected path so the next call lands. More than one
+    match is never guessed at.
+    """
+    os_mod = fget("os", os)
+    raw = str(raw_path or "").strip().replace("\\", "/")
+    while raw.startswith("./"):
+        raw = raw[2:]
+    if not raw or os_mod.path.isabs(raw):
+        return None, None
+    segments = raw.split("/")
+    first, rest = segments[0], "/".join(segments[1:])
+    raw_bases = bases if isinstance(bases, (list, tuple)) else [bases]
+    example: Optional[Dict[str, str]] = None
+    note: Optional[str] = None
+    for item in raw_bases:
+        text = str(item or "").strip()
+        if not text:
+            continue
+        try:
+            base = os_mod.path.realpath(os_mod.path.abspath(os_mod.path.expanduser(text)))
+        except (OSError, ValueError):
+            continue
+        children = fget("_multi_repo_children", _multi_repo_children)(base)
+        if not children:
+            continue
+        exists_in = [c for c in children if os_mod.path.isfile(os_mod.path.join(base, c, raw))]
+        if len(exists_in) == 1:
+            example = {"root": os_mod.path.join(base, exists_in[0]), "path": raw}
+            break
+        if first in children or not rest:
+            continue
+        # `site/...` for `tokensafe-site`: a repo whose name ends with the
+        # segment is the likeliest miss; difflib covers typos.
+        close = [c for c in children if c.endswith(first) or first.endswith(c)]
+        if len(close) != 1:
+            import difflib
+            close = difflib.get_close_matches(first, children, n=1, cutoff=0.5)
+        if len(close) == 1 and os_mod.path.isfile(os_mod.path.join(base, close[0], rest)):
+            if note is None:
+                note = f"did you mean '{close[0]}/{rest}' (repo '{close[0]}' under '{base}')?"
+            if example is None:
+                example = {"root": os_mod.path.join(base, close[0]), "path": rest}
+    return example, note
+
+
 def _resolve_project_root(args: dict) -> Tuple[Optional[str], Optional[str]]:
     """
     Safely resolves the target project root without falling back to system root dirs or plugin dirs.
@@ -684,8 +761,31 @@ def _resolve_project_root(args: dict) -> Tuple[Optional[str], Optional[str]]:
         if fget("is_plugin_or_system_dir", is_plugin_or_system_dir)(target_abs):
             return None, f"Error: Refusing to scan system root or plugin directory '{target}'. Please provide a specific project directory."
         if not fget("os", os).path.isdir(target_abs):
-            return None, f"Error: project_path not found or not a directory: '{target}'."
+            near = ""
+            try:
+                import difflib
+                parent = fget("os", os).path.dirname(target_abs)
+                if fget("os", os).path.isdir(parent):
+                    siblings = sorted(
+                        name for name in fget("os", os).listdir(parent)
+                        if not name.startswith(".")
+                        and fget("os", os).path.isdir(fget("os", os).path.join(parent, name))
+                    )
+                    close = difflib.get_close_matches(
+                        fget("os", os).path.basename(target_abs), siblings, n=3, cutoff=0.6
+                    )
+                    if close:
+                        near = " Did you mean: " + ", ".join(
+                            f"'{fget('os', os).path.join(parent, name)}'" for name in close
+                        ) + "?"
+            except Exception:
+                near = ""
+            return None, f"Error: project_path not found or not a directory: '{target}'.{near}"
         repo_children = fget("_multi_repo_children", _multi_repo_children)(target_abs)
+        if len(repo_children) == 1:
+            # A folder that holds exactly one repository has one possible
+            # meaning: bind to it instead of refusing the call.
+            return fget("os", os).path.join(target_abs, repo_children[0]), None
         if repo_children:
             # A folder that only CONTAINS repositories has no graph of its own:
             # indexing it crawled nine repos at once and ran past the 30 s tool
@@ -1083,12 +1183,13 @@ def _sync_read_windows(key: str, lines: Optional[List[str]] = None) -> List[Tupl
     """
     windows = fget("_LAST_READ_WINDOWS", _LAST_READ_WINDOWS).get(key) or []
     snap = fget("_READ_SNAPSHOTS", _READ_SNAPSHOTS).get(key)
-    signature = fget("_file_signature", _file_signature)(key)
+    real = fget("_window_realpath", _window_realpath)(key)
+    signature = fget("_file_signature", _file_signature)(real)
     if lines is None:
         if snap is not None and signature is not None and snap[0] == signature:
             return list(windows)
         try:
-            with open(key, "r", encoding="utf-8", errors="replace") as handle:
+            with open(real, "r", encoding="utf-8", errors="replace") as handle:
                 lines = handle.read().splitlines()
         except OSError:
             return list(windows)
@@ -1131,7 +1232,7 @@ def _remember_read_window(path: str, start: Any, end: Any) -> None:
     if not path or first < 1 or last < first:
         return
     try:
-        key = fget("os", os).path.realpath(path)
+        key = fget("_window_key", _window_key)(path)
     except OSError:
         key = fget("os", os).path.abspath(path)
     with fget("_LAST_READ_WINDOWS_LOCK", _LAST_READ_WINDOWS_LOCK):
@@ -1163,7 +1264,7 @@ def _invalidate_read_windows(path: str, ranges: List[Tuple[int, int]]) -> None:
     if not ranges:
         return
     try:
-        key = fget("os", os).path.realpath(path)
+        key = fget("_window_key", _window_key)(path)
     except OSError:
         key = fget("os", os).path.abspath(path)
     with fget("_LAST_READ_WINDOWS_LOCK", _LAST_READ_WINDOWS_LOCK):
@@ -1187,12 +1288,13 @@ def _slice_coverage(path: str, start: Any, end: Any) -> Tuple[List[Tuple[int, in
     if first < 1 or last < first:
         return [], 0
     try:
-        key = fget("os", os).path.realpath(path)
+        key = fget("_window_key", _window_key)(path)
     except OSError:
         key = fget("os", os).path.abspath(path)
     with fget("_LAST_READ_WINDOWS_LOCK", _LAST_READ_WINDOWS_LOCK):
         snap = fget("_READ_SNAPSHOTS", _READ_SNAPSHOTS).get(key)
-        signature = fget("_file_signature", _file_signature)(key)
+        real = fget("_window_realpath", _window_realpath)(key)
+        signature = fget("_file_signature", _file_signature)(real)
         changed = bool(snap is not None and signature is not None and snap[0] != signature)
         windows = fget("_sync_read_windows", _sync_read_windows)(key)
     if changed:

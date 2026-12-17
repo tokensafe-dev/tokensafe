@@ -144,7 +144,9 @@ class FoldBudgetTest(_Base):
     def test_a_declaration_too_large_for_one_response_names_its_range(self):
         """A function larger than the response budget cannot fit; the answer must say so."""
         module = self.modules["mcp/read_tools.py"]
-        symbol = "handle_smart_read_file"
+        # The smart_read_file handler is a thin wrapper around the core body,
+        # which is the declaration too large for a single response.
+        symbol = "_handle_smart_read_file_core"
         rendered, _graph, _rel = self.render(module, symbol)
         folded = mcp._fold_text_for_guard(
             rendered, mcp._RESPONSE_BUDGET_BYTES, "smart_read_file",

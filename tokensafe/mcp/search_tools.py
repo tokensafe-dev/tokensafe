@@ -109,6 +109,7 @@ from tokensafe.mcp._shared import (
     _client_supports_pointers,
     _REPO_MARKER_NAMES,
     _multi_repo_children,
+    _multi_repo_child_hint,
     _resolve_project_root,
     _shared_batch_root,
     _oumv_request_id,
@@ -477,13 +478,29 @@ def handle_scoped_search(name: str, args: dict, tracker: Any, quota: dict, is_qu
                     (b for b in (base_dir, active_ws) if b and fget("os", os).path.dirname(fget("os", os).path.abspath(b)) != fget("os", os).path.abspath(b)),
                     None,
                 )
+                child_example, near = fget("_multi_repo_child_hint", _multi_repo_child_hint)([base_dir, active_ws], raw_path)
+                if child_example:
+                    # The path lives in exactly one child repo of the multi-repo
+                    # base: bind to it in this call instead of making the caller
+                    # redo the lookup with another root.
+                    bound, _bm, _be = fget("resolve_input_path", resolve_input_path)(
+                        child_example["path"], base=child_example["root"], mode="read", must_exist=True
+                    )
+                    if bound:
+                        resolved = bound
+                        base_dir = child_example["root"]
+            if not resolved:
                 tried = fget("os", os).path.abspath(fget("os", os).path.join(scope_root, raw_path)) if scope_root else raw_path
                 return fget("_input_error", _input_error)(
                     "scoped_search",
                     f"path '{raw_path}' does not exist (resolved to '{tried}' from '{scope_root or 'no root'}'). "
-                    + (f"{_resolve_err}" if _resolve_err and "ambiguous" in _resolve_err else ""),
+                    + (f"{_resolve_err}" if _resolve_err and "ambiguous" in _resolve_err else "")
+                    + (f" {near}" if near else ""),
                     fix="pass the repo root as 'root'/'cwd' plus a repo-relative 'path', or an absolute path",
-                    example={"query": query, "path": ".", "root": scope_root or "/abs/repo"},
+                    example=(
+                        {"query": query, **child_example} if child_example
+                        else {"query": query, "path": ".", "root": scope_root or "/abs/repo"}
+                    ),
                 )
             target_path = resolved
         else:

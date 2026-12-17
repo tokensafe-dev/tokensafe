@@ -87,6 +87,17 @@ def _argv_of(value: Any) -> Optional[List[str]]:
     return None
 
 
+def _policy_commands(workspace: str) -> Dict[str, Any]:
+    try:
+        from tokensafe.oumv_home import read_policy
+
+        policy = read_policy(workspace)
+    except Exception:
+        return {}
+    commands = policy.get("commands")
+    return commands if isinstance(commands, dict) else {}
+
+
 def _policy_command(workspace: str, kind: str) -> Optional[List[str]]:
     """``commands.<kind>`` from the merged policy; legacy ``build.command`` too."""
     try:
@@ -100,6 +111,11 @@ def _policy_command(workspace: str, kind: str) -> Optional[List[str]]:
         argv = _argv_of(commands.get(kind))
         if argv:
             return argv
+        if kind == TEST:
+            # `commands.verify` is the natural name for "what runs after an edit".
+            argv = _argv_of(commands.get("verify"))
+            if argv:
+                return argv
     if kind == BUILD:
         build = policy.get("build")
         if isinstance(build, dict):
@@ -597,6 +613,37 @@ def resolve_for_files(
     return first
 
 
+_VERIFY_SCRIPT_WORDS = ("check", "lint", "typecheck", "type-check", "verify", "validate", "test")
+
+
+def package_verify_candidates(workspace: str, limit: int = 6) -> List[str]:
+    """package.json scripts that look like checks, when no `test` script exists.
+
+    A site with `i18n:check`, `design:check` and `build` but no `test` script is
+    not a project without verification: the resolver used to answer only "no
+    declared test command found; set commands.test", hiding the scripts the
+    project does declare. Names are matched on their words, `test`/`check`
+    first, so the hint stays short.
+    """
+    package = _read_json(os.path.join(workspace, "package.json"))
+    scripts = package.get("scripts")
+    if not isinstance(scripts, dict):
+        return []
+    names = [
+        str(name) for name, body in scripts.items()
+        if isinstance(name, str) and isinstance(body, str) and body.strip()
+    ]
+    ranked: List[str] = []
+    for word in _VERIFY_SCRIPT_WORDS:
+        for name in names:
+            words = name.lower().replace(":", " ").replace("-", " ").replace("_", " ").split()
+            if name not in ranked and any(w == word or w.startswith(word) for w in words):
+                ranked.append(name)
+            if len(ranked) >= limit:
+                return ranked
+    return ranked
+
+
 def resolve(workspace: str, kind: str = TEST, files: Optional[Sequence[str]] = None) -> ResolvedCommand:
     """The project's declared command for ``kind``, or an honest "nothing declared"."""
     if kind not in KINDS:
@@ -605,7 +652,8 @@ def resolve(workspace: str, kind: str = TEST, files: Optional[Sequence[str]] = N
 
     argv = _policy_command(ws, kind)
     if argv:
-        return ResolvedCommand(argv, "policy", f".tokensafe/oumv.json commands.{kind}")
+        _key = kind if _argv_of((_policy_commands(ws) or {}).get(kind)) else "verify"
+        return ResolvedCommand(argv, "policy", f".tokensafe/oumv.json commands.{_key}")
 
     if kind == TEST:
         argv = _verify_json_command(ws)
@@ -674,8 +722,14 @@ def resolve(workspace: str, kind: str = TEST, files: Optional[Sequence[str]] = N
     if dotnet:
         return dotnet
 
-    return ResolvedCommand(
-        None,
-        "none",
-        f"no declared test command found; set commands.{kind} in .tokensafe/oumv.json",
-    )
+    note = f"no declared test command found; set commands.{kind} in .tokensafe/oumv.json"
+    if kind == TEST:
+        candidates = package_verify_candidates(ws)
+        if candidates:
+            manager = _js_manager(ws)
+            note += (
+                f". package.json declares no 'test' script, but has check scripts: "
+                + ", ".join(candidates)
+                + f" (e.g. verify='{manager} run {candidates[0]}')"
+            )
+    return ResolvedCommand(None, "none", note)

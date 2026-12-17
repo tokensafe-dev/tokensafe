@@ -2147,6 +2147,18 @@ class MetricsTracker:
         except Exception:
             return 0
 
+    def count_events_after(self, session_id: str, event_type: str, after_id: int = 0) -> int:
+        """Events of one type for a session recorded after `after_id` (row id order)."""
+        try:
+            with self._get_connection() as conn:
+                row = conn.execute(
+                    "SELECT COUNT(*) FROM events WHERE session_id = ? AND event_type = ? AND id > ?",
+                    (session_id, event_type, int(after_id or 0)),
+                ).fetchone()
+            return int(row[0]) if row else 0
+        except Exception:
+            return 0
+
     def count_events_by_action(self, session_id: str, event_type: str, action: str) -> int:
         """Number of events of one type+action for a session (protocol enforcement)."""
         try:
@@ -2303,7 +2315,8 @@ class MetricsTracker:
                     " COALESCE(SUM(CASE WHEN measurement = 'measured' THEN 1 ELSE 0 END), 0) AS measured_events"
                     f" FROM events WHERE id > ? AND event_type NOT IN ('BUDGET_NUDGE','BUDGET_WARNING','FOOTER_MISSING',"
                     "  'FOOTER_PRINTED','FOOTER_REMINDER','FOOTER_SERVED','NOTIFICATION_TURN','PRIOR_CONTEXT_INJECTED',"
-                    "  'PROTOCOL_REMINDER','TURN_END','TURN_START','TURN_SUPERSEDED')"
+                    "  'PROTOCOL_REMINDER','TURN_END','TURN_START','TURN_SUPERSEDED',"
+                    "  'TURN_STEP','TURN_STEP_REMINDER')"
                     " AND NOT (event_type IN ('MCP_TOOL_USED','TOOL_CALL')"
                     "          AND details LIKE '%\"tool\": \"session_context\"%')"
                     f" AND measurement <> 'invalid' AND session_id IN ({placeholders})",
@@ -2544,7 +2557,8 @@ class MetricsTracker:
                         " FROM events WHERE id > ? AND measurement <> 'invalid'"
                         " AND event_type NOT IN ('BUDGET_NUDGE','BUDGET_WARNING','FOOTER_MISSING',"
                         "  'FOOTER_PRINTED','FOOTER_REMINDER','FOOTER_SERVED','NOTIFICATION_TURN','PRIOR_CONTEXT_INJECTED',"
-                        "  'PROTOCOL_REMINDER','TURN_END','TURN_START','TURN_SUPERSEDED')"
+                        "  'PROTOCOL_REMINDER','TURN_END','TURN_START','TURN_SUPERSEDED',"
+                    "  'TURN_STEP','TURN_STEP_REMINDER')"
                         " AND NOT (event_type IN ('MCP_TOOL_USED','TOOL_CALL')"
                         "          AND details LIKE '%\"tool\": \"session_context\"%')"
                         " AND (conversation_id = ? OR (conversation_id IS NULL AND session_id = ?))",

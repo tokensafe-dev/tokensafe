@@ -49,6 +49,7 @@ _SNIFF_CODE_RE = re.compile(
 MAX_DIGEST_GROUPS = 40
 MIN_ENTRIES = 15
 MIN_LINES = 40
+_TYPE_ASSERTION_RE = re.compile(r"\b(?:as|satisfies)\b")
 
 
 @dataclass(frozen=True)
@@ -252,23 +253,52 @@ class _Parser:
         if c in ("'", '"'):
             value, start, end, quote = self._parse_string()
             self.entries.append(CatalogEntry(path, value, start, end, quote, self._line(start)))
-            return
-        if c == "{":
+        elif c == "{":
             self.pos += 1
             self._parse_object_body(path)
-            return
-        if c == "[":
+        elif c == "[":
             self.pos += 1
             self._parse_array_body(path)
-            return
-        # Non-string scalars are not expected in a catalog; tolerate and skip.
-        start = self.pos
-        while self.pos < len(self.text) and self.text[self.pos] not in ",}]":
+        else:
+            # Non-string scalars are not expected in a catalog; tolerate and skip.
+            start = self.pos
+            while self.pos < len(self.text) and self.text[self.pos] not in ",}]":
+                self.pos += 1
+            if self.pos == start:
+                raise CatalogParseError(
+                    f"unexpected {c!r} at offset {self.pos} (line {self._line(self.pos)})"
+                )
+        self._skip_type_assertion()
+
+    def _skip_type_assertion(self) -> None:
+        """Skips a trailing TypeScript assertion (`as const`, `as Type`, `satisfies Type`).
+
+        Catalog files are TypeScript: `id: 'context' as const` is valid there,
+        and without this the parser stopped at `as` and rejected the whole file.
+        """
+        while True:
+            self._skip_trivia()
+            if not _TYPE_ASSERTION_RE.match(self.text, self.pos):
+                return
+            self.pos = _TYPE_ASSERTION_RE.match(self.text, self.pos).end()
+            self._skip_type_expression()
+
+    def _skip_type_expression(self) -> None:
+        depth = 0
+        while self.pos < len(self.text):
+            ch = self.text[self.pos]
+            if ch == "=" and self.text[self.pos:self.pos + 2] == "=>":
+                self.pos += 2
+                continue
+            if ch in "<({[":
+                depth += 1
+            elif ch in ">)}]":
+                if depth == 0:
+                    return
+                depth -= 1
+            elif ch in ",;" and depth == 0:
+                return
             self.pos += 1
-        if self.pos == start:
-            raise CatalogParseError(
-                f"unexpected {c!r} at offset {self.pos} (line {self._line(self.pos)})"
-            )
 
     def _parse_array_body(self, prefix: str) -> None:
         index = 0

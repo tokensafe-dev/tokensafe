@@ -93,6 +93,7 @@ from tokensafe.mcp._shared import (
     _host_agent_hint,
     _mcp_session_id,
     _delivered_session_id,
+    _window_key,
     _LAST_GOOD_WORKSPACE,
     _remember_workspace_root,
     _cwd_is_workspace,
@@ -228,7 +229,7 @@ def _autoscope_edits(edits: Any, cwd: str) -> Tuple[Any, List[str]]:
             continue
         rel = str(edit.get("path"))
         abs_path = rel if fget("os", os).path.isabs(rel) else fget("os", os).path.join(cwd, rel)
-        key = fget("os", os).path.realpath(abs_path)
+        key = fget("_window_key", _window_key)(abs_path)
         with fget("_LAST_READ_WINDOWS_LOCK", _LAST_READ_WINDOWS_LOCK):
             has_windows = bool(fget("_LAST_READ_WINDOWS", _LAST_READ_WINDOWS).get(key))
         if not has_windows:
@@ -413,6 +414,50 @@ def handle_apply_edits(name: str, args: dict, tracker: Any, quota: dict, is_quot
                             "edits": [{"path": "src/app.py", "hunks": [{"target": "old", "replacement": ["new"]}]}],
                         },
                     )
+        # Per-edit `verify` (and other top-level params) used to be ignored: the
+        # session log shows {"path":..., "verify":"off"} inside edits[], which
+        # re-ran pytest and returned a red verdict that told the caller to pass
+        # verify='off' -- exactly what it had already sent. Promote a uniform
+        # per-edit verify and name misplaced top-level keys instead of silently
+        # accepting them.
+        _EDIT_KEYS = {"path", "hunks", "create", "overwrite", "file", "filename", "target_file"}
+        _TOP_LEVEL_KEYS = {"verify", "verify_timeout_sec", "strict_verify", "best_effort",
+                           "dry_run", "cwd", "root"}
+        misplaced = []
+        per_edit_verify = []
+        if isinstance(edits, list):
+            for index, edit in enumerate(edits):
+                if not isinstance(edit, dict):
+                    continue
+                for key in list(edit):
+                    if key in _TOP_LEVEL_KEYS:
+                        if key == "verify":
+                            per_edit_verify.append(edit.pop(key))
+                        else:
+                            misplaced.append(f"edits[{index}].{key}")
+        if misplaced:
+            return fget("_input_error", _input_error)(
+                "apply_edits",
+                f"{', '.join(misplaced)} must be a top-level parameter of apply_edits, not a field inside an edit object",
+                fix="move verify/strict_verify/best_effort/dry_run/cwd/root/verify_timeout_sec to the top level next to `edits`",
+                example={"root": args.get("root") or args.get("cwd") or fget("_workspace_root", _workspace_root)() or "/abs/repo",
+                         "verify": "off",
+                         "edits": [{"path": "src/app.py", "hunks": [{"target": "old", "replacement": ["new"]}]}]},
+            )
+        if per_edit_verify and args.get("verify") in (None, ""):
+            distinct = []
+            for option in per_edit_verify:
+                marker = option.strip().lower() if isinstance(option, str) else option
+                if marker not in distinct:
+                    distinct.append(marker)
+            if len(distinct) <= 1:
+                args["verify"] = per_edit_verify[0]
+            else:
+                return fget("_input_error", _input_error)(
+                    "apply_edits",
+                    f"conflicting per-edit verify values: {', '.join(str(v) for v in distinct)}",
+                    fix="pass one top-level `verify` instead of a different one per edit",
+                )
         best_effort = bool(args.get("best_effort", False))
         dry_run = bool(args.get("dry_run", False))
         verify = args.get("verify")
@@ -650,7 +695,8 @@ def handle_apply_edits(name: str, args: dict, tracker: Any, quota: dict, is_quot
             # sent agents into re-applying an edit that was already on disk.
             lines.append(
                 f"✔ Applied {res.get('applied_count', 0)} file(s); ✖ inline verify failed — edits kept "
-                "(strict_verify=true rolls back on a red verify)."
+                f"(strict_verify={'true' if strict_verify else 'false'}; "
+                "strict_verify=true rolls back on a red verify)."
             )
         elif verify_red and not edit_errors and res.get("rolled_back"):
             lines.append("✖ Inline verify failed — edits rolled back (strict_verify).")
@@ -945,7 +991,13 @@ def handle_apply_edits(name: str, args: dict, tracker: Any, quota: dict, is_quot
                     "oumv_supported": oumv_supported,
                 },
             )
-        if not res.get("success"):
+        edits_kept_red_verify = bool(
+            verify_red and not edit_errors and res.get("edits_applied") and not res.get("rolled_back")
+        )
+        # The edit landed: a red test verdict is a warning in the text, not an
+        # MCP tool error. Marking it isError made hosts hide the applied-files
+        # list and sent agents into re-applying an edit already on disk.
+        if not res.get("success") and not edits_kept_red_verify:
             out_msg["isError"] = True
         return out_msg
     except Exception as e:
