@@ -162,6 +162,10 @@ class CommandRepairHookIntegrationTest(unittest.TestCase):
         self.assertIn("set -o pipefail", out["updatedInput"]["command"])
         self.assertIn("pytest tests/", out["updatedInput"]["command"])
         self.assertNotIn("Retry with:", out["permissionDecisionReason"])
+        # The reason surfaces the rewrite details (old → new) for the transcript.
+        self.assertIn("→", out["permissionDecisionReason"])
+        self.assertIn("pytest tests/", out["permissionDecisionReason"])
+        self.assertIn("pipefail", out["permissionDecisionReason"])
 
     def test_antigravity_hook_overwrites_even_with_zero_saved_tokens(self):
         payload = {

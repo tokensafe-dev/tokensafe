@@ -374,5 +374,25 @@ class CommandFailureDetectorTest(unittest.TestCase):
         self.assertTrue(self.hook._command_failed("2", "whatever"))
 
 
+class TestRunnerFailureTest(unittest.TestCase):
+    def test_test_runner_failures_are_not_dead_ends(self):
+        from hooks.post_tool_use import _is_test_runner_command
+        for cmd in ("pytest -q tests/test_x.py", "python3 -m unittest discover tests",
+                    "npm test", "npm run test -- --watch=false", "go test ./...",
+                    "cargo test --lib", "npx vitest run", "tokensafe tests"):
+            self.assertTrue(_is_test_runner_command(cmd), cmd)
+        for cmd in ("npm run build", "cp a b", "python3 scripts/release.py"):
+            self.assertFalse(_is_test_runner_command(cmd), cmd)
+
+    def test_long_commands_keep_their_distinguishing_tail(self):
+        from hooks.post_tool_use import _failure_summary
+        prefix = "npm run build --workspace packages/checkout-service --configuration "
+        a = _failure_summary(prefix + "production-a", 1, "")
+        b = _failure_summary(prefix + "production-b", 1, "")
+        self.assertNotEqual(a, b)
+        self.assertIn("production-a", a)
+        self.assertIn("production-b", b)
+
+
 if __name__ == "__main__":
     unittest.main()

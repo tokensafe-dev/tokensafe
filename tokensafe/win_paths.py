@@ -117,6 +117,16 @@ _PLUGIN_SEGMENTS = (
     (".cursor", "extensions"),
     ("plugins", "tokensafe"),
     (".tokensafe",),
+    # Host application data, never a user workspace: Antigravity spawns MCP
+    # servers with its own state dir as cwd (and hooks report it as
+    # workspacePaths). Treating it as a project root made relative paths
+    # resolve inside the app dir and rejected the real repo as foreign.
+    (".gemini", "antigravity"),
+    (".antigravity",),
+    ("application support", "antigravity"),
+    ("application support", "google", "antigravity"),
+    ("appdata", "roaming", "antigravity"),
+    ("appdata", "local", "antigravity"),
 )
 
 

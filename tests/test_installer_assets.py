@@ -66,6 +66,15 @@ class WindowsInstallerAssetsTest(unittest.TestCase):
         self.assertIn(r'{app}\bin\tokensafe.py', source)
         self.assertIn(r'{app}\bin\agy-tokens.py', source)
 
+    def test_upgrade_wipes_the_bundled_skills_directory_first(self):
+        source = ISS_PATH.read_text(encoding="utf-8")
+        # [Files] never deletes a file that dropped out of the payload, so the
+        # pre-5.11 skill dir survived an upgrade in {app}\skills and was copied
+        # into the Antigravity plugin. Wipe it before [Files] restores it.
+        self.assertIn("\n[InstallDelete]", source)
+        install_delete = source.split("\n[InstallDelete]", 1)[1].split("\n[Files]", 1)[0]
+        self.assertIn(r'Type: filesandordirs; Name: "{app}\skills"', install_delete)
+
     def test_installer_runs_the_bootstrapper(self):
         source = ISS_PATH.read_text(encoding="utf-8")
         self.assertIn("bootstrap.ps1", source)

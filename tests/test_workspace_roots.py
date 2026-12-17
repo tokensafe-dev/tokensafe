@@ -68,6 +68,27 @@ class TestWorkspaceRoots(unittest.TestCase):
         self.assertIsNone(base)
         self.assertIn("span no single known root", err or "")
 
+    def test_antigravity_app_dir_is_never_a_workspace_root(self):
+        from tokensafe.paths import is_plugin_or_system_dir
+        for path in (
+            "/Users/me/.gemini/antigravity",
+            "/Users/me/.antigravity",
+            "C:/Users/me/AppData/Roaming/Antigravity",
+            "/Users/me/Library/Application Support/Antigravity",
+        ):
+            self.assertTrue(is_plugin_or_system_dir(path), path)
+        # A real directory under the host's state tree is still rejected by _clean.
+        from tokensafe.workspace_roots import _clean
+        fake_app = os.path.join(self.r1, ".gemini", "antigravity")
+        os.makedirs(fake_app, exist_ok=True)
+        self.assertIsNone(_clean(fake_app))
+
+    def test_not_found_relative_path_explains_the_resolution_bases(self):
+        resolved, _meta, err = resolve_input_path("missing_file.py", base=self.r1)
+        self.assertIsNone(resolved)
+        self.assertIn("is a relative path", err or "")
+        self.assertIn("known roots", err or "")
+
     def test_apply_edits_accepts_an_absolute_path_inside_a_root(self):
         from tokensafe import mcp_server
         target = os.path.join(self.r1, "src", "app.ts")

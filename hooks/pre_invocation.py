@@ -183,7 +183,11 @@ def _handle(payload: dict) -> dict:
         recent_events = {}
     inject_steps = []
     workspace_paths = payload.get("workspacePaths") if isinstance(payload.get("workspacePaths"), list) else []
-    hook_cwd = str(payload.get("cwd") or (workspace_paths[0] if workspace_paths else "") or os.getcwd())
+    try:
+        from tokensafe.paths import pick_workspace_root
+        hook_cwd = pick_workspace_root(workspace_paths, str(payload.get("cwd") or ""))
+    except Exception:
+        hook_cwd = str((workspace_paths[0] if workspace_paths else "") or payload.get("cwd") or os.getcwd())
 
     # Cross-process hint the MCP server reads when no per-call PreToolUse
     # marker exists (single live conversation for this workspace only).
