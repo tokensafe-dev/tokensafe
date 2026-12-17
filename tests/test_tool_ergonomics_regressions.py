@@ -378,5 +378,19 @@ class TestSmartReadMissingPathRetryExample(_RepoFixture):
         self.assertFalse(retried.get("isError"), _text(retried))
 
 
+class TestScopedSearchAbsoluteMissingPath(_RepoFixture):
+    """An absolute path that does not exist must say so, with a near miss."""
+
+    def test_absolute_missing_file_suggests_the_sibling(self):
+        missing = os.path.join(self.repo, "tokensafe", "batch_serch.py")
+        res = mcp.handle_tool_call("scoped_search", {"query": "x", "path": missing})
+        text = _text(res)
+        self.assertTrue(res.get("isError"), text)
+        self.assertNotIn("Invalid project path", text)
+        self.assertIn("does not exist", text)
+        self.assertIn("did you mean", text)
+        self.assertIn("batch_search.py", text)
+
+
 if __name__ == "__main__":
     unittest.main()

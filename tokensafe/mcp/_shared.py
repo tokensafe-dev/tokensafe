@@ -662,7 +662,9 @@ def _resolve_project_root(args: dict) -> Tuple[Optional[str], Optional[str]]:
     """
     Safely resolves the target project root without falling back to system root dirs or plugin dirs.
     """
-    target = args.get("root") or args.get("project_path") or args.get("root_dir") or args.get("path") or args.get("directory")
+    target = (args.get("root") or args.get("project_path") or args.get("root_dir")
+              or args.get("workspace_dir") or args.get("cwd") or args.get("path")
+              or args.get("directory"))
     active_ws = fget("_workspace_root", _workspace_root)()
 
     if target:
@@ -788,7 +790,8 @@ def _oumv_workspace_arg(args: dict, allow_path: bool = False) -> Tuple[Optional[
     default is the session scope or this server's own cwd — not the machine-wide
     marker another concurrent session may have just rewritten.
     """
-    raw = str(args.get("workspace_dir") or "").strip()
+    raw = str(args.get("workspace_dir") or args.get("root") or args.get("project_path")
+              or args.get("root_dir") or "").strip()
     if not raw and allow_path:
         raw = str(args.get("path") or "").strip()
     if not raw:
@@ -895,6 +898,15 @@ def _fallback_error(tool_name: str, reason: str, hint: str = "") -> dict:
         advice = (
             "Verify the target file on disk (edits may already be written if verification timed out), "
             "or retry with verify='off' / a larger verify_timeout_sec."
+        )
+    elif "unsafe or internal URL" in clean_reason:
+        # An SSRF refusal is deliberate, not a flaky fetch: name the supported
+        # route for a local dev server instead of telling the caller to retry
+        # a raw read of the same URL on another tool.
+        advice = (
+            "read_web_page intentionally refuses localhost and private-network URLs (SSRF guard). "
+            "For a local dev server use oumv(action='observe', target=url) or a bounded "
+            "`curl -s <url> | head -c 4000` through run_command."
         )
     else:
         advice = (
@@ -1403,7 +1415,8 @@ def _oumv_read_mode() -> str:
 
 
 def _oumv_workspace_from_args(args: Dict[str, Any]) -> str:
-    return str(args.get("root") or args.get("cwd") or "") or (fget("_workspace_root", _workspace_root)() or "")
+    return str(args.get("root") or args.get("project_path") or args.get("workspace_dir")
+               or args.get("cwd") or "") or (fget("_workspace_root", _workspace_root)() or "")
 
 
 def _oumv_live(workspace: str) -> bool:

@@ -1469,7 +1469,7 @@ def _tighten_run_helper_schema() -> None:
     the schema offered no way to name the project, so two dict calls in the
     2026-12-04 transcripts dead-ended there and the catalogs were read raw.
     """
-    for tool in fget("TOOLS", TOOLS):
+    for tool in [*fget("TOOLS", TOOLS), *fget("FULL_TOOLS", FULL_TOOLS)]:
         if tool.get("name") != "run_helper":
             continue
         props = tool["inputSchema"]["properties"]
@@ -1478,6 +1478,11 @@ def _tighten_run_helper_schema() -> None:
             "description": "Project root for dict/deps/diff/compute when the server cwd is not the project",
         }
         props["cwd"] = {"type": "string", "description": "Alias of root"}
+        # The rest of the tool surface calls the same thing project_path or
+        # workspace_dir; an agent that reuses that spelling here had it dropped
+        # and the helper resolved against the server cwd instead (2026-12-16).
+        props["project_path"] = {"type": "string", "description": "Alias of root"}
+        props["workspace_dir"] = {"type": "string", "description": "Alias of root"}
 
 
 _tighten_run_helper_schema()

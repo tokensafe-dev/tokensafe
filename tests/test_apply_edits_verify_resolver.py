@@ -53,6 +53,20 @@ class VerifyResolverTest(unittest.TestCase):
             ["python3", "-m", "pytest", "-q"],
         )
 
+    def test_a_js_subproject_edit_does_not_run_the_python_suite(self):
+        # 2026-12-16: a workspace root holding a Python repo next to a vite app
+        # ran the root pytest for a .tsx edit and reported its fixture collection
+        # error (docs/eval-fixtures/shop-bug) as a failed verify of a good edit.
+        self._write("conftest.py", "")
+        self._write("site/package.json", json.dumps({"scripts": {"build": "vite build"}}))
+        self._write("site/src/App.tsx", "export const A = 1\n")
+        self.assertIsNone(detect_verify_command(self.root, files=["site/src/App.tsx"]))
+        # A Python edit in the root project still resolves a runner.
+        self._write("pkg/mod.py", "x = 1\n")
+        self._write("tests/test_mod.py", "import unittest\n")
+        py_argv = detect_verify_command(self.root, files=["pkg/mod.py"])
+        self.assertIsNotNone(py_argv)
+
     def test_the_inline_budget_stays_below_the_client_deadline(self):
         with mock.patch.dict(os.environ, {"TOKENSAFE_TOOL_TIMEOUT": "30"}, clear=False):
             os.environ.pop("TOKENSAFE_VERIFY_TIMEOUT", None)

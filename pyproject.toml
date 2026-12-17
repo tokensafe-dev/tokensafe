@@ -125,3 +125,9 @@ layers = [
     "tokensafe.context_index",
     "tokensafe.repo_layout",
 ]
+
+[tool.pytest.ini_options]
+# `docs/eval-fixtures/` holds deliberately buggy sample projects for evaluation:
+# collecting them from the repo root aborted the suite with ModuleNotFoundError
+# (2026-12-16). Run a fixture explicitly with `pytest docs/eval-fixtures/<name>`.
+testpaths = ["tests"]

@@ -839,7 +839,10 @@ class TestMCPServer(unittest.TestCase):
     def test_read_web_page_mcp_call(self):
         res = handle_tool_call("read_web_page", {"url": "http://127.0.0.1:80/probe"})
         # Refused internal SSRF probe triggers fail-safe error message
-        self.assertIn("Refused to fetch potentially unsafe or internal URL", res["content"][0]["text"])
+        text = res["content"][0]["text"]
+        self.assertIn("Refused to fetch potentially unsafe or internal URL", text)
+        self.assertIn("localhost", text)
+        self.assertIn("oumv(action='observe'", text)
 
     @patch("tokensafe.license_manager.LicenseManager.check_quota", return_value={"is_quota_exceeded": False})
     def test_get_architecture_graph_mcp_call(self, _mock_quota):

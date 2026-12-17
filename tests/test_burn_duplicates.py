@@ -82,6 +82,20 @@ class SchemaMoneyTest(unittest.TestCase):
         messages = self._messages(self._snapshot(4000, "some-unlisted-model"))
         self.assertNotIn("tool_schema_bloat", messages)
 
+    def test_an_unpriced_host_dominated_schema_names_no_mcp_lever(self):
+        snapshot = {
+            "tool_schema_tokens": 22000,
+            "model": "some-unlisted-model",
+            "tool_schema_by_server": {
+                "host": {"tools": 60, "tokens": 17000},
+                "tokensafe": {"tools": 12, "tokens": 5000},
+            },
+        }
+        message = self._messages(snapshot)["tool_schema_bloat"]
+        self.assertIn("host-native tools alone", message)
+        self.assertIn("cannot clear this", message)
+        self.assertNotIn("Disable unused MCP servers", message)
+
     def test_the_money_threshold_is_configurable(self):
         with patch.dict(os.environ, {"TOKENSAFE_TOOL_SCHEMA_MIN_USD": "5"}):
             messages = self._messages(self._snapshot(20000, "deepseek-chat"))

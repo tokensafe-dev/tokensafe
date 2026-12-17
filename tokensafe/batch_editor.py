@@ -1007,7 +1007,7 @@ def _resolve_with_scope(
     an edit in another project collected unrelated tests. ``scope_dir`` is where
     the command must run and where edited paths are relative to.
     """
-    from tokensafe.project_commands import resolve_for_files
+    from tokensafe.project_commands import project_roots, resolve_for_files
 
     resolved, scope_dir, scope_files = resolve_for_files(base_dir, "test", files=files)
     if resolved.argv is None:
@@ -1015,6 +1015,25 @@ def _resolve_with_scope(
         return None, skip_note or resolved.note, resolved.source, scope_dir, scope_files
     argv = list(resolved.argv)
     note = resolved.note
+    if _is_pytest_argv(argv) or _is_unittest_argv(argv):
+        # A Python runner cannot verify a TypeScript/CSS edit from a sibling project.
+        # The workspace root declares pytest, so an edit in a JS sub-project ran the
+        # whole Python suite and reported its collection error as a failed verify
+        # (2026-12-16: a .tsx edit in tokensafe-site was marked FAIL on a fixture
+        # import). Only a non-Python edit that belongs to its own sub-project skips:
+        # a non-Python file in the Python project itself still runs the suite.
+        edited_now = [str(f) for f in (scope_files or []) if str(f).strip()]
+        if edited_now and not any(f.endswith(".py") for f in edited_now):
+            foreign = [r for r in project_roots(scope_dir, edited_now)
+                       if os.path.normcase(r) != os.path.normcase(scope_dir)]
+            if foreign:
+                _cmd = " ".join(argv[:2])
+                return None, (
+                    "the edited files belong to another project ("
+                    f"{os.path.relpath(foreign[0], scope_dir)}) that the Python test command "
+                    f"({_cmd}) cannot verify — auto-verify skipped "
+                    "(pass verify='<command>' to run it anyway)"
+                ), resolved.source, scope_dir, scope_files
     if _is_pytest_argv(argv):
         # Tests, not the edited sources: `pytest -q pkg/module.py` collects
         # nothing and exits 5, which used to be reported as a failed verify.
@@ -1483,7 +1502,7 @@ def _execute_batch_edits_impl(
                 real_base, files=requested, with_source=True
             )
             if verified_argv:
-                from tokensafe.project_commands import resolve_for_files
+                from tokensafe.project_commands import project_roots, resolve_for_files
 
                 # Run in the edited files' own project: a scoped command (`npm test`
                 # in a nested package) would fail from the workspace root, and the

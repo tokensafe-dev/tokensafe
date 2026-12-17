@@ -1061,8 +1061,10 @@ def handle_smart_read_file(name: str, args: dict, tracker: Any, quota: dict, is_
             return {"content": [{"type": "text", "text": rendered}]}
 
     active_ws = fget("_workspace_root", _workspace_root)()
+    explicit_root = (args.get("root") or args.get("project_path")
+                     or args.get("workspace_dir") or args.get("cwd"))
     if path:
-        bases = [args.get("root") or args.get("cwd"), active_ws]
+        bases = [explicit_root, active_ws]
         resolved, _meta_info, resolve_err = fget("resolve_input_path", resolve_input_path)(
             path,
             base=bases,
@@ -1094,7 +1096,7 @@ def handle_smart_read_file(name: str, args: dict, tracker: Any, quota: dict, is_
         )
     blocked_read = fget("_blocked_sensitive_read_path", _blocked_sensitive_read_path)(
         path,
-        allowed_roots=[r for r in [args.get("root") or args.get("cwd"), active_ws, *fget("known_roots", known_roots)()] if r],
+        allowed_roots=[r for r in [args.get("root") or args.get("project_path") or args.get("workspace_dir") or args.get("cwd"), active_ws, *fget("known_roots", known_roots)()] if r],
     )
     if blocked_read:
         return fget("_input_error", _input_error)(
