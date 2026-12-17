@@ -169,3 +169,15 @@ class TokenCounter:
 def count_tokens(text: Optional[str]) -> int:
     """Convenience helper."""
     return TokenCounter.count(text)
+
+
+def estimate_tokens(text: Optional[str]) -> int:
+    """Deterministic BPE estimate, independent of optional tiktoken.
+
+    Used by budget gates: tiktoken is an optional install, so exact counts
+    differ between developer machines and CI runners. Keeping the heuristic
+    here makes a committed baseline comparable everywhere.
+    """
+    if not text:
+        return 0
+    return TokenCounter._estimate_tokens(text)

@@ -36,7 +36,7 @@ def handle_review(command: str, args: List[str], cli: Any) -> None:
 
     if sub in ("help", "--help") or "--help" in args or "-h" in args:
         print(
-            "\n  tokensafe review [run|init|mode|status|stats|explain|policy|owners|fix|waive|freeze|rollout|audit|outcomes]\n"
+            "\n  tokensafe review [run|init|mode|status|stats|calibrate|explain|policy|owners|fix|waive|freeze|rollout|audit|outcomes]\n"
             "                    [export-bundle|verify-bundle|link|unlink|github-app-serve|github-app-post|gitlab-post|gitlab-serve]\n"
             "  Options: [--project PATH] [--base REF] [--head REF] [--staged]\n"
             "           [--json] [--markdown] [--critic] [--no-critic] [--critic-bundle] [--test-cmd CMD]\n"
@@ -46,6 +46,8 @@ def handle_review(command: str, args: List[str], cli: Any) -> None:
             "           tokensafe review verify-bundle --bundle FILE --expected-sha256 HEX --allow-execution [--json]\n"
             "  Modes:   tokensafe review mode <dry_run|enforce> [--auto-merge-tier0 on|off]\n"
             "  Rollout: tokensafe review rollout [status|promote] | freeze on|off [--reason TEXT]\n"
+            "  Stats:   tokensafe review stats [--json]\n"
+            "  What-If: tokensafe review calibrate [--threshold N | --sweep STEP] [--min-sample N] [--json]\n"
             "  Owners:  tokensafe review owners [--author LOGIN] [--json]\n"
             "  Fix:     tokensafe review fix [--apply] [--allow-tier2] [--no-formatter] [--json]\n"
             "  Waivers: tokensafe review waive --reason TEXT [--ttl-hours 24] [--list|--revoke ID]\n"
@@ -314,6 +316,64 @@ def handle_review(command: str, args: List[str], cli: Any) -> None:
             )
         print(f"  Audit chain: {'ok' if payload['chain']['chain_ok'] else 'BROKEN'} "
               f"(head {payload['chain']['chain_head'] or '-'})\n")
+        return
+
+    if sub == "calibrate":
+        from tokensafe import review_calibrate, review_store
+
+        cfg = review_policy.load_config(ws)
+        store = review_store.ReviewStore(
+            os.environ.get("TOKENSAFE_REVIEW_REPO") or os.path.basename(os.path.abspath(ws))
+        )
+        limit = int(_opt_val("--limit", "2000") or 2000)
+        min_sample = int(
+            _opt_val("--min-sample", "")
+            or (cfg.get("roi") or {}).get("min_sample")
+            or 30
+        )
+        decisions = store.decisions(limit)
+        outcomes = store.outcomes(limit)
+        payload = {
+            "repo": store.repo,
+            "source": "local",
+            "read_only": True,
+            "min_sample": min_sample,
+        }
+        sweep_raw = _opt_val("--sweep")
+        if sweep_raw is not None:
+            step = max(1, int(sweep_raw or 5))
+            rows = review_calibrate.simulate_sweep(
+                decisions, outcomes, step=step, min_sample=min_sample
+            )
+            payload.update({"mode": "sweep", "step": step, "rows": rows})
+        else:
+            current = int(cfg.get("tier0_max_score") or 20)
+            thresh_raw = _opt_val("--threshold")
+            threshold = int(thresh_raw) if thresh_raw is not None else current
+            payload.update({
+                "mode": "single",
+                "current_threshold": current,
+                **review_calibrate.simulate_threshold(
+                    decisions, outcomes, threshold, min_sample=min_sample
+                ),
+            })
+        if "--json" in args:
+            print(_json.dumps(payload, indent=2, ensure_ascii=False))
+            return
+        print(f"\nTokenSafe Review What-If calibration ({store.repo}) — read-only")
+        rows = payload["rows"] if payload["mode"] == "sweep" else [payload]
+        print(f"  {'score<=':<8} {'Tier0 share':>11} {'merged':>6} {'dirty':>6} {'dirty share (95% CI)':>24}  enough")
+        for row in rows:
+            ci = row["dirty_share_ci"]
+            print(
+                f"  {row['threshold']:<8} {row['pr_to_tier0_share']:>10.1%} {row['n_merged']:>6} "
+                f"{row['dirty']:>6} {row['dirty_share']:>8.1%} ({ci[0]:.1%}–{ci[1]:.1%})"
+                f"  {'yes' if row['sample_sufficient'] else 'no'}"
+            )
+        if payload["mode"] == "single":
+            print(f"  baseline: tier_0 share {payload['baseline_tier0_share']:.1%}, "
+                  f"dirty share {payload['baseline_dirty_share']:.1%}")
+        print()
         return
 
     if sub == "owners":

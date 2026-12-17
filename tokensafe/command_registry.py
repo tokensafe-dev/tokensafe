@@ -102,7 +102,7 @@ COMMANDS: Tuple[Command, ...] = (
                "browser through `tokensafe panel`.",
        examples=("tokensafe desktop", "tokensafe desktop --where")),
     _c("doctor", "Audit MCP/skill/rules overhead, repair configs, audit prompts.",
-       _GS, "tokensafe doctor [--fix | --cleanup | --prod [--url URL] | prompt-audit [DIR] [--json]]",
+       _GS, "tokensafe doctor [--fix|--cleanup|--prod|prompt-audit|hook-budget] [--json]",
        aliases=("audit", "tax"),
        details="Reports per-host capabilities, conflicting tools and static context tax, "
                "then optionally fixes ghost tokens, orphan hooks and prod permissions."),

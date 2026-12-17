@@ -7,6 +7,8 @@ import re
 from typing import List
 
 from tokensafe.review_gate import ReviewReport
+from tokensafe import review_coach
+from tokensafe import review_coach
 
 STICKY_COMMENT_MARKER = "<!-- tokensafe-review-brief -->"
 _VERDICT_HASH_RE = re.compile(r"<!--\s*tokensafe-verdict-hash:([a-f0-9]{8,64})\s*-->")
@@ -147,6 +149,11 @@ def render_markdown(report: ReviewReport) -> str:
             "</details>",
         ])
 
+    coach_lines = review_coach.render_plan(a)
+    if coach_lines:
+        lines.extend(["", "#### Tier-0 Coach: Suggested PR Split"])
+        lines.extend(f"- {line}" for line in coach_lines)
+
     if report.mode == "dry_run":
         est_min = _EST_SAVED_MIN.get(report.tier, 0) if report.gate_passed else 0
         lines.extend([
@@ -201,6 +208,12 @@ def render_terminal(report: ReviewReport) -> str:
                 f"    - {report.critic_findings_dropped} semantic critic finding(s) dropped: "
                 "no matching quoted diff line"
             )
+
+    coach_lines = review_coach.render_plan(a)
+    if coach_lines:
+        lines.append(f"\n  {bold}Tier-0 Coach (advisory split):{reset}")
+        for line in coach_lines:
+            lines.append(f"    {line}")
 
     if report.mode == "dry_run":
         est_min = _EST_SAVED_MIN.get(report.tier, 0) if report.gate_passed else 0

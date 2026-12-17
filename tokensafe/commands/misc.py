@@ -266,6 +266,32 @@ def handle_doctor(command: str, args: List[str], cli: Any) -> None:
             print("\n" + _prompt_audit.render(_report))
         return
 
+    # `doctor --hook-budget` measures model-visible hook injections against
+    # token budgets. Read-only: report first, exit 1 only with --strict.
+    if "--hook-budget" in args or "hook-budget" in args:
+        from tokensafe import hook_budget as _hook_budget
+        _baseline = None
+        for _i, _arg in enumerate(args):
+            if _arg == "--baseline" and _i + 1 < len(args):
+                _baseline = args[_i + 1]
+            elif _arg.startswith("--baseline="):
+                _baseline = _arg.split("=", 1)[1]
+            elif _arg == "--budgets" and _i + 1 < len(args):
+                _hook_budget.DEFAULT_BUDGETS.update(_hook_budget.load_budgets(args[_i + 1]))
+            elif _arg.startswith("--budgets="):
+                _hook_budget.DEFAULT_BUDGETS.update(_hook_budget.load_budgets(_arg.split("=", 1)[1]))
+        _payload = _hook_budget.report_payload(
+            _hook_budget.measure_hook_payloads(),
+            baseline=_hook_budget.load_baseline(_baseline),
+        )
+        if "--json" in args:
+            print(json.dumps(_payload, indent=2, ensure_ascii=False))
+        else:
+            print(_hook_budget.render_report(_payload))
+        if "--strict" in args and not _payload.get("gate_ok"):
+            sys.exit(1)
+        return
+
     if "--fix" in args:
         print("\n\033[1m\033[36m🔧 TOKENSAFE ENVIRONMENT AUTO-FIX 🔧\033[0m\n")
         if os.name == "nt":

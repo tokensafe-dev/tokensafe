@@ -1,0 +1,24 @@
+{
+  "note": "Ratchet ceilings for hook injection tokens; regenerate with scripts/bench_hook_budget.py --write-baseline.",
+  "rows": {
+    "antigravity:PreInvocation:new_turn": 38,
+    "antigravity:PreInvocation:tool_loop": 0,
+    "antigravity:PreToolUse:allow": 0,
+    "antigravity:PreToolUse:deny": 49,
+    "antigravity:SessionStart:default": 1675,
+    "antigravity:Stop:budget_nudge": 52,
+    "claude_code:PostToolUse:default": 48,
+    "claude_code:PreToolUse:allow": 0,
+    "claude_code:PreToolUse:deny": 9,
+    "claude_code:SessionStart:default": 1375,
+    "claude_code:UserPromptSubmit:default": 0,
+    "kimi:PostToolUse:default": 48,
+    "kimi:PreToolUse:deny": 9,
+    "kimi:SessionStart:default": 1208,
+    "kimi:UserPromptSubmit:default": 0,
+    "zcode:PostToolUse:default": 48,
+    "zcode:PreToolUse:deny": 9,
+    "zcode:SessionStart:default": 1375,
+    "zcode:UserPromptSubmit:default": 0
+  }
+}

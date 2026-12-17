@@ -171,6 +171,39 @@ def get_installation_token(
     return tok
 
 
+_MAX_ANNOTATIONS = 50
+
+
+def build_review_annotations(report: ReviewReport, limit: int = _MAX_ANNOTATIONS) -> List[Dict[str, Any]]:
+    """Inline Check Run annotations for findings that land inside diff hunks."""
+    ranges: Dict[str, List[Tuple[int, int]]] = {}
+    for cf in report.assessment.files:
+        for hunk in cf.hunks:
+            start = max(1, int(hunk.new_start or 1))
+            count = max(1, int(hunk.new_count or 0))
+            ranges.setdefault(cf.path, []).append((start, start + count - 1))
+    annotations: List[Dict[str, Any]] = []
+    for finding in report.findings:
+        if len(annotations) >= limit:
+            break
+        line = int(finding.line or 0)
+        if line <= 0:
+            continue
+        spans = ranges.get(finding.file) or []
+        if not any(start <= line <= end for start, end in spans):
+            continue
+        level = "failure" if str(finding.severity).lower() == "blocker" else "warning"
+        annotations.append({
+            "path": finding.file,
+            "start_line": line,
+            "end_line": line,
+            "annotation_level": level,
+            "title": f"{finding.category}: {finding.severity}"[:255],
+            "message": (finding.message + (f" Hint: {finding.fix_hint}" if finding.fix_hint else ""))[:65000],
+        })
+    return annotations
+
+
 def build_github_check_payload(report: ReviewReport, head_sha: str) -> Dict[str, Any]:
     """Build GitHub Check Run payload for `TokenSafe Review Gate`."""
     if not report.allowed:
@@ -205,15 +238,19 @@ def build_github_check_payload(report: ReviewReport, head_sha: str) -> Dict[str,
         conclusion = "success"
         title = f"{tier_label} — Gate passed (score {report.assessment.score}/100)"
 
+    output: Dict[str, Any] = {
+        "title": title[:255],
+        "summary": render_markdown(report)[:65000],
+    }
+    annotations = build_review_annotations(report)
+    if annotations:
+        output["annotations"] = annotations
     return {
         "name": "TokenSafe Review Gate",
         "head_sha": head_sha,
         "status": "completed",
         "conclusion": conclusion,
-        "output": {
-            "title": title[:255],
-            "summary": render_markdown(report)[:65000],
-        },
+        "output": output,
     }
 
 
@@ -269,18 +306,45 @@ def _sync_tier_labels(owner: str, repo: str, pr_number: int, token: str, target_
     return {"label": desired, "status": 200, "unchanged": True}
 
 
+def _split_reviewer_targets(logins: List[str]) -> Tuple[List[str], List[str]]:
+    """Separate user logins from `@org/team` mentions (team slug only for the API)."""
+    users: List[str] = []
+    teams: List[str] = []
+    for raw in logins:
+        value = str(raw or "").strip()
+        if not value:
+            continue
+        if value.startswith("@"):
+            slug = value[1:].split("/")[-1]
+            if slug and slug not in teams:
+                teams.append(slug)
+            continue
+        if value not in users:
+            users.append(value)
+    return users, teams
+
+
 def _request_reviewers(owner: str, repo: str, pr_number: int, token: str, logins: List[str]) -> Dict[str, Any]:
-    """Ask the routed logins for review (tier_1/2 only; tier_0 is noise)."""
-    wanted = [login for login in logins if login]
-    if not wanted:
+    """Ask the routed users/teams for review (tier_1/2 only; tier_0 is noise)."""
+    users, teams = _split_reviewer_targets(logins)
+    if not users and not teams:
         return {"skipped": True, "reason": "no reviewers routed"}
+    body: Dict[str, Any] = {}
+    if users:
+        body["reviewers"] = users
+    if teams:
+        body["team_reviewers"] = teams
     status, data = _gh_request(
         "POST",
         f"{_github_api_base()}/repos/{owner}/{repo}/pulls/{pr_number}/requested_reviewers",
         token,
-        body={"reviewers": wanted},
+        body=body,
     )
-    return {"status": status, "requested": wanted, "error": (data or {}).get("message") if isinstance(data, dict) else None}
+    result: Dict[str, Any] = {"status": status, "requested": users}
+    if teams:
+        result["requested_teams"] = teams
+    result["error"] = (data or {}).get("message") if isinstance(data, dict) else None
+    return result
 
 
 def _enable_auto_merge(pr_node_id: str, token: str) -> Dict[str, Any]:
