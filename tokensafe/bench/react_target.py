@@ -14,9 +14,11 @@ from __future__ import annotations
 
 import json
 import os
+import queue
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -70,6 +72,9 @@ TASKS: Dict[str, Dict[str, Any]] = {
 
 
 OUMV_STDIO = AGENT_DOM / "packages" / "vite" / "scripts" / "oumv-stdio.mjs"
+# A cold `npx tsx` verify plus the adapter's own child can sit for minutes; the
+# oracle itself is bounded at 300 s, so the adapter read deadline matches it.
+ADAPTER_TIMEOUT_SECONDS = 300.0
 
 
 class OumvStdio:
@@ -81,16 +86,41 @@ class OumvStdio:
     """
 
     def __init__(self, root: Path):
-        self.proc = subprocess.Popen(
-            ["node", str(OUMV_STDIO), "--root", str(root)],
+        self._root = root
+        self._id = 0
+        self._session: Optional[str] = None
+        self._lines: "queue.Queue[str]" = queue.Queue()
+        self.proc = self._start()
+
+    def _start(self) -> subprocess.Popen:
+        proc = subprocess.Popen(
+            ["node", str(OUMV_STDIO), "--root", str(self._root)],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
             cwd=str(AGENT_DOM),
         )
-        self._id = 0
-        self._session: Optional[str] = None
+        # A hung adapter call (a cold npx tsx verify, a stuck child) must not stall
+        # the whole run: read with a deadline and restart the process on expiry.
+        lines: "queue.Queue[str]" = queue.Queue()
+        def _pump(stream: Any = proc.stdout, sink: "queue.Queue[str]" = lines) -> None:
+            try:
+                for chunk in iter(stream.readline, ""):
+                    sink.put(chunk)
+            finally:
+                sink.put("")
+        threading.Thread(target=_pump, daemon=True).start()
+        self._lines = lines
+        return proc
+
+    def _restart(self) -> None:
+        self._session = None
+        try:
+            self.proc.kill()
+        except Exception:
+            pass
+        self.proc = self._start()
 
     def _send(self, method: str, params: Dict[str, Any]) -> Dict[str, Any]:
         self._id += 1
@@ -98,9 +128,14 @@ class OumvStdio:
         try:
             self.proc.stdin.write(json.dumps(payload) + "\n")
             self.proc.stdin.flush()
-            line = self.proc.stdout.readline()
         except (BrokenPipeError, ValueError) as exc:
             return {"error": {"message": f"OUMV adapter is not running: {exc}"}}
+        try:
+            line = self._lines.get(timeout=ADAPTER_TIMEOUT_SECONDS)
+        except queue.Empty:
+            # The stream is desynced after a timeout: the next call restarts it.
+            self._restart()
+            return {"error": {"message": f"OUMV adapter timed out after {int(ADAPTER_TIMEOUT_SECONDS)}s"}}
         if not line:
             stderr = self.proc.stderr.read()[-300:] if self.proc.stderr else ""
             return {"error": {"message": f"OUMV adapter produced no output: {stderr}"}}
@@ -118,6 +153,8 @@ class OumvStdio:
 
     def request(self, method: str, params: Dict[str, Any]) -> Any:
         # Wire 1.11.0: a metered runtime requires the handshake session.
+        if self.proc.poll() is not None:
+            self._restart()
         if method != "oumv/handshake" and not self._session:
             self._handshake()
         call_params = params
@@ -611,7 +648,9 @@ SYSTEM_TOKENSAFE = (
     "call is wasted. The slice is exact file text: do not re-read_file to check it. (4) if verify fails, read "
     "the reported line and repeat (2)-(3). ts_repo_map is for an unfamiliar repository; skip it when the repro "
     "already names the component. Prefer these tools over list_files/read_file. Tests and adapter.ts are "
-    "read-only. Do not rewrite whole files."
+    "read-only. Do not rewrite whole files. Never open the oracle or the tests (src/bin/oracle-runner.ts, "
+    "src/oracle/*, test/): they are read-only and do not show the fix; verify=\"auto\" already runs the "
+    "oracle and returns its verdict."
 )
 
 SYSTEM_OUMV = (

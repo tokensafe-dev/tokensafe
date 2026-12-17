@@ -861,7 +861,8 @@ FOOTER_REMINDER_TEXT = (
     "Every TokenSafe tool result already carries the ⚡ **TokenSafe** line at its end — quote the one "
     "from the last result you saw (or call session_context(action='turn') for the JSON) at the end "
     "of every tool-using turn; never print 'MCP not attached' unless session_context is absent from "
-    "your tool list."
+    "your tool list. Print only that ⚡ line itself: no hashes, no ledger or cache hash references, "
+    "no tool-call syntax, no explanation around it."
 )
 
 # The two failures need different instructions: calling session_context does
@@ -873,7 +874,9 @@ FOOTER_UNPRINTED_TEXT = (
     "the footer it already had (it arrives with every TokenSafe tool result, and "
     "session_context(action='turn') returns it too), so the user saw no numbers. End every "
     "tool-using turn by quoting the latest ⚡ **TokenSafe** line verbatim; never print 'MCP not "
-    "attached' unless session_context is absent from your tool list."
+    "attached' unless session_context is absent from your tool list. Print only that ⚡ line "
+    "itself: no hashes, no ledger or cache hash references, no tool-call syntax, no explanation "
+    "around it."
 )
 
 _FOOTER_MARK = "⚡ **TokenSafe**"

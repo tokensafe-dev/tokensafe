@@ -167,6 +167,31 @@ class TestFooterUnits(unittest.TestCase):
         self.assertEqual(_short_tokens(16_350_000), "16.35M")
         self.assertEqual(_short_tokens(999), "999")
 
+    def test_footer_line_carries_no_service_tokens(self):
+        """The printed line is numbers only: no ledger, hash or call syntax.
+
+        The model is told to quote this line verbatim, so any service detail
+        that leaks here is repeated to the user (v8 report note).
+        """
+        t = self.tracker
+        t.record_event("convS", "TURN_START", 0, 0, {"root": "/w"}, conversation_id="convS")
+        t.record_event("mcp:s", "MCP_FOLD", 900, 200, {"tool": "smart_read_file"},
+                       measurement="estimated", conversation_id="convS")
+        t.record_event("mcp:s", "TOOL_CALL", 0, 0, {"tool": "smart_read_file"}, conversation_id="convS")
+        footer = t.get_turn_summary(root="/w", conversation_id="convS")["footer"]
+        self.assertTrue(footer.startswith("⚡ **TokenSafe**"), footer)
+        for token in ("ledger", "sha256", "hash=", "run_helper", "{", "}", "tool_call"):
+            self.assertNotIn(token, footer.lower(), f"{token!r} leaked into the footer: {footer}")
+
+    def test_footer_reminders_forbid_service_details(self):
+        from tokensafe import protocol_enforcement as pe
+        for text in (pe.FOOTER_REMINDER_TEXT, pe.FOOTER_UNPRINTED_TEXT):
+            low = text.lower()
+            self.assertIn("only that ⚡ line itself", low, text)
+            self.assertIn("no hashes", low, text)
+            self.assertIn("no ledger", low, text)
+            self.assertIn("no tool-call syntax", low, text)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -330,6 +330,8 @@ class _GraphSlicerMixin:
 
         if include_deps and local_deps:
             dep_lines: List[str] = []
+            seen_sig: Set[str] = set()
+            dep_omitted = 0
             for dsym in sorted(local_deps, key=lambda s: s.line_start):
                 if _overlaps_target(dsym):
                     continue
@@ -339,9 +341,16 @@ class _GraphSlicerMixin:
                         + "\n".join(lines[dsym.line_start - 1 : dsym.line_end])
                     )
                 else:
-                    dep_lines.append(
-                        f"{comment_prefix}   - L{dsym.line_start}: {dsym.signature}"
-                    )
+                    sig_line = f"{comment_prefix}   - L{dsym.line_start}: {dsym.signature}"
+                    if sig_line in seen_sig:
+                        continue
+                    if len(dep_lines) >= 12:
+                        dep_omitted += 1
+                        continue
+                    seen_sig.add(sig_line)
+                    dep_lines.append(sig_line)
+            if dep_omitted:
+                dep_lines.append(f"{comment_prefix}   - ... {dep_omitted} more dependency signature(s) omitted")
             if dep_lines:
                 parts.append(
                     f"{comment_prefix} 1-hop local dependencies:\n" + "\n".join(dep_lines)

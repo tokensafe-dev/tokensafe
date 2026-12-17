@@ -221,6 +221,20 @@ def _error_code(result: Any) -> Optional[str]:
     return str(error)[:80]
 
 
+ERROR_TEXT_CHARS = 600
+
+
+def _error_text(result: Any) -> str:
+    # Full reason kept in the artifact: the 80-char code hid why a hunk missed.
+    if not isinstance(result, dict) or "error" not in result:
+        return ""
+    error = result.get("error")
+    if isinstance(error, dict):
+        message = error.get("message") or error.get("reason") or error.get("code")
+        return str(message)[:ERROR_TEXT_CHARS] if message is not None else "error"
+    return str(error)[:ERROR_TEXT_CHARS]
+
+
 @dataclass
 class StepRecord:
     index: int
@@ -228,11 +242,24 @@ class StepRecord:
     result_chars: List[int] = field(default_factory=list)
     tool_args: List[str] = field(default_factory=list)
     error_codes: List[Optional[str]] = field(default_factory=list)
+    error_texts: List[str] = field(default_factory=list)
     duration_ms: float = 0.0
     usage: Dict[str, int] = field(default_factory=dict)
     oracle_passed: Optional[int] = None
     oracle_failed: List[str] = field(default_factory=list)
     note: str = ""
+
+
+def _fixed_context(system_prompt: str, task_prompt: str, tools: List[Dict[str, Any]]) -> Dict[str, Any]:
+    # Bytes of the per-request fixed payload plus a chars/4 token estimate.
+    schema_chars = len(json.dumps(tools, ensure_ascii=False))
+    return {
+        "tools_count": len(tools),
+        "system_chars": len(system_prompt),
+        "task_chars": len(task_prompt),
+        "tools_schema_chars": schema_chars,
+        "fixed_tokens_estimate": int((len(system_prompt) + len(task_prompt) + schema_chars) / 4),
+    }
 
 
 def run_agent(
@@ -306,6 +333,7 @@ def run_agent(
             record.result_chars.append(len(content))
             record.tool_args.append(_args_preview(args))
             record.error_codes.append(_error_code(result))
+            record.error_texts.append(_error_text(result))
             messages.append({
                 "role": "tool",
                 "tool_call_id": call.get("id", ""),
@@ -339,6 +367,7 @@ def run_agent(
         "usage": usage.as_dict(client.model),
         "tool_calls": tool_counts,
         "tool_result_chars": tool_chars,
+        "fixed_context": _fixed_context(system_prompt, task_prompt, tools),
         "steps": [
             {
                 "index": s.index,
@@ -346,6 +375,7 @@ def run_agent(
                 "result_chars": s.result_chars,
                 "tool_args": s.tool_args,
                 "error_codes": s.error_codes,
+                "error_texts": s.error_texts,
                 "duration_ms": s.duration_ms,
                 "usage": s.usage,
                 "oracle_passed": s.oracle_passed,

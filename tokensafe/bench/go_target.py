@@ -15,10 +15,12 @@ from __future__ import annotations
 
 import json
 import os
+import queue
 import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -31,6 +33,9 @@ COPY_ITEMS = ("go.mod", "go.sum", "tokensafe.go", "pkg", "benchmark", "cmd")
 SANDBOX_FILE = "benchmark/sandboxes/vanilla_gin/app.go"
 ALLOWED_WRITE_PREFIX = "benchmark/sandboxes/"
 MAX_TOOL_OUTPUT = 4000
+# A hung helper step must not stall the whole task (v8: one order-conflict-status
+# run sat 307 s in a single step).
+HELPER_TIMEOUT_SECONDS = 180.0
 
 TASKS: Dict[str, Dict[str, Any]] = {
     "product-create-status": {
@@ -258,6 +263,14 @@ class GoWorkspace:
         # oumv/verify would keep reporting the pristine app's behaviour.
         self.helper = self.dir.parent / "benchoumv"
         self._helper_built_at = 0.0
+        # One long-lived helper process per workspace (the React arm already keeps
+        # one): a fresh process per call paid a Go start and a handshake on every
+        # step and lost the runtime session between steps.
+        self._helper_proc: Optional[subprocess.Popen] = None
+        self._helper_session: Optional[str] = None
+        self._helper_lines: Optional["queue.Queue[str]"] = None
+        self._helper_stderr: List[str] = []
+        self._helper_req_id = 0
         self._mcp = None
         # Last line window the agent actually read per file (observe L3 / getSource).
         # A hunk that repeats can be scoped to it without guessing: the caller just
@@ -383,6 +396,23 @@ class GoWorkspace:
                 continue
         return newest
 
+    def _stop_helper(self) -> None:
+        proc = self._helper_proc
+        self._helper_proc = None
+        self._helper_session = None
+        self._helper_lines = None
+        if proc is None:
+            return
+        try:
+            if proc.stdin:
+                proc.stdin.close()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
     def _ensure_helper(self, rebuild: bool) -> Optional[Dict[str, Any]]:
         """Builds the workspace helper; rebuilds only when live code is requested."""
         if self.helper.exists() and (not rebuild or self._helper_built_at >= self._newest_source_mtime()):
@@ -392,6 +422,8 @@ class GoWorkspace:
             lines = ((proc.stderr or "") + (proc.stdout or "")).strip().splitlines()
             return {"error": {"code": -32002, "message": "BUILD_ERROR: " + (lines[-1] if lines else "build failed")[:300]}}
         self._helper_built_at = time.time()
+        # A rebuilt binary must serve the next call: the warm process is stale.
+        self._stop_helper()
         return None
 
     def oumv(self, method: str, params: Dict[str, Any]) -> Any:
@@ -406,11 +438,10 @@ class GoWorkspace:
         # Wire 1.11.0: a metered runtime requires the handshake session.
         return self._helper_request(method, params)
 
-    def _helper_request(self, method: str, params: Dict[str, Any]) -> Any:
-        # The helper serves one stdio process per call, and a runtime session lives
-        # in that process (wire 1.11.0). Drive it interactively: handshake, read the
-        # issued id, then send the real call with it.
-        needs_session = method not in ("oumv/handshake", "oumv/disconnect") and not params.get("sessionId")
+    def _helper_process(self) -> Optional[subprocess.Popen]:
+        if self._helper_proc is not None and self._helper_proc.poll() is None:
+            return self._helper_proc
+        self._stop_helper()
         try:
             proc = subprocess.Popen(
                 [str(self.helper)],
@@ -421,50 +452,82 @@ class GoWorkspace:
                 cwd=str(self.dir),
                 env={**os.environ, "APP_ENV": "development"},
             )
-        except OSError as exc:
-            return {"error": f"cannot start the oumv helper: {exc}"}
+        except OSError:
+            return None
         assert proc.stdin is not None and proc.stdout is not None
+        lines: "queue.Queue[str]" = queue.Queue()
+        def _pump(stream: Any = proc.stdout, sink: "queue.Queue[str]" = lines) -> None:
+            try:
+                for chunk in iter(stream.readline, ""):
+                    sink.put(chunk)
+            finally:
+                sink.put("")
+        threading.Thread(target=_pump, daemon=True).start()
+        if proc.stderr is not None:
+            def _drain(stream: Any = proc.stderr, sink: List[str] = self._helper_stderr) -> None:
+                for chunk in iter(stream.readline, ""):
+                    sink.append(chunk.rstrip())
+                    del sink[:-20]
+            threading.Thread(target=_drain, daemon=True).start()
+        self._helper_proc = proc
+        self._helper_lines = lines
+        # Wire 1.11.0: a metered runtime requires the handshake session; it lives
+        # as long as the process, so it is issued once per workspace.
+        body = self._helper_send("oumv/handshake", {"protocolVersion": "1.11.0"})
+        result = body.get("result")
+        if isinstance(result, dict) and result.get("sessionId"):
+            self._helper_session = str(result["sessionId"])
+        return proc
+
+    def _helper_send(self, method: str, params: Dict[str, Any]) -> Dict[str, Any]:
+        proc = self._helper_proc
+        lines = self._helper_lines
+        if proc is None or lines is None or proc.stdin is None:
+            return {"error": {"message": "oumv helper is not running"}}
+        self._helper_req_id += 1
+        request = {"jsonrpc": "2.0", "id": self._helper_req_id, "method": method, "params": params}
         try:
-            if needs_session:
-                proc.stdin.write(json.dumps({
-                    "jsonrpc": "2.0", "id": 0, "method": "oumv/handshake",
-                    "params": {"protocolVersion": "1.11.0"},
-                }) + "\n")
-                proc.stdin.flush()
-                issued = proc.stdout.readline()
-                try:
-                    session = (json.loads(issued).get("result") or {}).get("sessionId")
-                except (json.JSONDecodeError, AttributeError):
-                    session = None
-                if session:
-                    params = {**params, "sessionId": session}
-            request = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
             proc.stdin.write(json.dumps(request) + "\n")
             proc.stdin.flush()
-            line = proc.stdout.readline().strip()
-        finally:
-            try:
-                proc.stdin.close()
-            except OSError:
-                pass
-            try:
-                stderr = proc.stderr.read() if proc.stderr else ""
-                proc.wait(timeout=120)
-            except (OSError, subprocess.TimeoutExpired):
-                proc.kill()
-                stderr = ""
-        if not line:
-            return {"error": f"oumv helper produced no output: {(stderr or '')[:200]}"}
+        except (OSError, ValueError) as exc:
+            return {"error": {"message": f"oumv helper is not running: {exc}"}}
         try:
-            payload = json.loads(line)
+            line = lines.get(timeout=HELPER_TIMEOUT_SECONDS).strip()
+        except queue.Empty:
+            line = ""
+        if not line:
+            tail = (self._helper_stderr[-1] if self._helper_stderr else "")[:200]
+            self._stop_helper()
+            return {"error": {"message": f"oumv helper produced no output: {tail}"}}
+        try:
+            return json.loads(line)
         except json.JSONDecodeError:
-            return {"error": f"invalid JSON from helper: {line[:200]}"}
-        if payload.get("error"):
-            return {"error": payload["error"]}
-        result = payload.get("result")
-        if isinstance(result, dict):
-            self._remember_read_window(method, result)
-        return result
+            return {"error": {"message": f"invalid JSON from helper: {line[:200]}"}}
+
+    def _helper_request(self, method: str, params: Dict[str, Any]) -> Any:
+        # One warm helper process serves every call; the JSON-RPC session lives in
+        # that process, so the handshake happens once and the session id is reused.
+        for attempt in (1, 2):
+            if self._helper_process() is None:
+                return {"error": "cannot start the oumv helper"}
+            call_params = dict(params)
+            if method not in ("oumv/handshake", "oumv/disconnect") and "sessionId" not in call_params and self._helper_session:
+                call_params["sessionId"] = self._helper_session
+            payload = self._helper_send(method, call_params)
+            error = payload.get("error")
+            if attempt == 1 and error:
+                message = str(error.get("message", "") if isinstance(error, dict) else error)
+                # A dead or restarted process invalidates the session: restart once.
+                if "session" in message.lower() or "not running" in message or "no output" in message:
+                    self._stop_helper()
+                    continue
+            if error:
+                return {"error": error}
+            result = payload.get("result")
+            if isinstance(result, dict):
+                self._remember_read_window(method, result)
+            return result
+        return {"error": {"message": "oumv helper failed after a restart"}}
 
     # ---- read windows & scoped retries ------------------------------------
     def _window_key(self, path: str) -> str:
@@ -558,13 +621,16 @@ class GoWorkspace:
         """The product's own `tools/list`, renamed to the arm's stable aliases.
 
         `oumv` is excluded: it is a different product surface and would let this arm
-        call the protocol runtime the third arm is measuring.
+        call the protocol runtime the third arm is measuring. `repo_map` and
+        `session_context` are excluded too: the arm's prompt tells the model to skip
+        repo_map, and advertising a tool it is told not to use is pure per-request
+        schema cost (v8: 5 020 input/call vs 2 657 on the 3-tool oumv arm).
         """
         if self._mcp is None:
             self._mcp = tokensafe_mcp.open_client(self.dir)
         if self._mcp is None:
             return None
-        live = self._mcp.tool_schemas(exclude={"oumv"})
+        live = self._mcp.tool_schemas(exclude={"oumv", "repo_map", "session_context"})
         if not live:
             return None
         renamed = []
@@ -583,6 +649,7 @@ class GoWorkspace:
         return self._mcp.call(name, arguments)
 
     def cleanup(self) -> None:
+        self._stop_helper()
         if self._mcp is not None:
             self._mcp.close()
             self._mcp = None
@@ -954,7 +1021,10 @@ SYSTEM_TOKENSAFE = (
     'start_line: the L from the slice}]}] plus verify="auto" → edit and verdict in one call; '
     "(4) if verify fails, fix the reported line and repeat (1)-(3). "
     "Use ts_scoped_search only when the repro names no route. Skip ts_repo_map. Prefer these over "
-    "list_files/read_file; never rewrite a whole file."
+    "list_files/read_file; never rewrite a whole file. "
+    "The oracle and the tests are READ-ONLY and do not show the fix: never open benchmark_test.go, "
+    "any *_test.go file, or anything under benchmark/ — verify=\"auto\" already runs the oracle and "
+    "prints its verdict. Do not search for a callee the slice's `calls:` line already located."
 )
 
 SYSTEM_OUMV = (

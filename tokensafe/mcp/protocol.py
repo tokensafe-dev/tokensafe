@@ -994,6 +994,25 @@ FULL_TOOLS = [   {   'annotations': {'readOnlyHint': True},
 _LEAN_TOOL_NAMES = frozenset({"smart_read_file", "scoped_search", "apply_edits", "repo_map", "oumv", "session_context"})
 
 
+def _compress_schema(node: Any) -> Any:
+    if isinstance(node, dict):
+        return {k: _compress_schema(v) for k, v in node.items() if k != "description"}
+    if isinstance(node, list):
+        return [_compress_schema(v) for v in node]
+    return node
+
+
+def _lean_tool(tool: Dict[str, Any]) -> Dict[str, Any]:
+    # Lean pays for parameter names/types only: property prose is dropped from the
+    # re-sent schema while the tool description keeps the usage rule. The server
+    # accepts the same parameters.
+    clone = dict(tool)
+    schema = tool.get("inputSchema")
+    if isinstance(schema, dict):
+        clone["inputSchema"] = _compress_schema(schema)
+    return clone
+
+
 def _tool_profile() -> str:
     """`""` (default), `lean` or `full`. TOKENSAFE_TOOL_PROFILE is an alias."""
     return (
@@ -1015,7 +1034,7 @@ TOOLS = [{'name': 'smart_read_file',
                                                            'body'},
                                  'start_line': {'type': 'integer'},
                                  'end_line': {'type': 'integer'},
-                                 'dep_mode': {'type': 'string', 'enum': ['signature', 'full']},
+                                 'dep_mode': {'type': 'string', 'enum': ['signature', 'full', 'none']},
                                  'include_deps': {'type': 'boolean'},
                                  'force_full': {'type': 'boolean'},
                                  'if_modified_since': {'type': 'string',
@@ -3407,7 +3426,7 @@ def run_mcp_server():
                     if profile == "full":
                         advertised = fget("FULL_TOOLS", FULL_TOOLS)
                     elif profile == "lean":
-                        advertised = [t for t in fget("TOOLS", TOOLS) if t["name"] in fget("_LEAN_TOOL_NAMES", _LEAN_TOOL_NAMES)]
+                        advertised = [fget("_lean_tool", _lean_tool)(t) for t in fget("TOOLS", TOOLS) if t["name"] in fget("_LEAN_TOOL_NAMES", _LEAN_TOOL_NAMES)]
                     else:
                         advertised = fget("TOOLS", TOOLS)
                     response["result"] = {"tools": advertised}
