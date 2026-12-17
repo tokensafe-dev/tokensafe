@@ -109,6 +109,7 @@ from tokensafe.mcp._shared import (
     _client_supports_pointers,
     _REPO_MARKER_NAMES,
     _multi_repo_children,
+    _multi_repo_child_hint,
     _resolve_project_root,
     _shared_batch_root,
     _oumv_request_id,
@@ -1003,7 +1004,69 @@ def _missing_path_retry_example(path: Any, bases: List[Any], known: Optional[Lis
     return None
 
 
+_OUMV_READ_HINT_SHOWN: set = set()
+
+
+def _oumv_read_hint(args: dict, result: dict) -> str:
+    """One-line nudge to `oumv(action='brief')` on an OUMV-supported stack.
+
+    A session that read 46 files and never called oumv did so because nothing
+    told it the stack was OUMV-supported (the graph was cold, so the read was
+    not delegated). Shown once per session, only for a plain successful read.
+    """
+    try:
+        if not isinstance(result, dict) or result.get("isError") or result.get("_oumv_delegated"):
+            return ""
+        content = result.get("content")
+        if not isinstance(content, list) or not content:
+            return ""
+        text = str((content[0] or {}).get("text") or "")
+        if not text or text.lstrip().startswith("// [TS: oumv"):
+            return ""
+        workspace = fget("_oumv_workspace_from_args", _oumv_workspace_from_args)(args)
+        if not workspace:
+            return ""
+        session = str(fget("_mcp_session_id", _mcp_session_id)() or "")
+        key = f"{session}\x00{workspace}"
+        if key in _OUMV_READ_HINT_SHOWN:
+            return ""
+        if fget("_oumv_used_in_session", _oumv_used_in_session)(workspace):
+            return ""
+        raw_path = str(args.get("path") or "").strip()
+        if not raw_path:
+            return ""
+        resolved, _m, _e = fget("resolve_input_path", resolve_input_path)(
+            raw_path, base=[args.get("root"), args.get("cwd"), fget("_workspace_root", _workspace_root)()],
+            mode="read", must_exist=True,
+        )
+        if not resolved or not fget("_oumv_supported_path", _oumv_supported_path)(workspace, resolved):
+            return ""
+        _OUMV_READ_HINT_SHOWN.add(key)
+        try:
+            target = fget("os", os).path.relpath(resolved, fget("os", os).path.realpath(workspace))
+        except Exception:
+            target = raw_path
+        return (
+            f"\n\n_ℹ️ OUMV stack: oumv(action='brief', target='{target}') returns this file's "
+            "skeleton and call sites in one call; oumv(action='understand', query='impact', "
+            f"target='{target}') gives the blast radius before an edit._"
+        )
+    except Exception:
+        return ""
+
+
 def handle_smart_read_file(name: str, args: dict, tracker: Any, quota: dict, is_quota_exceeded: bool) -> dict:
+    result = _handle_smart_read_file_core(name, args, tracker, quota, is_quota_exceeded)
+    hint = _oumv_read_hint(args if isinstance(args, dict) else {}, result)
+    if hint:
+        try:
+            result["content"][0]["text"] = str(result["content"][0].get("text") or "") + hint
+        except Exception:
+            pass
+    return result
+
+
+def _handle_smart_read_file_core(name: str, args: dict, tracker: Any, quota: dict, is_quota_exceeded: bool) -> dict:
     path = args.get("path") or args.get("file_path") or args.get("file") or ""
     symbol = args.get("symbol") or args.get("sym") or args.get("target") or ""
     inc_deps, eff_dep_mode = fget("_resolve_dep_mode", _resolve_dep_mode)(args)
@@ -1075,16 +1138,31 @@ def handle_smart_read_file(name: str, args: dict, tracker: Any, quota: dict, is_
             # Never echo the call that just failed back as "Retry with": only
             # offer a base/path pair that was found to resolve (see helper).
             example = None
+            near = None
             if "does not exist" in resolve_err:
                 example = _missing_path_retry_example(
                     path, bases, fget("known_roots", known_roots)()
                 )
-            return fget("_input_error", _input_error)(
-                "smart_read_file",
-                f"File not found: {path}. {resolve_err}",
-                fix="pass a valid repository-relative path with root='/abs/repo' or an existing absolute path",
-                example=example,
-            )
+                # A folder of repositories: the path lives under exactly one
+                # child repo -> bind to it here rather than making the caller
+                # repeat the read; a near-miss repo name is named in the error.
+                child_example, near = fget("_multi_repo_child_hint", _multi_repo_child_hint)(bases, path)
+                if child_example:
+                    bound, _bm, _be = fget("resolve_input_path", resolve_input_path)(
+                        child_example["path"], base=child_example["root"], mode="read", must_exist=True
+                    )
+                    if bound:
+                        path = bound
+                        resolve_err = None
+                if resolve_err and example is None:
+                    example = child_example
+            if resolve_err:
+                return fget("_input_error", _input_error)(
+                    "smart_read_file",
+                    f"File not found: {path}. {resolve_err}" + (f" {near}" if near else ""),
+                    fix="pass a valid repository-relative path with root='/abs/repo' or an existing absolute path",
+                    example=example,
+                )
         path = resolved
 
     if not path or not fget("os", os).path.exists(path):

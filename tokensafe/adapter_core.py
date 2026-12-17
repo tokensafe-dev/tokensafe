@@ -706,6 +706,12 @@ def guard_read(
     result = {"decision": "allow", "reason": "", "saved_tokens": 0}
     if not file_path:
         return result
+    from tokensafe.binary_files import is_image_file
+    if is_image_file(file_path):
+        # An image is a vision read, not text: the dist/ junk rule stops minified
+        # bundles and lockfiles from being read as prose, and its advice
+        # ("scoped_search or grep a symbol") is meaningless for a PNG.
+        return result
     normalized = file_path.replace("\\", "/")
     for pat in _JUNK_READ_PATTERNS:
         if re.search(pat, normalized):
@@ -1696,20 +1702,24 @@ def evaluate_cc_pre_tool_use(payload: Dict[str, Any], agent: str) -> Dict[str, A
         if isinstance(hso, dict) and hso.get("permissionDecision") in ("deny", "ask"):
             return response
         existing = str(hso.get("additionalContext") or "") if isinstance(hso, dict) else ""
-        if existing:
-            return response
-        try:
-            from tokensafe.protocol_enforcement import normalize_mcp_tool
-            if normalize_mcp_tool(str(payload.get("tool_name") or "")):
-                return response
-        except Exception:
-            pass
-        from tokensafe.protocol_enforcement import protocol_reminder
+        from tokensafe.protocol_enforcement import protocol_reminder, turn_step_reminder
         tracker = _get_tracker()
-        if tracker is None:
-            return response
-        session_id = str(payload.get("session_id") or payload.get("conversationId") or "") or f"hook_{agent}"
-        note = protocol_reminder(tracker, session_id)
+        note = ""
+        if tracker is not None:
+            session_id = str(payload.get("session_id") or payload.get("conversationId") or "") or f"hook_{agent}"
+            # A long single-prompt loop never fires a turn boundary: every N
+            # tool calls one note reminds it to print the footer / compact.
+            step_note = turn_step_reminder(tracker, session_id, str(payload.get("tool_name") or ""))
+            is_mcp = False
+            try:
+                from tokensafe.protocol_enforcement import normalize_mcp_tool
+                is_mcp = bool(normalize_mcp_tool(str(payload.get("tool_name") or "")))
+            except Exception:
+                is_mcp = False
+            # The bypass reminder belongs on non-MCP calls only; the step
+            # reminder applies to every call, MCP included.
+            note = "" if is_mcp else protocol_reminder(tracker, session_id)
+            note = "\n".join(part for part in (existing, note, step_note) if part)
         if not note:
             return response
         if isinstance(hso, dict):

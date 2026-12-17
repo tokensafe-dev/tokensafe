@@ -521,15 +521,25 @@ def read_verdict(tool_input: Dict[str, Any], cwd: str = "", workspace: str = "",
     if not _in_workspace(facts["path"], workspace or cwd):
         return _allow()
     name = os.path.basename(facts["path"])
-    lead = "Repeat Read" if facts.get("repeat") else "Unbounded Read"
-    reason = (
-        f"[TokenSafe MCP enforcement] Blocked unbounded read of "
-        f"'{name}' ({facts['lines']} lines, "
-        f"~{facts['tokens']:,} tokens). Use "
-        f"tokensafe:smart_read_file(path='{facts['path']}', symbol='<symbol>') "
-        f"to fetch just the slice you need (force_full=true only when the whole body is "
-        f"required). Bounded reads with start/end stay allowed."
-    )
+    repeat = bool(facts.get("repeat"))
+    lead = "Repeat Read" if repeat else "Unbounded Read"
+    if repeat:
+        reason = (
+            f"[TokenSafe MCP enforcement] Blocked repeat read of '{name}' "
+            f"({facts['lines']} lines, ~{facts['tokens']:,} tokens): this session already "
+            f"delivered this file. Request a different range or reuse the earlier copy "
+            f"(smart_read_file(path='{facts['path']}', force_full=true) only when the full "
+            f"body is needed again)."
+        )
+    else:
+        reason = (
+            f"[TokenSafe MCP enforcement] Blocked unbounded read of "
+            f"'{name}' ({facts['lines']} lines, "
+            f"~{facts['tokens']:,} tokens). Use "
+            f"tokensafe:smart_read_file(path='{facts['path']}', symbol='<symbol>') "
+            f"to fetch just the slice you need (force_full=true only when the whole body is "
+            f"required). Bounded reads with start/end stay allowed."
+        )
     advisory = (
         f"[TokenSafe MCP protocol] {lead} of '{name}' ({facts['lines']} lines, "
         f"~{facts['tokens']:,} tokens) bypassed tokensafe:smart_read_file. Use "
@@ -706,7 +716,7 @@ def multi_edit_verdict(tool_name: str, tool_input: Dict[str, Any] = None,
     reason = (
         "[TokenSafe MCP enforcement] Multi-file raw edit blocked. Use "
         "tokensafe:apply_edits(edits=[{path, hunks:[{target, replacement}]}]) — it applies "
-        "every file, reports relocations, and runs the project tests in the same call."
+        "every file in ONE call, reports relocations, and runs the project tests in the same call."
     )
     return _deny_or_advise(tracker, session_id, "edit", reason, None,
                            workspace, str(tool_name or ""))
@@ -747,7 +757,9 @@ def native_edit_verdict(tool_name: str, tool_input: Dict[str, Any] = None,
         "[TokenSafe MCP enforcement] Native edit blocked. Use "
         "tokensafe:apply_edits(edits=[{path, hunks:[{target, replacement}]}]) or "
         "tokensafe:edit_file — the same hunk applies there and the project's tests "
-        "run in the same call."
+        "run in the same call. Do not retry Edit file by file: collect every file of "
+        "this turn into ONE apply_edits call (a top-level `path` shorthand fills "
+        "edits[i].path)."
     )
     return _deny_or_advise(tracker, session_id, "edit", reason, None, workspace, raw)
 
@@ -941,6 +953,56 @@ def audit_footer(tracker: Optional[Any], conversation_id: str,
         return details
     except Exception:
         return None
+
+
+_EVENT_TURN_STEP = "TURN_STEP"
+_EVENT_TURN_STEP_REMINDER = "TURN_STEP_REMINDER"
+TURN_STEP_REMINDER_EVERY = int(os.environ.get("TOKENSAFE_TURN_STEP_REMINDER_EVERY", "30") or 30)
+TURN_STEP_REMINDER_TEXT = (
+    "[TokenSafe footer] {steps} tool calls in this turn without a turn boundary: when the work is done, "
+    "call session_context(action='turn') and append its footer line verbatim; if a single prompt is "
+    "still growing, call session_context(action='compact', transcript_path='<transcript>') to fold "
+    "earlier steps first."
+)
+
+
+def turn_step_reminder(tracker: Optional[Any], session_id: str, tool: str = "", every: int = 0) -> str:
+    """Every N tool calls without a user turn, one in-band footer/compact reminder.
+
+    A single long prompt never fires UserPromptSubmit or Stop, so a ZCode/Claude
+    loop could run dozens of steps with no turn boundary: nothing told it to
+    print the savings footer afterwards or to compact. Each PreToolUse call
+    records a zero-value TURN_STEP row; every `every` steps since the turn start
+    (or the previous reminder) one compact note rides the next PreToolUse.
+    """
+    tr = _tracker(tracker)
+    if tr is None or not session_id:
+        return ""
+    every = int(every or TURN_STEP_REMINDER_EVERY or 30)
+    try:
+        tr.record_event(
+            session_id=session_id,
+            event_type=_EVENT_TURN_STEP,
+            original_tokens=0,
+            optimized_tokens=0,
+            details={"tool": str(tool or "")[:80]},
+        )
+        remind = tr.get_last_event(session_id, _EVENT_TURN_STEP_REMINDER) or {}
+        turn_start = tr.get_last_event(session_id, "TURN_START") or {}
+        since_id = max(int(remind.get("id") or 0), int(turn_start.get("id") or 0))
+        steps = tr.count_events_after(session_id, _EVENT_TURN_STEP, since_id)
+        if steps < every:
+            return ""
+        tr.record_event(
+            session_id=session_id,
+            event_type=_EVENT_TURN_STEP_REMINDER,
+            original_tokens=0,
+            optimized_tokens=0,
+            details={"steps": steps},
+        )
+        return TURN_STEP_REMINDER_TEXT.format(steps=steps)
+    except Exception:
+        return ""
 
 
 def footer_reminder(tracker: Optional[Any], session_id: str) -> str:

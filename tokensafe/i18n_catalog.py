@@ -82,6 +82,7 @@ class LocaleCatalog:
     texts: Dict[str, str] = field(default_factory=dict)        # relpath -> text
     entries: Dict[str, CatalogEntry] = field(default_factory=dict)  # path -> entry
     owners: Dict[str, str] = field(default_factory=dict)       # path -> relpath
+    unparsed: Dict[str, str] = field(default_factory=dict)     # relpath -> parse error
 
     @property
     def relpaths(self) -> List[str]:
@@ -216,6 +217,9 @@ def load_locale(messages_dir: str, locale: str) -> LocaleCatalog:
         catalog.texts[relpath] = text
         entries, error = try_parse(text)
         if error:
+            # A file that fails to parse used to vanish silently: coverage and
+            # show then reported its keys as absent. Keep the failure visible.
+            catalog.unparsed[relpath] = error
             continue
         for entry in entries:
             catalog.entries[entry.path] = entry
@@ -310,6 +314,20 @@ def _calque(locale: str, target: str) -> Optional[str]:
     return None
 
 
+def _unparsed_files(*catalogs: LocaleCatalog) -> List[Dict[str, str]]:
+    """Catalog files skipped because their syntax did not parse."""
+    out: List[Dict[str, str]] = []
+    seen = set()
+    for catalog in catalogs:
+        for relpath, error in sorted(catalog.unparsed.items()):
+            marker = (catalog.locale, relpath)
+            if marker in seen:
+                continue
+            seen.add(marker)
+            out.append({"locale": catalog.locale, "file": relpath, "error": error})
+    return out
+
+
 def lint(
     messages_dir: str,
     locale: str,
@@ -325,6 +343,7 @@ def lint(
             "locale": locale, "base": base_locale, "messages_dir": messages_dir,
             "stats": {"target_keys": len(target.entries), "suspects": 0, "by_reason": {}},
             "suspects": [], "note": "target equals base locale",
+            "unparsed_files": _unparsed_files(target, base),
         }
 
     suspects: List[Dict[str, Any]] = []
@@ -412,6 +431,7 @@ def lint(
             "by_reason": dict(sorted(by_reason.items(), key=lambda kv: -kv[1])),
         },
         "suspects": suspects,
+        "unparsed_files": _unparsed_files(target, base),
     }
 
 
@@ -419,8 +439,11 @@ def coverage(messages_dir: str, base_locale: str = "en") -> Dict[str, Any]:
     """Per-locale key coverage without the per-key suspect list."""
     base = load_locale(messages_dir, base_locale)
     locales: List[Dict[str, Any]] = []
+    unparsed_all: List[Dict[str, str]] = []
     for locale in list_locales(messages_dir):
         catalog = load_locale(messages_dir, locale)
+        unparsed_row = _unparsed_files(catalog)
+        unparsed_all.extend(unparsed_row)
         if locale == base_locale:
             locales.append({
                 "locale": locale,
@@ -431,6 +454,7 @@ def coverage(messages_dir: str, base_locale: str = "en") -> Dict[str, Any]:
                 "identical_to_base": 0,
                 "placeholder_mismatch": 0,
                 "untranslated_pct": 0.0,
+                "unparsed_files": unparsed_row,
             })
             continue
         identical = sum(
@@ -451,12 +475,14 @@ def coverage(messages_dir: str, base_locale: str = "en") -> Dict[str, Any]:
             "identical_to_base": identical,
             "placeholder_mismatch": placeholder_bad,
             "untranslated_pct": round(100.0 * identical / max(1, len(catalog.entries)), 2),
+            "unparsed_files": unparsed_row,
         })
     return {
         "messages_dir": messages_dir,
         "base": base_locale,
         "base_keys": len(base.entries),
         "locales": locales,
+        "unparsed_files": unparsed_all,
     }
 
 
@@ -464,6 +490,7 @@ def show(messages_dir: str, locale: str, paths: Sequence[str]) -> Dict[str, Any]
     """Exact values for the requested paths (prefix match expands)."""
     catalog = load_locale(messages_dir, locale)
     out: Dict[str, Any] = {}
+    hints: Dict[str, str] = {}
     for wanted in paths:
         if wanted in catalog.entries:
             out[wanted] = catalog.entries[wanted].value
@@ -477,7 +504,16 @@ def show(messages_dir: str, locale: str, paths: Sequence[str]) -> Dict[str, Any]
             out[wanted] = matches
         else:
             out[wanted] = None
-    return {"locale": locale, "values": out}
+            if catalog.unparsed:
+                where = ", ".join(sorted(catalog.unparsed))
+                hints[wanted] = (
+                    f"null here does not mean the key is absent: {len(catalog.unparsed)} "
+                    f"catalog file(s) failed to parse ({where}) and were skipped"
+                )
+    result: Dict[str, Any] = {"locale": locale, "values": out}
+    if hints:
+        result["hints"] = hints
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -712,6 +748,10 @@ def render_lint(result: Dict[str, Any], show_values: bool = True) -> str:
     reasons = stats.get("by_reason") or {}
     if reasons:
         lines.append("# " + " · ".join(f"{k}={v}" for k, v in reasons.items()))
+    for item in result.get("unparsed_files") or []:
+        lines.append(
+            f"# WARNING: skipped unparsed {item['locale']}/{item['file']}: {item['error']}"
+        )
     if not result.get("suspects"):
         lines.append("# nothing to fix")
         return "\n".join(lines)
@@ -735,6 +775,10 @@ def render_coverage(result: Dict[str, Any]) -> str:
             f"{row['locale']:<6} {row['files']:>5} {row['keys']:>5} {row['missing']:>7} "
             f"{row['orphan']:>6} {row['identical_to_base']:>9} {row['placeholder_mismatch']:>13} "
             f"{row['untranslated_pct']:>5}"
+        )
+    for item in result.get("unparsed_files") or []:
+        lines.append(
+            f"# WARNING: skipped unparsed {item['locale']}/{item['file']}: {item['error']}"
         )
     return "\n".join(lines)
 

@@ -510,7 +510,7 @@ class TokenSafeGuard:
                 elif cmd_tok in ("awk", "gawk"):
                     has_inplace = any(a in ("inplace", "--include=inplace") or a.startswith("-i") for a in cmd_args)
 
-                has_code_target = cls._has_code_target_in_args(cmd_tok, cmd_args)
+                has_code_target = cls._has_code_target_in_args(cmd_tok, cmd_args, cwd)
                 has_numeric_range = bool(_NUMERIC_RANGE_RE.search(stage))
 
                 if (has_inplace and (has_code_target or has_numeric_range)) or (has_numeric_range and has_code_target):
@@ -817,6 +817,11 @@ class TokenSafeGuard:
             for root in cls.TEMP_ROOTS:
                 if absolute == root or absolute.startswith(root + os.sep):
                     return True
+        if cwd and not inside_workspace:
+            # Raw-search and in-place-edit blocking polices the active workspace.
+            # Reading a skill folder under ~/.agents or a scratch file in /tmp is
+            # outside its mandate (MCP scoped_search cannot even reach there).
+            return True
         parts = [p for p in absolute.split(os.sep) if p]
         return any(p in cls.NON_SOURCE_DIRS for p in parts)
 
@@ -892,7 +897,12 @@ class TokenSafeGuard:
                     # `cat src/app.py | grep foo`: the reading stage names the code
                     # file, so the pipeline is a raw code search even though the
                     # grep stage itself carries no path.
-                    if any(any(a.lower().endswith(ext) for ext in cls.CODE_EXTENSIONS) for a in first_args):
+                    search_base = cwd or os.getcwd()
+                    if any(
+                        any(a.lower().endswith(ext) for ext in cls.CODE_EXTENSIONS)
+                        and not cls._is_non_source_path(a, search_base)
+                        for a in first_args
+                    ):
                         return cls._raw_search_blocked(" | ".join(pipe_parts))
 
             for sub_cmd in targets_to_check:
