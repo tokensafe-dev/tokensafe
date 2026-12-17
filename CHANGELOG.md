@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Changed — the footer shows tokens only and scales to billions
+
+- **Footer (`tokensafe/metrics.py`)**: the `⚡ **TokenSafe**` line no longer prints an approximate dollar figure (`(~$19,729.05)`): a saved token is a counterfactual delta whose price depends on the provider, and the footer is quoted verbatim by the model. `_short_tokens` now scales a lifetime total past a billion to `B` (`Lifetime 6.58B measured`). `tests/test_turn_footer_scope.py` asserts both.
+
 ### Fixed — proxy.log is durable, timestamped and resilient to upstream drops
 
 - **`proxy_pkg/logs.py` + `server.py` + daemon units**: `print()`ed pipeline events were block-buffered when launchd/systemd redirected stdout to `proxy.log`, so the file's mtime went stale, events vanished on restart and `tokensafe proxy status` warned "the daemon is up but nothing reaches it" for a serving proxy. Every `[TokenSafe]` line now goes through `proxy_log()` — UTC timestamp, flushed to stderr, request context (`session`/`model`/`provider`/`upstream`) on failures — and the daemon launch commands pass `python -u` with `stdout` line-buffered.

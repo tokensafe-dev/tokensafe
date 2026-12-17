@@ -67,7 +67,9 @@ the built-in table without a release; `tokensafe prices` prints the merged one.
   then a genuinely zero measured delta (which prints `+0`).
 - `Session` is the conversation total and is always **measured + estimated**, printed
   with its split: `Session 314,842 (10,112 measured + 304,730 est.)`. `Lifetime` is
-  the DB-wide **measured-only** total and says so.
+  the DB-wide **measured-only** total and says so. The footer shows tokens only —
+  no dollar estimate — and scales `M` to `B` once a lifetime total crosses a billion
+  (`Lifetime 6.58B measured`).
 - `steps` counts real tool calls (MCP + native + command filters), never the
   `session_context` query itself.
 - Zero-value bookkeeping events (`FOOTER_*`, `BUDGET_WARNING`, reminders,

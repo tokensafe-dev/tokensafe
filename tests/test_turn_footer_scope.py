@@ -127,7 +127,7 @@ class TestFooterPiggyback(unittest.TestCase):
         self.assertEqual(out["content"][0]["text"], "boom")
 
     def test_a_result_that_already_has_the_footer_is_not_doubled(self):
-        body = "body\n\n⚡ **TokenSafe**: +1 measured | Session 1 | Lifetime 1 measured (~$0.00)"
+        body = "body\n\n⚡ **TokenSafe**: +1 measured | Session 1 | Lifetime 1 measured"
         out = self._shape(body=body)["content"][0]["text"]
         self.assertEqual(out.count("⚡ **TokenSafe**"), 1)
 
@@ -136,6 +136,36 @@ class TestFooterPiggyback(unittest.TestCase):
             self.assertFalse(self.protocol._footer_piggyback_enabled())
         with patch.dict(os.environ, {"TOKENSAFE_FOOTER_PIGGYBACK": "1"}):
             self.assertTrue(self.protocol._footer_piggyback_enabled())
+
+
+class TestFooterUnits(unittest.TestCase):
+    """The footer shows tokens only (no dollar guess) and scales to billions."""
+
+    def setUp(self):
+        self.tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".db")
+        self.tmp.close()
+        self.tracker = MetricsTracker(db_path=self.tmp.name)
+
+    def tearDown(self):
+        self.tracker.close()
+        if os.path.exists(self.tmp.name):
+            os.remove(self.tmp.name)
+
+    def test_footer_has_no_dollar_and_uses_b_for_billions(self):
+        t = self.tracker
+        t.record_event("convL", "TURN_START", 0, 0, {"root": "/w"}, conversation_id="convL")
+        t.record_event("convL", "PROMPT", 1_500_000_000, 0, measurement="measured",
+                       conversation_id="convL")
+        turn = t.get_turn_summary(root="/w", session_id="convL", conversation_id="convL")
+        self.assertIn("Lifetime 1.50B measured", turn["footer"])
+        self.assertNotIn("$", turn["footer"])
+        self.assertNotIn("~", turn["footer"])
+
+    def test_tokens_below_a_billion_still_use_m_and_commas(self):
+        from tokensafe.metrics import _short_tokens
+        self.assertEqual(_short_tokens(1_234_567_890), "1.23B")
+        self.assertEqual(_short_tokens(16_350_000), "16.35M")
+        self.assertEqual(_short_tokens(999), "999")
 
 
 if __name__ == "__main__":

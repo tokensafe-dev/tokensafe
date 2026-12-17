@@ -167,18 +167,11 @@ _AUTOPRUNE_INTERVAL = float(os.environ.get("TOKENSAFE_AUTOPRUNE_INTERVAL", "3600
 # first real query uses.
 
 
-def _usd_short(tokens: int) -> str:
-    """Approximate dollar value of a token count, for the footer line.
-
-    Uses the module's single baseline rate (USD_PER_TOKEN) so the footer
-    figure and est_usd_saved never disagree.
-    """
-    return f"~${max(0, int(tokens or 0)) * USD_PER_TOKEN:,.2f}"
-
-
 def _short_tokens(n: int) -> str:
-    """Compact footer number: 16.35M above a million, commas below."""
+    """Compact footer number: 1.20B / 16.35M above a million, commas below."""
     n = int(n or 0)
+    if n >= 1_000_000_000:
+        return f"{n / 1_000_000_000:.2f}B"
     if n >= 1_000_000:
         return f"{n / 1_000_000:.2f}M"
     return f"{n:,}"
@@ -2463,14 +2456,12 @@ class MetricsTracker:
         if unknown_boundary:
             footer = (
                 f"⚡ **TokenSafe**: {turn_label} "
-                f"| Session unknown | Lifetime {_short_tokens(total_measured)} measured "
-                f"({_usd_short(total_measured)})"
+                f"| Session unknown | Lifetime {_short_tokens(total_measured)} measured"
             )
         else:
             footer = (
                 f"⚡ **TokenSafe**: {turn_label} "
-                f"| Session {session_saved:,} | Lifetime {_short_tokens(total_measured)} measured "
-                f"({_usd_short(total_measured)})"
+                f"| Session {session_saved:,} | Lifetime {_short_tokens(total_measured)} measured"
             )
         try:
             from tokensafe.version_checker import CURRENT_VERSION as _server_version
@@ -2798,8 +2789,7 @@ class MetricsTracker:
             session_label = "unknown"
         footer = (
             f"⚡ **TokenSafe**: {turn_label} "
-            f"| Session {session_label} | Lifetime {_short_tokens(total_measured)} measured "
-            f"({_usd_short(total_measured)})"
+            f"| Session {session_label} | Lifetime {_short_tokens(total_measured)} measured"
         )
         try:
             from tokensafe.version_checker import CURRENT_VERSION as _server_version
