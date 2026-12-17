@@ -135,3 +135,45 @@ class TestMatrixCheckpoint(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestMatrixResume(unittest.TestCase):
+    """A killed matrix must resume from its checkpoint instead of re-buying rows."""
+
+    def test_resume_skips_finished_rows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt = os.path.join(tmp, "go-200f-checkpoint.json")
+            with open(ckpt, "w", encoding="utf-8") as fh:
+                json.dump({
+                    "target": "go", "tasks": ["product-create-status"], "arms": ["baseline", "oumv"],
+                    "runs": 2, "model": "deepseek-chat", "sandbox_files": 200,
+                    "spent_usd": 0.5,
+                    "results": [{"run": 1, "task": "product-create-status", "arm": "baseline",
+                                 "usage": {"usd": 0.5}}],
+                }, fh)
+            seen = []
+
+            def fake_run_one(arm, task_id, **kw):
+                seen.append((arm, task_id))
+                return {"arm": arm, "task": task_id, "usage": {"usd": 0.1}}
+
+            with mock.patch.object(runner, "checkpoint_path", return_value=runner.Path(ckpt)), \
+                    mock.patch.object(runner, "run_one", fake_run_one):
+                report = runner.run_matrix(["product-create-status"], ["baseline", "oumv"], runs=2,
+                                           model="deepseek-chat", budget_usd=5.0, files=200)
+
+        self.assertEqual(len(report["results"]), 4)
+        self.assertEqual([c[0] for c in seen], ["oumv", "baseline", "oumv"])
+        self.assertAlmostEqual(report["spent_usd"], 0.8)
+
+    def test_mismatched_checkpoint_is_ignored(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt = os.path.join(tmp, "go-200f-checkpoint.json")
+            with open(ckpt, "w", encoding="utf-8") as fh:
+                json.dump({"target": "go", "tasks": ["other"], "arms": ["baseline"],
+                           "runs": 1, "model": "deepseek-chat", "sandbox_files": 200,
+                           "results": [{"run": 1, "task": "other", "arm": "baseline"}]}, fh)
+            with mock.patch.object(runner, "checkpoint_path", return_value=runner.Path(ckpt)):
+                rows, spent = runner._load_checkpoint(200, ["product-create-status"], ["baseline"], 1, "deepseek-chat")
+        self.assertEqual(rows, [])
+        self.assertEqual(spent, 0.0)

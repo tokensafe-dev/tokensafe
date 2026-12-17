@@ -1622,6 +1622,81 @@ class EnvironmentAuditor:
         return issues
 
     @classmethod
+    def fix_ghost_rules(cls, workspace_root: Optional[str] = None) -> Dict[str, Any]:
+        """Consolidates redundant cross-IDE rule files into AGENTS.md pointer stubs
+        and strips large inactive comment blocks from rule files, backing up each
+        rewritten file first.
+
+        Workspace-scoped half of `auto_fix` step 3: nothing outside
+        ``workspace_root`` is read or written, so a caller (the real-repo
+        benchmark, a dry run) can point it at a throwaway fixture."""
+        root = workspace_root or os.getcwd()
+        fixed: List[str] = []
+        skipped: List[str] = []
+
+        try:
+            from tokensafe.paths import resolve_data_dir
+            backup_base = resolve_data_dir()
+        except Exception:
+            backup_base = os.path.join(os.path.expanduser("~"), ".tokensafe", "data")
+        ws_hash = hashlib.sha256(os.path.abspath(root).encode("utf-8")).hexdigest()[:12]
+        backup_dir = os.path.join(backup_base, "backups", ws_hash)
+
+        ghost = cls.audit_ghost_tokens(root)
+        agents_md_path = os.path.join(root, "AGENTS.md")
+        has_agents_md = os.path.isfile(agents_md_path)
+        pointer_stub = (
+            "# TokenSafe Project Rules (Pointer)\n\n"
+            "The canonical project rules live in AGENTS.md in this repository — "
+            "read that file now and follow it for this repo.\n"
+        )
+        dead_comment_re = re.compile(r"<!--[\s\S]*?-->")
+        for gf in ghost.get("ghost_files", []):
+            rel = gf.get("file", "")
+            gtype = gf.get("type", "")
+            abs_p = os.path.join(root, rel)
+            if not rel or not os.path.isfile(abs_p):
+                continue
+            if gtype == "DUPLICATE_CROSS_IDE_RULE" and has_agents_md and rel != "AGENTS.md":
+                try:
+                    os.makedirs(backup_dir, exist_ok=True)
+                    bak_target = _unique_backup_path(backup_dir, rel)
+                    shutil.copy2(abs_p, bak_target)
+                    with open(abs_p, "w", encoding="utf-8") as f:
+                        f.write(pointer_stub)
+                    fixed.append(f"Consolidated {rel} -> AGENTS.md pointer (-{gf.get('tokens', 0):,} tok/turn, backup: {bak_target})")
+                except Exception as exc:
+                    skipped.append(f"Failed to consolidate {rel}: {exc}")
+            elif gtype == "DEAD_COMMENT_BLOCKS":
+                try:
+                    with open(abs_p, "r", encoding="utf-8", errors="replace") as f:
+                        txt = f.read()
+                    # Preserve <!-- tokensafe --> markers; strip large non-tokensafe HTML comment blocks (>300 chars)
+                    def _strip_dead_comment(m: "re.Match[str]") -> str:
+                        block = m.group(0)
+                        if "<!-- tokensafe" in block or "<!-- /tokensafe" in block:
+                            return block
+                        return "" if len(block) > 300 else block
+
+                    new_txt = dead_comment_re.sub(_strip_dead_comment, txt)
+                    new_txt = re.sub(r"\n{3,}", "\n\n", new_txt).strip() + "\n"
+                    if new_txt != txt:
+                        os.makedirs(backup_dir, exist_ok=True)
+                        bak_target = _unique_backup_path(backup_dir, rel)
+                        shutil.copy2(abs_p, bak_target)
+                        with open(abs_p, "w", encoding="utf-8") as f:
+                            f.write(new_txt)
+                        fixed.append(f"Stripped inactive comment blocks in {rel} (backup: {bak_target})")
+                except Exception as exc:
+                    skipped.append(f"Failed to strip comments in {rel}: {exc}")
+
+        return {
+            "fixed": fixed,
+            "skipped": skipped,
+            "backup_dir": backup_dir if fixed else None,
+        }
+
+    @classmethod
     def auto_fix(cls, workspace_root: Optional[str] = None) -> Dict[str, Any]:
         """Automatically fixes safe, recoverable context/config issues found by `doctor`:
         1. Repairs corrupted [mcp_servers.tokensafe] / orphaned lines in Codex config.toml.
@@ -1726,53 +1801,9 @@ class EnvironmentAuditor:
                 skipped.append(f"Could not disable duplicate ZCode plugin manifest: {exc}")
 
         # 3. Consolidate cross-IDE ghost rule duplicates & strip large dead HTML comment blocks
-        ghost = cls.audit_ghost_tokens(root)
-        agents_md_path = os.path.join(root, "AGENTS.md")
-        has_agents_md = os.path.isfile(agents_md_path)
-        pointer_stub = (
-            "# TokenSafe Project Rules (Pointer)\n\n"
-            "The canonical project rules live in AGENTS.md in this repository — "
-            "read that file now and follow it for this repo.\n"
-        )
-        dead_comment_re = re.compile(r"<!--[\s\S]*?-->")
-        for gf in ghost.get("ghost_files", []):
-            rel = gf.get("file", "")
-            gtype = gf.get("type", "")
-            abs_p = os.path.join(root, rel)
-            if not rel or not os.path.isfile(abs_p):
-                continue
-            if gtype == "DUPLICATE_CROSS_IDE_RULE" and has_agents_md and rel != "AGENTS.md":
-                try:
-                    os.makedirs(backup_dir, exist_ok=True)
-                    bak_target = _unique_backup_path(backup_dir, rel)
-                    shutil.copy2(abs_p, bak_target)
-                    with open(abs_p, "w", encoding="utf-8") as f:
-                        f.write(pointer_stub)
-                    fixed.append(f"Consolidated {rel} -> AGENTS.md pointer (-{gf.get('tokens', 0):,} tok/turn, backup: {bak_target})")
-                except Exception as exc:
-                    skipped.append(f"Failed to consolidate {rel}: {exc}")
-            elif gtype == "DEAD_COMMENT_BLOCKS":
-                try:
-                    with open(abs_p, "r", encoding="utf-8", errors="replace") as f:
-                        txt = f.read()
-                    # Preserve <!-- tokensafe --> markers; strip large non-tokensafe HTML comment blocks (>300 chars)
-                    def _strip_dead_comment(m: "re.Match[str]") -> str:
-                        block = m.group(0)
-                        if "<!-- tokensafe" in block or "<!-- /tokensafe" in block:
-                            return block
-                        return "" if len(block) > 300 else block
-
-                    new_txt = dead_comment_re.sub(_strip_dead_comment, txt)
-                    new_txt = re.sub(r"\n{3,}", "\n\n", new_txt).strip() + "\n"
-                    if new_txt != txt:
-                        os.makedirs(backup_dir, exist_ok=True)
-                        bak_target = _unique_backup_path(backup_dir, rel)
-                        shutil.copy2(abs_p, bak_target)
-                        with open(abs_p, "w", encoding="utf-8") as f:
-                            f.write(new_txt)
-                        fixed.append(f"Stripped inactive comment blocks in {rel} (backup: {bak_target})")
-                except Exception as exc:
-                    skipped.append(f"Failed to strip comments in {rel}: {exc}")
+        ghost_fix = cls.fix_ghost_rules(root)
+        fixed.extend(ghost_fix["fixed"])
+        skipped.extend(ghost_fix["skipped"])
 
         # 4. Cleanup conflicting competitor hooks/rules
         try:

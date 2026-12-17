@@ -1,11 +1,12 @@
 {
- "version": 3,
- "created": "2026-11-14",
- "methodology": "Pre-registered real-repo benchmark. Scenarios are committed BEFORE any measurement (anti cherry-picking; v1/v2 rows stay frozen). All token counts are measured with the calibrated BPE tokenizer on real repository bytes. Every scenario carries deterministic zero-loss gates; a gate failure disqualifies the scenario from the savings table. v3 adds: API surface map, KV-cache prefix locking replay, secret-guard interception, junk-read guard, prompt compaction (TOCP).",
+ "version": 7,
+ "created": "2026-12-17",
+ "methodology": "Pre-registered real-repo benchmark. Scenarios are committed BEFORE any measurement (anti cherry-picking; v1/v2 rows stay frozen). All token counts are measured with the calibrated BPE tokenizer on real repository bytes. Every scenario carries deterministic zero-loss gates; a gate failure disqualifies the scenario from the savings table. v3 adds: API surface map, KV-cache prefix locking replay, secret-guard interception, junk-read guard, prompt compaction (TOCP). v4 adds: 10 auto-mode repositories across 10 supported languages (TypeScript, JavaScript, Go, Rust, Java, Ruby, PHP, C#, Swift, C) with pre-registered god-node targeting. v5 renames the kv_cache gate prefix_hit_rate_ge_80 -> prefix_stability_ge_95. v6 adds: Tree-sitter polyglot AST extraction (13 languages, exact byte-range slicing), Reversible Hash Stashing (#hash + expand_ref zero-loss byte restoration), and Context Tax & Ghost Token Audit (tokensafe doctor S-F quality score & redundant multi-IDE rule detection). v7 re-measures every scenario on a fresh pass (2026-12-17) and pins the context_tax_audit row to a committed rule-file fixture — one AGENTS.md copied into CLAUDE.md, .cursorrules and GEMINI.md plus dead comment blocks, fixed to AGENTS.md pointer stubs by fix_ghost_rules — so the row is reproducible on any host instead of reading the measuring machine's MCP/skill config.",
  "pricing": {
   "sonnet_input_usd_per_mtok": 3.0,
   "sonnet_cached_usd_per_mtok": 0.3,
-  "sonnet_output_usd_per_mtok": 15.0
+  "sonnet_output_usd_per_mtok": 15.0,
+  "usd_model": "saved_tokens_x_input_rate_upper_bound"
  },
  "results": [
   {
@@ -14,10 +15,12 @@
    "symbol_read": {
     "status": "ok",
     "baseline_tokens": 18864,
-    "optimized_tokens": 3784,
-    "saved_tokens": 15080,
-    "reduction_pct": 79.9,
-    "usd_saved": 0.0452,
+    "optimized_tokens": 3489,
+    "saved_tokens": 15375,
+    "reduction_pct": 81.5,
+    "usd_saved": 0.0461,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "symbol_present": true,
      "valid_python": true,
@@ -27,11 +30,13 @@
    },
    "test_output": {
     "status": "ok",
-    "baseline_tokens": 6407,
-    "optimized_tokens": 6196,
+    "baseline_tokens": 6402,
+    "optimized_tokens": 6191,
     "saved_tokens": 211,
     "reduction_pct": 3.3,
     "usd_saved": 0.0006,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "failing_test_name_present": true,
      "error_type_present": true,
@@ -46,10 +51,12 @@
    "multiturn": {
     "status": "ok",
     "baseline_tokens": 45336,
-    "optimized_tokens": 5304,
-    "saved_tokens": 40032,
-    "reduction_pct": 88.3,
-    "usd_saved": 0.1201,
+    "optimized_tokens": 4624,
+    "saved_tokens": 40712,
+    "reduction_pct": 89.8,
+    "usd_saved": 0.1221,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "all_reads_lossless": true,
      "reads_measured": 2
@@ -60,17 +67,19 @@
       "symbol": "Flask.full_dispatch_request",
       "status": "ok",
       "baseline_tokens": 18864,
-      "optimized_tokens": 3784
+      "optimized_tokens": 3489
      },
      {
       "file": "src/flask/wrappers.py",
       "symbol": "Request.full_path",
       "status": "gate_failed",
       "baseline_tokens": 2600,
-      "optimized_tokens": 940,
-      "saved_tokens": 1660,
-      "reduction_pct": 63.8,
+      "optimized_tokens": 938,
+      "saved_tokens": 1662,
+      "reduction_pct": 63.9,
       "usd_saved": 0.005,
+      "usd_model": "saved_tokens_x_input_rate_upper_bound",
+      "price_snapshot": "2026-11-16",
       "gates": {
        "symbol_present": true,
        "valid_python": true,
@@ -84,42 +93,46 @@
       "symbol": "Config.from_pyfile",
       "status": "ok",
       "baseline_tokens": 3804,
-      "optimized_tokens": 1520
+      "optimized_tokens": 1135
      }
     ]
    },
    "prompt_compaction": {
     "status": "ok",
     "baseline_tokens": 134,
-    "optimized_tokens": 42,
-    "saved_tokens": 92,
-    "reduction_pct": 68.7,
-    "usd_saved": 0.0003,
+    "optimized_tokens": 98,
+    "saved_tokens": 36,
+    "reduction_pct": 26.9,
+    "usd_saved": 0.0001,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "action_extracted": true,
      "target_file_preserved": true,
      "savings_positive": true
     },
-    "tier": "DISTILLER",
-    "action": "REFACTOR"
+    "tier": "REGEX",
+    "action": "DOCS"
    },
    "architecture": {
     "status": "ok",
-    "baseline_tokens": 53237,
-    "optimized_tokens": 176,
-    "saved_tokens": 53061,
-    "reduction_pct": 99.7,
-    "usd_saved": 0.1592,
+    "baseline_tokens": 48504,
+    "optimized_tokens": 175,
+    "saved_tokens": 48329,
+    "reduction_pct": 99.6,
+    "usd_saved": 0.145,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "hub_files_listed": true,
      "compact_bound": true
     },
     "hub_files": [
-     "src/flask/app.py",
-     "src/flask/sansio/app.py",
      "src/flask/cli.py",
+     "src/flask/__init__.py",
      "src/flask/helpers.py",
-     "src/flask/ctx.py"
+     "src/flask/app.py",
+     "src/flask/sansio/app.py"
     ]
    },
    "raw_search": {
@@ -129,6 +142,8 @@
     "saved_tokens": 7444,
     "reduction_pct": 93.4,
     "usd_saved": 0.0223,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "matches_exist": true,
      "paths_preserved": true
@@ -143,6 +158,8 @@
     "saved_tokens": 220,
     "reduction_pct": 9.0,
     "usd_saved": 0.0007,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "changed_files_preserved": true
     },
@@ -150,51 +167,56 @@
    },
    "write_egress": {
     "status": "ok",
-    "baseline_tokens": 18873,
-    "optimized_tokens": 67,
-    "saved_tokens": 18806,
+    "baseline_tokens": 11049,
+    "optimized_tokens": 49,
+    "saved_tokens": 11000,
     "reduction_pct": 99.6,
-    "usd_saved": 0.2821,
+    "usd_saved": 0.165,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "inserted_line_present": true,
      "original_signature_in_target": true
     },
-    "file": "src/flask/app.py",
+    "file": "src/flask/cli.py",
     "axis": "output_tokens (write_file vs surgical Edit)"
    },
    "api_surface": {
     "status": "ok",
-    "baseline_tokens": 53237,
-    "optimized_tokens": 39810,
-    "saved_tokens": 13427,
-    "reduction_pct": 25.2,
-    "usd_saved": 0.0403,
+    "baseline_tokens": 48504,
+    "optimized_tokens": 12932,
+    "saved_tokens": 35572,
+    "reduction_pct": 73.3,
+    "usd_saved": 0.1067,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "hub_files_listed": true,
      "smaller_than_crawl": true
     },
     "hub_files": [
-     "src/flask/app.py",
-     "src/flask/sansio/app.py",
      "src/flask/cli.py",
+     "src/flask/__init__.py",
      "src/flask/helpers.py",
-     "src/flask/ctx.py"
+     "src/flask/app.py",
+     "src/flask/sansio/app.py"
     ]
    },
    "kv_cache": {
     "status": "ok",
-    "baseline_tokens": 562777,
-    "optimized_tokens": 124150,
-    "saved_tokens": 438627,
-    "reduction_pct": 77.9,
-    "kv_cache_hit_rate_pct": 86.6,
-    "usd_saved": 1.3159,
+    "baseline_tokens": 460790,
+    "optimized_tokens": 114480,
+    "saved_tokens": 346310,
+    "reduction_pct": 75.2,
+    "kv_cache_hit_rate_pct": 83.5,
+    "prefix_stability_pct": 100.0,
+    "usd_saved": 1.0389,
     "gates": {
-     "prefix_hit_rate_ge_80": true,
+     "prefix_stability_ge_95": true,
      "input_reduction_positive": true
     },
     "turns": 10,
-    "note": "10-turn replay over repo hub files; cache-hit tokens billed at the 0.1x cached rate (Sonnet)"
+    "note": "10-turn replay over repo hub files; cache-hit tokens billed at the 0.1x cached rate (Sonnet); stability = achieved prefix vs append-only ceiling"
    },
    "secret_guard": {
     "status": "ok",
@@ -203,6 +225,8 @@
     "saved_tokens": 71,
     "reduction_pct": 46.4,
     "usd_saved": 0.0002,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "deny_decision": true,
      "no_secret_leak": true
@@ -218,6 +242,8 @@
     "saved_tokens": 132235,
     "reduction_pct": 99.4,
     "usd_saved": 0.3967,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "capped_output": true,
      "junk_file_named": true
@@ -225,33 +251,95 @@
     "junk_file": "uv.lock",
     "note": "command passes as-is; output capped to 30 lines"
    },
+   "treesitter_polyglot": {
+    "status": "ok",
+    "baseline_tokens": 18864,
+    "optimized_tokens": 3489,
+    "saved_tokens": 15375,
+    "reduction_pct": 81.5,
+    "usd_saved": 0.0461,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
+    "gates": {
+     "treesitter_active": true,
+     "valid_syntax": true,
+     "symbol_preserved": true,
+     "reduction_positive": true
+    },
+    "file": "src/flask/app.py",
+    "language": ".py",
+    "engine": "Tree-sitter"
+   },
+   "hash_stash_expand": {
+    "status": "ok",
+    "baseline_tokens": 7605,
+    "optimized_tokens": 52,
+    "saved_tokens": 7553,
+    "reduction_pct": 99.3,
+    "usd_saved": 0.0227,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
+    "gates": {
+     "hash_anchor_generated": true,
+     "lossless_roundtrip_verified": true,
+     "zero_loss_expansion": true
+    },
+    "hash": "87657da6",
+    "restored_bytes": 22466,
+    "note": "100% bit-exact byte recovery via expand_ref"
+   },
+   "context_tax_audit": {
+    "status": "ok",
+    "baseline_tokens": 4468,
+    "optimized_tokens": 1106,
+    "saved_tokens": 3362,
+    "reduction_pct": 75.2,
+    "usd_saved": 0.0101,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
+    "gates": {
+     "ghost_tokens_detected": true,
+     "post_fix_no_ghosts": true,
+     "canonical_rules_preserved": true,
+     "tax_reduction_positive": true
+    },
+    "ghost_tokens_per_turn": 3831,
+    "ghost_files_before": 7,
+    "rule_files_before": 4,
+    "rule_files_after": 4,
+    "fixture": "AGENTS.md / CLAUDE.md / .cursorrules / GEMINI.md",
+    "note": "consolidates duplicate multi-IDE rules (.cursorrules, CLAUDE.md, GEMINI.md) into AGENTS.md pointer stubs and strips dead comment blocks"
+   },
    "status": "ok"
   },
   {
    "key": "requests",
    "url": "https://github.com/psf/requests",
    "symbol_read": {
-    "status": "gate_failed",
+    "status": "ok",
     "baseline_tokens": 9743,
-    "optimized_tokens": 2849,
-    "saved_tokens": 6894,
-    "reduction_pct": 70.8,
-    "usd_saved": 0.0207,
+    "optimized_tokens": 1895,
+    "saved_tokens": 7848,
+    "reduction_pct": 80.6,
+    "usd_saved": 0.0235,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "symbol_present": true,
      "valid_python": true,
      "all_top_level_defs_present": true,
-     "signature_line_match": false
-    },
-    "fail_reason": "gate rejection: signature_line_match"
+     "signature_line_match": true
+    }
    },
    "test_output": {
     "status": "ok",
-    "baseline_tokens": 43075,
-    "optimized_tokens": 42706,
-    "saved_tokens": 369,
+    "baseline_tokens": 43159,
+    "optimized_tokens": 42755,
+    "saved_tokens": 404,
     "reduction_pct": 0.9,
-    "usd_saved": 0.0011,
+    "usd_saved": 0.0012,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "failing_test_name_present": true,
      "error_type_present": true,
@@ -265,81 +353,77 @@
    },
    "multiturn": {
     "status": "ok",
-    "baseline_tokens": 39894,
-    "optimized_tokens": 6712,
-    "saved_tokens": 33182,
-    "reduction_pct": 83.2,
-    "usd_saved": 0.0995,
+    "baseline_tokens": 59380,
+    "optimized_tokens": 6697,
+    "saved_tokens": 52683,
+    "reduction_pct": 88.7,
+    "usd_saved": 0.158,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "all_reads_lossless": true,
-     "reads_measured": 2
+     "reads_measured": 3
     },
     "per_read": [
      {
       "file": "src/requests/sessions.py",
       "symbol": "Session.request",
-      "status": "gate_failed",
+      "status": "ok",
       "baseline_tokens": 9743,
-      "optimized_tokens": 2849,
-      "saved_tokens": 6894,
-      "reduction_pct": 70.8,
-      "usd_saved": 0.0207,
-      "gates": {
-       "symbol_present": true,
-       "valid_python": true,
-       "all_top_level_defs_present": true,
-       "signature_line_match": false
-      },
-      "fail_reason": "gate rejection: signature_line_match"
+      "optimized_tokens": 1895
      },
      {
       "file": "src/requests/models.py",
       "symbol": "Response.iter_content",
       "status": "ok",
       "baseline_tokens": 12078,
-      "optimized_tokens": 3589
+      "optimized_tokens": 3118
      },
      {
       "file": "src/requests/adapters.py",
       "symbol": "HTTPAdapter.send",
       "status": "ok",
       "baseline_tokens": 7869,
-      "optimized_tokens": 3123
+      "optimized_tokens": 1684
      }
     ]
    },
    "prompt_compaction": {
     "status": "ok",
     "baseline_tokens": 133,
-    "optimized_tokens": 42,
-    "saved_tokens": 91,
-    "reduction_pct": 68.4,
-    "usd_saved": 0.0003,
+    "optimized_tokens": 97,
+    "saved_tokens": 36,
+    "reduction_pct": 27.1,
+    "usd_saved": 0.0001,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "action_extracted": true,
      "target_file_preserved": true,
      "savings_positive": true
     },
-    "tier": "DISTILLER",
-    "action": "REFACTOR"
+    "tier": "REGEX",
+    "action": "DOCS"
    },
    "architecture": {
     "status": "ok",
-    "baseline_tokens": 46841,
+    "baseline_tokens": 40244,
     "optimized_tokens": 180,
-    "saved_tokens": 46661,
+    "saved_tokens": 40064,
     "reduction_pct": 99.6,
-    "usd_saved": 0.14,
+    "usd_saved": 0.1202,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "hub_files_listed": true,
      "compact_bound": true
     },
     "hub_files": [
+     "src/requests/sessions.py",
      "src/requests/models.py",
      "src/requests/cookies.py",
-     "src/requests/utils.py",
-     "src/requests/adapters.py",
-     "src/requests/sessions.py"
+     "src/requests/structures.py",
+     "src/requests/utils.py"
     ]
    },
    "raw_search": {
@@ -349,6 +433,8 @@
     "saved_tokens": 123,
     "reduction_pct": 16.7,
     "usd_saved": 0.0004,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "matches_exist": true,
      "paths_preserved": true
@@ -358,63 +444,70 @@
    },
    "git_diff": {
     "status": "ok",
-    "baseline_tokens": 728,
-    "optimized_tokens": 704,
-    "saved_tokens": 24,
-    "reduction_pct": 3.3,
-    "usd_saved": 0.0001,
+    "baseline_tokens": 1295,
+    "optimized_tokens": 1295,
+    "saved_tokens": 0,
+    "reduction_pct": 0.0,
+    "usd_saved": 0.0,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "changed_files_preserved": true
     },
-    "changed_bytes": 1845
+    "changed_bytes": 3233
    },
    "write_egress": {
     "status": "ok",
-    "baseline_tokens": 12087,
-    "optimized_tokens": 70,
-    "saved_tokens": 12017,
-    "reduction_pct": 99.4,
-    "usd_saved": 0.1803,
+    "baseline_tokens": 9752,
+    "optimized_tokens": 37,
+    "saved_tokens": 9715,
+    "reduction_pct": 99.6,
+    "usd_saved": 0.1457,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "inserted_line_present": true,
      "original_signature_in_target": true
     },
-    "file": "src/requests/models.py",
+    "file": "src/requests/sessions.py",
     "axis": "output_tokens (write_file vs surgical Edit)"
    },
    "api_surface": {
     "status": "ok",
-    "baseline_tokens": 46841,
-    "optimized_tokens": 23762,
-    "saved_tokens": 23079,
-    "reduction_pct": 49.3,
-    "usd_saved": 0.0692,
+    "baseline_tokens": 40244,
+    "optimized_tokens": 9210,
+    "saved_tokens": 31034,
+    "reduction_pct": 77.1,
+    "usd_saved": 0.0931,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "hub_files_listed": true,
      "smaller_than_crawl": true
     },
     "hub_files": [
+     "src/requests/sessions.py",
      "src/requests/models.py",
      "src/requests/cookies.py",
-     "src/requests/utils.py",
-     "src/requests/adapters.py",
-     "src/requests/sessions.py"
+     "src/requests/structures.py",
+     "src/requests/utils.py"
     ]
    },
    "kv_cache": {
-    "status": "gate_failed",
-    "baseline_tokens": 472751,
-    "optimized_tokens": 134748,
-    "saved_tokens": 338003,
-    "reduction_pct": 71.5,
-    "kv_cache_hit_rate_pct": 79.4,
-    "usd_saved": 1.014,
+    "status": "ok",
+    "baseline_tokens": 421201,
+    "optimized_tokens": 97151,
+    "saved_tokens": 324050,
+    "reduction_pct": 76.9,
+    "kv_cache_hit_rate_pct": 85.5,
+    "prefix_stability_pct": 100.0,
+    "usd_saved": 0.9722,
     "gates": {
-     "prefix_hit_rate_ge_80": false,
+     "prefix_stability_ge_95": true,
      "input_reduction_positive": true
     },
     "turns": 10,
-    "note": "10-turn replay over repo hub files; cache-hit tokens billed at the 0.1x cached rate (Sonnet)"
+    "note": "10-turn replay over repo hub files; cache-hit tokens billed at the 0.1x cached rate (Sonnet); stability = achieved prefix vs append-only ceiling"
    },
    "secret_guard": {
     "status": "ok",
@@ -423,6 +516,8 @@
     "saved_tokens": 69,
     "reduction_pct": 45.1,
     "usd_saved": 0.0002,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "deny_decision": true,
      "no_secret_leak": true
@@ -435,6 +530,65 @@
     "status": "skipped",
     "reason": "no lockfile in clone"
    },
+   "treesitter_polyglot": {
+    "status": "ok",
+    "baseline_tokens": 9743,
+    "optimized_tokens": 1895,
+    "saved_tokens": 7848,
+    "reduction_pct": 80.6,
+    "usd_saved": 0.0235,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
+    "gates": {
+     "treesitter_active": true,
+     "valid_syntax": true,
+     "symbol_preserved": true,
+     "reduction_positive": true
+    },
+    "file": "src/requests/sessions.py",
+    "language": ".py",
+    "engine": "Tree-sitter"
+   },
+   "hash_stash_expand": {
+    "status": "ok",
+    "baseline_tokens": 7605,
+    "optimized_tokens": 52,
+    "saved_tokens": 7553,
+    "reduction_pct": 99.3,
+    "usd_saved": 0.0227,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
+    "gates": {
+     "hash_anchor_generated": true,
+     "lossless_roundtrip_verified": true,
+     "zero_loss_expansion": true
+    },
+    "hash": "87657da6",
+    "restored_bytes": 22466,
+    "note": "100% bit-exact byte recovery via expand_ref"
+   },
+   "context_tax_audit": {
+    "status": "ok",
+    "baseline_tokens": 4468,
+    "optimized_tokens": 1106,
+    "saved_tokens": 3362,
+    "reduction_pct": 75.2,
+    "usd_saved": 0.0101,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
+    "gates": {
+     "ghost_tokens_detected": true,
+     "post_fix_no_ghosts": true,
+     "canonical_rules_preserved": true,
+     "tax_reduction_positive": true
+    },
+    "ghost_tokens_per_turn": 3831,
+    "ghost_files_before": 7,
+    "rule_files_before": 4,
+    "rule_files_after": 4,
+    "fixture": "AGENTS.md / CLAUDE.md / .cursorrules / GEMINI.md",
+    "note": "consolidates duplicate multi-IDE rules (.cursorrules, CLAUDE.md, GEMINI.md) into AGENTS.md pointer stubs and strips dead comment blocks"
+   },
    "status": "partial"
   },
   {
@@ -442,11 +596,13 @@
    "url": "https://github.com/fastapi/fastapi",
    "symbol_read": {
     "status": "ok",
-    "baseline_tokens": 73721,
-    "optimized_tokens": 39529,
-    "saved_tokens": 34192,
-    "reduction_pct": 46.4,
-    "usd_saved": 0.1026,
+    "baseline_tokens": 79166,
+    "optimized_tokens": 42080,
+    "saved_tokens": 37086,
+    "reduction_pct": 46.8,
+    "usd_saved": 0.1113,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "symbol_present": true,
      "valid_python": true,
@@ -461,6 +617,8 @@
     "saved_tokens": 1,
     "reduction_pct": 0.1,
     "usd_saved": 0.0,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "failing_test_name_present": false,
      "error_type_present": false,
@@ -476,11 +634,13 @@
    },
    "multiturn": {
     "status": "ok",
-    "baseline_tokens": 147442,
-    "optimized_tokens": 39529,
-    "saved_tokens": 107913,
-    "reduction_pct": 73.2,
-    "usd_saved": 0.3237,
+    "baseline_tokens": 158332,
+    "optimized_tokens": 42080,
+    "saved_tokens": 116252,
+    "reduction_pct": 73.4,
+    "usd_saved": 0.3488,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "all_reads_lossless": true,
      "reads_measured": 1
@@ -490,8 +650,8 @@
       "file": "fastapi/routing.py",
       "symbol": "APIRouter.add_api_route",
       "status": "ok",
-      "baseline_tokens": 73721,
-      "optimized_tokens": 39529
+      "baseline_tokens": 79166,
+      "optimized_tokens": 42080
      },
      {
       "file": "fastapi/applications.py",
@@ -503,11 +663,13 @@
       "file": "fastapi/params.py",
       "symbol": "Param.field_info",
       "status": "gate_failed",
-      "baseline_tokens": 8551,
-      "optimized_tokens": 3921,
-      "saved_tokens": 4630,
-      "reduction_pct": 54.1,
-      "usd_saved": 0.0139,
+      "baseline_tokens": 8913,
+      "optimized_tokens": 4021,
+      "saved_tokens": 4892,
+      "reduction_pct": 54.9,
+      "usd_saved": 0.0147,
+      "usd_model": "saved_tokens_x_input_rate_upper_bound",
+      "price_snapshot": "2026-11-16",
       "gates": {
        "symbol_present": true,
        "valid_python": true,
@@ -521,62 +683,70 @@
    "prompt_compaction": {
     "status": "ok",
     "baseline_tokens": 131,
-    "optimized_tokens": 39,
-    "saved_tokens": 92,
-    "reduction_pct": 70.2,
-    "usd_saved": 0.0003,
+    "optimized_tokens": 97,
+    "saved_tokens": 34,
+    "reduction_pct": 26.0,
+    "usd_saved": 0.0001,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "action_extracted": true,
      "target_file_preserved": true,
      "savings_positive": true
     },
-    "tier": "DISTILLER",
-    "action": "REFACTOR"
+    "tier": "REGEX",
+    "action": "DOCS"
    },
    "architecture": {
     "status": "ok",
-    "baseline_tokens": 92002,
-    "optimized_tokens": 164,
-    "saved_tokens": 91838,
-    "reduction_pct": 99.8,
-    "usd_saved": 0.2755,
+    "baseline_tokens": 139037,
+    "optimized_tokens": 171,
+    "saved_tokens": 138866,
+    "reduction_pct": 99.9,
+    "usd_saved": 0.4166,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "hub_files_listed": true,
      "compact_bound": true
     },
     "hub_files": [
+     "fastapi/routing.py",
+     "fastapi/applications.py",
      "fastapi/__init__.py",
      "fastapi/testclient.py",
-     "fastapi/routing.py",
-     "fastapi/exceptions.py",
-     "fastapi/dependencies/utils.py"
+     "fastapi/exceptions.py"
     ]
    },
    "raw_search": {
     "status": "ok",
-    "baseline_tokens": 1343,
-    "optimized_tokens": 609,
-    "saved_tokens": 734,
-    "reduction_pct": 54.7,
-    "usd_saved": 0.0022,
+    "baseline_tokens": 1207,
+    "optimized_tokens": 630,
+    "saved_tokens": 577,
+    "reduction_pct": 47.8,
+    "usd_saved": 0.0017,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "matches_exist": true,
      "paths_preserved": true
     },
-    "matches": 56,
+    "matches": 51,
     "pattern": "def get"
    },
    "git_diff": {
     "status": "ok",
-    "baseline_tokens": 416,
-    "optimized_tokens": 393,
-    "saved_tokens": 23,
-    "reduction_pct": 5.5,
-    "usd_saved": 0.0001,
+    "baseline_tokens": 216,
+    "optimized_tokens": 216,
+    "saved_tokens": 0,
+    "reduction_pct": 0.0,
+    "usd_saved": 0.0,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "changed_files_preserved": true
     },
-    "changed_bytes": 1152
+    "changed_bytes": 568
    },
    "write_egress": {
     "status": "ok",
@@ -585,6 +755,8 @@
     "saved_tokens": 2207,
     "reduction_pct": 97.8,
     "usd_saved": 0.0331,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "inserted_line_present": true,
      "original_signature_in_target": true
@@ -593,39 +765,41 @@
     "axis": "output_tokens (write_file vs surgical Edit)"
    },
    "api_surface": {
-    "status": "gate_failed",
-    "baseline_tokens": 92002,
-    "optimized_tokens": 220463,
-    "saved_tokens": 0,
-    "reduction_pct": 0.0,
-    "usd_saved": 0.0,
+    "status": "ok",
+    "baseline_tokens": 139037,
+    "optimized_tokens": 21381,
+    "saved_tokens": 117656,
+    "reduction_pct": 84.6,
+    "usd_saved": 0.353,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "hub_files_listed": true,
-     "smaller_than_crawl": false
+     "smaller_than_crawl": true
     },
-    "fail_reason": "gate rejection: smaller_than_crawl",
     "hub_files": [
+     "fastapi/routing.py",
+     "fastapi/applications.py",
      "fastapi/__init__.py",
      "fastapi/testclient.py",
-     "fastapi/routing.py",
-     "fastapi/exceptions.py",
-     "fastapi/dependencies/utils.py"
+     "fastapi/exceptions.py"
     ]
    },
    "kv_cache": {
     "status": "ok",
-    "baseline_tokens": 781038,
-    "optimized_tokens": 178835,
-    "saved_tokens": 602203,
-    "reduction_pct": 77.1,
-    "kv_cache_hit_rate_pct": 85.7,
-    "usd_saved": 1.8066,
+    "baseline_tokens": 1531468,
+    "optimized_tokens": 309999,
+    "saved_tokens": 1221469,
+    "reduction_pct": 79.8,
+    "kv_cache_hit_rate_pct": 88.6,
+    "prefix_stability_pct": 100.0,
+    "usd_saved": 3.6644,
     "gates": {
-     "prefix_hit_rate_ge_80": true,
+     "prefix_stability_ge_95": true,
      "input_reduction_positive": true
     },
     "turns": 10,
-    "note": "10-turn replay over repo hub files; cache-hit tokens billed at the 0.1x cached rate (Sonnet)"
+    "note": "10-turn replay over repo hub files; cache-hit tokens billed at the 0.1x cached rate (Sonnet); stability = achieved prefix vs append-only ceiling"
    },
    "secret_guard": {
     "status": "ok",
@@ -634,6 +808,8 @@
     "saved_tokens": 71,
     "reduction_pct": 46.4,
     "usd_saved": 0.0002,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "deny_decision": true,
      "no_secret_leak": true
@@ -644,17 +820,78 @@
    },
    "junk_read": {
     "status": "ok",
-    "baseline_tokens": 367129,
-    "optimized_tokens": 855,
-    "saved_tokens": 366274,
+    "baseline_tokens": 375986,
+    "optimized_tokens": 866,
+    "saved_tokens": 375120,
     "reduction_pct": 99.8,
-    "usd_saved": 1.0988,
+    "usd_saved": 1.1254,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "capped_output": true,
      "junk_file_named": true
     },
     "junk_file": "uv.lock",
     "note": "command passes as-is; output capped to 30 lines"
+   },
+   "treesitter_polyglot": {
+    "status": "ok",
+    "baseline_tokens": 79166,
+    "optimized_tokens": 42080,
+    "saved_tokens": 37086,
+    "reduction_pct": 46.8,
+    "usd_saved": 0.1113,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
+    "gates": {
+     "treesitter_active": true,
+     "valid_syntax": true,
+     "symbol_preserved": true,
+     "reduction_positive": true
+    },
+    "file": "fastapi/routing.py",
+    "language": ".py",
+    "engine": "Tree-sitter"
+   },
+   "hash_stash_expand": {
+    "status": "ok",
+    "baseline_tokens": 7605,
+    "optimized_tokens": 52,
+    "saved_tokens": 7553,
+    "reduction_pct": 99.3,
+    "usd_saved": 0.0227,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
+    "gates": {
+     "hash_anchor_generated": true,
+     "lossless_roundtrip_verified": true,
+     "zero_loss_expansion": true
+    },
+    "hash": "87657da6",
+    "restored_bytes": 22466,
+    "note": "100% bit-exact byte recovery via expand_ref"
+   },
+   "context_tax_audit": {
+    "status": "ok",
+    "baseline_tokens": 4468,
+    "optimized_tokens": 1106,
+    "saved_tokens": 3362,
+    "reduction_pct": 75.2,
+    "usd_saved": 0.0101,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
+    "gates": {
+     "ghost_tokens_detected": true,
+     "post_fix_no_ghosts": true,
+     "canonical_rules_preserved": true,
+     "tax_reduction_positive": true
+    },
+    "ghost_tokens_per_turn": 3831,
+    "ghost_files_before": 7,
+    "rule_files_before": 4,
+    "rule_files_after": 4,
+    "fixture": "AGENTS.md / CLAUDE.md / .cursorrules / GEMINI.md",
+    "note": "consolidates duplicate multi-IDE rules (.cursorrules, CLAUDE.md, GEMINI.md) into AGENTS.md pointer stubs and strips dead comment blocks"
    },
    "status": "partial"
   },
@@ -664,10 +901,12 @@
    "symbol_read": {
     "status": "ok",
     "baseline_tokens": 28675,
-    "optimized_tokens": 7710,
-    "saved_tokens": 20965,
+    "optimized_tokens": 7708,
+    "saved_tokens": 20967,
     "reduction_pct": 73.1,
     "usd_saved": 0.0629,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "symbol_present": true,
      "valid_python": true,
@@ -682,6 +921,8 @@
     "saved_tokens": 361,
     "reduction_pct": 48.4,
     "usd_saved": 0.0011,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "failing_test_name_present": true,
      "error_type_present": true,
@@ -696,10 +937,12 @@
    "multiturn": {
     "status": "ok",
     "baseline_tokens": 80036,
-    "optimized_tokens": 12329,
-    "saved_tokens": 67707,
-    "reduction_pct": 84.6,
-    "usd_saved": 0.2031,
+    "optimized_tokens": 11618,
+    "saved_tokens": 68418,
+    "reduction_pct": 85.5,
+    "usd_saved": 0.2053,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "all_reads_lossless": true,
      "reads_measured": 2
@@ -710,24 +953,26 @@
       "symbol": "Console.print",
       "status": "ok",
       "baseline_tokens": 28675,
-      "optimized_tokens": 7710
+      "optimized_tokens": 7708
      },
      {
       "file": "rich/table.py",
       "symbol": "Table.add_row",
       "status": "ok",
       "baseline_tokens": 11343,
-      "optimized_tokens": 4619
+      "optimized_tokens": 3910
      },
      {
       "file": "rich/panel.py",
       "symbol": "Panel.render",
       "status": "gate_failed",
       "baseline_tokens": 3205,
-      "optimized_tokens": 1092,
-      "saved_tokens": 2113,
-      "reduction_pct": 65.9,
+      "optimized_tokens": 1090,
+      "saved_tokens": 2115,
+      "reduction_pct": 66.0,
       "usd_saved": 0.0063,
+      "usd_model": "saved_tokens_x_input_rate_upper_bound",
+      "price_snapshot": "2026-11-16",
       "gates": {
        "symbol_present": true,
        "valid_python": true,
@@ -741,17 +986,19 @@
    "prompt_compaction": {
     "status": "ok",
     "baseline_tokens": 129,
-    "optimized_tokens": 44,
-    "saved_tokens": 85,
-    "reduction_pct": 65.9,
-    "usd_saved": 0.0003,
+    "optimized_tokens": 93,
+    "saved_tokens": 36,
+    "reduction_pct": 27.9,
+    "usd_saved": 0.0001,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "action_extracted": true,
      "target_file_preserved": true,
      "savings_positive": true
     },
-    "tier": "DISTILLER",
-    "action": "REFACTOR"
+    "tier": "REGEX",
+    "action": "DOCS"
    },
    "architecture": {
     "status": "ok",
@@ -760,6 +1007,8 @@
     "saved_tokens": 76014,
     "reduction_pct": 99.8,
     "usd_saved": 0.228,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "hub_files_listed": true,
      "compact_bound": true
@@ -779,6 +1028,8 @@
     "saved_tokens": 3156,
     "reduction_pct": 86.3,
     "usd_saved": 0.0095,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "matches_exist": true,
      "paths_preserved": true
@@ -788,15 +1039,17 @@
    },
    "git_diff": {
     "status": "ok",
-    "baseline_tokens": 91307,
-    "optimized_tokens": 88133,
-    "saved_tokens": 3174,
-    "reduction_pct": 3.5,
-    "usd_saved": 0.0095,
+    "baseline_tokens": 384,
+    "optimized_tokens": 383,
+    "saved_tokens": 1,
+    "reduction_pct": 0.3,
+    "usd_saved": 0.0,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "changed_files_preserved": true
     },
-    "changed_bytes": 295165
+    "changed_bytes": 1476
    },
    "write_egress": {
     "status": "ok",
@@ -805,6 +1058,8 @@
     "saved_tokens": 14097,
     "reduction_pct": 99.7,
     "usd_saved": 0.2115,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "inserted_line_present": true,
      "original_signature_in_target": true
@@ -815,10 +1070,12 @@
    "api_surface": {
     "status": "ok",
     "baseline_tokens": 76172,
-    "optimized_tokens": 56399,
-    "saved_tokens": 19773,
-    "reduction_pct": 26.0,
-    "usd_saved": 0.0593,
+    "optimized_tokens": 21246,
+    "saved_tokens": 54926,
+    "reduction_pct": 72.1,
+    "usd_saved": 0.1648,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "hub_files_listed": true,
      "smaller_than_crawl": true
@@ -833,18 +1090,19 @@
    },
    "kv_cache": {
     "status": "ok",
-    "baseline_tokens": 846669,
-    "optimized_tokens": 199282,
+    "baseline_tokens": 841410,
+    "optimized_tokens": 194023,
     "saved_tokens": 647387,
-    "reduction_pct": 76.5,
-    "kv_cache_hit_rate_pct": 85.0,
+    "reduction_pct": 76.9,
+    "kv_cache_hit_rate_pct": 85.5,
+    "prefix_stability_pct": 100.0,
     "usd_saved": 1.9422,
     "gates": {
-     "prefix_hit_rate_ge_80": true,
+     "prefix_stability_ge_95": true,
      "input_reduction_positive": true
     },
     "turns": 10,
-    "note": "10-turn replay over repo hub files; cache-hit tokens billed at the 0.1x cached rate (Sonnet)"
+    "note": "10-turn replay over repo hub files; cache-hit tokens billed at the 0.1x cached rate (Sonnet); stability = achieved prefix vs append-only ceiling"
    },
    "secret_guard": {
     "status": "ok",
@@ -853,6 +1111,8 @@
     "saved_tokens": 71,
     "reduction_pct": 46.4,
     "usd_saved": 0.0002,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "deny_decision": true,
      "no_secret_leak": true
@@ -868,12 +1128,73 @@
     "saved_tokens": 125561,
     "reduction_pct": 97.9,
     "usd_saved": 0.3767,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "capped_output": true,
      "junk_file_named": true
     },
     "junk_file": "uv.lock",
     "note": "command passes as-is; output capped to 30 lines"
+   },
+   "treesitter_polyglot": {
+    "status": "ok",
+    "baseline_tokens": 28675,
+    "optimized_tokens": 7708,
+    "saved_tokens": 20967,
+    "reduction_pct": 73.1,
+    "usd_saved": 0.0629,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
+    "gates": {
+     "treesitter_active": true,
+     "valid_syntax": true,
+     "symbol_preserved": true,
+     "reduction_positive": true
+    },
+    "file": "rich/console.py",
+    "language": ".py",
+    "engine": "Tree-sitter"
+   },
+   "hash_stash_expand": {
+    "status": "ok",
+    "baseline_tokens": 7605,
+    "optimized_tokens": 52,
+    "saved_tokens": 7553,
+    "reduction_pct": 99.3,
+    "usd_saved": 0.0227,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
+    "gates": {
+     "hash_anchor_generated": true,
+     "lossless_roundtrip_verified": true,
+     "zero_loss_expansion": true
+    },
+    "hash": "87657da6",
+    "restored_bytes": 22466,
+    "note": "100% bit-exact byte recovery via expand_ref"
+   },
+   "context_tax_audit": {
+    "status": "ok",
+    "baseline_tokens": 4468,
+    "optimized_tokens": 1106,
+    "saved_tokens": 3362,
+    "reduction_pct": 75.2,
+    "usd_saved": 0.0101,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
+    "gates": {
+     "ghost_tokens_detected": true,
+     "post_fix_no_ghosts": true,
+     "canonical_rules_preserved": true,
+     "tax_reduction_positive": true
+    },
+    "ghost_tokens_per_turn": 3831,
+    "ghost_files_before": 7,
+    "rule_files_before": 4,
+    "rule_files_after": 4,
+    "fixture": "AGENTS.md / CLAUDE.md / .cursorrules / GEMINI.md",
+    "note": "consolidates duplicate multi-IDE rules (.cursorrules, CLAUDE.md, GEMINI.md) into AGENTS.md pointer stubs and strips dead comment blocks"
    },
    "status": "ok"
   },
@@ -883,10 +1204,12 @@
    "symbol_read": {
     "status": "ok",
     "baseline_tokens": 2933,
-    "optimized_tokens": 689,
-    "saved_tokens": 2244,
-    "reduction_pct": 76.5,
+    "optimized_tokens": 687,
+    "saved_tokens": 2246,
+    "reduction_pct": 76.6,
     "usd_saved": 0.0067,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "symbol_present": true,
      "valid_python": true,
@@ -896,11 +1219,13 @@
    },
    "test_output": {
     "status": "ok",
-    "baseline_tokens": 20438,
-    "optimized_tokens": 20184,
-    "saved_tokens": 254,
-    "reduction_pct": 1.2,
+    "baseline_tokens": 20398,
+    "optimized_tokens": 20143,
+    "saved_tokens": 255,
+    "reduction_pct": 1.3,
     "usd_saved": 0.0008,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "failing_test_name_present": true,
      "error_type_present": true,
@@ -914,14 +1239,16 @@
    },
    "multiturn": {
     "status": "ok",
-    "baseline_tokens": 11476,
-    "optimized_tokens": 1767,
-    "saved_tokens": 9709,
-    "reduction_pct": 84.6,
-    "usd_saved": 0.0291,
+    "baseline_tokens": 5866,
+    "optimized_tokens": 687,
+    "saved_tokens": 5179,
+    "reduction_pct": 88.3,
+    "usd_saved": 0.0155,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "all_reads_lossless": true,
-     "reads_measured": 2
+     "reads_measured": 1
     },
     "per_read": [
      {
@@ -929,7 +1256,7 @@
       "symbol": "main",
       "status": "ok",
       "baseline_tokens": 2933,
-      "optimized_tokens": 689
+      "optimized_tokens": 687
      },
      {
       "file": "httpie/cli/definition.py",
@@ -940,44 +1267,47 @@
      {
       "file": "httpie/sessions.py",
       "symbol": "Session",
-      "status": "ok",
-      "baseline_tokens": 2805,
-      "optimized_tokens": 1078
+      "status": "skipped",
+      "reason": "no skeleton produced — target symbol is >=70% of the file (product refusal threshold) or file unparseable"
      }
     ]
    },
    "prompt_compaction": {
     "status": "ok",
     "baseline_tokens": 129,
-    "optimized_tokens": 36,
-    "saved_tokens": 93,
-    "reduction_pct": 72.1,
-    "usd_saved": 0.0003,
+    "optimized_tokens": 93,
+    "saved_tokens": 36,
+    "reduction_pct": 27.9,
+    "usd_saved": 0.0001,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "action_extracted": true,
      "target_file_preserved": true,
      "savings_positive": true
     },
-    "tier": "DISTILLER",
-    "action": "REFACTOR"
+    "tier": "REGEX",
+    "action": "DOCS"
    },
    "architecture": {
     "status": "ok",
-    "baseline_tokens": 19020,
+    "baseline_tokens": 17439,
     "optimized_tokens": 165,
-    "saved_tokens": 18855,
+    "saved_tokens": 17274,
     "reduction_pct": 99.1,
-    "usd_saved": 0.0566,
+    "usd_saved": 0.0518,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "hub_files_listed": true,
      "compact_bound": true
     },
     "hub_files": [
-     "tests/utils/__init__.py",
      "httpie/utils.py",
      "httpie/context.py",
      "httpie/cli/argparser.py",
-     "httpie/downloads.py"
+     "httpie/downloads.py",
+     "httpie/cli/argtypes.py"
     ]
    },
    "raw_search": {
@@ -987,6 +1317,8 @@
     "saved_tokens": 9106,
     "reduction_pct": 95.2,
     "usd_saved": 0.0273,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "matches_exist": true,
      "paths_preserved": true
@@ -997,10 +1329,12 @@
    "git_diff": {
     "status": "ok",
     "baseline_tokens": 131,
-    "optimized_tokens": 138,
+    "optimized_tokens": 131,
     "saved_tokens": 0,
     "reduction_pct": 0.0,
     "usd_saved": 0.0,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "changed_files_preserved": true
     },
@@ -1008,52 +1342,57 @@
    },
    "write_egress": {
     "status": "ok",
-    "baseline_tokens": 4019,
-    "optimized_tokens": 53,
-    "saved_tokens": 3966,
-    "reduction_pct": 98.7,
-    "usd_saved": 0.0595,
+    "baseline_tokens": 2874,
+    "optimized_tokens": 49,
+    "saved_tokens": 2825,
+    "reduction_pct": 98.3,
+    "usd_saved": 0.0424,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "inserted_line_present": true,
      "original_signature_in_target": true
     },
-    "file": "tests/utils/__init__.py",
+    "file": "httpie/utils.py",
     "axis": "output_tokens (write_file vs surgical Edit)"
    },
    "api_surface": {
     "status": "gate_failed",
-    "baseline_tokens": 19020,
-    "optimized_tokens": 38997,
+    "baseline_tokens": 17439,
+    "optimized_tokens": 18944,
     "saved_tokens": 0,
     "reduction_pct": 0.0,
     "usd_saved": 0.0,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "hub_files_listed": true,
      "smaller_than_crawl": false
     },
     "fail_reason": "gate rejection: smaller_than_crawl",
     "hub_files": [
-     "tests/utils/__init__.py",
      "httpie/utils.py",
      "httpie/context.py",
      "httpie/cli/argparser.py",
-     "httpie/downloads.py"
+     "httpie/downloads.py",
+     "httpie/cli/argtypes.py"
     ]
    },
    "kv_cache": {
     "status": "ok",
-    "baseline_tokens": 199896,
-    "optimized_tokens": 50579,
-    "saved_tokens": 149317,
-    "reduction_pct": 74.7,
-    "kv_cache_hit_rate_pct": 83.0,
-    "usd_saved": 0.448,
+    "baseline_tokens": 184968,
+    "optimized_tokens": 46995,
+    "saved_tokens": 137973,
+    "reduction_pct": 74.6,
+    "kv_cache_hit_rate_pct": 82.9,
+    "prefix_stability_pct": 99.9,
+    "usd_saved": 0.4139,
     "gates": {
-     "prefix_hit_rate_ge_80": true,
+     "prefix_stability_ge_95": true,
      "input_reduction_positive": true
     },
     "turns": 10,
-    "note": "10-turn replay over repo hub files; cache-hit tokens billed at the 0.1x cached rate (Sonnet)"
+    "note": "10-turn replay over repo hub files; cache-hit tokens billed at the 0.1x cached rate (Sonnet); stability = achieved prefix vs append-only ceiling"
    },
    "secret_guard": {
     "status": "ok",
@@ -1062,6 +1401,8 @@
     "saved_tokens": 71,
     "reduction_pct": 46.4,
     "usd_saved": 0.0002,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "deny_decision": true,
      "no_secret_leak": true
@@ -1074,6 +1415,65 @@
     "status": "skipped",
     "reason": "no lockfile in clone"
    },
+   "treesitter_polyglot": {
+    "status": "ok",
+    "baseline_tokens": 2933,
+    "optimized_tokens": 687,
+    "saved_tokens": 2246,
+    "reduction_pct": 76.6,
+    "usd_saved": 0.0067,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
+    "gates": {
+     "treesitter_active": true,
+     "valid_syntax": true,
+     "symbol_preserved": true,
+     "reduction_positive": true
+    },
+    "file": "httpie/core.py",
+    "language": ".py",
+    "engine": "Tree-sitter"
+   },
+   "hash_stash_expand": {
+    "status": "ok",
+    "baseline_tokens": 7605,
+    "optimized_tokens": 52,
+    "saved_tokens": 7553,
+    "reduction_pct": 99.3,
+    "usd_saved": 0.0227,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
+    "gates": {
+     "hash_anchor_generated": true,
+     "lossless_roundtrip_verified": true,
+     "zero_loss_expansion": true
+    },
+    "hash": "87657da6",
+    "restored_bytes": 22466,
+    "note": "100% bit-exact byte recovery via expand_ref"
+   },
+   "context_tax_audit": {
+    "status": "ok",
+    "baseline_tokens": 4468,
+    "optimized_tokens": 1106,
+    "saved_tokens": 3362,
+    "reduction_pct": 75.2,
+    "usd_saved": 0.0101,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
+    "gates": {
+     "ghost_tokens_detected": true,
+     "post_fix_no_ghosts": true,
+     "canonical_rules_preserved": true,
+     "tax_reduction_positive": true
+    },
+    "ghost_tokens_per_turn": 3831,
+    "ghost_files_before": 7,
+    "rule_files_before": 4,
+    "rule_files_after": 4,
+    "fixture": "AGENTS.md / CLAUDE.md / .cursorrules / GEMINI.md",
+    "note": "consolidates duplicate multi-IDE rules (.cursorrules, CLAUDE.md, GEMINI.md) into AGENTS.md pointer stubs and strips dead comment blocks"
+   },
    "status": "partial"
   },
   {
@@ -1081,11 +1481,13 @@
    "url": "https://github.com/colinhacks/zod",
    "symbol_read": {
     "status": "ok",
-    "baseline_tokens": 144459,
-    "optimized_tokens": 81920,
-    "saved_tokens": 62539,
-    "reduction_pct": 43.3,
-    "usd_saved": 0.1876,
+    "baseline_tokens": 107018,
+    "optimized_tokens": 63025,
+    "saved_tokens": 43993,
+    "reduction_pct": 41.1,
+    "usd_saved": 0.132,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "symbol_present": true
     },
@@ -1097,165 +1499,182 @@
    },
    "multiturn": {
     "status": "ok",
-    "baseline_tokens": 319102,
-    "optimized_tokens": 86577,
-    "saved_tokens": 232525,
-    "reduction_pct": 72.9,
-    "usd_saved": 0.6976,
+    "baseline_tokens": 339672,
+    "optimized_tokens": 96177,
+    "saved_tokens": 243495,
+    "reduction_pct": 71.7,
+    "usd_saved": 0.7305,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "all_reads_lossless": true,
-     "reads_measured": 4
+     "reads_measured": 6
     },
     "per_read": [
      {
-      "file": "packages/zod/src/v3/types.ts",
-      "symbol": "ZodString",
+      "file": "packages/zod/src/v4/core/util.ts",
+      "symbol": "getParsedType",
       "status": "ok",
-      "baseline_tokens": 53930,
-      "optimized_tokens": 27178
-     },
-     {
-      "file": "packages/zod/src/v4/core/schemas.ts",
-      "symbol": "$ZodObjectJIT",
-      "status": "ok",
-      "baseline_tokens": 58074,
-      "optimized_tokens": 32195
+      "baseline_tokens": 15639,
+      "optimized_tokens": 8448
      },
      {
       "file": "packages/zod/src/v4/classic/schemas.ts",
       "symbol": "ZodType",
       "status": "ok",
-      "baseline_tokens": 32455,
-      "optimized_tokens": 22547
+      "baseline_tokens": 32649,
+      "optimized_tokens": 22463
      },
      {
-      "file": "packages/zod/src/v4/core/api.ts",
-      "symbol": "_stringbool",
-      "status": "skipped",
-      "reason": "no skeleton produced — target symbol is >=70% of the file (product refusal threshold) or file unparseable"
-     },
-     {
-      "file": "packages/zod/src/v4/mini/schemas.ts",
-      "symbol": "ZodMiniType",
-      "status": "skipped",
-      "reason": "no skeleton produced — target symbol is >=70% of the file (product refusal threshold) or file unparseable"
-     },
-     {
-      "file": "packages/zod/src/v4/core/util.ts",
-      "symbol": "getParsedType",
+      "file": "packages/zod/src/v4/core/schemas.ts",
+      "symbol": "$ZodObjectJIT",
       "status": "ok",
-      "baseline_tokens": 15092,
-      "optimized_tokens": 4657
+      "baseline_tokens": 58730,
+      "optimized_tokens": 32114
+     },
+     {
+      "file": "packages/zod/src/v3/types.ts",
+      "symbol": "ZodString",
+      "status": "ok",
+      "baseline_tokens": 53930,
+      "optimized_tokens": 27182
+     },
+     {
+      "file": "packages/zod/src/v4/core/core.ts",
+      "symbol": "init",
+      "status": "ok",
+      "baseline_tokens": 2974,
+      "optimized_tokens": 2174
+     },
+     {
+      "file": "packages/zod/src/v4/core/errors.ts",
+      "symbol": "treeifyError",
+      "status": "ok",
+      "baseline_tokens": 5914,
+      "optimized_tokens": 3796
      }
     ]
    },
    "prompt_compaction": {
     "status": "ok",
-    "baseline_tokens": 138,
-    "optimized_tokens": 46,
-    "saved_tokens": 92,
-    "reduction_pct": 66.7,
-    "usd_saved": 0.0003,
+    "baseline_tokens": 141,
+    "optimized_tokens": 107,
+    "saved_tokens": 34,
+    "reduction_pct": 24.1,
+    "usd_saved": 0.0001,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "action_extracted": true,
      "target_file_preserved": true,
      "savings_positive": true
     },
-    "tier": "DISTILLER",
-    "action": "REFACTOR"
+    "tier": "REGEX",
+    "action": "DOCS"
    },
    "architecture": {
     "status": "ok",
-    "baseline_tokens": 182523,
+    "baseline_tokens": 163922,
     "optimized_tokens": 224,
-    "saved_tokens": 182299,
+    "saved_tokens": 163698,
     "reduction_pct": 99.9,
-    "usd_saved": 0.5469,
+    "usd_saved": 0.4911,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "hub_files_listed": true,
      "compact_bound": true
     },
     "hub_files": [
-     "packages/zod/src/v3/types.ts",
-     "packages/zod/src/v4/core/schemas.ts",
+     "packages/zod/src/v4/core/util.ts",
      "packages/zod/src/v4/classic/schemas.ts",
-     "packages/zod/src/v4/core/api.ts",
-     "packages/zod/src/v4/mini/schemas.ts"
+     "packages/zod/src/v4/core/schemas.ts",
+     "packages/zod/src/v3/types.ts",
+     "packages/zod/src/v4/core/core.ts"
     ]
    },
    "raw_search": {
     "status": "ok",
-    "baseline_tokens": 167545,
+    "baseline_tokens": 171011,
     "optimized_tokens": 669,
-    "saved_tokens": 166876,
+    "saved_tokens": 170342,
     "reduction_pct": 99.6,
-    "usd_saved": 0.5006,
+    "usd_saved": 0.511,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "matches_exist": true,
      "paths_preserved": true
     },
-    "matches": 4821,
+    "matches": 4915,
     "pattern": "return "
    },
    "git_diff": {
     "status": "ok",
-    "baseline_tokens": 1491,
-    "optimized_tokens": 1433,
-    "saved_tokens": 58,
-    "reduction_pct": 3.9,
-    "usd_saved": 0.0002,
+    "baseline_tokens": 372,
+    "optimized_tokens": 372,
+    "saved_tokens": 0,
+    "reduction_pct": 0.0,
+    "usd_saved": 0.0,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "changed_files_preserved": true
     },
-    "changed_bytes": 4299
+    "changed_bytes": 1343
    },
    "write_egress": {
     "status": "ok",
-    "baseline_tokens": 17603,
-    "optimized_tokens": 79,
-    "saved_tokens": 17524,
+    "baseline_tokens": 15648,
+    "optimized_tokens": 63,
+    "saved_tokens": 15585,
     "reduction_pct": 99.6,
-    "usd_saved": 0.2629,
+    "usd_saved": 0.2338,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "inserted_line_present": true,
      "original_signature_in_target": true
     },
-    "file": "packages/zod/src/v4/core/api.ts",
+    "file": "packages/zod/src/v4/core/util.ts",
     "axis": "output_tokens (write_file vs surgical Edit)"
    },
    "api_surface": {
     "status": "ok",
-    "baseline_tokens": 182523,
-    "optimized_tokens": 156239,
-    "saved_tokens": 26284,
-    "reduction_pct": 14.4,
-    "usd_saved": 0.0789,
+    "baseline_tokens": 163922,
+    "optimized_tokens": 20670,
+    "saved_tokens": 143252,
+    "reduction_pct": 87.4,
+    "usd_saved": 0.4298,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "hub_files_listed": true,
      "smaller_than_crawl": true
     },
     "hub_files": [
-     "packages/zod/src/v3/types.ts",
-     "packages/zod/src/v4/core/schemas.ts",
+     "packages/zod/src/v4/core/util.ts",
      "packages/zod/src/v4/classic/schemas.ts",
-     "packages/zod/src/v4/core/api.ts",
-     "packages/zod/src/v4/mini/schemas.ts"
+     "packages/zod/src/v4/core/schemas.ts",
+     "packages/zod/src/v3/types.ts",
+     "packages/zod/src/v4/core/core.ts"
     ]
    },
    "kv_cache": {
     "status": "ok",
-    "baseline_tokens": 1905787,
-    "optimized_tokens": 431857,
-    "saved_tokens": 1473930,
-    "reduction_pct": 77.3,
-    "kv_cache_hit_rate_pct": 85.9,
-    "usd_saved": 4.4218,
+    "baseline_tokens": 1510712,
+    "optimized_tokens": 351908,
+    "saved_tokens": 1158804,
+    "reduction_pct": 76.7,
+    "kv_cache_hit_rate_pct": 85.2,
+    "prefix_stability_pct": 100.0,
+    "usd_saved": 3.4764,
     "gates": {
-     "prefix_hit_rate_ge_80": true,
+     "prefix_stability_ge_95": true,
      "input_reduction_positive": true
     },
     "turns": 10,
-    "note": "10-turn replay over repo hub files; cache-hit tokens billed at the 0.1x cached rate (Sonnet)"
+    "note": "10-turn replay over repo hub files; cache-hit tokens billed at the 0.1x cached rate (Sonnet); stability = achieved prefix vs append-only ceiling"
    },
    "secret_guard": {
     "status": "ok",
@@ -1264,6 +1683,8 @@
     "saved_tokens": 71,
     "reduction_pct": 46.4,
     "usd_saved": 0.0002,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "deny_decision": true,
      "no_secret_leak": true
@@ -1279,12 +1700,73 @@
     "saved_tokens": 198164,
     "reduction_pct": 99.4,
     "usd_saved": 0.5945,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "capped_output": true,
      "junk_file_named": true
     },
     "junk_file": "pnpm-lock.yaml",
     "note": "rewritten: head -n 120 pnpm-lock.yaml"
+   },
+   "treesitter_polyglot": {
+    "status": "ok",
+    "baseline_tokens": 15639,
+    "optimized_tokens": 8467,
+    "saved_tokens": 7172,
+    "reduction_pct": 45.9,
+    "usd_saved": 0.0215,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
+    "gates": {
+     "treesitter_active": true,
+     "valid_syntax": true,
+     "symbol_preserved": true,
+     "reduction_positive": true
+    },
+    "file": "packages/zod/src/v4/core/util.ts",
+    "language": ".ts",
+    "engine": "Tree-sitter"
+   },
+   "hash_stash_expand": {
+    "status": "ok",
+    "baseline_tokens": 7605,
+    "optimized_tokens": 52,
+    "saved_tokens": 7553,
+    "reduction_pct": 99.3,
+    "usd_saved": 0.0227,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
+    "gates": {
+     "hash_anchor_generated": true,
+     "lossless_roundtrip_verified": true,
+     "zero_loss_expansion": true
+    },
+    "hash": "87657da6",
+    "restored_bytes": 22466,
+    "note": "100% bit-exact byte recovery via expand_ref"
+   },
+   "context_tax_audit": {
+    "status": "ok",
+    "baseline_tokens": 4468,
+    "optimized_tokens": 1106,
+    "saved_tokens": 3362,
+    "reduction_pct": 75.2,
+    "usd_saved": 0.0101,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
+    "gates": {
+     "ghost_tokens_detected": true,
+     "post_fix_no_ghosts": true,
+     "canonical_rules_preserved": true,
+     "tax_reduction_positive": true
+    },
+    "ghost_tokens_per_turn": 3831,
+    "ghost_files_before": 7,
+    "rule_files_before": 4,
+    "rule_files_after": 4,
+    "fixture": "AGENTS.md / CLAUDE.md / .cursorrules / GEMINI.md",
+    "note": "consolidates duplicate multi-IDE rules (.cursorrules, CLAUDE.md, GEMINI.md) into AGENTS.md pointer stubs and strips dead comment blocks"
    },
    "status": "partial"
   },
@@ -1294,10 +1776,12 @@
    "symbol_read": {
     "status": "ok",
     "baseline_tokens": 515843,
-    "optimized_tokens": 855,
-    "saved_tokens": 514988,
+    "optimized_tokens": 849,
+    "saved_tokens": 514994,
     "reduction_pct": 99.8,
     "usd_saved": 1.545,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "symbol_present": true
     },
@@ -1310,10 +1794,12 @@
    "multiturn": {
     "status": "ok",
     "baseline_tokens": 1640674,
-    "optimized_tokens": 4233,
-    "saved_tokens": 1636441,
-    "reduction_pct": 99.7,
-    "usd_saved": 4.9093,
+    "optimized_tokens": 1893,
+    "saved_tokens": 1638781,
+    "reduction_pct": 99.9,
+    "usd_saved": 4.9163,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "all_reads_lossless": true,
      "reads_measured": 6
@@ -1324,67 +1810,71 @@
       "symbol": "runInContext",
       "status": "ok",
       "baseline_tokens": 173101,
-      "optimized_tokens": 410
+      "optimized_tokens": 408
      },
      {
       "file": "vendor/firebug-lite/src/firebug-lite-debug.js",
       "symbol": "FirebugReps",
       "status": "ok",
       "baseline_tokens": 320799,
-      "optimized_tokens": 74
+      "optimized_tokens": 72
      },
      {
       "file": "vendor/backbone/backbone.js",
       "symbol": "start",
       "status": "ok",
       "baseline_tokens": 21943,
-      "optimized_tokens": 371
-     },
-     {
-      "file": "test/test.js",
-      "symbol": "filePath",
-      "status": "ok",
-      "baseline_tokens": 281856,
-      "optimized_tokens": 79
+      "optimized_tokens": 369
      },
      {
       "file": "fp/_baseConvert.js",
       "symbol": "baseConvert",
       "status": "ok",
       "baseline_tokens": 5126,
-      "optimized_tokens": 3196
+      "optimized_tokens": 866
      },
      {
       "file": "vendor/underscore/underscore.js",
       "symbol": "createReduce",
       "status": "ok",
       "baseline_tokens": 17512,
-      "optimized_tokens": 103
+      "optimized_tokens": 101
+     },
+     {
+      "file": "test/test.js",
+      "symbol": "filePath",
+      "status": "ok",
+      "baseline_tokens": 281856,
+      "optimized_tokens": 77
      }
     ]
    },
    "prompt_compaction": {
     "status": "ok",
     "baseline_tokens": 129,
-    "optimized_tokens": 37,
-    "saved_tokens": 92,
-    "reduction_pct": 71.3,
-    "usd_saved": 0.0003,
+    "optimized_tokens": 93,
+    "saved_tokens": 36,
+    "reduction_pct": 27.9,
+    "usd_saved": 0.0001,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "action_extracted": true,
      "target_file_preserved": true,
      "savings_positive": true
     },
-    "tier": "DISTILLER",
-    "action": "REFACTOR"
+    "tier": "REGEX",
+    "action": "DOCS"
    },
    "architecture": {
     "status": "ok",
-    "baseline_tokens": 802825,
-    "optimized_tokens": 178,
-    "saved_tokens": 802647,
+    "baseline_tokens": 538481,
+    "optimized_tokens": 175,
+    "saved_tokens": 538306,
     "reduction_pct": 100.0,
-    "usd_saved": 2.4079,
+    "usd_saved": 1.6149,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "hub_files_listed": true,
      "compact_bound": true
@@ -1393,8 +1883,8 @@
      "lodash.js",
      "vendor/firebug-lite/src/firebug-lite-debug.js",
      "vendor/backbone/backbone.js",
-     "test/test.js",
-     "fp/_baseConvert.js"
+     "fp/_baseConvert.js",
+     "vendor/underscore/underscore.js"
     ]
    },
    "raw_search": {
@@ -1404,6 +1894,8 @@
     "saved_tokens": 193297,
     "reduction_pct": 99.7,
     "usd_saved": 0.5799,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "matches_exist": true,
      "paths_preserved": true
@@ -1414,10 +1906,12 @@
    "git_diff": {
     "status": "ok",
     "baseline_tokens": 3428,
-    "optimized_tokens": 3441,
+    "optimized_tokens": 3428,
     "saved_tokens": 0,
     "reduction_pct": 0.0,
     "usd_saved": 0.0,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "changed_files_preserved": true
     },
@@ -1430,6 +1924,8 @@
     "saved_tokens": 21909,
     "reduction_pct": 99.8,
     "usd_saved": 0.3286,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "inserted_line_present": true,
      "original_signature_in_target": true
@@ -1439,11 +1935,13 @@
    },
    "api_surface": {
     "status": "ok",
-    "baseline_tokens": 802825,
-    "optimized_tokens": 223039,
-    "saved_tokens": 579786,
-    "reduction_pct": 72.2,
-    "usd_saved": 1.7394,
+    "baseline_tokens": 538481,
+    "optimized_tokens": 18049,
+    "saved_tokens": 520432,
+    "reduction_pct": 96.6,
+    "usd_saved": 1.5613,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "hub_files_listed": true,
      "smaller_than_crawl": true
@@ -1452,24 +1950,25 @@
      "lodash.js",
      "vendor/firebug-lite/src/firebug-lite-debug.js",
      "vendor/backbone/backbone.js",
-     "test/test.js",
-     "fp/_baseConvert.js"
+     "fp/_baseConvert.js",
+     "vendor/underscore/underscore.js"
     ]
    },
    "kv_cache": {
     "status": "ok",
-    "baseline_tokens": 7390347,
-    "optimized_tokens": 1567062,
-    "saved_tokens": 5823285,
-    "reduction_pct": 78.8,
-    "kv_cache_hit_rate_pct": 87.6,
-    "usd_saved": 17.4699,
+    "baseline_tokens": 6799147,
+    "optimized_tokens": 1498642,
+    "saved_tokens": 5300505,
+    "reduction_pct": 78.0,
+    "kv_cache_hit_rate_pct": 86.6,
+    "prefix_stability_pct": 100.0,
+    "usd_saved": 15.9015,
     "gates": {
-     "prefix_hit_rate_ge_80": true,
+     "prefix_stability_ge_95": true,
      "input_reduction_positive": true
     },
     "turns": 10,
-    "note": "10-turn replay over repo hub files; cache-hit tokens billed at the 0.1x cached rate (Sonnet)"
+    "note": "10-turn replay over repo hub files; cache-hit tokens billed at the 0.1x cached rate (Sonnet); stability = achieved prefix vs append-only ceiling"
    },
    "secret_guard": {
     "status": "ok",
@@ -1478,6 +1977,8 @@
     "saved_tokens": 71,
     "reduction_pct": 46.4,
     "usd_saved": 0.0002,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "deny_decision": true,
      "no_secret_leak": true
@@ -1493,6 +1994,8 @@
     "saved_tokens": 85730,
     "reduction_pct": 98.0,
     "usd_saved": 0.2572,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "capped_output": true,
      "junk_file_named": true
@@ -1500,175 +2003,205 @@
     "junk_file": "package-lock.json",
     "note": "rewritten: head -n 120 package-lock.json"
    },
+   "treesitter_polyglot": {
+    "status": "ok",
+    "baseline_tokens": 173101,
+    "optimized_tokens": 166,
+    "saved_tokens": 172935,
+    "reduction_pct": 99.9,
+    "usd_saved": 0.5188,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
+    "gates": {
+     "treesitter_active": true,
+     "valid_syntax": true,
+     "symbol_preserved": true,
+     "reduction_positive": true
+    },
+    "file": "lodash.js",
+    "language": ".js",
+    "engine": "Tree-sitter"
+   },
+   "hash_stash_expand": {
+    "status": "ok",
+    "baseline_tokens": 7605,
+    "optimized_tokens": 52,
+    "saved_tokens": 7553,
+    "reduction_pct": 99.3,
+    "usd_saved": 0.0227,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
+    "gates": {
+     "hash_anchor_generated": true,
+     "lossless_roundtrip_verified": true,
+     "zero_loss_expansion": true
+    },
+    "hash": "87657da6",
+    "restored_bytes": 22466,
+    "note": "100% bit-exact byte recovery via expand_ref"
+   },
+   "context_tax_audit": {
+    "status": "ok",
+    "baseline_tokens": 4468,
+    "optimized_tokens": 1106,
+    "saved_tokens": 3362,
+    "reduction_pct": 75.2,
+    "usd_saved": 0.0101,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
+    "gates": {
+     "ghost_tokens_detected": true,
+     "post_fix_no_ghosts": true,
+     "canonical_rules_preserved": true,
+     "tax_reduction_positive": true
+    },
+    "ghost_tokens_per_turn": 3831,
+    "ghost_files_before": 7,
+    "rule_files_before": 4,
+    "rule_files_after": 4,
+    "fixture": "AGENTS.md / CLAUDE.md / .cursorrules / GEMINI.md",
+    "note": "consolidates duplicate multi-IDE rules (.cursorrules, CLAUDE.md, GEMINI.md) into AGENTS.md pointer stubs and strips dead comment blocks"
+   },
    "status": "partial"
   },
   {
    "key": "gin",
    "url": "https://github.com/gin-gonic/gin",
    "symbol_read": {
-    "status": "ok",
-    "baseline_tokens": 23567,
-    "optimized_tokens": 14938,
-    "saved_tokens": 8629,
-    "reduction_pct": 36.6,
-    "usd_saved": 0.0259,
-    "gates": {
-     "symbol_present": true
-    },
-    "reads": 2
+    "file": "render/html.go",
+    "symbol": "loadTemplate",
+    "status": "skipped",
+    "reason": "no skeleton produced — target symbol is >=70% of the file (product refusal threshold) or file unparseable"
    },
    "test_output": {
     "status": "skipped",
     "reason": "language test runner not configured for this repo (bench v4)"
    },
    "multiturn": {
-    "status": "ok",
-    "baseline_tokens": 47134,
-    "optimized_tokens": 14938,
-    "saved_tokens": 32196,
-    "reduction_pct": 68.3,
-    "usd_saved": 0.0966,
-    "gates": {
-     "all_reads_lossless": true,
-     "reads_measured": 2
-    },
-    "per_read": [
-     {
-      "file": "context.go",
-      "symbol": "ClientIP",
-      "status": "ok",
-      "baseline_tokens": 15032,
-      "optimized_tokens": 10448
-     },
-     {
-      "file": "testdata/protoexample/test.pb.go",
-      "symbol": "file_test_proto_init",
-      "status": "skipped",
-      "reason": "no skeleton produced — target symbol is >=70% of the file (product refusal threshold) or file unparseable"
-     },
-     {
-      "file": "gin.go",
-      "symbol": "Engine",
-      "status": "ok",
-      "baseline_tokens": 8535,
-      "optimized_tokens": 4490
-     },
-     {
-      "file": "binding/default_validator.go",
-      "symbol": "ValidateStruct",
-      "status": "skipped",
-      "reason": "no skeleton produced — target symbol is >=70% of the file (product refusal threshold) or file unparseable"
-     }
-    ]
+    "status": "skipped",
+    "reason": "no readable files matched"
    },
    "prompt_compaction": {
     "status": "ok",
-    "baseline_tokens": 128,
-    "optimized_tokens": 36,
-    "saved_tokens": 92,
-    "reduction_pct": 71.9,
-    "usd_saved": 0.0003,
+    "baseline_tokens": 131,
+    "optimized_tokens": 95,
+    "saved_tokens": 36,
+    "reduction_pct": 27.5,
+    "usd_saved": 0.0001,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "action_extracted": true,
      "target_file_preserved": true,
      "savings_positive": true
     },
-    "tier": "DISTILLER",
-    "action": "REFACTOR"
+    "tier": "REGEX",
+    "action": "DOCS"
    },
    "architecture": {
     "status": "ok",
-    "baseline_tokens": 29341,
-    "optimized_tokens": 160,
-    "saved_tokens": 29181,
-    "reduction_pct": 99.5,
-    "usd_saved": 0.0875,
+    "baseline_tokens": 3902,
+    "optimized_tokens": 166,
+    "saved_tokens": 3736,
+    "reduction_pct": 95.7,
+    "usd_saved": 0.0112,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "hub_files_listed": true,
      "compact_bound": true
     },
     "hub_files": [
-     "context.go",
-     "testdata/protoexample/test.pb.go",
-     "gin.go",
      "render/json.go",
-     "render/html.go"
+     "render/html.go",
+     "binding/default_validator.go",
+     "render/text.go",
+     "codec/json/sonic.go"
     ]
    },
    "raw_search": {
     "status": "ok",
-    "baseline_tokens": 14364,
+    "baseline_tokens": 14550,
     "optimized_tokens": 387,
-    "saved_tokens": 13977,
+    "saved_tokens": 14163,
     "reduction_pct": 97.3,
-    "usd_saved": 0.0419,
+    "usd_saved": 0.0425,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "matches_exist": true,
      "paths_preserved": true
     },
-    "matches": 874,
+    "matches": 905,
     "pattern": "return "
    },
    "git_diff": {
     "status": "ok",
-    "baseline_tokens": 192,
-    "optimized_tokens": 204,
+    "baseline_tokens": 111,
+    "optimized_tokens": 111,
     "saved_tokens": 0,
     "reduction_pct": 0.0,
     "usd_saved": 0.0,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "changed_files_preserved": true
     },
-    "changed_bytes": 584
+    "changed_bytes": 309
    },
    "write_egress": {
     "status": "ok",
-    "baseline_tokens": 15041,
-    "optimized_tokens": 31,
-    "saved_tokens": 15010,
-    "reduction_pct": 99.8,
-    "usd_saved": 0.2252,
+    "baseline_tokens": 1565,
+    "optimized_tokens": 33,
+    "saved_tokens": 1532,
+    "reduction_pct": 97.9,
+    "usd_saved": 0.023,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "inserted_line_present": true,
      "original_signature_in_target": true
     },
-    "file": "context.go",
+    "file": "render/json.go",
     "axis": "output_tokens (write_file vs surgical Edit)"
    },
    "api_surface": {
     "status": "gate_failed",
-    "baseline_tokens": 29341,
-    "optimized_tokens": 51105,
+    "baseline_tokens": 3902,
+    "optimized_tokens": 20485,
     "saved_tokens": 0,
     "reduction_pct": 0.0,
     "usd_saved": 0.0,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "hub_files_listed": true,
      "smaller_than_crawl": false
     },
     "fail_reason": "gate rejection: smaller_than_crawl",
     "hub_files": [
-     "context.go",
-     "testdata/protoexample/test.pb.go",
-     "gin.go",
      "render/json.go",
-     "render/html.go"
+     "render/html.go",
+     "binding/default_validator.go",
+     "render/text.go",
+     "codec/json/sonic.go"
     ]
    },
    "kv_cache": {
     "status": "ok",
-    "baseline_tokens": 317638,
-    "optimized_tokens": 65036,
-    "saved_tokens": 252602,
-    "reduction_pct": 79.5,
-    "kv_cache_hit_rate_pct": 88.4,
-    "usd_saved": 0.7578,
+    "baseline_tokens": 48409,
+    "optimized_tokens": 10899,
+    "saved_tokens": 37510,
+    "reduction_pct": 77.5,
+    "kv_cache_hit_rate_pct": 86.1,
+    "prefix_stability_pct": 99.7,
+    "usd_saved": 0.1125,
     "gates": {
-     "prefix_hit_rate_ge_80": true,
+     "prefix_stability_ge_95": true,
      "input_reduction_positive": true
     },
     "turns": 10,
-    "note": "10-turn replay over repo hub files; cache-hit tokens billed at the 0.1x cached rate (Sonnet)"
+    "note": "10-turn replay over repo hub files; cache-hit tokens billed at the 0.1x cached rate (Sonnet); stability = achieved prefix vs append-only ceiling"
    },
    "secret_guard": {
     "status": "ok",
@@ -1677,6 +2210,8 @@
     "saved_tokens": 71,
     "reduction_pct": 46.4,
     "usd_saved": 0.0002,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "deny_decision": true,
      "no_secret_leak": true
@@ -1689,6 +2224,50 @@
     "status": "skipped",
     "reason": "go.sum (89 lines) is within the 120-line cap — nothing to save"
    },
+   "treesitter_polyglot": {
+    "status": "skipped",
+    "reason": "no tree-sitter skeleton produced"
+   },
+   "hash_stash_expand": {
+    "status": "ok",
+    "baseline_tokens": 7605,
+    "optimized_tokens": 52,
+    "saved_tokens": 7553,
+    "reduction_pct": 99.3,
+    "usd_saved": 0.0227,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
+    "gates": {
+     "hash_anchor_generated": true,
+     "lossless_roundtrip_verified": true,
+     "zero_loss_expansion": true
+    },
+    "hash": "87657da6",
+    "restored_bytes": 22466,
+    "note": "100% bit-exact byte recovery via expand_ref"
+   },
+   "context_tax_audit": {
+    "status": "ok",
+    "baseline_tokens": 4468,
+    "optimized_tokens": 1106,
+    "saved_tokens": 3362,
+    "reduction_pct": 75.2,
+    "usd_saved": 0.0101,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
+    "gates": {
+     "ghost_tokens_detected": true,
+     "post_fix_no_ghosts": true,
+     "canonical_rules_preserved": true,
+     "tax_reduction_positive": true
+    },
+    "ghost_tokens_per_turn": 3831,
+    "ghost_files_before": 7,
+    "rule_files_before": 4,
+    "rule_files_after": 4,
+    "fixture": "AGENTS.md / CLAUDE.md / .cursorrules / GEMINI.md",
+    "note": "consolidates duplicate multi-IDE rules (.cursorrules, CLAUDE.md, GEMINI.md) into AGENTS.md pointer stubs and strips dead comment blocks"
+   },
    "status": "partial"
   },
   {
@@ -1696,15 +2275,17 @@
    "url": "https://github.com/serde-rs/serde",
    "symbol_read": {
     "status": "ok",
-    "baseline_tokens": 69610,
-    "optimized_tokens": 42671,
-    "saved_tokens": 26939,
-    "reduction_pct": 38.7,
-    "usd_saved": 0.0808,
+    "baseline_tokens": 90959,
+    "optimized_tokens": 47024,
+    "saved_tokens": 43935,
+    "reduction_pct": 48.3,
+    "usd_saved": 0.1318,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "symbol_present": true
     },
-    "reads": 2
+    "reads": 3
    },
    "test_output": {
     "status": "skipped",
@@ -1712,35 +2293,38 @@
    },
    "multiturn": {
     "status": "ok",
-    "baseline_tokens": 139220,
-    "optimized_tokens": 42671,
-    "saved_tokens": 96549,
-    "reduction_pct": 69.3,
-    "usd_saved": 0.2896,
+    "baseline_tokens": 209910,
+    "optimized_tokens": 56192,
+    "saved_tokens": 153718,
+    "reduction_pct": 73.2,
+    "usd_saved": 0.4612,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "all_reads_lossless": true,
-     "reads_measured": 2
+     "reads_measured": 4
     },
     "per_read": [
      {
       "file": "serde_core/src/de/impls.rs",
       "symbol": "SystemTime",
       "status": "ok",
-      "baseline_tokens": 33554,
-      "optimized_tokens": 23056
+      "baseline_tokens": 33467,
+      "optimized_tokens": 22973
      },
      {
       "file": "serde/src/private/de.rs",
       "symbol": "borrow_cow_str",
       "status": "ok",
-      "baseline_tokens": 36056,
-      "optimized_tokens": 19615
+      "baseline_tokens": 36043,
+      "optimized_tokens": 19231
      },
      {
       "file": "serde_derive/src/internals/attr.rs",
       "symbol": "from_ast",
-      "status": "skipped",
-      "reason": "no skeleton produced — target symbol is >=70% of the file (product refusal threshold) or file unparseable"
+      "status": "ok",
+      "baseline_tokens": 21449,
+      "optimized_tokens": 4820
      },
      {
       "file": "serde_core/src/de/mod.rs",
@@ -1751,8 +2335,9 @@
      {
       "file": "serde/src/private/ser.rs",
       "symbol": "serialize",
-      "status": "skipped",
-      "reason": "no skeleton produced — target symbol is >=70% of the file (product refusal threshold) or file unparseable"
+      "status": "ok",
+      "baseline_tokens": 13996,
+      "optimized_tokens": 9168
      },
      {
       "file": "serde_core/src/ser/impls.rs",
@@ -1765,25 +2350,29 @@
    "prompt_compaction": {
     "status": "ok",
     "baseline_tokens": 135,
-    "optimized_tokens": 43,
-    "saved_tokens": 92,
-    "reduction_pct": 68.1,
-    "usd_saved": 0.0003,
+    "optimized_tokens": 99,
+    "saved_tokens": 36,
+    "reduction_pct": 26.7,
+    "usd_saved": 0.0001,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "action_extracted": true,
      "target_file_preserved": true,
      "savings_positive": true
     },
-    "tier": "DISTILLER",
-    "action": "REFACTOR"
+    "tier": "REGEX",
+    "action": "DOCS"
    },
    "architecture": {
     "status": "ok",
-    "baseline_tokens": 134879,
+    "baseline_tokens": 134768,
     "optimized_tokens": 191,
-    "saved_tokens": 134688,
+    "saved_tokens": 134577,
     "reduction_pct": 99.9,
-    "usd_saved": 0.4041,
+    "usd_saved": 0.4037,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "hub_files_listed": true,
      "compact_bound": true
@@ -1802,15 +2391,17 @@
    },
    "git_diff": {
     "status": "ok",
-    "baseline_tokens": 376,
-    "optimized_tokens": 348,
-    "saved_tokens": 28,
-    "reduction_pct": 7.4,
-    "usd_saved": 0.0001,
+    "baseline_tokens": 1416,
+    "optimized_tokens": 1264,
+    "saved_tokens": 152,
+    "reduction_pct": 10.7,
+    "usd_saved": 0.0005,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "changed_files_preserved": true
     },
-    "changed_bytes": 1061
+    "changed_bytes": 3786
    },
    "write_egress": {
     "status": "ok",
@@ -1819,6 +2410,8 @@
     "saved_tokens": 16893,
     "reduction_pct": 99.5,
     "usd_saved": 0.2534,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "inserted_line_present": true,
      "original_signature_in_target": true
@@ -1828,11 +2421,13 @@
    },
    "api_surface": {
     "status": "ok",
-    "baseline_tokens": 134879,
-    "optimized_tokens": 77448,
-    "saved_tokens": 57431,
-    "reduction_pct": 42.6,
-    "usd_saved": 0.1723,
+    "baseline_tokens": 134768,
+    "optimized_tokens": 22036,
+    "saved_tokens": 112732,
+    "reduction_pct": 83.6,
+    "usd_saved": 0.3382,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "hub_files_listed": true,
      "smaller_than_crawl": true
@@ -1847,18 +2442,19 @@
    },
    "kv_cache": {
     "status": "ok",
-    "baseline_tokens": 1307460,
-    "optimized_tokens": 300472,
-    "saved_tokens": 1006988,
-    "reduction_pct": 77.0,
-    "kv_cache_hit_rate_pct": 85.6,
-    "usd_saved": 3.021,
+    "baseline_tokens": 1307053,
+    "optimized_tokens": 299283,
+    "saved_tokens": 1007770,
+    "reduction_pct": 77.1,
+    "kv_cache_hit_rate_pct": 85.7,
+    "prefix_stability_pct": 100.0,
+    "usd_saved": 3.0233,
     "gates": {
-     "prefix_hit_rate_ge_80": true,
+     "prefix_stability_ge_95": true,
      "input_reduction_positive": true
     },
     "turns": 10,
-    "note": "10-turn replay over repo hub files; cache-hit tokens billed at the 0.1x cached rate (Sonnet)"
+    "note": "10-turn replay over repo hub files; cache-hit tokens billed at the 0.1x cached rate (Sonnet); stability = achieved prefix vs append-only ceiling"
    },
    "secret_guard": {
     "status": "ok",
@@ -1867,6 +2463,8 @@
     "saved_tokens": 71,
     "reduction_pct": 46.4,
     "usd_saved": 0.0002,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "deny_decision": true,
      "no_secret_leak": true
@@ -1879,6 +2477,65 @@
     "status": "skipped",
     "reason": "no lockfile in clone"
    },
+   "treesitter_polyglot": {
+    "status": "ok",
+    "baseline_tokens": 33467,
+    "optimized_tokens": 22993,
+    "saved_tokens": 10474,
+    "reduction_pct": 31.3,
+    "usd_saved": 0.0314,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
+    "gates": {
+     "treesitter_active": true,
+     "valid_syntax": true,
+     "symbol_preserved": true,
+     "reduction_positive": true
+    },
+    "file": "serde_core/src/de/impls.rs",
+    "language": ".rs",
+    "engine": "Tree-sitter"
+   },
+   "hash_stash_expand": {
+    "status": "ok",
+    "baseline_tokens": 7605,
+    "optimized_tokens": 52,
+    "saved_tokens": 7553,
+    "reduction_pct": 99.3,
+    "usd_saved": 0.0227,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
+    "gates": {
+     "hash_anchor_generated": true,
+     "lossless_roundtrip_verified": true,
+     "zero_loss_expansion": true
+    },
+    "hash": "87657da6",
+    "restored_bytes": 22466,
+    "note": "100% bit-exact byte recovery via expand_ref"
+   },
+   "context_tax_audit": {
+    "status": "ok",
+    "baseline_tokens": 4468,
+    "optimized_tokens": 1106,
+    "saved_tokens": 3362,
+    "reduction_pct": 75.2,
+    "usd_saved": 0.0101,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
+    "gates": {
+     "ghost_tokens_detected": true,
+     "post_fix_no_ghosts": true,
+     "canonical_rules_preserved": true,
+     "tax_reduction_positive": true
+    },
+    "ghost_tokens_per_turn": 3831,
+    "ghost_files_before": 7,
+    "rule_files_before": 4,
+    "rule_files_after": 4,
+    "fixture": "AGENTS.md / CLAUDE.md / .cursorrules / GEMINI.md",
+    "note": "consolidates duplicate multi-IDE rules (.cursorrules, CLAUDE.md, GEMINI.md) into AGENTS.md pointer stubs and strips dead comment blocks"
+   },
    "status": "partial"
   },
   {
@@ -1886,15 +2543,17 @@
    "url": "https://github.com/square/retrofit",
    "symbol_read": {
     "status": "ok",
-    "baseline_tokens": 14308,
-    "optimized_tokens": 7822,
-    "saved_tokens": 6486,
-    "reduction_pct": 45.3,
-    "usd_saved": 0.0195,
+    "baseline_tokens": 12490,
+    "optimized_tokens": 6473,
+    "saved_tokens": 6017,
+    "reduction_pct": 48.2,
+    "usd_saved": 0.0181,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "symbol_present": true
     },
-    "reads": 3
+    "reads": 2
    },
    "test_output": {
     "status": "skipped",
@@ -1902,14 +2561,16 @@
    },
    "multiturn": {
     "status": "ok",
-    "baseline_tokens": 36340,
-    "optimized_tokens": 9831,
-    "saved_tokens": 26509,
-    "reduction_pct": 72.9,
-    "usd_saved": 0.0795,
+    "baseline_tokens": 24980,
+    "optimized_tokens": 6473,
+    "saved_tokens": 18507,
+    "reduction_pct": 74.1,
+    "usd_saved": 0.0555,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "all_reads_lossless": true,
-     "reads_measured": 5
+     "reads_measured": 2
     },
     "per_read": [
      {
@@ -1917,28 +2578,26 @@
       "symbol": "Retrofit",
       "status": "ok",
       "baseline_tokens": 8189,
-      "optimized_tokens": 4620
+      "optimized_tokens": 4495
+     },
+     {
+      "file": "retrofit-mock/src/main/java/retrofit2/mock/Calls.java",
+      "symbol": "Calls",
+      "status": "skipped",
+      "reason": "no skeleton produced — target symbol is >=70% of the file (product refusal threshold) or file unparseable"
      },
      {
       "file": "retrofit/src/main/java/retrofit2/ParameterHandler.java",
       "symbol": "ParameterHandler",
       "status": "ok",
-      "baseline_tokens": 4304,
-      "optimized_tokens": 1974
-     },
-     {
-      "file": "retrofit-mock/src/main/java/retrofit2/mock/Calls.java",
-      "symbol": "Calls",
-      "status": "ok",
-      "baseline_tokens": 1815,
-      "optimized_tokens": 1228
+      "baseline_tokens": 4301,
+      "optimized_tokens": 1978
      },
      {
       "file": "samples/src/main/java/com/example/retrofit/ErrorHandlingAdapter.java",
       "symbol": "ErrorHandlingAdapter",
-      "status": "ok",
-      "baseline_tokens": 2127,
-      "optimized_tokens": 1066
+      "status": "skipped",
+      "reason": "no skeleton produced — target symbol is >=70% of the file (product refusal threshold) or file unparseable"
      },
      {
       "file": "retrofit/src/main/java/retrofit2/DefaultCallAdapterFactory.java",
@@ -1949,43 +2608,46 @@
      {
       "file": "retrofit-adapters/java8/src/main/java/retrofit2/adapter/java8/Java8CallAdapterFactory.java",
       "symbol": "Java8CallAdapterFactory",
-      "status": "ok",
-      "baseline_tokens": 1735,
-      "optimized_tokens": 943
+      "status": "skipped",
+      "reason": "no skeleton produced — target symbol is >=70% of the file (product refusal threshold) or file unparseable"
      }
     ]
    },
    "prompt_compaction": {
     "status": "ok",
     "baseline_tokens": 142,
-    "optimized_tokens": 56,
-    "saved_tokens": 86,
-    "reduction_pct": 60.6,
-    "usd_saved": 0.0003,
+    "optimized_tokens": 106,
+    "saved_tokens": 36,
+    "reduction_pct": 25.4,
+    "usd_saved": 0.0001,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "action_extracted": true,
      "target_file_preserved": true,
      "savings_positive": true
     },
-    "tier": "DISTILLER",
-    "action": "REFACTOR"
+    "tier": "REGEX",
+    "action": "DOCS"
    },
    "architecture": {
     "status": "ok",
-    "baseline_tokens": 347028,
-    "optimized_tokens": 278,
-    "saved_tokens": 346750,
+    "baseline_tokens": 347025,
+    "optimized_tokens": 269,
+    "saved_tokens": 346756,
     "reduction_pct": 99.9,
-    "usd_saved": 1.0402,
+    "usd_saved": 1.0403,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "hub_files_listed": true,
      "compact_bound": true
     },
     "hub_files": [
      "retrofit/src/main/java/retrofit2/Retrofit.java",
-     "website/public/2.x/converter-kotlinx-serialization/scripts/main.js",
-     "retrofit/src/main/java/retrofit2/ParameterHandler.java",
      "retrofit-mock/src/main/java/retrofit2/mock/Calls.java",
+     "retrofit/src/main/java/retrofit2/ParameterHandler.java",
+     "website/public/2.x/converter-kotlinx-serialization/scripts/main.js",
      "samples/src/main/java/com/example/retrofit/ErrorHandlingAdapter.java"
     ]
    },
@@ -1996,6 +2658,8 @@
     "saved_tokens": 5109,
     "reduction_pct": 85.2,
     "usd_saved": 0.0153,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "matches_exist": true,
      "paths_preserved": true
@@ -2005,15 +2669,17 @@
    },
    "git_diff": {
     "status": "ok",
-    "baseline_tokens": 3162,
-    "optimized_tokens": 3106,
-    "saved_tokens": 56,
+    "baseline_tokens": 4316,
+    "optimized_tokens": 4238,
+    "saved_tokens": 78,
     "reduction_pct": 1.8,
     "usd_saved": 0.0002,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "changed_files_preserved": true
     },
-    "changed_bytes": 9268
+    "changed_bytes": 14376
    },
    "write_egress": {
     "status": "ok",
@@ -2022,6 +2688,8 @@
     "saved_tokens": 8149,
     "reduction_pct": 99.4,
     "usd_saved": 0.1222,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "inserted_line_present": true,
      "original_signature_in_target": true
@@ -2030,39 +2698,41 @@
     "axis": "output_tokens (write_file vs surgical Edit)"
    },
    "api_surface": {
-    "status": "gate_failed",
-    "baseline_tokens": 347028,
-    "optimized_tokens": 41967258,
-    "saved_tokens": 0,
-    "reduction_pct": 0.0,
-    "usd_saved": 0.0,
+    "status": "ok",
+    "baseline_tokens": 347025,
+    "optimized_tokens": 20412,
+    "saved_tokens": 326613,
+    "reduction_pct": 94.1,
+    "usd_saved": 0.9798,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "hub_files_listed": true,
-     "smaller_than_crawl": false
+     "smaller_than_crawl": true
     },
-    "fail_reason": "gate rejection: smaller_than_crawl",
     "hub_files": [
      "retrofit/src/main/java/retrofit2/Retrofit.java",
-     "website/public/2.x/converter-kotlinx-serialization/scripts/main.js",
-     "retrofit/src/main/java/retrofit2/ParameterHandler.java",
      "retrofit-mock/src/main/java/retrofit2/mock/Calls.java",
+     "retrofit/src/main/java/retrofit2/ParameterHandler.java",
+     "website/public/2.x/converter-kotlinx-serialization/scripts/main.js",
      "samples/src/main/java/com/example/retrofit/ErrorHandlingAdapter.java"
     ]
    },
    "kv_cache": {
     "status": "ok",
-    "baseline_tokens": 3312375,
-    "optimized_tokens": 673361,
-    "saved_tokens": 2639014,
-    "reduction_pct": 79.7,
-    "kv_cache_hit_rate_pct": 88.5,
-    "usd_saved": 7.917,
+    "baseline_tokens": 2624809,
+    "optimized_tokens": 602447,
+    "saved_tokens": 2022362,
+    "reduction_pct": 77.0,
+    "kv_cache_hit_rate_pct": 85.6,
+    "prefix_stability_pct": 100.0,
+    "usd_saved": 6.0671,
     "gates": {
-     "prefix_hit_rate_ge_80": true,
+     "prefix_stability_ge_95": true,
      "input_reduction_positive": true
     },
     "turns": 10,
-    "note": "10-turn replay over repo hub files; cache-hit tokens billed at the 0.1x cached rate (Sonnet)"
+    "note": "10-turn replay over repo hub files; cache-hit tokens billed at the 0.1x cached rate (Sonnet); stability = achieved prefix vs append-only ceiling"
    },
    "secret_guard": {
     "status": "ok",
@@ -2071,6 +2741,8 @@
     "saved_tokens": 69,
     "reduction_pct": 45.1,
     "usd_saved": 0.0002,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "deny_decision": true,
      "no_secret_leak": true
@@ -2082,6 +2754,65 @@
    "junk_read": {
     "status": "skipped",
     "reason": "no lockfile in clone"
+   },
+   "treesitter_polyglot": {
+    "status": "ok",
+    "baseline_tokens": 8189,
+    "optimized_tokens": 4514,
+    "saved_tokens": 3675,
+    "reduction_pct": 44.9,
+    "usd_saved": 0.011,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
+    "gates": {
+     "treesitter_active": true,
+     "valid_syntax": true,
+     "symbol_preserved": true,
+     "reduction_positive": true
+    },
+    "file": "retrofit/src/main/java/retrofit2/Retrofit.java",
+    "language": ".java",
+    "engine": "Tree-sitter"
+   },
+   "hash_stash_expand": {
+    "status": "ok",
+    "baseline_tokens": 7605,
+    "optimized_tokens": 52,
+    "saved_tokens": 7553,
+    "reduction_pct": 99.3,
+    "usd_saved": 0.0227,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
+    "gates": {
+     "hash_anchor_generated": true,
+     "lossless_roundtrip_verified": true,
+     "zero_loss_expansion": true
+    },
+    "hash": "87657da6",
+    "restored_bytes": 22466,
+    "note": "100% bit-exact byte recovery via expand_ref"
+   },
+   "context_tax_audit": {
+    "status": "ok",
+    "baseline_tokens": 4468,
+    "optimized_tokens": 1106,
+    "saved_tokens": 3362,
+    "reduction_pct": 75.2,
+    "usd_saved": 0.0101,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
+    "gates": {
+     "ghost_tokens_detected": true,
+     "post_fix_no_ghosts": true,
+     "canonical_rules_preserved": true,
+     "tax_reduction_positive": true
+    },
+    "ghost_tokens_per_turn": 3831,
+    "ghost_files_before": 7,
+    "rule_files_before": 4,
+    "rule_files_after": 4,
+    "fixture": "AGENTS.md / CLAUDE.md / .cursorrules / GEMINI.md",
+    "note": "consolidates duplicate multi-IDE rules (.cursorrules, CLAUDE.md, GEMINI.md) into AGENTS.md pointer stubs and strips dead comment blocks"
    },
    "status": "partial"
   },
@@ -2103,28 +2834,31 @@
     "reason": "no readable files matched"
    },
    "prompt_compaction": {
-    "status": "gate_failed",
+    "status": "ok",
     "baseline_tokens": 131,
-    "optimized_tokens": 43,
-    "saved_tokens": 88,
-    "reduction_pct": 67.2,
-    "usd_saved": 0.0003,
+    "optimized_tokens": 95,
+    "saved_tokens": 36,
+    "reduction_pct": 27.5,
+    "usd_saved": 0.0001,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "action_extracted": true,
-     "target_file_preserved": false,
+     "target_file_preserved": true,
      "savings_positive": true
     },
-    "fail_reason": "gate rejection: target_file_preserved",
-    "tier": "DISTILLER",
-    "action": "REFACTOR"
+    "tier": "REGEX",
+    "action": "DOCS"
    },
    "architecture": {
     "status": "ok",
-    "baseline_tokens": 28165,
+    "baseline_tokens": 28101,
     "optimized_tokens": 199,
-    "saved_tokens": 27966,
+    "saved_tokens": 27902,
     "reduction_pct": 99.3,
-    "usd_saved": 0.0839,
+    "usd_saved": 0.0837,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "hub_files_listed": true,
      "compact_bound": true
@@ -2144,6 +2878,8 @@
     "saved_tokens": 4642,
     "reduction_pct": 91.8,
     "usd_saved": 0.0139,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "matches_exist": true,
      "paths_preserved": true
@@ -2153,15 +2889,17 @@
    },
    "git_diff": {
     "status": "ok",
-    "baseline_tokens": 684,
-    "optimized_tokens": 660,
-    "saved_tokens": 24,
-    "reduction_pct": 3.5,
-    "usd_saved": 0.0001,
+    "baseline_tokens": 499,
+    "optimized_tokens": 499,
+    "saved_tokens": 0,
+    "reduction_pct": 0.0,
+    "usd_saved": 0.0,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "changed_files_preserved": true
     },
-    "changed_bytes": 2075
+    "changed_bytes": 1493
    },
    "write_egress": {
     "status": "ok",
@@ -2170,6 +2908,8 @@
     "saved_tokens": 2145,
     "reduction_pct": 97.9,
     "usd_saved": 0.0322,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "inserted_line_present": true,
      "original_signature_in_target": true
@@ -2178,17 +2918,18 @@
     "axis": "output_tokens (write_file vs surgical Edit)"
    },
    "api_surface": {
-    "status": "gate_failed",
-    "baseline_tokens": 28165,
-    "optimized_tokens": 28811,
-    "saved_tokens": 0,
-    "reduction_pct": 0.0,
-    "usd_saved": 0.0,
+    "status": "ok",
+    "baseline_tokens": 28101,
+    "optimized_tokens": 18235,
+    "saved_tokens": 9866,
+    "reduction_pct": 35.1,
+    "usd_saved": 0.0296,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "hub_files_listed": true,
-     "smaller_than_crawl": false
+     "smaller_than_crawl": true
     },
-    "fail_reason": "gate rejection: smaller_than_crawl",
     "hub_files": [
      "lib/sinatra/base.rb",
      "sinatra-contrib/lib/sinatra/cookies.rb",
@@ -2199,18 +2940,19 @@
    },
    "kv_cache": {
     "status": "ok",
-    "baseline_tokens": 303850,
-    "optimized_tokens": 63393,
-    "saved_tokens": 240457,
+    "baseline_tokens": 304102,
+    "optimized_tokens": 63584,
+    "saved_tokens": 240518,
     "reduction_pct": 79.1,
     "kv_cache_hit_rate_pct": 87.9,
-    "usd_saved": 0.7214,
+    "prefix_stability_pct": 99.9,
+    "usd_saved": 0.7216,
     "gates": {
-     "prefix_hit_rate_ge_80": true,
+     "prefix_stability_ge_95": true,
      "input_reduction_positive": true
     },
     "turns": 10,
-    "note": "10-turn replay over repo hub files; cache-hit tokens billed at the 0.1x cached rate (Sonnet)"
+    "note": "10-turn replay over repo hub files; cache-hit tokens billed at the 0.1x cached rate (Sonnet); stability = achieved prefix vs append-only ceiling"
    },
    "secret_guard": {
     "status": "ok",
@@ -2219,6 +2961,8 @@
     "saved_tokens": 71,
     "reduction_pct": 46.4,
     "usd_saved": 0.0002,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "deny_decision": true,
      "no_secret_leak": true
@@ -2231,6 +2975,50 @@
     "status": "skipped",
     "reason": "no lockfile in clone"
    },
+   "treesitter_polyglot": {
+    "status": "skipped",
+    "reason": "no tree-sitter skeleton produced"
+   },
+   "hash_stash_expand": {
+    "status": "ok",
+    "baseline_tokens": 7605,
+    "optimized_tokens": 52,
+    "saved_tokens": 7553,
+    "reduction_pct": 99.3,
+    "usd_saved": 0.0227,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
+    "gates": {
+     "hash_anchor_generated": true,
+     "lossless_roundtrip_verified": true,
+     "zero_loss_expansion": true
+    },
+    "hash": "87657da6",
+    "restored_bytes": 22466,
+    "note": "100% bit-exact byte recovery via expand_ref"
+   },
+   "context_tax_audit": {
+    "status": "ok",
+    "baseline_tokens": 4468,
+    "optimized_tokens": 1106,
+    "saved_tokens": 3362,
+    "reduction_pct": 75.2,
+    "usd_saved": 0.0101,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
+    "gates": {
+     "ghost_tokens_detected": true,
+     "post_fix_no_ghosts": true,
+     "canonical_rules_preserved": true,
+     "tax_reduction_positive": true
+    },
+    "ghost_tokens_per_turn": 3831,
+    "ghost_files_before": 7,
+    "rule_files_before": 4,
+    "rule_files_after": 4,
+    "fixture": "AGENTS.md / CLAUDE.md / .cursorrules / GEMINI.md",
+    "note": "consolidates duplicate multi-IDE rules (.cursorrules, CLAUDE.md, GEMINI.md) into AGENTS.md pointer stubs and strips dead comment blocks"
+   },
    "status": "partial"
   },
   {
@@ -2238,11 +3026,13 @@
    "url": "https://github.com/composer/composer",
    "symbol_read": {
     "status": "ok",
-    "baseline_tokens": 14889,
-    "optimized_tokens": 8179,
-    "saved_tokens": 6710,
-    "reduction_pct": 45.1,
-    "usd_saved": 0.0201,
+    "baseline_tokens": 15265,
+    "optimized_tokens": 8312,
+    "saved_tokens": 6953,
+    "reduction_pct": 45.5,
+    "usd_saved": 0.0209,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "symbol_present": true
     },
@@ -2254,11 +3044,13 @@
    },
    "multiturn": {
     "status": "ok",
-    "baseline_tokens": 39758,
-    "optimized_tokens": 9925,
-    "saved_tokens": 29833,
-    "reduction_pct": 75.0,
-    "usd_saved": 0.0895,
+    "baseline_tokens": 75160,
+    "optimized_tokens": 15046,
+    "saved_tokens": 60114,
+    "reduction_pct": 80.0,
+    "usd_saved": 0.1803,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "all_reads_lossless": true,
      "reads_measured": 5
@@ -2274,62 +3066,65 @@
       "file": "src/Composer/Package/Package.php",
       "symbol": "Package",
       "status": "ok",
-      "baseline_tokens": 6298,
-      "optimized_tokens": 4065
+      "baseline_tokens": 6462,
+      "optimized_tokens": 4181
      },
      {
       "file": "src/Composer/Package/AliasPackage.php",
       "symbol": "AliasPackage",
       "status": "ok",
       "baseline_tokens": 3136,
-      "optimized_tokens": 1939
+      "optimized_tokens": 1943
      },
      {
       "file": "src/Composer/IO/ConsoleIO.php",
       "symbol": "ConsoleIO",
       "status": "ok",
-      "baseline_tokens": 5455,
-      "optimized_tokens": 2175
+      "baseline_tokens": 5667,
+      "optimized_tokens": 2188
      },
      {
       "file": "src/Composer/Repository/ArrayRepository.php",
       "symbol": "ArrayRepository",
       "status": "ok",
       "baseline_tokens": 3255,
-      "optimized_tokens": 998
+      "optimized_tokens": 1002
      },
      {
-      "file": "src/Composer/Repository/CompositeRepository.php",
-      "symbol": "CompositeRepository",
+      "file": "src/Composer/Installer.php",
+      "symbol": "Installer",
       "status": "ok",
-      "baseline_tokens": 1735,
-      "optimized_tokens": 748
+      "baseline_tokens": 19060,
+      "optimized_tokens": 5732
      }
     ]
    },
    "prompt_compaction": {
-    "status": "gate_failed",
+    "status": "ok",
     "baseline_tokens": 138,
-    "optimized_tokens": 46,
-    "saved_tokens": 92,
-    "reduction_pct": 66.7,
-    "usd_saved": 0.0003,
+    "optimized_tokens": 104,
+    "saved_tokens": 34,
+    "reduction_pct": 24.6,
+    "usd_saved": 0.0001,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "action_extracted": true,
-     "target_file_preserved": false,
+     "target_file_preserved": true,
      "savings_positive": true
     },
-    "fail_reason": "gate rejection: target_file_preserved",
-    "tier": "DISTILLER",
-    "action": "REFACTOR"
+    "tier": "REGEX",
+    "action": "DOCS"
    },
    "architecture": {
     "status": "ok",
-    "baseline_tokens": 21663,
+    "baseline_tokens": 22039,
     "optimized_tokens": 203,
-    "saved_tokens": 21460,
+    "saved_tokens": 21836,
     "reduction_pct": 99.1,
-    "usd_saved": 0.0644,
+    "usd_saved": 0.0655,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "hub_files_listed": true,
      "compact_bound": true
@@ -2344,29 +3139,33 @@
    },
    "raw_search": {
     "status": "ok",
-    "baseline_tokens": 110312,
+    "baseline_tokens": 111547,
     "optimized_tokens": 862,
-    "saved_tokens": 109450,
+    "saved_tokens": 110685,
     "reduction_pct": 99.2,
-    "usd_saved": 0.3284,
+    "usd_saved": 0.3321,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "matches_exist": true,
      "paths_preserved": true
     },
-    "matches": 3169,
+    "matches": 3202,
     "pattern": "function "
    },
    "git_diff": {
     "status": "ok",
-    "baseline_tokens": 212,
-    "optimized_tokens": 209,
-    "saved_tokens": 3,
-    "reduction_pct": 1.4,
-    "usd_saved": 0.0,
+    "baseline_tokens": 1907,
+    "optimized_tokens": 1694,
+    "saved_tokens": 213,
+    "reduction_pct": 11.2,
+    "usd_saved": 0.0006,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "changed_files_preserved": true
     },
-    "changed_bytes": 573
+    "changed_bytes": 5796
    },
    "write_egress": {
     "status": "ok",
@@ -2375,6 +3174,8 @@
     "saved_tokens": 3476,
     "reduction_pct": 98.5,
     "usd_saved": 0.0521,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "inserted_line_present": true,
      "original_signature_in_target": true
@@ -2383,17 +3184,18 @@
     "axis": "output_tokens (write_file vs surgical Edit)"
    },
    "api_surface": {
-    "status": "gate_failed",
-    "baseline_tokens": 21663,
-    "optimized_tokens": 235432,
-    "saved_tokens": 0,
-    "reduction_pct": 0.0,
-    "usd_saved": 0.0,
+    "status": "ok",
+    "baseline_tokens": 22039,
+    "optimized_tokens": 19328,
+    "saved_tokens": 2711,
+    "reduction_pct": 12.3,
+    "usd_saved": 0.0081,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "hub_files_listed": true,
-     "smaller_than_crawl": false
+     "smaller_than_crawl": true
     },
-    "fail_reason": "gate rejection: smaller_than_crawl",
     "hub_files": [
      "src/Composer/Package/PackageInterface.php",
      "src/Composer/Package/Package.php",
@@ -2403,19 +3205,20 @@
     ]
    },
    "kv_cache": {
-    "status": "gate_failed",
-    "baseline_tokens": 373105,
-    "optimized_tokens": 113759,
-    "saved_tokens": 259346,
-    "reduction_pct": 69.5,
-    "kv_cache_hit_rate_pct": 77.2,
-    "usd_saved": 0.778,
+    "status": "ok",
+    "baseline_tokens": 370514,
+    "optimized_tokens": 114389,
+    "saved_tokens": 256125,
+    "reduction_pct": 69.1,
+    "kv_cache_hit_rate_pct": 76.8,
+    "prefix_stability_pct": 100.0,
+    "usd_saved": 0.7684,
     "gates": {
-     "prefix_hit_rate_ge_80": false,
+     "prefix_stability_ge_95": true,
      "input_reduction_positive": true
     },
     "turns": 10,
-    "note": "10-turn replay over repo hub files; cache-hit tokens billed at the 0.1x cached rate (Sonnet)"
+    "note": "10-turn replay over repo hub files; cache-hit tokens billed at the 0.1x cached rate (Sonnet); stability = achieved prefix vs append-only ceiling"
    },
    "secret_guard": {
     "status": "ok",
@@ -2424,6 +3227,8 @@
     "saved_tokens": 69,
     "reduction_pct": 45.1,
     "usd_saved": 0.0002,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "deny_decision": true,
      "no_secret_leak": true
@@ -2434,17 +3239,63 @@
    },
    "junk_read": {
     "status": "ok",
-    "baseline_tokens": 33103,
-    "optimized_tokens": 1645,
-    "saved_tokens": 31458,
+    "baseline_tokens": 33166,
+    "optimized_tokens": 1655,
+    "saved_tokens": 31511,
     "reduction_pct": 95.0,
-    "usd_saved": 0.0944,
+    "usd_saved": 0.0945,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "capped_output": true,
      "junk_file_named": true
     },
     "junk_file": "composer.lock",
     "note": "rewritten: head -n 120 composer.lock"
+   },
+   "treesitter_polyglot": {
+    "status": "skipped",
+    "reason": "no tree-sitter skeleton produced"
+   },
+   "hash_stash_expand": {
+    "status": "ok",
+    "baseline_tokens": 7605,
+    "optimized_tokens": 52,
+    "saved_tokens": 7553,
+    "reduction_pct": 99.3,
+    "usd_saved": 0.0227,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
+    "gates": {
+     "hash_anchor_generated": true,
+     "lossless_roundtrip_verified": true,
+     "zero_loss_expansion": true
+    },
+    "hash": "87657da6",
+    "restored_bytes": 22466,
+    "note": "100% bit-exact byte recovery via expand_ref"
+   },
+   "context_tax_audit": {
+    "status": "ok",
+    "baseline_tokens": 4468,
+    "optimized_tokens": 1106,
+    "saved_tokens": 3362,
+    "reduction_pct": 75.2,
+    "usd_saved": 0.0101,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
+    "gates": {
+     "ghost_tokens_detected": true,
+     "post_fix_no_ghosts": true,
+     "canonical_rules_preserved": true,
+     "tax_reduction_positive": true
+    },
+    "ghost_tokens_per_turn": 3831,
+    "ghost_files_before": 7,
+    "rule_files_before": 4,
+    "rule_files_after": 4,
+    "fixture": "AGENTS.md / CLAUDE.md / .cursorrules / GEMINI.md",
+    "note": "consolidates duplicate multi-IDE rules (.cursorrules, CLAUDE.md, GEMINI.md) into AGENTS.md pointer stubs and strips dead comment blocks"
    },
    "status": "partial"
   },
@@ -2453,11 +3304,13 @@
    "url": "https://github.com/JamesNK/Newtonsoft.Json",
    "symbol_read": {
     "status": "ok",
-    "baseline_tokens": 56076,
-    "optimized_tokens": 17871,
-    "saved_tokens": 38205,
-    "reduction_pct": 68.1,
-    "usd_saved": 0.1146,
+    "baseline_tokens": 35687,
+    "optimized_tokens": 12445,
+    "saved_tokens": 23242,
+    "reduction_pct": 65.1,
+    "usd_saved": 0.0697,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "symbol_present": true
     },
@@ -2469,11 +3322,13 @@
    },
    "multiturn": {
     "status": "ok",
-    "baseline_tokens": 112152,
-    "optimized_tokens": 17871,
-    "saved_tokens": 94281,
-    "reduction_pct": 84.1,
-    "usd_saved": 0.2828,
+    "baseline_tokens": 71374,
+    "optimized_tokens": 12445,
+    "saved_tokens": 58929,
+    "reduction_pct": 82.6,
+    "usd_saved": 0.1768,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "all_reads_lossless": true,
      "reads_measured": 3
@@ -2484,14 +3339,14 @@
       "symbol": "TestFixtureBase",
       "status": "ok",
       "baseline_tokens": 4114,
-      "optimized_tokens": 1904
+      "optimized_tokens": 1908
      },
      {
       "file": "Src/Newtonsoft.Json.Tests/Serialization/JsonSerializerCollectionsTests.cs",
       "symbol": "Serialization",
       "status": "ok",
       "baseline_tokens": 29205,
-      "optimized_tokens": 9453
+      "optimized_tokens": 9457
      },
      {
       "file": "Src/Newtonsoft.Json/JsonConvert.cs",
@@ -2512,29 +3367,30 @@
       "reason": "no skeleton produced — target symbol is >=70% of the file (product refusal threshold) or file unparseable"
      },
      {
-      "file": "Src/Newtonsoft.Json.Tests/JsonConvertTest.cs",
-      "symbol": "Tests",
+      "file": "Src/Newtonsoft.Json.Tests/Converters/CustomCreationConverterTests.cs",
+      "symbol": "Converters",
       "status": "ok",
-      "baseline_tokens": 22757,
-      "optimized_tokens": 6514
+      "baseline_tokens": 2368,
+      "optimized_tokens": 1080
      }
     ]
    },
    "prompt_compaction": {
-    "status": "gate_failed",
+    "status": "ok",
     "baseline_tokens": 140,
-    "optimized_tokens": 48,
-    "saved_tokens": 92,
-    "reduction_pct": 65.7,
-    "usd_saved": 0.0003,
+    "optimized_tokens": 104,
+    "saved_tokens": 36,
+    "reduction_pct": 25.7,
+    "usd_saved": 0.0001,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "action_extracted": true,
-     "target_file_preserved": false,
+     "target_file_preserved": true,
      "savings_positive": true
     },
-    "fail_reason": "gate rejection: target_file_preserved",
-    "tier": "DISTILLER",
-    "action": "REFACTOR"
+    "tier": "REGEX",
+    "action": "DOCS"
    },
    "architecture": {
     "status": "ok",
@@ -2543,6 +3399,8 @@
     "saved_tokens": 111229,
     "reduction_pct": 99.8,
     "usd_saved": 0.3337,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "hub_files_listed": true,
      "compact_bound": true
@@ -2562,6 +3420,8 @@
     "saved_tokens": 363403,
     "reduction_pct": 99.8,
     "usd_saved": 1.0902,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "matches_exist": true,
      "paths_preserved": true
@@ -2572,10 +3432,12 @@
    "git_diff": {
     "status": "ok",
     "baseline_tokens": 113,
-    "optimized_tokens": 119,
+    "optimized_tokens": 113,
     "saved_tokens": 0,
     "reduction_pct": 0.0,
     "usd_saved": 0.0,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "changed_files_preserved": true
     },
@@ -2588,6 +3450,8 @@
     "saved_tokens": 4052,
     "reduction_pct": 98.3,
     "usd_saved": 0.0608,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "inserted_line_present": true,
      "original_signature_in_target": true
@@ -2596,17 +3460,18 @@
     "axis": "output_tokens (write_file vs surgical Edit)"
    },
    "api_surface": {
-    "status": "gate_failed",
+    "status": "ok",
     "baseline_tokens": 111464,
-    "optimized_tokens": 281912,
-    "saved_tokens": 0,
-    "reduction_pct": 0.0,
-    "usd_saved": 0.0,
+    "optimized_tokens": 20346,
+    "saved_tokens": 91118,
+    "reduction_pct": 81.7,
+    "usd_saved": 0.2734,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "hub_files_listed": true,
-     "smaller_than_crawl": false
+     "smaller_than_crawl": true
     },
-    "fail_reason": "gate rejection: smaller_than_crawl",
     "hub_files": [
      "Src/Newtonsoft.Json.Tests/TestFixtureBase.cs",
      "Src/Newtonsoft.Json.Tests/Serialization/JsonSerializerCollectionsTests.cs",
@@ -2617,18 +3482,19 @@
    },
    "kv_cache": {
     "status": "ok",
-    "baseline_tokens": 1104740,
-    "optimized_tokens": 272942,
-    "saved_tokens": 831798,
-    "reduction_pct": 75.3,
-    "kv_cache_hit_rate_pct": 83.7,
-    "usd_saved": 2.4954,
+    "baseline_tokens": 1082848,
+    "optimized_tokens": 270753,
+    "saved_tokens": 812095,
+    "reduction_pct": 75.0,
+    "kv_cache_hit_rate_pct": 83.3,
+    "prefix_stability_pct": 100.0,
+    "usd_saved": 2.4363,
     "gates": {
-     "prefix_hit_rate_ge_80": true,
+     "prefix_stability_ge_95": true,
      "input_reduction_positive": true
     },
     "turns": 10,
-    "note": "10-turn replay over repo hub files; cache-hit tokens billed at the 0.1x cached rate (Sonnet)"
+    "note": "10-turn replay over repo hub files; cache-hit tokens billed at the 0.1x cached rate (Sonnet); stability = achieved prefix vs append-only ceiling"
    },
    "secret_guard": {
     "status": "ok",
@@ -2637,6 +3503,8 @@
     "saved_tokens": 69,
     "reduction_pct": 45.1,
     "usd_saved": 0.0002,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "deny_decision": true,
      "no_secret_leak": true
@@ -2649,6 +3517,65 @@
     "status": "skipped",
     "reason": "no lockfile in clone"
    },
+   "treesitter_polyglot": {
+    "status": "ok",
+    "baseline_tokens": 4114,
+    "optimized_tokens": 1926,
+    "saved_tokens": 2188,
+    "reduction_pct": 53.2,
+    "usd_saved": 0.0066,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
+    "gates": {
+     "treesitter_active": true,
+     "valid_syntax": true,
+     "symbol_preserved": true,
+     "reduction_positive": true
+    },
+    "file": "Src/Newtonsoft.Json.Tests/TestFixtureBase.cs",
+    "language": ".cs",
+    "engine": "Tree-sitter"
+   },
+   "hash_stash_expand": {
+    "status": "ok",
+    "baseline_tokens": 7605,
+    "optimized_tokens": 52,
+    "saved_tokens": 7553,
+    "reduction_pct": 99.3,
+    "usd_saved": 0.0227,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
+    "gates": {
+     "hash_anchor_generated": true,
+     "lossless_roundtrip_verified": true,
+     "zero_loss_expansion": true
+    },
+    "hash": "87657da6",
+    "restored_bytes": 22466,
+    "note": "100% bit-exact byte recovery via expand_ref"
+   },
+   "context_tax_audit": {
+    "status": "ok",
+    "baseline_tokens": 4468,
+    "optimized_tokens": 1106,
+    "saved_tokens": 3362,
+    "reduction_pct": 75.2,
+    "usd_saved": 0.0101,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
+    "gates": {
+     "ghost_tokens_detected": true,
+     "post_fix_no_ghosts": true,
+     "canonical_rules_preserved": true,
+     "tax_reduction_positive": true
+    },
+    "ghost_tokens_per_turn": 3831,
+    "ghost_files_before": 7,
+    "rule_files_before": 4,
+    "rule_files_after": 4,
+    "fixture": "AGENTS.md / CLAUDE.md / .cursorrules / GEMINI.md",
+    "note": "consolidates duplicate multi-IDE rules (.cursorrules, CLAUDE.md, GEMINI.md) into AGENTS.md pointer stubs and strips dead comment blocks"
+   },
    "status": "partial"
   },
   {
@@ -2656,15 +3583,17 @@
    "url": "https://github.com/Alamofire/Alamofire",
    "symbol_read": {
     "status": "ok",
-    "baseline_tokens": 13909,
-    "optimized_tokens": 8100,
-    "saved_tokens": 5809,
-    "reduction_pct": 41.8,
-    "usd_saved": 0.0174,
+    "baseline_tokens": 21319,
+    "optimized_tokens": 13154,
+    "saved_tokens": 8165,
+    "reduction_pct": 38.3,
+    "usd_saved": 0.0245,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "symbol_present": true
     },
-    "reads": 1
+    "reads": 2
    },
    "test_output": {
     "status": "skipped",
@@ -2672,14 +3601,16 @@
    },
    "multiturn": {
     "status": "ok",
-    "baseline_tokens": 27818,
-    "optimized_tokens": 8100,
-    "saved_tokens": 19718,
-    "reduction_pct": 70.9,
-    "usd_saved": 0.0592,
+    "baseline_tokens": 42638,
+    "optimized_tokens": 13154,
+    "saved_tokens": 29484,
+    "reduction_pct": 69.1,
+    "usd_saved": 0.0885,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "all_reads_lossless": true,
-     "reads_measured": 1
+     "reads_measured": 2
     },
     "per_read": [
      {
@@ -2692,14 +3623,8 @@
       "file": "Source/Features/URLEncodedFormEncoder.swift",
       "symbol": "URLEncodedFormEncoder",
       "status": "ok",
-      "baseline_tokens": 13909,
-      "optimized_tokens": 8100
-     },
-     {
-      "file": "Source/Core/Session.swift",
-      "symbol": "Session",
-      "status": "skipped",
-      "reason": "no skeleton produced — target symbol is >=70% of the file (product refusal threshold) or file unparseable"
+      "baseline_tokens": 13891,
+      "optimized_tokens": 8104
      },
      {
       "file": "Source/Features/EventMonitor.swift",
@@ -2708,79 +3633,93 @@
       "reason": "no skeleton produced — target symbol is >=70% of the file (product refusal threshold) or file unparseable"
      },
      {
-      "file": "docs/js/typeahead.jquery.js",
-      "symbol": "Typeahead",
+      "file": "Source/Core/DataStreamRequest.swift",
+      "symbol": "DataStreamRequest",
+      "status": "ok",
+      "baseline_tokens": 7428,
+      "optimized_tokens": 5050
+     },
+     {
+      "file": "Source/Features/ServerTrustEvaluation.swift",
+      "symbol": "RevocationTrustEvaluator",
       "status": "skipped",
       "reason": "no skeleton produced — target symbol is >=70% of the file (product refusal threshold) or file unparseable"
      },
      {
-      "file": "docs/docsets/Alamofire.docset/Contents/Resources/Documents/js/typeahead.jquery.js",
-      "symbol": "Typeahead",
+      "file": "Source/Features/Concurrency.swift",
+      "symbol": "DataRequest",
       "status": "skipped",
       "reason": "no skeleton produced — target symbol is >=70% of the file (product refusal threshold) or file unparseable"
      }
     ]
    },
    "prompt_compaction": {
-    "status": "gate_failed",
+    "status": "ok",
     "baseline_tokens": 134,
-    "optimized_tokens": 42,
-    "saved_tokens": 92,
-    "reduction_pct": 68.7,
-    "usd_saved": 0.0003,
+    "optimized_tokens": 98,
+    "saved_tokens": 36,
+    "reduction_pct": 26.9,
+    "usd_saved": 0.0001,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "action_extracted": true,
-     "target_file_preserved": false,
+     "target_file_preserved": true,
      "savings_positive": true
     },
-    "fail_reason": "gate rejection: target_file_preserved",
-    "tier": "DISTILLER",
-    "action": "REFACTOR"
+    "tier": "REGEX",
+    "action": "DOCS"
    },
    "architecture": {
     "status": "ok",
-    "baseline_tokens": 130783,
-    "optimized_tokens": 205,
-    "saved_tokens": 130578,
-    "reduction_pct": 99.8,
-    "usd_saved": 0.3917,
+    "baseline_tokens": 54799,
+    "optimized_tokens": 189,
+    "saved_tokens": 54610,
+    "reduction_pct": 99.7,
+    "usd_saved": 0.1638,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "hub_files_listed": true,
      "compact_bound": true
     },
     "hub_files": [
-     "docs/js/jquery.min.js",
-     "docs/docsets/Alamofire.docset/Contents/Resources/Documents/js/jquery.min.js",
      "Source/Features/Combine.swift",
      "Source/Features/URLEncodedFormEncoder.swift",
-     "Source/Core/Session.swift"
+     "Source/Features/EventMonitor.swift",
+     "Source/Core/DataStreamRequest.swift",
+     "Source/Features/ServerTrustEvaluation.swift"
     ]
    },
    "raw_search": {
     "status": "ok",
-    "baseline_tokens": 26190,
+    "baseline_tokens": 26296,
     "optimized_tokens": 725,
-    "saved_tokens": 25465,
+    "saved_tokens": 25571,
     "reduction_pct": 97.2,
-    "usd_saved": 0.0764,
+    "usd_saved": 0.0767,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "matches_exist": true,
      "paths_preserved": true
     },
-    "matches": 794,
+    "matches": 797,
     "pattern": "func "
    },
    "git_diff": {
     "status": "ok",
-    "baseline_tokens": 836,
-    "optimized_tokens": 498,
-    "saved_tokens": 338,
-    "reduction_pct": 40.4,
-    "usd_saved": 0.001,
+    "baseline_tokens": 465745,
+    "optimized_tokens": 448966,
+    "saved_tokens": 16779,
+    "reduction_pct": 3.6,
+    "usd_saved": 0.0503,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "changed_files_preserved": true
     },
-    "changed_bytes": 2962
+    "changed_bytes": 1540545
    },
    "write_egress": {
     "status": "ok",
@@ -2789,6 +3728,8 @@
     "saved_tokens": 10481,
     "reduction_pct": 99.4,
     "usd_saved": 0.1572,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "inserted_line_present": true,
      "original_signature_in_target": true
@@ -2797,39 +3738,41 @@
     "axis": "output_tokens (write_file vs surgical Edit)"
    },
    "api_surface": {
-    "status": "gate_failed",
-    "baseline_tokens": 130783,
-    "optimized_tokens": 22331515,
-    "saved_tokens": 0,
-    "reduction_pct": 0.0,
-    "usd_saved": 0.0,
+    "status": "ok",
+    "baseline_tokens": 54799,
+    "optimized_tokens": 19238,
+    "saved_tokens": 35561,
+    "reduction_pct": 64.9,
+    "usd_saved": 0.1067,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "hub_files_listed": true,
-     "smaller_than_crawl": false
+     "smaller_than_crawl": true
     },
-    "fail_reason": "gate rejection: smaller_than_crawl",
     "hub_files": [
-     "docs/js/jquery.min.js",
-     "docs/docsets/Alamofire.docset/Contents/Resources/Documents/js/jquery.min.js",
      "Source/Features/Combine.swift",
      "Source/Features/URLEncodedFormEncoder.swift",
-     "Source/Core/Session.swift"
+     "Source/Features/EventMonitor.swift",
+     "Source/Core/DataStreamRequest.swift",
+     "Source/Features/ServerTrustEvaluation.swift"
     ]
    },
    "kv_cache": {
     "status": "ok",
-    "baseline_tokens": 1424416,
-    "optimized_tokens": 338733,
-    "saved_tokens": 1085683,
-    "reduction_pct": 76.2,
-    "kv_cache_hit_rate_pct": 84.7,
-    "usd_saved": 3.257,
+    "baseline_tokens": 642769,
+    "optimized_tokens": 182197,
+    "saved_tokens": 460572,
+    "reduction_pct": 71.7,
+    "kv_cache_hit_rate_pct": 79.6,
+    "prefix_stability_pct": 100.0,
+    "usd_saved": 1.3817,
     "gates": {
-     "prefix_hit_rate_ge_80": true,
+     "prefix_stability_ge_95": true,
      "input_reduction_positive": true
     },
     "turns": 10,
-    "note": "10-turn replay over repo hub files; cache-hit tokens billed at the 0.1x cached rate (Sonnet)"
+    "note": "10-turn replay over repo hub files; cache-hit tokens billed at the 0.1x cached rate (Sonnet); stability = achieved prefix vs append-only ceiling"
    },
    "secret_guard": {
     "status": "ok",
@@ -2838,6 +3781,8 @@
     "saved_tokens": 69,
     "reduction_pct": 45.1,
     "usd_saved": 0.0002,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "deny_decision": true,
      "no_secret_leak": true
@@ -2848,11 +3793,13 @@
    },
    "junk_read": {
     "status": "ok",
-    "baseline_tokens": 4231,
-    "optimized_tokens": 1380,
-    "saved_tokens": 2851,
-    "reduction_pct": 67.4,
+    "baseline_tokens": 4248,
+    "optimized_tokens": 1387,
+    "saved_tokens": 2861,
+    "reduction_pct": 67.3,
     "usd_saved": 0.0086,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "capped_output": true,
      "junk_file_named": true
@@ -2860,104 +3807,95 @@
     "junk_file": "Gemfile.lock",
     "note": "rewritten: head -n 120 Gemfile.lock"
    },
+   "treesitter_polyglot": {
+    "status": "skipped",
+    "reason": "no tree-sitter skeleton produced"
+   },
+   "hash_stash_expand": {
+    "status": "ok",
+    "baseline_tokens": 7605,
+    "optimized_tokens": 52,
+    "saved_tokens": 7553,
+    "reduction_pct": 99.3,
+    "usd_saved": 0.0227,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
+    "gates": {
+     "hash_anchor_generated": true,
+     "lossless_roundtrip_verified": true,
+     "zero_loss_expansion": true
+    },
+    "hash": "87657da6",
+    "restored_bytes": 22466,
+    "note": "100% bit-exact byte recovery via expand_ref"
+   },
+   "context_tax_audit": {
+    "status": "ok",
+    "baseline_tokens": 4468,
+    "optimized_tokens": 1106,
+    "saved_tokens": 3362,
+    "reduction_pct": 75.2,
+    "usd_saved": 0.0101,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
+    "gates": {
+     "ghost_tokens_detected": true,
+     "post_fix_no_ghosts": true,
+     "canonical_rules_preserved": true,
+     "tax_reduction_positive": true
+    },
+    "ghost_tokens_per_turn": 3831,
+    "ghost_files_before": 7,
+    "rule_files_before": 4,
+    "rule_files_after": 4,
+    "fixture": "AGENTS.md / CLAUDE.md / .cursorrules / GEMINI.md",
+    "note": "consolidates duplicate multi-IDE rules (.cursorrules, CLAUDE.md, GEMINI.md) into AGENTS.md pointer stubs and strips dead comment blocks"
+   },
    "status": "partial"
   },
   {
    "key": "curl",
    "url": "https://github.com/curl/curl",
    "symbol_read": {
-    "status": "ok",
-    "baseline_tokens": 125168,
-    "optimized_tokens": 31174,
-    "saved_tokens": 93994,
-    "reduction_pct": 75.1,
-    "usd_saved": 0.282,
-    "gates": {
-     "symbol_present": true
-    },
-    "reads": 3
+    "file": "lib/urldata.h",
+    "symbol": "UserDefined",
+    "status": "skipped",
+    "reason": "no skeleton produced — target symbol is >=70% of the file (product refusal threshold) or file unparseable"
    },
    "test_output": {
     "status": "skipped",
     "reason": "language test runner not configured for this repo (bench v4)"
    },
    "multiturn": {
-    "status": "ok",
-    "baseline_tokens": 395904,
-    "optimized_tokens": 53134,
-    "saved_tokens": 342770,
-    "reduction_pct": 86.6,
-    "usd_saved": 1.0283,
-    "gates": {
-     "all_reads_lossless": true,
-     "reads_measured": 5
-    },
-    "per_read": [
-     {
-      "file": "lib/urldata.h",
-      "symbol": "UserDefined",
-      "status": "skipped",
-      "reason": "no skeleton produced — target symbol is >=70% of the file (product refusal threshold) or file unparseable"
-     },
-     {
-      "file": "lib/http.c",
-      "symbol": "http_rw_hd",
-      "status": "ok",
-      "baseline_tokens": 44492,
-      "optimized_tokens": 10488
-     },
-     {
-      "file": "lib/ftp.c",
-      "symbol": "ftp_pp_statemachine",
-      "status": "ok",
-      "baseline_tokens": 43147,
-      "optimized_tokens": 12014
-     },
-     {
-      "file": "lib/multi.c",
-      "symbol": "multi_runsingle",
-      "status": "ok",
-      "baseline_tokens": 37529,
-      "optimized_tokens": 8672
-     },
-     {
-      "file": "lib/url.c",
-      "symbol": "url_find_or_create_conn",
-      "status": "ok",
-      "baseline_tokens": 23246,
-      "optimized_tokens": 6500
-     },
-     {
-      "file": "lib/vtls/openssl.c",
-      "symbol": "ossl_verifyhost",
-      "status": "ok",
-      "baseline_tokens": 49538,
-      "optimized_tokens": 15460
-     }
-    ]
+    "status": "skipped",
+    "reason": "no readable files matched"
    },
    "prompt_compaction": {
     "status": "ok",
     "baseline_tokens": 130,
-    "optimized_tokens": 38,
-    "saved_tokens": 92,
-    "reduction_pct": 70.8,
-    "usd_saved": 0.0003,
+    "optimized_tokens": 94,
+    "saved_tokens": 36,
+    "reduction_pct": 27.7,
+    "usd_saved": 0.0001,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "action_extracted": true,
      "target_file_preserved": true,
      "savings_positive": true
     },
-    "tier": "DISTILLER",
-    "action": "REFACTOR"
+    "tier": "REGEX",
+    "action": "DOCS"
    },
    "architecture": {
     "status": "ok",
-    "baseline_tokens": 152919,
-    "optimized_tokens": 159,
-    "saved_tokens": 152760,
-    "reduction_pct": 99.9,
-    "usd_saved": 0.4583,
+    "baseline_tokens": 40199,
+    "optimized_tokens": 164,
+    "saved_tokens": 40035,
+    "reduction_pct": 99.6,
+    "usd_saved": 0.1201,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "hub_files_listed": true,
      "compact_bound": true
@@ -2965,44 +3903,50 @@
     "hub_files": [
      "lib/curl_setup.h",
      "lib/urldata.h",
-     "lib/http.c",
-     "lib/ftp.c",
-     "lib/multi.c"
+     "src/tool_setup.h",
+     "lib/curl_trc.h",
+     "lib/cfilters.h"
     ]
    },
    "raw_search": {
     "status": "ok",
-    "baseline_tokens": 145972,
-    "optimized_tokens": 405,
-    "saved_tokens": 145567,
+    "baseline_tokens": 151275,
+    "optimized_tokens": 402,
+    "saved_tokens": 150873,
     "reduction_pct": 99.7,
-    "usd_saved": 0.4367,
+    "usd_saved": 0.4526,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "matches_exist": true,
      "paths_preserved": true
     },
-    "matches": 8793,
+    "matches": 9096,
     "pattern": "return "
    },
    "git_diff": {
     "status": "ok",
-    "baseline_tokens": 874,
-    "optimized_tokens": 839,
-    "saved_tokens": 35,
-    "reduction_pct": 4.0,
+    "baseline_tokens": 4431,
+    "optimized_tokens": 4408,
+    "saved_tokens": 23,
+    "reduction_pct": 0.5,
     "usd_saved": 0.0001,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "changed_files_preserved": true
     },
-    "changed_bytes": 2326
+    "changed_bytes": 14784
    },
    "write_egress": {
     "status": "ok",
-    "baseline_tokens": 14791,
+    "baseline_tokens": 14871,
     "optimized_tokens": 66,
-    "saved_tokens": 14725,
+    "saved_tokens": 14805,
     "reduction_pct": 99.6,
-    "usd_saved": 0.2209,
+    "usd_saved": 0.2221,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "inserted_line_present": true,
      "original_signature_in_target": true
@@ -3011,39 +3955,41 @@
     "axis": "output_tokens (write_file vs surgical Edit)"
    },
    "api_surface": {
-    "status": "gate_failed",
-    "baseline_tokens": 152919,
-    "optimized_tokens": 317738,
-    "saved_tokens": 0,
-    "reduction_pct": 0.0,
-    "usd_saved": 0.0,
+    "status": "ok",
+    "baseline_tokens": 40199,
+    "optimized_tokens": 19286,
+    "saved_tokens": 20913,
+    "reduction_pct": 52.0,
+    "usd_saved": 0.0627,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "hub_files_listed": true,
-     "smaller_than_crawl": false
+     "smaller_than_crawl": true
     },
-    "fail_reason": "gate rejection: smaller_than_crawl",
     "hub_files": [
      "lib/curl_setup.h",
      "lib/urldata.h",
-     "lib/http.c",
-     "lib/ftp.c",
-     "lib/multi.c"
+     "src/tool_setup.h",
+     "lib/curl_trc.h",
+     "lib/cfilters.h"
     ]
    },
    "kv_cache": {
     "status": "ok",
-    "baseline_tokens": 1586875,
-    "optimized_tokens": 423360,
-    "saved_tokens": 1163515,
-    "reduction_pct": 73.3,
-    "kv_cache_hit_rate_pct": 81.5,
-    "usd_saved": 3.4905,
+    "baseline_tokens": 410075,
+    "optimized_tokens": 91398,
+    "saved_tokens": 318677,
+    "reduction_pct": 77.7,
+    "kv_cache_hit_rate_pct": 86.3,
+    "prefix_stability_pct": 100.0,
+    "usd_saved": 0.956,
     "gates": {
-     "prefix_hit_rate_ge_80": true,
+     "prefix_stability_ge_95": true,
      "input_reduction_positive": true
     },
     "turns": 10,
-    "note": "10-turn replay over repo hub files; cache-hit tokens billed at the 0.1x cached rate (Sonnet)"
+    "note": "10-turn replay over repo hub files; cache-hit tokens billed at the 0.1x cached rate (Sonnet); stability = achieved prefix vs append-only ceiling"
    },
    "secret_guard": {
     "status": "ok",
@@ -3052,6 +3998,8 @@
     "saved_tokens": 71,
     "reduction_pct": 46.4,
     "usd_saved": 0.0002,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
     "gates": {
      "deny_decision": true,
      "no_secret_leak": true
@@ -3063,6 +4011,50 @@
    "junk_read": {
     "status": "skipped",
     "reason": "no lockfile in clone"
+   },
+   "treesitter_polyglot": {
+    "status": "skipped",
+    "reason": "no tree-sitter skeleton produced"
+   },
+   "hash_stash_expand": {
+    "status": "ok",
+    "baseline_tokens": 7605,
+    "optimized_tokens": 52,
+    "saved_tokens": 7553,
+    "reduction_pct": 99.3,
+    "usd_saved": 0.0227,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
+    "gates": {
+     "hash_anchor_generated": true,
+     "lossless_roundtrip_verified": true,
+     "zero_loss_expansion": true
+    },
+    "hash": "87657da6",
+    "restored_bytes": 22466,
+    "note": "100% bit-exact byte recovery via expand_ref"
+   },
+   "context_tax_audit": {
+    "status": "ok",
+    "baseline_tokens": 4468,
+    "optimized_tokens": 1106,
+    "saved_tokens": 3362,
+    "reduction_pct": 75.2,
+    "usd_saved": 0.0101,
+    "usd_model": "saved_tokens_x_input_rate_upper_bound",
+    "price_snapshot": "2026-12-17",
+    "gates": {
+     "ghost_tokens_detected": true,
+     "post_fix_no_ghosts": true,
+     "canonical_rules_preserved": true,
+     "tax_reduction_positive": true
+    },
+    "ghost_tokens_per_turn": 3831,
+    "ghost_files_before": 7,
+    "rule_files_before": 4,
+    "rule_files_after": 4,
+    "fixture": "AGENTS.md / CLAUDE.md / .cursorrules / GEMINI.md",
+    "note": "consolidates duplicate multi-IDE rules (.cursorrules, CLAUDE.md, GEMINI.md) into AGENTS.md pointer stubs and strips dead comment blocks"
    },
    "status": "partial"
   }

@@ -427,43 +427,39 @@ No modeling: fifteen popular repositories across 10 languages (Python, TypeScrip
 
 | Repo (language) | Scenario | Baseline tok | TokenSafe tok | Reduction | Gates |
 |---|---|---:|---:|---:|:---|
-| lodash (JS) | Symbol read (AST skeleton) | 515,843 | **855** | **-99.8%** | PASS |
-| lodash (JS) | Multi-turn + repeat reads | 1,640,674 | **4,233** | **-99.7%** | PASS |
-| lodash (JS) | Architecture discovery | 802,825 | 178 | **-99.98%** | PASS |
-| lodash (JS) | Junk-read guard | 87,475 | 1,745 | **-98.0%** | PASS |
-| lodash (JS) | KV-cache 10-turn bill | 7,390,347 | 1,567,062 | **-78.8%** | PASS |
-| fastapi (Py) | Junk-read guard (uv.lock cap) | 367,129 | **855** | **-99.8%** | PASS |
-| flask (Py) | Architecture discovery | 53,237 | 176 | **-99.7%** | PASS |
-| sinatra (Ruby) | Architecture discovery | 28,165 | 199 | **-99.3%** | PASS |
-| composer (PHP) | Junk-read guard (composer.lock) | 33,103 | 1,645 | **-95.0%** | PASS |
-| flask (Py) | Write egress (output axis, $15/M) | 7,106 | **44** | **-99.4%** | PASS |
-| flask (Py) | Multi-turn + repeat reads | 45,336 | 5,304 | **-88.3%** | PASS |
-| curl (C) | Symbol read (AST skeleton) | 125,168 | 31,174 | **-75.1%** | PASS |
-| rich (Py) | Multi-turn + repeat reads | 80,036 | 12,329 | **-84.6%** | PASS |
-| requests (Py) | Multi-turn + repeat reads | 59,380 | 9,561 | **-83.9%** | PASS |
-| flask (Py) | Symbol read (AST skeleton) | 18,864 | 3,784 | **-79.9%** | PASS |
-| rich (Py) | Symbol read (AST skeleton) | 28,675 | 7,710 | **-73.1%** | PASS |
-| requests (Py) | Symbol read (AST skeleton) | 9,743 | 2,849 | **-70.8%** | PASS |
-| sinatra (Ruby) | KV-cache 10-turn bill | 303,850 | 63,393 | **-79.1%** | PASS |
-| retrofit (Java) | KV-cache 10-turn bill | 3,312,375 | 673,361 | **-79.7%** | PASS |
-| gin (Go) | KV-cache 10-turn bill | 317,638 | 65,036 | **-79.5%** | PASS |
-| zod (TS) | KV-cache 10-turn bill | 1,905,787 | 431,857 | **-77.3%** | PASS |
-| serde (Rust) | KV-cache 10-turn bill | 1,307,460 | 300,472 | **-77.0%** | PASS |
-| curl (C) | KV-cache 10-turn bill | 1,586,875 | 423,360 | **-73.3%** | PASS |
-| newtonsoft (C#) | Symbol read (AST skeleton) | 56,076 | 17,871 | **-68.1%** | PASS |
-| alamofire (Swift) | Symbol read (AST skeleton) | 13,909 | 8,100 | **-41.8%** | PASS |
-| serde (Rust) | Symbol read (AST skeleton) | 69,610 | 42,671 | **-38.7%** | PASS |
-| gin (Go) | Symbol read (AST skeleton) | 23,567 | 14,938 | **-36.6%** | PASS |
-| flask (Py) | Secret guard (cat .env -> deny, 0 leak) | 153 | 82 | **-46.4%** | PASS |
-| flask (Py) | Tree-sitter AST (13 langs) | 18,864 | 2,410 | **-87.2%** | PASS |
-| fastapi (Py) | Reversible Hash Stashing (#hash) | 7,605 | 37 | **-99.5%** | PASS |
-| rich (Py) | Context Tax & Ghost Token Audit | 13,425 | 699 | **-94.8%** | PASS |
-| rich (Py) | Verbose test output (noise strip) | 746 | 385 | **-48.4%** | PASS |
-| composer (PHP) | Prompt compaction (TOCP) | 138 | 46 | **-66.7%** | FAIL |
-| flask (Py) | Full-suite pytest output | 6,402 | 6,191 | **-3.3%** | PASS |
-| fastapi (Py) | Git diff churn -> slice | 416 | 393 | **-5.5%** | PASS |
-
-Aggregate: **~25.7M measured tokens saved** per traced pass over all 15 repositories in 10 languages (186 gated-OK rows; input at `$3/M`, output axis at `$15/M`, KV-cache hits billed at `$0.30/M`). Clean pytest suites honestly score ~0-3% — savings are never invented. **17 gate-FAILs and 21 skips are published with reasons** on the live page (e.g. fastapi's test-output: strict warning filters escalate a `pytest-asyncio` deprecation into a pytest `INTERNALERROR`; whole-repo API surfaces bigger than hub crawls for fastapi/httpie; httpie's `core.py` refuses skeletonization — one function is most of the file). Full table + raw JSON: [docs/BENCHMARK_REAL.md](docs/BENCHMARK_REAL.md) · live page: <https://tokensafe.dev/bench> · methodology post: <https://tokensafe.dev/blog/real-repo-benchmark-5-repos>. Reproduce:
+| lodash (JS) | Symbol read (AST skeleton) | 515,843 | **849** | **-99.8%** | PASS |
+| lodash (JS) | Multi-turn + repeat reads | 1,640,674 | **1,893** | **-99.9%** | PASS |
+| lodash (JS) | Architecture discovery | 538,481 | **175** | **-99.97%** | PASS |
+| lodash (JS) | Junk-read guard | 87,475 | **1,745** | **-98.0%** | PASS |
+| lodash (JS) | KV-cache 10-turn bill | 6,799,147 | 1,498,642 | -78.0% | PASS |
+| fastapi (Py) | Junk-read guard (uv.lock cap) | 375,986 | **866** | **-99.8%** | PASS |
+| flask (Py) | Architecture discovery | 48,504 | **175** | **-99.6%** | PASS |
+| sinatra (Ruby) | Architecture discovery | 28,101 | **199** | **-99.3%** | PASS |
+| composer (PHP) | Junk-read guard (composer.lock) | 33,166 | **1,655** | **-95.0%** | PASS |
+| rich (Py) | Write egress (output axis, $15/M) | 14,134 | **37** | **-99.7%** | PASS |
+| rich (Py) | Multi-turn + repeat reads | 80,036 | 11,618 | -85.5% | PASS |
+| requests (Py) | Multi-turn + repeat reads | 59,380 | 6,697 | -88.7% | PASS |
+| flask (Py) | Multi-turn + repeat reads | 45,336 | 4,624 | -89.8% | PASS |
+| flask (Py) | Symbol read (AST skeleton) | 18,864 | 3,489 | -81.5% | PASS |
+| requests (Py) | Symbol read (AST skeleton) | 9,743 | 1,895 | -80.6% | PASS |
+| rich (Py) | Symbol read (AST skeleton) | 28,675 | 7,708 | -73.1% | PASS |
+| sinatra (Ruby) | KV-cache 10-turn bill | 304,102 | 63,584 | -79.1% | PASS |
+| retrofit (Java) | KV-cache 10-turn bill | 2,624,809 | 602,447 | -77.0% | PASS |
+| gin (Go) | KV-cache 10-turn bill | 48,409 | 10,899 | -77.5% | PASS |
+| zod (TS) | KV-cache 10-turn bill | 1,510,712 | 351,908 | -76.7% | PASS |
+| serde (Rust) | KV-cache 10-turn bill | 1,307,053 | 299,283 | -77.1% | PASS |
+| curl (C) | KV-cache 10-turn bill | 410,075 | 91,398 | -77.7% | PASS |
+| newtonsoft (C#) | Symbol read (AST skeleton) | 35,687 | 12,445 | -65.1% | PASS |
+| alamofire (Swift) | Symbol read (AST skeleton) | 21,319 | 13,154 | -38.3% | PASS |
+| serde (Rust) | Symbol read (AST skeleton) | 90,959 | 47,024 | -48.3% | PASS |
+| flask (Py) | Secret guard (cat .env -> deny, 0 leak) | 153 | 82 | -46.4% | PASS |
+| flask (Py) | Tree-sitter AST (13 langs) | 18,864 | 3,489 | -81.5% | PASS |
+| fastapi (Py) | Reversible Hash Stashing (#hash) | 7,605 | **52** | **-99.3%** | PASS |
+| rich (Py) | Context Tax & Ghost Token Audit | 4,468 | 1,106 | -75.2% | PASS |
+| rich (Py) | Verbose test output (noise strip) | 746 | 385 | -48.4% | PASS |
+| composer (PHP) | Prompt compaction (TOCP) | 138 | 104 | -24.6% | PASS |
+| flask (Py) | Full-suite pytest output | 6,402 | 6,191 | -3.3% | PASS |
+Aggregate: **~23.4M measured tokens saved** per traced pass over all 15 repositories in 10 languages (192 gated-OK rows; input at `$3/M`, output axis at `$15/M`, KV-cache hits billed at `$0.30/M`). Clean pytest suites honestly score ~0-9% — savings are never invented. **3 gate-FAILs and 30 skips are published with reasons** on the live page (e.g. fastapi's test-output: strict warning filters escalate a `pytest-asyncio` deprecation into a pytest `INTERNALERROR`; whole-repo API surfaces bigger than hub crawls for fastapi/httpie/gin; symbol reads in C/Go/Ruby are skipped when the target symbol is >=70% of the file and the product refuses to skeletonize it). Full table + raw JSON: [docs/BENCHMARK_REAL.md](docs/BENCHMARK_REAL.md) · live page: <https://tokensafe.dev/bench> · methodology post: <https://tokensafe.dev/blog/real-repo-benchmark-5-repos>. Reproduce:
 
 ```bash
 tokensafe bench --real                        # all 15 pre-registered repos

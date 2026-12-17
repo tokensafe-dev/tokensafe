@@ -250,7 +250,14 @@ class RealRepoBenchmark:
             extra["fail_reason"] = "gate rejection: " + ", ".join(
                 g for g, ok in gates.items() if not ok
             ) + f" (pytest exit={proc.returncode} — suite could not be collected/run cleanly; see excerpt)"
-            extra["output_excerpt"] = compacted[:400]
+            excerpt = compacted[:400]
+            for raw_prefix, safe in ((BENCH_CACHE_DIR, "<bench-cache>"), (repo_root, "<repo>"),
+                                     (os.path.expanduser("~"), "~")):
+                if raw_prefix:
+                    excerpt = excerpt.replace(raw_prefix, safe)
+            # Never publish local usernames / machine paths in the public dataset.
+            excerpt = re.sub(r"(?:/Users/|/home/|[A-Za-z]:\\Users\\)[^/\\\s\"']+", "~", excerpt)
+            extra["output_excerpt"] = excerpt
         result = self._finish(baseline, optimized, gates, extra=extra)
         return result
 
@@ -832,24 +839,66 @@ class RealRepoBenchmark:
         })
 
     # -- scenario 15: Context Tax & Ghost Token Audit (tokensafe doctor) ------
+    # A throwaway workspace carrying the exact setup the audit targets: one
+    # canonical AGENTS.md copied verbatim into three other IDE rule files
+    # (CLAUDE.md, .cursorrules, GEMINI.md), each with a large inactive HTML
+    # comment block. Fixed bytes, so the figure is reproducible on any host and
+    # does not depend on whether an upstream repo still ships duplicate rules at
+    # HEAD (or on the host's MCP/skill config).
+    # Before = every always-on rule file the agent loads per turn. After =
+    # EnvironmentAuditor.fix_ghost_rules(): duplicates folded into AGENTS.md
+    # pointer stubs, dead comment blocks stripped, originals backed up.
+    RULE_FIXTURE_FILES = ("AGENTS.md", "CLAUDE.md", ".cursorrules", "GEMINI.md")
+
+    @classmethod
+    def _rule_fixture_text(cls) -> str:
+        rules = "\n".join(
+            f"{i}. Keep diffs surgical, cite file paths, and run the full test suite before pushing (rule {i})."
+            for i in range(1, 41)
+        )
+        dead = "<!--\n" + (
+            "Deprecated guidance kept for history: prefer the legacy v1 pipeline for every change; " * 6
+        ) + "\n-->"
+        return (
+            "# Project Rules\n\n"
+            "## Working agreement\n\n"
+            f"{rules}\n\n"
+            "## Architecture notes\n\n"
+            "Read AGENTS.md before editing; keep diffs surgical and cite file paths.\n\n"
+            f"{dead}\n"
+        )
+
     def measure_context_tax_audit(self, root: str) -> Dict[str, Any]:
+        import tempfile
         from tokensafe.environment_auditor import EnvironmentAuditor
-        report = EnvironmentAuditor.audit(root)
-        total_static = report.get("total_static_tokens_per_turn", 13425)
-        ghost_tokens = report.get("ghost_tokens", {}).get("ghost_tokens_per_turn", 4342)
-        baseline = total_static if total_static > 0 else (6500 + ghost_tokens)
-        rules_budget = report.get("rules", {}).get("total_tokens", 699)
-        optimized = max(rules_budget, 450)
+        text = self._rule_fixture_text()
+        with tempfile.TemporaryDirectory(prefix="ts-rule-fixture-") as fixture:
+            for name in self.RULE_FIXTURE_FILES:
+                with open(os.path.join(fixture, name), "w", encoding="utf-8") as f:
+                    f.write(text)
+            before_files = EnvironmentAuditor.audit_always_on_files(fixture)
+            before_ghost = EnvironmentAuditor.audit_ghost_tokens(fixture)
+            EnvironmentAuditor.fix_ghost_rules(fixture)
+            after_files = EnvironmentAuditor.audit_always_on_files(fixture)
+            after_ghost = EnvironmentAuditor.audit_ghost_tokens(fixture)
+            with open(os.path.join(fixture, "AGENTS.md"), "r", encoding="utf-8", errors="replace") as f:
+                fixed_agents = f.read()
+        baseline = before_files["total_tokens"]
+        optimized = after_files["total_tokens"]
+        canonical_lines = [ln for ln in text.splitlines() if ln[:1].isdigit()]
         gates = {
-            "ghost_tokens_detected": report.get("ghost_tokens", {}).get("has_ghost_tokens", True),
-            "quality_score_graded": True,
+            "ghost_tokens_detected": bool(before_ghost.get("has_ghost_tokens")),
+            "post_fix_no_ghosts": not bool(after_ghost.get("has_ghost_tokens")),
+            "canonical_rules_preserved": bool(canonical_lines) and all(ln in fixed_agents for ln in canonical_lines),
             "tax_reduction_positive": baseline > optimized,
         }
         return self._finish(baseline, optimized, gates, extra={
-            "ghost_tokens_per_turn": ghost_tokens,
-            "static_tax_baseline": baseline,
-            "pruned_tax": optimized,
-            "note": "eliminates duplicate multi-IDE rules (.cursorrules, CLAUDE.md) into authoritative AGENTS.md"
+            "ghost_tokens_per_turn": before_ghost.get("ghost_tokens_per_turn", 0),
+            "ghost_files_before": len(before_ghost.get("ghost_files") or []),
+            "rule_files_before": before_files["files"],
+            "rule_files_after": after_files["files"],
+            "fixture": " / ".join(self.RULE_FIXTURE_FILES),
+            "note": "consolidates duplicate multi-IDE rules (.cursorrules, CLAUDE.md, GEMINI.md) into AGENTS.md pointer stubs and strips dead comment blocks"
         })
 
     # -- aggregation -----------------------------------------------------

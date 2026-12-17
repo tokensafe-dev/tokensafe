@@ -90,8 +90,9 @@ class OumvStdio:
             cwd=str(AGENT_DOM),
         )
         self._id = 0
+        self._session: Optional[str] = None
 
-    def request(self, method: str, params: Dict[str, Any]) -> Any:
+    def _send(self, method: str, params: Dict[str, Any]) -> Dict[str, Any]:
         self._id += 1
         payload = {"jsonrpc": "2.0", "id": self._id, "method": method, "params": params}
         try:
@@ -99,16 +100,39 @@ class OumvStdio:
             self.proc.stdin.flush()
             line = self.proc.stdout.readline()
         except (BrokenPipeError, ValueError) as exc:
-            return {"error": f"OUMV adapter is not running: {exc}"}
+            return {"error": {"message": f"OUMV adapter is not running: {exc}"}}
         if not line:
-            stderr = (self.proc.stderr.read() or "")[-300:] if self.proc.stderr else ""
-            return {"error": f"OUMV adapter produced no output: {stderr}"}
+            stderr = self.proc.stderr.read()[-300:] if self.proc.stderr else ""
+            return {"error": {"message": f"OUMV adapter produced no output: {stderr}"}}
         try:
-            body = json.loads(line)
+            return json.loads(line)
         except json.JSONDecodeError:
-            return {"error": f"invalid JSON from adapter: {line[:200]}"}
-        if body.get("error"):
-            return {"error": body["error"]}
+            return {"error": {"message": f"invalid JSON from adapter: {line[:200]}"}}
+
+    def _handshake(self) -> Optional[str]:
+        body = self._send("oumv/handshake", {"protocolVersion": "1.11.0"})
+        result = body.get("result")
+        if isinstance(result, dict) and result.get("sessionId"):
+            self._session = str(result["sessionId"])
+        return self._session
+
+    def request(self, method: str, params: Dict[str, Any]) -> Any:
+        # Wire 1.11.0: a metered runtime requires the handshake session.
+        if method != "oumv/handshake" and not self._session:
+            self._handshake()
+        call_params = params
+        if self._session and method != "oumv/handshake" and "sessionId" not in call_params:
+            call_params = {**call_params, "sessionId": self._session}
+        body = self._send(method, call_params)
+        error = body.get("error")
+        if error and method != "oumv/handshake":
+            message = error.get("message", "") if isinstance(error, dict) else str(error)
+            if (isinstance(error, dict) and error.get("code") == -32011) or "sessionId" in message:
+                if self._handshake():
+                    body = self._send(method, {**params, "sessionId": self._session})
+                    error = body.get("error")
+        if error:
+            return {"error": error}
         return body.get("result")
 
     def close(self) -> None:

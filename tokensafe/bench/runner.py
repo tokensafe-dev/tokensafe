@@ -7,7 +7,7 @@ import os
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from tokensafe.bench import go_target, react_target
 from tokensafe.bench.driver import BudgetExceeded, DeepSeekClient, run_agent
@@ -25,7 +25,8 @@ def run_one(
     started = time.time()
     try:
         before = ws.oracle()
-        client = DeepSeekClient(model=model, temperature=0.0)
+        client = DeepSeekClient(model=model, temperature=0.0,
+                                timeout=float(os.environ.get("TOKENSAFE_BENCH_TIMEOUT") or 300.0))
         # one place decides prompt + schemas + dispatcher, so a schema the model sees is
         # always a tool the dispatcher can run
         system, tools, registry = go_target.build_arm(ws, arm)
@@ -118,6 +119,27 @@ def _write_checkpoint(files: int, report: Dict[str, Any]) -> None:
         pass
 
 
+def _load_checkpoint(files: int, tasks: List[str], arms: List[str], runs: int,
+                     model: str) -> Tuple[List[Dict[str, Any]], float]:
+    """Rows already paid for in this exact matrix, so a crash/restart resumes
+    instead of re-buying sessions. Configuration must match exactly."""
+    path = checkpoint_path(files)
+    if not path.exists() or os.environ.get("TOKENSAFE_BENCH_NO_RESUME") == "1":
+        return [], 0.0
+    try:
+        prev = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return [], 0.0
+    if (prev.get("target") != "go" or prev.get("tasks") != tasks or prev.get("arms") != arms
+            or prev.get("runs") != runs or prev.get("model") != model
+            or prev.get("sandbox_files") != files):
+        return [], 0.0
+    rows = [row for row in (prev.get("results") or [])
+            if isinstance(row, dict) and row.get("task") in tasks and row.get("arm") in arms
+            and 1 <= int(row.get("run") or 0) <= runs]
+    return rows, float(prev.get("spent_usd") or 0.0)
+
+
 def run_matrix(
     tasks: List[str],
     arms: List[str],
@@ -127,12 +149,14 @@ def run_matrix(
     budget_usd: float = 1.0,
     files: int = 0,
 ) -> Dict[str, Any]:
-    results: List[Dict[str, Any]] = []
-    spent = 0.0
+    results, spent = _load_checkpoint(files, tasks, arms, runs, model)
+    done = {(int(r.get("run") or 0), r.get("task"), r.get("arm")) for r in results}
     aborted: Optional[str] = None
     for run_idx in range(1, runs + 1):
         for task_id in tasks:
             for arm in arms:
+                if (run_idx, task_id, arm) in done:
+                    continue
                 if spent >= budget_usd:
                     aborted = f"global budget ${budget_usd} exhausted after ${spent:.4f}"
                     break
