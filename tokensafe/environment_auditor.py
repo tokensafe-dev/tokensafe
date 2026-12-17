@@ -1640,6 +1640,9 @@ class EnvironmentAuditor:
                 if parse_err or AgentInstaller._CODEX_ORPHAN_LINE_RE.search(orig_text):
                     shutil.copy2(p, f"{p}.backup")
                     cleaned = AgentInstaller._clean_codex_orphans(orig_text)
+                    # A duplicate [model_providers.tokensafe] / [mcp_servers.tokensafe]
+                    # table makes the whole file invalid TOML; keep one copy.
+                    cleaned = AgentInstaller._dedupe_codex_tables(cleaned)
                     try:
                         try:
                             import tomllib

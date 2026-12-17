@@ -125,6 +125,95 @@ class TestCodexWiring(unittest.TestCase):
         with patch.object(AgentInstaller, "CODEX_CONFIG", empty):
             self.assertFalse(AgentInstaller._codex_wired())
 
+    def test_wiring_heals_an_unmarked_duplicate_provider_table(self):
+        # A stray copy of the block (markers lost, or pasted by hand) plus the
+        # managed block used to leave two [model_providers.tokensafe] tables,
+        # which Codex rejects: "Cannot declare ('model_providers',
+        # 'tokensafe') twice".
+        stray = (
+            '[model_providers.tokensafe]\n'
+            'name = "TokenSafe proxy"\n'
+            'base_url = "http://127.0.0.1:8765/v1"\n'
+            'env_key = "OPENAI_API_KEY"\n'
+            'wire_api = "responses"\n\n'
+        )
+        with open(self.config, "w", encoding="utf-8") as f:
+            f.write(BASE_CONFIG + "\n" + stray)
+        ok, message = AgentInstaller._wire_codex_provider()
+        self.assertTrue(ok, message)
+        text = self._read()
+        self.assertEqual(text.count("[model_providers.tokensafe]"), 1)
+        self.assertIn("[model_providers.custom]", text)
+        self.assertIn("[mcp_servers.context7]", text)
+        self.assertIn('model_provider = "tokensafe"', text)
+        try:
+            import tomllib
+        except ImportError:
+            tomllib = None
+        if tomllib is not None:
+            parsed = tomllib.loads(text)
+            self.assertIn("tokensafe", parsed["model_providers"])
+            self.assertEqual(parsed["model_provider"], "tokensafe")
+
+    def test_an_unclosed_managed_marker_does_not_drop_the_rest_of_the_file(self):
+        with open(self.config, "w", encoding="utf-8") as f:
+            f.write(
+                'model = "gpt-5.6-luna"\n'
+                '# --- TokenSafe proxy (managed) ---\n'
+                '[model_providers.tokensafe]\n'
+                'base_url = "http://127.0.0.1:8765/v1"\n'
+                '\n'
+                '[model_providers.custom]\n'
+                'name = "custom gateway"\n'
+                '\n'
+                '[mcp_servers.context7]\n'
+                'url = "https://mcp.context7.com/mcp"\n'
+            )
+        ok, message = AgentInstaller._wire_codex_provider()
+        self.assertTrue(ok, message)
+        text = self._read()
+        self.assertIn("[model_providers.custom]", text)
+        self.assertIn("[mcp_servers.context7]", text)
+        self.assertEqual(text.count("[model_providers.tokensafe]"), 1)
+
+    def test_unwiring_removes_an_unmarked_leftover_provider_table(self):
+        with open(self.config, "w", encoding="utf-8") as f:
+            f.write(BASE_CONFIG + "\n[model_providers.tokensafe]\nwire_api = \"responses\"\n")
+        ok, message = AgentInstaller._unwire_codex_provider()
+        self.assertTrue(ok, message)
+        text = self._read()
+        self.assertNotIn("model_providers.tokensafe", text)
+        self.assertIn("[model_providers.custom]", text)
+
+    def test_doctor_fix_repairs_a_duplicate_provider_table(self):
+        from tokensafe.environment_auditor import EnvironmentAuditor
+        block = ('[model_providers.tokensafe]\nname = "TokenSafe proxy"\n'
+                 'base_url = "http://127.0.0.1:8765/v1"\nenv_key = "OPENAI_API_KEY"\n'
+                 'wire_api = "responses"\n')
+        with open(self.config, "w", encoding="utf-8") as f:
+            f.write('model = "gpt-5.6-luna"\nmodel_provider = "tokensafe"\n\n'
+                    + block + '\n'
+                    + '# --- TokenSafe proxy (managed) ---\n' + block
+                    + '# --- end TokenSafe proxy ---\n')
+        root = os.path.join(self._tmp, "ws")
+        os.makedirs(root, exist_ok=True)
+        with patch.object(EnvironmentAuditor, "get_config_paths", return_value=[self.config]), \
+             patch.object(EnvironmentAuditor, "get_plugins_dir", return_value=os.path.join(self._tmp, "no_plugins")), \
+             patch.object(EnvironmentAuditor, "get_mcp_schemas_dir", return_value=os.path.join(self._tmp, "no_schemas")), \
+             patch.object(EnvironmentAuditor, "get_skills_dirs", return_value=[]):
+            res = EnvironmentAuditor.auto_fix(workspace_root=root)
+        self.assertTrue(any("Repaired TOML" in item for item in res["fixed"]), res)
+        text = self._read()
+        self.assertEqual(text.count("[model_providers.tokensafe]"), 1)
+        self.assertIn("# --- TokenSafe proxy (managed) ---", text)
+        try:
+            import tomllib
+        except ImportError:
+            tomllib = None
+        if tomllib is not None:
+            parsed = tomllib.loads(text)
+            self.assertIn("tokensafe", parsed["model_providers"])
+
 
 if __name__ == "__main__":
     unittest.main()

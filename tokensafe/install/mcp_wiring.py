@@ -528,6 +528,16 @@ class _McpWiringMixin:
 
     _CODEX_BLOCK_END = "# --- end TokenSafe proxy ---"
 
+    # A duplicated table header makes the whole file invalid TOML, so the
+    # repair path has to recognise the two headers it may see twice.
+    _CODEX_PROVIDER_HEADER_RE = re.compile(
+        r'^\s*\[\s*model_providers\s*\.\s*(?:"tokensafe"|tokensafe)\s*\]\s*(?:#.*)?$'
+    )
+
+    _CODEX_MCP_HEADER_RE = re.compile(
+        r'^\s*\[\s*mcp_servers\s*\.\s*(?:"tokensafe"|tokensafe)\s*\]\s*(?:#.*)?$'
+    )
+
     @classmethod
     def _codex_block(cls) -> List[str]:
         return [
@@ -556,6 +566,125 @@ class _McpWiringMixin:
                 continue
             out.append(line)
         return out
+
+    @staticmethod
+    def _strip_managed_block(lines: List[str], start: str, end: str) -> List[str]:
+        """Drops a previously written block between its two marker lines.
+
+        An unclosed start marker (the user deleted the end line, or a tool
+        stripped comments) must not swallow the rest of the file: before this
+        guard a missing end marker dropped every provider and MCP server
+        that came after it. With no end marker only the managed provider
+        table that directly follows the marker is removed.
+        """
+        out: List[str] = []
+        index, total = 0, len(lines)
+        while index < total:
+            if lines[index].strip() != start:
+                out.append(lines[index])
+                index += 1
+                continue
+            stop = index + 1
+            while stop < total and lines[stop].strip() != end:
+                stop += 1
+            if stop < total:
+                index = stop + 1
+                continue
+            head = index + 1
+            while head < total and not lines[head].lstrip().startswith("["):
+                head += 1
+            if head < total and _McpWiringMixin._CODEX_PROVIDER_HEADER_RE.match(lines[head]):
+                stop = head + 1
+                while stop < total and not lines[stop].lstrip().startswith("["):
+                    stop += 1
+                index = stop
+            else:
+                index += 1
+        return out
+
+    @classmethod
+    def _strip_codex_provider_table(cls, lines: List[str], provider_id: str = "tokensafe") -> List[str]:
+        """Removes every `[model_providers.<provider_id>]` table (header + body).
+
+        A leftover unmarked copy plus the managed block makes the file invalid
+        TOML (`Cannot declare ('model_providers', 'tokensafe') twice`), which
+        is why both wiring and unwiring drop any copy before writing one.
+        """
+        quoted = f'"{provider_id}"'
+        pattern = re.compile(
+            r'^\s*\[\s*model_providers\s*\.\s*(?:' + re.escape(provider_id)
+            + '|' + re.escape(quoted) + r')\s*\]\s*(?:#.*)?$'
+        )
+        out: List[str] = []
+        skipping = False
+        for line in lines:
+            stripped = line.lstrip()
+            if line.strip() in (cls._CODEX_BLOCK_START, cls._CODEX_BLOCK_END):
+                skipping = False
+            elif stripped.startswith("[") and not stripped.startswith("[["):
+                skipping = bool(pattern.match(line))
+                if skipping:
+                    continue
+            if skipping:
+                continue
+            out.append(line)
+        return out
+
+    @classmethod
+    def _managed_block_line_mask(cls, lines: List[str]) -> List[bool]:
+        """True for each line that sits between the two managed markers."""
+        mask: List[bool] = []
+        inside = False
+        for line in lines:
+            stripped = line.strip()
+            if stripped == cls._CODEX_BLOCK_START:
+                inside = True
+                mask.append(True)
+                continue
+            if stripped == cls._CODEX_BLOCK_END:
+                inside = False
+                mask.append(True)
+                continue
+            mask.append(inside)
+        return mask
+
+    @classmethod
+    def _dedupe_codex_tables(cls, content: str) -> str:
+        """Keeps one copy of the Codex tables that must not be declared twice.
+
+        Codex rejects the whole file when `[model_providers.tokensafe]` (or the
+        MCP server table) appears twice: "Cannot declare ('model_providers',
+        'tokensafe') twice". The marker-enclosed copy is kept; an unmarked
+        duplicate is what TokenSafe left behind when the marker comments were
+        lost between runs.
+        """
+        lines = content.splitlines()
+        if not lines:
+            return content
+        managed = cls._managed_block_line_mask(lines)
+        for header_re in (cls._CODEX_PROVIDER_HEADER_RE, cls._CODEX_MCP_HEADER_RE):
+            hits = [i for i, line in enumerate(lines) if header_re.match(line)]
+            if len(hits) < 2:
+                continue
+            keep = next((i for i in hits if managed[i]), hits[0])
+            spans: List[Tuple[int, int]] = []
+            for idx in sorted(set(hits) - {keep}):
+                end = idx + 1
+                while end < len(lines):
+                    stop = lines[end].strip()
+                    nxt = lines[end].lstrip()
+                    if stop in (cls._CODEX_BLOCK_START, cls._CODEX_BLOCK_END):
+                        break
+                    if nxt.startswith("[") and not nxt.startswith("[["):
+                        break
+                    end += 1
+                spans.append((idx, end))
+            for start, end in reversed(spans):
+                del lines[start:end]
+        result = "\n".join(lines)
+        if content.endswith("\n") and not result.endswith("\n"):
+            result += "\n"
+        return result
 
     @staticmethod
     def _set_top_level_toml_key(lines: List[str], key: str, value: str) -> Tuple[List[str], Optional[str]]:
@@ -617,6 +746,7 @@ class _McpWiringMixin:
         except Exception as e:
             return (False, f"could not read {path}: {e}")
         lines = cls._strip_managed_block(text.splitlines(), cls._CODEX_BLOCK_START, cls._CODEX_BLOCK_END)
+        lines = cls._strip_codex_provider_table(lines)
         model = ""
         for line in lines:
             if line.lstrip().startswith("["):
@@ -663,9 +793,12 @@ class _McpWiringMixin:
                 text = f.read()
         except Exception as e:
             return (False, f"could not read {path}: {e}")
-        if cls._CODEX_BLOCK_START not in text and 'model_provider = "tokensafe"' not in text:
+        has_block = any(cls._CODEX_PROVIDER_HEADER_RE.match(line) for line in text.splitlines())
+        if (cls._CODEX_BLOCK_START not in text and 'model_provider = "tokensafe"' not in text
+                and not has_block):
             return (True, "Codex not wired")
         lines = cls._strip_managed_block(text.splitlines(), cls._CODEX_BLOCK_START, cls._CODEX_BLOCK_END)
+        lines = cls._strip_codex_provider_table(lines)
         previous: Optional[str] = None
         try:
             with open(cls._wiring_backup_path(), "r", encoding="utf-8") as f:
