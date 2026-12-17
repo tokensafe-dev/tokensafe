@@ -152,6 +152,15 @@ _AUTOPRUNE_INTERVAL = float(os.environ.get("TOKENSAFE_AUTOPRUNE_INTERVAL", "3600
 # first real query uses.
 
 
+def _usd_short(tokens: int) -> str:
+    """Approximate dollar value of a token count, for the footer line.
+
+    Uses the module's single baseline rate (USD_PER_TOKEN) so the footer
+    figure and est_usd_saved never disagree.
+    """
+    return f"~${max(0, int(tokens or 0)) * USD_PER_TOKEN:,.2f}"
+
+
 def _short_tokens(n: int) -> str:
     """Compact footer number: 16.35M above a million, commas below."""
     n = int(n or 0)
@@ -2383,12 +2392,14 @@ class MetricsTracker:
         if unknown_boundary:
             footer = (
                 f"⚡ **TokenSafe**: {turn_label} "
-                f"| Session unknown | Lifetime {_short_tokens(total_measured)} measured"
+                f"| Session unknown | Lifetime {_short_tokens(total_measured)} measured "
+                f"({_usd_short(total_measured)})"
             )
         else:
             footer = (
                 f"⚡ **TokenSafe**: {turn_label} "
-                f"| Session {session_saved:,} | Lifetime {_short_tokens(total_measured)} measured"
+                f"| Session {session_saved:,} | Lifetime {_short_tokens(total_measured)} measured "
+                f"({_usd_short(total_measured)})"
             )
         try:
             from tokensafe.version_checker import CURRENT_VERSION as _server_version
@@ -2462,6 +2473,8 @@ class MetricsTracker:
         token_tools = 0
         turn_events = 0
         unbound_tools = 0
+        turn_folded = 0
+        turn_expanded = 0
         session_saved = 0
         session_measured = 0
         session_estimated = 0
@@ -2553,6 +2566,8 @@ class MetricsTracker:
                         " COALESCE(SUM(CASE WHEN event_type = 'MCP_TOOL_USED' THEN 1 ELSE 0 END), 0) AS mcp_uses,"
                         " COALESCE(SUM(CASE WHEN event_type = 'TOOL_CALL' THEN 1 ELSE 0 END), 0) AS mcp_tool_calls,"
                         " COALESCE(SUM(CASE WHEN event_type IN ('COMMAND_FILTER','COMMAND_REPAIR') THEN 1 ELSE 0 END), 0) AS command_filters,"
+                        " COALESCE(SUM(CASE WHEN event_type = 'MCP_FOLD' THEN 1 ELSE 0 END), 0) AS folds,"
+                        " COALESCE(SUM(CASE WHEN event_type = 'TOOL_CALL' AND (details LIKE '%\"tool\": \"expand_ref\"%' OR details LIKE '%\"action\": \"expand\"%') THEN 1 ELSE 0 END), 0) AS expands,"
                         " COALESCE(SUM(CASE WHEN measurement = 'measured' THEN 1 ELSE 0 END), 0) AS measured_events"
                         " FROM events WHERE id > ? AND measurement <> 'invalid'"
                         " AND event_type NOT IN ('BUDGET_NUDGE','BUDGET_WARNING','FOOTER_MISSING',"
@@ -2571,6 +2586,8 @@ class MetricsTracker:
                     token_tools = max(int(row["mcp_uses"] or 0), int(row["mcp_tool_calls"] or 0))
                     host_steps = max(int(row["host_calls"] or 0), int(row["command_filters"] or 0))
                     steps = host_steps + token_tools
+                    turn_folded = int(row["folds"] or 0)
+                    turn_expanded = int(row["expands"] or 0)
                     if turn_events == 0 and token_tools == 0:
                         # A missing PreToolUse marker for an MCP tool (older
                         # hooks.json did not match mcp__tokensafe__*) leaves the
@@ -2692,6 +2709,11 @@ class MetricsTracker:
             parts = [f"+{turn_saved:,} measured"]
             if turn_saved_estimated > 0:
                 parts.append(f"+{turn_saved_estimated:,} est")
+            if turn_folded > 0:
+                # Output was shortened by fold markers the model may restore:
+                # say so, so the count is visible instead of silently lost.
+                expanded = f"{turn_expanded} expanded" if turn_expanded else "none expanded"
+                parts.append(f"{turn_folded} folded, {expanded}")
             turn_label = " ".join(parts) + f" | {steps} steps"
         if session_known:
             _total = session_measured + session_estimated
@@ -2705,7 +2727,8 @@ class MetricsTracker:
             session_label = "unknown"
         footer = (
             f"⚡ **TokenSafe**: {turn_label} "
-            f"| Session {session_label} | Lifetime {_short_tokens(total_measured)} measured"
+            f"| Session {session_label} | Lifetime {_short_tokens(total_measured)} measured "
+            f"({_usd_short(total_measured)})"
         )
         try:
             from tokensafe.version_checker import CURRENT_VERSION as _server_version
@@ -2757,6 +2780,8 @@ class MetricsTracker:
             "session_saved_tokens": session_saved,
             "session_measured_tokens": session_measured,
             "session_estimated_tokens": session_estimated,
+            "folded_blocks": turn_folded,
+            "expanded_blocks": turn_expanded,
             "turn_id": int(anchor["id"]) if anchor is not None else None,
             "since": since,
             "root": wanted_root or None,

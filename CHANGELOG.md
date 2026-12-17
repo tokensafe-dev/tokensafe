@@ -2,6 +2,73 @@
 
 ## Unreleased
 
+### Changed — the turn footer arrives with the tool result (no extra round-trip)
+
+- **`_attach_turn_footer` (`tokensafe/mcp/protocol.py`)**: the `⚡ **TokenSafe**` footer now ends the result of every TokenSafe MCP tool call bound to a host conversation, so the model quotes the footer from the last result it already has instead of spending a dedicated `session_context(action='turn')` call after its work (398 such calls in the 84-session ZCode sample). `session_context(action='turn')` still returns the same `footer` field (and the full JSON); `TOKENSAFE_FOOTER_PIGGYBACK=0` restores the old behaviour. The footer and step reminders (`tokensafe/protocol_enforcement.py`) and the installed rules (`tokensafe/agent_rules.py`, `tokensafe/adapter_core.py`, `tokensafe/install/_shared.py`) now say the footer already arrives with every result.
+
+### Fixed — a nested runner's "✗ FAIL" is not a command failure
+
+- **`_command_failed` / `_exit_code_from_output` (`hooks/post_tool_use.py`)**: the PostToolUse hook treated `FAIL:` / `FAILED (` text as a failure whenever the payload carried no `exitCode`, so a `tokensafe wrap` run that printed a nested `bun test`'s `✗ FAIL` and exited 0 was recorded as "Command failed (exit err) … code 0" (five rows in the 2026-12-16 logs). The return code is now the source of truth: the wrapper's own `Command exited with code N` line (last match) is read when the host reports none, and the text heuristic only runs when no code exists at all. `tests/test_mistakes_guard_quality.py` covers both directions.
+
+### Fixed — the local proxy starts again on Windows (cp1252)
+
+- **`run_proxy` / `main` (`tokensafe/proxy_pkg/server.py`)**: the startup banner prints `⚡` (U+26A1) before `serve_forever()`, and a cp1252 stdout (redirected pipe, which is how the installer starts the daemon) raised `UnicodeEncodeError`, so the process died and the proxy served nothing. Both entry points now call `ensure_utf8_stdio()` first (`tests/test_stdio_utf8.py` covers the case).
+
+### Fixed — `scoped_search` answers instead of timing out empty
+
+- **Transport vs. search deadline (`tokensafe/mcp/_shared.py`, `tokensafe/mcp/search_tools.py`)**: the search budget (6.5 s) equalled the transport cut (6.5 s), so the worker was still serialising its partial answer when `_execute_with_timeout` fired — the caller got "execution exceeded 6.5s timeout" with no data (14 such answers in the 2026-12-15/16 Antigravity logs). The transport now waits at least 8.0 s, the search keeps its 6.5 s internal deadline minus a 1.2 s serialisation reserve, and the result arrives marked as partial.
+
+### Fixed — `_fallback_error` names the real failure
+
+- **Timeout, unknown-tool and empty-result branches (`tokensafe/mcp/_shared.py`)**: the generic "narrow the target … fall back to standard read_file / run_command" text was printed for timeouts, `unknown tool` and empty results too, pushing the model to native tools. Each now gets the advice that actually applies — a timeout on a search says the call was cut and names `path`/`scope`/`TOKENSAFE_MCP_TIMEOUT`; a timeout on an edit warns the edits may already be on disk; `unknown tool` points at `tools/list` instead of a fallback.
+
+### Fixed — `batch_search` accepts bare string queries and `glob=`
+
+- **Query normalisation (`tokensafe/batch_search.py`)**: `queries: ["foo", "bar"]` crashed every query with `'str' object has no attribute 'get'`; strings are now normalised to `{"query": q}`, `glob` is accepted as the pattern for glob queries, and a query that crashed reports what was asked instead of an empty `[search]` header.
+
+### Fixed — `tokensafe tests` finds the user's suite
+
+- **Parallel-runner gate (`tokensafe/commands/wrap.py`)**: `tokensafe tests` ran the engine's own `scripts/test_parallel.py` from the install directory, so an installed build died on `No module named 'tests._isolation'` and the user's repo was never touched. The gate now requires `tests/_isolation.py` to exist before delegating.
+
+### Fixed — MCP stderr goes to a log instead of vanishing
+
+- **`_log_stderr` (`tokensafe/mcp/protocol.py`)**: MCP server stderr (startup tracebacks, `server name tokensafe failed to load: exit status 1`) was discarded, so crashes in the host logs were unreproducible. Tool and server failures are now written to `~/.tokensafe/logs/mcp.log`, which `tokensafe diagnostics` exports. Test: `tests/test_mcp_stderr_log.py`.
+
+### Fixed — error hints no longer promise a fake path
+
+- **`apply_edits` (`tokensafe/mcp/edit_tools.py`)**: the "Retry with:" example always showed `"path": "src/app.py"`, which models copied verbatim (23 `edits[0].path is required` failures). The example now uses the caller's own path when one was passed, and the placeholder otherwise.
+- **`delete_range` on MEMORY.md (`tokensafe/mcp/edit_tools.py`)**: the "read the range first" hint names the exact `smart_read_file(path=…, start_line=…, end_line=…)` call instead of leaving the range implicit.
+
+### Fixed — ZCode usage accounting and the three context layers
+
+- **`usage_ledger._parse_zcode_session_record` (`tokensafe/usage_ledger.py`)**: ZCode transcripts were read only in their `model-io-*.jsonl` shape, so every ZCode session ended with `offset > 0` and `llm_turns = 0 / input_tokens = 0`. Assistant `message` records with `step-finish` parts are now parsed (tokens, cache read/write, tool calls, reasoning/visible chars, epoch-ms timestamps), `prompt_tokens` uses the billed `context` where the parser knows it, and Antigravity records finally carry `created_at`, `thinking` and `tool_calls` — so `turn_inputs.jsonl` stops being all-zero estimates. Test: `tests/test_usage_ledger.py`.
+
+### Changed — the turn footer shows money and folds
+
+- **Footer (`tokensafe/metrics.py`)**: the `⚡ **TokenSafe**` line now carries the lifetime dollar figure next to the measured tokens (`Lifetime 1.2M measured (~$3.60)`) and, when a turn folded output, `N folded, M expanded` — in the sample the model called `expand` 13 times against 330 folds, and the footer stayed silent about it. `get_turn_summary` also returns `folded_blocks` / `expanded_blocks`. Test: `tests/test_turn_footer_scope.py`.
+
+### Fixed — dashboard savings tables drop zero-value rows
+
+- **`saving_breakdown` (`tokensafe/dashboard.py`)**: events that saved nothing (`RAW_SLICE` misses, hint-mode `PROMPT` records, bookkeeping markers) kept appearing in the terminal, markdown and HTML breakdowns as "+0 tokens saved". The three render paths now share one filter that keeps only rows with `saved > 0`; `summary["breakdown"]` still carries the raw counts.
+
+### Fixed — shell guard covers Windows delete verbs and download-and-execute
+
+- **`Guard.check` (`tokensafe/guard.py`)**: `Remove-Item -Recurse -Force C:\`, `del /s /q %USERPROFILE%\*`, `rd /s /q D:\` passed because only POSIX `rm` was recognised, and backslash paths were mangled by a POSIX `shlex.split`. Non-POSIX stages are now split non-POSIX, PowerShell/cmd delete verbs are checked case-insensitively against drive roots/profiles/wildcards, and `curl|sh`, `iwr|iex`, `iex(irm …)` and `powershell -enc` payloads are blocked as `REMOTE_CODE_EXEC`.
+
+### Fixed — `run_helper(compute)` cleans up on Windows
+
+- **Sandbox temp dir (`tokensafe/repo_compute.py`)**: `os.killpg` does not exist on Windows and `TemporaryDirectory.__exit__` raised `PermissionError: [WinError 32]` while a killed child still held its cwd, turning a finished result into a tool crash. The kill is POSIX-only, and the directory is removed with retries.
+
+### Fixed — unit-test fixtures stay out of the user's mistakes ledger
+
+- **`MistakesLedger` (`tokensafe/mistakes.py`)**: a test bench now uses a temp data directory, so fixture failures (`/same.py`, `/app/wallet.ts`) no longer land in `~/.tokensafe/data/mistakes.jsonl` and get injected into the next real session.
+
+### Fixed — release preflight checks that every module ships
+
+- **`verify_package_completeness` (`scripts/release.py`)**: `packages.find include = ["tokensafe*"]` silently drops any subpackage directory without `__init__.py` — which is how 5.16.x shipped without `tokensafe.format_parsers.compiler_errors` and every installed user hit `No module named …compiler_errors`. Phase 0 now fails the release on such a directory (`tests/test_release_guards.py`).
+
+ Unreleased
+
 ### Fixed — generated bytecode caches never block a release
 
 - **`_is_bytecode_cache` (`scripts/release.py`)**: Phase 0 preflight (engine tree and the `tokensafe-api` sibling) and `_unexpected_dirty` ignore `__pycache__/` and `*.pyc`/`*.pyo` lines — Python regenerates them on every import/test run, so a stray cache no longer aborts a release.

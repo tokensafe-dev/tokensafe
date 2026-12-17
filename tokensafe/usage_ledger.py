@@ -85,11 +85,31 @@ def _request_composition(request: Any) -> Optional[Dict[str, int]]:
     }
 
 
+def _ms_epoch_to_iso(value: Any) -> str:
+    """ZCode session records timestamp in epoch milliseconds."""
+    try:
+        ms = int(value)
+        if ms > 10**11:
+            from datetime import datetime, timezone
+            return datetime.fromtimestamp(ms / 1000.0, tz=timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+    except (TypeError, ValueError):
+        pass
+    return str(value or "")
+
+
 def _parse_zcode(line: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    """ZCode `model-io-*.jsonl`: usage sits on the response object."""
+    """ZCode usage from either of its two JSONL shapes.
+
+    1. `~/.zcode/cli/rollout/model-io-*.jsonl`: usage sits on the response object.
+    2. The session transcript ZCode hands the Stop hook (also what
+       `~/.zcode/cli/db/db.sqlite` exports): assistant `message` records whose
+       `step-finish` parts carry `tokens {input, output, cache{read, write}}`.
+       The ledger only knew shape 1, so every ZCode session it read ended with
+       offset > 0 and llm_turns = 0 / input_tokens = 0.
+    """
     resp = line.get("response")
     if not isinstance(resp, dict):
-        return None
+        return _parse_zcode_session_record(line)
     usage = resp.get("usage")
     if not isinstance(usage, dict):
         return None
@@ -115,6 +135,66 @@ def _parse_zcode(line: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         "tool_calls": len(resp.get("toolCalls") or []),
         "model": _model_name(line.get("model") or resp.get("model") or req.get("model")),
         "ts": str(line.get("timestamp") or line.get("ts") or ""),
+    }
+
+
+def _parse_zcode_session_record(line: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """ZCode session transcript: one assistant `message` record = one model call."""
+    if str(line.get("record_type") or "") != "message":
+        # `turn_usage` rows repeat the same tokens as the step-finish parts at
+        # turn granularity — reading them too would double-count every call.
+        return None
+    data = line.get("data") if isinstance(line.get("data"), dict) else {}
+    if str(data.get("role") or "") != "assistant":
+        return None
+    steps: List[Dict[str, Any]] = []
+    tool_calls = 0
+    reasoning_chars = 0
+    visible_chars = 0
+    for part in line.get("parts") if isinstance(line.get("parts"), list) else []:
+        pd = part.get("data") if isinstance(part, dict) else None
+        if not isinstance(pd, dict):
+            continue
+        kind = pd.get("type")
+        if kind == "step-finish":
+            steps.append(pd)
+        elif kind == "tool":
+            tool_calls += 1
+        elif kind == "reasoning":
+            reasoning_chars += len(str(pd.get("text") or ""))
+        elif kind == "text":
+            visible_chars += len(str(pd.get("text") or ""))
+    inp = out = cache_read = cache_write = 0
+    for step in steps:
+        toks = step.get("tokens") if isinstance(step.get("tokens"), dict) else {}
+        cache = toks.get("cache") if isinstance(toks.get("cache"), dict) else {}
+        inp += _int(toks.get("input"))
+        out += _int(toks.get("output"))
+        cache_read += _int(cache.get("read"))
+        cache_write += _int(cache.get("write"))
+    if not (inp or out or cache_read):
+        toks = data.get("tokens") if isinstance(data.get("tokens"), dict) else {}
+        cache = toks.get("cache") if isinstance(toks.get("cache"), dict) else {}
+        inp = _int(toks.get("input"))
+        out += _int(toks.get("output"))
+        cache_read = _int(cache.get("read"))
+        cache_write = _int(cache.get("write"))
+        if not (inp or out or cache_read):
+            return None
+    time_block = data.get("time") if isinstance(data.get("time"), dict) else {}
+    return {
+        "input": inp,
+        "cache_read": cache_read,
+        "cache_write": cache_write,
+        "context": inp,
+        "miss": max(0, inp - cache_read - cache_write),
+        "output": out,
+        "composition": None,
+        "reasoning_chars": reasoning_chars,
+        "visible_chars": visible_chars,
+        "tool_calls": tool_calls,
+        "model": _model_name(data.get("modelId") or data.get("model") or line.get("model")),
+        "ts": _ms_epoch_to_iso(data.get("time", {}).get("completed") if isinstance(data.get("time"), dict) else line.get("time_created")),
     }
 
 
@@ -214,11 +294,13 @@ def _parse_antigravity(line: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         "context": inp + cache + write,
         "miss": inp,
         "output": out,
-        "reasoning_chars": 0,
+        "reasoning_chars": len(str(line.get("thinking") or "")),
         "visible_chars": 0,
-        "tool_calls": 0,
+        "tool_calls": len(line.get("tool_calls") or []) if isinstance(line.get("tool_calls"), list) else 0,
         "model": str(line.get("model") or ""),
-        "ts": str(line.get("timestamp") or ""),
+        # Antigravity timestamps each record `created_at`; `timestamp` is absent,
+        # which left every turn_inputs / usage_turns row with ts = "".
+        "ts": str(line.get("created_at") or line.get("timestamp") or ""),
     }
 
 
@@ -332,7 +414,10 @@ def update_from_transcript(
         # messages and tools; `estimated` keeps only the provider's prompt size,
         # and the parts are 0 = unknown rather than 0 = absent.
         composition = parsed.get("composition")
-        prompt_tokens = _int(parsed.get("input"))
+        # The billed prompt is `context` where the parser knows it: the Claude-like
+        # `input` is the uncached part (context = input + cache read + write),
+        # Antigravity likewise, while ZCode's input already is the whole prompt.
+        prompt_tokens = _int(parsed.get("context")) or _int(parsed.get("input"))
         if composition or prompt_tokens:
             composition = composition or {}
             input_rows.append({

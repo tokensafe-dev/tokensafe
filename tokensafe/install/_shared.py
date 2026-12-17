@@ -103,7 +103,7 @@ POINTER_RULE = (
     "`tokensafe:session_context(action='budget'|'compact'|'prune'|'mistakes'|'remember'|'recall'|'recall_transcript')` for context, memory & anti-stuck hygiene, and "
     "`tokensafe:run_helper(action='sanitize'|'guard'|'diff'|'deps'|'web'|'expand'|'image'|'compress'|'dict'|'bundle-probe'|'compute'|'review')` "
     "(string catalogs: `dict lint --locale <l>`, then `dict apply`, never read whole catalogs); "
-    "never hardcode secret fallbacks; on tool-using turns append the `⚡ **TokenSafe**` footer from `session_context(action='turn')`; print `MCP not attached` only when the tool is absent from your tool list.\n"
+    "never hardcode secret fallbacks; on tool-using turns append the `⚡ **TokenSafe**` footer that ends the last TokenSafe tool result (or the same `footer` from `session_context(action='turn')`); print `MCP not attached` only when the tool is absent from your tool list.\n"
 )
 
 

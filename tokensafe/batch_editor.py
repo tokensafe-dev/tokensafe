@@ -1859,7 +1859,8 @@ def _execute_batch_edits_impl(
                         "error": (
                             f"Hunk #{hunk_idx+1} replaces lines {s_val}-{e_val}, but only "
                             f"{covered_lines} of {requested} were delivered this session. "
-                            "Read the range first (smart_read_file) or pass "
+                            f"Read the range first: smart_read_file(path='{rel_path}', "
+                            f"start_line={s_val}, end_line={e_val}) — or pass "
                             "allow_unread_range=true (top level of the call or on this hunk)."
                         ),
                     })

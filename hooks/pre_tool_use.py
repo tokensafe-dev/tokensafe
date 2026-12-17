@@ -368,6 +368,12 @@ def _handle(payload: dict) -> dict:
     # 3. Output Guard (shared guard_write, v5.8.0 policy): meter a wholesale
     #    overwrite and let it through; deny/ask only under TOKENSAFE_OUTPUT_GUARD=enforce.
     if canon_tool == "write":
+        from tokensafe.protocol_enforcement import native_write_verdict
+        enforcement = native_write_verdict(tool_name, args, workspace=hook_cwd,
+                                           session_id=conversation_id)
+        if enforcement["decision"] == "deny":
+            _trigger_bg_sync()
+            return {"decision": "deny", "reason": enforcement["reason"]}
         raw_path = str(args.get("Path") or args.get("path") or args.get("file_path") or "")
         path = _resolve_hook_path(raw_path, hook_cwd)
         content = args.get("Content") or args.get("content") or ""
@@ -390,6 +396,21 @@ def _handle(payload: dict) -> dict:
         if enforcement["decision"] == "deny":
             _trigger_bg_sync()
             return {"decision": "deny", "reason": enforcement["reason"]}
+        # Advise mode: the advisory was dropped here, so a native read_file of a
+        # large code file never learned about smart_read_file (7 995 read_file
+        # calls vs 577 smart_read_file across 144 Antigravity sessions). It is
+        # attached below whenever the read passes through unsliced.
+        read_advisory = str(enforcement.get("advisory") or "")
+
+        def _read_done():
+            # Every exit of the read branch (sliced, skeleton, dedupe, pass-through)
+            # carries the advise-mode redirect to smart_read_file exactly once.
+            if read_advisory:
+                prev = str(response.get("reason") or "")
+                if read_advisory not in prev:
+                    response["reason"] = f"{prev}\n{read_advisory}" if prev else read_advisory
+            return response
+
         raw_path = str(args.get("Path") or args.get("path") or args.get("FilePath") or args.get("file_path") or "")
         path = _resolve_hook_path(raw_path, hook_cwd)
         start_line = args.get("StartLine")
@@ -474,7 +495,7 @@ def _handle(payload: dict) -> dict:
             # Free tier quota reached: pass through raw read_file without AST skeletonization
             if LicenseManager.should_emit_quota_banner(tracker, conversation_id, every_n_turns=5) and quota.get("warning"):
                 response["reason"] = quota["warning"]
-            return response
+            return _read_done()
 
         # Step 3-Image/Binary: never text-slice an image or a binary asset.
         # The image branch used to fall through when no downscale was needed
@@ -506,11 +527,11 @@ def _handle(payload: dict) -> dict:
                     response["reason"] = "Token Optimizer: image read passed through (text slicing skipped)"
             except Exception:
                 pass
-            return response
+            return _read_done()
 
         if path and os.path.exists(path) and is_binary_file(path):
             response["reason"] = "Token Optimizer: binary read passed through (text slicing skipped)"
-            return response
+            return _read_done()
 
         # Step 3-Lockfile: Intercept raw lockfile reads and redirect to generated summary
         if path and os.path.exists(path):
@@ -537,7 +558,7 @@ def _handle(payload: dict) -> dict:
                                 optimized_tokens=sum_t,
                                 details={"target_file": os.path.basename(path), "saved_tokens": saved}
                             )
-                            return response
+                            return _read_done()
             except Exception:
                 pass
 
@@ -569,7 +590,7 @@ def _handle(payload: dict) -> dict:
                     skel_path, orig_t, skel_t = Skeletonizer.get_skeleton_file(path)
                     if skel_path and orig_t > skel_t:
                         if _maybe_dedupe_read("SKEL:all", skel_t):
-                            return response
+                            return _read_done()
                         try:
                             with open(skel_path, "r", encoding="utf-8", errors="ignore") as _sf:
                                 skel_lines = max(1, sum(1 for _ in _sf))
@@ -588,12 +609,12 @@ def _handle(payload: dict) -> dict:
                             optimized_tokens=skel_t,
                             details={"target_file": os.path.basename(path), "saved_tokens": saved, "wide_range": True},
                         )
-                        return response
+                        return _read_done()
                 clamped_end = start_line + max_bounded - 1
                 est_orig = max(1, span * 8)
                 est_new = max(1, max_bounded * 8)
                 if _maybe_dedupe_read(f"L:{start_line}:{clamped_end}", est_new):
-                    return response
+                    return _read_done()
                 response["overwrite"] = {start_key: start_line, end_key: clamped_end}
                 saved = max(1, est_orig - est_new)
                 response["reason"] = (
@@ -607,21 +628,21 @@ def _handle(payload: dict) -> dict:
                     optimized_tokens=est_new,
                     details={"target_file": os.path.basename(path), "lines_total": total_lines, "lines_sliced": max_bounded},
                 )
-                return response
+                return _read_done()
 
             if open_bound_synthesized:
                 est_slice = max(1, span * 8)
                 if _maybe_dedupe_read(f"L:{start_line}:{end_line}", est_slice):
-                    return response
+                    return _read_done()
                 response["overwrite"] = {start_key: start_line, end_key: end_line}
                 response["reason"] = (
                     f"Token Optimizer: Bounded open-ended StartLine={start_line} to {start_line}-{end_line}."
                 )
-                return response
+                return _read_done()
 
             est_slice = max(1, span * 8)
             if _maybe_dedupe_read(f"L:{start_line}:{end_line}", est_slice):
-                return response
+                return _read_done()
             if not response.get("reason"):
                 try:
                     from tokensafe.adapter_core import get_oumv_read_edit_advisory
@@ -630,7 +651,7 @@ def _handle(payload: dict) -> dict:
                         response["reason"] = oumv_note
                 except Exception:
                     pass
-            return response
+            return _read_done()
 
         # Step 3B: If a specific symbol/function is targeted in user prompt, check graph-guided skeleton first
         slicer_args = dict(args)
@@ -644,7 +665,7 @@ def _handle(payload: dict) -> dict:
             )
             if skel_path and orig_t > skel_t:
                 if _maybe_dedupe_read(f"SKEL:{target_sym}", skel_t):
-                    return response
+                    return _read_done()
                 saved = orig_t - skel_t
                 response["overwrite"] = {path_key: skel_path}
                 response["reason"] = f"Token Optimizer: Graph-guided AST view for '{target_sym}' (Saved ~{saved} tokens)"
@@ -659,12 +680,12 @@ def _handle(payload: dict) -> dict:
                         "saved_tokens": saved
                     }
                 )
-                return response
+                return _read_done()
 
         if overwrite_args and metrics.get("saved_tokens", 0) > 0:
             s_ov, e_ov = overwrite_args["StartLine"], overwrite_args["EndLine"]
             if _maybe_dedupe_read(f"L:{s_ov}:{e_ov}", metrics["optimized_tokens"]):
-                return response
+                return _read_done()
             response["overwrite"] = {
                 start_key: s_ov,
                 end_key: e_ov,
@@ -685,14 +706,14 @@ def _handle(payload: dict) -> dict:
                     "lines_sliced": metrics.get("lines_sliced", 0)
                 }
             )
-            return response
+            return _read_done()
 
         # Step 3C: If entire file requested with no symbol target, provide AST Skeleton (mtime-cached)
         if path and os.path.exists(path):
             skeleton_path, orig_t, skel_t = Skeletonizer.get_skeleton_file(path)
             if skeleton_path and orig_t > skel_t:
                 if _maybe_dedupe_read("SKEL:all", skel_t):
-                    return response
+                    return _read_done()
                 saved = orig_t - skel_t
                 response["overwrite"] = {path_key: skeleton_path}
                 response["reason"] = (
@@ -710,9 +731,9 @@ def _handle(payload: dict) -> dict:
                         "saved_tokens": saved
                     }
                 )
-                return response
+                return _read_done()
             if _maybe_dedupe_read("full", max(1, os.path.getsize(path) // 4)):
-                return response
+                return _read_done()
 
         if not response.get("reason"):
             try:

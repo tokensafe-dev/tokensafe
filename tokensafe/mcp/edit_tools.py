@@ -342,6 +342,23 @@ def _structural_edit_target(tool_name: str, args: dict):
     return cwd, rel_path, abs_path, None
 
 
+def _example_path_from(args: Any) -> str:
+    """The caller's own path for an error example, else the placeholder."""
+    if isinstance(args, dict):
+        for key in ("path", "file_path", "file", "filename", "target_file"):
+            val = args.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+        edits = args.get("edits")
+        if isinstance(edits, list):
+            for edit in edits:
+                if isinstance(edit, dict):
+                    val = edit.get("path")
+                    if isinstance(val, str) and val.strip():
+                        return val.strip()
+    return "src/app.py"
+
+
 def handle_apply_edits(name: str, args: dict, tracker: Any, quota: dict, is_quota_exceeded: bool) -> dict:
     try:
         from tokensafe.batch_editor import execute_batch_edits
@@ -366,7 +383,7 @@ def handle_apply_edits(name: str, args: dict, tracker: Any, quota: dict, is_quot
                     "arguments arrived empty: the host could not parse the payload, so no file was touched",
                     fix=("retry small: start_line/end_line + replacement as an ARRAY OF LINES, "
                          "one hunk per call, and split anything over ~25 lines"),
-                    example={"edits": [{"path": "src/app.py",
+                    example={"edits": [{"path": _example_path_from(args),
                                          "hunks": [{"start_line": 10, "end_line": 12,
                                                     "replacement": ["new line 1", "new line 2"]}]}]},
                 )
@@ -374,7 +391,7 @@ def handle_apply_edits(name: str, args: dict, tracker: Any, quota: dict, is_quot
                 "apply_edits",
                 "missing required 'edits' list",
                 fix="pass a non-empty `edits` array of {path, hunks:[{target, replacement}]} objects",
-                example={"edits": [{"path": "src/app.py", "hunks": [{"target": "old", "replacement": ["new"]}]}]},
+                example={"edits": [{"path": _example_path_from(args), "hunks": [{"target": "old", "replacement": ["new"]}]}]},
             )
         # Single-file shorthand: a top-level `path` fills every edit that omits one.
         # ZCode validates tool input against this schema before dispatch, so rejecting
@@ -410,8 +427,8 @@ def handle_apply_edits(name: str, args: dict, tracker: Any, quota: dict, is_quot
                         fix=f"either set `edits[{index}].path` or pass a top-level `path` shorthand (alongside `cwd`/`root`)",
                         example={
                             "root": suggested_root,
-                            "path": "src/app.py",
-                            "edits": [{"path": "src/app.py", "hunks": [{"target": "old", "replacement": ["new"]}]}],
+                            "path": _example_path_from(args),
+                            "edits": [{"path": _example_path_from(args), "hunks": [{"target": "old", "replacement": ["new"]}]}],
                         },
                     )
         # Per-edit `verify` (and other top-level params) used to be ignored: the
@@ -442,7 +459,7 @@ def handle_apply_edits(name: str, args: dict, tracker: Any, quota: dict, is_quot
                 fix="move verify/strict_verify/best_effort/dry_run/cwd/root/verify_timeout_sec to the top level next to `edits`",
                 example={"root": args.get("root") or args.get("cwd") or fget("_workspace_root", _workspace_root)() or "/abs/repo",
                          "verify": "off",
-                         "edits": [{"path": "src/app.py", "hunks": [{"target": "old", "replacement": ["new"]}]}]},
+                         "edits": [{"path": _example_path_from(args), "hunks": [{"target": "old", "replacement": ["new"]}]}]},
             )
         if per_edit_verify and args.get("verify") in (None, ""):
             distinct = []
@@ -508,7 +525,7 @@ def handle_apply_edits(name: str, args: dict, tracker: Any, quota: dict, is_quot
                 "apply_edits",
                 abs_err,
                 fix="pass `root`/`cwd` pointing to one repository root with repo-relative paths inside it",
-                example={"root": active_ws or "/abs/repo", "edits": [{"path": "src/app.py", "hunks": [{"target": "old", "replacement": ["new"]}]}]},
+                example={"root": active_ws or "/abs/repo", "edits": [{"path": _example_path_from(args), "hunks": [{"target": "old", "replacement": ["new"]}]}]},
             )
         if abs_base:
             cwd = abs_base

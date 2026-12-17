@@ -284,10 +284,17 @@ class TokenSafeGuard:
 
     @classmethod
     def _tokenize_stage(cls, stage: str) -> List[str]:
+        # Windows-shaped stages (`Remove-Item -Recurse -Force C:\Users\x`) must be split
+        # non-POSIX: POSIX shlex treats `\` as an escape and turns the path into
+        # `C:Usersx`, which hid every Windows target from the dangerous-delete check.
+        posix = os.name != "nt" and "\\" not in stage
         try:
-            return shlex.split(stage, posix=(os.name != "nt"))
+            tokens = shlex.split(stage, posix=posix)
         except ValueError:
-            return stage.split()
+            tokens = stage.split()
+        if not posix:
+            tokens = [t[1:-1] if len(t) >= 2 and t[0] == t[-1] and t[0] in ("'", '"') else t for t in tokens]
+        return tokens
 
     @classmethod
     def _stage_cmd_tokens(cls, stage: str) -> Tuple[str, List[str]]:
@@ -446,26 +453,50 @@ class TokenSafeGuard:
                 ),
             )
 
-        # 1. Destructive Unbounded File Deletion (rm -rf /, rm -rf ~, rm -rf *, etc.)
-        _DANGEROUS_RM_TARGETS = {"", "/", "~", "~/", "~/*", "$HOME", "${HOME}", "..", ".", "./", "*", "/*", "./*"}
+        # 1. Destructive Unbounded File Deletion
+        #    POSIX: rm -rf /, rm -rf ~, rm -rf *
+        #    Windows shells (Antigravity run_command is PowerShell/cmd on Windows):
+        #    Remove-Item -Recurse -Force C:\, del /f /s /q %USERPROFILE%\*, rd /s /q D:\
+        #    These used to sail through: only `rm` was recognized.
+        _DANGEROUS_RM_TARGETS = {"", "/", "~", "~/", "~/*", "$HOME", "${HOME}", "..", ".", "./", "*", "/*", "./*", "\\", "\\*"}
+        _WIN_DELETE_CMDS = {"remove-item", "ri", "del", "erase", "rd", "rmdir"}
+        # Windows drive roots, %USERPROFILE%, a whole user profile dir, or a wildcard of them.
+        _WIN_DANGEROUS_TARGET_RE = re.compile(
+            r"(?:[a-z]:(?:[\\/](?:\.?\*)?)?"
+            r"|[a-z]:[\\/]users[\\/][^\\/]+[\\/]?(?:\.?\*)?"
+            r"|\$env:(?:systemdrive|userprofile|homedrive|homepath)[\\/]?(?:\.?\*)?"
+            r"|%(?:systemdrive|userprofile)%[\\/]?(?:\.?\*)?"
+            r"|(?:\\\\|\\|~/)(?:\.?\*)?)",
+            re.IGNORECASE,
+        )
         for stage in stages:
             cmd_tok, cmd_args = cls._stage_cmd_tokens(stage)
-            if cmd_tok != "rm":
+            tok_l = cmd_tok.lower()
+            is_win_delete = tok_l in _WIN_DELETE_CMDS
+            if tok_l != "rm" and not is_win_delete:
                 continue
             has_rf = False
             no_preserve_root = False
             targets: List[str] = []
             past_ddash = False
             for a in cmd_args:
+                al = a.lower()
                 if a == "--" and not past_ddash:
                     past_ddash = True
                     continue
                 if not past_ddash and a.startswith("-"):
-                    if a == "--no-preserve-root":
+                    if al == "--no-preserve-root":
                         no_preserve_root = True
-                    elif a in ("--recursive", "--force"):
+                    elif al in ("--recursive", "--force"):
                         has_rf = True
-                    elif not a.startswith("--") and ("r" in a or "f" in a or "R" in a):
+                    elif is_win_delete:
+                        # PowerShell parameters are case-insensitive (-Recurse, -Force, -Recurse:$true).
+                        if al.split(":", 1)[0] in ("-recurse", "-r", "-rf", "-fr", "-force"):
+                            has_rf = True
+                    elif not al.startswith("--") and ("r" in al or "f" in al):
+                        has_rf = True
+                elif is_win_delete and al in ("/s", "/q", "/f"):
+                    if al == "/s":
                         has_rf = True
                 else:
                     targets.append(a)
@@ -487,16 +518,36 @@ class TokenSafeGuard:
                     home_or_root = re.fullmatch(
                         r"(?:/|~|\$HOME|\$\{HOME\}|\.{1,2})(?:/(?:\.?\*)?)?|/?\*|\.?\*", tgt
                     )
-                    if tgt in _DANGEROUS_RM_TARGETS or home_or_root or norm_tgt in ("/", "~", "$HOME", "${HOME}", ".", "..", "*"):
+                    win_or_root = bool(_WIN_DANGEROUS_TARGET_RE.fullmatch(tgt))
+                    if tgt in _DANGEROUS_RM_TARGETS or home_or_root or win_or_root or norm_tgt in ("/", "~", "$HOME", "${HOME}", ".", "..", "*"):
                         return GuardResult(
                             blocked=True,
                             check_name="DESTRUCTIVE_RM",
                             reason=(
                                 f"Destructive unbounded file deletion blocked: '{cmd}'. "
-                                f"Running 'rm -rf' on root, home, parent directories, or wildcards poses catastrophic data loss risk."
+                                f"Running a recursive/forced delete on root, home, drive roots, parent directories, or wildcards poses catastrophic data loss risk."
                             )
                         )
 
+        # 1a. Download-and-execute (curl|sh on POSIX, iwr|iex / iex(irm ...) on PowerShell)
+        # and PowerShell encoded-command payloads — the shell-level equivalent of running an unknown binary.
+        _REMOTE_EXEC_RE = (
+            re.compile(r"\b(?:curl|wget)\b[^|;\n]*\|\s*(?:sudo\s+)?(?:env\s+)?(?:ba|z|da|k)?sh\b", re.IGNORECASE),
+            re.compile(r"\b(?:iwr|irm|invoke-webrequest|invoke-restmethod)\b[^|;\n]*\|\s*(?:iex|invoke-expression)\b", re.IGNORECASE),
+            re.compile(r"\b(?:iex|invoke-expression)\b[^\n]*(?:\birm\b|\biwr\b|invoke-webrequest|invoke-restmethod|downloadstring|webclient)", re.IGNORECASE),
+            re.compile(r"(?:\b(?:iex|invoke-expression)\b|[\"']\s*\))\s*[\(\s]?\s*(?:\biwr\b|\birm\b|invoke-webrequest|invoke-restmethod|new-object\s+(?:system\.)?net\.webclient)", re.IGNORECASE),
+            re.compile(r"\bpowershell(?:\.exe)?\b[^\n]*(?:\s-e(?:c|nc|ncod(?:edcommand)?)?\s+|-encodedcommand\s+)[A-Za-z0-9+/=]{16,}", re.IGNORECASE),
+        )
+        for p in _REMOTE_EXEC_RE:
+            if p.search(cmd):
+                return GuardResult(
+                    blocked=True,
+                    check_name="REMOTE_CODE_EXEC",
+                    reason=(
+                        f"Download-and-execute command blocked: '{cmd[:160]}'. "
+                        f"Piping a remote script straight into a shell runs unreviewed code; download it to a file and inspect it first."
+                    )
+                )
         # 1b. In-Place Stream Editing & Blind Line Mutation Prevention (sed -i, perl -i, awk -i inplace)
         _NUMERIC_RANGE_RE = re.compile(r"""['"]?\s*\d+\s*(?:,\s*\d+)?\s*[ds]\b""")
         for stage in stages:

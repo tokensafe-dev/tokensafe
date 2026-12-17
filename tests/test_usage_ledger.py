@@ -243,5 +243,103 @@ class TestUsageLedger(unittest.TestCase):
         self.assertEqual(summary["reasoning_share_pct"], 0.0)
 
 
+
+def _zcode_session_line(steps=1, input_tokens=38_144, output=269, cache_read=2_000,
+                        tools=2, model="deepseek-flash", created_ms=1797445349923):
+    parts = [{"data": {"type": "step-start"}}]
+    parts += [{"data": {"type": "tool"}} for _ in range(tools)]
+    parts += [{"data": {"type": "reasoning", "text": "why" * 10}}]
+    parts += [
+        {"data": {"type": "step-finish", "reason": "tool-calls", "cost": 0,
+                  "tokens": {"total": input_tokens + output, "input": input_tokens,
+                             "output": output, "reasoning": 0,
+                             "cache": {"read": cache_read, "write": 0}}}}
+        for _ in range(steps)
+    ]
+    return json.dumps({
+        "record_type": "message",
+        "id": "msg_1",
+        "sequence": 1,
+        "time_created": created_ms,
+        "session_id": "sess_1",
+        "data": {"role": "assistant", "modelId": model, "model": model,
+                 "time": {"created": created_ms, "completed": created_ms}},
+        "parts": parts,
+    })
+
+
+class ZCodeSessionTranscriptTest(unittest.TestCase):
+    """The Stop hook transcript is the db-backed session record, not model-io."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.path = os.path.join(self.tmp, "sess_1.jsonl")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _append(self, *lines):
+        with open(self.path, "a", encoding="utf-8") as f:
+            for line in lines:
+                f.write(line + "\n")
+
+    def test_step_finish_parts_fill_the_ledger(self):
+        self._append(_zcode_session_line(), _zcode_session_line(tools=1))
+        row = update_from_transcript(self.path, "zcode", "zcode-sess-1")
+        self.assertEqual(row["llm_turns"], 2)
+        self.assertEqual(row["input_tokens"], 2 * 38_144)
+        self.assertEqual(row["output_tokens"], 2 * 269)
+        self.assertEqual(row["cache_read_tokens"], 2 * 2_000)
+        self.assertEqual(row["tool_calls"], 3)
+        self.assertEqual(row["model"], "deepseek-flash")
+        self.assertGreater(row["offset"], 0)
+
+    def test_turn_usage_rows_are_not_double_counted(self):
+        turn_usage = json.dumps({"record_type": "turn_usage", "input_tokens": 38_144,
+                                 "output_tokens": 269, "cache_read_input_tokens": 2_000,
+                                 "session_id": "sess_1"})
+        self._append(_zcode_session_line(), turn_usage)
+        row = update_from_transcript(self.path, "zcode", "zcode-sess-2")
+        self.assertEqual(row["llm_turns"], 1)
+        self.assertEqual(row["input_tokens"], 38_144)
+
+    def test_turn_inputs_carry_ts_and_the_full_prompt(self):
+        self._append(_zcode_session_line())
+        update_from_transcript(self.path, "zcode", "zcode-sess-3")
+        first = MetricsTracker().get_last_turn_inputs("zcode-sess-3")
+        self.assertTrue(first, "turn_inputs row must be written")
+        self.assertTrue(first["ts"], "ts must come from the record timestamp")
+        self.assertEqual(first["total_tokens"], 38_144)
+
+
+class AntigravityTurnUsageTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.path = os.path.join(self.tmp, "t.jsonl")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_created_at_tool_calls_and_thinking_are_read(self):
+        line = json.dumps({
+            "step_index": 4, "source": "MODEL", "type": "PLANNER_RESPONSE",
+            "status": "DONE", "created_at": "2026-12-16T21:30:16Z",
+            "model": "gemini-4-neon-high", "input_tokens": 19_108,
+            "cache_read_tokens": 100_000, "output_tokens": 899,
+            "thinking": "x" * 50,
+            "tool_calls": [{"name": "run_command"}, {"name": "read_file"}],
+        })
+        with open(self.path, "w", encoding="utf-8") as f:
+            f.write(line + "\n")
+        row = update_from_transcript(self.path, "antigravity", "agy-1")
+        self.assertEqual(row["tool_calls"], 2)
+        self.assertEqual(row["reasoning_chars"], 50)
+        turns = MetricsTracker().get_usage_turns("agy-1")
+        self.assertEqual(turns[0]["ts"], "2026-12-16T21:30:16Z")
+        last = MetricsTracker().get_last_turn_inputs("agy-1")
+        # Prompt = uncached input + cache read, not the uncached part alone.
+        self.assertEqual(last["total_tokens"], 119_108)
+
+
 if __name__ == "__main__":
     unittest.main()

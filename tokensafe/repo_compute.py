@@ -9,6 +9,7 @@ rlimits + repo path jail), not a security boundary against a determined escape.
 from __future__ import annotations
 
 import ast
+import contextlib
 import glob as _glob
 import json
 import os
@@ -207,6 +208,35 @@ def _limits(timeout_s: int):
     return _apply
 
 
+def _cleanup_compute_tmp(path: str, attempts: int = 5) -> None:
+    """Best-effort removal of the sandbox dir, retried on Windows locks.
+
+    A child that was killed on timeout still holds its cwd for a moment on
+    Windows, and TemporaryDirectory.__exit__ then raised PermissionError —
+    turning a finished compute result into a tool crash (2026-12-16).
+    """
+    import shutil as _shutil
+    for attempt in range(max(1, attempts)):
+        try:
+            _shutil.rmtree(path)
+            return
+        except FileNotFoundError:
+            return
+        except OSError:
+            if attempt + 1 >= attempts:
+                return
+            time.sleep(0.15)
+
+
+@contextlib.contextmanager
+def _sandbox_dir():
+    path = tempfile.mkdtemp(prefix="tokensafe-compute-")
+    try:
+        yield path
+    finally:
+        _cleanup_compute_tmp(path)
+
+
 def _run_impl(
     program: str,
     paths: Any,
@@ -240,7 +270,7 @@ def _run_impl(
     except ComputeError as exc:
         return {"ok": False, "error": exc.code, "message": exc.message}
 
-    with tempfile.TemporaryDirectory(prefix="tokensafe-compute-") as tmp:
+    with _sandbox_dir() as tmp:
         harness_path = os.path.join(tmp, "harness.py")
         program_path = os.path.join(tmp, "program.py")
         input_path = os.path.join(tmp, "input.json")
@@ -284,7 +314,12 @@ def _run_impl(
         except subprocess.TimeoutExpired:
             timed_out = True
             try:
-                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                if os.name == "nt":
+                    # os.killpg does not exist on Windows; without a kill the
+                    # child kept running and held the temp dir open.
+                    proc.kill()
+                else:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
             except Exception:
                 pass
             try:

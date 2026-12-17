@@ -293,8 +293,13 @@ class TestMCPServer(unittest.TestCase):
         with patch("tokensafe.mcp_server.handle_tool_call", side_effect=_slow_handler):
             res = _execute_with_timeout("scoped_search", {"query": "test"}, timeout=0.05)
         self.assertTrue(res.get("isError"))
-        self.assertIn("timeout", res["content"][0]["text"])
-        self.assertIn("Try an alternative approach", res["content"][0]["text"])
+        text = res["content"][0]["text"]
+        self.assertIn("timeout", text)
+        # The timeout message names the deadline failure and a lever that
+        # actually applies (path/scope/max_results/TOKENSAFE_MCP_TIMEOUT)
+        # instead of the old one-line "Try an alternative approach".
+        self.assertIn("Narrow `path`/`scope`", text)
+        self.assertNotIn("Try an alternative approach", text)
 
     def test_notifications_cancelled_ignored_without_error_response(self):
         stdin_data = (

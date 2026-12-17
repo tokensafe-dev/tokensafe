@@ -472,10 +472,17 @@ def handle_tests(command: str, args: List[str], cli: Any) -> None:
     # fixtures, so it parallelizes by module almost linearly (190 s -> 44 s on
     # 8 cores). Set TOKENSAFE_TESTS_SERIAL=1 to force the serial order, e.g.
     # when hunting an order-dependent failure.
+    #
+    # An installed build ships `tests/` but not the isolation module the
+    # parallel runner imports first, so the runner died with
+    # ModuleNotFoundError on every `tokensafe tests` call (Windows 2026-12-15).
+    # Gate on the module itself, not on the directory.
+    isolation = os.path.join(tests_dir, "_isolation.py")
     parallel = os.path.join(PROJECT_ROOT, "scripts", "test_parallel.py")
     use_parallel = (
         launcher == "unittest"
         and os.path.exists(parallel)
+        and os.path.exists(isolation)
         and os.environ.get("TOKENSAFE_TESTS_SERIAL", "") not in ("1", "true", "yes")
     )
     if launcher == "unittest":

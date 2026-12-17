@@ -292,6 +292,87 @@ class HookRecordsIntoThePayloadCwdTest(_IsolatedLedger):
         self.assertEqual(MistakesLedger.list_mistakes(project_root=self.ws), [],
                          "the hook leaked a row into its own process cwd")
 
+    def test_exit_code_zero_owns_a_pass_even_when_wrapped_output_says_fail(self):
+        """`tokensafe wrap` prints `✗ FAIL:` and exits 0; that is a pass."""
+        ws = tempfile.mkdtemp(prefix="ts_hook_exit0_")
+        self.addCleanup(shutil.rmtree, ws, ignore_errors=True)
+        self._run_hook({
+            "conversationId": "hook_exit0_1",
+            "cwd": ws,
+            "toolCall": {
+                "name": "run_command",
+                "args": {"CommandLine": "tokensafe wrap 'bun test'"},
+            },
+            "toolResponse": {"exitCode": 0, "output": "✗ FAIL: 12 failed, 9 passed in 74.83s\nCommand exited with code 0."},
+        })
+        ledger = os.path.join(ws, ".tokensafe", "mistakes.jsonl")
+        rows = []
+        if os.path.exists(ledger):
+            rows = [json.loads(l) for l in open(ledger, encoding="utf-8") if l.strip()]
+        self.assertEqual(rows, [], f"exit 0 recorded as a failure: {rows}")
+
+    def test_without_an_exit_code_the_text_heuristic_still_records(self):
+        ws = tempfile.mkdtemp(prefix="ts_hook_nocode_")
+        self.addCleanup(shutil.rmtree, ws, ignore_errors=True)
+        self._run_hook({
+            "conversationId": "hook_nocode_1",
+            "cwd": ws,
+            "toolCall": {
+                "name": "run_command",
+                "args": {"CommandLine": "pytest -q"},
+            },
+            "toolResponse": {"output": "FAILED (failures=2) - 3 failed, 1 passed"},
+        })
+        ledger = os.path.join(ws, ".tokensafe", "mistakes.jsonl")
+        self.assertTrue(os.path.exists(ledger), "no-code failure text was not recorded")
+
+
+class CommandFailureDetectorTest(unittest.TestCase):
+    """The PostToolUse hook decided failure from the output text; a nested
+    `bun test` that printed "✗ FAIL" inside a wrapper exiting 0 was recorded as
+    a command failure even though the details line said "code 0"."""
+
+    @classmethod
+    def setUpClass(cls):
+        import importlib.util
+        repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        spec = importlib.util.spec_from_file_location(
+            "tokensafe_post_tool_use_hook", os.path.join(repo, "hooks", "post_tool_use.py"))
+        cls.hook = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.hook)
+
+    def test_exit_code_zero_wins_over_fail_text(self):
+        out = "✗ FAIL test_x\nCommand exited with code 0\n"
+        self.assertFalse(self.hook._command_failed(0, out))
+
+    def test_wrapper_exit_line_is_read_when_host_has_no_code(self):
+        out = "✗ FAIL: 12 failed\nCommand exited with code 0\n"
+        self.assertEqual(self.hook._exit_code_from_output(out), 0)
+        self.assertFalse(self.hook._command_failed(None, out))
+
+    def test_nonzero_wrapper_line_is_a_failure(self):
+        out = "Traceback (most recent call last):\nValueError: boom\nCommand exited with code 1\n"
+        self.assertEqual(self.hook._exit_code_from_output(out), 1)
+        self.assertTrue(self.hook._command_failed(None, out))
+
+    def test_last_code_wins_over_an_inner_one(self):
+        out = "inner: exit code 1\nall done\nCommand exited with code 0\n"
+        self.assertEqual(self.hook._exit_code_from_output(out), 0)
+        self.assertFalse(self.hook._command_failed(None, out))
+
+    def test_text_fallback_still_catches_a_real_traceback_without_any_code(self):
+        out = "Traceback (most recent call last):\n  File \"x.py\", line 1\nRuntimeError: boom\n"
+        self.assertIsNone(self.hook._exit_code_from_output(out))
+        self.assertTrue(self.hook._command_failed(None, out))
+
+    def test_text_fallback_ignores_a_bare_fail_marker(self):
+        out = "✗ FAIL nested test output only\n"
+        self.assertFalse(self.hook._command_failed(None, out))
+
+    def test_host_exit_code_string_zero(self):
+        self.assertFalse(self.hook._command_failed("0", "✗ FAIL: x"))
+        self.assertTrue(self.hook._command_failed("2", "whatever"))
+
 
 if __name__ == "__main__":
     unittest.main()

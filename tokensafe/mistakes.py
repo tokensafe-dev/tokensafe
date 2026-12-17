@@ -13,6 +13,8 @@ Synergizes directly with:
 import os
 import re
 import json
+import sys
+import tempfile
 import time
 import hashlib
 import threading
@@ -61,6 +63,12 @@ def _find_project_mistakes_file(project_root: Optional[str] = None, create: bool
             pass
     # Fallback to global data dir
     global_dir = resolve_data_dir()
+    if "unittest" in sys.modules or "pytest" in sys.modules:
+        # A test bench has no project of its own; without this redirection
+        # every fixture that recorded a failure appended to the user's real
+        # ~/.tokensafe/data/mistakes.jsonl (and then injected those rows into
+        # the next real session's PreInvocation guard).
+        global_dir = os.path.join(tempfile.gettempdir(), "tokensafe-test-data")
     if create:
         os.makedirs(global_dir, exist_ok=True)
     return os.path.join(global_dir, "mistakes.jsonl")

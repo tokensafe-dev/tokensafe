@@ -7,6 +7,7 @@ Fires after tool execution.
 """
 
 import os
+import re
 import sys
 import json
 
@@ -31,6 +32,51 @@ def _should_skip_fast() -> bool:
     except Exception:
         pass
     return False
+
+_EXIT_CODE_TEXT_RE = re.compile(r"(?:command exited with code|exit code)\s*[:=]?\s*(-?\d+)", re.IGNORECASE)
+
+
+def _exit_code_from_output(output: str):
+    """The exit code a wrapper printed, or None when the text carries none.
+
+    `tokensafe wrap` ends its output with "Command exited with code N"; the
+    Antigravity hook payload has no exitCode field, so before this the text
+    markers decided failure instead. Use the LAST match: an inner tool may print
+    its own "exit code 1" while the outer wrapper exited 0.
+    """
+    matches = _EXIT_CODE_TEXT_RE.findall(str(output or ""))
+    if not matches:
+        return None
+    try:
+        return int(matches[-1])
+    except (TypeError, ValueError):
+        return None
+
+
+def _command_failed(exit_code, output: str) -> bool:
+    """Did the command fail? The return code is the source of truth.
+
+    A host-reported exit code always wins; without one, a wrapper-printed
+    "Command exited with code N" wins; only when neither exists does the text
+    fallback apply. `tokensafe wrap` prints "✗ FAIL: 12 failed" for a nested
+    runner and still exits 0 — those five rows in the 2026-12-16 logs were
+    recorded as command failures although the details line said code 0.
+    """
+    if exit_code is not None:
+        try:
+            return int(exit_code) != 0
+        except (TypeError, ValueError):
+            raw = str(exit_code).strip().lower()
+            return raw not in ("", "0", "ok", "none", "true")
+    derived = _exit_code_from_output(output)
+    if derived is not None:
+        return derived != 0
+    text = str(output or "")
+    return len(text) > 20 and (
+        "FAIL:" in text or "FAILED (" in text
+        or "Traceback (most recent call last):" in text
+    )
+
 
 def _failure_summary(cmd: str, exit_code, output: str) -> str:
     """One line that says which command died and what killed it.
@@ -159,15 +205,14 @@ def main():
                     output_str = tool_res
 
                 cmd = str(args.get("CommandLine") or args.get("command") or "")
-                is_failed = False
-                if exit_code is not None:
-                    try:
-                        is_failed = int(exit_code) != 0
-                    except (TypeError, ValueError):
-                        raw_ec = str(exit_code).strip().lower()
-                        is_failed = raw_ec not in ("", "0", "ok", "none", "true")
-                if not is_failed and ("FAIL:" in output_str or "FAILED (" in output_str or "Traceback (most recent call last):" in output_str) and len(output_str) > 20:
-                    is_failed = True
+                if exit_code is None:
+                    # No exitCode in the payload: the wrapper's own "Command
+                    # exited with code N" line is the return code, and it also
+                    # gives the summary the right number instead of "err".
+                    derived = _exit_code_from_output(output_str)
+                    if derived is not None:
+                        exit_code = derived
+                is_failed = _command_failed(exit_code, output_str)
 
                 if is_failed and cmd:
                     try:

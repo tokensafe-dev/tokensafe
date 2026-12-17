@@ -103,6 +103,30 @@ def basis_label(source: str, data: Dict[str, Any]) -> str:
     return basis
 
 
+# Bookkeeping events that exist for observability, never for savings.
+ZERO_SAVINGS_SOURCES = {"CACHE_OBS", "TOOL_CALL", "TURN_START", "TURN_END"}
+
+
+def saving_breakdown(summary: Dict[str, Any]) -> list:
+    """Breakdown rows that actually saved tokens, biggest first.
+
+    Events with saved == 0 (RAW_SLICE misses, PROMPT hint-mode records and
+    other bookkeeping markers) inflate the event counts and render as
+    "+0 tokens saved" noise, so they stay out of every savings table. The raw
+    summary["breakdown"] still carries them for anyone who wants them.
+    """
+    rows = []
+    for source, data in (summary.get("breakdown") or {}).items():
+        if source in ZERO_SAVINGS_SOURCES:
+            continue
+        saved = int(data.get("saved", 0) or 0)
+        if saved <= 0:
+            continue
+        rows.append((source, data))
+    rows.sort(key=lambda item: int(item[1].get("saved", 0) or 0), reverse=True)
+    return rows
+
+
 class Dashboard:
     """Generates visual terminal, markdown, and interactive HTML dashboards."""
 
@@ -254,9 +278,10 @@ class Dashboard:
         if not breakdown:
             out.append(f"  {DIM}No events recorded yet. Run a prompt to see live optimization.{RESET}\n")
         else:
-            for source, data in breakdown.items():
-                if source == "CACHE_OBS":
-                    continue  # zero-savings observability event — has its own panel above
+            rows = saving_breakdown(summary)
+            if not rows:
+                out.append(f"  {DIM}No savings recorded yet.{RESET}")
+            for source, data in rows:
                 s_name = EVENT_NAMES.get(source, source)
                 out.append(
                     f"  • {BOLD}{s_name:<32}{RESET} : {GREEN}{data['saved']:,} tokens saved{RESET} "
@@ -395,9 +420,7 @@ class Dashboard:
         md.append("\n### Source Breakdown\n")
         md.append("| Pipeline Stage | Basis | Events | Tokens Saved |")
         md.append("| :--- | :--- | :--- | :--- |")
-        for source, data in summary.get("breakdown", {}).items():
-            if source in ("CACHE_OBS", "TOOL_CALL", "TURN_START", "TURN_END"):
-                continue  # zero-savings bookkeeping events (observability/turn markers)
+        for source, data in saving_breakdown(summary):
             s_name = EVENT_NAMES.get(source, source)
             md.append(f"| **{s_name}** | {basis_label(source, data)} | {data['count']} | `{data['saved']:,}` |")
 
@@ -457,9 +480,7 @@ class Dashboard:
 
         breakdown_rows = ""
         breakdown_items = []
-        for source, data in summary.get("breakdown", {}).items():
-            if source == "CACHE_OBS":
-                continue  # zero-savings observability event — kept out of the savings rows
+        for source, data in saving_breakdown(summary):
             breakdown_items.append({
                 "name": html_lib.escape(str(EVENT_NAMES.get(source, source))),
                 "saved": int(data.get("saved", 0) or 0),

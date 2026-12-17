@@ -994,6 +994,26 @@ def _fallback_error(tool_name: str, reason: str, hint: str = "") -> dict:
             "Try running with a narrower diff or skip slow checks (e.g. test_cmd='false' / "
             "'tokensafe review --no-tests'), or run 'tokensafe review' directly in the terminal."
         )
+    elif "timeout" in clean_reason.lower() or "timed out" in clean_reason.lower():
+        # A cut call is not a failed file operation: say what was lost and name
+        # the lever (narrower scope, explicit budget) instead of the generic advice.
+        if tool_name in ("scoped_search", "batch_search", "repo_map"):
+            advice = (
+                "the call was cut at its deadline before it could answer; nothing was "
+                "changed. Narrow `path`/`scope` (or lower `max_results`), or raise "
+                "TOKENSAFE_MCP_TIMEOUT, then retry once."
+            )
+        elif tool_name in ("apply_edits", "edit_file", "delete_range", "move_range", "rename_symbol"):
+            advice = (
+                "the call was cut at its deadline — the edits may already be on disk. "
+                "Read the file before retrying; pass verify='off' or a smaller "
+                "verify_timeout_sec to get the verdict inside the budget."
+            )
+        else:
+            advice = (
+                "the call was cut at its deadline; narrow the target or pass a smaller "
+                "range/timeout and retry once."
+            )
     elif tool_name in ("apply_edits", "edit_file", "delete_range", "move_range", "rename_symbol"):
         advice = (
             "Verify the target file on disk (edits may already be written if verification timed out), "
@@ -1007,6 +1027,17 @@ def _fallback_error(tool_name: str, reason: str, hint: str = "") -> dict:
             "read_web_page intentionally refuses localhost and private-network URLs (SSRF guard). "
             "For a local dev server use oumv(action='observe', target=url) or a bounded "
             "`curl -s <url> | head -c 4000` through run_command."
+        )
+    elif "unknown tool" in clean_reason:
+        advice = (
+            "This server does not expose that tool name — call tools/list to see the "
+            "names actually offered (scoped_search / smart_read_file / repo_map / ...), "
+            "then retry with one of them."
+        )
+    elif "empty result returned" in clean_reason.lower():
+        advice = (
+            "the handler finished without a result — retry once with narrower arguments; "
+            "if it repeats, report the tool name and arguments."
         )
     else:
         advice = (
@@ -2642,11 +2673,12 @@ def _tool_timeout(tool_name: str, tool_args: dict) -> float:
             declared_ms = 6000
         return min(max(fget("MCP_TOOL_TIMEOUT", MCP_TOOL_TIMEOUT), declared_ms / 1000.0 + 2.0), 20.0)
     if tool_name == "scoped_search":
-        # The engine now honours one deadline for the gitignore probe, the walk
-        # and the coverage count. 6.5 s leaves room for the transport, so the
-        # caller receives partial results with coverage instead of
-        # "execution exceeded 8.0s timeout" and nothing at all.
-        return min(fget("MCP_TOOL_TIMEOUT", MCP_TOOL_TIMEOUT), 6.5)
+        # The search pays one internal deadline (6.5 s, search_tools) plus a
+        # 1.2 s reserve; the transport must outlive both or the worker is cut
+        # while serialising its answer. Cutting at 6.5 s — the same number the
+        # search used — produced 14 "execution exceeded 6.5s timeout" answers
+        # with no data (Antigravity 2026-12-15/16).
+        return max(fget("MCP_TOOL_TIMEOUT", MCP_TOOL_TIMEOUT), 8.0)
     return fget("MCP_TOOL_TIMEOUT", MCP_TOOL_TIMEOUT)
 
 
