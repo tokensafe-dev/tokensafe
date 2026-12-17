@@ -993,6 +993,7 @@ class _McpWiringMixin:
   <key>ProgramArguments</key>
   <array>
     <string>{python_bin}</string>
+    <string>-u</string>
     <string>-m</string>
     <string>tokensafe.proxy</string>
     <string>{cls.PROXY_PORT}</string>
@@ -1021,7 +1022,7 @@ Description=TokenSafe Local AI Proxy
 After=network.target
 
 [Service]
-ExecStart={python_bin} -m tokensafe.proxy {cls.PROXY_PORT}
+ExecStart={python_bin} -u -m tokensafe.proxy {cls.PROXY_PORT}
 WorkingDirectory={fget('PROJECT_ROOT', PROJECT_ROOT)}
 Restart=always
 RestartSec=3
@@ -1079,7 +1080,7 @@ WantedBy=default.target
                 f.write(
                     "@echo off\r\n"
                     f'cd /d "{proj_root}"\r\n'
-                    f'"{run_bin}" -m tokensafe.proxy {cls.PROXY_PORT} >> "{log_path}" 2>&1\r\n'
+                    f'"{run_bin}" -u -m tokensafe.proxy {cls.PROXY_PORT} >> "{log_path}" 2>&1\r\n'
                 )
             with open(vbs_path, "w", encoding="utf-8", newline="") as f:
                 f.write(f'CreateObject("WScript.Shell").Run """{cmd_path}""", 0, False\r\n')

@@ -258,20 +258,30 @@ class SecretRedactor:
         return redacted, total_redacted, detected_types
 
     @classmethod
-    def _redact_value(cls, value: Any, depth: int = 0) -> int:
+    def _redact_value(cls, value: Any, depth: int = 0, detected: Optional[List[str]] = None) -> int:
         """Redacts every string inside a message, block list or tool call.
 
         `redact_messages` used to walk only `content` strings and text blocks,
         so a secret in `tool_calls[].function.arguments` (a shell command, an
         env assignment) reached the provider in clear. Binary carriers and
         very large base64 blobs are skipped: they are not secret carriers and
-        a regex over megabytes per request is not free."""
+        a regex over megabytes per request is not free. `detected`, when
+        given, collects the names of the patterns that matched — never the
+        secret values."""
         if depth > 12:
             return 0
+
+        def _note(count: int, types: List[str]) -> None:
+            if detected is not None and count > 0:
+                for name in types:
+                    if name not in detected:
+                        detected.append(name)
+
         if isinstance(value, str):
             if len(value) > 100_000:
                 return 0
-            _, count, _ = cls.redact_text(value)
+            _, count, types = cls.redact_text(value)
+            _note(count, types)
             return count
         if isinstance(value, list):
             total = 0
@@ -282,12 +292,13 @@ class SecretRedactor:
                     # discarded would report a scrub that never happened.
                     if len(item) > 100_000:
                         continue
-                    cleaned, count, _ = cls.redact_text(item)
+                    cleaned, count, types = cls.redact_text(item)
                     if count > 0:
                         value[index] = cleaned
                         total += count
+                        _note(count, types)
                 else:
-                    total += cls._redact_value(item, depth + 1)
+                    total += cls._redact_value(item, depth + 1, detected)
             return total
         if isinstance(value, dict):
             total = 0
@@ -297,26 +308,37 @@ class SecretRedactor:
                 if isinstance(item, str):
                     if len(item) > 100_000:
                         continue
-                    cleaned, count, _ = cls.redact_text(item)
+                    cleaned, count, types = cls.redact_text(item)
                     if count > 0:
                         value[key] = cleaned
                         total += count
+                        _note(count, types)
                 else:
-                    total += cls._redact_value(item, depth + 1)
+                    total += cls._redact_value(item, depth + 1, detected)
             return total
         return 0
+
+    @classmethod
+    def redact_payload_report(cls, payload: Dict[str, Any]) -> Tuple[int, List[str]]:
+        """Redact the payload in place and report what matched.
+
+        Returns (count_redacted, pattern_names). The names tell a real leak
+        from a test fixture without ever logging the secret values."""
+        if not isinstance(payload, dict):
+            return 0, []
+        total = 0
+        detected: List[str] = []
+        for key in ("messages", "system", "tools"):
+            if key in payload:
+                total += cls._redact_value(payload[key], 0, detected)
+        return total, detected
 
     @classmethod
     def redact_payload(cls, payload: Dict[str, Any]) -> int:
         """Redacts messages, the Anthropic `system` field and tool schemas.
 
         Returns the number of redactions; mutates `payload` in place."""
-        if not isinstance(payload, dict):
-            return 0
-        total = 0
-        for key in ("messages", "system", "tools"):
-            if key in payload:
-                total += cls._redact_value(payload[key])
+        total, _ = cls.redact_payload_report(payload)
         return total
 
     @classmethod

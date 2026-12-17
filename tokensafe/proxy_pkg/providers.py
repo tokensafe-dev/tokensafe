@@ -1,10 +1,15 @@
 """Provider payload, header, and error translators for OpenAI, Anthropic, and Responses APIs."""
 
+import http.client
 import json
 import os
 import re
+import socket
+import ssl
 import time
-from typing import Any, Dict, List, Optional, Tuple
+import urllib.error
+import urllib.request
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 
 _ANTHROPIC_FINISH_MAP = {
@@ -371,6 +376,102 @@ def _upstream_timeout(is_stream: bool) -> float:
         return max(30.0, float(os.environ.get("TOKENSAFE_UPSTREAM_TIMEOUT", "600")))
     except (TypeError, ValueError):
         return 600.0
+
+
+_UPSTREAM_RETRY_ENV = "TOKENSAFE_PROXY_RETRIES"
+_UPSTREAM_RETRY_BACKOFF_ENV = "TOKENSAFE_PROXY_RETRY_BACKOFF"
+_UPSTREAM_RETRY_MAX_ELAPSED_ENV = "TOKENSAFE_PROXY_RETRY_MAX_ELAPSED"
+
+
+def _upstream_retries() -> int:
+    """Connection-level retries after the first upstream attempt (0..5).
+
+    One retry is the default: 54 proxy.log failures (RemoteDisconnected,
+    broken pipe, connection reset) were one-shot 502s the client saw as a
+    failed turn although a second connect would have answered. Set
+    TOKENSAFE_PROXY_RETRIES=0 to disable, higher to allow more."""
+    try:
+        return max(0, min(5, int(os.environ.get(_UPSTREAM_RETRY_ENV, "1").strip())))
+    except (TypeError, ValueError):
+        return 1
+
+
+def _upstream_retry_backoff() -> float:
+    try:
+        return max(0.0, min(5.0, float(os.environ.get(_UPSTREAM_RETRY_BACKOFF_ENV, "0.4"))))
+    except (TypeError, ValueError):
+        return 0.4
+
+
+def _upstream_retry_max_elapsed() -> float:
+    """Do not retry a call that already burned this many seconds.
+
+    A read timeout is the slow failure; re-sending it would double the wait
+    the user is already staring at. Fast connection drops stay retryable."""
+    try:
+        return max(0.0, float(os.environ.get(_UPSTREAM_RETRY_MAX_ELAPSED_ENV, "20")))
+    except (TypeError, ValueError):
+        return 20.0
+
+
+def _is_retryable_upstream_error(exc: BaseException) -> bool:
+    """Connection-level failure worth another attempt before the client sees 502."""
+    if isinstance(exc, urllib.error.HTTPError):
+        return False  # the upstream answered with a status; pass it through
+    if isinstance(exc, (
+        http.client.RemoteDisconnected,
+        http.client.IncompleteRead,
+        BrokenPipeError,
+        ConnectionResetError,
+        ConnectionAbortedError,
+    )):
+        return True
+    if isinstance(exc, (TimeoutError, socket.timeout)):
+        return True
+    if isinstance(exc, urllib.error.URLError):
+        reason = exc.reason
+        if isinstance(reason, ssl.SSLError):
+            return False  # certificate / protocol mismatch is permanent
+        return isinstance(reason, (OSError, TimeoutError, socket.timeout))
+    return False
+
+
+def _open_upstream_with_retry(
+    req: urllib.request.Request,
+    timeout: float,
+    *,
+    retries: Optional[int] = None,
+    backoff: Optional[float] = None,
+    max_elapsed: Optional[float] = None,
+    on_retry: Optional[Callable[[int, BaseException], None]] = None,
+    sleep: Optional[Callable[[float], None]] = None,
+):
+    """urlopen with one bounded retry on connection-level failures.
+
+    Only failures raised before a response object exists are retried: once
+    headers are out, the caller owns the stream and a retry cannot replay it.
+    HTTP status errors (HTTPError) are never retried."""
+    attempts = _upstream_retries() if retries is None else max(0, int(retries))
+    wait_s = _upstream_retry_backoff() if backoff is None else max(0.0, float(backoff))
+    elapsed_cap = _upstream_retry_max_elapsed() if max_elapsed is None else max(0.0, float(max_elapsed))
+    do_sleep = sleep or time.sleep
+    attempt = 0
+    while True:
+        started = time.monotonic()
+        try:
+            return urllib.request.urlopen(req, timeout=timeout)
+        except Exception as exc:
+            elapsed = time.monotonic() - started
+            if attempt >= attempts or not _is_retryable_upstream_error(exc) or elapsed > elapsed_cap:
+                raise
+            attempt += 1
+            try:
+                if on_retry is not None:
+                    on_retry(attempt, exc)
+            except Exception:
+                pass
+            if wait_s > 0:
+                do_sleep(wait_s * attempt)
 
 
 def _omitted_media_note(media: List[Dict[str, Any]]) -> str:

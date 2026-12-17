@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Fixed — proxy.log is durable, timestamped and resilient to upstream drops
+
+- **`proxy_pkg/logs.py` + `server.py` + daemon units**: `print()`ed pipeline events were block-buffered when launchd/systemd redirected stdout to `proxy.log`, so the file's mtime went stale, events vanished on restart and `tokensafe proxy status` warned "the daemon is up but nothing reaches it" for a serving proxy. Every `[TokenSafe]` line now goes through `proxy_log()` — UTC timestamp, flushed to stderr, request context (`session`/`model`/`provider`/`upstream`) on failures — and the daemon launch commands pass `python -u` with `stdout` line-buffered.
+- **Upstream connection retry (`proxy_pkg/providers.py`)**: `_open_upstream_with_retry` retries once on connection-level failures (`RemoteDisconnected`, broken pipe, reset, timeouts under 20 s) before any header is sent; HTTP statuses and certificate errors are never retried. `TOKENSAFE_PROXY_RETRIES` / `TOKENSAFE_PROXY_RETRY_BACKOFF` / `TOKENSAFE_PROXY_RETRY_MAX_ELAPSED` tune it, and each retry is logged with the request context.
+- **Status/log parity**: a timed-out upstream call is logged with the same `504` the client receives (`502` before), and `_upstream_error_preview` masks provider key hints like `****robe` in addition to redacting full secrets.
+- **Noise**: the `Scrubbed … secret(s)` line is emitted once per session and secret-type set with `(types: …)` naming the matched patterns; the opt-in per-request access summary (`TOKENSAFE_PROXY_ACCESS_LOG=1`) prints status and latency.
+- **MCP clean exit (`mcp/protocol.py`)**: `KeyboardInterrupt` during the stdin read now exits quietly instead of dumping a traceback into `mcp.log` on every host teardown. Tests: `tests/test_proxy_log_resilience.py`.
+
 ### Fixed — timestamps are stored, compared and shown in the right timezone
 
 - **`tokensafe/timeutil.py` + `tokensafe/metrics.py`**: the metrics DB stored naive local wall-clock timestamps and readers interpreted them as UTC (and vice versa on telemetry sync / protocol-enforcement epoch conversion), shifting events by the machine's UTC offset. Instants are now written as naive UTC (`utc_now_iso` / `utc_cutoff_iso`), legacy local rows are migrated once (`_migrate_timestamps_to_utc`), and `stored_ts_epoch` / `parse_stored_ts` read them back consistently. The dashboard renders stored UTC in local wall-clock time; the statusline day boundary is local midnight converted to UTC; `smart_read_file` unchanged stubs carry an offset-bearing `mtime` (`...Z`/`+00:00`) that round-trips through `if_modified_since`. Covered by `tests/test_timezone_utc.py` and `tests/test_read_verify_regressions.py`.
