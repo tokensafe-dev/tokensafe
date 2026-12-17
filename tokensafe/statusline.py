@@ -7,8 +7,9 @@ silent (empty output) on any failure.
 
 from __future__ import annotations
 
-from datetime import datetime
 from typing import Optional
+
+from tokensafe.timeutil import local_midnight_utc_iso
 
 
 def _human(number: int) -> str:
@@ -28,7 +29,7 @@ def render_statusline() -> str:
         from tokensafe.metrics import MetricsTracker
 
         tracker = MetricsTracker()
-        start = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
+        start = local_midnight_utc_iso()
         with tracker._get_connection() as conn:
             row = conn.cursor().execute(
                 "SELECT COUNT(*) AS events, COALESCE(SUM(saved_tokens), 0) AS saved "

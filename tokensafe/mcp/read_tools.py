@@ -1231,7 +1231,11 @@ def _handle_smart_read_file_core(name: str, args: dict, tracker: Any, quota: dic
                 rel = path
             from datetime import datetime
 
-            mtime_iso = datetime.fromtimestamp(st.st_mtime_ns / 1_000_000_000).isoformat(timespec="seconds")
+            from datetime import timezone
+
+            mtime_iso = datetime.fromtimestamp(
+                st.st_mtime_ns / 1_000_000_000, tz=timezone.utc
+            ).isoformat(timespec="seconds")
             return {
                 "content": [{
                     "type": "text",
@@ -1267,7 +1271,11 @@ def _handle_smart_read_file_core(name: str, args: dict, tracker: Any, quota: dic
             if unchanged:
                 from datetime import datetime
 
-                mtime_iso = datetime.fromtimestamp(st.st_mtime_ns / 1_000_000_000).isoformat(timespec="seconds")
+                from datetime import timezone
+
+                mtime_iso = datetime.fromtimestamp(
+                    st.st_mtime_ns / 1_000_000_000, tz=timezone.utc
+                ).isoformat(timespec="seconds")
                 return {
                     "content": [{
                         "type": "text",

@@ -10,6 +10,7 @@
 """
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -132,6 +133,16 @@ class TestIfModifiedSinceIsExact(_IsolatedState):
         self.assertNotIn("[TS: unchanged]", self._read({
             "path": self.path, "if_modified_since": exact.isoformat(timespec="microseconds"),
         }))
+
+    def test_unchanged_stub_mtime_carries_utc_offset(self):
+        text = self._read({"path": self.path, "if_modified_since": str(self.mtime_ns)})
+        match = re.search(r"mtime ([^,]+),", text)
+        self.assertIsNotNone(match, text)
+        stamp = match.group(1)
+        self.assertTrue(stamp.endswith("+00:00"), stamp)
+        # The offset-bearing stamp round-trips as the same (unchanged) version.
+        again = self._read({"path": self.path, "if_modified_since": stamp})
+        self.assertIn("[TS: unchanged]", again)
 
     def test_version_token_checks_the_size(self):
         size = os.path.getsize(self.path)

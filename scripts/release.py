@@ -412,7 +412,21 @@ def verify_version_consistency(expected: Optional[str] = None) -> Tuple[bool, Li
     check("tokensafe/cloud/config.py", f'HARDCODED_VERSION = "{version}"', "backend version")
     check("tokensafe/cloud/services.py", "HARDCODED_VERSION", "services UA constant")
     check("tokensafe/cloud/stripe.py", "HARDCODED_VERSION", "stripe UA constant")
-    check("tokensafe/mcp_server.py", f'"version": "{version}"', "mcp server version")
+    check("tokensafe/mcp/_shared.py", 'getattr(tokensafe, "__version__"', "mcp server version")
+    # A version literal in the MCP handshake files is drift waiting to happen:
+    # the literal in _shared.py stayed at 5.16.10 for two releases while the
+    # facade in mcp_server.py was bumped and the check only watched the facade.
+    for mcp_file in ("tokensafe/mcp/_shared.py", "tokensafe/mcp_server.py"):
+        try:
+            with open(os.path.join(PROJECT_ROOT, mcp_file), "r", encoding="utf-8") as f:
+                mcp_src = f.read()
+        except FileNotFoundError:
+            continue
+        if re.search(r'"version"\s*:\s*"\d+\.\d+\.\d+"', mcp_src):
+            problems.append(
+                f"{mcp_file}: hardcoded server version literal ('version': 'X.Y.Z'); "
+                "derive it from tokensafe.__version__ instead"
+            )
     check("tokensafe/telemetry_sync.py", f"TokenSafe-Sync/{version}", "sync UA")
     check("tests/test_cloud_backend.py", "LATEST_VERSION", "tests client_version constant")
 

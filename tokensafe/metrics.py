@@ -14,6 +14,15 @@ from datetime import datetime, timedelta
 from typing import Dict, List, Optional, Any, Generator, Tuple
 
 from tokensafe.paths import resolve_data_dir
+from tokensafe.timeutil import (
+    local_day_key,
+    local_midnight_utc_iso,
+    local_today,
+    parse_stored_ts,
+    utc_cutoff_iso,
+    utc_now_iso,
+    utc_now_naive,
+)
 
 USD_PER_TOKEN = 3.00 / 1_000_000.0  # Claude Sonnet baseline ($3.00 / 1M tokens)
 
@@ -83,7 +92,13 @@ ESTIMATED_EVENT_TYPES = frozenset({
 # conversation history, tool results, output), which `usage_turns` cannot
 # express — it holds only the four billing buckets. Without it a 134k request
 # has no visible cause.
-SCHEMA_VERSION = 11
+# v12 stores `events.timestamp` (and the other instant columns) in UTC:
+# pre-v12 rows were local wall-clock strings that the trajectory recorder and
+# the transcript readers read as UTC, shifting every step by the machine's
+# offset. `_migrate_timestamps_to_utc` rewrites the legacy rows once;
+# `quota_daily.day_key` stays a local calendar day because it names the user's
+# day, not an instant.
+SCHEMA_VERSION = 12
 
 # Lifetime rollup split columns (user_version 7). Pre-v7 rollup mass is
 # total_* minus these, i.e. legacy.
@@ -560,6 +575,56 @@ class MetricsTracker:
             except sqlite3.OperationalError:
                 pass
 
+    @staticmethod
+    def _migrate_timestamps_to_utc(cursor) -> int:
+        """user_version 12: rewrites legacy local wall-clock rows as UTC.
+
+        Pre-v12 rows stored `datetime.now()`, so every instant column held the
+        machine's local wall-clock time with no offset. Each naive ISO value is
+        converted through the local zone once; values that already carry an
+        offset (or are not ISO) are left alone. `quota_daily.day_key` is not
+        touched: it is a local calendar day by design.
+        """
+        from tokensafe.timeutil import local_naive_to_utc_iso
+
+        targets = (
+            ("events", "id", "timestamp"),
+            ("sessions", "rowid", "created_at"),
+            ("sessions", "rowid", "last_updated"),
+            ("conversation_totals", "rowid", "first_event_at"),
+            ("conversation_totals", "rowid", "updated_at"),
+            ("usage_sessions", "rowid", "updated_at"),
+            ("quota_daily", "rowid", "updated_at"),
+        )
+        converted = 0
+        for table, key, column in targets:
+            try:
+                exists = cursor.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name = ?", (table,)
+                ).fetchone()
+                if not exists:
+                    continue
+                rows = cursor.execute(
+                    f"SELECT {key} AS k, {column} AS v FROM {table} "
+                    f"WHERE {column} IS NOT NULL AND {column} <> ''"
+                ).fetchall()
+            except sqlite3.Error:
+                continue
+            updates = []
+            for row in rows:
+                new_value = local_naive_to_utc_iso(row["v"])
+                if new_value and new_value != str(row["v"]):
+                    updates.append((new_value, row["k"]))
+            if updates:
+                try:
+                    cursor.executemany(
+                        f"UPDATE {table} SET {column} = ? WHERE {key} = ?", updates
+                    )
+                    converted += len(updates)
+                except sqlite3.Error:
+                    continue
+        return converted
+
     def _init_db(self):
         with _METRICS_INIT_LOCK:
             if self.db_path in _INITIALIZED_METRICS_DBS and os.path.exists(self.db_path) and os.path.getsize(self.db_path) > 0:
@@ -668,6 +733,8 @@ class MetricsTracker:
                         """)
                         if user_ver < 7:
                             cursor.execute(_V7_RELABEL_SQL)
+                        if user_ver < 12:
+                            self._migrate_timestamps_to_utc(cursor)
                         try:
                             cursor.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
                         except sqlite3.Error:
@@ -822,16 +889,20 @@ class MetricsTracker:
                         updated_at TEXT NOT NULL
                     )
                 """)
+                # Legacy rows stored local wall-clock time: normalise them before
+                # any UTC cutoff below reads them.
+                if user_ver < 12:
+                    self._migrate_timestamps_to_utc(cursor)
                 # One-time backfill for existing DBs so pre-upgrade 30d measured usage is captured
                 row_qd = cursor.execute("SELECT COUNT(*) FROM quota_daily").fetchone()
                 if row_qd and int(row_qd[0]) == 0:
-                    cutoff_30 = (datetime.now() - timedelta(days=30)).isoformat()
+                    cutoff_30 = utc_cutoff_iso(days=30)
                     cursor.execute("""
                         INSERT OR IGNORE INTO quota_daily (day_key, measured_saved, updated_at)
-                        SELECT substr(timestamp, 1, 10), COALESCE(SUM(saved_tokens), 0), MAX(timestamp)
+                        SELECT date(timestamp, 'localtime'), COALESCE(SUM(saved_tokens), 0), MAX(timestamp)
                         FROM events
                         WHERE timestamp >= ? AND measurement = 'measured' AND saved_tokens > 0
-                        GROUP BY substr(timestamp, 1, 10)
+                        GROUP BY date(timestamp, 'localtime')
                     """, (cutoff_30,))
                 try:
                     cursor.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
@@ -879,7 +950,7 @@ class MetricsTracker:
     def _sync_quota_mirror(self, day_key: str, delta_measured: int = 0) -> int:
         """Merges quota_daily with a sidecar ledger under file lock so concurrent hooks cannot drop deltas."""
         mirror_path = self._quota_mirror_path()
-        cutoff_day = (datetime.now() - timedelta(days=30)).strftime("%Y-%m-%d")
+        cutoff_day = local_day_key(30)  # local calendar day, like day_key
 
         def _do():
             data: Dict[str, Any] = {"days": {}, "server_floor": 0, "server_floor_ts": 0}
@@ -981,7 +1052,8 @@ class MetricsTracker:
         saved_tokens = max(0, original_tokens - optimized_tokens)
         reduction_pct = (saved_tokens / original_tokens * 100.0) if original_tokens > 0 else 0.0
         est_usd = round(saved_tokens * USD_PER_TOKEN, 6)
-        now_iso = datetime.now().isoformat()
+        now_iso = utc_now_iso()
+        day_key = local_day_key()
         details_json = json.dumps(details or {}, ensure_ascii=False)
         # Hook events pass their conversation id (or it is their session id);
         # MCP events pass the host marker id, while the mcp:* session key
@@ -1038,7 +1110,6 @@ class MetricsTracker:
 
             # 4. Monotonic 30-day measured quota ledger (never eroded by >5k event pruning)
             if measurement_label == "measured" and saved_tokens > 0:
-                day_key = now_iso[:10]
                 cursor.execute("""
                     INSERT INTO quota_daily (day_key, measured_saved, updated_at)
                     VALUES (?, ?, ?)
@@ -1048,7 +1119,7 @@ class MetricsTracker:
                 """, (day_key, saved_tokens, now_iso))
 
         if measurement_label == "measured" and saved_tokens > 0:
-            self._sync_quota_mirror(now_iso[:10], saved_tokens)
+            self._sync_quota_mirror(day_key, saved_tokens)
             # Measured savings are what the quota counts: drop the short-lived
             # aggregate so no quota check can read a figure from before this
             # write (estimated events leave it alone — that is the hook path).
@@ -1131,7 +1202,7 @@ class MetricsTracker:
         ``events`` / ``saved_tokens`` / ``usd_saved`` are MEASURED only; the
         counterfactual share is reported apart under the ``*_estimated`` keys."""
         days = max(1, int(days))
-        cutoff = (datetime.now() - timedelta(days=days)).isoformat()
+        cutoff = utc_cutoff_iso(days=days)
         empty = {
             "events": 0, "saved_tokens": 0, "usd_saved": 0.0,
             "events_estimated": 0, "saved_tokens_estimated": 0, "usd_saved_estimated": 0.0,
@@ -1170,7 +1241,7 @@ class MetricsTracker:
         returned as zeros rather than omitted (the chart needs a dense axis).
         """
         days = max(1, min(90, int(days or 14)))
-        today = datetime.now().date()
+        today = local_today()
         start = today - timedelta(days=days - 1)
         buckets: Dict[str, int] = {
             (start + timedelta(days=offset)).isoformat(): 0 for offset in range(days)
@@ -1191,7 +1262,7 @@ class MetricsTracker:
                     FROM events
                     WHERE timestamp >= ? AND measurement = 'measured' AND saved_tokens > 0
                     """,
-                    (today.isoformat() + "T00:00:00",),
+                    (local_midnight_utc_iso(today),),
                 ).fetchone()
                 if live:
                     day_key = today.isoformat()
@@ -1202,7 +1273,7 @@ class MetricsTracker:
 
     def get_today_saved(self) -> Dict[str, int]:
         """Today's measured positive-savings events and tokens (panel card)."""
-        start = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
+        start = local_midnight_utc_iso()
         try:
             with self._get_connection() as conn:
                 row = conn.cursor().execute(
@@ -1467,7 +1538,7 @@ class MetricsTracker:
         verdict as a miss.
         """
         window = max(1, int(days or 30))
-        cutoff = (datetime.now() - timedelta(days=window)).isoformat()
+        cutoff = utc_cutoff_iso(days=window)
         tool_calls = 0
         oumv_calls = 0
         substantive_calls = 0
@@ -1620,7 +1691,7 @@ class MetricsTracker:
     def get_command_accuracy(self, session_id: Optional[str] = None, days: int = 30) -> Dict[str, Any]:
         """Aggregates command-shape, repair, input-error, and read-dedupe events."""
         window = max(1, int(days or 30))
-        cutoff = (datetime.now() - timedelta(days=window)).isoformat()
+        cutoff = utc_cutoff_iso(days=window)
         shapes = 0
         repairs = 0
         read_dedupes = 0
@@ -1715,7 +1786,7 @@ class MetricsTracker:
         cache_write_tokens: int = 0,
     ) -> None:
         """Upserts one session's measured transcript totals plus the byte offset."""
-        now = datetime.now().isoformat()
+        now = utc_now_iso()
         with self._get_connection() as conn:
             conn.execute(
                 """
@@ -1811,7 +1882,7 @@ class MetricsTracker:
 
         cutoff = ""
         if days:
-            cutoff = (datetime.now() - timedelta(days=int(days))).isoformat()
+            cutoff = utc_cutoff_iso(days=int(days))
 
         with self._get_connection() as conn:
             turn_sql = (
@@ -2047,8 +2118,8 @@ class MetricsTracker:
         persistent sidecar ledger so neither >5,000-row auto-pruning nor deleting
         `metrics.db` drops counted Community usage.
         """
-        thirty_days_ago = (datetime.now() - timedelta(days=30)).isoformat()
-        thirty_days_day = thirty_days_ago[:10]
+        thirty_days_ago = utc_cutoff_iso(days=30)
+        thirty_days_day = local_day_key(30)
         with self._get_connection() as conn:
             cursor = conn.cursor()
             if measured_only:
@@ -2202,18 +2273,18 @@ class MetricsTracker:
         """
         excluded = os.path.realpath(exclude_root) if exclude_root else ""
         try:
-            cutoff = datetime.now() - timedelta(minutes=float(max_age_min))
+            cutoff = utc_now_naive() - timedelta(minutes=float(max_age_min))
             with self._get_connection() as conn:
                 rows = conn.execute(
                     "SELECT timestamp, details FROM events "
                     "WHERE event_type = 'TURN_START' ORDER BY id DESC LIMIT 50"
                 ).fetchall()
             for row in rows:
-                try:
-                    if datetime.fromisoformat(str(row["timestamp"])) < cutoff:
-                        break
-                except Exception:
+                stored_ts = parse_stored_ts(row["timestamp"])
+                if stored_ts is None:
                     continue
+                if stored_ts < cutoff:
+                    break
                 try:
                     details = json.loads(row["details"] or "{}")
                 except Exception:
@@ -2280,10 +2351,10 @@ class MetricsTracker:
                     event_root = str(details.get("root") or "")
                     if not event_root:
                         continue
-                    try:
-                        age = datetime.now() - datetime.fromisoformat(str(row["timestamp"]))
-                    except Exception:
+                    stored_ts = parse_stored_ts(row["timestamp"])
+                    if stored_ts is None:
                         continue
+                    age = utc_now_naive() - stored_ts
                     if age > timedelta(minutes=30):
                         continue
                     anchor = row
@@ -2809,7 +2880,7 @@ class MetricsTracker:
         params: Tuple[Any, ...] = ()
         if days and int(days) > 0:
             window = " WHERE timestamp >= ?"
-            params = ((datetime.now() - timedelta(days=int(days))).isoformat(),)
+            params = (utc_cutoff_iso(days=int(days)),)
         try:
             with self._get_connection() as conn:
                 row = conn.cursor().execute(
@@ -2996,7 +3067,7 @@ class MetricsTracker:
         params = []
 
         if days is not None and days > 0:
-            cutoff_time = (datetime.now() - timedelta(days=days)).isoformat()
+            cutoff_time = utc_cutoff_iso(days=days)
             where_clauses.append("timestamp < ?")
             params.append(cutoff_time)
 
@@ -3140,7 +3211,7 @@ class MetricsTracker:
                 # 5. Delete pruned events
                 cursor.execute(f"DELETE FROM events WHERE {combined_where}", params)
 
-        cutoff_qd = (datetime.now() - timedelta(days=45)).strftime("%Y-%m-%d")
+        cutoff_qd = local_day_key(45)
         cutoff_banner = int(time.time()) - 30 * 86400
         with self._get_connection() as conn:
             conn.execute("DELETE FROM quota_daily WHERE day_key < ?", (cutoff_qd,))
@@ -3151,7 +3222,7 @@ class MetricsTracker:
             # Per-call spend rows follow the same retention as the events they
             # explain, with a hard cap for hosts that carry no timestamps.
             if days is not None and days > 0:
-                cutoff_iso = (datetime.now() - timedelta(days=days)).isoformat()
+                cutoff_iso = utc_cutoff_iso(days=days)
                 try:
                     conn.execute(
                         "DELETE FROM usage_turns WHERE ts <> '' AND ts < ?", (cutoff_iso,)

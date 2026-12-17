@@ -8,7 +8,7 @@ import os
 import json
 import base64
 import html as html_lib
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Dict, Any, List
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -31,6 +31,17 @@ RED = "\033[31m"
 MAGENTA = "\033[35m"
 BLUE = "\033[34m"
 DIM = "\033[2m"
+
+def _local_clock(stamp: Any) -> str:
+    """Stored timestamps are UTC: show the user's local wall-clock time."""
+    from tokensafe.timeutil import parse_stored_ts
+
+    parsed = parse_stored_ts(stamp)
+    if parsed is None:
+        text = str(stamp or "")
+        return text.split("T")[1][:8] if "T" in text else text
+    return parsed.replace(tzinfo=timezone.utc).astimezone().strftime("%H:%M:%S")
+
 
 def render_bar(percentage: float, width: int = 24) -> str:
     """Renders a visual ASCII progress bar."""
@@ -295,7 +306,7 @@ class Dashboard:
             out.append(f"  {DIM}No activity recorded yet.{RESET}")
         else:
             for ev in recent:
-                t_str = ev["timestamp"].split("T")[1][:8] if "T" in ev["timestamp"] else ev["timestamp"]
+                t_str = _local_clock(ev["timestamp"])
                 ev_type = ev["event_type"]
                 saved = ev["saved_tokens"]
                 pct_ev = ev["reduction_pct"]
@@ -443,7 +454,7 @@ class Dashboard:
         md.append("| Timestamp | Event Type | Basis | Scope | Tokens Before ➔ After | Saved |")
         md.append("| :--- | :--- | :--- | :--- | :--- | :--- |")
         for ev in recent:
-            t_str = ev["timestamp"].split("T")[1][:8] if "T" in ev["timestamp"] else ev["timestamp"]
+            t_str = _local_clock(ev["timestamp"])
             raw_details = ev.get("details")
             details = raw_details if isinstance(raw_details, dict) else {}
             scope = details.get("target_file") or details.get("action") or "General"
@@ -502,7 +513,7 @@ class Dashboard:
 
         recent_rows = ""
         for ev in recent:
-            t_str = html_lib.escape(str(ev["timestamp"].split("T")[1][:8] if "T" in ev["timestamp"] else ev["timestamp"]))
+            t_str = html_lib.escape(_local_clock(ev["timestamp"]))
             raw_details = ev.get("details")
             details = raw_details if isinstance(raw_details, dict) else {}
             scope = html_lib.escape(str(details.get("target_file") or details.get("action") or ev["event_type"]))
