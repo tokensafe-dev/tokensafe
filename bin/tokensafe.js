@@ -26,7 +26,7 @@ const MIN_PYTHON = [3, 10];
 // Only `cryptography` is required: license verification imports it on every
 // guarded call. tree-sitter grammars and Pillow are accelerators - the AST
 // backend falls back to stdlib heuristics when they are missing.
-const REQUIRED_DEPS = ['cryptography>=49.0.0'];
+const REQUIRED_DEPS = ['cryptography>=49.0.0', 'tomli>=2.0.1; python_version < "3.11"'];
 const OPTIONAL_DEPS = [
   'tree-sitter>=0.23',
   'tree-sitter-python',

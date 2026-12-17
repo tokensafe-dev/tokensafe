@@ -1157,8 +1157,8 @@ def _pyproject_requirements(path: str) -> List[str]:
     with open(path, "rb") as fh:
         raw = fh.read()
     try:
-        import tomllib  # Python 3.11+
-        data = tomllib.loads(raw.decode("utf-8", errors="replace"))
+        from tokensafe import toml_compat
+        data = toml_compat.loads(raw.decode("utf-8", errors="replace"))
     except Exception:
         # No TOML parser (or a broken file): every quoted string is a candidate.
         found = re.findall(r"\"([^\"\n]+)\"|'([^'\n]+)'", raw.decode("utf-8", errors="replace"))

@@ -29,3 +29,7 @@ tree-sitter-swift
 # Vision optimization (Pillow 13+ on Python 3.11+; 3.10 installs skip it and
 # macOS keeps the `sips` fallback)
 Pillow>=13.0.0; python_version >= "3.11"
+
+# TOML reader on 3.10 only (tomllib arrived in 3.11): doctor validates
+# config.toml with it, so a duplicate or broken table is reported there too.
+tomli>=2.0.1; python_version < "3.11"

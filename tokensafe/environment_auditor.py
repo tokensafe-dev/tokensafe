@@ -68,15 +68,18 @@ def _parse_codex_toml_servers(raw_bytes: bytes) -> Tuple[Dict[str, Any], Optiona
     text = raw_bytes.decode("utf-8", errors="replace")
     parse_err: Optional[str] = None
     try:
-        import tomllib
+        from tokensafe import toml_compat
+    except ImportError:
+        toml_compat = None
+    if toml_compat is not None:
         try:
-            loaded_toml = tomllib.loads(text)
+            loaded_toml = toml_compat.loads(text)
             mcp_tbl = loaded_toml.get("mcp_servers")
             return (dict(mcp_tbl) if isinstance(mcp_tbl, dict) else {}), None
+        except ImportError:
+            pass
         except Exception as exc:
             parse_err = str(exc)
-    except ImportError:
-        pass
 
     servers: Dict[str, Any] = {}
     for line in text.splitlines():
@@ -1657,8 +1660,8 @@ class EnvironmentAuditor:
                     shutil.copy2(p, f"{p}.backup")
                     try:
                         try:
-                            import tomllib
-                            tomllib.loads(cleaned)
+                            from tokensafe import toml_compat
+                            toml_compat.loads(cleaned)
                         except ImportError:
                             pass
                         with open(p, "w", encoding="utf-8") as f:
