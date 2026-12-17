@@ -336,6 +336,40 @@ def build_packages() -> bool:
     return True
 
 
+def verify_package_completeness(root: Optional[str] = None) -> Tuple[bool, List[str]]:
+    """Every .py file under tokensafe/ must actually ship in the wheel/sdist.
+
+    `[tool.setuptools.packages.find] include = ["tokensafe*"]` only picks up
+    directories with `__init__.py`, and a subpackage directory that loses its
+    `__init__.py` (or is new and not yet committed) is silently dropped from
+    the build: 5.16.x shipped without `tokensafe.format_parsers.compiler_errors`
+    and every user hit `No module named 'tokensafe.format_parsers.compiler_errors'`
+    at runtime while the dev tree looked fine. This check fails the release
+    instead of the user's machine.
+    """
+    root = root or PROJECT_ROOT
+    pkg_root = os.path.join(root, "tokensafe")
+    problems: List[str] = []
+    if not os.path.isdir(pkg_root):
+        return False, ["tokensafe/ package directory missing"]
+    for dirpath, dirnames, filenames in os.walk(pkg_root):
+        dirnames[:] = [d for d in dirnames if d not in ("__pycache__", "_bundle")]
+        py_files = [f for f in filenames if f.endswith(".py")]
+        if not py_files:
+            continue
+        rel = os.path.relpath(dirpath, root)
+        if rel != "tokensafe" and "__init__.py" not in filenames:
+            problems.append(f"{rel}: {len(py_files)} module(s) without __init__.py — setuptools will drop the whole directory")
+            continue
+        for name in py_files:
+            if name == "__init__.py":
+                continue
+            mod_path = os.path.join(dirpath, name)
+            if not os.access(mod_path, os.R_OK):
+                problems.append(f"{rel}/{name}: not readable, cannot be packaged")
+    return (len(problems) == 0), problems
+
+
 def verify_version_consistency(expected: Optional[str] = None) -> Tuple[bool, List[str]]:
     """Checks that every file the bumper touches actually carries `expected`
     (defaults to package.json version). Returns (ok, problems).
@@ -870,6 +904,13 @@ def run_release(target: str, otp: Optional[str] = None, no_bump: bool = False, s
     if not ok:
         print("❌ Current version files are inconsistent (run 'bump' or fix):")
         for p in problems:
+            print(f"   {p}")
+        sys.exit(1)
+
+    pkg_ok, pkg_problems = verify_package_completeness()
+    if not pkg_ok:
+        print("❌ Package tree has modules that would be dropped from the build:")
+        for p in pkg_problems[:10]:
             print(f"   {p}")
         sys.exit(1)
 

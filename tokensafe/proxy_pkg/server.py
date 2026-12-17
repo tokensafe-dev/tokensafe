@@ -1653,6 +1653,12 @@ def _warm_graph_background() -> None:
 
 
 def run_proxy(port: int = DEFAULT_PORT, host: str = DEFAULT_HOST):
+    # Idempotent: callers reach the daemon through main() or directly
+    # (desktop shell, python -c). The banner print below is not encodable
+    # on a cp1252 pipe, so the stream must be UTF-8 before it runs.
+    from tokensafe.stdio_io import ensure_utf8_stdio
+
+    ensure_utf8_stdio()
     _validate_bind_security(host)
     _warm_graph_background()
 
@@ -1720,6 +1726,13 @@ def run_proxy(port: int = DEFAULT_PORT, host: str = DEFAULT_HOST):
 
 
 def main():
+    from tokensafe.stdio_io import ensure_utf8_stdio
+
+    # The banner carries U+26A1: a cp1252 stdout (Windows console with a
+    # redirected pipe, which is how the installer starts the daemon) raised
+    # UnicodeEncodeError on that print and the process died before
+    # serve_forever(), so the proxy never answered a single request.
+    ensure_utf8_stdio()
     raw = sys.argv[1] if len(sys.argv) > 1 else str(DEFAULT_PORT)
     try:
         port = int(raw)

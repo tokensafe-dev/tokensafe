@@ -14,6 +14,12 @@ import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
+# Head-room between scoped_search's own deadline and the transport cut that
+# abandons the worker. Answer serialisation (markdown + coverage note + JSON
+# envelope) costs a few hundred ms on a large match set; without the reserve
+# the caller got a bare timeout instead of the partial answer.
+_SEARCH_TRANSPORT_RESERVE_S = 1.2
+
 from tokensafe import call_context as _call_context
 from tokensafe import oumv_policy
 from tokensafe import route_index
@@ -630,8 +636,12 @@ def handle_scoped_search(name: str, args: dict, tracker: Any, quota: dict, is_qu
 
     # One budget for the whole call (gitignore + walk + coverage), below the
     # transport's 8 s so the answer arrives instead of the timeout text.
+    # Reserve must be non-zero: with budget == transport cut (both 6.5 s) the
+    # worker was still serialising its answer when _execute_with_timeout fired,
+    # and the caller got "execution exceeded 6.5s timeout" with nothing at all.
     search_started = fget("time", time).monotonic()
-    search_budget = min(fget("_tool_timeout", _tool_timeout)("scoped_search", args), 6.5)
+    transport_budget = fget("_tool_timeout", _tool_timeout)("scoped_search", args)
+    search_budget = min(6.5, max(1.0, transport_budget - _SEARCH_TRANSPORT_RESERVE_S))
     res = fget("ScopedSearch", ScopedSearch).search(
         query=query,
         project_path=target_path,

@@ -4,6 +4,8 @@ the measured eval gate reads the harness verdict instead of guessing."""
 import importlib.util
 import json
 import os
+import shutil
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -84,6 +86,44 @@ class EvalGateTest(unittest.TestCase):
             source = handle.read()
         self.assertIn("if not run_eval_gate():", source)
         self.assertIn("'TOKENSAFE_EVAL_GATE'", source)
+
+
+class PackageCompletenessTest(unittest.TestCase):
+    """setuptools silently drops a subpackage directory that has no __init__.py;
+    5.16.x shipped without tokensafe.format_parsers.compiler_errors because of it."""
+
+    def _tree(self, files):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        for rel in files:
+            path = os.path.join(tmp, rel)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("x = 1\n")
+        return tmp
+
+    def test_regular_subpackage_passes(self):
+        tmp = self._tree([
+            "tokensafe/__init__.py",
+            "tokensafe/a.py",
+            "tokensafe/format_parsers/__init__.py",
+            "tokensafe/format_parsers/compiler_errors.py",
+        ])
+        ok, problems = release.verify_package_completeness(tmp)
+        self.assertTrue(ok, problems)
+
+    def test_subpackage_without_init_is_reported(self):
+        tmp = self._tree([
+            "tokensafe/__init__.py",
+            "tokensafe/format_parsers/compiler_errors.py",
+        ])
+        ok, problems = release.verify_package_completeness(tmp)
+        self.assertFalse(ok)
+        self.assertTrue(any("format_parsers" in p and "__init__.py" in p for p in problems), problems)
+
+    def test_real_tree_is_complete(self):
+        ok, problems = release.verify_package_completeness(REPO)
+        self.assertTrue(ok, problems)
 
 
 if __name__ == "__main__":

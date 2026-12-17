@@ -24,7 +24,12 @@ def flatten(suite):
 
 def grouped_by_module():
     """Ordered [(module_name, [tests])] in discovery order."""
-    import tests._isolation  # noqa: F401 - must run before any tokensafe import
+    try:
+        import tests._isolation  # noqa: F401 - must run before any tokensafe import
+    except ImportError:
+        # An installed build carries `tests/` without the isolation module;
+        # without this guard the runner died before collecting a single test.
+        pass
 
     discovered = unittest.TestLoader().discover(os.path.join(PROJECT_ROOT, "tests"),
                                                 top_level_dir=PROJECT_ROOT)

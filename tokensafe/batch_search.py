@@ -1154,6 +1154,21 @@ def execute_batch_search(
             "summary_md": "Error: queries array is empty."
         }
 
+    # A model that sends `queries: ["foo", "bar"]` — a bare string list — is
+    # asking for text searches. Left as strings every later `.get()` raised
+    # `'str' object has no attribute 'get'` and the whole batch returned one
+    # error per query (Antigravity 2026-12-07/12/15/16). Normalize first.
+    queries = [{"query": q} if isinstance(q, str) else q for q in queries]
+
+    # `glob` is the natural key for type='glob' (and `regex` for regex); the
+    # executor reads `pattern`, so treat a bare glob= as the pattern too.
+    for q in queries:
+        if not isinstance(q, dict):
+            continue
+        if not (q.get("pattern") or q.get("query")) and isinstance(q.get("glob"), str) and q["glob"].strip():
+            q["pattern"] = q["glob"]
+            q.setdefault("type", "glob")
+
     # Hosts/models sometimes send `regex` as the pattern key. Treat it as a
     # pattern and default the query type to regex unless the caller chose one.
     for q in queries:
@@ -1264,8 +1279,14 @@ def execute_batch_search(
     # Format into markdown summary
     md_lines: List[str] = [f"## TokenSafe Batch Search Report ({len(queries)} queries)"]
     for i, res in enumerate(results):
-        q_type = res.get("type", "search")
-        pattern = res.get("pattern", "")
+        q_type = res.get("type")
+        pattern = res.get("pattern")
+        if not q_type or not pattern:
+            # A crashed query carries no type/pattern; show what was asked,
+            # so the report is not eight lines of `[search] ``` `.
+            asked = queries[i] if isinstance(queries[i], dict) else {}
+            q_type = q_type or str(asked.get("type") or "search")
+            pattern = pattern or str(asked.get("pattern") or asked.get("query") or "")
         count = res.get("count", 0)
         err = res.get("error")
 

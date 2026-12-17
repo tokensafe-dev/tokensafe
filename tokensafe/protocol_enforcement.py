@@ -764,6 +764,56 @@ def native_edit_verdict(tool_name: str, tool_input: Dict[str, Any] = None,
     return _deny_or_advise(tracker, session_id, "edit", reason, None, workspace, raw)
 
 
+_NATIVE_WRITE_NAMES = frozenset({"write", "write_file", "write_to_file", "create_file"})
+
+
+def native_write_verdict(tool_name: str, tool_input: Dict[str, Any] = None,
+                         workspace: str = "", session_id: str = "",
+                         tracker: Optional[Any] = None) -> Dict[str, Any]:
+    """Whole-file native write over an existing code file redirected to apply_edits.
+
+    Antigravity built sessions call `write_file(Path, Content, Overwrite=true)`
+    5 485 times while every TokenSafe MCP tool together saw 1 241 calls: a
+    wholesale overwrite hides the diff, has no hunk anchor to verify and runs
+    no project tests. Creating a NEW file (no anchor to verify) and non-code
+    files (docs, data, configs) stay allowed. Strict-only, like the native
+    edit redirect: advising on every overwrite would spam default-mode sessions.
+    """
+    raw = str(tool_name or "").strip()
+    if not raw or is_tokensafe_mcp_tool(raw):
+        return _allow()
+    tail = re.split(r"[:/]+|__", raw.lower())[-1].strip()
+    if tail not in _NATIVE_WRITE_NAMES:
+        return _allow()
+    if not _options()["deny_native_edit"]:
+        return _allow()
+    payload = tool_input if isinstance(tool_input, dict) else {}
+    raw_path = ""
+    for key in ("file_path", "Path", "path", "FilePath", "TargetFile"):
+        val = payload.get(key)
+        if isinstance(val, str) and val.strip():
+            raw_path = val.strip()
+            break
+    if not raw_path:
+        return _allow()
+    path = os.path.abspath(os.path.join(workspace or os.getcwd(), raw_path))
+    if not _in_workspace(path, workspace):
+        return _allow()
+    if os.path.splitext(path)[1].lower() not in CODE_EXTS:
+        return _allow()
+    if not os.path.isfile(path):
+        return _allow()
+    if enforcement_mode() != MODE_DENY:
+        return _allow()
+    reason = (
+        "[TokenSafe MCP enforcement] Whole-file write to an existing code file blocked. Use "
+        "tokensafe:apply_edits(edits=[{path, hunks:[{target, replacement}]}]) — the same "
+        "change as hunks stays diffable, is verified and runs the project's tests in the "
+        "same call. A brand-new file is still allowed through write_file."
+    )
+    return _deny_or_advise(tracker, session_id, "write", reason, None, workspace, raw)
+
+
 def note_mcp_tool_used(tool_name: str, session_id: str = "",
                        tracker: Optional[Any] = None, agent: str = "") -> None:
     tool = normalize_mcp_tool(tool_name)
@@ -805,9 +855,11 @@ _EVENT_FOOTER_PRINTED = "FOOTER_PRINTED"
 _EVENT_FOOTER_REMINDER = "FOOTER_REMINDER"
 
 FOOTER_REMINDER_TEXT = (
-    "[TokenSafe footer] The previous turn used {tools} TokenSafe MCP tool(s) but did not call "
-    "session_context(action='turn'). Append that tool's footer at the end of every tool-using "
-    "turn; never print 'MCP not attached' unless session_context is absent from your tool list."
+    "[TokenSafe footer] The previous turn used {tools} TokenSafe MCP tool(s) but printed no footer. "
+    "Every TokenSafe tool result already carries the ⚡ **TokenSafe** line at its end — quote the one "
+    "from the last result you saw (or call session_context(action='turn') for the JSON) at the end "
+    "of every tool-using turn; never print 'MCP not attached' unless session_context is absent from "
+    "your tool list."
 )
 
 # The two failures need different instructions: calling session_context does
@@ -815,9 +867,10 @@ FOOTER_REMINDER_TEXT = (
 # still ends the turn without a footer. The user only ever sees the printed line
 # (2026-12-13: the tool was called and the reminder still blamed the call).
 FOOTER_UNPRINTED_TEXT = (
-    "[TokenSafe footer] The previous turn called session_context(action='turn') after {tools} "
-    "TokenSafe MCP tool(s) but did not print the footer it returned, so the user saw no numbers. "
-    "End every tool-using turn by quoting that footer line verbatim; never print 'MCP not "
+    "[TokenSafe footer] The previous turn used {tools} TokenSafe MCP tool(s) but did not print "
+    "the footer it already had (it arrives with every TokenSafe tool result, and "
+    "session_context(action='turn') returns it too), so the user saw no numbers. End every "
+    "tool-using turn by quoting the latest ⚡ **TokenSafe** line verbatim; never print 'MCP not "
     "attached' unless session_context is absent from your tool list."
 )
 

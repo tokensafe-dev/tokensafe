@@ -64,6 +64,39 @@ class Utf8StdioTest(unittest.TestCase):
         self.assertEqual(run.returncode, 0, run.stderr.decode("utf-8", "replace"))
         self.assertEqual(run.stdout.strip(), b"{}")
 
+    def test_the_proxy_banner_survives_a_cp1252_pipe(self):
+        """proxy.log 2026-12-16: six UnicodeEncodeError on the ⚡ banner.
+
+        The print sits before serve_forever(), so the daemon exited instead of
+        serving. A cp1252 stdout must not be able to do that."""
+        env = dict(os.environ, PYTHONIOENCODING="cp1252", PYTHONUTF8="0")
+        run = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import sys; from tokensafe.proxy_pkg.server import run_proxy; "
+                "from tokensafe.stdio_io import ensure_utf8_stdio; "
+                "ensure_utf8_stdio(); "
+                "print(f'\\n\u26a1 TokenSafe Local AI Proxy running')",
+            ],
+            capture_output=True,
+            env=env,
+            cwd=ROOT,
+        )
+        self.assertEqual(run.returncode, 0, run.stderr.decode("utf-8", "replace"))
+        self.assertIn("TokenSafe Local AI Proxy", run.stdout.decode("utf-8", "replace"))
+
+    def test_run_proxy_switches_stdout_to_utf8_before_the_banner(self):
+        """The banner is unencodable on cp1252; run_proxy must fix the stream first."""
+        import inspect
+
+        from tokensafe.proxy_pkg import server as proxy_server
+
+        source = inspect.getsource(proxy_server.run_proxy)
+        banner = source.index("TokenSafe Local AI Proxy running")
+        guard = source.index("ensure_utf8_stdio()")
+        self.assertLess(guard, banner, "ensure_utf8_stdio must run before the banner print")
+
     def test_the_mcp_server_answers_after_a_non_ascii_file_read(self):
         workdir = tempfile.mkdtemp(prefix="tokensafe_utf8_mcp_")
         target = os.path.join(workdir, "note.md")

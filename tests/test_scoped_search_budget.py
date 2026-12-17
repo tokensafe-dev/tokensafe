@@ -99,5 +99,30 @@ class TestBudgetPlumbing(unittest.TestCase):
         self.assertIn("1 MiB", str(result.get("error") or ""))
 
 
+class TestTransportReserve(unittest.TestCase):
+    """The search deadline must be strictly under the transport cut.
+
+    Antigravity 2026-12-15/16: 14 answers read "execution exceeded 6.5s
+    timeout" and carried no data, because the search and the transport were
+    both given 6.5 s — the worker was cut while serialising its answer.
+    """
+
+    def test_transport_outlives_the_search_deadline(self):
+        from tokensafe.mcp._shared import _tool_timeout
+
+        transport = _tool_timeout("scoped_search", {})
+        self.assertGreater(transport, 6.5, "no head-room above the 6.5 s search deadline")
+        self.assertGreaterEqual(transport - 6.5, 1.0)
+
+    def test_the_handler_asks_for_less_than_the_transport_allows(self):
+        import inspect
+
+        from tokensafe.mcp import search_tools
+
+        source = inspect.getsource(search_tools)
+        self.assertIn("_SEARCH_TRANSPORT_RESERVE_S", source)
+        self.assertEqual(search_tools._SEARCH_TRANSPORT_RESERVE_S, 1.2)
+
+
 if __name__ == "__main__":
     unittest.main()

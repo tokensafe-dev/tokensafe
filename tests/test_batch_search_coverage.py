@@ -111,5 +111,53 @@ class BatchReportTest(unittest.TestCase):
         self.assertNotIn("complete._", report["summary_md"])
 
 
+class StringQueryShapesTest(unittest.TestCase):
+    """`queries: ["foo", "bar"]` is a text batch, not eight crashes.
+
+    Antigravity 2026-12-07/12/15/16: every query in such a batch came back
+    `'str' object has no attribute 'get'` and the report printed an empty
+    `[search] ``` for each one.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="tokensafe_batch_str_")
+        with open(os.path.join(self.tmp, "alpha.ts"), "w", encoding="utf-8") as handle:
+            handle.write("export const value = 1\n")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_string_queries_are_routed_not_raised(self):
+        report = execute_batch_search(["export const", "no_such_symbol_xyz"], cwd=self.tmp)
+        self.assertTrue(report["success"], report)
+        self.assertNotIn("has no attribute 'get'", report["summary_md"])
+        self.assertEqual(report["query_count"], 2)
+        self.assertIn("export const", report["summary_md"])
+
+    def test_a_bare_glob_key_becomes_the_glob_pattern(self):
+        report = execute_batch_search(
+            [{"type": "glob", "glob": "*.ts"}], cwd=self.tmp
+        )
+        self.assertNotIn("Empty pattern", report["summary_md"])
+        self.assertIn("*.ts", report["summary_md"])
+        self.assertGreaterEqual(report["results"][0].get("count", 0), 1)
+
+    def test_a_crashed_query_still_shows_what_was_asked(self):
+        from tokensafe import batch_search
+
+        class Boom(Exception):
+            pass
+
+        def explode(*_args, **_kwargs):
+            raise Boom("str exploded")
+
+        with patch.object(batch_search, "_execute_single_query", explode):
+            report = execute_batch_search(
+                [{"query": "wanted_token", "type": "text"}], cwd=self.tmp
+            )
+        self.assertIn("wanted_token", report["summary_md"])
+        self.assertIn("str exploded", report["summary_md"])
+
+
 if __name__ == "__main__":
     unittest.main()

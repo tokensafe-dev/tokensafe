@@ -1566,6 +1566,7 @@ for _tool in TOOLS:
         FULL_TOOLS.append(_tool)
 
 def handle_tool_call(name: str, args: dict) -> dict:
+    name = fget("_canonical_tool_name", _canonical_tool_name)(name)
     if args is None or not isinstance(args, dict):
         args = {}
     # Bind this call to a host conversation when PreToolUse left a marker for
@@ -2011,7 +2012,57 @@ _TOOL_DISPATCH_TABLE = {
 }
 
 
+_QUALIFIED_TOOL_PREFIXES = (
+    "mcp__tokensafe__",
+    "mcp_tokensafe_tokensafe_",
+    "mcp_tokensafe_",
+    "tokensafe:",
+    "tokensafe_",
+)
+
+
+def _canonical_tool_name(name: str) -> str:
+    """Strip a host's server prefix from a tool name when the tail is a real tool.
+
+    Antigravity advertises `mcp_tokensafe_tokensafe_scoped_search` but the
+    model calls `mcp__tokensafe__scoped_search`; the server saw 9
+    `unknown tool` answers for names a human would call valid (2026-12-16).
+    """
+    raw = str(name or "").strip()
+    if not raw:
+        return raw
+    known = set(_TOOL_TITLES)
+    known.update(_TOOL_DISPATCH_TABLE)
+    known.update({"oumv_preview", "oumv_build", "oumv_cancel"})
+    if raw in known:
+        return raw
+    candidate = raw
+    for _ in range(4):
+        lowered = candidate.lower()
+        stripped = candidate
+        for prefix in _QUALIFIED_TOOL_PREFIXES:
+            if lowered.startswith(prefix):
+                stripped = candidate[len(prefix):]
+                break
+        if stripped == candidate:
+            # mcp__<server>__<tool> with an arbitrary server name.
+            if lowered.startswith("mcp__"):
+                rest = candidate[5:]
+                server, sep, tail = rest.partition("__")
+                if sep and tail:
+                    stripped = tail
+            if stripped == candidate:
+                break
+        if stripped in known:
+            return stripped
+        if stripped == candidate:
+            break
+        candidate = stripped
+    return raw
+
+
 def _dispatch_tool_call(name: str, args: dict) -> dict:
+    name = fget("_canonical_tool_name", _canonical_tool_name)(name)
     prep = _prepare_dispatch(name, args)
     if isinstance(prep, dict):
         return prep
@@ -2541,6 +2592,52 @@ def _call_conversation(call: Any) -> str:
         return ""
 
 
+_FOOTER_PIGGYBACK_TOOLS_SKIP = ("session_context", "expand_ref")
+
+
+def _footer_piggyback_enabled() -> bool:
+    return os.environ.get("TOKENSAFE_FOOTER_PIGGYBACK", "1").strip().lower() not in ("0", "false", "no", "off")
+
+
+def _attach_turn_footer(shaped: Any, tool_name: str, conversation_id: str) -> Any:
+    """Put the turn footer into the tool result, so no extra round-trip is needed.
+
+    The model had to call `session_context(action='turn')` after its last tool
+    just to receive the ⚡ line it then had to quote (398 such calls in the
+    84-session ZCode sample). The footer depends only on what has happened so
+    far, so it can ride on any result: the model quotes the one in the last
+    result it saw. Identical text across results is a prefix-cache hit, so the
+    repeated line is not paid at full price; `TOKENSAFE_FOOTER_PIGGYBACK=0`
+    turns it off.
+    """
+    if not conversation_id or tool_name in _FOOTER_PIGGYBACK_TOOLS_SKIP:
+        return shaped
+    if not isinstance(shaped, dict) or shaped.get("isError"):
+        return shaped
+    content = shaped.get("content")
+    if not isinstance(content, list):
+        return shaped
+    texts = [b for b in content if isinstance(b, dict) and b.get("type") == "text"]
+    if not texts:
+        return shaped
+    if any("⚡ **TokenSafe**" in str(b.get("text") or "") for b in texts):
+        return shaped
+    try:
+        tracker = fget("_get_safe_tracker", _get_safe_tracker)()
+        if tracker is None:
+            from tokensafe.metrics import MetricsTracker
+            tracker = MetricsTracker()
+        summary = tracker.get_turn_summary(conversation_id=conversation_id)
+        footer = str(summary.get("footer") or "")
+    except Exception:
+        return shaped
+    if not footer:
+        return shaped
+    last = texts[-1]
+    last["text"] = str(last.get("text") or "") + "\n\n" + footer
+    return shaped
+
+
 def _shape_result(tool_name: str, raw: Any, tool_args: Optional[Dict[str, Any]] = None,
                   conversation_id: str = "") -> dict:
     redacted = fget("_redact_result_secrets", _redact_result_secrets)(raw)
@@ -2585,6 +2682,8 @@ def _shape_result(tool_name: str, raw: Any, tool_args: Optional[Dict[str, Any]] 
         )
         if "[TokenSafe folded: #" in text or "TokenSafe Zero-Spill Guard" in text:
             fget("_forget_delivered_for_read", _forget_delivered_for_read)(tool_args)
+    if _footer_piggyback_enabled():
+        shaped = _attach_turn_footer(shaped, tool_name, conversation_id)
     return shaped
 
 
@@ -3193,6 +3292,7 @@ def run_mcp_server():
     from tokensafe.stdio_io import ensure_utf8_stdio
 
     ensure_utf8_stdio()
+    fget("_tee_stderr_to_log", _tee_stderr_to_log)()
     gset("_MCP_CLIENT_NAME", "")
     gset("_TOOLS_LISTED", False)
     gset("_CLIENT_HAS_ROOTS", False)
@@ -3324,6 +3424,84 @@ def run_mcp_server():
             pass
         fget("_drain_calls", _drain_calls)(fget("_drain_seconds", _drain_seconds)())
         gset("_SERVER_ACTIVE", False)
+
+
+_MCP_LOG_MAX_BYTES = 2 * 1024 * 1024
+
+
+class _StderrTee:
+    """Writes to the real stderr and to mcp.log, never raising."""
+
+    def __init__(self, primary, log_handle):
+        self._primary = primary
+        self._log = log_handle
+
+    def write(self, text):
+        try:
+            self._primary.write(text)
+        except Exception:
+            pass
+        try:
+            self._log.write(text)
+        except Exception:
+            pass
+        return len(text) if isinstance(text, str) else 0
+
+    def flush(self):
+        for stream in (self._primary, self._log):
+            try:
+                stream.flush()
+            except Exception:
+                pass
+
+    def isatty(self):
+        return False
+
+    def fileno(self):
+        return self._primary.fileno()
+
+    @property
+    def encoding(self):
+        return getattr(self._primary, "encoding", "utf-8")
+
+    def __getattr__(self, name):
+        return getattr(self._primary, name)
+
+
+def _tee_stderr_to_log() -> None:
+    """Give server stderr a durable home: <data dir>/mcp.log.
+
+    Hosts captured "server name tokensafe failed to load: exit status 1" and
+    "connection closed: calling tools/call" (Antigravity 2026-12-06..12) with
+    no traceback anywhere: the crashing process's stderr died with the pipe.
+    Tee, do not replace, so an interactive run still prints. Opt out with
+    TOKENSAFE_MCP_LOG=0.
+    """
+    try:
+        runtime_os = fget("os", os)
+        if str(runtime_os.environ.get("TOKENSAFE_MCP_LOG", "1")).strip().lower() in ("0", "off", "false", "no"):
+            return
+        from tokensafe.paths import resolve_data_dir
+
+        data_dir = resolve_data_dir()
+        runtime_os.makedirs(data_dir, exist_ok=True)
+        log_path = runtime_os.path.join(data_dir, "mcp.log")
+        try:
+            if runtime_os.path.getsize(log_path) > _MCP_LOG_MAX_BYTES:
+                with open(log_path, "rb") as handle:
+                    handle.seek(-_MCP_LOG_MAX_BYTES // 2, runtime_os.SEEK_END)
+                    tail = handle.read()
+                with open(log_path, "wb") as handle:
+                    handle.write(tail)
+        except OSError:
+            pass
+        handle = open(log_path, "a", encoding="utf-8", errors="replace")
+        current = fget("sys", sys).stderr
+        if isinstance(current, _StderrTee):
+            return
+        gset("sys", sys).stderr = _StderrTee(current, handle)
+    except Exception:
+        pass
 
 
 def main():
