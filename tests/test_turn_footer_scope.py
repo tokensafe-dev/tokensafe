@@ -185,7 +185,7 @@ class TestFooterUnits(unittest.TestCase):
 
     def test_footer_reminders_forbid_service_details(self):
         from tokensafe import protocol_enforcement as pe
-        for text in (pe.FOOTER_REMINDER_TEXT, pe.FOOTER_UNPRINTED_TEXT):
+        for text in (pe.FOOTER_REMINDER_TEXT, pe.FOOTER_UNPRINTED_TEXT, pe.FOOTER_PLACEHOLDER_TEXT):
             low = text.lower()
             self.assertIn("only that ⚡ line itself", low, text)
             self.assertIn("no hashes", low, text)
