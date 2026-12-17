@@ -623,6 +623,13 @@ def handle_scoped_search(name: str, args: dict, tracker: Any, quota: dict, is_qu
     max_res = fget("_safe_int", _safe_int)(args.get("max_results"), 25, lo=1, hi=100)
     c_sens = bool(args.get("case_sensitive", False))
     raw_regex = args.get("use_regex")
+    mode_arg = str(args.get("mode") or "").strip().lower() or None
+    kind_arg = str(args.get("kind")).strip() if args.get("kind") not in (None, "") else None
+    _raw_boost = args.get("graph_boost")
+    graph_boost_arg = True if _raw_boost is None else (
+        _raw_boost if isinstance(_raw_boost, bool)
+        else str(_raw_boost).strip().lower() not in ("0", "false", "no", "off")
+    )
     if query_alias_regex and raw_regex is None and not str(args.get("mode") or "").strip():
         # The `regex` key is a pattern, not a literal text query.
         raw_regex = True
@@ -652,6 +659,9 @@ def handle_scoped_search(name: str, args: dict, tracker: Any, quota: dict, is_qu
         per_file=fget("_safe_int", _safe_int)(args.get("per_file"), 0, lo=0, hi=100),
         target_file=single_file,
         timeout_seconds=search_budget,
+        mode=mode_arg,
+        kind=kind_arg,
+        graph_boost=graph_boost_arg,
     )
     # Wrong-root rescue: no explicit root and zero hits is exactly the
     # signature of a shared MCP server whose cwd belongs to another repo.
@@ -680,6 +690,9 @@ def handle_scoped_search(name: str, args: dict, tracker: Any, quota: dict, is_qu
                 per_file=fget("_safe_int", _safe_int)(args.get("per_file"), 0, lo=0, hi=100),
                 target_file=single_file,
                 timeout_seconds=max(1.0, min(2.5, rescue_left - 0.5)),
+                mode=mode_arg,
+                kind=kind_arg,
+                graph_boost=graph_boost_arg,
             )
         if retried is not None and retried.get("success", True) and retried.get("total_matches"):
             retried["markdown"] = (
@@ -761,7 +774,8 @@ def handle_batch_search(name: str, args: dict, tracker: Any, quota: dict, is_quo
                 q_spec["type"] = args.get("type")
             has_explicit_root = bool(args.get("root") or args.get("cwd") or args.get("project_path"))
             for key in ("path", "glob", "file_type", "scope", "output_mode",
-                        "case_sensitive", "max_results", "use_regex"):
+                        "case_sensitive", "max_results", "use_regex",
+                        "kind", "graph_boost"):
                 if key == "path" and not has_explicit_root:
                     continue
                 if args.get(key) is not None:

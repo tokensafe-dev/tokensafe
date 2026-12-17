@@ -947,6 +947,34 @@ def _execute_single_query(
         res = _run_git_query(pattern, git_cwd, max_results=max_res, budget=budget)
         return {"type": "git", "pattern": pattern, **res}
 
+    if q_type == "symbol":
+        symbol_root = os.path.normpath(os.path.join(cwd, str(path_filter))) if path_filter else cwd
+        raw_boost = query_dict.get("graph_boost")
+        graph_boost = True if raw_boost is None else (
+            raw_boost if isinstance(raw_boost, bool)
+            else str(raw_boost).strip().lower() not in ("0", "false", "no", "off")
+        )
+        res = ScopedSearch.symbol_search(
+            pattern,
+            project_path=symbol_root,
+            scope=scope,
+            max_results=max_res,
+            per_file=int(query_dict.get("per_file") or 0),
+            kind=query_dict.get("kind"),
+            graph_boost=graph_boost,
+        )
+        symbol_matches = res.get("matches") or []
+        base = {
+            "type": "symbol",
+            "pattern": pattern,
+            "source": res.get("source") or "symbol_index",
+            "truncated": bool(res.get("truncated")),
+            "partial": bool(res.get("partial")),
+        }
+        if output_mode == "count":
+            return {**base, "count": len(symbol_matches)}
+        return {**base, "matches": symbol_matches, "count": len(symbol_matches)}
+
     if q_type == "glob":
         try:
             matched_paths, scanned, total = _run_glob_search(

@@ -570,7 +570,7 @@ def handle(event: str, payload: dict, agent: str = AGENT) -> dict:
         try:
             from tokensafe.delegation import is_agent_tool, record_from_hook
             if is_agent_tool(tool):
-                record_from_hook(payload)
+                record_from_hook(payload, agent=agent)
         except Exception:
             pass
         return {}

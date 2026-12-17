@@ -243,6 +243,7 @@ class ScopedSearch:
         scope: str,
         max_results: int,
         per_file: int,
+        graph_boost: bool = True,
     ) -> Optional[Dict[str, Any]]:
         """One symbol-index answer, or None when the corpus must be asked.
 
@@ -257,6 +258,7 @@ class ScopedSearch:
         matches = cls._symbol_matches(query, root_dir, scope, max_results, per_file, graph=graph)
         if matches is None:
             return None
+        matches = cls._apply_symbol_boost(matches, root_dir, graph_boost)
         hit_files = {m["file"] for m in matches}
         indexed = 0
         try:
@@ -315,6 +317,7 @@ class ScopedSearch:
                 "stale": stale,
             },
             "matches": matches,
+            "graph_boosted": bool(graph_boost and cls._hub_scores(root_dir)),
             "markdown": markdown,
         }
 
@@ -349,29 +352,111 @@ class ScopedSearch:
         graph index held it. Returns None when this is not a symbol-shaped query or
         no cache exists — the caller then falls back to the bounded disk scan.
 
-        ``graph`` is loaded once per query by the caller, so an identifier search
-        deserializes the index exactly once instead of twice.
+        The SQL `symbols` table answers first when the index exists; the in-memory
+        graph scan stays as the fallback for caches without the index DB.
         """
         if not re.fullmatch(r"[A-Za-z_$][\w$]{2,}", query or ""):
             return None
+        sql_matches = cls._symbol_rows_sql(
+            query, root_dir, scope, max_results, per_file, mode="identifier"
+        )
+        if sql_matches is not None:
+            return sql_matches or None
         if graph is None:
             return None
+        matches = cls._symbol_scan(
+            graph, query, scope, max_results, per_file, mode="identifier"
+        )
+        return matches or None
+
+    @classmethod
+    def _symbol_rows_sql(
+        cls,
+        query: str,
+        root_dir: str,
+        scope: str,
+        max_results: int,
+        per_file: int,
+        kind: Optional[str] = None,
+        mode: str = "auto",
+    ) -> Optional[List[Dict[str, Any]]]:
+        """Symbol matches from the `symbols` table; None when no index DB exists."""
+        try:
+            from tokensafe.context_index import ContextIndex, index_db_path
+            db_path = index_db_path(root_dir)
+            if not os.path.isfile(db_path):
+                return None
+            index = ContextIndex(root_dir, db_path=db_path)
+            rows = index.find_symbols(
+                query, limit=max(200, max_results * 8), kind=kind, mode=mode
+            )
+        except Exception:
+            return None
+        per_file_cap = cls._resolve_per_file(per_file, max_results)
+        counts: Dict[str, int] = {}
+        matches: List[Dict[str, Any]] = []
+        for row in rows:
+            rel = str(row.get("file") or "")
+            if not rel or not cls.is_match_file(os.path.basename(rel), rel, scope):
+                continue
+            if len(matches) >= max_results:
+                break
+            seen = counts.get(rel, 0)
+            if seen >= per_file_cap:
+                continue
+            counts[rel] = seen + 1
+            text = f"{row.get('kind') or 'symbol'} {row.get('name') or ''}".strip()
+            signature = row.get("signature")
+            if signature:
+                text += f" — {signature}"
+            if len(text) > 100:
+                text = text[:97] + "..."
+            matches.append({"file": rel, "line": row.get("line_start") or 0, "text": text})
+        return matches
+
+    @classmethod
+    def _symbol_scan(
+        cls,
+        graph,
+        query: str,
+        scope: str,
+        max_results: int,
+        per_file: int,
+        mode: str = "identifier",
+        kind: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """In-memory symbol lookup, used when the SQL index is unavailable."""
         q = query.lower()
         suffix_ok = any(ch.isupper() for ch in query) or "_" in query
+        want_kind = str(kind or "").strip().lower()
         hits = []
         for sym in graph.symbols.values():
             name = sym.name.lower()
-            if name == q:
-                rank = 0
-            elif suffix_ok and name.endswith(q):
-                rank = 1
+            if mode == "identifier":
+                if name == q:
+                    rank = 0
+                elif suffix_ok and name.endswith(q):
+                    rank = 1
+                else:
+                    continue
             else:
+                if name == q:
+                    rank = 0
+                elif name.startswith(q):
+                    rank = 2
+                elif suffix_ok and name.endswith(q):
+                    rank = 3
+                elif q in name:
+                    rank = 4
+                else:
+                    continue
+            if want_kind and str(getattr(sym, "kind", "") or "").lower() != want_kind:
                 continue
             if not cls.is_match_file(os.path.basename(sym.file_path), sym.file_path, scope):
                 continue
             hits.append((rank, sym))
         if not hits:
-            return None
+            return []
         hits.sort(key=lambda item: (item[0], item[1].file_path, item[1].line_start))
         per_file_cap = cls._resolve_per_file(per_file, max_results)
         per_file_counts: Dict[str, int] = {}
@@ -392,6 +477,168 @@ class ScopedSearch:
         return matches
 
     @classmethod
+    def symbol_search(
+        cls,
+        query: str,
+        project_path: Optional[str] = None,
+        scope: str = "all",
+        max_results: int = 25,
+        per_file: int = 0,
+        kind: Optional[str] = None,
+        graph_boost: bool = True,
+    ) -> Dict[str, Any]:
+        """Explicit symbol search over the `symbols` table (mode='symbol')."""
+        query = str(query or "").strip()
+        if not query:
+            return {
+                "success": False,
+                "error": "Query string cannot be empty",
+                "matches": [],
+                "total_matches": 0,
+                "markdown": "No search query provided."
+            }
+        root_dir = os.path.abspath(project_path or os.getcwd())
+        if not os.path.isdir(root_dir):
+            return {
+                "success": False,
+                "error": f"Invalid project path: {root_dir}",
+                "matches": [],
+                "total_matches": 0,
+                "markdown": f"Invalid project path: {root_dir}"
+            }
+        scope = (scope or "all").lower().strip()
+        if max_results is None or isinstance(max_results, bool):
+            max_results = 25
+        else:
+            try:
+                max_results = min(100, max(1, int(max_results)))
+            except (TypeError, ValueError):
+                max_results = 25
+        kind_filter = str(kind).strip() if kind not in (None, "") else None
+
+        matches = cls._symbol_rows_sql(
+            query, root_dir, scope, max_results, per_file, kind=kind_filter, mode="auto"
+        )
+        source = "symbol_index"
+        if matches is None:
+            graph = cls._graph_symbol_index(root_dir)
+            if graph is not None:
+                matches = cls._symbol_scan(
+                    graph, query, scope, max_results, per_file, mode="auto", kind=kind_filter
+                )
+            else:
+                matches = []
+        matches = cls._apply_symbol_boost(matches, root_dir, graph_boost)
+
+        graph = cls._graph_symbol_index(root_dir)
+        indexed = 0
+        age: Optional[float] = None
+        if graph is not None:
+            try:
+                indexed = len(set(graph.file_stats) | set(graph.file_symbols))
+            except Exception:
+                indexed = 0
+            if getattr(graph, "last_scanned", 0):
+                age = max(0.0, time.time() - float(graph.last_scanned))
+        try:
+            ttl = float(os.environ.get("TOKENSAFE_GRAPH_TTL", "60.0"))
+        except ValueError:
+            ttl = 60.0
+        stale = bool(age is not None and age > ttl)
+        stopped = "index_stale" if stale else "index_only"
+        hit_files = {m["file"] for m in matches}
+        markdown = cls._render_markdown(
+            query, matches, indexed or len(hit_files), False, max_results,
+            hit_files=hit_files, scope=scope, root_dir=root_dir,
+            total_files=indexed or len(hit_files),
+            stopped_reason=stopped,
+            coverage_complete=False,
+            coverage_source=source,
+        )
+        if not matches:
+            markdown += f"\n_No symbol matched '{query}' in the index."
+        if indexed:
+            age_note = f", index age {int(age)}s" if age is not None else ""
+            if stale:
+                age_note += " — stale, refresh with any graph tool"
+            markdown += f"\n_Answered from the symbol table ({indexed} indexed files{age_note})._"
+        return {
+            "success": True,
+            "query": query,
+            "scope": scope,
+            "source": source,
+            "path_is_file": False,
+            "files_matched": len(hit_files),
+            "scanned_files": indexed or len(hit_files),
+            "total_files": indexed or len(hit_files),
+            "total_matches": len(matches),
+            "overflow_matches": 0,
+            "per_file_cap": cls._resolve_per_file(per_file, max_results),
+            "timed_out": False,
+            "partial": False,
+            "truncated": len(matches) >= max_results,
+            "index_age_s": None if age is None else round(age, 3),
+            "stale": stale,
+            "coverage": {
+                "complete": False,
+                "stopped_reason": stopped,
+                "source": source,
+                "index_only": True,
+                "indexed_files": indexed,
+                "index_age_s": None if age is None else round(age, 3),
+                "stale": stale,
+            },
+            "matches": matches,
+            "graph_boosted": bool(graph_boost and cls._hub_scores(root_dir)),
+            "markdown": markdown,
+        }
+
+    @classmethod
+    def _apply_symbol_boost(
+        cls, matches: List[Dict[str, Any]], root_dir: str, graph_boost: bool
+    ) -> List[Dict[str, Any]]:
+        """Stable reorder of symbol matches by graph hub centrality (item 3)."""
+        if not matches or not graph_boost:
+            return matches
+        hubs = cls._hub_scores(root_dir)
+        if not hubs:
+            return matches
+        indexed = list(enumerate(matches))
+        indexed.sort(key=lambda pair: (-hubs.get(str(pair[1].get("file") or ""), 0.0), pair[0]))
+        return [m for _, m in indexed]
+
+    @classmethod
+    def _hub_scores(cls, root_dir: str) -> Dict[str, float]:
+        """Cache-only file hub scores; {} when the graph cache is absent."""
+        try:
+            from tokensafe.graph_engine import GraphEngine
+            graph = GraphEngine.get_cached(root_dir)
+            if graph is None:
+                return {}
+            getter = getattr(graph, "get_hub_scores", None)
+            return getter() if callable(getter) else {}
+        except Exception:
+            return {}
+
+    @classmethod
+    def _boost_text_candidates(
+        cls, candidates: List[Dict[str, Any]], hubs: Dict[str, float]
+    ) -> List[Dict[str, Any]]:
+        """Rank-fusion reorder: 0.75 * normalized BM25 position + 0.25 * hub score."""
+        total = len(candidates)
+        if total <= 1:
+            return candidates
+
+        def _score(pair: Tuple[int, Dict[str, Any]]) -> Tuple[float, int]:
+            idx, row = pair
+            bm25_pos = 1.0 - (idx / (total - 1))
+            hub = hubs.get(str(row.get("file") or ""), 0.0)
+            return (0.75 * bm25_pos + 0.25 * hub, -idx)
+
+        ranked = sorted(enumerate(candidates), key=_score, reverse=True)
+        return [row for _, row in ranked]
+
+    @classmethod
     def search(
         cls,
         query: str,
@@ -403,6 +650,9 @@ class ScopedSearch:
         per_file: int = 0,
         target_file: Optional[str] = None,
         timeout_seconds: float = 4.0,
+        mode: Optional[str] = None,
+        kind: Optional[str] = None,
+        graph_boost: bool = True,
     ) -> Dict[str, Any]:
         """Executes a bounded code/config search.
 
@@ -459,6 +709,12 @@ class ScopedSearch:
             except (TypeError, ValueError):
                 max_results = 25
 
+        if str(mode or "").strip().lower() == "symbol":
+            return cls.symbol_search(
+                query, project_path=root_dir, scope=scope, max_results=max_results,
+                per_file=per_file, kind=kind, graph_boost=graph_boost,
+            )
+
         # Compile search pattern
         flags = 0 if case_sensitive else re.IGNORECASE
         try:
@@ -485,6 +741,7 @@ class ScopedSearch:
             query, root_dir, scope, pattern, regex_mode, auto_regex,
             case_sensitive, max_results, per_file, target_file,
             timeout_seconds=max(0.5, _left()),
+            graph_boost=graph_boost,
         )
         # A literal pass that found nothing for a pattern written in regex
         # syntax ('A|B', '\bfoo', 'a.*b') almost always meant the regex: retry
@@ -517,6 +774,7 @@ class ScopedSearch:
                 query, root_dir, scope, re.compile(query, flags), True, False,
                 case_sensitive, max_results, per_file, target_file,
                 timeout_seconds=max(0.5, _left()),
+                graph_boost=graph_boost,
             )
             if retry.get("success", True) and retry.get("total_matches"):
                 retry["retried_as_regex"] = True
@@ -559,6 +817,7 @@ class ScopedSearch:
         per_file: int,
         target_file: Optional[str],
         timeout_seconds: float = 4.0,
+        graph_boost: bool = True,
     ) -> Dict[str, Any]:
         """Runs one compiled pattern: single file, symbol index + text, or text."""
         # `path` pointing at a file must search that file, never its parent
@@ -584,12 +843,13 @@ class ScopedSearch:
         # but usages and string mentions still follow it (see _merge_symbol_text).
         symbol_result = None
         if not regex_mode and not case_sensitive:
-            symbol_result = cls._symbol_lookup(query, root_dir, scope, max_results, per_file)
+            symbol_result = cls._symbol_lookup(query, root_dir, scope, max_results, per_file, graph_boost=graph_boost)
         if symbol_result is None:
             return cls._text_search(
                 query, root_dir, scope, pattern, regex_mode, auto_regex,
                 case_sensitive, max_results, per_file,
                 timeout_seconds=timeout_seconds,
+                graph_boost=graph_boost,
             )
         if len(symbol_result["matches"]) >= max_results:
             return symbol_result
@@ -599,6 +859,7 @@ class ScopedSearch:
             query, root_dir, scope, pattern, regex_mode, auto_regex,
             case_sensitive, max_results, per_file,
             timeout_seconds=max(0.5, timeout_seconds * 0.6),
+            graph_boost=graph_boost,
         )
         return cls._merge_symbol_text(symbol_result, text_result, root_dir, scope, max_results, per_file)
 
@@ -615,6 +876,7 @@ class ScopedSearch:
         max_results: int,
         per_file: int,
         timeout_seconds: float = 4.0,
+        graph_boost: bool = True,
     ) -> Dict[str, Any]:
         """Plain-text answer: the FTS trigram index first, then the bounded disk walk."""
         path_like = cls._looks_like_path_query(query)
@@ -635,10 +897,15 @@ class ScopedSearch:
                     for rel in path_rels[:max_results]:
                         per_file_counts[rel] = per_file_counts.get(rel, 0) + 1
                 content_matches: List[Dict[str, Any]] = []
-                for r in fts_results:
+                candidates = [
+                    r for r in fts_results
+                    if cls.is_match_file(os.path.basename(r["file"]), r["file"], scope)
+                ]
+                hubs = cls._hub_scores(root_dir) if graph_boost else {}
+                if hubs and candidates:
+                    candidates = cls._boost_text_candidates(candidates, hubs)
+                for r in candidates:
                     f_rel = r["file"]
-                    if not cls.is_match_file(os.path.basename(f_rel), f_rel, scope):
-                        continue
                     if len(content_matches) >= max_results:
                         break
                     seen = per_file_counts.get(f_rel, 0)
@@ -688,6 +955,7 @@ class ScopedSearch:
                         "scope": scope,
                         "source": "fts_trigram",
                         "path_is_file": False,
+                        "graph_boosted": bool(hubs),
                         "files_matched": len(fts_hit_files),
                         "scanned_files": coverage_files,
                         "total_files": coverage_files,

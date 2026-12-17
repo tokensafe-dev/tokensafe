@@ -135,6 +135,16 @@ def handle(event: str, payload: dict) -> dict:
         return {"continue": True}
 
     if event in ("afterFileEdit", "postToolUse"):
+        # A delegated task returned: fold the child's rollout into a digest for the
+        # next turn (best-effort; Cursor payloads vary by event).
+        try:
+            from tokensafe.delegation import is_agent_tool, record_from_hook
+            _tc = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
+            _tool = str(payload.get("tool_name") or payload.get("toolName") or payload.get("tool") or _tc.get("name") or "")
+            if is_agent_tool(_tool):
+                record_from_hook(payload, agent=AGENT)
+        except Exception:
+            pass
         try:
             fp = str(payload.get("file_path") or payload.get("path") or "")
             if fp:

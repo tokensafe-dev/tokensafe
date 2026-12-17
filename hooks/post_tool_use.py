@@ -183,7 +183,7 @@ def main():
             try:
                 from tokensafe.delegation import is_agent_tool, record_from_hook
                 if is_agent_tool(tool_name):
-                    record_from_hook(payload)
+                    record_from_hook(payload, agent="antigravity")
             except Exception:
                 pass
 

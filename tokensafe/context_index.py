@@ -375,6 +375,7 @@ class ContextIndex:
                 con.execute("CREATE TABLE IF NOT EXISTS file_meta (rel_path TEXT PRIMARY KEY, mtime REAL, size INTEGER)")
                 try:
                     con.execute("CREATE INDEX IF NOT EXISTS idx_symbols_name ON symbols(name)")
+                    con.execute("CREATE INDEX IF NOT EXISTS idx_symbols_name_nocase ON symbols(name COLLATE NOCASE)")
                     con.execute("CREATE INDEX IF NOT EXISTS idx_endpoints_route ON api_endpoints(route)")
                     # Per-file deletes on tables whose key does not lead with rel_path.
                     con.execute("CREATE INDEX IF NOT EXISTS idx_symbols_rel_path ON symbols(rel_path)")
@@ -915,30 +916,63 @@ class ContextIndex:
             con.close()
 
     # ------------------------------------------------------------- reads
-    def find_symbols(self, name: str, limit: int = 20) -> List[Dict[str, Any]]:
-        """Exact, then case-insensitive, then suffix/prefix lookups."""
-        if not name:
+    def find_symbols(self, name: str, limit: int = 20, kind: Optional[str] = None, mode: str = "auto") -> List[Dict[str, Any]]:
+        """Exact, then case-insensitive, then prefix/suffix/contains lookups.
+
+        mode="identifier" keeps the declaration-lookup contract (exact name, plus
+        a suffix match only for CamelCase/underscore queries); mode="auto"
+        also accepts prefix and contains matches, ranked after the exact ones.
+        """
+        query = str(name or "").strip()
+        if not query:
             return []
+        norm_mode = str(mode or "auto").lower().strip()
+        escaped = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        nocase = query.lower()
+        prefix = escaped + "%"
+        suffix = "%" + escaped
+        contains = "%" + escaped + "%"
+        suffix_ok = norm_mode != "identifier" or any(ch.isupper() for ch in query) or "_" in query
+
+        rank_cases = ["WHEN name = ? THEN 0", "WHEN name = ? COLLATE NOCASE THEN 1"]
+        rank_params: List[Any] = [query, nocase]
+        where = ["name = ? COLLATE NOCASE"]
+        where_params: List[Any] = [nocase]
+        if norm_mode == "identifier":
+            if suffix_ok:
+                rank_cases.append("WHEN name LIKE ? ESCAPE '\\' COLLATE NOCASE THEN 3")
+                rank_params.append(suffix)
+                where.append("name LIKE ? ESCAPE '\\' COLLATE NOCASE")
+                where_params.append(suffix)
+        else:
+            rank_cases.extend([
+                "WHEN name LIKE ? ESCAPE '\\' COLLATE NOCASE THEN 2",
+                "WHEN name LIKE ? ESCAPE '\\' COLLATE NOCASE THEN 3",
+                "WHEN name LIKE ? ESCAPE '\\' COLLATE NOCASE THEN 4",
+            ])
+            rank_params.extend([prefix, suffix, contains])
+            where.extend([
+                "name LIKE ? ESCAPE '\\' COLLATE NOCASE",
+                "name LIKE ? ESCAPE '\\' COLLATE NOCASE",
+                "name LIKE ? ESCAPE '\\' COLLATE NOCASE",
+            ])
+            where_params.extend([prefix, suffix, contains])
+
         sql = (
-            "SELECT sym_key, rel_path, name, kind, line_start, line_end, signature FROM symbols "
-            "WHERE name = ? OR name = ? COLLATE NOCASE OR name LIKE ? OR name LIKE ? "
-            "ORDER BY CASE WHEN name = ? THEN 0 WHEN name = ? COLLATE NOCASE THEN 1 "
-            "WHEN name LIKE ? THEN 2 ELSE 3 END, length(name), sym_key LIMIT ?"
+            "SELECT sym_key, rel_path, name, kind, line_start, line_end, signature, "
+            "CASE " + " ".join(rank_cases) + " ELSE 9 END AS match_rank FROM symbols WHERE ("
+            + " OR ".join(where) + ")"
         )
-        params = (
-            name,
-            name,
-            f"%{name}",
-            f"%{name}",
-            name,
-            name,
-            f"%{name}",
-            int(limit),
-        )
+        params: List[Any] = list(rank_params) + list(where_params)
+        if kind:
+            sql += " AND lower(kind) = lower(?)"
+            params.append(str(kind).strip())
+        sql += " ORDER BY match_rank, length(name), sym_key LIMIT ?"
+        params.append(int(limit))
         try:
             con = self._connect()
             try:
-                rows = con.execute(sql, params).fetchall()
+                rows = con.execute(sql, tuple(params)).fetchall()
             finally:
                 con.close()
         except sqlite3.Error:

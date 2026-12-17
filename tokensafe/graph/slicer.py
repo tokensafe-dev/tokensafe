@@ -60,12 +60,8 @@ class _SymbolNameIndex:
 
 
 class _GraphSlicerMixin:
-    def get_god_nodes(self, top_n: int = 5) -> List[Dict[str, Any]]:
-        """
-        Calculates architectural hub centrality across files.
-        Prioritizes resolved file-to-file imports and import-verified symbol calls,
-        and downweights test files when production files are present.
-        """
+    def _god_scores(self) -> Dict[str, Dict[str, Any]]:
+        """Per-file centrality scores (internal `_rank` included)."""
         has_prod_files = any(not _is_test_file(p) and not _is_generated_file(p) for p in self.file_symbols.keys())
         has_resolved_imports = any(
             t.startswith("file:")
@@ -112,12 +108,57 @@ class _GraphSlicerMixin:
                 "symbols_count": len(self.file_symbols.get(rel_path, [])),
                 "_rank": rank_score,
             }
+        return scores
 
-        ranked = sorted(scores.values(), key=lambda x: (x["_rank"], x["centrality"]), reverse=True)
+    def get_god_nodes(self, top_n: int = 5) -> List[Dict[str, Any]]:
+        """
+        Calculates architectural hub centrality across files.
+        Prioritizes resolved file-to-file imports and import-verified symbol calls,
+        and downweights test files when production files are present.
+        """
+        ranked = sorted(self._god_scores().values(), key=lambda x: (x["_rank"], x["centrality"]), reverse=True)
         result = []
         for item in ranked[:top_n]:
             item.pop("_rank", None)
             result.append(item)
+        return result
+
+    def get_hub_scores(self) -> Dict[str, float]:
+        """Normalized 0..1 hub score per file for search ranking (cached).
+
+        Hub files keep their normalized rank score; files one import hop away
+        (importing a hub or imported by it) get half the hub's score, so ranking
+        favours both the hub and its neighbours without crawling anything.
+        """
+        key = (id(self._state), id(self.edges), len(self.symbols), len(self.file_symbols))
+        cached = getattr(self, "_hub_scores_cache", None)
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        scores = self._god_scores()
+        raw: Dict[str, float] = {}
+        for rel_path, info in scores.items():
+            raw[rel_path] = float(info.get("_rank") or 0.0)
+        spread = dict(raw)
+        for rel_path, value in raw.items():
+            if value <= 0:
+                continue
+            file_node = f"file:{rel_path}"
+            neighbours: Set[str] = set()
+            for src in self.rev_edges.get(file_node, set()):
+                if src.startswith("file:"):
+                    neighbours.add(src[5:])
+            for tgt in self.edges.get(file_node, set()):
+                if tgt.startswith("file:"):
+                    neighbours.add(tgt[5:])
+            for neighbour in neighbours:
+                if neighbour in raw and value * 0.5 > spread.get(neighbour, 0.0):
+                    spread[neighbour] = value * 0.5
+        peak = max(spread.values()) if spread else 0.0
+        result = {
+            rel: (round(val / peak, 6) if peak > 0 else 0.0)
+            for rel, val in spread.items() if val > 0
+        }
+        self._hub_scores_cache = (key, result)
         return result
 
     # -------------------------------------------------------------

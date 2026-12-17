@@ -312,6 +312,14 @@ def handle(event: str, payload: dict) -> dict:
                             )
         except Exception:
             pass
+        # A delegated task returned: fold the child's rollout into a digest for the
+        # next turn instead of letting the orchestrator re-read its files.
+        try:
+            from tokensafe.delegation import is_agent_tool, record_from_hook
+            if is_agent_tool(tool):
+                record_from_hook(payload, agent=AGENT)
+        except Exception:
+            pass
         return {}
 
     if event == "Stop":

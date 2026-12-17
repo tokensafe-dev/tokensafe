@@ -66,29 +66,8 @@ def is_agent_tool(tool_name: str) -> bool:
 
 def find_child_transcript(parent_transcript: str) -> Optional[str]:
     """Newest subagent rollout owned by the parent's session, if any."""
-    parent = str(parent_transcript or "").strip()
-    if not parent or not os.path.isfile(parent):
-        return None
-    base = os.path.splitext(os.path.abspath(parent))[0]
-    candidates: List[str] = []
-    for root in (os.path.join(base, "subagents"), os.path.join(os.path.dirname(os.path.abspath(parent)), "subagents")):
-        if not os.path.isdir(root):
-            continue
-        try:
-            for name in os.listdir(root):
-                if name.endswith(".jsonl"):
-                    candidates.append(os.path.join(root, name))
-        except OSError:
-            continue
-    if not candidates:
-        return None
-    newest = max(candidates, key=lambda p: os.path.getmtime(p))
-    try:
-        if time.time() - os.path.getmtime(newest) > _CHILD_TTL_SECONDS:
-            return None
-    except OSError:
-        return None
-    return newest
+    from tokensafe.subagent_sources import find_child_transcript as _find_child
+    return _find_child(parent_transcript)
 
 
 def _iter_jsonl(path: str):
@@ -106,10 +85,12 @@ def _iter_jsonl(path: str):
         return
 
 
-def extract_read_files(child_transcript: str) -> List[str]:
+def extract_read_files_from_records(records) -> List[str]:
     """Absolute paths the child received in full (read-tool inputs), capped."""
+    from tokensafe.subagent_sources import normalize_records
+
     seen: List[str] = []
-    for entry in _iter_jsonl(child_transcript):
+    for entry in normalize_records(records):
         if not isinstance(entry, dict):
             continue
         message = entry.get("message") if isinstance(entry.get("message"), dict) else entry
@@ -139,6 +120,11 @@ def extract_read_files(child_transcript: str) -> List[str]:
     return seen
 
 
+def extract_read_files(child_transcript: str) -> List[str]:
+    """Absolute paths the child received in full (read-tool inputs), capped."""
+    return extract_read_files_from_records(list(_iter_jsonl(child_transcript)))
+
+
 def build_digest(child_transcript: str) -> Dict[str, Any]:
     """Folds the child rollout into a State Ledger plus the files it read."""
     digest = ""
@@ -155,6 +141,36 @@ def build_digest(child_transcript: str) -> Dict[str, Any]:
         "digest": digest,
         "files": extract_read_files(child_transcript),
         "child": os.path.basename(child_transcript),
+        "created_at": int(time.time()),
+    }
+
+
+def build_digest_from_records(records, label: str = "") -> Dict[str, Any]:
+    """Digest from normalized child records when no Claude transcript file exists (ZCode)."""
+    from tokensafe.subagent_sources import normalize_records
+
+    norm = list(normalize_records(records))
+    files = extract_read_files_from_records(norm)
+    texts: List[str] = []
+    for entry in norm:
+        message = entry.get("message") if isinstance(entry.get("message"), dict) else {}
+        if str(message.get("role") or "") != "assistant":
+            continue
+        blocks = message.get("content") if isinstance(message.get("content"), list) else []
+        for block in blocks:
+            if isinstance(block, dict) and block.get("type") == "text":
+                text = str(block.get("text") or "").strip()
+                if text:
+                    texts.append(text)
+    digest = " ".join(texts).strip()
+    if len(digest) > _MAX_DIGEST_CHARS:
+        digest = "..." + digest[-_MAX_DIGEST_CHARS:]
+    if not digest and files:
+        digest = "Read by subagent: " + ", ".join(os.path.basename(p) for p in files[:12])
+    return {
+        "digest": digest,
+        "files": files,
+        "child": label or "subagent",
         "created_at": int(time.time()),
     }
 
@@ -223,15 +239,26 @@ def seed_cache(session_id: str, files: List[str], tracker: Any = None) -> int:
         return 0
 
 
-def record_from_hook(payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+def record_from_hook(payload: Dict[str, Any], agent: Optional[str] = None) -> Optional[Dict[str, Any]]:
     """Hook entry point: called once a delegated tool call returns."""
     if not isinstance(payload, dict) or not is_agent_tool(_tool_name(payload)):
         return None
     session_id = _session_id(payload)
-    child = find_child_transcript(_transcript_path(payload))
+    from tokensafe.subagent_sources import find_child_records
+    child = find_child_records(session_id, _transcript_path(payload), agent=str(agent or ""))
     if not child:
         return None
-    digest = build_digest(child)
+    child_path = str(child.get("path") or "")
+    if child_path and os.path.isfile(child_path):
+        digest = build_digest(child_path)
+        if not digest.get("digest"):
+            fallback = build_digest_from_records(child.get("records") or [], str(child.get("label") or ""))
+            if fallback.get("digest"):
+                digest["digest"] = fallback["digest"]
+    else:
+        digest = build_digest_from_records(child.get("records") or [], str(child.get("label") or ""))
+    if not digest.get("digest") and not digest.get("files"):
+        return None
     remember(session_id, digest)
     seed_cache(session_id, digest.get("files") or [])
     return digest
