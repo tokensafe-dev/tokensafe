@@ -101,7 +101,7 @@ class TestTurnRootFallback(_EnvTest):
         self.assertIn("Pass root=", turn["note"])
         self.assertIn("turn boundary unknown", turn["footer"])
         self.assertNotIn("no TokenSafe calls this turn", turn["footer"])
-        self.assertRegex(turn["footer"], r"Lifetime [\d.,]+M? measured")
+        self.assertRegex(turn["footer"], r"Lifetime [\d.,]+[KMB]? measured")
 
     def test_measured_zero_still_has_a_numeric_total(self):
         root = self._repo("repo-zero")
@@ -111,7 +111,7 @@ class TestTurnRootFallback(_EnvTest):
         turn = tr.get_turn_summary(root=root, session_id="mcp:x")
         self.assertEqual(turn["basis"], "measured")
         self.assertIn("+0 measured | 1 steps", turn["footer"])
-        self.assertRegex(turn["footer"], r"Lifetime [\d.,]+M? measured")
+        self.assertRegex(turn["footer"], r"Lifetime [\d.,]+[KMB]? measured")
 
     def test_recent_turn_root_lookup_and_exclusion(self):
         root_a = self._repo("repo-a")
