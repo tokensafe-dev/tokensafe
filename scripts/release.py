@@ -264,12 +264,8 @@ def bump_version(target: str) -> str:
         optional=True,
     )
 
-    # 6. tokensafe/mcp_server.py
-    replace_in_file(
-        "tokensafe/mcp_server.py",
-        r'("name"\s*:\s*"tokensafe-mcp",\s*"version"\s*:\s*)"[^"]+"',
-        rf'\g<1>"{new_version}"'
-    )
+    # tokensafe/mcp_server.py has no version literal: SERVER_INFO in
+    # tokensafe/mcp/_shared.py derives it from CURRENT_VERSION above.
 
     # 7. tokensafe/telemetry_sync.py
     replace_in_file(

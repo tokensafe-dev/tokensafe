@@ -35,7 +35,11 @@ def _spawn(state_file):
     )
 
 
-def _wait_for(predicate, timeout=20.0):
+def _wait_for(predicate, timeout=45.0):
+    # 45 s, not 20: the panel is a real subprocess importing tokensafe.cli, and
+    # on a box shared with another session's suite it once missed the 20 s
+    # budget and aborted a release mid-bump. A healthy spawn still answers in
+    # well under a second, so the larger budget costs nothing.
     deadline = time.time() + timeout
     while time.time() < deadline:
         if predicate():
