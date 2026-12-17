@@ -18,6 +18,14 @@ from tokensafe.graph_engine import GraphEngine
 from tokensafe.metrics import MetricsTracker
 from tokensafe.paths import resolve_data_dir
 
+from tokensafe.proxy_pkg.logs import (
+    enable_line_buffered_stdout,
+    format_proxy_log,
+    proxy_log,
+    proxy_log_utc_now,
+    reset_scrub_log_seen,
+    scrub_log_should_emit,
+)
 from tokensafe.proxy_pkg import (  # noqa: F401
     BASE_DIR,
     BROADCASTER,
@@ -94,6 +102,7 @@ from tokensafe.proxy_pkg import (  # noqa: F401
     _in_container,
     _is_http_upstream_url,
     _is_loopback_host,
+    _is_retryable_upstream_error,
     _is_self_url,
     _key_fingerprint,
     _last_cache_obs_ts,
@@ -103,6 +112,7 @@ from tokensafe.proxy_pkg import (  # noqa: F401
     _load_proxy_routes,
     _merge_same_role,
     _omitted_media_note,
+    _open_upstream_with_retry,
     _origin_allowed,
     _payload_shape_summary,
     _proxy_team_cache_allowed,
@@ -126,6 +136,7 @@ from tokensafe.proxy_pkg import (  # noqa: F401
     _system_context_blocks,
     _team_banner_key,
     _team_cached_banner,
+    _upstream_error_preview,
     _translate_anthropic_error_body,
     _translate_anthropic_json_to_openai,
     _translate_anthropic_payload_to_openai,
@@ -135,6 +146,9 @@ from tokensafe.proxy_pkg import (  # noqa: F401
     _translate_openai_json_to_anthropic,
     _translate_openai_payload_to_anthropic,
     _translate_responses_payload_to_openai,
+    _upstream_retries,
+    _upstream_retry_backoff,
+    _upstream_retry_max_elapsed,
     _upstream_timeout,
     _validate_bind_security,
     _warm_graph_background,
@@ -165,10 +179,16 @@ __all__ = [
     "STREAM_USAGE_PROVIDERS",
     "TokenSafeProxyHandler",
     "has_any_route",
+    "enable_line_buffered_stdout",
+    "format_proxy_log",
     "main",
     "model_route",
     "prepend_system_context",
+    "proxy_log",
+    "proxy_log_utc_now",
+    "reset_scrub_log_seen",
     "run_proxy",
+    "scrub_log_should_emit",
     "unrouted_reason",
     "unwrap_user_prompt",
 ]

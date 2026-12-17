@@ -49,6 +49,7 @@ from tokensafe.proxy_pkg.governor import (
 from tokensafe.proxy_pkg.providers import (
     _anthropic_upstream_headers,
     _endpoint_for,
+    _open_upstream_with_retry,
     _strip_anthropic_side_channels,
     _translate_anthropic_error_body,
     _translate_anthropic_json_to_openai,
@@ -74,12 +75,19 @@ from tokensafe.proxy_pkg.redaction import (
     _session_id_for_request,
     _shared_metrics_tracker,
     _system_context_blocks,
+    _upstream_error_preview,
     _workspace_banner,
     _workspace_brief_cached,
     _workspace_guard_cached,
     prepend_system_context,
     unrouted_reason,
     unwrap_user_prompt,
+)
+from tokensafe.proxy_pkg.logs import (
+    enable_line_buffered_stdout,
+    format_proxy_log,
+    proxy_log,
+    scrub_log_should_emit,
 )
 from tokensafe.proxy_pkg.streaming import (
     BROADCASTER,
@@ -275,6 +283,27 @@ def _is_http_upstream_url(url: str) -> bool:
     return (parsed.scheme or "").lower() in ("http", "https") and bool(parsed.hostname)
 
 
+_ACCESS_LOG_ENV = "TOKENSAFE_PROXY_ACCESS_LOG"
+
+
+def _access_log_enabled() -> bool:
+    """Opt-in one-line-per-request log (status, latency, route).
+
+    Off by default: the pipeline lines answer "what did TokenSafe save", the
+    access line answers "what happened to this request" during an incident."""
+    return str(os.environ.get(_ACCESS_LOG_ENV, "")).strip().lower() in ("1", "true", "yes", "on")
+
+
+def _upstream_label(url: str) -> str:
+    """host+path of the upstream for proxy.log context (no query, no key)."""
+    try:
+        parts = urllib.parse.urlsplit(str(url or ""))
+        label = f"{parts.netloc}{parts.path}"
+        return label[:80]
+    except Exception:
+        return ""
+
+
 class TokenSafeProxyHandler(BaseHTTPRequestHandler):
     """Handles HTTP requests and proxies /v1/chat/completions with token optimization."""
     # A client that stops reading must not park a handler thread for the
@@ -287,6 +316,42 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         # Mute noisy default server logs
         pass
+
+    def _log(self, message: str) -> None:
+        """Write one timestamped proxy.log line carrying this request's context."""
+        try:
+            ctx = getattr(self, "_log_ctx", None)
+            proxy_log(message, ctx if isinstance(ctx, dict) else None)
+        except Exception:
+            pass
+
+    def _set_log_ctx(self, **fields: Any) -> None:
+        """Record session/model/provider/upstream for later log lines."""
+        ctx = getattr(self, "_log_ctx", None)
+        if not isinstance(ctx, dict):
+            ctx = {}
+            self._log_ctx = ctx
+        for name, value in fields.items():
+            if value:
+                ctx[name] = value
+
+    def _note_access(self, status: int) -> None:
+        """Opt-in one-line-per-request summary (TOKENSAFE_PROXY_ACCESS_LOG=1)."""
+        if not _access_log_enabled():
+            return
+        if getattr(self, "_access_logged", False):
+            return
+        self._access_logged = True
+        started = getattr(self, "_request_started", 0.0) or 0.0
+        ms = int((time.time() - started) * 1000) if started else 0
+        where = f"{getattr(self, 'command', '')} {getattr(self, 'path', '')}".strip()
+        self._log(f"{where} -> {status} ({ms} ms)")
+
+    def _upstream_retry_note(self, attempt: int, exc: BaseException) -> None:
+        self._log(
+            f"{self.command} {self.path} upstream attempt {attempt} failed "
+            f"({type(exc).__name__}: {exc}); retrying"
+        )
 
     def _valid_host(self) -> bool:
         """Reject DNS-rebinding Host headers when bound to a loopback address."""
@@ -520,6 +585,9 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
 
         if not self._authorize_client():
             return
+        self._request_started = time.time()
+        self._access_logged = False
+        self._log_ctx = {}
 
         # /v1/messages/count_tokens is a token-count helper, not a completion.
         # It used to match the /v1/messages branch, run the whole optimization
@@ -647,6 +715,7 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
             except Exception:
                 incoming_key = ""
         active_model = str(payload.get("model") or "")
+        self._set_log_ctx(model=active_model)
         custom_url = fget("_apply_route_override", _apply_route_override)(
             incoming_key, os.environ.get("TOKENSAFE_UPSTREAM_URL", ""), active_model
         )
@@ -665,6 +734,7 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
             self._send_json_error(400, "count_tokens requires an Anthropic-compatible upstream")
             return
         endpoint = _endpoint_for(upstream_url, "anthropic").rstrip("/") + "/count_tokens"
+        self._set_log_ctx(provider="anthropic", upstream=_upstream_label(endpoint))
         headers = {"Content-Type": "application/json", "Accept-Encoding": "identity"}
         headers.update(_anthropic_upstream_headers(self.headers, auth_header, resolved_key))
         req = urllib.request.Request(
@@ -673,7 +743,10 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
             headers=headers,
         )
         try:
-            with urllib.request.urlopen(req, timeout=_upstream_timeout(False)) as resp:
+            resp = _open_upstream_with_retry(
+                req, _upstream_timeout(False), on_retry=self._upstream_retry_note
+            )
+            with resp:
                 data = resp.read()
                 self.send_response(resp.status)
                 self._headers_sent = True
@@ -682,6 +755,7 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                         self.send_header(k, v)
                 self.end_headers()
                 self.wfile.write(data)
+                self._note_access(resp.status)
         except urllib.error.HTTPError as e:
             with e:
                 err_body = e.read()
@@ -695,8 +769,10 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                 self.wfile.write(err_body)
             except (BrokenPipeError, ConnectionResetError):
                 self.close_connection = True
+            self._note_access(e.code)
         except Exception as e:
-            self._send_json_error(502, f"Upstream proxy error: {type(e).__name__}")
+            status = 504 if isinstance(e, TimeoutError) else 502
+            self._send_json_error(status, f"Upstream proxy error: {type(e).__name__}")
 
     @staticmethod
     def _touch_proxy_heartbeat():
@@ -759,16 +835,15 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
         return self.rfile.read(content_len)
 
     def _send_json_error(self, status_code: int, message: str):
-        try:
-            sys.stderr.write(f"[TokenSafe] {self.command} {self.path} -> {status_code}: {message}\n")
-        except Exception:
-            pass
+        where = f"{getattr(self, 'command', '')} {getattr(self, 'path', '')}".strip()
+        self._log(f"{where} -> {status_code}: {message}")
         if getattr(self, "_headers_sent", False):
             # The response has already started (an SSE stream, or a partially
             # written body): a second status line raises CannotSendHeader and
             # buries the real cause under a socketserver traceback. Close
             # instead, and leave the diagnosis in the log line above.
             self.close_connection = True
+            self._note_access(status_code)
             return
         # Anthropic-dialect clients (ZCode /v1/messages) expect the Anthropic
         # error envelope; OpenAI-shape clients keep the flat {"error": ...} form.
@@ -799,6 +874,7 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
             self.wfile.write(err_bytes)
         except (BrokenPipeError, ConnectionResetError):
             self.close_connection = True
+        self._note_access(status_code)
 
     def handle_chat_completions(self):
         try:
@@ -825,9 +901,7 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
         # messages, the Anthropic `system` field and tool schemas: a secret in
         # tool_calls arguments or a tool description used to go upstream in
         # clear because only text blocks were walked.
-        secrets_scrubbed = SecretRedactor.redact_payload(payload)
-        if secrets_scrubbed > 0:
-            print(f"[TokenSafe] Scrubbed {secrets_scrubbed} sensitive secret(s) from payload before transmission.")
+        secrets_scrubbed, secret_types = SecretRedactor.redact_payload_report(payload)
 
         # Stage-local stats init: kept defined even when the quota gate skips
         # the stages below (the CACHE_OBS signature reads them afterwards).
@@ -872,6 +946,7 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
         # endpoint. Anthropic-dialect upstreams take /v1/messages, everything
         # else /chat/completions — the proxy translates the client's dialect.
         upstream_url = _endpoint_for(upstream_url, "anthropic" if provider == "anthropic" else "openai")
+        self._set_log_ctx(provider=provider, upstream=_upstream_label(upstream_url))
         upstream_model = os.environ.get("TOKENSAFE_UPSTREAM_MODEL", "").strip()
         if upstream_model:
             payload["model"] = upstream_model
@@ -879,11 +954,19 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
         # `active_model` is resolved above (before the routing guard); a
         # TOKENSAFE_UPSTREAM_MODEL override may still rewrite it here.
         active_model = str(payload.get("model") or "")
+        self._set_log_ctx(model=active_model)
         cache_state_key = (_key_fingerprint(incoming_key or resolved_key), active_model)
         key_fp = cache_state_key[0]
         proxy_session_id = _session_id_for_request(
             self.headers, payload, key_fp, active_model
         )
+        self._set_log_ctx(session=proxy_session_id)
+        if secrets_scrubbed > 0 and scrub_log_should_emit(proxy_session_id, secret_types):
+            kinds = ", ".join(secret_types) or "unknown"
+            self._log(
+                f"Scrubbed {secrets_scrubbed} sensitive secret(s) from payload before "
+                f"transmission (types: {kinds})."
+            )
         frozen_state_key = (key_fp, active_model, proxy_session_id)
         with _CACHE_STATE_LOCK:
             session_cache_warm = _SESSION_CACHE_WARM.get(cache_state_key)
@@ -908,7 +991,7 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
             else frozen_from
         )
         if cold_restart:
-            print("[TokenSafe] Cold prompt cache detected — forcing a history fold to shrink the uncached bill.")
+            self._log("Cold prompt cache detected — forcing a history fold to shrink the uncached bill.")
 
         # 1.5 Tool Result Ledger: fold aged, oversized tool results into compact
         #     anchors + local archive (idempotent via marker; cache-aware ROI gate).
@@ -924,8 +1007,8 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                 )
                 payload["messages"] = messages
                 if ledger_stats.get("folded"):
-                    print(
-                        f"[TokenSafe] Tool Result Ledger: folded {ledger_stats['folded']} result(s), "
+                    self._log(
+                        f"Tool Result Ledger: folded {ledger_stats['folded']} result(s), "
                         f"~{ledger_stats['saved_tokens']} input tokens lighter."
                     )
             except Exception:
@@ -940,8 +1023,8 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                 messages, catalog_stats = fold_catalog_results(messages)
                 payload["messages"] = messages
                 if catalog_stats.get("folded"):
-                    print(
-                        f"[TokenSafe] String catalogs: folded {catalog_stats['folded']} result(s), "
+                    self._log(
+                        f"String catalogs: folded {catalog_stats['folded']} result(s), "
                         f"~{catalog_stats['saved_tokens']} input tokens lighter."
                     )
             except Exception:
@@ -961,8 +1044,8 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                 )
                 if oumv_nudge_stats.get("nudged"):
                     payload["messages"] = messages
-                    print(
-                        f"[TokenSafe] OUMV advisory: {oumv_nudge_stats.get('provider')}/"
+                    self._log(
+                        f"OUMV advisory: {oumv_nudge_stats.get('provider')}/"
                         f"{oumv_nudge_stats.get('framework')} read result annotated."
                     )
             except Exception:
@@ -982,8 +1065,8 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                 )
                 payload["messages"] = messages
                 if think_stats.get("folded"):
-                    print(
-                        f"[TokenSafe] Aged thinking folded: {think_stats['folded']} turn(s), "
+                    self._log(
+                        f"Aged thinking folded: {think_stats['folded']} turn(s), "
                         f"~{think_stats['saved_tokens']} input tokens lighter."
                     )
             except Exception:
@@ -1188,7 +1271,7 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                 if prune_meta.get("applied"):
                     payload["tools"] = pruned_tools
                     sent_tool_names = {n for n in (_tool_name(t) for t in pruned_tools) if n}
-                    print(f"[TokenSafe] Tool pruning: {prune_meta.get('pool')} → {prune_meta.get('subset')} tools (session-stable).")
+                    self._log(f"Tool pruning: {prune_meta.get('pool')} → {prune_meta.get('subset')} tools (session-stable).")
             except Exception:
                 pass
 
@@ -1273,7 +1356,10 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
         is_stream = bool(payload.get("stream"))
         req_timeout = _upstream_timeout(is_stream)
         try:
-            with urllib.request.urlopen(req, timeout=req_timeout) as resp:
+            resp = _open_upstream_with_retry(
+                req, req_timeout, on_retry=self._upstream_retry_note
+            )
+            with resp:
                 self.send_response(resp.status)
                 self._headers_sent = True
                 for k, v in resp.getheaders():
@@ -1390,6 +1476,7 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                                 )
                     except Exception:
                         pass
+                    self._note_access(resp.status)
                 else:
                     resp_data = resp.read()
                     if provider == "anthropic" and not client_anthropic:
@@ -1426,6 +1513,7 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                     self.send_header("Content-Length", str(len(resp_data)))
                     self.end_headers()
                     self.wfile.write(resp_data)
+                    self._note_access(resp.status)
 
                     try:
                         resp_json = json.loads(resp_data.decode("utf-8"))
@@ -1494,14 +1582,12 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
             # to the client without any server-side trace, making incidents like
             # z.ai 1214 undiagnosable from proxy.log alone.
             try:
-                # Upstream error text can echo request fragments: secrets are
-                # redacted before it reaches the plain-text proxy.log.
-                err_preview = SecretRedactor.redact_text(err_body[:400].decode("utf-8", "replace"))[0]
-                sys.stderr.write(
-                    f"[TokenSafe] {self.command} {self.path} -> upstream {e.code}: {err_preview}\n"
+                self._log(
+                    f"{self.command} {self.path} -> upstream {e.code}: "
+                    f"{_upstream_error_preview(err_body)}"
                 )
                 if e.code == 400:
-                    sys.stderr.write(_debug_payload_line("upstream-400", payload, preview_chars=1200))
+                    self._log(_debug_payload_line("upstream-400", payload, preview_chars=1200).rstrip("\n"))
             except Exception:
                 pass
             if provider == "anthropic" and not client_anthropic:
@@ -1516,16 +1602,12 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(err_body)))
             self.end_headers()
             self.wfile.write(err_body)
+            self._note_access(e.code)
         except Exception as e:
             # Log the cause server-side (the client must not receive provider
             # internals), and answer 504 for a timeout instead of a bare 502.
-            try:
-                sys.stderr.write(
-                    f"[TokenSafe] {self.command} {self.path} -> 502: {type(e).__name__}: {e}\n"
-                )
-            except Exception:
-                pass
             status = 504 if isinstance(e, TimeoutError) else 502
+            self._log(f"{self.command} {self.path} -> {status}: {type(e).__name__}: {e}")
             self._send_json_error(status, f"Upstream proxy error ({type(e).__name__})")
 
     @staticmethod
@@ -1659,6 +1741,7 @@ def run_proxy(port: int = DEFAULT_PORT, host: str = DEFAULT_HOST):
     from tokensafe.stdio_io import ensure_utf8_stdio
 
     ensure_utf8_stdio()
+    enable_line_buffered_stdout()
     _validate_bind_security(host)
     _warm_graph_background()
 
@@ -1697,7 +1780,7 @@ def run_proxy(port: int = DEFAULT_PORT, host: str = DEFAULT_HOST):
             # here — keep them out of proxy.log, surface everything else.
             import sys as _sys
             exc = _sys.exc_info()[1]
-            if isinstance(exc, (BrokenPipeError, ConnectionResetError, TimeoutError)):
+            if isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError)):
                 return
             super().handle_error(request, client_address)
 

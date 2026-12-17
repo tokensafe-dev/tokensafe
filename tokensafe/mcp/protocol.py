@@ -3341,6 +3341,11 @@ def run_mcp_server():
         while True:
             try:
                 line = fget("sys", sys).stdin.readline()
+            except KeyboardInterrupt:
+                # A host tearing the session down (SIGINT / pane kill) used to
+                # surface as an uncaught KeyboardInterrupt traceback in mcp.log
+                # on every normal shutdown. EOF and SIGINT both exit quietly.
+                break
             except Exception:
                 break
             if not line:
@@ -3507,5 +3512,8 @@ def _tee_stderr_to_log() -> None:
 def main():
     # Self-heal is spawned by run_mcp_server itself so `tokensafe mcp` (which
     # calls it directly) cannot bypass the post-upgrade repair.
-    fget("run_mcp_server", run_mcp_server)()
+    try:
+        fget("run_mcp_server", run_mcp_server)()
+    except KeyboardInterrupt:
+        pass
 

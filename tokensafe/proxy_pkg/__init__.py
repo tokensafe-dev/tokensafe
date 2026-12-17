@@ -24,6 +24,14 @@ from tokensafe.proxy_pkg.governor import (
     _record_cache_obs,
     _stream_usage_providers,
 )
+from tokensafe.proxy_pkg.logs import (
+    enable_line_buffered_stdout,
+    format_proxy_log,
+    proxy_log,
+    proxy_log_utc_now,
+    reset_scrub_log_seen,
+    scrub_log_should_emit,
+)
 from tokensafe.proxy_pkg.providers import (
     _ANTHROPIC_DEFAULT_VERSION,
     _ANTHROPIC_FINISH_MAP,
@@ -35,8 +43,10 @@ from tokensafe.proxy_pkg.providers import (
     _blocks_from_content,
     _collapse_plain_text,
     _endpoint_for,
+    _is_retryable_upstream_error,
     _merge_same_role,
     _omitted_media_note,
+    _open_upstream_with_retry,
     _responses_envelope,
     _responses_function_item,
     _responses_message_item,
@@ -52,6 +62,9 @@ from tokensafe.proxy_pkg.providers import (
     _translate_openai_json_to_anthropic,
     _translate_openai_payload_to_anthropic,
     _translate_responses_payload_to_openai,
+    _upstream_retries,
+    _upstream_retry_backoff,
+    _upstream_retry_max_elapsed,
     _upstream_timeout,
 )
 from tokensafe.proxy_pkg.streaming import (
@@ -106,6 +119,7 @@ from tokensafe.proxy_pkg.redaction import (
     _system_context_blocks,
     _team_banner_key,
     _team_cached_banner,
+    _upstream_error_preview,
     _workspace_banner,
     _workspace_brief_cached,
     _workspace_guard_cached,

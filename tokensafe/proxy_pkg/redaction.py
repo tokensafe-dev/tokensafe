@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import re
 import threading
 import time
 import urllib.parse
@@ -338,6 +339,19 @@ def _debug_payload_line(label: str, payload: Any, preview_chars: int = 1200) -> 
         redacted = SecretRedactor.redact_text(raw)[0]
         line += f" body[:{preview_chars}]={redacted[:preview_chars]}"
     return line + "\n"
+
+
+_UPSTREAM_KEY_TAIL_RE = re.compile(r"\*{2,}[A-Za-z0-9_-]{2,}")
+
+
+def _upstream_error_preview(err_body: bytes, limit: int = 400) -> str:
+    """Upstream error text safe for proxy.log.
+
+    Secrets are redacted; provider key hints like "Your api key: ****robe is
+    invalid" are masked too — the tail is not a credential, but nothing in a
+    plain-text log needs it next to the provider error."""
+    text = SecretRedactor.redact_text(err_body[:limit].decode("utf-8", "replace"))[0]
+    return _UPSTREAM_KEY_TAIL_RE.sub("****[REDACTED]", text)
 
 
 _PROXY_AUDIT_LOCK = threading.Lock()
