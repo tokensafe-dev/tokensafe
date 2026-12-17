@@ -132,17 +132,20 @@ class CrossToolDedupTest(unittest.TestCase):
         graph.scan()
 
         from tokensafe.context_index import ContextIndex
+        from tokensafe.fts_index import CodeFTSIndex
 
         index = ContextIndex(self.ws)
         self.assertEqual(index.db_path, graph._cache_path())
-        self.assertTrue(index.search_text("handler_25"))
-        self.assertFalse(index.search_text("nothing_this_name_exists"))
+        fts = CodeFTSIndex(self.ws)
+        self.assertEqual(fts.db_path, graph._cache_path())
+        self.assertTrue(fts.search("handler_25"))
+        self.assertFalse(fts.search("nothing_this_name_exists"))
 
         with open(path, "a", encoding="utf-8") as handle:
             handle.write("def brand_new_symbol():\n    return 1\n")
         graph.scan()
 
-        self.assertTrue(index.search_text("brand_new_symbol"))
+        self.assertTrue(fts.search("brand_new_symbol"))
 
 
 if __name__ == "__main__":

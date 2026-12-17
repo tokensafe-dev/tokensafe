@@ -239,7 +239,6 @@ class NetworkClient {
         self.assertEqual(len(status), 13)
         for lang, ok in status.items():
             self.assertTrue(ok, f"Expected grammar for {lang} to be available")
-        self.assertEqual(TreeSitterBackend.get_missing_languages(), [])
 
     def test_isolated_mode_recovers_user_site_grammars(self):
         """`python -I` hides user site-packages where grammar wheels live; the

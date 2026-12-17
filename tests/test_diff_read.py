@@ -156,8 +156,7 @@ class TestBlastRadiusHint(unittest.TestCase):
         }
 
     def test_impact_line_is_appended_for_a_warm_graph(self):
-        with mock.patch.object(GraphEngine, "get_cached", return_value=_FakeGraph()), \
-             mock.patch.object(AgentFirewall, "was_delivered", return_value=False):
+        with mock.patch.object(GraphEngine, "get_cached", return_value=_FakeGraph()):
             result = handle_tool_call("apply_edits", self._edit())
         text = result["content"][0]["text"]
         self.assertIn("Applied 1 file(s)", text)
@@ -168,8 +167,7 @@ class TestBlastRadiusHint(unittest.TestCase):
     def test_a_removed_symbol_with_no_callers_is_named(self):
         # The importer/caller count cannot see that the edited symbol itself
         # is gone; the pre-edit snapshot can.
-        with mock.patch.object(GraphEngine, "get_cached", return_value=_VanishingGraph()), \
-             mock.patch.object(AgentFirewall, "was_delivered", return_value=False):
+        with mock.patch.object(GraphEngine, "get_cached", return_value=_VanishingGraph()):
             result = handle_tool_call("apply_edits", self._edit())
         text = result["content"][0]["text"]
         self.assertIn("removed run: 0 references left (dead code candidate)", text)

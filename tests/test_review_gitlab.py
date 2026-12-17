@@ -317,54 +317,6 @@ def json_policy() -> str:
     return '{"mode": "enforce", "rollout": {"stage": "full"}}\n'
 
 
-class TestPlatformAdapters(unittest.TestCase):
-    def _report(self):
-        from types import SimpleNamespace
-
-        return SimpleNamespace(tier="tier_1", allowed=True, mode="enforce", action="label", gate_passed=True)
-
-    def test_gitlab_adapter(self):
-        from tokensafe.review_platform import ReviewPlatform
-
-        platform = review_gitlab.GitLabPlatform(42, 7, token="glpat-test", head_sha="c" * 40)
-        self.assertIsInstance(platform, ReviewPlatform)
-        with patch.object(review_gitlab, "publish_status", return_value={"state": "success"}) as status, patch.object(
-            review_gitlab, "publish_note", return_value={"status": 201}
-        ) as note, patch.object(
-            review_gitlab, "label_mr", return_value={"status": 200}
-        ), patch.object(
-            review_gitlab, "merge_when_pipeline_succeeds", return_value={"armed": True}
-        ) as merge:
-            out = platform.publish({"report": self._report(), "markdown": "brief"})
-            self.assertIn("status", out)
-            status.assert_called_once()
-            note.assert_called_once()
-            armed = platform.enable_merge({"report": self._report()})
-            self.assertTrue(armed["armed"])
-            merge.assert_called_once()
-
-    def test_github_adapter(self):
-        from tokensafe import review_github_app
-        from tokensafe.review_platform import ReviewPlatform
-
-        platform = review_github_app.GitHubPlatform("acme", "api", 9, "d" * 40, "token", "node-1")
-        self.assertIsInstance(platform, ReviewPlatform)
-        with patch.object(
-            review_github_app, "publish_pr_review", return_value={"check_run": {"status": 201}}
-        ) as publish, patch.object(
-            review_github_app, "_request_reviewers", return_value={"requested": ["alice"]}
-        ) as reviewers, patch.object(
-            review_github_app, "_enable_auto_merge", return_value={"status": 200}
-        ) as merge:
-            platform.publish({"report": self._report(), "head_sha": "e" * 40})
-            self.assertEqual(publish.call_args.kwargs["head_sha"], "e" * 40)
-            platform.request_reviewers(["alice"])
-            reviewers.assert_called_once()
-            platform.enable_merge({"report": self._report()})
-            merge.assert_called_once()
-
-
-
 class TestWebhookDeliveryDedupe(unittest.TestCase):
     SECRET = "test-webhook-secret"
 

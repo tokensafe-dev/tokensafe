@@ -84,10 +84,6 @@ class LocaleCatalog:
     owners: Dict[str, str] = field(default_factory=dict)       # path -> relpath
     unparsed: Dict[str, str] = field(default_factory=dict)     # relpath -> parse error
 
-    @property
-    def relpaths(self) -> List[str]:
-        return sorted(self.texts)
-
 
 def resolve_messages_dir(root: str) -> Optional[str]:
     """Finds the message-catalog directory under a project root."""

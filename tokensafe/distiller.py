@@ -73,20 +73,6 @@ class UniversalDistiller:
         except Exception:
             return {}
 
-    @classmethod
-    def write_config_value(cls, key: str, value: Any) -> bool:
-        """Atomic read-modify-write of a single data/config.json key."""
-        try:
-            from tokensafe.atomic_io import write_text_atomic
-
-            config_path = os.path.join(resolve_data_dir(), "config.json")
-            data = cls._read_config()
-            data[key] = value
-            write_text_atomic(config_path, json.dumps(data, indent=1), fsync=False)
-            return True
-        except Exception:
-            return False
-
     SYSTEM_PROMPT = """You are a multilingual semantic code intent compiler for the Token-Optimized Communication Protocol (TOCP). Your task is to compress verbose, conversational developer requests into an ultra-dense S-Expression with this exact syntax:
 (ACTION [filepath] [symbol] [[traits...]] ["minimal_intent"])
 

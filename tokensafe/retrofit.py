@@ -1838,65 +1838,6 @@ def resolve_zero_footprint_vite_command(
     return ([npx_bin, "--yes", "tokensafe-ui", "dev", ws, *cli_flags], "npx tokensafe-ui")
 
 
-def format_oumv_workspace_brief(workspace_dir: str, include_live: bool = False) -> str:
-    """Builds a compact OUMV capability matrix banner for SessionStart and tokensafe-proxy.
-
-    Explicitly separates supported profiles (React+Vite, Vue, Solid, Go, FastAPI)
-    from unsupported stacks (e.g. Node.js express/fastify/nest in a monorepo), so agents
-    use OUMV where available without wasting turns probing unsupported subprojects.
-    """
-    if not workspace_dir or not os.path.isdir(workspace_dir):
-        return ""
-    stack = detect_project_stack(workspace_dir)
-    packages = stack.get("packages") or []
-    parts: List[str] = []
-    seen_labels = set()
-
-    for pkg in packages:
-        loc = f" ({pkg['path']})" if pkg.get("path") and pkg["path"] != "." else ""
-        label = f"{pkg.get('provider')}/{pkg.get('framework')}{loc}"
-        if label in seen_labels:
-            continue
-        seen_labels.add(label)
-        if pkg.get("oumvSupported"):
-            run_hint = "; start via 'tokensafe dev'" if pkg.get("vite") else ""
-            parts.append(f"{label}: OUMV SUPPORTED{run_hint}")
-        else:
-            parts.append(
-                f"{label}: OUMV UNSUPPORTED yet (planned — use repo_map/smart_read_file/scoped_search)"
-            )
-
-    if not parts:
-        return ""
-    if any(": OUMV SUPPORTED" in p for p in parts):
-        parts.append(
-            "OUMV usage: reads are free of charge — use the oumv tool (action='brief' for file/symbol, "
-            "'status' if root unknown, 'observe'/'understand' for live state/impact); write verify/mutate/preview/build need Solo+"
-        )
-
-    if include_live:
-        try:
-            from tokensafe.oumv_gateway import OUMVGateway
-            fe, be = OUMVGateway.get_endpoints(workspace_dir=workspace_dir)
-            live_bits = []
-            if fe:
-                live_bits.append(f"FE LIVE {fe.get('url')}")
-            if be:
-                live_bits.append(f"BE LIVE {be.get('url')}")
-            if live_bits:
-                parts.append("LIVE RUNTIMES: " + ", ".join(live_bits) + " -> MUST inspect/verify via the oumv tool")
-        except Exception:
-            pass
-
-    return (
-        "[TokenSafe OUMV Workspace Matrix @ "
-        + (os.path.basename(os.path.abspath(workspace_dir)) or workspace_dir)
-        + " | "
-        + " | ".join(parts)
-        + "]"
-    )
-
-
 _STACK_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
 _STACK_CACHE_TTL: float = 60.0
 

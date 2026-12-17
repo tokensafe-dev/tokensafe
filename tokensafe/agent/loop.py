@@ -104,9 +104,6 @@ class AgentLoop:
             self._schemas = tool_schemas(self.config.tool_names)
         return self._schemas
 
-    def num_tools(self) -> int:
-        return len(self.tool_schemas())
-
     def _emit(self, event_type: str, **payload: Any) -> None:
         if not self.event_sink:
             return

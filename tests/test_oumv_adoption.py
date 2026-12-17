@@ -13,7 +13,6 @@ from tokensafe.graph_engine import GraphEngine
 from tokensafe.mcp_server import _note_oumv_used, handle_tool_call
 from tokensafe.metrics import MetricsTracker
 from tokensafe.oumv_gateway import OUMVGateway
-from tokensafe.retrofit import format_oumv_workspace_brief
 from tokensafe.session_brief import build_workspace_brief
 
 
@@ -97,11 +96,6 @@ class OumvAdoptionTest(unittest.TestCase):
         brief = build_workspace_brief(self.tmp, include_live=False)
         self.assertIn("the oumv tool", brief)
         self.assertNotIn("tokensafe:oumv", brief)
-
-        matrix = format_oumv_workspace_brief(self.tmp, include_live=False)
-        self.assertIn("free of charge — use the oumv tool", matrix)
-        self.assertIn("need Solo", matrix)
-        self.assertNotIn("tokensafe:oumv", matrix)
 
     def test_apply_edits_impact_is_oumv_branded_and_flagged(self):
         self._write("package.json", json.dumps({

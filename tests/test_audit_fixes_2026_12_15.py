@@ -223,12 +223,6 @@ class TestReviewGitLabAndMCPAuditFixes(unittest.TestCase):
             self.assertFalse(r2["auto_merge"])
             self.assertEqual(r2["reason"], "rollout frozen")
 
-        plat = review_gitlab.GitLabPlatform(42, 5, token="glpat-" + "t" * 16)
-        with patch.object(review_gitlab, "_gl_request", return_value=(200, [])) as mock_req:
-            plat.fetch_outcomes(since=1700000000)
-        called_path = mock_req.call_args.args[1]
-        self.assertIn("2023-11-14T22%3A13%3A20Z", called_path)
-
         with self.assertRaises(ValueError):
             review_gitlab.clone_merge_request(
                 {"git_http_url": "ext::sh -c id"}, 1, "main", "tok", "/tmp/unused"

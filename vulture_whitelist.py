@@ -22,7 +22,6 @@ from tokensafe.review_contracts import (
     verify_chain,
     wrap_decision,
 )
-from tokensafe.review_platform import NullPlatform, ReviewPlatform, platform_name
 from tokensafe.route_index import normalize_route
 from tokensafe.stdio_io import ensure_utf8_stdio, read_payload
 from tokensafe.wiring_state import mark_wiring_notice_seen
@@ -42,13 +41,6 @@ _KEEP = (
     CODE_EXTS,
     DEFAULT_IGNORED_DIRS,
     IGNORED_EXTS,
-    NullPlatform,
-    ReviewPlatform,
-    ReviewPlatform.publish,
-    ReviewPlatform.request_reviewers,
-    ReviewPlatform.enable_merge,
-    ReviewPlatform.fetch_outcomes,
-    NullPlatform.publish,
     UNIFIED_TOKENSAFE_RULE,
     WRITE_TOOLS,
     canonical_policy_hash,
@@ -66,7 +58,6 @@ _KEEP = (
     normalize_route,
     outcome_problems,
     outcome_record,
-    platform_name,
     primary_client_root,
     read_payload,
     rebase_edits,

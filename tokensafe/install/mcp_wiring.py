@@ -1182,6 +1182,9 @@ WantedBy=default.target
             report["wiring_cursor"] = {"ok": cu_ok, "message": cu_msg}
         else:
             report["wiring"] = {"ok": False, "message": "proxy not reachable; agents NOT rewired"}
+        if report["health"]:
+            # An explicit `proxy on` reverses a previous `proxy off` opt-out.
+            cls.set_proxy_opt_out(False)
         report["manual_steps"] = [
             "Cline/Aider: set OpenAI-compatible base URL to http://127.0.0.1:8765/v1",
         ]
@@ -1200,6 +1203,9 @@ WantedBy=default.target
         report["unwired_cursor"] = {"ok": cu_ok, "message": cu_msg}
         r_ok, r_msg = cls.remove_proxy_daemon()
         report["daemon"] = {"ok": r_ok, "message": r_msg}
+        # Remember the choice: install/update/repair must not silently re-enable
+        # a proxy the user explicitly rolled back.
+        cls.set_proxy_opt_out(True)
         return report
 
     @classmethod
@@ -1235,6 +1241,7 @@ WantedBy=default.target
             pass
         return {
             "health": cls.proxy_health(),
+            "opted_out": cls.proxy_opted_out(),
             "claude_code_wired": env_present == cls.PROXY_BASE_URL,
             "claude_code_env_value": env_present,
             "zcode_providers": cls._zcode_wired_providers(),
@@ -1264,6 +1271,9 @@ WantedBy=default.target
         try:
             if fget("os", os).environ.get("TOKENSAFE_PROXY_DISABLED", "").strip().lower() in ("1", "true", "yes"):
                 print(f"  {DIM}ℹ TokenSafe proxy left off (TOKENSAFE_PROXY_DISABLED is set). Enable anytime: tokensafe proxy on{RESET}")
+                return
+            if cls.proxy_opted_out():
+                print(f"  {DIM}ℹ TokenSafe proxy left off (tokensafe proxy off). Enable anytime: tokensafe proxy on{RESET}")
                 return
             if not cls._proxy_daemon_supported():
                 # Nothing keeps the proxy up on this OS, so pointing an agent at

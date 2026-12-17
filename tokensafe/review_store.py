@@ -423,22 +423,6 @@ class ReviewStore:
         return events
 
     # -- calibration helpers --------------------------------------------
-    def merged_decisions(self, limit: int = 5000) -> List[Dict[str, Any]]:
-        """Decisions that were actually merged (outcome exists and state=merged)."""
-        with self._lock, self._connection() as conn:
-            rows = conn.execute(
-                "SELECT d.payload FROM decisions d JOIN outcomes o ON o.decision_id = d.decision_id "
-                "WHERE o.state = 'merged' ORDER BY d.ts DESC LIMIT ?;",
-                (max(1, int(limit)),),
-            ).fetchall()
-        out: List[Dict[str, Any]] = []
-        for (payload,) in rows:
-            try:
-                out.append(json.loads(payload))
-            except json.JSONDecodeError:
-                continue
-        return out
-
     def summary(self) -> Dict[str, Any]:
         with self._lock, self._connection() as conn:
             counts = {

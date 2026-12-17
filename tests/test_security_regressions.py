@@ -578,7 +578,8 @@ class TestKwalitaiQualityRemediations(unittest.TestCase):
                 self.assertTrue(os.path.exists(lock_path))
 
     def test_context_index_skips_target_and_tokensafe_out(self):
-        from tokensafe.context_index import ContextIndex
+        import sqlite3
+        from tokensafe.fts_index import CodeFTSIndex
 
         with tempfile.TemporaryDirectory() as ws:
             with open(os.path.join(ws, "main.rs"), "w", encoding="utf-8") as fh:
@@ -591,11 +592,13 @@ class TestKwalitaiQualityRemediations(unittest.TestCase):
                 fh.write("x = 1\n")
 
             with patch.dict(os.environ, {"TOKENSAFE_DATA_DIR": os.path.join(ws, ".data")}):
-                idx = ContextIndex(ws)
-                idx.index_text_files()
-                con = idx._connect()
-                rows = [r[0] for r in con.execute("SELECT rel_path FROM file_meta").fetchall()]
-                con.close()
+                idx = CodeFTSIndex(ws)
+                idx.index_files()
+                con = sqlite3.connect(idx.db_path)
+                try:
+                    rows = [r[0] for r in con.execute("SELECT rel_path FROM file_meta").fetchall()]
+                finally:
+                    con.close()
             self.assertIn("main.rs", rows)
             self.assertFalse(any("target" in r or "tokensafe-out" in r for r in rows))
 
