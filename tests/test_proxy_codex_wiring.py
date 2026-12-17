@@ -214,6 +214,27 @@ class TestCodexWiring(unittest.TestCase):
             parsed = tomllib.loads(text)
             self.assertIn("tokensafe", parsed["model_providers"])
 
+    def test_doctor_fix_repairs_a_duplicate_table_without_tomllib(self):
+        # Python 3.10 has no tomllib, so the audit reports parse_err=None even
+        # for an invalid file; the duplicate-table check must still trigger.
+        import tokensafe.environment_auditor as ea_mod
+        block = '[model_providers.tokensafe]\nwire_api = "responses"\n'
+        with open(self.config, "w", encoding="utf-8") as f:
+            f.write('model = "gpt-5.6-luna"\nmodel_provider = "tokensafe"\n\n' + block + '\n' + block)
+        root = os.path.join(self._tmp, "ws")
+        os.makedirs(root, exist_ok=True)
+        with patch.object(ea_mod, "_parse_codex_toml_servers", return_value=({}, None)), \
+             patch.object(ea_mod.EnvironmentAuditor, "get_config_paths", return_value=[self.config]), \
+             patch.object(ea_mod.EnvironmentAuditor, "get_plugins_dir", return_value=os.path.join(self._tmp, "no_plugins")), \
+             patch.object(ea_mod.EnvironmentAuditor, "get_mcp_schemas_dir", return_value=os.path.join(self._tmp, "no_schemas")), \
+             patch.object(ea_mod.EnvironmentAuditor, "get_skills_dirs", return_value=[]):
+            rep = ea_mod.EnvironmentAuditor.format_cli_report(workspace_root=root)
+            res = ea_mod.EnvironmentAuditor.auto_fix(workspace_root=root)
+        self.assertIn("Duplicate table", rep)
+        self.assertTrue(any("Repaired TOML" in item for item in res["fixed"]), res)
+        text = self._read()
+        self.assertEqual(text.count("[model_providers.tokensafe]"), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
