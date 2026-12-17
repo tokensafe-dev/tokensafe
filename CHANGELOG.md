@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed — a pasted host reminder is not the footer
+
+- **Footer audit (`tokensafe/protocol_enforcement.py`)**: ZCode prepends its own turn reminder to the prompt (`[TokenSafe Turn Footer — append verbatim] tokensafe.turn | … hook unavailable … recommend: session_context(action='turn')`), and on 2026-12-17 the model pasted that line as the footer. `audit_footer()` now records `placeholder: true` on `FOOTER_MISSING` when the final text carries the host's reminder markers (`tokensafe.turn`, `[TokenSafe Turn Footer`, `recommend: session_context(`) and no `⚡ **TokenSafe**` line, and `footer_reminder()` answers with the new `FOOTER_PLACEHOLDER_TEXT` that names the mistake instead of saying "printed no footer". The step reminder (`TURN_STEP_REMINDER_TEXT`) and the installed rule/directive (`tokensafe/agent_rules.py` rule 8, `tokensafe/adapter_core.py`) now say the host prefix is an instruction to quote the `⚡ **TokenSafe**` line, never a footer itself. Tests: `tests/test_footer_audit.py`, `tests/test_turn_footer_scope.py`.
+
 ### Changed — the footer shows tokens only and scales to billions
 
 - **Footer (`tokensafe/metrics.py`)**: the `⚡ **TokenSafe**` line no longer prints an approximate dollar figure (`(~$19,729.05)`): a saved token is a counterfactual delta whose price depends on the provider, and the footer is quoted verbatim by the model. `_short_tokens` now scales a lifetime total past a billion to `B` (`Lifetime 6.58B measured`). `tests/test_turn_footer_scope.py` asserts both.

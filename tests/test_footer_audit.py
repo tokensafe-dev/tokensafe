@@ -133,6 +133,33 @@ class FooterAuditTest(unittest.TestCase):
         self.assertNotIn("but did not call", note)
         self.assertIn("never print 'MCP not attached'", note)
 
+    def test_pasted_host_placeholder_is_not_a_footer(self):
+        tracker = self._tracker()
+        record_turn_start(tracker, "convA", root=self.tmp, agent="zcode", prompt_hash="a")
+        tracker.record_event("mcp:zcode", "MCP_TOOL_USED", 0, 0,
+                             details={"tool": "smart_read_file"}, conversation_id="convA")
+        text = ("[TokenSafe Turn Footer — append verbatim] tokensafe.turn | turn_saved: yes "
+                "| tokens: N/A (hook unavailable) | spend: N/A (hook unavailable) "
+                "| saved: N/A (hook unavailable) | recommend: session_context(action='turn')")
+        summary = audit_footer(tracker, "convA", final_text=text)
+        self.assertIsNotNone(summary)
+        self.assertTrue(summary["placeholder"])
+        note = footer_reminder(tracker, "convA")
+        # The placeholder is the host's instruction to quote the footer, not the
+        # footer: the reminder has to name that mistake, not just "no footer".
+        self.assertIn("host's reminder line", note)
+        self.assertIn("not the line itself", note)
+        self.assertIn("⚡ **TokenSafe**", note)
+
+    def test_plain_missing_footer_is_not_flagged_as_placeholder(self):
+        tracker = self._tracker()
+        record_turn_start(tracker, "convA", root=self.tmp, agent="zcode", prompt_hash="a")
+        tracker.record_event("mcp:zcode", "MCP_TOOL_USED", 0, 0,
+                             details={"tool": "smart_read_file"}, conversation_id="convA")
+        summary = audit_footer(tracker, "convA", final_text="Done, no footer.")
+        self.assertFalse(summary["placeholder"])
+        self.assertNotIn("reminder line", footer_reminder(tracker, "convA"))
+
     def test_a_printed_footer_records_footer_printed(self):
         tracker = self._tracker()
         record_turn_start(tracker, "convA", root=self.tmp, agent="zcode", prompt_hash="a")
