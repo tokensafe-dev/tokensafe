@@ -2481,12 +2481,54 @@ class MetricsTracker:
                     # conversation still starts at its TURN_START.
                     window_id = int(anchor["id"])
                     window = "turn"
-                    last_footer = cursor.execute(
-                        "SELECT id, timestamp FROM events WHERE event_type = 'FOOTER_SERVED'"
+                    # A footer the model did not print never reached the user, so
+                    # its window must not be consumed: when the Stop audit marked a
+                    # served footer as missing, this window falls back to the serve
+                    # before it and carries those calls forward (2026-12-16: a
+                    # 60-step, 131K-token turn vanished from the next footer after
+                    # the model skipped the line). Without an audit row the latest
+                    # served footer still anchors the window.
+                    served_rows = cursor.execute(
+                        "SELECT id FROM events WHERE event_type = 'FOOTER_SERVED'"
                         " AND (conversation_id = ? OR (conversation_id IS NULL AND session_id = ?))"
-                        " ORDER BY id DESC LIMIT 1",
+                        " ORDER BY id DESC LIMIT 20",
                         (conv, conv),
-                    ).fetchone()
+                    ).fetchall()
+                    last_footer = None
+                    if served_rows:
+                        missing_rows = cursor.execute(
+                            "SELECT id, details FROM events WHERE event_type = 'FOOTER_MISSING'"
+                            " AND (conversation_id = ? OR (conversation_id IS NULL AND session_id = ?))"
+                            " ORDER BY id DESC LIMIT 20",
+                            (conv, conv),
+                        ).fetchall()
+                        unprinted_ids: List[int] = []
+                        for mrow in missing_rows:
+                            try:
+                                mdetails = json.loads(mrow["details"] or "{}")
+                            except (TypeError, ValueError):
+                                mdetails = {}
+                            if int(mdetails.get("footer_served") or 0) > 0:
+                                unprinted_ids.append(int(mrow["id"]))
+                        for idx, srow in enumerate(served_rows):
+                            lo = int(srow["id"])
+                            hi = int(served_rows[idx - 1]["id"]) if idx > 0 else None
+                            if any(m > lo and (hi is None or m < hi) for m in unprinted_ids):
+                                continue
+                            last_footer = srow
+                            break
+                        if last_footer is None and unprinted_ids:
+                            # Every served footer was unprinted: carry the window
+                            # back to the TURN_START that opened the first one.
+                            prior = cursor.execute(
+                                "SELECT id FROM events WHERE event_type = 'TURN_START'"
+                                " AND (conversation_id = ? OR (conversation_id IS NULL AND session_id = ?))"
+                                " AND id < ? ORDER BY id DESC LIMIT 1",
+                                (conv, conv, int(served_rows[0]["id"])),
+                            ).fetchone()
+                            if prior is not None:
+                                window_id = int(prior["id"])
+                                window = "since_last_footer"
                     if last_footer is not None:
                         window_id = int(last_footer["id"])
                         window = "since_last_footer"
@@ -2630,8 +2672,6 @@ class MetricsTracker:
         elif turn_saved == 0 and turn_saved_estimated == 0 and token_tools == 0 and unbound_tools > 0:
             plural = "" if unbound_tools == 1 else "s"
             turn_label = f"{unbound_tools} unbound call{plural} | savings unavailable"
-        elif turn_saved == 0 and turn_saved_estimated == 0 and token_tools == 0:
-            turn_label = f"no TokenSafe calls this turn | {steps} steps"
         elif turn_saved == 0 and turn_saved_estimated == 0 and token_tools == 0:
             turn_label = f"no TokenSafe calls this turn | {steps} steps"
         else:

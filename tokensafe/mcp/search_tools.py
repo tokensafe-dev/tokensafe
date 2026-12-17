@@ -487,7 +487,31 @@ def handle_scoped_search(name: str, args: dict, tracker: Any, quota: dict, is_qu
                 )
             target_path = resolved
         else:
-            target_path = fget("os", os).path.abspath(raw_path)
+            # An absolute path still goes through the resolver: a missing file
+            # used to reach the engine as project_path and come back as the bare
+            # "Invalid project path: <file>" (2026-12-16 transcript).
+            resolved, _meta_info, _resolve_err = fget("resolve_input_path", resolve_input_path)(
+                raw_path, base=[base_dir, active_ws], mode="read", must_exist=True
+            )
+            if not resolved:
+                _near = ""
+                try:
+                    _parent = fget("os", os).path.dirname(fget("os", os).path.abspath(raw_path))
+                    if fget("os", os).path.isdir(_parent):
+                        import difflib
+                        _base = fget("os", os).path.basename(raw_path)
+                        _close = difflib.get_close_matches(_base, fget("os", os).listdir(_parent), n=3, cutoff=0.6)
+                        if _close:
+                            _near = " did you mean " + ", ".join(
+                                f"'{fget('os', os).path.join(_parent, c)}'" for c in _close) + "?"
+                except Exception:
+                    _near = ""
+                return fget("_input_error", _input_error)(
+                    "scoped_search",
+                    (_resolve_err or f"path '{raw_path}' does not exist") + _near,
+                    fix="check the path, or pass an existing file/directory (or its repo root)",
+                )
+            target_path = resolved
 
         if fget("os", os).path.isfile(target_path):
             single_file = target_path

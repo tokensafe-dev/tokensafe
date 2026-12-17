@@ -892,7 +892,12 @@ def evaluate_burn_warnings(
             message += (f" — the model has no published price, so the "
                         f"{_UNPRICED_SCHEMA_TOKEN_FLOOR:,}-token floor decides this warning "
                         "(TOKENSAFE_TOOL_SCHEMA_MIN_USD applies once it is priced)")
-            message += ". Disable unused MCP servers to cut baseline burn"
+            if host_tokens >= _UNPRICED_SCHEMA_TOKEN_FLOOR:
+                message += (f". host-native tools alone are ~{host_tokens:,} tokens, above the "
+                            f"{_UNPRICED_SCHEMA_TOKEN_FLOOR:,} floor: disabling MCP servers "
+                            "cannot clear this")
+            else:
+                message += ". Disable unused MCP servers to cut baseline burn"
         warnings.append({
             "code": "tool_schema_bloat",
             "message": message + ".",

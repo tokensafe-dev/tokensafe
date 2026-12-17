@@ -16,7 +16,7 @@ import os
 import re
 import shlex
 import time
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 MODE_OFF = "off"
 MODE_ADVISE = "advise"
@@ -69,6 +69,8 @@ _READ_BOUND_KEYS = (
 )
 _READ_PATH_KEYS = ("file_path", "Path", "path", "FilePath", "TargetFile")
 _SHELL_READ_TOKENS = ("cat", "bat", "less", "more")
+_SHELL_BOUNDED_READ_TOKENS = ("head", "tail")
+_SHELL_SCRIPT_READ_TOKENS = ("sed", "awk")
 _NATIVE_SEARCH_NAMES = frozenset({"grep_search", "grep", "search_codebase", "codebase_search"})
 _MULTI_FILE_EDIT_NAMES = frozenset({"multi_replace_file_content", "multi_file_edit", "apply_patch", "applypatch"})
 _NATIVE_EDIT_NAMES = frozenset({"edit", "multiedit", "edit_file", "replace_file_content"})
@@ -556,6 +558,90 @@ def search_verdict(tool_name: str, tool_input: Dict[str, Any] = None,
                            workspace, str(tool_name or ""))
 
 
+def _shell_read_requests(argv: List[str], max_bounded: int) -> List[Tuple[str, Optional[int]]]:
+    """(file_arg, line_span | None) for each shell read of a file in argv.
+
+    None means the stage prints the file without a known bound (cat, sed -n
+    with a wide range, awk). A span <= max_bounded is a bounded read and is
+    left alone, the same contract read_facts uses for start_line/end_line.
+    """
+    name = os.path.basename(argv[0])
+    args = argv[1:]
+    if name in _SHELL_READ_TOKENS:
+        return [(arg, None) for arg in args if not arg.startswith("-")]
+    if name in _SHELL_BOUNDED_READ_TOKENS:
+        count = 10
+        files: List[str] = []
+        i = 0
+        while i < len(args):
+            arg = args[i]
+            if arg == "-n" and i + 1 < len(args):
+                try:
+                    count = int(args[i + 1])
+                except (TypeError, ValueError):
+                    pass
+                i += 2
+                continue
+            if arg.startswith("-n") and len(arg) > 2:
+                try:
+                    count = int(arg[2:])
+                except (TypeError, ValueError):
+                    pass
+            elif re.fullmatch(r"-\d+", arg):
+                try:
+                    count = int(arg[1:])
+                except (TypeError, ValueError):
+                    pass
+            elif not arg.startswith("-"):
+                files.append(arg)
+            i += 1
+        return [(path, count) for path in files]
+    if name == "sed":
+        has_n = False
+        script = None
+        files = []
+        i = 0
+        while i < len(args):
+            arg = args[i]
+            if arg == "-e" and i + 1 < len(args):
+                script = args[i + 1]
+                i += 2
+                continue
+            if arg.startswith("-e") and len(arg) > 2:
+                script = arg[2:]
+                i += 1
+                continue
+            if arg.startswith("-") and not arg.startswith("--"):
+                if "n" in arg[1:]:
+                    has_n = True
+                i += 1
+                continue
+            if arg.startswith("--"):
+                i += 1
+                continue
+            if script is None:
+                script = arg
+            else:
+                files.append(arg)
+            i += 1
+        span = None
+        if has_n and script:
+            text = script.strip()
+            ranged = re.fullmatch(r"(\d+)\s*,\s*(\d+)\s*p", text)
+            single = re.fullmatch(r"(\d+)\s*p", text)
+            if ranged:
+                start, end = int(ranged.group(1)), int(ranged.group(2))
+                span = max(1, end - start + 1)
+            elif single:
+                span = 1
+        return [(path, span) for path in files]
+    if name == "awk":
+        positional = [arg for arg in args if not arg.startswith("-")]
+        # The first positional is the program; any later one is an input file.
+        return [(path, None) for path in positional[1:]]
+    return []
+
+
 def shell_read_verdict(command: str, cwd: str = "", workspace: str = "",
                        session_id: str = "", tracker: Optional[Any] = None) -> Dict[str, Any]:
     if not command or not _options()["deny_shell_read"]:
@@ -566,30 +652,41 @@ def shell_read_verdict(command: str, cwd: str = "", workspace: str = "",
     except Exception:
         return _allow()
     # A pipeline (cat big.py | head) is bounded by the downstream stage; only a
-    # lone cat/less/more dumps the whole file into the model's context.
+    # lone read stage dumps the whole file into the model's context.
     if not stages or len(stages) != 1:
         return _allow()
     try:
         argv = shlex.split(stages[0][1], posix=True)
     except Exception:
         return _allow()
-    if not argv or os.path.basename(argv[0]) not in _SHELL_READ_TOKENS:
+    if not argv:
         return _allow()
-    for arg in argv[1:]:
-        if arg.startswith("-"):
-            continue
+    tool_name = os.path.basename(argv[0])
+    if tool_name not in _SHELL_READ_TOKENS + _SHELL_BOUNDED_READ_TOKENS + _SHELL_SCRIPT_READ_TOKENS:
+        return _allow()
+    max_bounded = _max_bounded_lines()
+    for arg, span in _shell_read_requests(argv, max_bounded):
         path = os.path.abspath(os.path.join(cwd or os.getcwd(), arg))
         if not os.path.isfile(path):
             continue
         if os.path.splitext(path)[1].lower() not in CODE_EXTS:
             continue
-        facts = read_facts({"Path": path}, cwd)
+        if span is not None and span <= max_bounded:
+            continue
+        read_input: Dict[str, Any] = {"Path": path}
+        if span is not None:
+            read_input["limit"] = span
+        facts = read_facts(read_input, cwd)
         if not facts or not _in_workspace(path, workspace or cwd):
             continue
+        if span is not None:
+            hint = f"start_line=1, end_line={min(span, max_bounded)}"
+        else:
+            hint = "symbol='<symbol>'"
         reason = (
-            f"[TokenSafe MCP enforcement] Blocked '{os.path.basename(argv[0])} "
+            f"[TokenSafe MCP enforcement] Blocked '{tool_name} "
             f"{os.path.basename(path)}' ({facts['lines']} lines, ~{facts['tokens']:,} tokens). "
-            f"Use tokensafe:smart_read_file(path='{path}', symbol='<symbol>'); shell cat of a "
+            f"Use tokensafe:smart_read_file(path='{path}', {hint}); a shell read of a "
             f"large code file bypasses the context firewall."
         )
         return _deny_or_advise(tracker, session_id, "shell", reason, facts,

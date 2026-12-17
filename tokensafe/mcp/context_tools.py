@@ -334,6 +334,7 @@ def _run_compute_action(args: dict) -> dict:
         args.get("root")
         or args.get("cwd")
         or args.get("project_path")
+        or args.get("workspace_dir")
         or fget("_workspace_root", _workspace_root)()
         or fget("safe_getcwd", safe_getcwd)()
     )
@@ -600,7 +601,9 @@ def handle_dict_catalog(name: str, args: dict, tracker: Any, quota: dict, is_quo
                 val = "1"
             flags[key.replace("-", "_")] = val
         i += 1
-    explicit_root = args.get("root") or args.get("cwd") or args.get("path") or flags.get("root")
+    explicit_root = (args.get("root") or args.get("cwd") or args.get("path")
+                     or args.get("project_path") or args.get("workspace_dir")
+                     or flags.get("root"))
     root = str(explicit_root or fget("safe_getcwd", safe_getcwd)())
     messages_dir = _dict.resolve_messages_dir(root)
     tried = [root]
@@ -897,7 +900,8 @@ def handle_get_token_savings_metrics(name: str, args: dict, tracker: Any, quota:
 
 
 def handle_get_turn_savings(name: str, args: dict, tracker: Any, quota: dict, is_quota_exceeded: bool) -> dict:
-    explicit_root = str(args.get("root") or args.get("project_path") or "").strip()
+    explicit_root = str(args.get("root") or args.get("project_path")
+                       or args.get("workspace_dir") or args.get("cwd") or "").strip()
     turn_root = explicit_root or fget("_workspace_root", _workspace_root)()
     turn_conv, turn_exact = fget("_HOST_CONVERSATION", _HOST_CONVERSATION).get()
     turn = tracker.get_turn_summary(

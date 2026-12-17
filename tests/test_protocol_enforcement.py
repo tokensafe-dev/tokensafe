@@ -193,6 +193,39 @@ class TestStrictVerdicts(_EnvTest):
             self.assertEqual(pe.shell_read_verdict(f"cat {big} | head -20", cwd=ws,
                                                    workspace=ws, session_id="s5")["decision"], "allow")
 
+    def test_shell_sed_wide_range_denied_bounded_allowed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _fresh_env(tmp)
+            ws = os.path.join(tmp, "ws")
+            os.makedirs(ws)
+            big = _big_py(ws)
+            small = _small_py(ws)
+            os.environ["TOKENSAFE_MCP_ENFORCEMENT"] = "deny"
+            denied = pe.shell_read_verdict(f"sed -n '1,520p' {big}", cwd=ws, workspace=ws,
+                                           session_id="s5b")
+            self.assertEqual(denied["decision"], "deny")
+            self.assertIn("smart_read_file", denied["reason"])
+            self.assertIn("start_line", denied["reason"])
+            for bounded in (f"sed -n '1,100p' {big}", f"sed -n '1,520p' {small}",
+                            f"sed -n '1,100p' {big} | head -20"):
+                self.assertEqual(pe.shell_read_verdict(bounded, cwd=ws, workspace=ws,
+                                                       session_id="s5b")["decision"], "allow", bounded)
+
+    def test_shell_head_tail_awk_wide_reads_denied(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _fresh_env(tmp)
+            ws = os.path.join(tmp, "ws")
+            os.makedirs(ws)
+            big = _big_py(ws)
+            os.environ["TOKENSAFE_MCP_ENFORCEMENT"] = "deny"
+            for idx, cmd in enumerate((f"head -500 {big}", f"head -n 500 {big}",
+                                        f"tail -n 500 {big}", f"awk '{{print}}' {big}")):
+                verdict = pe.shell_read_verdict(cmd, cwd=ws, workspace=ws, session_id=f"s5c-{idx}")
+                self.assertEqual(verdict["decision"], "deny", cmd)
+            for allowed in (f"head -50 {big}", f"tail -20 {big}"):
+                self.assertEqual(pe.shell_read_verdict(allowed, cwd=ws, workspace=ws,
+                                                       session_id="s5d")["decision"], "allow", allowed)
+
     def test_multi_file_edit_denied(self):
         with tempfile.TemporaryDirectory() as tmp:
             _fresh_env(tmp)

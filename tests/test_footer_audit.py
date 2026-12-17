@@ -182,6 +182,45 @@ class FooterAuditTest(unittest.TestCase):
         lifetime = tracker.get_footer_compliance()
         self.assertEqual(lifetime["missing"], 1)
 
+    def test_unprinted_footer_window_carries_over_to_the_next_summary(self):
+        tracker = self._tracker()
+        record_turn_start(tracker, "convA", root=self.tmp, agent="zcode", prompt_hash="a")
+        tracker.record_event("mcp:zcode", "MCP_TOOL_USED", 0, 0,
+                             details={"tool": "smart_read_file"}, conversation_id="convA")
+        tracker.record_event("mcp:zcode", "AST_SLICE", 1000, 200,
+                             measurement="measured", conversation_id="convA")
+        tracker.record_event("mcp:zcode", "FOOTER_SERVED", 0, 0,
+                             details={"action": "turn"}, measurement="estimated",
+                             conversation_id="convA")
+        audit_footer(tracker, "convA", final_text="Done, no footer.")
+        # Next turn: one small call; the unprinted turn's 800 measured tokens
+        # are still unseen by the user and must appear in this window.
+        record_turn_start(tracker, "convA", root=self.tmp, agent="zcode", prompt_hash="b")
+        tracker.record_event("mcp:zcode", "MCP_TOOL_USED", 0, 0,
+                             details={"tool": "scoped_search"}, conversation_id="convA")
+        tracker.record_event("mcp:zcode", "AST_SLICE", 100, 50,
+                             measurement="measured", conversation_id="convA")
+        turn = tracker.get_turn_summary(root=self.tmp, session_id="mcp:zcode",
+                                        conversation_id="convA", bound_exact=True)
+        self.assertEqual(turn["window"], "since_last_footer")
+        self.assertEqual(turn["saved_tokens"], 850)
+        self.assertEqual(turn["steps"], 2)
+        # Once a served footer is printed, the next window starts after it.
+        tracker.record_event("mcp:zcode", "FOOTER_SERVED", 0, 0,
+                             details={"action": "turn"}, measurement="estimated",
+                             conversation_id="convA")
+        self.assertIsNone(audit_footer(
+            tracker, "convA",
+            final_text="Done.\n⚡ **TokenSafe**: +850 measured | Session 850",
+        ))
+        tracker.record_event("mcp:zcode", "MCP_TOOL_USED", 0, 0,
+                             details={"tool": "smart_read_file"}, conversation_id="convA")
+        turn2 = tracker.get_turn_summary(root=self.tmp, session_id="mcp:zcode",
+                                         conversation_id="convA", bound_exact=True)
+        self.assertEqual(turn2["window"], "since_last_footer")
+        self.assertEqual(turn2["saved_tokens"], 0)
+        self.assertEqual(turn2["steps"], 1)
+
 
 class TranscriptTextTest(unittest.TestCase):
     """The footer audit reads the final answer from either host's transcript."""
