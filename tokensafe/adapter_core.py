@@ -1534,9 +1534,11 @@ def _evaluate_cc_pre_tool_use_impl(payload: Dict[str, Any], agent: str) -> Dict[
                     # Classes 1-3 are deterministic rewrites of the same
                     # command (pipefail, pkill quoting, timeout), so substitute
                     # the input instead of denying and burning a round trip.
+                    delta = f"[{str(command)[:120]} → {str(fixed_cmd)[:120]}]"
                     return _cc_decision(
                         "allow",
-                        f"[TokenSafe Command Repair] {rep_reason}. The repaired command is already substituted.",
+                        f"[TokenSafe Command Repair] {rep_reason}. {delta} "
+                        "The repaired command is already substituted.",
                         patched,
                     )
                 return _cc_decision(

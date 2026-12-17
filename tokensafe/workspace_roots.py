@@ -167,9 +167,15 @@ def _outside_write_error(raw: str, roots: List[str]) -> str:
 
 def _not_found_error(raw: str, tried: List[str], roots: List[str]) -> str:
     tried_s = ", ".join(f"'{t}'" for t in tried) if tried else "none"
+    relative_hint = ""
+    if raw and not os.path.isabs(raw):
+        relative_hint = (
+            f" '{raw}' is a relative path: it was resolved only against the bases above "
+            "(the server cwd / registered roots), which may differ from your workspace."
+        )
     return (
-        f"path '{raw}' does not exist (resolved against: {tried_s}; known roots: {_fmt_roots(roots)}). "
-        "Pass 'root' (the repo root) plus a repo-relative path, or an absolute path."
+        f"path '{raw}' does not exist (resolved against: {tried_s}; known roots: {_fmt_roots(roots)})."
+        f"{relative_hint} Pass 'root' (the repo root) plus a repo-relative path, or an absolute path."
     )
 
 

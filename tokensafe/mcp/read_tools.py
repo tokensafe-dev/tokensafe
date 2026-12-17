@@ -1101,6 +1101,15 @@ def _handle_smart_read_file_core(name: str, args: dict, tracker: Any, quota: dic
         )
     if start_line is not None:
         start_line = max(1, start_line)
+    swap_note = ""
+    if (start_line is not None and end_line is not None
+            and end_line >= 1 and start_line > end_line):
+        original_start, original_end = start_line, end_line
+        start_line, end_line = end_line, start_line
+        swap_note = (
+            f"// [TokenSafe: auto-swapped reversed start_line/end_line "
+            f"(got {original_start}..{original_end}; reading {start_line}..{end_line})]\n"
+        )
 
     # A route target ("POST /api/products") is resolved across the repo in one
     # call: registration site → handler body → path + line range + version.
@@ -1512,7 +1521,7 @@ def _handle_smart_read_file_core(name: str, args: dict, tracker: Any, quota: dic
             if total_seen > cap:
                 raw_chunk += f"\n// [TokenSafe {fget('_tier_quota_limit_msg', _tier_quota_limit_msg)(quota)} Showing raw lines 1-{cap} of {total_seen}. AST/graph slicing & pointer dedup are paused.]\n"
         banner = fget("_quota_banner_if_due", _quota_banner_if_due)(quota, tracker, fget("_mcp_session_id", _mcp_session_id)())
-        return {"content": [{"type": "text", "text": banner + (raw_chunk or "")}]}
+        return {"content": [{"type": "text", "text": banner + swap_note + (raw_chunk or "")}]}
 
     abs_path = fget("_read_cache_key", _read_cache_key)(path)
     sym_clean = (symbol or "").strip()
@@ -1585,7 +1594,7 @@ def _handle_smart_read_file_core(name: str, args: dict, tracker: Any, quota: dic
         if not force_full and not sym_clean:
             deduped = fget("_slice_dedup_response", _slice_dedup_response)(path, start_line, end_line)
             if deduped is not None:
-                return {"content": [{"type": "text", "text": deduped}]}
+                return {"content": [{"type": "text", "text": swap_note + deduped}]}
         content, err = fget("_read_line_slice", _read_line_slice)(path, start_line, end_line)
         if err:
             example = {"path": path, "start_line": 1, "end_line": 80}
@@ -1623,6 +1632,7 @@ def _handle_smart_read_file_core(name: str, args: dict, tracker: Any, quota: dic
             prefetch_block, fget("os", os).path.basename(path), slice_first, content or "", range_hash
         )
         slice_last = cut - 1 if cut else requested_last
+        prefetch_block = swap_note + (prefetch_block or "")
         # Only the delivered lines count as read: hunk auto-scoping and the
         # slice dedup must not trust a line the caller never saw.
         fget("_remember_read_window", _remember_read_window)(path, slice_first, slice_last)
@@ -1798,6 +1808,54 @@ def _handle_smart_read_file_core(name: str, args: dict, tracker: Any, quota: dic
             optimized_tokens=skel_t,
             details={"target_file": fget("os", os).path.basename(path), "saved_tokens": orig_t - skel_t}
         )
+    if source == "raw" and fget("_wire_bytes", _wire_bytes)(content or "") > fget("_RESPONSE_BUDGET_BYTES", _RESPONSE_BUDGET_BYTES):
+        # A whole-file raw read must not fall through to the hard fold: the
+        # fold trims the middle with no way to ask for the rest. Page it from
+        # line 1 with the same continuation hint a ranged read carries.
+        try:
+            raw_content = content or ""
+            prefetch_block = ""
+            try:
+                prefetch_block, _ = fget("DependencyPrefetcher", DependencyPrefetcher).prefetch_for_file(path)
+            except Exception:
+                prefetch_block = ""
+            if prefetch_block and raw_content.startswith(prefetch_block):
+                raw_content = raw_content[len(prefetch_block):]
+            if raw_content:
+                total_lines = len(raw_content.splitlines())
+                range_hash = ""
+                try:
+                    from tokensafe.stash import stash_block
+                    _hash8, _ = stash_block(raw_content, source="read_continuation")
+                    range_hash = _hash8 or ""
+                except Exception:
+                    range_hash = ""
+                _pf, page_text, cut = fget("_page_range_slice", _page_range_slice)(
+                    "", fget("os", os).path.basename(path), 1, raw_content, range_hash
+                )
+                last_line = (cut - 1) if cut else total_lines
+                fget("_remember_read_window", _remember_read_window)(path, 1, last_line)
+                header = (
+                    f"// [TOCP Raw Slice: lines 1-{last_line} of "
+                    f"{fget('os', os).path.basename(path)}]\n"
+                )
+                tail = fget("_slice_continuation", _slice_continuation)(cut, total_lines, range_hash) if cut else ""
+                delivered = header + page_text + tail
+                if cut and fget("_wire_bytes", _wire_bytes)(delivered) > fget("_RESPONSE_BUDGET_BYTES", _RESPONSE_BUDGET_BYTES):
+                    tail = fget("_slice_continuation", _slice_continuation)(cut, total_lines)
+                    delivered = header + page_text + tail
+                delivered_tokens = fget("count_tokens", count_tokens)(delivered)
+                tracker.record_event(
+                    session_id=fget("_mcp_session_id", _mcp_session_id)(),
+                    event_type="RAW_SLICE",
+                    original_tokens=delivered_tokens,
+                    optimized_tokens=delivered_tokens,
+                    details={"file": fget("os", os).path.basename(path), "lines": f"1-{last_line}",
+                             "counterfactual": "same_range", "paged": bool(cut)}
+                )
+                return {"content": [{"type": "text", "text": delivered}]}
+        except Exception:
+            pass
     return {"content": [{"type": "text", "text": content}]}
 
 

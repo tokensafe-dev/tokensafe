@@ -1260,6 +1260,25 @@ class EnvironmentAuditor:
                 except Exception:
                     pass
 
+        # A renamed bundled skill can survive an upgrade inside the plugin copy
+        # (`token-optimizer` -> `tokensafe-context` in 5.11): Antigravity loads
+        # every SKILL.md under skills/, so the model kept reading the old one.
+        try:
+            from tokensafe.install._shared import LEGACY_SKILL_NAMES
+        except Exception:
+            LEGACY_SKILL_NAMES = ()
+        for legacy_name in LEGACY_SKILL_NAMES:
+            legacy_dir = os.path.join(plugin_dir, "skills", legacy_name)
+            if os.path.isdir(legacy_dir) or os.path.islink(legacy_dir):
+                issues.append({
+                    "type": "LEGACY_BUNDLED_SKILL",
+                    "path": legacy_dir,
+                    "description": (
+                        f"Stale legacy skill '{legacy_name}' is still installed in the "
+                        "Antigravity plugin; `tokensafe doctor --fix` removes it"
+                    ),
+                })
+
         disabled = cls._get_disabled_plugin_names()
         if "tokensafe" in disabled:
             gemini_md = os.path.join(os.path.expanduser("~"), ".gemini", "GEMINI.md")
@@ -1785,6 +1804,27 @@ class EnvironmentAuditor:
                         skipped.append(f"Could not rewrite Windows Antigravity plugin manifests in {plugin_dir}")
             except Exception as exc:
                 skipped.append(f"Could not repair Windows Antigravity plugin: {exc}")
+
+        # 2b2. Remove renamed legacy skills left in the Antigravity plugin copy
+        try:
+            from tokensafe.install._shared import LEGACY_SKILL_NAMES
+            plugin_dir = os.path.join(cls.get_plugins_dir(), "tokensafe")
+            for legacy_name in LEGACY_SKILL_NAMES:
+                legacy_dir = os.path.join(plugin_dir, "skills", legacy_name)
+                if not (os.path.isdir(legacy_dir) or os.path.islink(legacy_dir)):
+                    continue
+                try:
+                    if os.path.isdir(legacy_dir) and not os.path.islink(legacy_dir):
+                        shutil.rmtree(legacy_dir)
+                    else:
+                        os.unlink(legacy_dir)
+                    fixed.append(
+                        f"Removed stale legacy skill '{legacy_name}' from the Antigravity plugin ({legacy_dir})"
+                    )
+                except Exception as exc:
+                    skipped.append(f"Could not remove legacy skill {legacy_dir}: {exc}")
+        except Exception:
+            pass
 
         # 2c. ZCode must not declare the same server twice (user-level + plugin).
         zcode_plugin = os.path.join(os.path.expanduser("~"), ".zcode", "cli", "plugins", "tokensafe", "mcp_config.json")

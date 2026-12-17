@@ -164,7 +164,11 @@ def _handle(payload: dict) -> dict:
     # package.json and Guard audit git staging in the user's repo (never plugin CWD).
     workspace_paths = [str(w) for w in payload["workspacePaths"] if str(w).strip()] if isinstance(payload.get("workspacePaths"), list) else []
     explicit_cwd = str(payload.get("cwd") or "").strip()
-    hook_cwd = explicit_cwd or (workspace_paths[0] if workspace_paths else "") or os.getcwd()
+    try:
+        from tokensafe.paths import pick_workspace_root
+        hook_cwd = pick_workspace_root(workspace_paths, explicit_cwd)
+    except Exception:
+        hook_cwd = explicit_cwd or (workspace_paths[0] if workspace_paths else "") or os.getcwd()
     # The MCP server cannot see conversationId; this marker (tool + args) is
     # what binds the tool's savings to this window's conversation.
     try:
@@ -846,7 +850,8 @@ def _handle(payload: dict) -> dict:
                 details={
                     "original_cmd": cmd[:50],
                     "sanitized_cmd": new_cmd[:50],
-                    "reason": reason
+                    "reason": reason,
+                    "rule_class": rep_class if repaired else 0,
                 }
             )
 

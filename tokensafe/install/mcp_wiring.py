@@ -2144,11 +2144,37 @@ WantedBy=default.target
             if include_mcp_config or rel != "mcp_config.json"
         )
         copied = False
+        bundled_skills = tuple(fget("BUNDLED_SKILLS", BUNDLED_SKILLS))
+        legacy_skills = tuple(fget("LEGACY_SKILL_NAMES", LEGACY_SKILL_NAMES))
         for rel, src in entries:
             if not fget("os", os).path.exists(src):
                 continue
             dst = fget("os", os).path.join(target, rel)
             try:
+                if rel == "skills" and fget("os", os).path.isdir(src):
+                    # Copy ONLY the bundled skills. The asset tree can still
+                    # carry a renamed skill (token-optimizer) on an upgrade, and
+                    # Antigravity never runs _symlink_skill, so nothing else
+                    # removes it from the plugin dir.
+                    fget("os", os).makedirs(fget("_win_long", _win_long)(dst), exist_ok=True)
+                    for skill_name in bundled_skills:
+                        skill_src = fget("os", os).path.join(src, skill_name)
+                        if not fget("os", os).path.isdir(skill_src):
+                            continue
+                        fget("shutil", shutil).copytree(
+                            fget("_win_long", _win_long)(skill_src),
+                            fget("_win_long", _win_long)(fget("os", os).path.join(dst, skill_name)),
+                            dirs_exist_ok=True, ignore=cls._PLUGIN_COPY_IGNORE)
+                        copied = True
+                    for legacy_name in legacy_skills:
+                        legacy_dst = fget("os", os).path.join(dst, legacy_name)
+                        if not fget("os", os).path.lexists(legacy_dst):
+                            continue
+                        if fget("os", os).path.isdir(legacy_dst) and not fget("os", os).path.islink(legacy_dst):
+                            fget("shutil", shutil).rmtree(fget("_win_long", _win_long)(legacy_dst), ignore_errors=True)
+                        else:
+                            fget("os", os).unlink(legacy_dst)
+                    continue
                 if fget("os", os).path.isdir(src):
                     fget("shutil", shutil).copytree(fget("_win_long", _win_long)(src), fget("_win_long", _win_long)(dst), dirs_exist_ok=True,
                                     ignore=cls._PLUGIN_COPY_IGNORE)

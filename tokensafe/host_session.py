@@ -36,6 +36,8 @@ _TOOL_PREFIXES = (
     "mcp_tokensafe_tokensafe_",
     "mcp_tokensafe_",
     "mcp__tokensafe__",
+    "tokensafe:",
+    "tokensafe/",
     "tokensafe_",
 )
 
@@ -56,11 +58,54 @@ def _data_dir() -> str:
 def tool_base(name: str) -> str:
     """Normalize a host tool name to the MCP tool name (`smart_read_file`)."""
     clean = str(name or "").strip()
+    # Some hosts namespace an MCP tool as `tokensafe:smart_read_file` or
+    # `tokensafe/smart_read_file` (colon/slash, not just prefix underscores).
+    lowered = clean.lower()
     for prefix in _TOOL_PREFIXES:
-        if clean.startswith(prefix):
+        if lowered.startswith(prefix):
             clean = clean[len(prefix):]
             break
-    return clean
+    return clean.strip()
+
+
+_MCP_BRIDGE_TOOLS = frozenset({"call_mcp_tool", "callmcptool", "mcp_call_tool", "mcp_call"})
+
+
+def normalize_mcp_call(tool: str, args: Any) -> Any:
+    """Unwrap a host's generic MCP bridge tool into the real tool name + args.
+
+    Antigravity's PreToolUse hook reports an MCP invocation as
+    ``toolCall.name="call_mcp_tool"`` with
+    ``args={"Name": "tokensafe:smart_read_file", "Arguments": {...}}``. The MCP
+    server sees the inner tool and inner arguments, so recording the outer
+    marker made every per-call conversation binding miss. Unwrap it on both
+    sides (hook write and server resolve) so the marker hash lines up.
+    """
+    if tool_base(tool).lower() not in _MCP_BRIDGE_TOOLS or not isinstance(args, dict):
+        return tool, args
+    inner_name = ""
+    for key in ("Name", "name", "tool", "toolName", "tool_name", "mcp_tool", "mcpTool"):
+        value = args.get(key)
+        if isinstance(value, str) and value.strip():
+            inner_name = value.strip()
+            break
+    if not inner_name:
+        return tool, args
+    inner_args: Any = {}
+    for key in ("Arguments", "arguments", "args", "input", "params"):
+        if key in args:
+            inner_args = args.get(key)
+            break
+    if isinstance(inner_args, str):
+        try:
+            parsed = json.loads(inner_args)
+            if isinstance(parsed, dict):
+                inner_args = parsed
+        except Exception:
+            pass
+    if not isinstance(inner_args, dict):
+        inner_args = {}
+    return inner_name, inner_args
 
 
 def args_digest(args: Any) -> str:
@@ -116,6 +161,7 @@ def record_tool_call(conversation_id: str, root: str, agent: str,
     """Write the marker the MCP server reads for this exact tool call."""
     if not conversation_id:
         return
+    tool, args = normalize_mcp_call(tool, args)
     data_dir = _data_dir()
     base = tool_base(tool)
     digest = args_digest(args)
@@ -195,6 +241,7 @@ def resolve_conversation_details(tool: str, args: Any,
     """
     data_dir = _data_dir()
     now = time.time()
+    tool, args = normalize_mcp_call(tool, args)
     base = tool_base(tool)
     digest = args_digest(args)
     my_chain = _pid_chain_of({"host_pid_chain": _host_chain()})

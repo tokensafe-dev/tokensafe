@@ -78,6 +78,23 @@ def _command_failed(exit_code, output: str) -> bool:
     )
 
 
+_TEST_RUNNER_RE = re.compile(
+    r"(?:^|[;&|]\s*)(?:"
+    r"pytest|py\.test|python3?\s+-m\s+(?:pytest|unittest)|"
+    r"(?:npm|yarn|pnpm)\s+(?:run\s+)?test\b|go\s+test\b|cargo\s+test\b|"
+    r"vitest|jest|npx\s+(?:vitest|jest)|tokensafe\s+tests\b"
+    r")", re.IGNORECASE)
+
+
+def _is_test_runner_command(cmd: str) -> bool:
+    """A failing test run is the normal edit->run->fix loop, not a dead-end.
+
+    Recording it in the Anti-Stuck ledger injected last turn's failing
+    pytest command into this turn's guard as if it were a dead-end.
+    """
+    return bool(_TEST_RUNNER_RE.search(str(cmd or "")))
+
+
 def _failure_summary(cmd: str, exit_code, output: str) -> str:
     """One line that says which command died and what killed it.
 
@@ -93,13 +110,30 @@ def _failure_summary(cmd: str, exit_code, output: str) -> str:
     if len(lines) > 1:
         label = "multi-line script"
     else:
-        label = one_line(cmd, 70)
+        flat = " ".join(lines[0].split()) if lines else ""
+        if len(flat) > 70:
+            # Keep the tail: two commands that differ only by their final
+            # arguments must not collapse into one dead-end row.
+            label = f"{flat[:44]}…{flat[-23:]}"
+        else:
+            label = one_line(flat, 70)
     out_lines = [ln for ln in str(output or "").strip().splitlines() if ln.strip()]
     reason = one_line(out_lines[-1], 70) if out_lines else ""
     summary = f"Command failed (exit {exit_code or 'err'}): {label}"
     if reason and reason.lower() not in label.lower():
         summary += f" — {reason}"
     return one_line(summary, 200)
+
+
+def _payload_root(payload: dict) -> str:
+    """Workspace folder from the hook payload, not the plugin/host app cwd."""
+    try:
+        from tokensafe.paths import pick_workspace_root
+        raw = payload.get("workspacePaths")
+        paths = raw if isinstance(raw, list) else []
+        return pick_workspace_root(paths, str(payload.get("cwd") or ""))
+    except Exception:
+        return str(payload.get("cwd") or os.getcwd())
 
 
 def main():
@@ -214,10 +248,10 @@ def main():
                         exit_code = derived
                 is_failed = _command_failed(exit_code, output_str)
 
-                if is_failed and cmd:
+                if is_failed and cmd and not (exit_code is not None and _is_test_runner_command(cmd)):
                     try:
                         from tokensafe.mistakes import MistakesLedger
-                        hook_cwd = str(payload.get("cwd") or os.getcwd())
+                        hook_cwd = _payload_root(payload)
                         summary = _failure_summary(cmd, exit_code, output_str)
                         MistakesLedger.record_failure(
                             summary=summary,
@@ -234,7 +268,7 @@ def main():
                 if cmd:
                     try:
                         from tokensafe.project_memory import ProjectMemory
-                        hook_cwd = str(payload.get("cwd") or os.getcwd())
+                        hook_cwd = _payload_root(payload)
                         ProjectMemory(hook_cwd).record_command(
                             cmd,
                             cwd=hook_cwd,

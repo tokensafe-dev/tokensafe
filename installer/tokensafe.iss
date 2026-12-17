@@ -56,6 +56,14 @@ UninstallDisplayName=TokenSafe
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
+[InstallDelete]
+; Upgrades copy the new tree over the old one, but [Files] never deletes a
+; file that dropped out of the payload. The skill renamed in 5.11
+; (skills/token-optimizer -> tokensafe-context) stayed in {app}\skills and
+; was copied into the Antigravity plugin, so the model kept loading the
+; outdated SKILL.md. Wipe the bundled skills dir before [Files] restores it.
+Type: filesandordirs; Name: "{app}\skills"
+
 [Files]
 Source: "{#SourceRoot}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; \
     Excludes: ".git\*, .github\*, tests\*, node_modules\*, dist\*, dist-installer\*, installer-output\*, tokensafe-out\*, data\*, __pycache__\*, *.pyc"

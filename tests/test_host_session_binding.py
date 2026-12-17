@@ -185,6 +185,25 @@ class HostSessionBindingTest(unittest.TestCase):
         with patch("tokensafe.host_session.time.time", return_value=base + 31):
             self.assertEqual(resolve_conversation("smart_read_file", args, self.root), ("", False))
 
+    def test_call_mcp_tool_bridge_unwraps_for_marker_match(self):
+        # Antigravity reports an MCP call as toolCall.name="call_mcp_tool" with
+        # the real tool in args.Name and args.Arguments; the server sees only
+        # the inner name/args, so the marker must be written unwrapped.
+        args = {"path": "a.ts", "root": self.root}
+        record_tool_call("convM", self.root, "antigravity", "call_mcp_tool",
+                         {"Name": "tokensafe:smart_read_file", "Arguments": args})
+        conv, exact, reason = resolve_conversation_details("smart_read_file", args)
+        self.assertEqual(conv, "convM")
+        self.assertTrue(exact)
+        self.assertTrue(reason.startswith("tool_marker"), reason)
+        record_tool_call("convS", self.root, "antigravity", "call_mcp_tool",
+                         {"Name": "tokensafe:scoped_search",
+                          "Arguments": json.dumps({"query": "needle"})})
+        conv2, exact2, reason2 = resolve_conversation_details("scoped_search", {"query": "needle"})
+        self.assertEqual(conv2, "convS")
+        self.assertTrue(exact2)
+        self.assertTrue(reason2.startswith("tool_marker"), reason2)
+
     def test_binding_is_exposed_on_the_turn_payload(self):
         tracker = self._tracker()
         record_turn_start(tracker, "convA", root=self.root, agent="zcode", prompt_hash="a")

@@ -19,7 +19,7 @@ active directory is identical for every agent on the machine.
 import os
 import shutil
 import sqlite3
-from typing import Optional
+from typing import Any, Optional
 
 from tokensafe.win_paths import is_plugin_dir, is_system_root, transient_roots
 
@@ -133,6 +133,25 @@ def _migrate_into(target: str) -> None:
 def is_plugin_or_system_dir(path: str) -> bool:
     """Returns True if path is a system root or inside an agent plugin directory."""
     return is_system_root(path) or is_plugin_dir(path)
+
+
+def pick_workspace_root(workspace_paths: Any = None, cwd: str = "") -> str:
+    """Pick the project root an Antigravity hook payload actually refers to.
+
+    The hook process cwd is often the plugin/host application directory while
+    `workspacePaths` carries the opened folder. Prefer the first declared path
+    that is a real, non-plugin directory; fall back to the declared path, then
+    the payload cwd, then the process cwd.
+    """
+    candidates = [str(p) for p in (workspace_paths or []) if str(p).strip()]
+    fallback = (candidates[0] if candidates else "") or str(cwd or "").strip()
+    for cand in candidates + ([str(cwd).strip()] if cwd else []):
+        try:
+            if cand and os.path.isdir(cand) and not is_plugin_or_system_dir(cand):
+                return cand
+        except Exception:
+            continue
+    return fallback or safe_getcwd() or os.getcwd()
 
 
 _INSTALLED_PACKAGE_SEGMENTS = frozenset({

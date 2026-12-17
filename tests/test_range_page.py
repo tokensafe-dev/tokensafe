@@ -118,15 +118,15 @@ class RangePageTest(unittest.TestCase):
         self.assertNotIn("response budget", text)
         self.assertEqual(self._numbers(text), list(range(10, 41)))
 
-    def test_an_inverted_range_suggests_the_callers_own_bounds_in_order(self):
+    def test_an_inverted_range_is_auto_swapped_with_a_note(self):
         res = mcp.handle_tool_call("smart_read_file", {"path": self.path, "start_line": 200, "end_line": 100})
-        self.assertTrue(res.get("isError"))
+        self.assertFalse(res.get("isError"), res)
         text = res["content"][0]["text"]
-        self.assertIn("cannot be greater than end_line", text)
-        # v5.8.0: the example used to be a fixed "lines 1-80", nowhere near.
-        self.assertIn("100", text)
-        self.assertIn("200", text)
-        self.assertLess(text.rindex("100"), text.rindex("200"))
+        self.assertIn("auto-swapped reversed start_line/end_line", text)
+        self.assertIn("got 200..100; reading 100..200", text)
+        self.assertTrue(text.splitlines()[1].startswith(
+            "// [TOCP Raw Slice: lines 100-200 of routes.go]"))
+        self.assertEqual(self._numbers(text), list(range(100, 201)))
 
     def test_a_range_from_the_middle_pages_forward(self):
         text = self._read(250, 900)  # end beyond EOF is clamped by the reader
@@ -168,6 +168,21 @@ class RangePageTest(unittest.TestCase):
         self.assertGreater(len(numbers), 35)
         self.assertEqual(numbers, list(range(1, len(numbers) + 1)))
         self.assertIn("lines folded by TokenSafe Zero-Spill Guard", folded)
+
+    def test_a_large_whole_file_raw_read_pages_with_a_continuation(self):
+        body = os.path.join(self.ws, "notes.txt")
+        with open(body, "w", encoding="utf-8") as handle:
+            for index in range(1, 401):
+                handle.write(f"line {index:04d} " + "y" * 60 + "\n")
+        res = mcp.handle_tool_call("smart_read_file", {"path": body})
+        self.assertNotIn("isError", res, res)
+        text = res["content"][0]["text"]
+        self.assertLessEqual(mcp._wire_bytes(text), mcp._RESPONSE_BUDGET_BYTES)
+        self.assertTrue(text.startswith("// [TOCP Raw Slice: lines 1-"), text[:80])
+        self.assertIn("re-read with start_line=", text)
+        first_last = int(text.split("\n", 1)[0].split(" lines 1-")[1].split(" ")[0])
+        self.assertGreater(first_last, 10)
+        self.assertLess(first_last, 400)
 
 
 class ExpandPageTest(unittest.TestCase):

@@ -237,6 +237,41 @@ class WindowsPluginTest(unittest.TestCase):
         self.assertIn("plugin manifest", msg)
         self.assertFalse(os.path.exists(os.path.join(self.home, ".cursor", "hooks.json")))
 
+    def test_payload_copy_drops_legacy_skill_and_keeps_bundled(self):
+        for name, body in (("token-optimizer", "stale\n"),
+                           ("tokensafe-context", "ok\n"),
+                           ("oumv-protocol", "ok\n")):
+            skill_dir = os.path.join(self.repo, "skills", name)
+            os.makedirs(skill_dir)
+            with open(os.path.join(skill_dir, "SKILL.md"), "w", encoding="utf-8") as handle:
+                handle.write(body)
+        target = os.path.join(self.tmp, "plugin-skills")
+        self.assertTrue(installer.AgentInstaller._copy_plugin_payload(self.repo, target))
+        skills_dir = os.path.join(target, "skills")
+        self.assertTrue(os.path.isfile(
+            os.path.join(skills_dir, "tokensafe-context", "SKILL.md")))
+        self.assertTrue(os.path.isfile(
+            os.path.join(skills_dir, "oumv-protocol", "SKILL.md")))
+        self.assertFalse(os.path.exists(os.path.join(skills_dir, "token-optimizer")))
+
+    def test_doctor_fix_removes_legacy_plugin_skill(self):
+        home = os.path.join(self.tmp, "doctor_home")
+        legacy = os.path.join(home, ".gemini", "config", "plugins", "tokensafe",
+                              "skills", "token-optimizer")
+        os.makedirs(legacy)
+        with open(os.path.join(legacy, "SKILL.md"), "w", encoding="utf-8") as handle:
+            handle.write("stale\n")
+        with patch("tokensafe.environment_auditor.os.path.expanduser", return_value=home), \
+             patch.object(EnvironmentAuditor, "get_config_paths", return_value=[]), \
+             patch.object(EnvironmentAuditor, "get_mcp_schemas_dir",
+                          return_value=os.path.join(self.tmp, "no_schemas")), \
+             patch.object(EnvironmentAuditor, "get_skills_dirs", return_value=[]):
+            issues = EnvironmentAuditor._audit_antigravity_plugin()
+            self.assertTrue(any(i["type"] == "LEGACY_BUNDLED_SKILL" for i in issues))
+            res = EnvironmentAuditor.auto_fix(workspace_root=self.tmp)
+            self.assertTrue(any("token-optimizer" in item for item in res["fixed"]))
+            self.assertFalse(os.path.exists(legacy))
+
 
 class StaleMcpDoctorTest(unittest.TestCase):
     def test_audit_wiring_reports_a_running_old_server(self):
