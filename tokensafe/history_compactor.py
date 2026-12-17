@@ -412,6 +412,25 @@ def _clean_goal_text(text: str) -> str:
         first_line = first_line[:117] + "..."
     return first_line
 
+
+_ACTIVE_REQUEST_MAX_CHARS = int(os.environ.get("TOKENSAFE_ACTIVE_REQUEST_MAX_CHARS", "32000"))
+
+
+def _full_goal_text(text: str) -> str:
+    """The user's active request kept verbatim; only an oversized prompt is clipped head+tail."""
+    if not text:
+        return ""
+    cleaned = str(text).strip()
+    if len(cleaned) <= _ACTIVE_REQUEST_MAX_CHARS:
+        return cleaned
+    head = int(_ACTIVE_REQUEST_MAX_CHARS * 0.7)
+    tail = _ACTIVE_REQUEST_MAX_CHARS - head
+    return (
+        f"{cleaned[:head].rstrip()}\n"
+        f"... [middle truncated; original {len(cleaned)} chars] ...\n"
+        f"{cleaned[-tail:].lstrip()}"
+    )
+
 def _step_role(step: dict) -> str:
     role = str(step.get("role") or "")
     if not role and isinstance(step.get("message"), dict):
@@ -439,7 +458,7 @@ def _tool_summary(tool: Optional[Tuple[str, dict]]) -> Optional[Dict[str, str]]:
     }
 
 
-_FOLD_STATE_VERSION = 2
+_FOLD_STATE_VERSION = 3
 _FOLD_CACHE_MAX = 16
 _FOLD_HEAD_BYTES = 256
 _FOLD_TAIL_BYTES = 64
@@ -461,6 +480,7 @@ def _new_fold_state() -> Dict[str, Any]:
         "executed_commands": [],
         "key_turns": [],
         "goal": "",
+        "goal_full": "",
         "fallback_goal": "",
         "last_tool": None,
     }
@@ -500,6 +520,7 @@ def _apply_transcript_line(state: Dict[str, Any], line: str) -> None:
             cleaned = _clean_goal_text(prompt)
             if cleaned:
                 state["goal"] = cleaned
+                state["goal_full"] = _full_goal_text(prompt)
     if not state["fallback_goal"] and not _is_injected_prompt(text):
         cleaned = _clean_goal_text(text)
         if cleaned and len(cleaned) > 15:
@@ -564,6 +585,7 @@ class HistoryCompactor:
         read_files,
         edited_files,
         executed_commands: List[str],
+        active_request_full: str = "",
     ) -> Tuple[str, Dict[str, str]]:
         if not active_goal:
             active_goal = "Resume multi-step task execution"
@@ -610,6 +632,8 @@ class HistoryCompactor:
             "last_state": last_state,
             "next_focus": next_focus,
         }
+        if active_request_full and active_request_full.strip() != active_goal.strip():
+            digest_dict["active_request"] = active_request_full
 
         digest_lines = [
             "[Post-Compaction Orientation Digest]:",
@@ -617,6 +641,9 @@ class HistoryCompactor:
             f"2. Last State: {last_state}",
             f"3. Next Focus: {next_focus}",
         ]
+        if active_request_full and active_request_full.strip() != active_goal.strip():
+            digest_lines.append("4. Active Request (verbatim):")
+            digest_lines.append(active_request_full)
         return "\n".join(digest_lines), digest_dict
 
     @classmethod
@@ -835,6 +862,7 @@ class HistoryCompactor:
             read_files,
             edited_files,
             executed_commands,
+            active_request_full=str(state.get("goal_full") or ""),
         )
 
         ledger_lines = ["[TOCP State Ledger]:"]

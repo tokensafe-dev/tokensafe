@@ -143,10 +143,11 @@ COMMANDS: Tuple[Command, ...] = (
        _ED, "tokensafe compact <transcript.jsonl>", aliases=("fold",),
        details="Requires at least four steps and ~1k tokens of history."),
     _c("transcripts", "Analyze or A/B-compare agent transcripts.",
-       _ED, "tokensafe transcripts [--recent N] [--accuracy] [--json] [--compare A B]",
+       _ED, "tokensafe transcripts [--recent N] [--accuracy] [--tools] [--json] [--compare A B]",
        aliases=("transcript",),
        details="Pass --agent NAME, --path FILE, or --session ID to filter; --accuracy "
-               "computes command-layer accuracy (invalid_input, masked_exit, smart_read)."),
+               "computes command-layer accuracy (invalid_input, masked_exit, smart_read); "
+               "--tools aggregates tool usage per session and tool name."),
     _c("trajectory", "Record a versioned session trajectory JSON and offline HTML viewer.",
        _ED, "tokensafe trajectory <record|site|show> [options]",
        details="Consolidates transcripts, SQLite metrics, and study summaries into one "

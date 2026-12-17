@@ -476,3 +476,129 @@ def handoff_summary(
     if len(line) > max_chars:
         return line[: max(1, max_chars - 1)] + "…"
     return line
+
+
+def _resume_card_seen_path(session_id: str) -> str:
+    safe = re.sub(r"[^A-Za-z0-9._-]", "_", str(session_id or ""))[:120]
+    return os.path.join(resolve_data_dir(), "resume_cards", f"{safe}.seen")
+
+
+def resume_card(
+    root: str,
+    max_chars: int = 700,
+    exclude_session: str = "",
+) -> str:
+    """Compact multi-line resume card for a fresh session in a known project.
+
+    The single-line ``handoff_summary`` rides inside the routing brief; this
+    card is the fuller start-of-session orientation an agent needs after a gap
+    (goal, files, standing directives, open TODOs, known-good command) while
+    staying inside one response budget. Returns "" when there is no handoff
+    and no project memory — a brand-new project stays silent.
+    """
+    try:
+        handoff = latest_handoff(root, exclude_session=exclude_session)
+    except Exception:
+        handoff = None
+    try:
+        from tokensafe.project_memory import ProjectMemory
+
+        recalled = ProjectMemory(root).recall("", limit=6)
+    except Exception:
+        recalled = {}
+    if not handoff and not (recalled.get("decisions") or recalled.get("pending") or recalled.get("preferences")):
+        return ""
+
+    lines: List[str] = ["[TokenSafe Resume Card] ", "Fresh session on a project with prior work: start from this card, expand only what you need."]
+    if handoff:
+        stale, reason = is_handoff_stale(handoff, root)
+        tag = f"{_format_age(float(handoff.get('ts') or 0.0))}, {reason}" if stale else _format_age(float(handoff.get('ts') or 0.0))
+        lines[0] = f"[TokenSafe Resume Card] Last session {tag}"
+        goal = " ".join(str(handoff.get("goal") or "").split())
+        if goal:
+            lines.append(f"Goal: {goal[:120]}")
+        state = " ".join(str(handoff.get("last_state") or "").split())
+        if state:
+            lines.append(f"Last state: {state[:120]}")
+        files = []
+        for item in (handoff.get("files_edited") or [])[:5]:
+            if isinstance(item, dict) and item.get("path"):
+                files.append(os.path.basename(str(item["path"])))
+        if files:
+            lines.append("Files edited: " + ", ".join(files))
+        todos = [t for t in (handoff.get("open_todos") or []) if isinstance(t, dict)]
+        for todo in todos[-2:]:
+            text = " ".join(str(todo.get("text") or "").split())
+            if text:
+                tid = f" (id {todo['id']})" if todo.get("id") else ""
+                lines.append(f"Open TODO: {text[:90]}{tid}")
+        focus = " ".join(str(handoff.get("next_focus") or "").split())
+        if focus and not todos:
+            lines.append(f"Next focus: {focus[:90]}")
+    directives: List[str] = []
+    for entry in recalled.get("decisions") or []:
+        if not isinstance(entry, dict) or entry.get("stale"):
+            continue
+        if entry.get("author") != "user":
+            continue
+        text = " ".join(str(entry.get("text") or "").split())
+        if text and text not in directives:
+            directives.append(text[:110])
+        if len(directives) >= 2:
+            break
+    if not directives:
+        for entry in recalled.get("decisions") or []:
+            if isinstance(entry, dict) and not entry.get("stale"):
+                text = " ".join(str(entry.get("text") or "").split())
+                if text:
+                    directives.append(text[:110])
+                if len(directives) >= 2:
+                    break
+    if directives:
+        lines.append("Standing decisions: " + "; ".join(directives))
+    prefs = recalled.get("preferences") if isinstance(recalled.get("preferences"), dict) else {}
+    if prefs:
+        lines.append("Preferences: " + ", ".join(f"{k}={v}" for k, v in list(prefs.items())[:2])[:120])
+    pending = recalled.get("pending") or []
+    if pending:
+        lines.append(f"Memory pending: {len(pending)} candidate(s) — tokensafe memory confirm <id>")
+    preferred = recalled.get("preferred") if isinstance(recalled.get("preferred"), dict) else {}
+    cmd = str(preferred.get("test") or preferred.get("build") or "")
+    if cmd:
+        lines.append(f"Known-good command: {cmd[:120]}")
+    card = "\n".join(lines)
+    if len(card) > max_chars:
+        card = card[: max(1, max_chars - 1)].rstrip() + "…"
+    return card
+
+
+def resume_card_for_session(
+    session_id: str,
+    root: str,
+    source: str = "",
+    max_chars: int = 700,
+) -> str:
+    """Resume card for a SessionStart hook, one-shot per session.
+
+    Only a fresh start (startup/resume/clear) in a project directory gets it:
+    after a compaction the restore card already carries the orientation, and
+    an unknown cwd is not a project worth resuming into.
+    """
+    if (source or "").strip().lower() not in ("startup", "resume", "clear", ""):
+        return ""
+    if not root or not os.path.isdir(root):
+        return ""
+    seen_path = _resume_card_seen_path(session_id or root)
+    if session_id and os.path.exists(seen_path):
+        return ""
+    card = resume_card(root, max_chars=max_chars, exclude_session=session_id)
+    if not card:
+        return ""
+    if session_id:
+        try:
+            os.makedirs(os.path.dirname(seen_path), exist_ok=True)
+            with open(seen_path, "w", encoding="utf-8") as handle:
+                handle.write(str(time.time()))
+        except OSError:
+            pass
+    return card

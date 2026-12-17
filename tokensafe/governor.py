@@ -10,6 +10,7 @@ into a Consolidated State Ledger.
 import os
 import re
 import json
+import time
 from typing import Dict, List, Any, Tuple, Optional
 from tokensafe.tokenizer import count_tokens
 from tokensafe.skeletonizer import Skeletonizer
@@ -186,17 +187,190 @@ class ContextGovernor:
             return collapsed
         return collapsed[: max_chars - 1].rstrip() + "…"
 
+    ACTIVE_REQUEST_MAX_CHARS = int(os.environ.get("TOKENSAFE_ACTIVE_REQUEST_MAX_CHARS", "32000"))
+    _PATH_ARG_KEYS = ("path", "file_path", "filepath", "file")
+    _PATH_LIST_KEYS = ("files", "paths", "targets")
+
     @classmethod
-    def _format_active_user_request(cls, content: Any, max_chars: int = 4000) -> str:
-        """Preserve the active user prompt verbatim (with head+tail guard if oversized)."""
+    def _format_active_user_request(cls, content: Any, max_chars: Optional[int] = None) -> str:
+        """Preserve the active user prompt verbatim; only an oversized prompt is clipped head+tail."""
         clean = cls._extract_clean_user_text(content)
         if cls._is_harness_noise(clean):
             return ""
-        if len(clean) <= max_chars:
+        limit = int(max_chars) if max_chars else cls.ACTIVE_REQUEST_MAX_CHARS
+        if len(clean) <= limit:
             return clean
-        head = int(max_chars * 0.7)
-        tail = max_chars - head
-        return f"{clean[:head].rstrip()}\n... [middle truncated] ...\n{clean[-tail:].lstrip()}"
+        head = int(limit * 0.7)
+        tail = limit - head
+        return (
+            f"{clean[:head].rstrip()}\n"
+            f"... [middle truncated; original {len(clean)} chars] ...\n"
+            f"{clean[-tail:].lstrip()}"
+        )
+
+    @classmethod
+    def _request_digest(cls, content: Any) -> Tuple[str, int, str, bool]:
+        """(clean text, original length, sha256[:12], was_clipped) for a user prompt."""
+        import hashlib
+
+        clean = cls._extract_clean_user_text(content)
+        digest = hashlib.sha256(clean.encode("utf-8", "surrogatepass")).hexdigest()[:12]
+        clipped = len(clean) > cls.ACTIVE_REQUEST_MAX_CHARS
+        return clean, len(clean), digest, clipped
+
+    @classmethod
+    def _extract_tool_paths(cls, msg: Dict[str, Any]) -> List[str]:
+        """File paths mentioned by a message's tool calls (OpenAI and Anthropic shapes)."""
+        out: List[str] = []
+
+        def _from_args(args: Any, depth: int = 0) -> None:
+            if depth > 3:
+                return
+            if isinstance(args, str):
+                try:
+                    args = json.loads(args)
+                except Exception:
+                    return
+            if isinstance(args, list):
+                for item in args:
+                    _from_args(item, depth + 1)
+                return
+            if not isinstance(args, dict):
+                return
+            for key in cls._PATH_ARG_KEYS:
+                val = args.get(key)
+                if isinstance(val, str) and val.strip():
+                    out.append(val.strip())
+            for key in cls._PATH_LIST_KEYS:
+                val = args.get(key)
+                if isinstance(val, list):
+                    for item in val:
+                        if isinstance(item, str) and item.strip():
+                            out.append(item.strip())
+                        elif isinstance(item, dict):
+                            p = item.get("path") or item.get("file_path")
+                            if isinstance(p, str) and p.strip():
+                                out.append(p.strip())
+            for key in ("edits", "hunks"):
+                val = args.get(key)
+                if isinstance(val, list):
+                    for item in val:
+                        if isinstance(item, dict):
+                            p = item.get("path") or item.get("file_path")
+                            if isinstance(p, str) and p.strip():
+                                out.append(p.strip())
+
+        for tc in msg.get("tool_calls") or []:
+            if isinstance(tc, dict):
+                fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+                _from_args(fn.get("arguments"))
+        content = msg.get("content")
+        if isinstance(content, list):
+            for blk in content:
+                if isinstance(blk, dict) and blk.get("type") == "tool_use":
+                    _from_args(blk.get("input"))
+        return out
+
+    @staticmethod
+    def _tool_message_error(msg: Dict[str, Any]) -> str:
+        """One-line error text for a failed tool result, else ''."""
+        content = msg.get("content")
+        err = bool(msg.get("_tokensafe_is_error"))
+        text = ""
+        if isinstance(content, str):
+            text = content
+        elif isinstance(content, list):
+            for blk in content:
+                if isinstance(blk, dict) and blk.get("type") == "tool_result":
+                    if blk.get("is_error"):
+                        err = True
+                    tc = blk.get("content")
+                    if isinstance(tc, str):
+                        text += tc
+                    elif tc is not None:
+                        text += json.dumps(tc, ensure_ascii=False)
+        if not err and isinstance(content, str) and content.lstrip().startswith(("✖ ", "⚠️")):
+            err = True
+        if not err:
+            return ""
+        return " ".join(text.split())[:160]
+
+    @classmethod
+    def _infer_workspace(cls, turns: List[Dict[str, Any]]) -> str:
+        """Common existing directory of absolute file paths mentioned in tool calls."""
+        dirs: List[str] = []
+        for m in turns:
+            for path in cls._extract_tool_paths(m):
+                if os.path.isabs(path):
+                    d = os.path.dirname(path)
+                    if d and os.path.isdir(d):
+                        dirs.append(d)
+            if len(dirs) >= 40:
+                break
+        if not dirs:
+            return ""
+        try:
+            common = os.path.commonpath([os.path.realpath(d) for d in dirs])
+        except ValueError:
+            return ""
+        while common and not os.path.isdir(common):
+            parent = os.path.dirname(common)
+            if parent == common:
+                return ""
+            common = parent
+        home = os.path.realpath(os.path.expanduser("~"))
+        if not common or common == os.path.sep or common == home:
+            return ""
+        return common
+
+    @classmethod
+    def _recall_context_for_turns(cls, turns: List[Dict[str, Any]], workspace: str = "") -> Dict[str, Any]:
+        """Pinned decisions / pending items for the workspace touched by these turns."""
+        root = workspace if (workspace and os.path.isdir(workspace)) else cls._infer_workspace(turns)
+        if not root:
+            return {}
+        query = ""
+        for m in reversed(turns):
+            if cls._is_real_user_message(m):
+                query = cls._extract_clean_user_text(m.get("content", ""))[:400]
+                break
+        try:
+            from tokensafe.project_memory import ProjectMemory
+
+            memory = ProjectMemory(root)
+            recalled = memory.recall(query, limit=4)
+            if not (recalled.get("decisions") or recalled.get("pending")):
+                # A topic-missed query must not hide pinned project memory.
+                recalled = memory.recall("", limit=4)
+        except Exception:
+            return {}
+        decisions: List[str] = []
+        for entry in recalled.get("decisions") or []:
+            if not isinstance(entry, dict) or entry.get("stale"):
+                continue
+            text = " ".join(str(entry.get("text") or "").split())
+            if text and text not in decisions:
+                decisions.append(text[:180])
+            if len(decisions) >= 2:
+                break
+        failures: List[str] = []
+        for item in recalled.get("pending") or []:
+            text = item if isinstance(item, str) else (item.get("text") if isinstance(item, dict) else "")
+            text = " ".join(str(text or "").split())
+            if text and text not in failures:
+                failures.append(text[:160])
+            if len(failures) >= 2:
+                break
+        preferred = recalled.get("preferred") if isinstance(recalled.get("preferred"), dict) else {}
+        run_cmd = str(preferred.get("test") or preferred.get("build") or "")[:160]
+        out: Dict[str, Any] = {"root": root}
+        if decisions:
+            out["decisions"] = decisions
+        if failures:
+            out["open_failures"] = failures
+        if run_cmd:
+            out["run"] = run_cmd
+        return out
 
     @classmethod
     def _epoch_summary(
@@ -246,6 +420,21 @@ class ContextGovernor:
                 + (f" ({tool_errors} failed)" if tool_errors else "")
                 + ". Their full output is no longer in context; re-run or re-read what you still need."
             )
+        recall_ctx = cls._recall_context_for_turns(middle_turns)
+        touched: List[str] = []
+        for m in middle_turns:
+            for path in cls._extract_tool_paths(m):
+                base = os.path.basename(path)
+                if base and base not in touched:
+                    touched.append(base)
+        if touched:
+            lines.append("Files touched: " + ", ".join(touched[:12]))
+        if recall_ctx.get("decisions"):
+            lines.append("Pinned decisions: " + "; ".join(recall_ctx["decisions"]))
+        if recall_ctx.get("open_failures"):
+            lines.append("Open items: " + "; ".join(recall_ctx["open_failures"]))
+        if recall_ctx.get("run"):
+            lines.append("Known-good command: " + str(recall_ctx["run"]))
         lines.append("...")
         return "\n".join(lines)
 
@@ -321,6 +510,46 @@ class ContextGovernor:
     # change.
     _EPOCHS: "Dict[str, Dict[str, Any]]" = {}
     _EPOCHS_MAX = 32
+    _EPOCHS_LOADED = False
+
+    @staticmethod
+    def _epochs_path() -> str:
+        try:
+            from tokensafe.config import resolve_data_dir
+
+            base = resolve_data_dir()
+        except Exception:
+            base = os.path.join(os.path.expanduser("~"), ".tokensafe")
+        return os.path.join(base, "epoch_ledger.json")
+
+    @classmethod
+    def _load_persisted_epochs(cls) -> None:
+        """Reuse the epoch ledger across process restarts (proxy/hook restarts)."""
+        if cls._EPOCHS_LOADED:
+            return
+        cls._EPOCHS_LOADED = True
+        try:
+            with open(cls._epochs_path(), "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+        except Exception:
+            return
+        if not isinstance(data, dict):
+            return
+        for key, entry in data.items():
+            if isinstance(entry, dict) and key not in cls._EPOCHS:
+                cls._EPOCHS[key] = entry
+
+    @classmethod
+    def _persist_epochs(cls) -> None:
+        try:
+            path = cls._epochs_path()
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(cls._EPOCHS, fh, ensure_ascii=False)
+            os.replace(tmp, path)
+        except Exception:
+            return
 
     @staticmethod
     def _digest(obj: Any) -> str:
@@ -396,6 +625,7 @@ class ContextGovernor:
 
     @classmethod
     def _reuse_epoch(cls, key: str, messages: List[Dict[str, Any]]) -> Optional[Tuple[int, Optional[str]]]:
+        cls._load_persisted_epochs()
         epoch = cls._EPOCHS.get(key)
         if not epoch:
             return None
@@ -431,6 +661,7 @@ class ContextGovernor:
         }
         while len(cls._EPOCHS) > cls._EPOCHS_MAX:
             cls._EPOCHS.pop(next(iter(cls._EPOCHS)), None)
+        cls._persist_epochs()
 
     @classmethod
     def govern_messages(

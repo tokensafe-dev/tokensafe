@@ -1677,6 +1677,19 @@ def _execute_batch_edits_impl(
             continue
 
         # Hunk edit mode
+        if isinstance(hunks, str):
+            # A JSON string here means the host lost the array while parsing the
+            # payload; the generic "non-empty hunks array" message read as if the
+            # caller had sent nothing (2026-12-11 audit). Name the real fix.
+            failed_files.append({
+                "path": rel_path,
+                "error": (
+                    "'hunks' arrived as a string, not an array: the JSON payload was not parsed "
+                    "cleanly. Retry with one small hunk as a real array "
+                    "(hunks=[{start_line, end_line, replacement:[...]}])."
+                ),
+            })
+            continue
         if not isinstance(hunks, list) or not hunks:
             failed_files.append({"path": rel_path, "error": "Must specify either 'create' string or non-empty 'hunks' array."})
             continue
@@ -1815,6 +1828,41 @@ def _execute_batch_edits_impl(
             # edit (no old text to emit) and the exit a mismatch diagnosis names.
             if replacement is None or (target is None and (start_line is None or end_line is None)):
                 failed_files.append({"path": rel_path, "error": f"Hunk #{hunk_idx+1} needs 'replacement' and either 'target' or both 'start_line' and 'end_line'."})
+                file_failed = True
+                break
+
+            # Wrong scalar types used to be coerced with str()/int(): an int
+            # target searched for the text "123", and an int replacement wrote
+            # the digit into the file as if it were source (2026-12-11 audit).
+            # Reject them with the shape the caller should have sent.
+            if target is not None and not isinstance(target, (str, list)):
+                failed_files.append({
+                    "path": rel_path,
+                    "error": (
+                        f"Hunk #{hunk_idx+1}: 'target' must be a string or an array of lines, "
+                        f"got {type(target).__name__}."
+                    ),
+                })
+                file_failed = True
+                break
+            if not isinstance(replacement, (str, list)):
+                failed_files.append({
+                    "path": rel_path,
+                    "error": (
+                        f"Hunk #{hunk_idx+1}: 'replacement' must be a string or an array of lines, "
+                        f"got {type(replacement).__name__}."
+                    ),
+                })
+                file_failed = True
+                break
+            if isinstance(start_line, bool) or isinstance(end_line, bool):
+                failed_files.append({
+                    "path": rel_path,
+                    "error": (
+                        f"Hunk #{hunk_idx+1}: start_line/end_line must be integers, "
+                        "got a boolean."
+                    ),
+                })
                 file_failed = True
                 break
 

@@ -299,6 +299,20 @@ def main():
     except Exception:
         pass
 
+    # Resume card: a fresh session in a project with prior work starts from
+    # the last handoff + standing decisions instead of re-reading.
+    try:
+        from tokensafe.session_handoff import resume_card_for_session
+        _card = resume_card_for_session(
+            str(payload.get("conversationId") or ""),
+            workspace_root,
+            source=str(payload.get("source") or ""),
+        )
+        if _card:
+            inject_steps.append(_rendered_step(_card))
+    except Exception:
+        pass
+
     print(json.dumps({"injectSteps": inject_steps}))
 
 

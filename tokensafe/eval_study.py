@@ -303,7 +303,7 @@ class StudyStore:
             self.freeze()
 
     def build_report(self, *, weights_override: Optional[Dict[str, float]] = None) -> Dict[str, Any]:
-        from tokensafe.eval_harness import gate_verdict, summarize
+        from tokensafe.eval_harness import gate_verdict, stats_protocol, summarize
 
         meta = self.load_meta() or {}
         weights = dict(weights_override or meta.get("weights") or DEFAULT_WEIGHTS)
@@ -323,6 +323,21 @@ class StudyStore:
             "weights": weights,
             "rows": enriched_rows,
             "comparisons": comparisons,
+            "stats_protocol": stats_protocol(),
+            "provenance": {
+                "task_set_sha256": meta.get("tasks_sha256"),
+                "arms": list(meta.get("arms") or []),
+                "prompt_sha256": {
+                    str(row.get("task")): row.get("prompt_sha256")
+                    for row in enriched_rows
+                    if row.get("prompt_sha256")
+                },
+                "task_sha256": {
+                    str(row.get("task")): row.get("task_sha256")
+                    for row in enriched_rows
+                    if row.get("task_sha256")
+                },
+            },
         }
         report["verdict"] = gate_verdict(report)
         write_text_atomic(self.report_path, json.dumps(report, indent=2, ensure_ascii=False) + "\n")

@@ -921,6 +921,7 @@ def handle_transcripts(command: str, args: List[str], cli: Any) -> None:
     explicit_path = None
     limit = 10
     want_accuracy = "--accuracy" in args
+    want_tools = "--tools" in args
     want_json = "--json" in args
     session_filter = None
     for i, a in enumerate(args):
@@ -975,6 +976,16 @@ def handle_transcripts(command: str, args: List[str], cli: Any) -> None:
     analyzed = []
     for ag_type, fp, _ in found[:limit]:
         analyzed.append(analyze_transcript(fp, agent_type=ag_type))
+
+    if want_tools:
+        from tokensafe.transcript_analyzer import aggregate_tools_report, render_tools_report
+
+        report = aggregate_tools_report(analyzed)
+        if want_json:
+            print(json.dumps(report, indent=2, ensure_ascii=False))
+        else:
+            print(render_tools_report(report))
+        sys.exit(0)
 
     if want_json:
         print(json.dumps({"results": analyzed}, indent=2, ensure_ascii=False))

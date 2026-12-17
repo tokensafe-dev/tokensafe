@@ -596,6 +596,49 @@ def compare_transcripts(before_path: str, after_path: str) -> Dict[str, Any]:
     }
 
 
+def aggregate_tools_report(results: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Aggregate tool usage across analyzed transcripts for `transcripts --tools`."""
+    tools: Dict[str, Dict[str, Any]] = {}
+    sessions = 0
+    total_calls = 0
+    tokensafe_calls = 0
+    for res in results or []:
+        if not isinstance(res, dict) or res.get("error"):
+            continue
+        sessions += 1
+        total_calls += int(res.get("total_tool_calls") or 0)
+        tokensafe_calls += int(res.get("tokensafe_calls") or 0)
+        for name, count in (res.get("tool_breakdown") or {}).items():
+            entry = tools.setdefault(str(name), {"calls": 0, "sessions": 0})
+            entry["calls"] += int(count or 0)
+            entry["sessions"] += 1
+    return {
+        "sessions": sessions,
+        "total_tool_calls": total_calls,
+        "tokensafe_calls": tokensafe_calls,
+        "tokensafe_share_pct": round(100.0 * tokensafe_calls / total_calls, 1) if total_calls else 0.0,
+        "tools": dict(sorted(tools.items(), key=lambda kv: (-kv[1]["calls"], kv[0]))),
+    }
+
+
+def render_tools_report(report: Dict[str, Any]) -> str:
+    """Compact text report for `tokensafe transcripts --tools`."""
+    if not report or not report.get("sessions"):
+        return "No transcripts found or analyzed."
+    lines = [
+        "TokenSafe transcript tool report",
+        f"Sessions: {report['sessions']} · tool calls: {report['total_tool_calls']} · "
+        f"TokenSafe calls: {report['tokensafe_calls']} ({report['tokensafe_share_pct']}%)",
+        "",
+        f"{'Tool':<40} | {'Calls':>7} | {'Sessions':>8}",
+        "-" * 62,
+    ]
+    for name, entry in (report.get("tools") or {}).items():
+        lines.append(f"{name[:40]:<40} | {entry['calls']:>7} | {entry['sessions']:>8}")
+    lines.append("")
+    return "\n".join(lines)
+
+
 def render_transcripts_report(results: List[Dict[str, Any]]) -> str:
     """Renders formatted terminal and markdown report for a list of analyzed transcripts."""
     if not results:

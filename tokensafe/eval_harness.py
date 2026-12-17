@@ -457,6 +457,8 @@ def evaluate_answer(answer_text: str, oracle: List[Dict[str, Any]]) -> Tuple[int
 def _derive(result: Dict[str, Any], task: Dict[str, Any], wall_s: float,
             timings: Dict[str, float], schema_tokens: int, solved: bool,
             oracle_passed: int, verify: Optional[Dict[str, float]] = None) -> Dict[str, Any]:
+    import hashlib
+
     usage = result.get("usage") or {}
     steps = result.get("steps") or []
     total_cost = float(usage.get("usd") or 0.0)
@@ -500,6 +502,12 @@ def _derive(result: Dict[str, Any], task: Dict[str, Any], wall_s: float,
         'verify_reused': int(verify.get('reused') or 0),
         "bytes_returned": bytes_returned,
         "bytes_per_call": round(bytes_returned / max(1, tool_calls), 1),
+        "prompt_sha256": hashlib.sha256(
+            str(task.get("prompt") or "").encode("utf-8", "surrogatepass")
+        ).hexdigest(),
+        "task_sha256": hashlib.sha256(
+            json.dumps(task, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8", "surrogatepass")
+        ).hexdigest(),
     }
 
 
@@ -1062,6 +1070,20 @@ def render_markdown(report: Dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def stats_protocol() -> Dict[str, Any]:
+    """How the report's numbers are computed, so a reader can audit them."""
+    return {
+        "version": 1,
+        "unit": "per (repo, arm, run, task)",
+        "aggregation": "mean over completed (non-errored) runs; medians for bytes",
+        "exclusions": ["smoke rows", "errored rows"],
+        "ratios": "bootstrap percentile 95% CI (paired when the same task/run keys exist)",
+        "parity_arms": ["plain", "default", "lean", "default+skel", "baseline-parity"],
+        "provenance": ["prompt_sha256", "task_sha256", "arms", "task_set_sha256"],
+        "solved": "task oracle / verify command only; a chat answer never counts as solved",
+    }
+
+
 def _in_scratch_data_dir(run: Callable[[], Any]) -> Any:
     """Runs `run` under a throwaway TOKENSAFE_DATA_DIR.
 
@@ -1145,6 +1167,24 @@ def run_matrix(tasks: List[Dict[str, Any]], arms: List[str], root: str, client: 
         "runs_per_task": max(1, runs),
         "rows": rows,
     }
+    import hashlib
+
+    report["provenance"] = {
+        "prompt_sha256": {
+            str(task.get("id")): hashlib.sha256(
+                str(task.get("prompt") or "").encode("utf-8", "surrogatepass")
+            ).hexdigest()
+            for task in tasks
+        },
+        "task_sha256": {
+            str(task.get("id")): hashlib.sha256(
+                json.dumps(task, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8", "surrogatepass")
+            ).hexdigest()
+            for task in tasks
+        },
+        "arms": list(arms),
+    }
+    report["stats_protocol"] = stats_protocol()
     report.update(summarize(rows))
     if include_ci:
         report["comparisons"] = compute_study_comparisons(rows, weights=weights)

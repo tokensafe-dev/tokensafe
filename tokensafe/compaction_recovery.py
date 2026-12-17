@@ -407,6 +407,34 @@ def _decision_lines(
     return lines, len(lines)
 
 
+def _pending_lines(recalled: Dict[str, Any], goal: str) -> List[str]:
+    """Up to two open items (pending candidates / unresolved work), total <= 200 chars."""
+    lines: List[str] = []
+    used = 0
+    for entry in recalled.get("pending") or []:
+        if isinstance(entry, dict):
+            text = " ".join(str(entry.get("text") or "").split())
+        elif isinstance(entry, str):
+            text = " ".join(entry.split())
+        else:
+            continue
+        if not text or _duplicates_goal(text, goal):
+            continue
+        if any(text in seen for seen in lines):
+            continue
+        line = f"- Open: {text}"
+        room = 200 - used
+        if room <= 8:
+            break
+        if len(line) > room:
+            line = line[: room - 1] + "…"
+        lines.append(line)
+        used += len(line) + 1
+        if len(lines) >= 2:
+            break
+    return lines
+
+
 def _run_line(recalled: Dict[str, Any]) -> str:
     """The known-good test/build command, one line."""
     preferred = recalled.get("preferred") if isinstance(recalled.get("preferred"), dict) else {}
@@ -509,6 +537,7 @@ def _build_digest(
             if sum(len(p) + 1 for p in lines) + len(files_line) + 1 <= max_chars - 120:
                 lines.append(files_line)
     lines.extend(decision_lines)
+    lines.extend(_pending_lines(recalled, goal))
     if run_line:
         lines.append(run_line)
 

@@ -140,6 +140,17 @@ def handle(event: str, payload: dict) -> dict:
                 extra = f"{extra}\n\n{digest}"
         except Exception:
             pass
+        try:
+            from tokensafe.session_handoff import resume_card_for_session
+            _card = resume_card_for_session(
+                session_id,
+                str(payload.get("cwd") or os.getcwd()),
+                source=str(payload.get("source") or ""),
+            )
+            if _card:
+                extra = f"{_card}\n\n{extra}"
+        except Exception:
+            pass
         return {
             "hookSpecificOutput": {
                 "hookEventName": "SessionStart",

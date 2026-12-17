@@ -135,5 +135,46 @@ class TestMultilineHint(unittest.TestCase):
         self.assertIn("replacement_file 'nope.txt' is not readable", text)
 
 
+class TestMalformedHunkPayloads(unittest.TestCase):
+    """Wrong scalar types and a stringified hunks array fail with a named shape."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="ts_apply_malformed_")
+        self.addCleanup(self.tmp.cleanup)
+        self.ws = self.tmp.name
+        self.path = os.path.join(self.ws, "a.py")
+        with open(self.path, "w", encoding="utf-8") as handle:
+            handle.write("x = 1\n")
+
+    def _run(self, edits):
+        from tokensafe.batch_editor import execute_batch_edits
+
+        return execute_batch_edits(edits, cwd=self.ws, verify=False, dry_run=True)
+
+    def test_int_target_is_rejected_not_stringified(self):
+        res = self._run([{"path": "a.py", "hunks": [{"target": 123, "replacement": "y"}]}])
+        self.assertFalse(res["success"])
+        self.assertIn("'target' must be a string or an array of lines", res["failed_files"][0]["error"])
+
+    def test_int_replacement_is_rejected_not_written_as_digit(self):
+        res = self._run([{"path": "a.py", "hunks": [{"target": "x = 1", "replacement": 5}]}])
+        self.assertFalse(res["success"])
+        self.assertIn("'replacement' must be a string or an array of lines", res["failed_files"][0]["error"])
+
+    def test_boolean_range_bound_is_rejected(self):
+        res = self._run([{"path": "a.py", "hunks": [{"target": "x = 1", "replacement": "z", "start_line": True}]}])
+        self.assertFalse(res["success"])
+        self.assertIn("must be integers, got a boolean", res["failed_files"][0]["error"])
+
+    def test_stringified_hunks_names_the_parse_failure(self):
+        res = self._run([{"path": "a.py", "hunks": "[{\"target\":\"x = 1\",\"replacement\":\"z\"}]"}])
+        self.assertFalse(res["success"])
+        self.assertIn("'hunks' arrived as a string, not an array", res["failed_files"][0]["error"])
+
+    def test_array_of_lines_still_applies(self):
+        res = self._run([{"path": "a.py", "hunks": [{"target": ["x = 1"], "replacement": ["y = 2"]}]}])
+        self.assertTrue(res["success"], res)
+
+
 if __name__ == "__main__":
     unittest.main()

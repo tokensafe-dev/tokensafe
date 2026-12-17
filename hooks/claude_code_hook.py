@@ -219,6 +219,20 @@ def handle(event: str, payload: dict, agent: str = AGENT) -> dict:
                 extra = f"{extra}\n\n{digest}"
         except Exception:
             pass
+        # Resume card: a fresh session in a project with a prior handoff gets
+        # one compact orientation (goal, files, standing decisions, open TODOs).
+        # Skipped after a compaction, where the restore card already carries it.
+        try:
+            from tokensafe.session_handoff import resume_card_for_session
+            _card = resume_card_for_session(
+                session_id,
+                str(payload.get("cwd") or os.getcwd()),
+                source=str(payload.get("source") or ""),
+            )
+            if _card:
+                extra = f"{_card}\n\n{extra}"
+        except Exception:
+            pass
         try:
             from tokensafe.injection_frame import provenance_note
             extra = f"{extra}\n\n{provenance_note()}"

@@ -812,6 +812,21 @@ def wait_for_prod_version(version: str, attempts: int = 12, delay: int = 15) -> 
     return False
 
 
+def run_context_continuity_gate() -> bool:
+    """Offline release gate: active request, recall checklist, full digest."""
+    print('── Phase 1a: context continuity gate')
+    from tokensafe.context_gate import run_context_continuity_gate as run_gate
+
+    report = run_gate()
+    for check in report.get('checks') or []:
+        print(f"  {'✔' if check.get('ok') else '✘'} {check.get('name')}")
+    if not report.get('ok'):
+        print('❌ Context continuity gate failed. Aborting.')
+        return False
+    print('  ✔ context continuity gate ran\n')
+    return True
+
+
 def run_eval_gate() -> bool:
     """The measured eval as a release step; False stops the release.
 
@@ -969,6 +984,8 @@ def run_release(target: str, otp: Optional[str] = None, no_bump: bool = False, s
 
     # Phase 1a: measured eval gate (opt-in). It costs real API spend, so it runs
     # only when asked for; without a key the step says so instead of failing.
+    if not run_context_continuity_gate():
+        sys.exit(1)
     if os.environ.get('TOKENSAFE_EVAL_GATE', '').strip() in ('1', 'true', 'yes'):
         if not run_eval_gate():
             sys.exit(1)

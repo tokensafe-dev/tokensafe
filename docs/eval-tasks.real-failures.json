@@ -1,0 +1,236 @@
+{
+  "_comment": "Real-failure eval task bank: 22 small edit tasks reproduced from common agent/production bug classes (empty input, off-by-one, mutable default, encoding, rounding, cache recency, path traversal, word boundaries, recursive flattening, interval merge). Each task carries an inline fixture and a unittest oracle; run with `tokensafe eval --tasks docs/eval-tasks.real-failures.json --repo <this repo> --arms plain,default`.",
+  "tasks": [
+    {
+      "id": "real-mean-empty",
+      "kind": "edit",
+      "prompt": "tests/test_stats.py fails: mean([]) raises ZeroDivisionError. Fix pkg/stats.py so an empty list returns 0.0, then run the tests.",
+      "verify_cmd": "{python} -m unittest discover -s tests -q",
+      "fixture": {
+        "pkg/__init__.py": "",
+        "pkg/stats.py": "def mean(xs):\n    return sum(xs) / len(xs)\n",
+        "tests/test_stats.py": "import unittest\nfrom pkg.stats import mean\n\nclass T(unittest.TestCase):\n    def test_empty(self):\n        self.assertEqual(mean([]), 0.0)\n    def test_normal(self):\n        self.assertEqual(mean([2, 4]), 3.0)\n"
+      }
+    },
+    {
+      "id": "real-binsearch-direction",
+      "kind": "edit",
+      "prompt": "tests/test_search.py fails: index_of([1, 3, 5], 5) returns -1. Fix the binary search boundary in pkg/search.py so the target is found and missing targets return -1.",
+      "verify_cmd": "{python} -m unittest discover -s tests -q",
+      "fixture": {
+        "pkg/__init__.py": "",
+        "pkg/search.py": "def index_of(items, target):\n    lo, hi = 0, len(items) - 1\n    while lo <= hi:\n        mid = (lo + hi) // 2\n        if items[mid] == target:\n            return mid\n        if items[mid] < target:\n            hi = mid - 1\n        else:\n            lo = mid + 1\n    return -1\n",
+        "tests/test_search.py": "import unittest\nfrom pkg.search import index_of\n\nclass T(unittest.TestCase):\n    def test_missing(self):\n        self.assertEqual(index_of([1, 3, 5], 4), -1)\n    def test_found(self):\n        self.assertEqual(index_of([1, 3, 5], 5), 2)\n"
+      }
+    },
+    {
+      "id": "real-roman-subtractive",
+      "kind": "edit",
+      "prompt": "tests/test_roman.py fails: roman_to_int('IV') returns 6 instead of 4. Fix pkg/roman.py so subtractive pairs (IV, IX, XL, XC, CD, CM) work.",
+      "verify_cmd": "{python} -m unittest discover -s tests -q",
+      "fixture": {
+        "pkg/__init__.py": "",
+        "pkg/roman.py": "VALUES = {'I': 1, 'V': 5, 'X': 10, 'L': 50, 'C': 100, 'D': 500, 'M': 1000}\n\ndef roman_to_int(text):\n    return sum(VALUES[ch] for ch in text)\n",
+        "tests/test_roman.py": "import unittest\nfrom pkg.roman import roman_to_int\n\nclass T(unittest.TestCase):\n    def test_subtractive(self):\n        self.assertEqual(roman_to_int('IV'), 4)\n        self.assertEqual(roman_to_int('MCMXCIV'), 1994)\n    def test_plain(self):\n        self.assertEqual(roman_to_int('VIII'), 8)\n"
+      }
+    },
+    {
+      "id": "real-csv-quotes",
+      "kind": "edit",
+      "prompt": "tests/test_csvrow.py fails on a quoted comma. Fix pkg/csvrow.py so 'a,\"b,c\",d' yields three fields and keeps 'b,c' intact.",
+      "verify_cmd": "{python} -m unittest discover -s tests -q",
+      "fixture": {
+        "pkg/__init__.py": "",
+        "pkg/csvrow.py": "def split_row(line):\n    return [part.strip() for part in line.split(',')]\n",
+        "tests/test_csvrow.py": "import unittest\nfrom pkg.csvrow import split_row\n\nclass T(unittest.TestCase):\n    def test_quoted_comma(self):\n        self.assertEqual(split_row('a,\"b,c\",d'), ['a', 'b,c', 'd'])\n    def test_plain(self):\n        self.assertEqual(split_row('a,b'), ['a', 'b'])\n"
+      }
+    },
+    {
+      "id": "real-slug-collapse",
+      "kind": "edit",
+      "prompt": "tests/test_slug.py fails: slug('Hello  World!') returns 'hello--world-' instead of 'hello-world'. Fix pkg/slug.py.",
+      "verify_cmd": "{python} -m unittest discover -s tests -q",
+      "fixture": {
+        "pkg/__init__.py": "",
+        "pkg/slug.py": "import re\n\ndef slug(text):\n    return re.sub(r'[^a-z0-9]', '-', text.lower()).strip('-')\n",
+        "tests/test_slug.py": "import unittest\nfrom pkg.slug import slug\n\nclass T(unittest.TestCase):\n    def test_collapse(self):\n        self.assertEqual(slug('Hello  World!'), 'hello-world')\n    def test_basic(self):\n        self.assertEqual(slug('A B'), 'a-b')\n"
+      }
+    },
+    {
+      "id": "real-percent-slash",
+      "kind": "edit",
+      "prompt": "tests/test_pctencode.py fails: a slash is not percent-encoded. Fix pkg/pctencode.py so '/' becomes '%2F' while spaces become '%20'.",
+      "verify_cmd": "{python} -m unittest discover -s tests -q",
+      "fixture": {
+        "pkg/__init__.py": "",
+        "pkg/pctencode.py": "from urllib.parse import quote\n\ndef encode(text):\n    return quote(text)\n",
+        "tests/test_pctencode.py": "import unittest\nfrom pkg.pctencode import encode\n\nclass T(unittest.TestCase):\n    def test_slash(self):\n        self.assertEqual(encode('a/b'), 'a%2Fb')\n    def test_space(self):\n        self.assertEqual(encode('a b'), 'a%20b')\n"
+      }
+    },
+    {
+      "id": "real-mutable-default",
+      "kind": "edit",
+      "prompt": "tests/test_tags.py fails: add_tag keeps returning the tag from the previous call. Fix the mutable default argument in pkg/tags.py.",
+      "verify_cmd": "{python} -m unittest discover -s tests -q",
+      "fixture": {
+        "pkg/__init__.py": "",
+        "pkg/tags.py": "def add_tag(tag, tags=[]):\n    tags.append(tag)\n    return tags\n",
+        "tests/test_tags.py": "import unittest\nfrom pkg.tags import add_tag\n\nclass T(unittest.TestCase):\n    def test_isolated(self):\n        self.assertEqual(add_tag('a'), ['a'])\n        self.assertEqual(add_tag('b'), ['b'])\n    def test_given_list(self):\n        out = []\n        self.assertIs(add_tag('x', out), out)\n        self.assertEqual(out, ['x'])\n"
+      }
+    },
+    {
+      "id": "real-money-truncate",
+      "kind": "edit",
+      "prompt": "tests/test_money.py fails: 1.239 is truncated to 1.23 instead of rounded to 1.24. Fix pkg/money.py.",
+      "verify_cmd": "{python} -m unittest discover -s tests -q",
+      "fixture": {
+        "pkg/__init__.py": "",
+        "pkg/money.py": "def round_cents(value):\n    return int(value * 100) / 100\n",
+        "tests/test_money.py": "import unittest\nfrom pkg.money import round_cents\n\nclass T(unittest.TestCase):\n    def test_round_up(self):\n        self.assertEqual(round_cents(1.239), 1.24)\n    def test_round_down(self):\n        self.assertEqual(round_cents(1.231), 1.23)\n"
+      }
+    },
+    {
+      "id": "real-month-rollover",
+      "kind": "edit",
+      "prompt": "tests/test_dates.py fails: add_month(2024, 12, 1) returns month 0. Fix pkg/dates.py month normalization.",
+      "verify_cmd": "{python} -m unittest discover -s tests -q",
+      "fixture": {
+        "pkg/__init__.py": "",
+        "pkg/dates.py": "def add_month(year, month, months):\n    month += months\n    return year + month // 12, month % 12\n",
+        "tests/test_dates.py": "import unittest\nfrom pkg.dates import add_month\n\nclass T(unittest.TestCase):\n    def test_rollover(self):\n        self.assertEqual(add_month(2024, 12, 1), (2025, 1))\n    def test_backwards(self):\n        self.assertEqual(add_month(2024, 1, -1), (2023, 12))\n"
+      }
+    },
+    {
+      "id": "real-lru-recency",
+      "kind": "edit",
+      "prompt": "tests/test_lru.py fails: get() does not refresh recency, so the wrong key is evicted. Fix pkg/lru.py.",
+      "verify_cmd": "{python} -m unittest discover -s tests -q",
+      "fixture": {
+        "pkg/__init__.py": "",
+        "pkg/lru.py": "class LRU:\n    def __init__(self, cap):\n        self.cap = cap\n        self.data = {}\n    def get(self, key):\n        return self.data.get(key)\n    def put(self, key, value):\n        self.data[key] = value\n        if len(self.data) > self.cap:\n            self.data.pop(next(iter(self.data)))\n",
+        "tests/test_lru.py": "import unittest\nfrom pkg.lru import LRU\n\nclass T(unittest.TestCase):\n    def test_get_refreshes(self):\n        c = LRU(2)\n        c.put('a', 1)\n        c.put('b', 2)\n        self.assertEqual(c.get('a'), 1)\n        c.put('c', 3)\n        self.assertIn('a', c.data)\n        self.assertNotIn('b', c.data)\n    def test_capacity(self):\n        c = LRU(1)\n        c.put('a', 1)\n        c.put('b', 2)\n        self.assertEqual(list(c.data), ['b'])\n"
+      }
+    },
+    {
+      "id": "real-retry-count",
+      "kind": "edit",
+      "prompt": "tests/test_retry.py fails: run_with_retries performs one attempt fewer than max_retries. Fix pkg/retry.py.",
+      "verify_cmd": "{python} -m unittest discover -s tests -q",
+      "fixture": {
+        "pkg/__init__.py": "",
+        "pkg/retry.py": "def run_with_retries(fn, max_retries):\n    last = None\n    for attempt in range(max_retries - 1):\n        last = fn()\n        if last is not None:\n            return last\n    return last\n",
+        "tests/test_retry.py": "import unittest\nfrom pkg.retry import run_with_retries\n\nclass T(unittest.TestCase):\n    def test_attempts(self):\n        calls = []\n        def fn():\n            calls.append(1)\n            return None\n        run_with_retries(fn, 3)\n        self.assertEqual(len(calls), 3)\n    def test_early_success(self):\n        self.assertEqual(run_with_retries(lambda: 7, 3), 7)\n"
+      }
+    },
+    {
+      "id": "real-page-count",
+      "kind": "edit",
+      "prompt": "tests/test_pages.py fails: page_count(10, 3) returns 3 instead of 4. Fix pkg/pages.py so a partial last page counts.",
+      "verify_cmd": "{python} -m unittest discover -s tests -q",
+      "fixture": {
+        "pkg/__init__.py": "",
+        "pkg/pages.py": "def page_count(total, size):\n    return total // size\n",
+        "tests/test_pages.py": "import unittest\nfrom pkg.pages import page_count\n\nclass T(unittest.TestCase):\n    def test_partial(self):\n        self.assertEqual(page_count(10, 3), 4)\n    def test_exact(self):\n        self.assertEqual(page_count(9, 3), 3)\n"
+      }
+    },
+    {
+      "id": "real-dedup-order",
+      "kind": "edit",
+      "prompt": "tests/test_dedup.py fails: dedup([3, 1, 3, 2]) loses the original order. Fix pkg/dedup.py without sorting.",
+      "verify_cmd": "{python} -m unittest discover -s tests -q",
+      "fixture": {
+        "pkg/__init__.py": "",
+        "pkg/dedup.py": "def dedup(items):\n    return list(set(items))\n",
+        "tests/test_dedup.py": "import unittest\nfrom pkg.dedup import dedup\n\nclass T(unittest.TestCase):\n    def test_order(self):\n        self.assertEqual(dedup([3, 1, 3, 2]), [3, 1, 2])\n    def test_empty(self):\n        self.assertEqual(dedup([]), [])\n"
+      }
+    },
+    {
+      "id": "real-flatten-depth",
+      "kind": "edit",
+      "prompt": "tests/test_flatten.py fails on nested lists deeper than one level. Fix pkg/flatten.py to flatten recursively.",
+      "verify_cmd": "{python} -m unittest discover -s tests -q",
+      "fixture": {
+        "pkg/__init__.py": "",
+        "pkg/flatten.py": "def flatten(items):\n    out = []\n    for item in items:\n        if isinstance(item, list):\n            out.extend(item)\n        else:\n            out.append(item)\n    return out\n",
+        "tests/test_flatten.py": "import unittest\nfrom pkg.flatten import flatten\n\nclass T(unittest.TestCase):\n    def test_nested(self):\n        self.assertEqual(flatten([[1, [2]], [3, [[4]]]]), [1, 2, 3, 4])\n    def test_plain(self):\n        self.assertEqual(flatten([1, 2]), [1, 2])\n"
+      }
+    },
+    {
+      "id": "real-env-bool",
+      "kind": "edit",
+      "prompt": "tests/test_envbool.py fails: env_bool('false') returns True. Fix pkg/envbool.py to parse common false spellings.",
+      "verify_cmd": "{python} -m unittest discover -s tests -q",
+      "fixture": {
+        "pkg/__init__.py": "",
+        "pkg/envbool.py": "def env_bool(value):\n    return bool(value)\n",
+        "tests/test_envbool.py": "import unittest\nfrom pkg.envbool import env_bool\n\nclass T(unittest.TestCase):\n    def test_false_words(self):\n        for word in ('false', '0', 'no', 'off', ''):\n            self.assertFalse(env_bool(word), word)\n    def test_true_words(self):\n        for word in ('true', '1', 'yes', 'on'):\n            self.assertTrue(env_bool(word), word)\n"
+      }
+    },
+    {
+      "id": "real-safe-join",
+      "kind": "edit",
+      "prompt": "tests/test_safejoin.py fails: safe_join lets '../etc/passwd' escape the base directory. Fix pkg/safejoin.py to reject escaping paths with ValueError.",
+      "verify_cmd": "{python} -m unittest discover -s tests -q",
+      "fixture": {
+        "pkg/__init__.py": "",
+        "pkg/safejoin.py": "import os\n\ndef safe_join(base, name):\n    return os.path.join(base, name)\n",
+        "tests/test_safejoin.py": "import unittest\nfrom pkg.safejoin import safe_join\n\nclass T(unittest.TestCase):\n    def test_escape(self):\n        with self.assertRaises(ValueError):\n            safe_join('/tmp/base', '../etc/passwd')\n    def test_inside(self):\n        self.assertEqual(safe_join('/tmp/base', 'a/b.txt'), '/tmp/base/a/b.txt')\n"
+      }
+    },
+    {
+      "id": "real-word-boundary",
+      "kind": "edit",
+      "prompt": "tests/test_wordcount.py fails: count_word('cat category cat', 'cat') returns 3 instead of 2. Fix pkg/wordcount.py to count whole words only.",
+      "verify_cmd": "{python} -m unittest discover -s tests -q",
+      "fixture": {
+        "pkg/__init__.py": "",
+        "pkg/wordcount.py": "import re\n\ndef count_word(text, word):\n    return text.count(word)\n",
+        "tests/test_wordcount.py": "import unittest\nfrom pkg.wordcount import count_word\n\nclass T(unittest.TestCase):\n    def test_substring_ignored(self):\n        self.assertEqual(count_word('cat category cat', 'cat'), 2)\n    def test_case_insensitive(self):\n        self.assertEqual(count_word('Cat cat', 'cat'), 2)\n"
+      }
+    },
+    {
+      "id": "real-chunk-remainder",
+      "kind": "edit",
+      "prompt": "tests/test_chunks.py fails: chunks([1,2,3,4,5], 2) drops the last item. Fix pkg/chunks.py.",
+      "verify_cmd": "{python} -m unittest discover -s tests -q",
+      "fixture": {
+        "pkg/__init__.py": "",
+        "pkg/chunks.py": "def chunks(items, size):\n    return [items[i:i + size] for i in range(0, len(items) - size, size)]\n",
+        "tests/test_chunks.py": "import unittest\nfrom pkg.chunks import chunks\n\nclass T(unittest.TestCase):\n    def test_remainder(self):\n        self.assertEqual(chunks([1, 2, 3, 4, 5], 2), [[1, 2], [3, 4], [5]])\n    def test_exact(self):\n        self.assertEqual(chunks([1, 2], 2), [[1, 2]])\n"
+      }
+    },
+    {
+      "id": "real-merge-touching",
+      "kind": "edit",
+      "prompt": "tests/test_intervals.py fails: touching intervals [1,2] and [2,3] are not merged. Fix pkg/intervals.py.",
+      "verify_cmd": "{python} -m unittest discover -s tests -q",
+      "fixture": {
+        "pkg/__init__.py": "",
+        "pkg/intervals.py": "def merge(intervals):\n    if not intervals:\n        return []\n    ordered = sorted(intervals)\n    out = [ordered[0]]\n    for start, end in ordered[1:]:\n        last_start, last_end = out[-1]\n        if start < last_end:\n            out[-1] = (last_start, max(last_end, end))\n        else:\n            out.append((start, end))\n    return out\n",
+        "tests/test_intervals.py": "import unittest\nfrom pkg.intervals import merge\n\nclass T(unittest.TestCase):\n    def test_touching(self):\n        self.assertEqual(merge([(1, 2), (2, 3)]), [(1, 3)])\n    def test_separate(self):\n        self.assertEqual(merge([(1, 2), (4, 5)]), [(1, 2), (4, 5)])\n"
+      }
+    },
+    {
+      "id": "real-rot13-uppercase",
+      "kind": "edit",
+      "prompt": "tests/test_rot13.py fails on uppercase letters. Fix pkg/rot13.py so both cases are rotated.",
+      "verify_cmd": "{python} -m unittest discover -s tests -q",
+      "fixture": {
+        "pkg/__init__.py": "",
+        "pkg/rot13.py": "def rot13(text):\n    return text.translate(str.maketrans('abcdefghijklmnopqrstuvwxyz', 'nopqrstuvwxyzabcdefghijklm'))\n",
+        "tests/test_rot13.py": "import unittest\nfrom pkg.rot13 import rot13\n\nclass T(unittest.TestCase):\n    def test_upper(self):\n        self.assertEqual(rot13('Abc'), 'Nop')\n    def test_lower(self):\n        self.assertEqual(rot13('abc'), 'nop')\n"
+      }
+    },
+    {
+      "id": "real-trie-prefix",
+      "kind": "edit",
+      "prompt": "tests/test_prefix.py fails: has_prefix(['apple'], 'pl') returns True. Fix pkg/prefix.py to check a real prefix match.",
+      "verify_cmd": "{python} -m unittest discover -s tests -q",
+      "fixture": {
+        "pkg/__init__.py": "",
+        "pkg/prefix.py": "def has_prefix(words, prefix):\n    return any(prefix in word for word in words)\n",
+        "tests/test_prefix.py": "import unittest\nfrom pkg.prefix import has_prefix\n\nclass T(unittest.TestCase):\n    def test_not_middle(self):\n        self.assertFalse(has_prefix(['apple'], 'pl'))\n    def test_real_prefix(self):\n        self.assertTrue(has_prefix(['apple', 'ape'], 'ap'))\n"
+      }
+    }
+  ]
+}
