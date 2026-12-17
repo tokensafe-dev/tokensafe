@@ -132,9 +132,8 @@ def symbol_read_gates(full_text: str, skel_text: str, symbol: str, ext: str = ".
     }
     if ext == ".py":
         # Python: byte-level signature verification is possible and enforced.
-        names = _top_level_def_names(full_text)
         gates["valid_python"] = _gate_valid_python(skel_text)
-        gates["all_top_level_defs_present"] = (not names) or all(n in skel_text for n in names)
+        gates["all_top_level_defs_present"] = _gate_all_top_level_defs_present(full_text, skel_text, ext)
         gates["signature_line_match"] = _gate_signature_line_match(full_text, skel_text, symbol)
     # Non-Python languages: parsers may reformat signature spacing/params, so the
     # meaningful invariant is symbol presence in a skeleton the language parser

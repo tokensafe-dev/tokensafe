@@ -19,6 +19,7 @@ from tokensafe.context_index import (
     legacy_fts_db_path,
     legacy_graph_db_path,
 )
+from tokensafe.fts_index import CodeFTSIndex
 from tokensafe.graph_engine import CodeGraph, GraphEngine
 from tokensafe.scoped_search import ScopedSearch
 
@@ -52,15 +53,6 @@ class ContextIndexTest(unittest.TestCase):
 
         index = ContextIndex(self.ws)
         self.assertEqual(index.db_path, graph._cache_path())
-        counts = index.counts()
-        self.assertEqual(counts["files"], 2)
-        self.assertGreaterEqual(counts["symbols"], 2)
-        self.assertEqual(counts["text_files"], 2)
-
-        hits = index.search_text("core_fn")
-        self.assertTrue(hits, "the graph scan must populate the line corpus")
-        self.assertEqual(hits[0]["file"], "core.py")
-
         con = sqlite3.connect(graph._cache_path())
         try:
             tables = {
@@ -69,8 +61,18 @@ class ContextIndexTest(unittest.TestCase):
                     "SELECT name FROM sqlite_master WHERE type='table'"
                 ).fetchall()
             }
+            files = con.execute("SELECT COUNT(*) FROM file_stats").fetchone()[0]
+            symbols = con.execute("SELECT COUNT(*) FROM symbols").fetchone()[0]
+            text_files = con.execute("SELECT COUNT(*) FROM file_meta").fetchone()[0]
         finally:
             con.close()
+        self.assertEqual(files, 2)
+        self.assertGreaterEqual(symbols, 2)
+        self.assertEqual(text_files, 2)
+
+        hits = CodeFTSIndex(self.ws).search("core_fn")
+        self.assertTrue(hits, "the graph scan must populate the line corpus")
+        self.assertEqual(hits[0]["file"], "core.py")
         self.assertIn("code_lines", tables)
         self.assertIn("file_meta", tables)
         self.assertIn("symbols", tables)
@@ -113,15 +115,28 @@ class ContextIndexTest(unittest.TestCase):
         graph = CodeGraph(self.ws, use_disk_cache=True)
         graph.scan()
         index = ContextIndex(self.ws)
-        self.assertTrue(index.search_text("core_fn"))
+        fts = CodeFTSIndex(self.ws)
+        self.assertTrue(fts.search("core_fn"))
+        first_scan = self._last_scanned(index.db_path)
         time.sleep(0.01)
 
         self._write("core.py", "def renamed_fn():\n    return 7\n")
         graph.scan()
 
-        self.assertFalse(index.search_text("def core_fn"), "stale lines must be deleted")
-        self.assertTrue(index.search_text("renamed_fn"))
-        self.assertIsNotNone(index.age_seconds())
+        self.assertFalse(fts.search("def core_fn"), "stale lines must be deleted")
+        self.assertTrue(fts.search("renamed_fn"))
+        self.assertGreater(self._last_scanned(index.db_path), first_scan)
+
+    @staticmethod
+    def _last_scanned(db_path):
+        con = sqlite3.connect(db_path)
+        try:
+            row = con.execute(
+                "SELECT val FROM graph_meta WHERE key = 'last_scanned'"
+            ).fetchone()
+        finally:
+            con.close()
+        return float(row[0]) if row else 0.0
 
     def test_a_legacy_graph_and_fts_cache_is_imported_once(self):
         graph = CodeGraph(self.ws, use_disk_cache=False)
@@ -176,9 +191,14 @@ class ContextIndexTest(unittest.TestCase):
             con.close()
 
         index = ContextIndex(self.ws)
-        self.assertEqual(index.counts()["files"], 1)
+        con = sqlite3.connect(index.db_path)
+        try:
+            files = con.execute("SELECT COUNT(*) FROM file_stats").fetchone()[0]
+        finally:
+            con.close()
+        self.assertEqual(files, 1)
         self.assertIn("core.py::core_fn", {row["sym_key"] for row in index.find_symbols("core_fn")})
-        self.assertTrue(index.search_text("core_fn"))
+        self.assertTrue(CodeFTSIndex(self.ws).search("core_fn"))
         self.assertFalse(os.path.exists(legacy_graph))
         self.assertFalse(os.path.exists(legacy_fts))
 

@@ -256,12 +256,6 @@ def resolve_conversation_details(tool: str, args: Any,
     return "", False, "no_marker"
 
 
-def resolve_conversation(tool: str, args: Any, workspace: str = "") -> Tuple[str, bool]:
-    """Backward-compatible `(conversation_id, exact)` wrapper."""
-    conv, exact, _reason = resolve_conversation_details(tool, args, workspace)
-    return conv, exact
-
-
 def live_conversations(workspace: str = "") -> int:
     """Distinct live conversations for this workspace (tool + prompt markers)."""
     data_dir = _data_dir()

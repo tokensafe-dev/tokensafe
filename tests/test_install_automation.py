@@ -40,6 +40,7 @@ class ProxyAssertionPlatformTest(unittest.TestCase):
 
     def test_an_os_without_a_daemon_backend_registers_routes_and_wires_nobody(self):
         with patch.object(installer.AgentInstaller, "_proxy_daemon_supported", return_value=False), \
+             patch.object(installer.AgentInstaller, "proxy_opted_out", return_value=False), \
              patch.object(installer.AgentInstaller, "proxy_on") as proxy_on, \
              patch.object(installer.AgentInstaller, "wire_proxy_config") as wired, \
              patch.object(installer.AgentInstaller, "_wire_zcode_provider") as zcode, \
@@ -53,6 +54,7 @@ class ProxyAssertionPlatformTest(unittest.TestCase):
 
     def test_a_supported_platform_installs_the_daemon_and_claims_the_agents(self):
         with patch.object(installer.AgentInstaller, "_proxy_daemon_supported", return_value=True), \
+             patch.object(installer.AgentInstaller, "proxy_opted_out", return_value=False), \
              patch.object(installer.AgentInstaller, "proxy_on", return_value={}) as proxy_on, \
              patch.object(installer.AgentInstaller, "wire_proxy_config", return_value=(True, "ok")), \
              patch.object(installer.AgentInstaller, "_wire_zcode_provider", return_value=(True, "ok")), \
@@ -302,3 +304,66 @@ class SyncResumeTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class ProxyOptOutTest(unittest.TestCase):
+    """`tokensafe proxy off` is the documented rollback, so the choice has to
+    outlive the next install/update/repair (which otherwise re-enable the proxy)."""
+
+    def setUp(self):
+        import os
+        import tempfile
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = self._tmp.name
+        self._env = patch.dict(os.environ, {"TOKENSAFE_HOME": ""})
+        self._env.start()
+        self.addCleanup(self._env.stop)
+        self._home = patch.object(installer, "HOME", self.tmp)
+        self._home.start()
+        self.addCleanup(self._home.stop)
+
+    def test_proxy_off_saves_the_opt_out_and_proxy_on_clears_it(self):
+        with patch.object(installer.AgentInstaller, "unwire_proxy_config", return_value=(True, "ok")), \
+             patch.object(installer.AgentInstaller, "_unwire_zcode_provider", return_value=(True, "ok")), \
+             patch.object(installer.AgentInstaller, "_unwire_codex_provider", return_value=(True, "ok")), \
+             patch.object(installer.AgentInstaller, "_unwire_cursor_provider", return_value=(True, "ok")), \
+             patch.object(installer.AgentInstaller, "remove_proxy_daemon", return_value=(True, "ok")):
+            installer.AgentInstaller.proxy_off()
+        self.assertTrue(installer.AgentInstaller.proxy_opted_out())
+        self.assertIn("proxy_opt_out.json", installer.AgentInstaller._proxy_opt_out_path())
+
+        with patch.object(installer.AgentInstaller, "install_proxy_daemon", return_value=(True, "ok")), \
+             patch.object(installer.AgentInstaller, "_wait_proxy_health", return_value=True), \
+             patch.object(installer.AgentInstaller, "wire_proxy_config", return_value=(True, "ok")), \
+             patch.object(installer.AgentInstaller, "_wire_zcode_provider", return_value=(True, "ok")), \
+             patch.object(installer.AgentInstaller, "_wire_codex_provider", return_value=(True, "ok")), \
+             patch.object(installer.AgentInstaller, "_wire_cursor_provider", return_value=(True, "ok")):
+            installer.AgentInstaller.proxy_on()
+        self.assertFalse(installer.AgentInstaller.proxy_opted_out())
+
+    def test_a_failed_proxy_on_keeps_the_opt_out(self):
+        with patch.object(installer.AgentInstaller, "install_proxy_daemon", return_value=(True, "ok")), \
+             patch.object(installer.AgentInstaller, "_wait_proxy_health", return_value=False):
+            installer.AgentInstaller.set_proxy_opt_out(True)
+            installer.AgentInstaller.proxy_on()
+        self.assertTrue(installer.AgentInstaller.proxy_opted_out())
+
+    def test_install_respects_a_saved_opt_out(self):
+        installer.AgentInstaller.set_proxy_opt_out(True)
+        with patch.object(installer.AgentInstaller, "_proxy_daemon_supported", return_value=True), \
+             patch.object(installer.AgentInstaller, "proxy_on") as proxy_on, \
+             patch.object(installer.AgentInstaller, "wire_proxy_config") as wired:
+            installer.AgentInstaller._ensure_proxy_default("update")
+        proxy_on.assert_not_called()
+        wired.assert_not_called()
+
+    def test_status_reports_the_opt_out(self):
+        installer.AgentInstaller.set_proxy_opt_out(True)
+        with patch.object(installer.AgentInstaller, "proxy_health", return_value=False), \
+             patch.object(installer.AgentInstaller, "_zcode_wired_providers", return_value=[]), \
+             patch.object(installer.AgentInstaller, "_codex_wired", return_value=False), \
+             patch.object(installer.AgentInstaller, "_cursor_wired", return_value=False), \
+             patch.object(installer.AgentInstaller, "_read_cursor_state", return_value={}), \
+             patch.object(installer.AgentInstaller, "list_model_routes", return_value={}):
+            st = installer.AgentInstaller.proxy_status()
+        self.assertTrue(st["opted_out"])

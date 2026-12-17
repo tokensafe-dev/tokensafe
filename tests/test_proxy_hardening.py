@@ -423,19 +423,19 @@ class TestRedactionCoverage(unittest.TestCase):
                 "arguments": json.dumps({"cmd": f"export KEY={self.SECRET}"}),
             }}],
         }]}
-        self.assertGreater(SecretRedactor.redact_payload(payload), 0)
+        self.assertGreater(SecretRedactor.redact_payload_report(payload)[0], 0)
         self.assertNotIn(self.SECRET, json.dumps(payload))
 
     def test_a_secret_in_the_anthropic_system_field_is_scrubbed(self):
         payload = {"system": [{"type": "text", "text": f"use {self.SECRET}"}],
                    "messages": []}
-        self.assertGreater(SecretRedactor.redact_payload(payload), 0)
+        self.assertGreater(SecretRedactor.redact_payload_report(payload)[0], 0)
         self.assertNotIn(self.SECRET, json.dumps(payload))
 
     def test_a_secret_in_a_tool_description_is_scrubbed(self):
         payload = {"tools": [{"name": "t", "description": f"never print {self.SECRET}"}],
                    "messages": []}
-        self.assertGreater(SecretRedactor.redact_payload(payload), 0)
+        self.assertGreater(SecretRedactor.redact_payload_report(payload)[0], 0)
         self.assertNotIn(self.SECRET, json.dumps(payload))
 
     def test_a_content_list_of_plain_strings_is_scrubbed(self):

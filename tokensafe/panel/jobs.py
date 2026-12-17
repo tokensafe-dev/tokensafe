@@ -20,7 +20,7 @@ import threading
 import time
 from typing import Any, Dict, List, Optional
 
-from tokensafe.oumv_home import tokensafe_home, ws_id
+from tokensafe.oumv_home import tokensafe_home
 
 from . import discovery
 
@@ -422,10 +422,6 @@ def _kill_tree(pid: int) -> None:
             os.kill(pid, signal.SIGKILL)
         except OSError:
             pass
-
-
-def _dev_log_path(project: str) -> str:
-    return os.path.join(discovery.panel_dir(), f"dev-{ws_id(project)}.log")
 
 
 def dev_start(project: str, port: Optional[int] = None) -> Dict[str, Any]:

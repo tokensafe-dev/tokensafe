@@ -24,12 +24,10 @@ import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 from tokensafe.review_gate import evaluate_review
 from tokensafe.review_owners import all_owners, approver_allowed, is_bot, parse_codeowners
-from tokensafe.review_platform import ReviewPlatform
 from tokensafe.review_policy import load_config_from_dict, validate_outbound_url
 
 STATUS_NAME = "tokensafe/review-gate"
@@ -192,35 +190,6 @@ def publish_status(project_id: int, sha: str, token: str, report: Any, *, base_u
         "POST", f"/projects/{project_id}/statuses/{sha}", token, body, base_url=base_url
     )
     return {"status": status, "state": state, "name": STATUS_NAME, "response": data}
-
-
-def fetch_mr_diffs(
-    project_id: int,
-    iid: int,
-    token: str,
-    *,
-    base_url: str = "",
-    max_pages: int = 10,
-) -> Dict[str, Any]:
-    """Fetch paginated MR diffs via /diffs with fail-closed overflow detection."""
-    diffs: List[Dict[str, Any]] = []
-    truncated = False
-    for page in range(1, max_pages + 1):
-        path = f"/projects/{project_id}/merge_requests/{iid}/diffs?per_page=100&page={page}"
-        status, data = _gl_request("GET", path, token, base_url=base_url)
-        if status != 200 or not isinstance(data, list):
-            return {"status": status, "files": diffs, "truncated": truncated or status != 200}
-        for item in data:
-            if not isinstance(item, dict):
-                continue
-            if item.get("too_large") or (item.get("collapsed") and not item.get("diff")):
-                truncated = True
-            diffs.append(item)
-        if len(data) < 100:
-            break
-        if page == max_pages:
-            truncated = True
-    return {"status": 200, "files": diffs, "truncated": truncated}
 
 
 def publish_note(project_id: int, iid: int, token: str, body_md: str, *, base_url: str = "") -> Dict[str, Any]:
@@ -591,69 +560,6 @@ def handle_pipeline_event(payload: Dict[str, Any], token: Optional[str] = None) 
     except Exception:
         pass
     return {"processed": True, "repo": repo_full, "mr": iid, "status": status}
-
-
-class GitLabPlatform(ReviewPlatform):
-    """Thin ReviewPlatform adapter over one merge request."""
-
-    name = "gitlab"
-
-    def __init__(
-        self,
-        project_id: int,
-        iid: int,
-        token: Optional[str] = None,
-        head_sha: str = "",
-        base_url: str = "",
-    ):
-        self.project_id = int(project_id)
-        self.iid = int(iid)
-        self.token = token or _token()
-        self.head_sha = str(head_sha or "")
-        self.base_url = base_url
-
-    def publish(self, verdict: Dict[str, Any]) -> Dict[str, Any]:
-        report = verdict["report"]
-        body = verdict.get("markdown") or ""
-        out: Dict[str, Any] = {}
-        sha = str(verdict.get("head_sha") or self.head_sha)
-        if sha:
-            out["status"] = publish_status(self.project_id, sha, self.token, report, base_url=self.base_url)
-        if body:
-            out["note"] = publish_note(self.project_id, self.iid, self.token, body, base_url=self.base_url)
-        out["label"] = label_mr(self.project_id, self.iid, self.token, report.tier, base_url=self.base_url)
-        return out
-
-    def request_reviewers(self, logins: List[str]) -> Dict[str, Any]:
-        return request_reviewers(self.project_id, self.iid, self.token, list(logins or []), base_url=self.base_url)
-
-    def enable_merge(self, verdict: Dict[str, Any]) -> Dict[str, Any]:
-        sha = str(verdict.get("head_sha") or self.head_sha)
-        return merge_when_pipeline_succeeds(self.project_id, self.iid, self.token, sha, base_url=self.base_url)
-
-    def fetch_outcomes(self, since: int = 0) -> List[Dict[str, Any]]:
-        params: Dict[str, Any] = {"state": "merged", "per_page": 100}
-        if since and int(since) > 0:
-            params["updated_after"] = datetime.fromtimestamp(int(since), tz=timezone.utc).strftime(
-                "%Y-%m-%dT%H:%M:%SZ"
-            )
-        query = urllib.parse.urlencode(params)
-        status, data = _gl_request(
-            "GET", f"/projects/{self.project_id}/merge_requests?{query}", self.token, base_url=self.base_url
-        )
-        if status != 200 or not isinstance(data, list):
-            return []
-        return [
-            {
-                "mr": int(item.get("iid") or 0),
-                "title": str(item.get("title") or ""),
-                "merged_at": str(item.get("merged_at") or ""),
-                "merge_commit": str(item.get("merge_commit_sha") or item.get("squash_commit_sha") or ""),
-                "labels": [str(label.get("title") or "") for label in item.get("labels") or [] if isinstance(label, dict)],
-            }
-            for item in data
-            if isinstance(item, dict)
-        ]
 
 
 def dispatch_gitlab_event(event: str, payload: Dict[str, Any], token: Optional[str] = None) -> Dict[str, Any]:

@@ -175,20 +175,6 @@ class ContextGovernor:
         clean = cls._extract_clean_user_text(msg.get("content", ""))
         return not cls._is_harness_noise(clean)
 
-    @staticmethod
-    def _first_text_line(content: Any) -> str:
-        """First non-empty line of a message's text, for string or block content.
-
-        `"".splitlines()[0]` raised IndexError on an empty user message (ingest
-        emits one for a message holding only a document block), and the governor
-        is not wrapped in a try, so the proxy request died with no response.
-        """
-        clean = ContextGovernor._extract_clean_user_text(content)
-        for line in clean.splitlines():
-            if line.strip():
-                return line.strip()[:80]
-        return ""
-
     @classmethod
     def _format_user_goal(cls, content: Any, max_chars: int = 240) -> str:
         """Compact single-line summary preserving multiline user intent (not just line 1)."""

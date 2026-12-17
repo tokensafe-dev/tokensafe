@@ -14,9 +14,13 @@ from tokensafe.host_session import (
     live_conversations,
     record_prompt,
     record_tool_call,
-    resolve_conversation,
     resolve_conversation_details,
 )
+
+
+def resolve_conversation(tool, args, workspace=""):
+    conv, exact, _reason = resolve_conversation_details(tool, args, workspace)
+    return conv, exact
 
 
 class HostSessionBindingTest(unittest.TestCase):

@@ -62,11 +62,6 @@ def _extract_paths_from_args(args: Any) -> List[str]:
     return list(dict.fromkeys(found))
 
 
-def _extract_path_from_args(args: Any) -> Optional[str]:
-    paths = _extract_paths_from_args(args)
-    return paths[0] if paths else None
-
-
 class SupersededPruner:
     """Detects and prunes outdated tool outputs in agent conversations."""
 

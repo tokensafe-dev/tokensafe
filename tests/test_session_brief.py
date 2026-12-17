@@ -111,7 +111,6 @@ class TestAntigravityPlainChatGate(unittest.TestCase):
         with patch("tokensafe.graph_engine.GraphEngine.get_cached") as mock_get_cached, \
              patch("tokensafe.license_manager.LicenseManager.check_quota",
                    return_value={"is_quota_exceeded": False}), \
-             patch("tokensafe.license_manager.LicenseManager.ensure_community_license"), \
              patch("tokensafe.version_checker.VersionChecker.notify_os_update_background"), \
              patch("sys.stdin", io.StringIO(json.dumps(payload))), \
              patch("sys.stdout", new_callable=io.StringIO) as out:

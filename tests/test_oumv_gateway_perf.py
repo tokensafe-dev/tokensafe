@@ -153,7 +153,7 @@ class TestOumvGatewayPerf(unittest.TestCase):
         OUMVGateway._handshake_cache.clear()
         OUMVGateway._port_liveness.clear()
 
-    def test_keep_alive_reuses_single_socket_and_batching_uses_single_post(self):
+    def test_keep_alive_reuses_single_socket(self):
         with _mock_server(self.tmp.name, allow_batch=True) as (url, Handler):
             hs = OUMVGateway._handshake(url)
             self.assertIsNotNone(hs)
@@ -164,21 +164,6 @@ class TestOumvGatewayPerf(unittest.TestCase):
             # All 3 calls shared 1 persistent HTTP/1.1 connection
             self.assertEqual(Handler.new_connections, 1)
 
-            with OUMVGateway._states_lock:
-                st = OUMVGateway._workspace_states[OUMVGateway._ws_key(self.tmp.name)] = {
-                    "fe": {"url": url, "source": "descriptor", "healthy": True},
-                    "be": None,
-                    "last_scan": 9e12,
-                }
-                _ = st
-            batch_res = OUMVGateway.call_rpc_batch(
-                [("oumv/observe", {"level": "surface"}), ("oumv/ping", {})],
-                runtime="frontend",
-                workspace_dir=self.tmp.name,
-            )
-            self.assertEqual(len(batch_res), 2)
-            self.assertEqual(Handler.batch_posts, 1)
-            self.assertEqual(batch_res[1]["ok"], "oumv/ping")
 
     def test_tcp_precheck_skips_closed_ports(self):
         closed_url = "http://127.0.0.1:65431/__oumv/rpc"

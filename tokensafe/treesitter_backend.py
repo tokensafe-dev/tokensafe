@@ -214,12 +214,6 @@ class TreeSitterBackend:
     def supports_ext(cls, ext: str) -> bool:
         return cls.get_parser(ext) is not None
 
-    @classmethod
-    def supported_languages(cls) -> Set[str]:
-        if not cls.is_available():
-            return set()
-        return {ext for ext in _LANGUAGE_SPECS if cls.get_parser(ext) is not None}
-
     _CANONICAL_LANGUAGES: Dict[str, str] = {
         "Python": ".py",
         "JavaScript": ".js",
@@ -243,11 +237,6 @@ class TreeSitterBackend:
         for name, ext in cls._CANONICAL_LANGUAGES.items():
             results[name] = cls.supports_ext(ext)
         return results
-
-    @classmethod
-    def get_missing_languages(cls) -> List[str]:
-        """Returns names of supported languages whose grammars are missing or failed to load."""
-        return [lang for lang, ok in cls.check_all_languages().items() if not ok]
 
     @staticmethod
     def _node_text(node: Any, code_bytes: bytes) -> str:

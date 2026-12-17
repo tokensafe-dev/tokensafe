@@ -8,7 +8,6 @@ from tokensafe.oracle_firewall import (
     FirewallPolicy,
     FirewallViolation,
     is_protected_review_path,
-    prepare_isolated_workspace,
     wrap_tool_with_firewall,
 )
 
@@ -63,24 +62,6 @@ class TestOracleFirewall(unittest.TestCase):
 
             err = policy.guard_mcp_call("smart_bundle", {"targets": [{"path": hidden}]})
             self.assertIsNotNone(err)
-
-    def test_prepare_isolated_workspace_strips_git_and_excluded_globs(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            src = os.path.join(tmp, "src")
-            dst = os.path.join(tmp, "dst")
-            os.makedirs(os.path.join(src, ".git"))
-            os.makedirs(os.path.join(src, "tests"))
-            with open(os.path.join(src, ".git", "HEAD"), "w", encoding="utf-8") as fh:
-                fh.write("ref: refs/heads/main\n")
-            with open(os.path.join(src, "main.py"), "w", encoding="utf-8") as fh:
-                fh.write("print('ok')\n")
-            with open(os.path.join(src, "tests", "oracle_test.py"), "w", encoding="utf-8") as fh:
-                fh.write("assert True\n")
-
-            prepare_isolated_workspace(src, dst, exclude_globs=["tests/oracle_*.py"])
-            self.assertTrue(os.path.isfile(os.path.join(dst, "main.py")))
-            self.assertFalse(os.path.exists(os.path.join(dst, ".git")))
-            self.assertFalse(os.path.exists(os.path.join(dst, "tests", "oracle_test.py")))
 
     def test_protected_review_paths(self) -> None:
         self.assertTrue(is_protected_review_path(".tokensafe/review.json"))

@@ -19,11 +19,6 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any, Optional
 
 
-def utc_now() -> datetime:
-    """Current instant as an aware UTC datetime."""
-    return datetime.now(timezone.utc)
-
-
 def utc_now_naive() -> datetime:
     """Current instant as a naive UTC datetime (the DB's storage convention)."""
     return datetime.now(timezone.utc).replace(tzinfo=None)

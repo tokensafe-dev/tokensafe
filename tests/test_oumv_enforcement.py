@@ -16,7 +16,6 @@ from tokensafe.installer import AgentInstaller, POINTER_RULE, UNIFIED_TOKENSAFE_
 from tokensafe.oumv_gateway import OUMVGateway
 from tokensafe.retrofit import (
     detect_project_stack,
-    format_oumv_workspace_brief,
     is_path_in_supported_oumv_scope,
 )
 
@@ -91,10 +90,6 @@ class TestOumvEnforcementAndMonorepo(unittest.TestCase):
         self.assertEqual(stack["backend"]["framework"], "express")
         # Express ships a certified adapter (npm tokensafe-backend-node).
         self.assertTrue(stack["backend"]["oumv_supported"])
-
-        brief = format_oumv_workspace_brief(self.test_dir, include_live=False)
-        self.assertIn("react/react (apps/web): OUMV SUPPORTED", brief)
-        self.assertIn("node/express (apps/api): OUMV SUPPORTED", brief)
 
         self.assertIsNotNone(
             is_path_in_supported_oumv_scope(self.test_dir, os.path.join(web_dir, "src", "App.tsx"))

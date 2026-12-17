@@ -316,10 +316,13 @@ class TestLineCorpusSpans(unittest.TestCase):
         )
         ref.commit()
         ref.close()
-        ref_idx = ContextIndex(self.root, db_path=ref_db)
+        from tokensafe.fts_index import CodeFTSIndex
+
+        produced = CodeFTSIndex(self.root, db_path=self.db)
+        reference = CodeFTSIndex(self.root, db_path=ref_db)
         try:
             for q in ("needle", "alpha", "return x", "zz", "needle print"):
-                self.assertEqual(idx.search_text(q), ref_idx.search_text(q), q)
+                self.assertEqual(produced.search(q), reference.search(q), q)
         finally:
             ci._INITIALIZED.discard(os.path.abspath(ref_db))
 

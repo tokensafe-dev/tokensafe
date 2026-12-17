@@ -14,10 +14,6 @@ import sys
 import time
 from typing import Dict, Optional, Tuple
 
-def _cli_mod():
-    import tokensafe.cli as cli
-    return cli
-
 def summarize_unittest_output(raw: str, full_traceback: bool = False) -> str:
     """Compacts `python3 -m unittest discover` output to what a developer
     actually needs: one green line, or per-failure test name + root cause.
@@ -304,8 +300,6 @@ def _run_wrapped_command(
     else:
         _emit_wrapped(raw, note)
     return rc
-
-
 
 
 def handle_benchmark(command: str, args: List[str], cli: Any) -> None:

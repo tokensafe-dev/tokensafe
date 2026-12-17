@@ -9,10 +9,7 @@ from __future__ import annotations
 
 import fnmatch
 import os
-import shutil
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
-
-_DEFAULT_IGNORED_COPY_DIRS = frozenset({".git", "__pycache__", "node_modules", ".venv", ".mypy_cache"})
+from typing import Any, Callable, Dict, Optional, Sequence, Tuple
 _REVIEW_PROTECTED_PATTERNS = (
     ".tokensafe/review.json",
     ".github/workflows/*",
@@ -140,9 +137,6 @@ class FirewallPolicy:
                 )
         return resolved
 
-    def filter_paths(self, paths: Iterable[str]) -> List[str]:
-        return [p for p in paths if not self.is_denied(p)]
-
     def guard_mcp_call(self, tool_name: str, args: Dict[str, Any]) -> Optional[str]:
         """Inspect TokenSafe MCP tool arguments; returns an error string if blocked."""
         try:
@@ -178,50 +172,6 @@ class FirewallPolicy:
         except FirewallViolation as exc:
             return exc.reason
         return None
-
-
-def prepare_isolated_workspace(
-    source_repo: str,
-    dest_dir: str,
-    *,
-    exclude_globs: Sequence[str] = (),
-    strip_git: bool = True,
-) -> str:
-    """Create a clean authoring workspace without git history or hidden oracle files."""
-    src = _real(source_repo)
-    dst = os.path.abspath(dest_dir)
-    if os.path.exists(dst):
-        shutil.rmtree(dst)
-    os.makedirs(dst, exist_ok=True)
-
-    for root, dirs, files in os.walk(src):
-        rel_root = os.path.relpath(root, src)
-        rel_prefix = "" if rel_root == "." else rel_root.replace(os.sep, "/")
-
-        kept_dirs: List[str] = []
-        for d in sorted(dirs):
-            if strip_git and d == ".git":
-                continue
-            if d in _DEFAULT_IGNORED_COPY_DIRS:
-                continue
-            rel_d = f"{rel_prefix}/{d}" if rel_prefix else d
-            if any(fnmatch.fnmatch(rel_d, pat) or fnmatch.fnmatch(d, pat) for pat in exclude_globs):
-                continue
-            kept_dirs.append(d)
-        dirs[:] = kept_dirs
-
-        target_dir = dst if rel_root == "." else os.path.join(dst, rel_root)
-        os.makedirs(target_dir, exist_ok=True)
-        for name in sorted(files):
-            rel_f = f"{rel_prefix}/{name}" if rel_prefix else name
-            if any(fnmatch.fnmatch(rel_f, pat) or fnmatch.fnmatch(name, pat) for pat in exclude_globs):
-                continue
-            src_file = os.path.join(root, name)
-            if os.path.islink(src_file):
-                # Do not copy symlinks that could point outside the isolated copy.
-                continue
-            shutil.copy2(src_file, os.path.join(target_dir, name))
-    return dst
 
 
 def wrap_tool_with_firewall(

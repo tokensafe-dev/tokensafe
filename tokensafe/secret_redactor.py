@@ -334,14 +334,6 @@ class SecretRedactor:
         return total, detected
 
     @classmethod
-    def redact_payload(cls, payload: Dict[str, Any]) -> int:
-        """Redacts messages, the Anthropic `system` field and tool schemas.
-
-        Returns the number of redactions; mutates `payload` in place."""
-        total, _ = cls.redact_payload_report(payload)
-        return total
-
-    @classmethod
     def redact_messages(cls, messages: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], int]:
         """Recursively scans and redacts chat message payloads in-place.
         Returns (messages, total_redactions)."""

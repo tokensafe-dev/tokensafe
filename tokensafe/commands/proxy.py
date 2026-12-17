@@ -110,12 +110,15 @@ def handle_proxy(command: str, args: List[str], cli: Any) -> None:
         cuw = report.get("unwired_cursor")
         if cuw:
             print(f"  Cursor:    {'✔ ' + cuw['message'] if cuw['ok'] else '✖ ' + cuw['message']}")
-        print(f"  Daemon:    {'✔ ' + d['message'] if d['ok'] else '✖ ' + d['message']}\n")
+        print(f"  Daemon:    {'✔ ' + d['message'] if d['ok'] else '✖ ' + d['message']}")
+        print("  Opt-out:   ✔ saved — install and update will not re-enable the proxy until `tokensafe proxy on`\n")
         return
     if sub == "status":
         from tokensafe.installer import AgentInstaller
         st = AgentInstaller.proxy_status()
         print(f"\n  Health:    {'✔ running on 127.0.0.1:8765' if st['health'] else '✖ not running'}")
+        if st.get("opted_out"):
+            print("  Opt-out:   ✔ proxy stays off across installs/updates (`tokensafe proxy on` clears it)")
         print(f"  Claude Code wired: {'✔ ' + str(st['claude_code_env_value']) if st['claude_code_wired'] else '○ not wired'}")
         zcode = st.get("zcode_providers") or []
         print(f"  ZCode wired:       {'✔ ' + ', '.join(zcode) if zcode else '○ not wired'}")
