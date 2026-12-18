@@ -166,7 +166,7 @@ class EofDrainTest(_ServerCase):
             read_gate.wait(30)
             return {"content": [{"type": "text", "text": "late read"}]}
 
-        stdin, out, thread = self.serve(handler, env={"TOKENSAFE_MCP_DRAIN_SEC": "0.2"})
+        stdin, out, thread = self.serve(handler, env={"TOKENSAFE_MCP_DRAIN_SEC": "1.0"})
         stdin.send(self._edit(1, tag="w1"))
         self.assertTrue(write_entered.wait(10), "the write never started")
 

@@ -22,6 +22,10 @@
 
 - Hook-budget report plus a CI gate against the baseline, `review calibrate`, a Tier-0 coach, inline review annotations and team reviewers.
 
+### Fixed — a finishing write's reply is no longer lost at EOF
+
+- **EOF drain (`tokensafe/mcp/protocol.py`, `tokensafe/call_context.py`)**: `_drain_calls` swept a started write the instant `write_phase_done` flipped, so a busy scheduler could mark the call finished before its response was written — `apply_edits` returned nothing for work already on disk (the flaky `test_eof_awaits_a_slow_write_and_drops_a_slow_read`). A write past its write phase now keeps a grace window (`write_phase_done_at + grace`) to hand its reply back. A fresh server also clears the live-runner registry, so a zombie thread from a previous in-process server is not counted as this one's stuck call.
+
 ### Fixed — the orientation digest path no longer diverges
 
 - **`build_orientation_digest` (`tokensafe/history_compactor.py`)**: the step-based builder now mirrors the incremental fold — the same `model_io` turn-boundary normalization and the verbatim active request — so both paths return the same digest (was a pre-existing `tests/test_perf_regressions.py` mismatch).

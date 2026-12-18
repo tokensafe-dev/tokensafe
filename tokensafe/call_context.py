@@ -46,7 +46,7 @@ class CallCancelled(BaseException):
 class CallContext:
     """Cancellation state of one tools/call, shared by supervisor and runner."""
 
-    __slots__ = ("tool_name", "deadline", "reason", "write_phase_done", "_cancelled")
+    __slots__ = ("tool_name", "deadline", "reason", "write_phase_done", "write_phase_done_at", "_cancelled")
 
     def __init__(self, tool_name: str = "", deadline: Optional[float] = None):
         self.tool_name = tool_name
@@ -54,6 +54,9 @@ class CallContext:
         self.reason = ""
         # Set once a write call's bytes are on disk (apply_edits before verify).
         self.write_phase_done = False
+        # time.monotonic() of that moment: the EOF drain gives the reply this
+        # long to reach the wire before it gives up on it.
+        self.write_phase_done_at = None
         self._cancelled = threading.Event()
 
     def cancel(self, reason: str = "cancelled") -> None:
@@ -116,7 +119,8 @@ def remaining() -> Optional[float]:
 def mark_write_phase_done() -> None:
     """A write call says its bytes are on disk; what follows (verify) is a read."""
     ctx = getattr(_LOCAL, "ctx", None)
-    if ctx is not None:
+    if ctx is not None and not ctx.write_phase_done:
+        ctx.write_phase_done_at = time.monotonic()
         ctx.write_phase_done = True
 
 

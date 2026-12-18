@@ -3006,6 +3006,16 @@ def _drain_calls(grace: float) -> None:
                 c for c in fget("_LIVE_RUNNERS", _LIVE_RUNNERS).values() if c.write_pending() and now < fget("_write_await_deadline", _write_await_deadline)(c)
             ]
             others = [c for c in fget("_ACTIVE_CALLS", _ACTIVE_CALLS).values() if not c.write_pending()]
+            # A write whose bytes are on disk gets one grace window to hand its
+            # reply back (apply_edits marks the write phase done just before it
+            # returns): the drain used to sweep it the instant write_phase_done
+            # flipped, so a slow scheduler lost a response for work already done.
+            replying = [
+                c for c in others
+                if c.ctx.write_phase_done_at is not None and now < c.ctx.write_phase_done_at + max(0.0, grace)
+            ]
+            replying_ids = {id(c) for c in replying}
+            others = [c for c in others if id(c) not in replying_ids]
             if now >= read_deadline and others:
                 # Grace is over: late results of reads (and of a write that is
                 # past its write phase, e.g. in its verify) are dropped.
@@ -3020,7 +3030,7 @@ def _drain_calls(grace: float) -> None:
                     c.changed.set()
                 others = []
             answered = not fget("_ACTIVE_CALLS", _ACTIVE_CALLS)
-        if not writes_pending and (answered or (now >= read_deadline and not others)):
+        if not writes_pending and not replying and (answered or (now >= read_deadline and not others)):
             break
         fget("time", time).sleep(0.02)
 
@@ -3316,6 +3326,10 @@ def run_mcp_server():
     fget("_IN_PROCESS_DELIVERED", _IN_PROCESS_DELIVERED).clear()
     with fget("_ACTIVE_LOCK", _ACTIVE_LOCK):
         fget("_ACTIVE_CALLS", _ACTIVE_CALLS).clear()
+        # A new server process starts with no live runners; a zombie thread left
+        # by a previous in-process server must not be counted as this one's stuck
+        # or write-pending call.
+        fget("_LIVE_RUNNERS", _LIVE_RUNNERS).clear()
         gset("_SERVER_CLOSED", False)
     gset("_WORKER_SLOTS", fget("threading", threading).Semaphore(fget("_mcp_workers", _mcp_workers)()))
     initial_mtimes = fget("_get_watched_mtimes", _get_watched_mtimes)()
