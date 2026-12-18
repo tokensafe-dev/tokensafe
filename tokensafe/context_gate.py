@@ -10,7 +10,22 @@ from __future__ import annotations
 
 import os
 import tempfile
+from contextlib import contextmanager
 from typing import Any, Dict, List
+
+
+@contextmanager
+def _temp_data_dir(path: str):
+    """Point data-dir resolution at a scratch dir for the duration of the gate."""
+    prior = os.environ.get("TOKENSAFE_DATA_DIR")
+    os.environ["TOKENSAFE_DATA_DIR"] = path
+    try:
+        yield
+    finally:
+        if prior is None:
+            os.environ.pop("TOKENSAFE_DATA_DIR", None)
+        else:
+            os.environ["TOKENSAFE_DATA_DIR"] = prior
 
 
 def run_context_continuity_gate() -> Dict[str, Any]:
@@ -37,7 +52,9 @@ def run_context_continuity_gate() -> Dict[str, Any]:
         "ok": "TAIL_REQUIREMENT" in digest_text and digest.get("active_request") == full,
     })
 
-    with tempfile.TemporaryDirectory(prefix="ts_ctx_gate_") as tmp:
+    with tempfile.TemporaryDirectory(prefix="ts_ctx_gate_") as tmp, _temp_data_dir(
+        os.path.join(tmp, "data")
+    ):
         ProjectMemory(tmp).remember(
             "decision", "Gate decision: keep pytest -q", source="manual", author="user"
         )

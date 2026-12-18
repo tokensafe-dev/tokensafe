@@ -334,6 +334,11 @@ def extract_and_save(
     if not any((goal, files_edited, decisions, open_todos, next_focus)):
         return None
 
+    prior_promoted = [
+        str(text) for text in (existing or {}).get("promoted_constraints") or []
+        if isinstance(text, str) and text.strip()
+    ]
+
     handoff: Dict[str, Any] = {
         "session_id": sid,
         "agent": str(agent or "")[:32],
@@ -351,19 +356,21 @@ def extract_and_save(
         "decisions": decisions,
         "open_todos": open_todos,
         "resolved_errors": resolved_errors,
+        "promoted_constraints": prior_promoted,
     }
-
-    kept = [h for h in data["handoffs"] if str(h.get("session_id") or "") != sid]
-    kept.insert(0, handoff)
-    del kept[MAX_HANDOFFS:]
-    data["handoffs"] = kept
-    _save(store_path, data)
 
     try:
         mem = ProjectMemory(root)
         file_list = [str(item.get("path") or "") for item in files_edited[:5] if item.get("path")]
-        # A user constraint is a real "why": verbatim, one per session.
+        # A user constraint is a real "why": verbatim, one per session. A
+        # growing transcript re-runs this extraction on every Stop, so a
+        # constraint already promoted for this session is skipped — otherwise
+        # every re-run counts as a fresh "repeat" in memory stats.
+        promoted_norms = {" ".join(text.split()).lower() for text in prior_promoted}
         for item in constraints:
+            norm = " ".join(item["text"].split()).lower()
+            if norm in promoted_norms:
+                continue
             mem.remember(
                 "decision",
                 item["text"],
@@ -371,11 +378,20 @@ def extract_and_save(
                 source="auto_stop",
                 author="user",
             )
+            prior_promoted.append(item["text"])
+            promoted_norms.add(norm)
+        handoff["promoted_constraints"] = prior_promoted
         # The agent's own reading is queued for confirmation, never auto-stored.
         for item in [d for d in decisions if _memory_worthy(d["text"])][:1]:
             mem.add_pending(item["text"], files=file_list, reason="assistant")
     except Exception:
         pass
+
+    kept = [h for h in data["handoffs"] if str(h.get("session_id") or "") != sid]
+    kept.insert(0, handoff)
+    del kept[MAX_HANDOFFS:]
+    data["handoffs"] = kept
+    _save(store_path, data)
 
     return handoff
 
