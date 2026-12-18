@@ -1,5 +1,11 @@
 # Changelog
 
+## 5.17.4 — 2026-12-19
+
+### Fixed
+
+- **ZCode account plans are not proxied — the 5.17.3 wiring is withdrawn (`tokensafe/install/mcp_wiring.py`, `tokensafe/commands/proxy.py`)**: the plan gateway `zcode.z.ai` only serves the official ZCode client. A plan request sent through the proxy is refused — `401` with the bare `x-api-key` that 5.17.3 forwarded, and `405 {"code":3012,"msg":"Unsupported client. Please use the official ZCode client."}` even with the complete client header set forwarded verbatim — so on a machine where 5.17.3 had wired the plans, every plan turn failed after a ZCode restart. `tokensafe install`, `tokensafe update`, the Windows Setup and `tokensafe proxy on` now leave every account plan (Start Plan, Individual/Team Coding Plan) direct and take the 5.17.3 overlay — the proxy base URL and the `x-tokensafe-upstream` header — out of the plan rules in `~/.zcode/v2/provider_config.json`; restart ZCode once after updating. `proxy status` no longer advises `proxy on` for a plan and names a leftover overlay together with the command that removes it. Custom providers you pointed at the proxy yourself are not affected. The proxy still honours `x-tokensafe-upstream` in a rule written by hand; the installer no longer writes it.
+
 ## 5.17.3 — 2026-12-18
 
 ### Fixed
