@@ -1358,6 +1358,79 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
             if gov_stats.get("throttled"):
                 BROADCASTER.publish("governor_throttle", gov_stats)
 
+        # 5.2 Session / subagent budget: account this request, nudge once near the
+        #     limit, and stop a runaway fan-out (429) instead of paying for the
+        #     same context again. Defaults are 0 = accounting only.
+        if messages and not is_quota_exceeded:
+            try:
+                from tokensafe import session_budgets
+                req_tokens = max(1, sum(len(str(m)) for m in messages) // 4)
+                budget = session_budgets.evaluate(proxy_session_id, tokens_this_request=req_tokens)
+                if budget["decision"] == "warn":
+                    note = session_budgets.budget_note(budget["kind"], budget["reason"], budget["limits"])
+                    note_role = "user" if client_anthropic else "system"
+                    messages = list(messages) + [{"role": note_role, "content": note}]
+                    payload["messages"] = messages
+                    self._log(f"Session budget warning ({budget['kind']}): {budget['reason']}")
+                    try:
+                        proxy_tracker.record_event(
+                            session_id=proxy_session_id,
+                            event_type="SUBAGENT_BUDGET_WARN",
+                            original_tokens=req_tokens,
+                            optimized_tokens=0,
+                            details={"agent_kind": budget["kind"],
+                                     "reason": budget["reason"],
+                                     "calls": budget["state"].get("calls"),
+                                     "est_tokens": budget["state"].get("est_tokens")},
+                        )
+                    except Exception:
+                        pass
+                elif budget["decision"] == "exhausted":
+                    # One last attempt: a harder fold of the aged tail, then decide.
+                    req_after = req_tokens
+                    try:
+                        from tokensafe.result_ledger import (
+                            fold_tool_results as _hard_fold_tool_results,
+                            fold_user_images as _hard_fold_user_images,
+                        )
+                        messages, _hard_stats = _hard_fold_tool_results(
+                            messages, model=active_model, provider=provider,
+                            cache_warm=False, min_tokens=200, force_fold=True,
+                            frozen_from=None,
+                        )
+                        messages, _img_stats = _hard_fold_user_images(
+                            messages, model=active_model, provider=provider,
+                            cache_warm=False, force_fold=True, frozen_from=None,
+                        )
+                        payload["messages"] = messages
+                        req_after = max(1, sum(len(str(m)) for m in messages) // 4)
+                    except Exception:
+                        req_after = req_tokens
+                    if req_after <= int(req_tokens * 0.8):
+                        self._log(
+                            f"Session budget compact ({budget['kind']}): "
+                            f"{req_tokens} → {req_after} est tokens, continuing."
+                        )
+                    else:
+                        try:
+                            proxy_tracker.record_event(
+                                session_id=proxy_session_id,
+                                event_type="SUBAGENT_BUDGET_STOP",
+                                original_tokens=req_tokens,
+                                optimized_tokens=0,
+                                details={"agent_kind": budget["kind"],
+                                         "reason": budget["reason"],
+                                         "calls": budget["state"].get("calls"),
+                                         "est_tokens": budget["state"].get("est_tokens")},
+                            )
+                        except Exception:
+                            pass
+                        self._log(f"Session budget stop ({budget['kind']}): {budget['reason']}")
+                        self._send_json_error(429, session_budgets.stop_message(budget["kind"], budget["reason"]))
+                        return
+            except Exception:
+                pass
+
         # 5.5 Session-stable tool pruning (opt-in, TOKENSAFE_TOOL_PRUNING=1):
         #     relevance subset chosen once per pseudo-session and kept
         #     byte-stable for the whole session (KV-cache safe). The agent

@@ -1,0 +1,219 @@
+"""Per-session and per-subagent call / token budgets (proxy stage 1.65).
+
+A runaway subagent fan-out (five children each re-reading the same 200 KB of
+context) is invisible to the parent's own accounting: every child is a fresh
+session with a fresh context window. This module keeps a small local ledger of
+what each session has spent so the proxy can warn once, compact, and finally
+stop a session that blew its budget.
+
+Defaults are 0 = accounting only (no behaviour change until a budget is set):
+  TOKENSAFE_SESSION_TOKEN_BUDGET   / config session_token_budget
+  TOKENSAFE_SESSION_CALL_BUDGET    / config session_call_budget
+  TOKENSAFE_SUBAGENT_TOKEN_BUDGET  / config subagent_token_budget
+"""
+
+import json
+import os
+import time
+from typing import Any, Dict, Optional
+
+from tokensafe.atomic_io import write_text_atomic
+from tokensafe.bounded_flock import lock_file, unlock_file
+
+
+STATE_FILENAME = "session_budgets.json"
+TTL_SECONDS = 6 * 3600
+MAX_SESSIONS = 500
+WARN_RATIO = 0.8
+
+
+def state_path() -> str:
+    from tokensafe.paths import resolve_data_dir
+
+    return os.path.join(resolve_data_dir(), STATE_FILENAME)
+
+
+def classify_session(session_id: str) -> str:
+    """'subagent' for child session ids, 'main' otherwise."""
+    sid = str(session_id or "").lower()
+    if "subagent" in sid or "/subagents/agent-" in sid:
+        return "subagent"
+    return "main"
+
+
+def _env_or_config_int(env_name: str, config_key: str) -> int:
+    raw: Any = os.environ.get(env_name)
+    if raw is None or str(raw).strip() == "":
+        try:
+            from tokensafe.config_store import read_config
+            raw = read_config().get(config_key)
+        except Exception:
+            raw = None
+    if raw is None or str(raw).strip() == "":
+        return 0
+    try:
+        return max(0, int(float(str(raw))))
+    except (TypeError, ValueError):
+        return 0
+
+
+def limits() -> Dict[str, int]:
+    """Configured budgets; 0 means unlimited (accounting only)."""
+    return {
+        "session_tokens": _env_or_config_int("TOKENSAFE_SESSION_TOKEN_BUDGET", "session_token_budget"),
+        "session_calls": _env_or_config_int("TOKENSAFE_SESSION_CALL_BUDGET", "session_call_budget"),
+        "subagent_tokens": _env_or_config_int("TOKENSAFE_SUBAGENT_TOKEN_BUDGET", "subagent_token_budget"),
+    }
+
+
+def _load_state(path: str) -> Dict[str, Any]:
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            loaded = json.load(handle)
+            return loaded if isinstance(loaded, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _prune(state: Dict[str, Any], now: float) -> Dict[str, Any]:
+    fresh = {
+        sid: row for sid, row in state.items()
+        if isinstance(row, dict) and now - float(row.get("last_seen") or 0) <= TTL_SECONDS
+    }
+    if len(fresh) > MAX_SESSIONS:
+        ordered = sorted(fresh.items(), key=lambda kv: float(kv[1].get("last_seen") or 0))
+        fresh = dict(ordered[-MAX_SESSIONS:])
+    return fresh
+
+
+def session_state(session_id: str) -> Dict[str, Any]:
+    """Current ledger row for a session (read-only view)."""
+    row = _load_state(state_path()).get(str(session_id or ""))
+    return dict(row) if isinstance(row, dict) else {}
+
+
+def record_usage(session_id: str, tokens: int = 0, calls: int = 1) -> Dict[str, Any]:
+    """Add one request's (tokens, calls) to the session ledger; returns the row."""
+    sid = str(session_id or "")
+    now = time.time()
+    path = state_path()
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    lock_handle = None
+    lock_kind = ""
+    try:
+        lock_handle = open(path + ".lock", "a+", encoding="utf-8")
+        lock_kind = lock_file(lock_handle, 2.0)
+    except Exception:
+        lock_handle = None
+    try:
+        state = _prune(_load_state(path), now)
+        row = state.get(sid)
+        if not isinstance(row, dict):
+            row = {"calls": 0, "est_tokens": 0, "kind": classify_session(sid),
+                   "started": now, "last_seen": now, "warned": False}
+        row["calls"] = int(row.get("calls") or 0) + max(0, int(calls))
+        row["est_tokens"] = int(row.get("est_tokens") or 0) + max(0, int(tokens))
+        row["kind"] = row.get("kind") or classify_session(sid)
+        row["last_seen"] = now
+        state[sid] = row
+        try:
+            write_text_atomic(path, json.dumps(state), fsync=False)
+        except Exception:
+            pass
+        return dict(row)
+    finally:
+        if lock_handle is not None:
+            unlock_file(lock_handle, lock_kind)
+            try:
+                lock_handle.close()
+            except Exception:
+                pass
+
+
+def evaluate(session_id: str, tokens_this_request: int = 0) -> Dict[str, Any]:
+    """Account this request and return the budget verdict.
+
+    {"decision": "allow"|"warn"|"exhausted", "kind", "reason", "state", "limits"}
+    """
+    lim = limits()
+    row = record_usage(session_id, tokens=tokens_this_request, calls=1)
+    kind = row.get("kind") or classify_session(session_id)
+    token_limit = lim["subagent_tokens"] if kind == "subagent" else lim["session_tokens"]
+    call_limit = 0 if kind == "subagent" else lim["session_calls"]
+    est = int(row.get("est_tokens") or 0)
+    calls = int(row.get("calls") or 0)
+
+    reason = ""
+    exhausted = False
+    if token_limit and est > token_limit:
+        exhausted = True
+        reason = f"token budget exceeded: ~{est:,} estimated tokens > {token_limit:,} allowed"
+    elif call_limit and calls > call_limit:
+        exhausted = True
+        reason = f"call budget exceeded: {calls} requests > {call_limit} allowed"
+
+    soft = False
+    if not exhausted:
+        if token_limit and est >= token_limit * WARN_RATIO:
+            soft = True
+            reason = f"token budget at ~{est:,} of {token_limit:,} estimated tokens"
+        elif call_limit and calls >= call_limit * WARN_RATIO:
+            soft = True
+            reason = f"call budget at {calls} of {call_limit} requests"
+
+    if exhausted:
+        decision = "exhausted"
+    elif soft and not row.get("warned"):
+        decision = "warn"
+        _mark_warned(session_id)
+    else:
+        decision = "allow"
+    if decision == "allow" and soft and not reason:
+        reason = "budget close"
+    return {"decision": decision, "kind": kind, "reason": reason, "state": row, "limits": lim}
+
+
+def _mark_warned(session_id: str) -> None:
+    path = state_path()
+    lock_handle = None
+    lock_kind = ""
+    try:
+        lock_handle = open(path + ".lock", "a+", encoding="utf-8")
+        lock_kind = lock_file(lock_handle, 2.0)
+    except Exception:
+        lock_handle = None
+    try:
+        state = _load_state(path)
+        row = state.get(str(session_id or ""))
+        if isinstance(row, dict):
+            row["warned"] = True
+            state[str(session_id or "")] = row
+            try:
+                write_text_atomic(path, json.dumps(state), fsync=False)
+            except Exception:
+                pass
+    finally:
+        if lock_handle is not None:
+            unlock_file(lock_handle, lock_kind)
+            try:
+                lock_handle.close()
+            except Exception:
+                pass
+
+
+def budget_note(kind: str, reason: str, limits: Dict[str, int]) -> str:
+    """The one-time system nudge appended to the tail of a warning request."""
+    who = "This subagent" if kind == "subagent" else "This session"
+    return (
+        f"[TokenSafe Budget] {who} is approaching its budget ({reason}). "
+        "Wrap up: summarize findings inline, stop re-reading files you already "
+        "have, and hand the result back to the caller instead of expanding the task."
+    )
+
+
+def stop_message(kind: str, reason: str) -> str:
+    who = "Subagent" if kind == "subagent" else "Session"
+    return (
+        f"TokenSafe budget stop ({who.lower()}): {reason}. "
+        "The request was not sent upstream — summarize what you have and finish."
+    )

@@ -17,7 +17,10 @@ import os
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
-CONFIG_KEYS = ("mcp_enforcement", "verify_default", "history_fold_min_pct", "telemetry_disabled")
+CONFIG_KEYS = (
+    "mcp_enforcement", "verify_default", "history_fold_min_pct", "telemetry_disabled",
+    "session_token_budget", "session_call_budget", "subagent_token_budget",
+)
 _MCP_MODES = ("off", "advise", "deny")
 _VERIFY_VALUES = ("auto", "off")
 
@@ -32,6 +35,9 @@ ENV_OVERRIDES = {
     "mcp_enforcement": "TOKENSAFE_MCP_ENFORCEMENT",
     "verify_default": "TOKENSAFE_VERIFY_DEFAULT",
     "history_fold_min_pct": "TOKENSAFE_HISTORY_FOLD_MIN_PCT",
+    "session_token_budget": "TOKENSAFE_SESSION_TOKEN_BUDGET",
+    "session_call_budget": "TOKENSAFE_SESSION_CALL_BUDGET",
+    "subagent_token_budget": "TOKENSAFE_SUBAGENT_TOKEN_BUDGET",
 }
 
 
@@ -98,6 +104,20 @@ def validate_config_updates(body: Dict[str, Any]) -> Dict[str, Any]:
             updates["telemetry_disabled"] = text in ("1", "true", "yes", "on")
         else:
             updates["telemetry_disabled"] = None
+    for budget_key in ("session_token_budget", "session_call_budget", "subagent_token_budget"):
+        if budget_key in body:
+            raw_budget = body.get(budget_key)
+            budget_text = str(raw_budget if raw_budget is not None else "").strip()
+            if budget_text:
+                try:
+                    budget_val = int(float(budget_text))
+                except (TypeError, ValueError):
+                    raise ValueError(f"{budget_key} must be a non-negative integer (or empty)")
+                if budget_val < 0:
+                    raise ValueError(f"{budget_key} must be a non-negative integer (or empty)")
+                updates[budget_key] = budget_val
+            else:
+                updates[budget_key] = None
     return updates
 
 
