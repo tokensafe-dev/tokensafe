@@ -1,5 +1,11 @@
 # Changelog
 
+## 5.17.1 — 2026-12-18
+
+### Fixed
+
+- **Image anchors without Pillow (`tokensafe/result_ledger.py`)**: `_user_image_dims` reads PNG/GIF/JPEG/WebP dimensions from the file header in stdlib, so a folded user image keeps its `<w>x<h>` anchor on installs without Pillow (CI Python 3.10) instead of degrading to a bare sha; `is_vision_mime` / `image_mime_for` are whitelisted as public exports, and the anchor test builds a valid PNG fixture with `zlib`/`struct` so the 64x64 assertion holds with or without Pillow.
+
 ## 5.17.0 — 2026-12-18
 
 ### Added — reading and vision
