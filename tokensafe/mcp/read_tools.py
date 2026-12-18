@@ -19,7 +19,7 @@ from tokensafe import oumv_policy
 from tokensafe import route_index
 from tokensafe import ssl_context as _ssl_context  # noqa: F401
 from tokensafe.agent_firewall import AgentFirewall
-from tokensafe.binary_files import describe_binary, is_binary_file
+from tokensafe.binary_files import IMAGE_MIME, describe_binary, is_binary_file
 from tokensafe.command_sanitizer import CommandSanitizer
 from tokensafe.compactor import PromptCompactor
 from tokensafe.dashboard import Dashboard
@@ -826,14 +826,7 @@ def _render_endpoint_slice(
 
 
 
-_IMAGE_MIME = {
-    ".png": "image/png",
-    ".jpg": "image/jpeg",
-    ".jpeg": "image/jpeg",
-    ".webp": "image/webp",
-    ".bmp": "image/bmp",
-    ".gif": "image/gif",
-}
+_IMAGE_MIME = IMAGE_MIME
 
 
 _MAX_IMAGE_BASE64_BYTES = 512 * 1024

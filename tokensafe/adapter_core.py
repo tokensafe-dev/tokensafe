@@ -304,6 +304,50 @@ def compact_for_injection(prompt: str, agent: str, session_id: str, transcript_p
         return "", meta
 
 
+def screen_command(command: str, cwd: str = "") -> Dict[str, Any]:
+    """Pure policy screen for a shell command: {decision, kind, reason}.
+
+    No ledger writes and no output side effects, so every dispatch path (Claude
+    Code / Cursor / ACP / Antigravity) can call it for scan telemetry and get
+    the SAME verdict. kind is the guard flag name, or 'ALLOW' when nothing
+    matched."""
+    res: Dict[str, Any] = {"decision": "allow", "kind": "ALLOW", "reason": ""}
+    if not command or not command.strip():
+        return res
+    text = command.strip()
+    for pat in _SECRET_PATTERNS:
+        if re.search(pat, text):
+            return {"decision": "deny", "kind": "SECRET",
+                    "reason": f"Blocked: command contains a hardcoded secret ({pat[:12]}... pattern)"}
+    for pat in _DESTRUCTIVE_PATTERNS:
+        if re.search(pat, text):
+            return {"decision": "deny", "kind": "DESTRUCTIVE",
+                    "reason": "Blocked: irreversible/destructive operation"}
+    # Full TokenSafeGuard delegation: the Antigravity path (pre_tool_use.py) runs
+    # TokenSafeGuard.inspect_command, and the Claude Code / Cursor adapters must
+    # honor the SAME policy suite (GIT_SECRET_STAGING, SQL_INJECTION,
+    # INSECURE_CORS, DATA_EXFILTRATION, DESTRUCTIVE_RM flag/target variants, and
+    # raw code search with the MCP-tools guidance) instead of a regex subset.
+    # Fail-open on import problems, like every adapter guard path.
+    try:
+        from tokensafe.guard import TokenSafeGuard
+        guard_res = TokenSafeGuard.inspect_command(text, cwd=cwd or None)
+    except Exception:
+        guard_res = None
+    if guard_res is not None and getattr(guard_res, "blocked", False):
+        return {"decision": "deny", "kind": guard_res.check_name or "GUARD",
+                "reason": guard_res.reason}
+    for pat in _TLS_BYPASS_PATTERNS:
+        if re.search(pat, text):
+            return {"decision": "ask", "kind": "TLS_VERIFY_BYPASS",
+                    "reason": "Certificate verification disabled — confirm this is intentional"}
+    for pat in _INFINITE_PATTERNS:
+        if re.search(pat, text):
+            return {"decision": "ask", "kind": "INFINITE",
+                    "reason": "Command never terminates on its own (follow/streaming) — run it in the background or confirm intent"}
+    return res
+
+
 def guard_command(command: str, agent: str, session_id: str = "", cwd: str = "", transcript_path: str = "") -> Dict[str, Any]:
     """Pre-execution shell guard. Returns:
     {decision: allow|deny|ask, reason, saved_tokens} where saved_tokens is an
@@ -314,16 +358,16 @@ def guard_command(command: str, agent: str, session_id: str = "", cwd: str = "",
     if not command or not command.strip():
         return result
     cmd = command.strip()
-    text = cmd
 
-    def blocked(kind: str, reason: str, decision: str = "deny"):
+    screened = screen_command(cmd, cwd=cwd)
+    if screened["decision"] != "allow":
         est = max(50, len(cmd) // 4)  # floor: the blocked output size is unknowable
         tracker = _get_tracker()
         if tracker:
             try:
                 tracker.record_event(
                     session_id=session_id or f"hook_{agent}",
-                    event_type=f"GUARD_{kind}",
+                    event_type=f"GUARD_{screened['kind']}",
                     original_tokens=est,
                     optimized_tokens=0,
                     details={"agent": agent, "command": cmd[:120],
@@ -333,38 +377,9 @@ def guard_command(command: str, agent: str, session_id: str = "", cwd: str = "",
                 )
             except Exception:
                 pass
-        result.update({"decision": decision, "reason": reason, "saved_tokens": est})
-
-    for pat in _SECRET_PATTERNS:
-        if re.search(pat, text):
-            blocked("SECRET", f"Blocked: command contains a hardcoded secret ({pat[:12]}... pattern)")
-            return result
-    for pat in _DESTRUCTIVE_PATTERNS:
-        if re.search(pat, text):
-            blocked("DESTRUCTIVE", "Blocked: irreversible/destructive operation")
-            return result
-    # Full TokenSafeGuard delegation: the Antigravity path (pre_tool_use.py) runs
-    # TokenSafeGuard.inspect_command, and the Claude Code / Cursor adapters must
-    # honor the SAME policy suite (GIT_SECRET_STAGING, SQL_INJECTION,
-    # INSECURE_CORS, DATA_EXFILTRATION, DESTRUCTIVE_RM flag/target variants, and
-    # raw code search with the MCP-tools guidance) instead of a regex subset.
-    # Fail-open on import problems, like every adapter guard path.
-    try:
-        from tokensafe.guard import TokenSafeGuard
-        guard_res = TokenSafeGuard.inspect_command(cmd, cwd=cwd or None)
-    except Exception:
-        guard_res = None
-    if guard_res is not None and getattr(guard_res, "blocked", False):
-        blocked(guard_res.check_name or "GUARD", guard_res.reason)
+        result.update({"decision": screened["decision"], "reason": screened["reason"],
+                       "saved_tokens": est})
         return result
-    for pat in _TLS_BYPASS_PATTERNS:
-        if re.search(pat, text):
-            blocked("TLS_VERIFY_BYPASS", "Certificate verification disabled — confirm this is intentional", decision="ask")
-            return result
-    for pat in _INFINITE_PATTERNS:
-        if re.search(pat, text):
-            blocked("INFINITE", "Command never terminates on its own (follow/streaming) — run it in the background or confirm intent", decision="ask")
-            return result
     pre_pr = guard_pre_pr_command(cmd, agent=agent, session_id=session_id, cwd=cwd)
     if pre_pr is not None:
         return pre_pr

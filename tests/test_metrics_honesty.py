@@ -56,6 +56,11 @@ class MetricsHonestyTest(unittest.TestCase):
         for event_type in ("BATCH_EDIT", "DEPLOY_PROBE", "SCHEMA_SLICE", "GAME_ASSET_SLICE"):
             self.assertEqual(resolve_measurement(event_type), "estimated", event_type)
 
+    def test_proxy_image_and_wire_guard_events_are_estimated(self):
+        for event_type in ("PROXY_IMAGE_DOWNSCALE", "IMAGE_DELTA", "IMAGE_PDF_PAGE",
+                           "WIRE_GUARD_BLOCK", "WIRE_GUARD_QUARANTINE"):
+            self.assertEqual(resolve_measurement(event_type), "estimated", event_type)
+
     def test_batch_edit_records_its_real_estimate_without_a_floor(self):
         with open(os.path.join(self.tmp, "a.txt"), "w", encoding="utf-8") as handle:
             handle.write("a\n")

@@ -73,6 +73,13 @@ ESTIMATED_EVENT_TYPES = frozenset({
     # estimates, not a metered text read.
     "IMAGE_DEDUPE",
     "IMAGE_DOWNSCALE",
+    "PROXY_IMAGE_DOWNSCALE",
+    "IMAGE_DELTA",
+    "IMAGE_PDF_PAGE",
+    # Wire guard: the blocked / quarantined payload is a counterfactual (it
+    # would have reached the model otherwise), never a metered read.
+    "WIRE_GUARD_BLOCK",
+    "WIRE_GUARD_QUARANTINE",
 })
 
 # Zero-value bookkeeping events. They must not open or force a turn, change its
@@ -2388,7 +2395,7 @@ class MetricsTracker:
                     " COALESCE(SUM(CASE WHEN measurement = 'measured' THEN 1 ELSE 0 END), 0) AS measured_events"
                     f" FROM events WHERE id > ? AND event_type NOT IN ('BUDGET_NUDGE','BUDGET_WARNING','FOOTER_MISSING',"
                     "  'FOOTER_PRINTED','FOOTER_REMINDER','FOOTER_SERVED','NOTIFICATION_TURN','PRIOR_CONTEXT_INJECTED',"
-                    "  'PROTOCOL_REMINDER','TURN_END','TURN_START','TURN_SUPERSEDED',"
+                    "  'PROTOCOL_REMINDER','SUBAGENT_BUDGET_WARN','SUBAGENT_BUDGET_STOP','TURN_END','TURN_START','TURN_SUPERSEDED',"
                     "  'TURN_STEP','TURN_STEP_REMINDER')"
                     " AND NOT (event_type IN ('MCP_TOOL_USED','TOOL_CALL')"
                     "          AND details LIKE '%\"tool\": \"session_context\"%')"
@@ -2634,7 +2641,7 @@ class MetricsTracker:
                         " FROM events WHERE id > ? AND measurement <> 'invalid'"
                         " AND event_type NOT IN ('BUDGET_NUDGE','BUDGET_WARNING','FOOTER_MISSING',"
                         "  'FOOTER_PRINTED','FOOTER_REMINDER','FOOTER_SERVED','NOTIFICATION_TURN','PRIOR_CONTEXT_INJECTED',"
-                        "  'PROTOCOL_REMINDER','TURN_END','TURN_START','TURN_SUPERSEDED',"
+                        "  'PROTOCOL_REMINDER','SUBAGENT_BUDGET_WARN','SUBAGENT_BUDGET_STOP','TURN_END','TURN_START','TURN_SUPERSEDED',"
                     "  'TURN_STEP','TURN_STEP_REMINDER')"
                         " AND NOT (event_type IN ('MCP_TOOL_USED','TOOL_CALL')"
                         "          AND details LIKE '%\"tool\": \"session_context\"%')"

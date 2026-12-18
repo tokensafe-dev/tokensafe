@@ -18,8 +18,43 @@ import subprocess
 from typing import Dict, Any, Tuple, Optional
 from tokensafe.paths import resolve_data_dir
 
-# Supported extensions
-IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"}
+from tokensafe.binary_files import (
+    IMAGE_EXTENSIONS,
+    IMAGE_MIME,
+    OPTIONAL_IMAGE_MIME,
+    image_mime_for,
+)
+
+
+def pillow_can_decode_ext(ext: str) -> bool:
+    """True when the installed Pillow registers a decoder for `ext`."""
+    try:
+        from PIL import Image
+        Image.init()
+        wanted = str(ext or "").lower().lstrip(".")
+        registered = {str(e).lower().lstrip(".") for e in Image.OPEN}
+        return wanted in registered
+    except Exception:
+        return False
+
+
+def optional_decoder_available(ext: str) -> bool:
+    """Decoder check for OPTIONAL_IMAGE_MIME formats (Pillow plugin or sips)."""
+    ext = str(ext or "").lower()
+    if pillow_can_decode_ext(ext):
+        return True
+    if ext == ".heic" and shutil.which("sips"):
+        return True
+    return False
+
+
+def missing_decoder_hint(ext: str) -> str:
+    """Actionable message for an image format this machine cannot decode."""
+    ext = str(ext or "").lower()
+    return (
+        f"{ext} image cannot be decoded on this machine: install Pillow with the "
+        "HEIF/AVIF plugin (pip install pillow-heif) or convert the file to PNG."
+    )
 
 
 def estimate_vision_tokens(width: int, height: int) -> int:
@@ -117,6 +152,7 @@ class ImageDownscaler:
         max_edge: int = 1024,
         cache_dir: Optional[str] = None,
         convert_large_png_to_jpeg: bool = True,
+        region: Optional[Tuple[int, int, int, int]] = None,
     ) -> Dict[str, Any]:
         """
         Downscales an image if max(width, height) > max_edge.
@@ -137,6 +173,13 @@ class ImageDownscaler:
                 "was_downscaled": False
             }
 
+        if ext in OPTIONAL_IMAGE_MIME and not optional_decoder_available(ext):
+            return {
+                "success": False,
+                "error": missing_decoder_hint(ext),
+                "was_downscaled": False
+            }
+
         dims = get_image_dimensions(image_path)
         if not dims:
             return {
@@ -148,6 +191,24 @@ class ImageDownscaler:
 
         w, h = dims
         orig_bytes = os.path.getsize(image_path)
+
+        # Explicit crop: (x, y, w, h) is applied before the edge limit, so a
+        # dashboard corner costs the tokens of the corner, not of the page.
+        region_box = None
+        if region:
+            try:
+                rx, ry, rw, rh = (int(v) for v in region)
+            except (TypeError, ValueError):
+                rx = ry = rw = rh = 0
+            if rw > 0 and rh > 0:
+                rx = max(0, min(rx, max(0, w - 1)))
+                ry = max(0, min(ry, max(0, h - 1)))
+                rw = min(rw, w - rx)
+                rh = min(rh, h - ry)
+                if rw > 0 and rh > 0:
+                    region_box = (rx, ry, rx + rw, ry + rh)
+                    w, h = rw, rh
+
         orig_tokens = estimate_vision_tokens(w, h)
 
         if max(w, h) <= max_edge:
@@ -177,6 +238,8 @@ class ImageDownscaler:
             while chunk := f.read(65536):
                 hasher.update(chunk)
         hasher.update(str(max_edge).encode("utf-8"))
+        if region_box:
+            hasher.update(repr(region_box).encode("utf-8"))
         cache_key = hasher.hexdigest()[:16]
         optimized_path = os.path.join(target_dir, f"{cache_key}{ext}")
 
@@ -186,6 +249,8 @@ class ImageDownscaler:
         try:
             from PIL import Image
             with Image.open(image_path) as img:
+                if region_box:
+                    img = img.crop(region_box)
                 resample_filter = getattr(Image.Resampling, "LANCZOS", Image.LANCZOS if hasattr(Image, "LANCZOS") else 1)
                 resized = img.resize((new_w, new_h), resample=resample_filter)
                 opaque_large_png = (
@@ -208,7 +273,7 @@ class ImageDownscaler:
         except Exception:
             engine_used = None
         # 2. Try macOS sips if Pillow failed or was unavailable
-        if not engine_used and shutil.which("sips"):
+        if not engine_used and not region_box and shutil.which("sips"):
             try:
                 res = subprocess.run(
                     ["/usr/bin/sips", "-Z", str(max_edge), image_path, "--out", optimized_path],
@@ -220,7 +285,7 @@ class ImageDownscaler:
                 engine_used = None
 
         # 3. Try ImageMagick
-        if not engine_used:
+        if not engine_used and not region_box:
             magick_cmd = shutil.which("magick") or shutil.which("convert")
             if magick_cmd:
                 try:
@@ -265,3 +330,162 @@ class ImageDownscaler:
             "new_tokens": new_tokens,
             "saved_tokens": saved_tokens,
         }
+
+
+def optimize_bytes(
+    data: bytes,
+    max_edge: int = 1024,
+    mime: str = "",
+    convert_large_png_to_jpeg: bool = True,
+) -> Dict[str, Any]:
+    """Downscale an in-memory image (a proxied request's image block).
+
+    Pillow only: the proxy must not spawn sips/magick per request. Fail-open:
+    when Pillow is missing or the bytes cannot be decoded the original data is
+    returned with ``was_downscaled: False``.
+    """
+    if not data:
+        return {"success": False, "was_downscaled": False, "data": data, "mime": mime}
+    try:
+        import io
+        from PIL import Image
+    except Exception:
+        return {"success": True, "was_downscaled": False, "data": data, "mime": mime, "note": "Pillow unavailable"}
+    try:
+        with Image.open(io.BytesIO(data)) as img:
+            w, h = img.size
+            orig_tokens = estimate_vision_tokens(w, h)
+            if max(w, h) <= max_edge:
+                return {"success": True, "was_downscaled": False, "data": data, "mime": mime,
+                        "dimensions": (w, h), "orig_tokens": orig_tokens,
+                        "new_tokens": orig_tokens, "saved_tokens": 0}
+            if w >= h:
+                new_w, new_h = max_edge, max(1, int(round(h * (max_edge / float(w)))))
+            else:
+                new_h, new_w = max_edge, max(1, int(round(w * (max_edge / float(h)))))
+            resample = getattr(Image.Resampling, "LANCZOS", Image.LANCZOS if hasattr(Image, "LANCZOS") else 1)
+            resized = img.resize((new_w, new_h), resample=resample)
+            src_mime = (mime or "").lower()
+            fmt, out_mime = "PNG", "image/png"
+            if src_mime in ("image/jpeg", "image/jpg"):
+                fmt, out_mime = "JPEG", "image/jpeg"
+                if resized.mode not in ("RGB", "L"):
+                    resized = resized.convert("RGB")
+            elif src_mime == "image/webp":
+                fmt, out_mime = "WEBP", "image/webp"
+            elif (src_mime == "image/png" and convert_large_png_to_jpeg
+                  and len(data) > 250 * 1024
+                  and resized.mode not in ("RGBA", "LA", "PA")
+                  and "transparency" not in (img.info or {})):
+                fmt, out_mime = "JPEG", "image/jpeg"
+                if resized.mode != "RGB":
+                    resized = resized.convert("RGB")
+            buf = io.BytesIO()
+            try:
+                if fmt == "JPEG":
+                    resized.save(buf, format=fmt, quality=80, optimize=True)
+                else:
+                    resized.save(buf, format=fmt)
+            except Exception:
+                if fmt == "PNG":
+                    raise
+                buf = io.BytesIO()
+                resized.save(buf, format="PNG")
+                fmt, out_mime = "PNG", "image/png"
+            out = buf.getvalue()
+            if not out or len(out) >= len(data):
+                # Never hand back a "downscale" larger than the original.
+                return {"success": True, "was_downscaled": False, "data": data, "mime": mime,
+                        "dimensions": (w, h), "orig_tokens": orig_tokens,
+                        "new_tokens": orig_tokens, "saved_tokens": 0}
+            new_tokens = estimate_vision_tokens(new_w, new_h)
+            return {
+                "success": True, "was_downscaled": True, "engine": "pillow",
+                "data": out, "mime": out_mime,
+                "orig_dimensions": (w, h), "dimensions": (new_w, new_h),
+                "orig_tokens": orig_tokens, "new_tokens": new_tokens,
+                "saved_tokens": max(0, orig_tokens - new_tokens),
+                "orig_bytes": len(data), "new_bytes": len(out),
+            }
+    except Exception as exc:
+        return {"success": True, "was_downscaled": False, "data": data, "mime": mime,
+                "note": f"decode failed: {exc}"}
+
+
+DELTA_TILE = 64
+_SIG_SIDE = 8
+
+
+def tile_signatures(data: bytes, tile: int = DELTA_TILE) -> Optional[Dict[str, Any]]:
+    """Per-tile pixel signature of an in-memory image (Pillow only).
+
+    Each tile is reduced to an 8x8 grayscale raster and hashed, so a tile
+    counts as changed only when its visual content changed, not when the PNG
+    encoder re-compressed the same pixels.
+    """
+    try:
+        import io
+        from PIL import Image
+    except Exception:
+        return None
+    try:
+        with Image.open(io.BytesIO(data)) as img:
+            gray = img.convert("L")
+            w, h = gray.size
+            cols, rows = (w + tile - 1) // tile, (h + tile - 1) // tile
+            sigs = []
+            for row in range(rows):
+                for col in range(cols):
+                    box = (col * tile, row * tile, min(w, (col + 1) * tile), min(h, (row + 1) * tile))
+                    cell = gray.crop(box).resize((_SIG_SIDE, _SIG_SIDE), Image.BILINEAR)
+                    sigs.append(hashlib.sha1(cell.tobytes()).hexdigest()[:12])
+            return {"width": w, "height": h, "tile": tile,
+                    "cols": cols, "rows": rows, "sigs": sigs}
+    except Exception:
+        return None
+
+
+def delta_bbox(
+    prev: Optional[Dict[str, Any]],
+    new: Optional[Dict[str, Any]],
+    min_unchanged: float = 0.8,
+) -> Dict[str, Any]:
+    """Compare two tile_signatures() results and return the changed-tile bbox.
+
+    A delta is offered only when the frames share dimensions and at least
+    ``min_unchanged`` of the tiles are identical; otherwise the caller sends
+    the whole frame.
+    """
+    if not prev or not new:
+        return {"usable": False, "reason": "no signature"}
+    same_shape = (
+        prev.get("width"), prev.get("height"), prev.get("cols"), prev.get("rows"),
+    ) == (new.get("width"), new.get("height"), new.get("cols"), new.get("rows"))
+    if not same_shape:
+        return {"usable": False, "reason": "dimensions changed"}
+    a, b = prev.get("sigs") or [], new.get("sigs") or []
+    total = len(a)
+    if not total or total != len(b):
+        return {"usable": False, "reason": "tile count mismatch"}
+    changed = [i for i, (x, y) in enumerate(zip(a, b)) if x != y]
+    if not changed:
+        return {"usable": True, "changed_tiles": 0, "total_tiles": total,
+                "unchanged_pct": 100.0, "bbox": None}
+    unchanged_pct = 100.0 * (total - len(changed)) / total
+    if unchanged_pct < min_unchanged * 100.0:
+        return {"usable": False, "reason": "too many tiles changed",
+                "changed_tiles": len(changed), "total_tiles": total,
+                "unchanged_pct": unchanged_pct}
+    cols, tile = int(new["cols"]), int(new["tile"])
+    width, height = int(new["width"]), int(new["height"])
+    xs = [i % cols for i in changed]
+    ys = [i // cols for i in changed]
+    x0, x1 = min(xs) * tile, min(width, (max(xs) + 1) * tile)
+    y0, y1 = min(ys) * tile, min(height, (max(ys) + 1) * tile)
+    return {
+        "usable": True,
+        "changed_tiles": len(changed),
+        "total_tiles": total,
+        "unchanged_pct": unchanged_pct,
+        "bbox": (x0, y0, x1 - x0, y1 - y0),
+    }

@@ -9,9 +9,34 @@ probe covers extensionless binaries and mislabelled assets.
 import os
 from typing import Optional
 
-# Images the vision pipeline can downscale.  Kept in sync with
-# tokensafe.image_downscale.IMAGE_EXTENSIONS (that module imports this one).
-IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"})
+# One table for every caller: the MCP peek, the proxy shim and the binary
+# detector. Each kept its own copy before and drifted (.tif/.tiff was binary to
+# one and unknown to the others).
+IMAGE_MIME = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".bmp": "image/bmp",
+    ".gif": "image/gif",
+    ".tif": "image/tiff",
+    ".tiff": "image/tiff",
+}
+
+# Recognised as images, decodable only when a plugin exists (Pillow with
+# pillow-heif, or macOS sips for HEIC).
+OPTIONAL_IMAGE_MIME = {
+    ".heic": "image/heic",
+    ".avif": "image/avif",
+}
+
+IMAGE_EXTENSIONS = frozenset(set(IMAGE_MIME) | set(OPTIONAL_IMAGE_MIME))
+
+
+def image_mime_for(path: str) -> str:
+    """MIME type for an image path; application/octet-stream for anything else."""
+    ext = _ext(path)
+    return IMAGE_MIME.get(ext) or OPTIONAL_IMAGE_MIME.get(ext) or "application/octet-stream"
 
 # Formats whose text representation is the payload (glTF JSON, OBJ, PLY, SVG).
 # They must NOT be treated as binary even though they may contain long data.
