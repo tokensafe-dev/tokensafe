@@ -720,5 +720,77 @@ class TestNativeReadRedirectGate(_EnvTest):
             self.assertEqual(verdict["decision"], "deny")
 
 
+class TestProtocolReminderRouting(_EnvTest):
+    """The MCP bypass reminder names the tool of the bypassed action."""
+
+    def test_edit_bypass_gets_write_specific_reminder(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _fresh_env(tmp)
+            ws = os.path.join(tmp, "ws")
+            os.makedirs(ws)
+            target = os.path.join(ws, "mod.py")
+            with open(target, "w", encoding="utf-8") as f:
+                f.write("x = 1\n")
+            os.environ["TOKENSAFE_MCP_ENFORCEMENT"] = "deny"
+            verdict = pe.native_edit_verdict("Edit", {"file_path": target},
+                                             workspace=ws, session_id="pr1")
+            self.assertEqual(verdict["decision"], "deny")
+            tracker = MetricsTracker()
+            note = pe.protocol_reminder(tracker, "pr1")
+            self.assertIn("apply_edits", note)
+            self.assertNotIn("smart_read_file", note)
+            self.assertEqual(pe.protocol_reminder(tracker, "pr1"), "")
+
+    def test_read_bypass_keeps_read_search_reminder(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _fresh_env(tmp)
+            ws = os.path.join(tmp, "ws")
+            os.makedirs(ws)
+            big = _big_py(ws)
+            verdict = pe.read_verdict({"Path": big}, cwd=ws, workspace=ws,
+                                      session_id="pr2", tool="read_file")
+            self.assertEqual(verdict["decision"], "allow")
+            note = pe.protocol_reminder(MetricsTracker(), "pr2")
+            self.assertEqual(note, pe.REMINDER_TEXT)
+
+    def test_degraded_edit_still_carries_redirect_hint(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _fresh_env(tmp)
+            ws = os.path.join(tmp, "ws")
+            os.makedirs(ws)
+            target = os.path.join(ws, "mod.py")
+            with open(target, "w", encoding="utf-8") as f:
+                f.write("x = 1\n")
+            os.environ["TOKENSAFE_MCP_ENFORCEMENT"] = "deny"
+            maxd = int(pe._options()["max_denials_before_degrade"])
+            last = None
+            for _ in range(maxd + 1):
+                last = pe.native_edit_verdict("Edit", {"file_path": target},
+                                              workspace=ws, session_id="pr3")
+            self.assertEqual(last["decision"], "allow")
+            self.assertIn("apply_edits", last.get("advisory", ""))
+
+    def test_test_runner_commands_leave_no_bypass_event(self):
+        for cmd in (
+            "pytest -q tests/test_protocol_enforcement.py 2>&1 | tail -20",
+            "python3 -m pytest -q tests/test_protocol_enforcement.py",
+            "python3 -m pytest -q tests/test_protocol_enforcement.py | tail -5",
+            "python3 - <<'EOF'\nprint(1 + 1)\nEOF",
+            "cat > /tmp/tokensafe_out.py <<'EOF'\nprint(1)\nEOF",
+        ):
+            with tempfile.TemporaryDirectory() as tmp:
+                _fresh_env(tmp)
+                ws = os.path.join(tmp, "ws")
+                os.makedirs(ws)
+                _big_py(ws)
+                os.environ["TOKENSAFE_MCP_ENFORCEMENT"] = "deny"
+                verdict = pe.shell_read_verdict(cmd, cwd=ws, workspace=ws,
+                                                session_id="pr4",
+                                                tracker=MetricsTracker())
+                self.assertEqual(verdict["decision"], "allow", cmd)
+                self.assertEqual(_count("pr4", "MCP_BYPASS"), 0, cmd)
+                self.assertEqual(pe.protocol_reminder(MetricsTracker(), "pr4"), "", cmd)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -2307,6 +2307,20 @@ class MetricsTracker:
         except Exception:
             return 0
 
+    def get_turn_step_mix(self, session_id: str, after_id: int = 0, top: int = 3) -> List[Tuple[str, int]]:
+        """Tool mix of a long turn: TURN_STEP rows after `after_id`, top N tools."""
+        try:
+            with self._get_connection() as conn:
+                rows = conn.execute(
+                    "SELECT COALESCE(NULLIF(json_extract(details, '$.tool'), ''), 'unknown') AS tool, COUNT(*) AS n"
+                    " FROM events WHERE session_id = ? AND event_type = 'TURN_STEP' AND id > ?"
+                    " GROUP BY tool ORDER BY n DESC, tool ASC LIMIT ?",
+                    (session_id, int(after_id or 0), max(1, int(top or 3))),
+                ).fetchall()
+            return [(str(r[0]), int(r[1])) for r in rows]
+        except Exception:
+            return []
+
     def count_events_by_action(self, session_id: str, event_type: str, action: str) -> int:
         """Number of events of one type+action for a session (protocol enforcement)."""
         try:
@@ -2972,6 +2986,49 @@ class MetricsTracker:
         except Exception:
             return {"printed": 0, "missing": 0, "reminded": 0, "turns": 0,
                     "printed_share": 0.0, "served_without_proof": 0}
+
+    def get_followthrough_stats(self, days: int = 30) -> Dict[str, Any]:
+        """Did the model act on a reminder or a guard hit?
+
+        For every reminder/guard event the next event of the same session among
+        MCP_TOOL_USED / MCP_BYPASS / GUARD_* decides the outcome: a TokenSafe MCP
+        call = followed, another bypass or guard hit = ignored, nothing after it
+        = unknown. Behavioural telemetry only — never counted as savings."""
+        cutoff = utc_cutoff_iso(days=int(days)) if days and int(days) > 0 else ""
+        empty = {"reminders": 0, "followed": 0, "ignored": 0, "unknown": 0,
+                 "by_type": {}, "follow_through_share": 0.0}
+        try:
+            with self._get_connection() as conn:
+                cur = conn.cursor()
+                where = " AND timestamp >= ?" if cutoff else ""
+                params: Tuple[Any, ...] = (cutoff,) if cutoff else ()
+                rows = cur.execute(
+                    "SELECT id, session_id, event_type FROM events"
+                    " WHERE (event_type IN ('PROTOCOL_REMINDER','FOOTER_REMINDER',"
+                    "'TURN_STEP_REMINDER','BUDGET_WARNING') OR event_type LIKE 'GUARD_%')"
+                    + where + " ORDER BY id ASC", params).fetchall()
+                stats: Dict[str, Any] = dict(empty)
+                stats["by_type"] = {}
+                for rid, sid, etype in rows:
+                    stats["reminders"] += 1
+                    nxt = cur.execute(
+                        "SELECT event_type FROM events WHERE session_id = ? AND id > ?"
+                        " AND (event_type IN ('MCP_TOOL_USED','MCP_BYPASS') OR event_type LIKE 'GUARD_%')"
+                        " ORDER BY id ASC LIMIT 1", (sid, rid)).fetchone()
+                    if not nxt:
+                        outcome = "unknown"
+                    elif nxt[0] == "MCP_TOOL_USED":
+                        outcome = "followed"
+                    else:
+                        outcome = "ignored"
+                    stats[outcome] += 1
+                    slot = stats["by_type"].setdefault(etype, {"followed": 0, "ignored": 0, "unknown": 0})
+                    slot[outcome] += 1
+        except Exception:
+            return empty
+        decided = stats["followed"] + stats["ignored"]
+        stats["follow_through_share"] = round(stats["followed"] / decided, 3) if decided else 0.0
+        return stats
 
     def get_footer_audit(self, conversation_id: str) -> Dict[str, Any]:
         """Turn-scoped footer audit for the Stop hook.

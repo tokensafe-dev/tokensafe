@@ -928,6 +928,11 @@ def handle_get_token_savings_metrics(name: str, args: dict, tracker: Any, quota:
     if footer_audit.get("served_without_proof"):
         text += (f"- footer served without proof: "
                  f"{footer_audit['served_without_proof']} turn(s) with no transcript text\n")
+    follow = tracker.get_followthrough_stats(days=30)
+    if follow.get("reminders"):
+        text += (f"- reminder follow-through (30d): {follow['reminders']} reminder(s) → "
+                 f"{follow['followed']} followed / {follow['ignored']} ignored / "
+                 f"{follow['unknown']} unknown (share {follow['follow_through_share']})\n")
     text += (f"- God Nodes: {graph.get('calls', 0)} calls / {graph.get('sessions', 0)} sessions vs "
              f"smart_read_file: {smart.get('calls', 0)} calls / {smart.get('sessions', 0)} sessions\n")
 

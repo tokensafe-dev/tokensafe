@@ -298,5 +298,47 @@ class TranscriptTextTest(unittest.TestCase):
         self.assertNotIn("first answer", text)
 
 
+class FooterBoundaryTest(unittest.TestCase):
+    """Stop-hook boundary and dedupe for the footer reminder."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="ts_footer_boundary_")
+        self.db = os.path.join(self.tmp, "metrics.db")
+        self.env = patch.dict(os.environ, {
+            "TOKENSAFE_DATA_DIR": self.tmp,
+            "TOKENSAFE_DB_PATH": self.db,
+            "TOKENSAFE_TELEMETRY_DISABLED": "1",
+        })
+        self.env.start()
+        self.addCleanup(self.env.stop)
+
+    def _tracker(self):
+        return MetricsTracker(db_path=self.db)
+
+    def test_footer_reminder_dedupes_a_missing_row_without_turn_id(self):
+        tracker = self._tracker()
+        tracker.record_event("convA", "FOOTER_MISSING", 0, 0,
+                             details={"token_tools": 2})
+        note = footer_reminder(tracker, "convA")
+        self.assertIn("TokenSafe footer", note)
+        # No turn id used to mean no dedupe key: the same row was reminded on
+        # every prompt.
+        self.assertEqual(footer_reminder(tracker, "convA"), "")
+
+    def test_printed_footer_is_not_re_audited_without_text(self):
+        tracker = self._tracker()
+        record_turn_start(tracker, "convA", root=self.tmp, agent="zcode", prompt_hash="a")
+        tracker.record_event("mcp:zcode", "MCP_TOOL_USED", 0, 0,
+                             details={"tool": "smart_read_file"}, conversation_id="convA")
+        # Stop hook audits with the final text and sees the printed footer.
+        self.assertIsNone(audit_footer(
+            tracker, "convA",
+            final_text="Done.\n⚡ **TokenSafe**: +1 | Session 1",
+        ))
+        self.assertIsNotNone(tracker.get_last_event("convA", "FOOTER_PRINTED"))
+        # The next prompt boundary has no text and footer_served was never
+        # recorded: it must not turn the verified turn into FOOTER_MISSING.
+        self.assertIsNone(audit_footer(tracker, "convA"))
+        self.assertIsNone(tracker.get_last_event("convA", "FOOTER_MISSING"))
 if __name__ == "__main__":
     unittest.main()

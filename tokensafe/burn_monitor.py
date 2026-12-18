@@ -12,6 +12,7 @@ Provides:
 
 import datetime
 import glob
+import hashlib
 import json
 import os
 import re
@@ -973,6 +974,18 @@ def _dedup_state_path() -> str:
         return os.path.join(os.path.expanduser("~"), ".tokensafe", "data", "burn_alerts_state.json")
 
 
+def _dedup_ts(entry: Any) -> float:
+    if isinstance(entry, dict):
+        try:
+            return float(entry.get("ts") or 0.0)
+        except (TypeError, ValueError):
+            return 0.0
+    try:
+        return float(entry or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def get_burn_warnings(
     agent: str = "auto",
     session_id: str = "",
@@ -980,13 +993,21 @@ def get_burn_warnings(
     cooldown_seconds: float = 300.0,
     home_dir: Optional[str] = None,
     source: str = "",
+    repeat_cooldown_seconds: float = 1800.0,
+    max_tokens: int = 0,
 ) -> Optional[str]:
     """Returns a concise formatted burn alert banner (rate-limited per session+code), or None.
 
     `source` is the SessionStart source (startup/resume/clear/compact) when
     called from a SessionStart hook. A `startup` session whose own transcript
     is absent or empty has no context to measure, so size-based alerts are
-    suppressed; resume/compact may warn, but only from their own transcript."""
+    suppressed; resume/compact may warn, but only from their own transcript.
+
+    Two dedupe layers: each code waits `cooldown_seconds`, and an identical
+    banner (same numbers as the last one the model saw) stays quiet for
+    `repeat_cooldown_seconds` — re-injecting the same block every cooldown
+    tick only pays its tokens again. `max_tokens` caps the banner: bullets are
+    dropped from the end before the header is ever cut."""
     snap = collect_live_burn_snapshot(
         agent=agent, session_id=session_id, transcript_path=transcript_path, home_dir=home_dir
     )
@@ -1007,27 +1028,49 @@ def get_burn_warnings(
 
     now = time.time()
     state_path = _dedup_state_path()
-    state: Dict[str, float] = {}
+    state: Dict[str, Any] = {}
     if cooldown_seconds > 0 and os.path.isfile(state_path):
         try:
             with open(state_path, "r", encoding="utf-8") as f:
                 loaded = json.load(f)
             if isinstance(loaded, dict):
-                state = {k: float(v) for k, v in loaded.items() if now - float(v) < 86400}
+                state = {k: v for k, v in loaded.items() if now - _dedup_ts(v) < 86400}
         except Exception:
             state = {}
 
     fresh: List[Dict[str, str]] = []
     sess_key = session_id or os.path.basename((snap or {}).get("file_path") or "default")
+    pending: Dict[str, Any] = {}
     for w in warnings:
         key = f"{sess_key}:{w['code']}"
-        if cooldown_seconds <= 0 or (now - state.get(key, 0.0)) >= cooldown_seconds:
+        if cooldown_seconds <= 0 or (now - _dedup_ts(state.get(key))) >= cooldown_seconds:
             fresh.append(w)
-            state[key] = now
+            pending[key] = {"ts": now, "msg": str(w.get("message") or "")}
 
     if not fresh:
         return None
 
+    lines = ["🔥 **TokenSafe Live Burn Guard:**"]
+    for w in fresh[:3]:
+        lines.append(f"• {w['message']}")
+    budget = int(max_tokens or os.environ.get("TOKENSAFE_BURN_WARN_MAX_TOKENS", "300") or 0)
+    if budget > 0:
+        while len(lines) > 2 and count_tokens("\n".join(lines)) > budget:
+            lines.pop()
+    banner = "\n".join(lines)
+    banner_hash = hashlib.md5(banner.encode("utf-8", "ignore")).hexdigest()
+    banner_key = f"{sess_key}#banner"
+    prev = state.get(banner_key)
+    unchanged = (
+        cooldown_seconds > 0
+        and repeat_cooldown_seconds > 0
+        and isinstance(prev, dict)
+        and prev.get("hash") == banner_hash
+        and (now - _dedup_ts(prev)) < repeat_cooldown_seconds
+    )
+    state.update(pending)
+    if not unchanged and cooldown_seconds > 0:
+        state[banner_key] = {"ts": now, "hash": banner_hash}
     if cooldown_seconds > 0:
         try:
             os.makedirs(os.path.dirname(state_path), exist_ok=True)
@@ -1035,8 +1078,4 @@ def get_burn_warnings(
                 json.dump(state, f)
         except Exception:
             pass
-
-    lines = ["🔥 **TokenSafe Live Burn Guard:**"]
-    for w in fresh[:3]:
-        lines.append(f"• {w['message']}")
-    return "\n".join(lines)
+    return None if unchanged else banner

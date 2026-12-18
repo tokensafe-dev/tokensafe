@@ -213,6 +213,24 @@ from tokensafe.mcp._shared import (
 )
 
 
+def _stash_continuation_tail(lines: List[str], base_first: int, cut: int, source: str) -> str:
+    """Stash the lines a page left out (from `cut` to the end); return the hash.
+
+    `cut` is an absolute 1-based line number and `base_first` the line number
+    of lines[0] — a ranged read rarely starts at line 1, so the offset has to
+    be removed before slicing. Returns "" when there is nothing to stash."""
+    idx = max(0, int(cut) - int(base_first))
+    tail = "\n".join(lines[idx:])
+    if not tail:
+        return ""
+    try:
+        from tokensafe.stash import stash_block
+        hash8, _ = stash_block(tail, source=source)
+        return hash8 or ""
+    except Exception:
+        return ""
+
+
 _SENSITIVE_READ_BASENAMES = frozenset({
     ".env", ".env.local", ".env.production", ".env.staging", ".env.development",
     "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa",
@@ -1923,6 +1941,8 @@ def _handle_smart_read_file_core(name: str, args: dict, tracker: Any, quota: dic
         # ranged reads in the 2026-12-04 transcripts came back as 20 head +
         # 15 tail lines with a hole in the middle. The prelude goes first.
         range_hash = ""
+        _rlines = (content or "").splitlines()
+        _cut0 = 0
         if fget("_wire_bytes", _wire_bytes)(content or "") > fget("_RESPONSE_BUDGET_BYTES", _RESPONSE_BUDGET_BYTES):
             # Probe with no hash: only the lines left after the cut are stashed,
             # not the whole slice (stashing the whole file made every folded read
@@ -1931,16 +1951,20 @@ def _handle_smart_read_file_core(name: str, args: dict, tracker: Any, quota: dic
                 prefetch_block, fget("os", os).path.basename(path), slice_first, content or "", ""
             )
             if _cut0:
-                try:
-                    from tokensafe.stash import stash_block
-                    _tail_text = "\n".join((content or "").splitlines()[_cut0 - 1:])
-                    _hash8, _ = stash_block(_tail_text, source="range_continuation")
-                    range_hash = _hash8 or ""
-                except Exception:
-                    range_hash = ""
+                range_hash = _stash_continuation_tail(
+                    _rlines, slice_first, _cut0, "range_continuation")
         prefetch_block, page_text, cut = fget("_page_range_slice", _page_range_slice)(
             prefetch_block, fget("os", os).path.basename(path), slice_first, content or "", range_hash
         )
+        if cut and cut != _cut0:
+            # The expand hint is part of the response budget, so a page cut with
+            # the hint in place can end a line earlier than the hash-less probe:
+            # re-stash from the final cut or that line lands nowhere.
+            range_hash = _stash_continuation_tail(
+                _rlines, slice_first, cut, "range_continuation")
+            prefetch_block, page_text, cut = fget("_page_range_slice", _page_range_slice)(
+                prefetch_block, fget("os", os).path.basename(path), slice_first, content or "", range_hash
+            )
         slice_last = cut - 1 if cut else requested_last
         prefetch_block = swap_note + (prefetch_block or "")
         # Only the delivered lines count as read: hunk auto-scoping and the
@@ -2134,20 +2158,31 @@ def _handle_smart_read_file_core(name: str, args: dict, tracker: Any, quota: dic
             if raw_content:
                 total_lines = len(raw_content.splitlines())
                 range_hash = ""
+                _rlines = raw_content.splitlines()
+                _cut0 = 0
                 try:
-                    from tokensafe.stash import stash_block
                     _pf0, _pt0, _cut0 = fget("_page_range_slice", _page_range_slice)(
                         "", fget("os", os).path.basename(path), 1, raw_content, ""
                     )
                     if _cut0:
-                        _tail_text = "\n".join(raw_content.splitlines()[_cut0 - 1:])
-                        _hash8, _ = stash_block(_tail_text, source="read_continuation")
-                        range_hash = _hash8 or ""
+                        range_hash = _stash_continuation_tail(
+                            _rlines, 1, _cut0, "read_continuation")
                 except Exception:
                     range_hash = ""
                 _pf, page_text, cut = fget("_page_range_slice", _page_range_slice)(
                     "", fget("os", os).path.basename(path), 1, raw_content, range_hash
                 )
+                if cut and cut != _cut0:
+                    # Same reason as the ranged read: the hint's bytes can push
+                    # the page one line shorter than the hash-less probe.
+                    try:
+                        range_hash = _stash_continuation_tail(
+                            _rlines, 1, cut, "read_continuation")
+                    except Exception:
+                        pass
+                    _pf, page_text, cut = fget("_page_range_slice", _page_range_slice)(
+                        "", fget("os", os).path.basename(path), 1, raw_content, range_hash
+                    )
                 last_line = (cut - 1) if cut else total_lines
                 fget("_remember_read_window", _remember_read_window)(path, 1, last_line)
                 header = (

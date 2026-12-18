@@ -113,7 +113,12 @@ class ApplyEditsShorthandTest(unittest.TestCase):
         # a truly missing path is rejected by the handler with a named error.
         self.assertNotIn("required", props["edits"]["items"])
         # `target` is optional (v5.8.0): a hunk may name start_line+end_line instead.
-        self.assertEqual(props["edits"]["items"]["properties"]["hunks"]["items"]["required"], ["replacement"])
+        # The replacement may arrive inline or via replacement_file: the schema
+        # requires one of the two (anyOf), not `replacement` alone.
+        hunk_schema = props["edits"]["items"]["properties"]["hunks"]["items"]
+        self.assertNotIn("required", hunk_schema)
+        self.assertIn({"required": ["replacement"]}, hunk_schema.get("anyOf", []))
+        self.assertIn({"required": ["replacement_file"]}, hunk_schema.get("anyOf", []))
         self.assertIn("match_whitespace", props["edits"]["items"]["properties"]["hunks"]["items"]["properties"])
 
 

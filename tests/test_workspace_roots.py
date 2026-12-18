@@ -103,5 +103,41 @@ class TestWorkspaceRoots(unittest.TestCase):
             self.assertIn("export const a = 2;", f.read())
 
 
+    def test_missing_path_suggests_the_nearest_existing_sibling(self):
+        resolved, _m, err = resolve_input_path("uniq.ts")
+        self.assertIsNone(resolved)
+        self.assertIn("did you mean", err or "")
+        self.assertIn("unique.ts", err or "")
+
+    def test_missing_path_suggests_a_corrected_directory_component(self):
+        resolved, _m, err = resolve_input_path("scr/app.ts")
+        self.assertIsNone(resolved)
+        self.assertIn("did you mean", err or "")
+        self.assertIn("app.ts", err or "")
+
+    def test_sticky_last_root_resolves_a_followup_relative_path(self):
+        from tokensafe.workspace_roots import last_root, note_last_root
+
+        # A call resolved against an explicit base that is not a registered root
+        # (a session root passed as 'root'), then a bare relative path follows.
+        extra = tempfile.mkdtemp(prefix="ts_sticky_root_")
+        self.addCleanup(shutil.rmtree, extra, ignore_errors=True)
+        os.makedirs(os.path.join(extra, "pkg"), exist_ok=True)
+        with open(os.path.join(extra, "pkg", "mod.py"), "w", encoding="utf-8") as f:
+            f.write("x = 1\n")
+        self.addCleanup(reset_roots, [])
+        reset_roots([])
+        first, _m, err = resolve_input_path("pkg/mod.py", base=extra)
+        self.assertIsNone(err)
+        self.assertTrue(first.endswith(os.path.join("pkg", "mod.py")))
+        self.assertEqual(last_root(), os.path.realpath(extra))
+        second, _m2, err2 = resolve_input_path("pkg/mod.py")
+        self.assertIsNone(err2)
+        self.assertEqual(os.path.realpath(second), os.path.realpath(first))
+        # A reset (tests, host re-sends workspacePaths) clears the sticky root.
+        reset_roots([])
+        self.assertIsNone(last_root())
+
+
 if __name__ == "__main__":
     unittest.main()

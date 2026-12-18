@@ -311,6 +311,39 @@ class TurnStepReminderTest(unittest.TestCase):
             res = adapter_core.evaluate_cc_pre_tool_use(payload, "claude_code")
         text = str(((res.get("hookSpecificOutput") or {}).get("additionalContext")) or "")
         self.assertIn("session_context(action='turn')", text)
+    def test_reminder_carries_checkpoint_tool_mix(self):
+        db = os.path.join(tempfile.mkdtemp(prefix="ts_turn_mix_"), "m.db")
+        self.addCleanup(shutil.rmtree, os.path.dirname(db), ignore_errors=True)
+        tr = MetricsTracker(db_path=db)
+        for tool in ("Bash", "Bash", "Bash", "Read", "Read", "Write"):
+            pe.turn_step_reminder(tr, "sess_mix", tool, every=99)
+        note = pe.turn_step_reminder(tr, "sess_mix", "Bash", every=5)
+        self.assertIn("7 tool calls", note)
+        self.assertIn("Bash 4", note)
+        self.assertIn("Read 2", note)
+        self.assertIn("checkpoint since last boundary", note)
+
+    def test_followthrough_stats_counts_followed_and_ignored(self):
+        db = os.path.join(tempfile.mkdtemp(prefix="ts_follow_"), "m.db")
+        self.addCleanup(shutil.rmtree, os.path.dirname(db), ignore_errors=True)
+        tr = MetricsTracker(db_path=db)
+        tr.record_event(session_id="s1", event_type="PROTOCOL_REMINDER",
+                        original_tokens=0, optimized_tokens=0, details={})
+        tr.record_event(session_id="s1", event_type="MCP_TOOL_USED",
+                        original_tokens=0, optimized_tokens=0, details={"tool": "scoped_search"})
+        tr.record_event(session_id="s1", event_type="GUARD_BLOCK",
+                        original_tokens=0, optimized_tokens=0, details={})
+        tr.record_event(session_id="s1", event_type="MCP_BYPASS",
+                        original_tokens=0, optimized_tokens=0, details={})
+        tr.record_event(session_id="s2", event_type="BUDGET_WARNING",
+                        original_tokens=0, optimized_tokens=0, details={})
+        stats = tr.get_followthrough_stats(days=30)
+        self.assertEqual(stats["reminders"], 3)
+        self.assertEqual(stats["followed"], 1)
+        self.assertEqual(stats["ignored"], 1)
+        self.assertEqual(stats["unknown"], 1)
+        self.assertEqual(stats["follow_through_share"], 0.5)
+        self.assertEqual(stats["by_type"]["GUARD_BLOCK"]["ignored"], 1)
 
 
 if __name__ == "__main__":

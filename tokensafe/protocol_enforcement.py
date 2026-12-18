@@ -91,6 +91,19 @@ REMINDER_TEXT = (
     "• the oumv tool (action='status'|'brief'|'understand') — supported stacks"
 )
 
+# Write/Edit bypasses get their own instruction: telling the model to route an
+# edit through smart_read_file/scoped_search names no editing tool and reads
+# as a reminder about the wrong action.
+WRITE_REMINDER_TEXT = (
+    "[TokenSafe MCP protocol] A raw write/edit call bypassed the TokenSafe tools. Route it through:\n"
+    "• tokensafe:apply_edits(edits=[{path, hunks:[{target, replacement}]}]) — the same hunks, "
+    "inline verification and the project's tests in the same call; a brand-new file uses "
+    "create='<contents>'\n"
+    "• tokensafe:edit_file(path, hunks=[...]) — single-file shorthand\n"
+    "Collect every file of the turn into ONE apply_edits call instead of retrying the native "
+    "Edit/Write tool."
+)
+
 
 def _data_dir() -> str:
     from tokensafe.paths import resolve_data_dir
@@ -528,7 +541,11 @@ def _deny_or_advise(tracker: Optional[Any], session_id: str, kind: str,
     denials = _count_denials(tracker, session_id)
     if _should_degrade(tracker, session_id, kind, denials, workspace):
         _record_bypass(tracker, session_id, kind, "degraded", facts, tool)
-        return _allow()
+        out = _allow()
+        if advisory:
+            out["advisory"] = advisory
+            out["kind"] = kind
+        return out
     _record_bypass(tracker, session_id, kind, "deny", facts, tool)
     return _verdict("deny", reason, kind, tokens)
 
@@ -819,7 +836,14 @@ def native_edit_verdict(tool_name: str, tool_input: Dict[str, Any] = None,
         "this turn into ONE apply_edits call (a top-level `path` shorthand fills "
         "edits[i].path)."
     )
-    return _deny_or_advise(tracker, session_id, "edit", reason, None, workspace, raw)
+    advisory = (
+        "[TokenSafe MCP protocol] Native Edit auto-redirect: in strict mode a workspace "
+        "edit is routed to tokensafe:apply_edits — pass the same hunks as "
+        "apply_edits(edits=[{path, hunks:[{target, replacement}]}]) so the change is "
+        "verified and the project's tests run in the same call."
+    )
+    return _deny_or_advise(tracker, session_id, "edit", reason, None, workspace, raw,
+                           advisory=advisory)
 
 
 _NATIVE_WRITE_NAMES = frozenset({"write", "write_file", "write_to_file", "create_file"})
@@ -881,6 +905,17 @@ def note_mcp_tool_used(tool_name: str, session_id: str = "",
             details={"tool": tool, "agent": agent})
 
 
+def _reminder_text_for(bypass: Dict[str, Any]) -> str:
+    """Write/Edit bypasses get the apply_edits instruction, the rest the read/search one."""
+    details = bypass.get("details") if isinstance(bypass.get("details"), dict) else {}
+    kind = str(details.get("kind") or "").strip().lower()
+    tool = str(details.get("tool") or "").strip().lower()
+    tail = re.split(r"[:/]+|__", tool)[-1].strip() if tool else ""
+    if kind in ("edit", "write") or tail in _NATIVE_EDIT_NAMES or tail in _NATIVE_WRITE_NAMES:
+        return WRITE_REMINDER_TEXT
+    return REMINDER_TEXT
+
+
 def protocol_reminder(tracker: Optional[Any], session_id: str) -> str:
     """One compact reminder per new bypass; empty when already reminded."""
     tr = _tracker(tracker)
@@ -903,7 +938,7 @@ def protocol_reminder(tracker: Optional[Any], session_id: str) -> str:
             optimized_tokens=0,
             details={"bypass_id": int(bypass["id"])},
         )
-        return REMINDER_TEXT
+        return _reminder_text_for(bypass)
     except Exception:
         return ""
 
@@ -1083,6 +1118,16 @@ def audit_footer(tracker: Optional[Any], conversation_id: str,
                 return None
         elif int(audit.get("footer_served") or 0) > 0:
             return None
+        else:
+            # Stop-hook boundary: a turn whose footer was already verified as
+            # printed (the Stop audit runs with the final text) must not be
+            # re-audited as missing at the next prompt boundary, which has no
+            # text and would only see a served-but-unprinted footer.
+            printed = tr.get_last_event(conversation_id, _EVENT_FOOTER_PRINTED)
+            pdetails = printed.get("details") if isinstance(printed, dict) else {}
+            if (isinstance(pdetails, dict)
+                    and int(pdetails.get("turn_id") or 0) == int(audit["turn_id"])):
+                return None
         missing = tr.get_last_event(conversation_id, _EVENT_FOOTER_MISSING)
         if isinstance(missing, dict):
             mdetails = missing.get("details") if isinstance(missing.get("details"), dict) else {}
@@ -1107,7 +1152,7 @@ _EVENT_TURN_STEP = "TURN_STEP"
 _EVENT_TURN_STEP_REMINDER = "TURN_STEP_REMINDER"
 TURN_STEP_REMINDER_EVERY = int(os.environ.get("TOKENSAFE_TURN_STEP_REMINDER_EVERY", "30") or 30)
 TURN_STEP_REMINDER_TEXT = (
-    "[TokenSafe footer] {steps} tool calls in this turn without a turn boundary: when the work is done, "
+    "[TokenSafe footer] {steps} tool calls in this turn without a turn boundary{mix}: when the work is done, "
     "call session_context(action='turn') and quote the ⚡ **TokenSafe** line from its footer field; "
     "the host's reminder prefix (tokensafe.turn | hook unavailable | recommend: ...) is an instruction, "
     "not a footer. If a single prompt is still growing, call session_context(action='compact', "
@@ -1149,7 +1194,15 @@ def turn_step_reminder(tracker: Optional[Any], session_id: str, tool: str = "", 
             optimized_tokens=0,
             details={"steps": steps},
         )
-        return TURN_STEP_REMINDER_TEXT.format(steps=steps)
+        mix = ""
+        try:
+            pairs = tr.get_turn_step_mix(session_id, since_id, top=3)
+            if pairs:
+                mix = " (checkpoint since last boundary: " + ", ".join(
+                    f"{name} {n}" for name, n in pairs) + ")"
+        except Exception:
+            mix = ""
+        return TURN_STEP_REMINDER_TEXT.format(steps=steps, mix=mix)
     except Exception:
         return ""
 
@@ -1166,16 +1219,22 @@ def footer_reminder(tracker: Optional[Any], session_id: str) -> str:
             return ""
         details = missing.get("details") if isinstance(missing.get("details"), dict) else {}
         missing_turn = int(details.get("turn_id") or 0)
+        missing_id = int(missing.get("id") or 0)
         remind = latest.get(_EVENT_FOOTER_REMINDER) or {}
         rdetails = remind.get("details") if isinstance(remind.get("details"), dict) else {}
-        if missing_turn and missing_turn <= int(rdetails.get("turn_id") or 0):
+        if missing_turn:
+            if missing_turn <= int(rdetails.get("turn_id") or 0):
+                return ""
+        elif missing_id and missing_id <= int(rdetails.get("missing_id") or 0):
+            # No turn id: key the one-shot on the FOOTER_MISSING row itself so
+            # the same missing footer cannot be reminded on every prompt.
             return ""
         tr.record_event(
             session_id=session_id,
             event_type=_EVENT_FOOTER_REMINDER,
             original_tokens=0,
             optimized_tokens=0,
-            details={"turn_id": missing_turn},
+            details={"turn_id": missing_turn, "missing_id": missing_id},
         )
         if details.get("placeholder"):
             text = FOOTER_PLACEHOLDER_TEXT

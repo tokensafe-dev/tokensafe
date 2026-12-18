@@ -18,6 +18,10 @@ from tokensafe.win_paths import is_within
 
 _LOCK = threading.Lock()
 _ROOTS: List[str] = []
+# Sticky last repo root: the base a previous call of this server resolved
+# against. A follow-up relative path (no 'root', spawn cwd elsewhere) tries
+# it before giving up. One-element list guarded by _LOCK.
+_LAST_ROOT: List[str] = []
 
 
 def _clean(path: Any) -> Optional[str]:
@@ -60,7 +64,24 @@ def reset_roots(paths: Iterable[Any] = ()) -> List[str]:
     with _LOCK:
         _ROOTS.clear()
         _CLIENT_ROOTS.clear()
+        _LAST_ROOT.clear()
     return register_roots(paths)
+
+
+def note_last_root(path: Any) -> Optional[str]:
+    """Remembers the repo root a call resolved against (sticky fallback base)."""
+    p = _clean(path)
+    if not p:
+        return None
+    with _LOCK:
+        _LAST_ROOT[:] = [p]
+    return p
+
+
+def last_root() -> Optional[str]:
+    """The last root a call resolved against, or None."""
+    with _LOCK:
+        return _LAST_ROOT[0] if _LAST_ROOT else None
 
 
 # Roots the MCP client itself declared for THIS connection: the `roots/list`
@@ -165,6 +186,59 @@ def _outside_write_error(raw: str, roots: List[str]) -> str:
     )
 
 
+def _nearest_existing_suggestion(raw: str, tried: List[str], roots: List[str]) -> str:
+    """' did you mean ...?' for a missing path: closest existing sibling, or a
+    corrected directory component one level up (tokensafe/mpc/x.py → mcp)."""
+    import difflib
+
+    if not raw:
+        return ""
+    found: List[str] = []
+    seen = set()
+    for b in list(tried) + list(roots):
+        if not b or b in seen:
+            continue
+        seen.add(b)
+        cand = raw if os.path.isabs(raw) else os.path.join(b, raw)
+        cand = os.path.abspath(cand)
+        parent = os.path.dirname(cand)
+        name = os.path.basename(cand)
+        if not name:
+            continue
+        picks: List[str] = []
+        if os.path.isdir(parent):
+            try:
+                picks = difflib.get_close_matches(name, os.listdir(parent), n=2, cutoff=0.6)
+            except OSError:
+                picks = []
+            for pick in picks:
+                full = os.path.join(parent, pick)
+                if os.path.exists(full) and full not in found:
+                    found.append(full)
+            continue
+        # A wrong directory component: nearest existing ancestor, match the
+        # first missing component there, keep the rest of the path.
+        anc = parent
+        missing: List[str] = []
+        while anc and not os.path.isdir(anc) and anc != os.path.dirname(anc):
+            missing.append(os.path.basename(anc))
+            anc = os.path.dirname(anc)
+        if not anc or not os.path.isdir(anc) or not missing:
+            continue
+        try:
+            dir_picks = difflib.get_close_matches(missing[-1], os.listdir(anc), n=1, cutoff=0.6)
+        except OSError:
+            dir_picks = []
+        if not dir_picks:
+            continue
+        fixed = os.path.join(anc, dir_picks[0], *reversed(missing[:-1]), name)
+        if os.path.exists(fixed) and fixed not in found:
+            found.append(fixed)
+    if not found:
+        return ""
+    return " did you mean " + ", ".join(repr(p) for p in found[:3]) + "?"
+
+
 def _not_found_error(raw: str, tried: List[str], roots: List[str]) -> str:
     tried_s = ", ".join(f"'{t}'" for t in tried) if tried else "none"
     relative_hint = ""
@@ -173,9 +247,11 @@ def _not_found_error(raw: str, tried: List[str], roots: List[str]) -> str:
             f" '{raw}' is a relative path: it was resolved only against the bases above "
             "(the server cwd / registered roots), which may differ from your workspace."
         )
+    suggestion = _nearest_existing_suggestion(raw, tried, roots)
     return (
         f"path '{raw}' does not exist (resolved against: {tried_s}; known roots: {_fmt_roots(roots)})."
         f"{relative_hint} Pass 'root' (the repo root) plus a repo-relative path, or an absolute path."
+        f"{suggestion}"
     )
 
 
@@ -258,7 +334,10 @@ def resolve_input_path(
             return real, _meta(root, root, raw_s, True), None
         if must_exist and not os.path.exists(real):
             return None, _meta(real, None, raw_s, True), _not_found_error(raw_s, [real], known)
-        return real, _meta(real, next((r for r in known if _within(r, real)), None), raw_s, True), None
+        root = next((r for r in known if _within(r, real)), None)
+        if root:
+            note_last_root(root)
+        return real, _meta(real, root, raw_s, True), None
 
     tried: List[str] = []
     bases: List[str] = _ordered_bases(base)
@@ -279,7 +358,19 @@ def resolve_input_path(
             continue
         if mode == "write" and not (_within(b, cand) or any(_within(r, cand) for r in known)):
             continue
+        note_last_root(b)
         return cand, _meta(b, b if _within(b, cand) else None, raw_s, False), None
+
+    # Sticky last repo root: a previous call resolved against a base that is
+    # not registered (an explicit cwd/root), so a follow-up relative path
+    # without 'root' still finds its files instead of a bare "does not exist".
+    sticky = last_root()
+    if sticky and sticky not in tried and sticky not in known:
+        tried.append(sticky)
+        cand = os.path.abspath(os.path.join(sticky, raw_s))
+        exists = os.path.exists(cand) if must_exist else os.path.isdir(os.path.dirname(cand))
+        if exists:
+            return cand, _meta(sticky, sticky, raw_s, False), None
 
     matches: List[Tuple[str, str]] = []
     for r in known:
@@ -291,6 +382,7 @@ def resolve_input_path(
 
     if len(matches) == 1:
         cand, r = matches[0]
+        note_last_root(r)
         return cand, _meta(r, r, raw_s, False), None
     if len(matches) > 1:
         return None, _meta(None, None, raw_s, False), (

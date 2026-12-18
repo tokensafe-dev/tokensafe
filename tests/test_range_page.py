@@ -135,6 +135,17 @@ class RangePageTest(unittest.TestCase):
         self.assertEqual(self._numbers(text), list(range(first, last + 1)))
         self.assertIn(f"re-read with start_line={last + 1}, end_line=600", text)
 
+    def test_a_mid_file_page_stashes_exactly_the_omitted_tail(self):
+        text = self._read(250, 600)
+        last = self._last_line_of(text)
+        self.assertIn('run_helper(action="expand", hash="', text)
+        hash8 = text.split('hash="', 1)[1].split('"', 1)[0]
+        from tokensafe.stash import retrieve_block
+        stashed = retrieve_block(hash8)
+        self.assertIsNotNone(stashed)
+        self.assertTrue(stashed.startswith(f'func handler{last + 1:03d}('), stashed[:80])
+        self.assertTrue(stashed.rstrip().endswith('serve(w, 600) }'), stashed[-80:])
+
     def test_gap_lines_are_remembered(self):
         first = self._read(1, 600)
         last = self._last_line_of(first)
