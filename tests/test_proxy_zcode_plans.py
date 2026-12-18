@@ -1,19 +1,28 @@
-"""ZCode account plans (Start Plan, Coding Plan) through the proxy.
+"""ZCode account plans (Start Plan, Coding Plan) are not proxied.
 
-The plans are `account:*` providers the app declares in its own registry: no
-config.json entry to clone, no clear-text key to fingerprint, and two plans
-serve the same model ids. The wiring overlays each plan's rule with the proxy
-base URL plus a header naming the real upstream, and the proxy routes on that
-header ahead of the route tables.
+A plan is an `account:*` provider the app declares in its own registry, and its
+gateway (`zcode.z.ai`) answers anything but the official ZCode client with 405
+«Unsupported client». 5.17.3 pointed the plans at the proxy anyway — an `api`
+overlay plus a routing header — and every plan turn failed after a ZCode restart.
+The overlay is taken out and none is written:
 
-1. The overlay in `provider_config.json`: written, re-asserted, removed.
-2. The header as a route: honoured first, validated, never forwarded upstream.
-3. `proxy status`: which plans are wired, and which profile went direct.
+1. install, update and `proxy on` unwind what 5.17.3 left and never touch a plan.
+2. `proxy off` still removes the overlay and restores what each rule had.
+3. The proxy still routes on `x-tokensafe-upstream` for a host that names its own
+   upstream; the installer no longer writes it.
+4. `proxy status`: a plan still pointing at the proxy, a plan going direct, and the
+   profiles that bypassed the proxy.
 """
 
+import contextlib
+import io
 import json
 import os
+import re
+import shlex
 import shutil
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -21,9 +30,12 @@ import unittest
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import SimpleNamespace
+from typing import Any, Dict, List, Optional, Tuple
 from unittest.mock import patch
 
 from tokensafe import proxy as proxy_mod
+from tokensafe.commands.proxy import handle_proxy
 from tokensafe.installer import AgentInstaller
 from tokensafe.proxy_pkg import redaction as proxy_redaction
 from tokensafe.proxy_pkg.redaction import UPSTREAM_HINT_HEADER
@@ -38,20 +50,6 @@ def _rule(provider_id, config=None):
     if config is not None:
         rule["config"] = config
     return rule
-
-
-def _registry(*plans):
-    """The app's registry in its encoded-map layout."""
-    providers = [
-        {"providerId": pid, "providerName": pid, "config": {
-            "access": {"type": "zhipu-account"},
-            "api": {"type": "anthropic-messages", "baseUrl": base}}}
-        for pid, base in plans
-    ]
-    return {"schemaVersion": 1, "revision": 7, "config": {
-        "providerConfigRules": {"key": ["templateRules", "providerRules"], "value": [[], providers]},
-        "modelConfigRules": {"key": ["providerModelRules"], "value": [[]]},
-    }}
 
 
 def _copy(value):
@@ -73,13 +71,24 @@ def _overlay(upstream):
     return {"baseUrl": PLAN_BASE, "headers": {HEADER: upstream}}
 
 
+def _cli():
+    """What `handle_proxy` unpacks from the cli object before it dispatches."""
+    return SimpleNamespace(
+        sys=sys, os=os, re=re, json=json, shutil=shutil, shlex=shlex, subprocess=subprocess, time=time,
+        Optional=Optional, List=List, Dict=Dict, Any=Any, Tuple=Tuple,
+        MetricsTracker=None, oumv_policy=None, command_registry=None, SCRIPT_DIR="", PROJECT_ROOT="",
+        _run_wrapped_command=None, summarize_unittest_output=None, _describe_age=None,
+        _first_path_arg=None, _run_config_command=None,
+    )
+
+
 class _Sandbox(unittest.TestCase):
     """Installer dependencies pointed at a temp ZCode home."""
 
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="ts_zcode_plans_")
         self.provider_config = os.path.join(self.tmp, "provider_config.json")
-        self.registry = os.path.join(self.tmp, "zcode-builtin.json")
+        self.backup = os.path.join(self.tmp, "proxy_wiring_backup.json")
         self.log_dir = os.path.join(self.tmp, "log")
         os.mkdir(self.log_dir)
         for patcher in (
@@ -87,8 +96,7 @@ class _Sandbox(unittest.TestCase):
             patch.object(AgentInstaller, "ZCODE_LOG_DIR", self.log_dir),
             patch.object(AgentInstaller, "_proxy_routes_path",
                          staticmethod(lambda: os.path.join(self.tmp, "proxy_routes.json"))),
-            patch.object(AgentInstaller, "_wiring_backup_path",
-                         return_value=os.path.join(self.tmp, "proxy_wiring_backup.json")),
+            patch.object(AgentInstaller, "_wiring_backup_path", return_value=self.backup),
             patch.object(AgentInstaller, "proxy_health", return_value=True),
         ):
             patcher.start()
@@ -106,9 +114,6 @@ class _Sandbox(unittest.TestCase):
     def _rules(self):
         return self._load()["config"]["providerConfigRules"]["providerRules"]
 
-    def _rule(self, provider_id):
-        return next(r for r in self._rules() if r["providerId"] == provider_id)
-
     def _zcode_home(self, rules):
         self._write({"schemaVersion": 1, "config": {
             "providerOrder": ["deepseek"],
@@ -116,103 +121,71 @@ class _Sandbox(unittest.TestCase):
             "modelConfigRules": {"providerModelRules": [], "manualProviderModelRules": []},
         }})
 
-    def _no_registry(self):
-        patcher = patch.object(AgentInstaller, "_zcode_provider_registry_path", return_value=None)
-        patcher.start()
-        self.addCleanup(patcher.stop)
+    def _remembered(self, section):
+        """What 5.17.3 noted in `proxy_wiring_backup.json` when it overlaid a rule."""
+        with open(self.backup, "w", encoding="utf-8") as f:
+            json.dump({"zcode_account_plans": section}, f)
+
+    def _wired_by_5_17_3(self):
+        """What `proxy on` on 5.17.3 left: two overlaid rules and its own note of them."""
+        self._zcode_home([
+            _rule("account:zai-start-plan", {"api": _overlay(START)}),
+            _rule("account:zai-individual-coding-plan", dict(INDIVIDUAL["config"], api=_overlay(CODING))),
+            _copy(CUSTOM),
+        ])
+        self._remembered({
+            "account:bigmodel-highspeed-card": {"baseUrl": None, "header": None},
+            "account:zai-individual-coding-plan": {"baseUrl": None, "header": None},
+            "account:zai-start-plan": {"baseUrl": None, "header": None},
+        })
+
+    def _bytes(self):
+        return open(self.provider_config, "rb").read(), os.stat(self.provider_config).st_mtime_ns
 
 
-class TestZcodeAccountPlanWiring(_Sandbox):
-    def setUp(self):
-        super().setUp()
-        self._declare(("account:zai-start-plan", START), ("account:zai-individual-coding-plan", CODING))
-        self._zcode_home([_copy(INDIVIDUAL), _copy(CUSTOM)])
+class TestZcodeAccountPlansNotWired(_Sandbox):
+    """What install, update and `proxy on` do to the plans: nothing but undo."""
 
-    def _declare(self, *plans):
-        with open(self.registry, "w", encoding="utf-8") as f:
-            json.dump(_registry(*plans), f)
-        if not hasattr(self, "_registry_patch"):
-            self._registry_patch = patch.object(
-                AgentInstaller, "_zcode_provider_registry_path", return_value=self.registry)
-            self._registry_patch.start()
-            self.addCleanup(self._registry_patch.stop)
-
-    def test_every_declared_plan_is_overlaid_and_nothing_else_changes(self):
+    def test_the_overlay_5_17_3_left_is_taken_out(self):
+        self._wired_by_5_17_3()
         ok, msg = AgentInstaller._wire_zcode_account_plans()
         self.assertTrue(ok, msg)
-        self.assertEqual(self._rule("account:zai-start-plan"),
-                         _rule("account:zai-start-plan", {"api": _overlay(START)}))
-        # A rule the app already kept everything it had.
-        self.assertEqual(self._rule("account:zai-individual-coding-plan"),
-                         _rule("account:zai-individual-coding-plan",
-                               dict(INDIVIDUAL["config"], api=_overlay(CODING))))
-        # A custom provider's rule is not ours to touch.
-        self.assertIn(CUSTOM, self._rules())
-        self.assertEqual(AgentInstaller._zcode_account_plans_wired(),
-                         ["account:zai-individual-coding-plan", "account:zai-start-plan"])
-
-    def test_a_second_run_leaves_the_file_alone(self):
-        self.assertTrue(AgentInstaller._wire_zcode_account_plans()[0])
-        before = open(self.provider_config, "rb").read(), os.stat(self.provider_config).st_mtime_ns
-        ok, msg = AgentInstaller._wire_zcode_account_plans()
-        self.assertTrue(ok)
-        self.assertIn("already wired", msg)
-        after = open(self.provider_config, "rb").read(), os.stat(self.provider_config).st_mtime_ns
-        self.assertEqual(after, before)
-
-    def test_no_wiring_while_the_proxy_is_down(self):
-        with patch.object(AgentInstaller, "proxy_health", return_value=False):
-            ok, _ = AgentInstaller._wire_zcode_account_plans()
-        self.assertFalse(ok)
-        self.assertEqual(self._rules(), [INDIVIDUAL, CUSTOM])
-
-    def test_a_plan_that_moves_is_repointed(self):
-        self.assertTrue(AgentInstaller._wire_zcode_account_plans()[0])
-        moved = "https://zcode.example/api/v1/zcode-plan/anthropic"
-        self._declare(("account:zai-start-plan", moved), ("account:zai-individual-coding-plan", CODING))
-        self.assertTrue(AgentInstaller._wire_zcode_account_plans()[0])
-        self.assertEqual(self._rule("account:zai-start-plan")["config"]["api"]["headers"][HEADER], moved)
-
-    def test_an_overlay_the_app_resets_is_asserted_again(self):
-        self.assertTrue(AgentInstaller._wire_zcode_account_plans()[0])
-        data = self._load()
-        api = next(r for r in data["config"]["providerConfigRules"]["providerRules"]
-                   if r["providerId"] == "account:zai-start-plan")["config"]["api"]
-        api["baseUrl"] = START  # the app wrote its own value back
-        api.pop("headers")
-        self._write(data)
-        ok, msg = AgentInstaller._wire_zcode_account_plans()
-        self.assertTrue(ok, msg)
-        self.assertNotIn("already wired", msg)
-        self.assertEqual(self._rule("account:zai-start-plan")["config"]["api"], _overlay(START))
-
-    def test_rollback_restores_each_rule(self):
-        self.assertTrue(AgentInstaller._wire_zcode_account_plans()[0])
-        ok, msg = AgentInstaller._unwire_zcode_account_plans()
-        self.assertTrue(ok, msg)
-        self.assertIn("account:zai-start-plan", msg)
-        # A rule the wiring created goes away; one the app kept is as it was.
+        self.assertIn("not proxied", msg)
+        self.assertIn("removed from 2 plan(s)", msg)
+        # The rule the wiring created goes; the app's own rule is as it was.
         self.assertEqual(self._rules(), [INDIVIDUAL, CUSTOM])
         self.assertEqual(AgentInstaller._zcode_account_plans_wired(), [])
-        ok, msg = AgentInstaller._unwire_zcode_account_plans()
+
+    def test_nothing_is_written_once_the_overlay_is_gone(self):
+        self._wired_by_5_17_3()
+        self.assertTrue(AgentInstaller._wire_zcode_account_plans()[0])
+        before = self._bytes()
+        ok, msg = AgentInstaller._wire_zcode_account_plans()
+        self.assertTrue(ok, msg)
+        self.assertEqual(msg, AgentInstaller._ZCODE_PLANS_NOT_PROXIED)
+        self.assertEqual(self._bytes(), before)
+
+    def test_a_config_that_never_had_an_overlay_is_left_alone(self):
+        self._zcode_home([_copy(INDIVIDUAL), _copy(CUSTOM)])
+        before = self._bytes()
+        ok, msg = AgentInstaller._wire_zcode_account_plans()
+        self.assertTrue(ok, msg)
+        self.assertEqual(msg, AgentInstaller._ZCODE_PLANS_NOT_PROXIED)
+        self.assertEqual(self._bytes(), before)
+        self.assertEqual(self._rules(), [INDIVIDUAL, CUSTOM])
+
+    def test_no_zcode_config_is_not_created(self):
+        ok, msg = AgentInstaller._wire_zcode_account_plans()
+        self.assertTrue(ok, msg)
+        self.assertEqual(msg, AgentInstaller._ZCODE_PLANS_NOT_PROXIED)
+        self.assertFalse(os.path.exists(self.provider_config))
+
+    def test_the_proxy_being_up_or_down_does_not_matter(self):
+        self._wired_by_5_17_3()
+        with patch.object(AgentInstaller, "proxy_health", return_value=False):
+            ok, _ = AgentInstaller._wire_zcode_account_plans()
         self.assertTrue(ok)
-        self.assertIn("not wired", msg)
-
-    def test_rollback_puts_back_what_the_rule_had(self):
-        own = _rule("account:zai-start-plan", {"api": {
-            "baseUrl": "https://mirror.example/anthropic", "headers": {"x-tenant": "acme"}}})
-        self._zcode_home([own, _copy(CUSTOM)])
-        self.assertTrue(AgentInstaller._wire_zcode_account_plans()[0])
-        self.assertTrue(AgentInstaller._unwire_zcode_account_plans()[0])
-        self.assertEqual(self._rules()[0], own)
-
-    def test_a_plan_the_app_retires_loses_its_stale_overlay(self):
-        self.assertTrue(AgentInstaller._wire_zcode_account_plans()[0])
-        self._declare(("account:zai-individual-coding-plan", CODING))
-        self.assertTrue(AgentInstaller._wire_zcode_account_plans()[0])
-        self.assertEqual([r["providerId"] for r in self._rules()],
-                         ["account:zai-individual-coding-plan", "deepseek"])
-        self.assertEqual(AgentInstaller._zcode_account_plans_wired(), ["account:zai-individual-coding-plan"])
+        self.assertEqual(self._rules(), [INDIVIDUAL, CUSTOM])
 
     def test_an_unreadable_config_is_left_alone(self):
         with open(self.provider_config, "w", encoding="utf-8") as f:
@@ -223,38 +196,27 @@ class TestZcodeAccountPlanWiring(_Sandbox):
         with open(self.provider_config, "r", encoding="utf-8") as f:
             self.assertEqual(f.read(), "{not json")
 
-    def test_a_first_run_config_is_created_in_the_app_schema(self):
-        os.remove(self.provider_config)
+    def test_a_rule_that_held_its_own_api_gets_it_back(self):
+        own = _rule("account:zai-start-plan", {"api": {
+            "baseUrl": "https://mirror.example/anthropic", "headers": {"x-tenant": "acme"}}})
+        self._zcode_home([_rule("account:zai-start-plan", {"api": {
+            "baseUrl": PLAN_BASE, "headers": {"x-tenant": "acme", HEADER: START}}}), _copy(CUSTOM)])
+        self._remembered({"account:zai-start-plan": {
+            "baseUrl": "https://mirror.example/anthropic", "header": None}})
         ok, msg = AgentInstaller._wire_zcode_account_plans()
         self.assertTrue(ok, msg)
-        data = self._load()
-        self.assertEqual(data["schemaVersion"], 1)
-        self.assertEqual(data["config"]["modelConfigRules"],
-                         {"providerModelRules": [], "manualProviderModelRules": []})
-        self.assertEqual(len(self._rules()), 2)
-        self.assertTrue(AgentInstaller._unwire_zcode_account_plans()[0])
-        self.assertEqual(self._rules(), [])
+        self.assertEqual(self._rules()[0], own)
 
-
-class TestWiringWithoutTheAppRegistry(_Sandbox):
-    def setUp(self):
-        super().setUp()
-        self._no_registry()
-
-    def test_only_a_plan_the_app_keeps_a_rule_for_is_wired(self):
-        # Without the registry a plan id is no proof that this ZCode declares it.
-        self._zcode_home([_copy(INDIVIDUAL), _copy(CUSTOM)])
-        ok, msg = AgentInstaller._wire_zcode_account_plans()
+    def test_proxy_off_alone_takes_it_out_too(self):
+        self._wired_by_5_17_3()
+        ok, msg = AgentInstaller._unwire_zcode_account_plans()
         self.assertTrue(ok, msg)
-        self.assertEqual([r["providerId"] for r in self._rules()],
-                         ["account:zai-individual-coding-plan", "deepseek"])
-        self.assertEqual(AgentInstaller._zcode_account_plans_wired(), ["account:zai-individual-coding-plan"])
-
-    def test_nothing_vouches_for_a_plan_id_so_nothing_is_written(self):
-        self._zcode_home([_copy(CUSTOM)])
-        ok, msg = AgentInstaller._wire_zcode_account_plans()
-        self.assertFalse(ok)
-        self.assertEqual(self._rules(), [CUSTOM])
+        self.assertIn("account:zai-start-plan", msg)
+        self.assertIn("account:zai-individual-coding-plan", msg)
+        self.assertEqual(self._rules(), [INDIVIDUAL, CUSTOM])
+        ok, msg = AgentInstaller._unwire_zcode_account_plans()
+        self.assertTrue(ok)
+        self.assertIn("not wired", msg)
 
 
 class TestInstallAssertion(_Sandbox):
@@ -262,10 +224,9 @@ class TestInstallAssertion(_Sandbox):
 
     def setUp(self):
         super().setUp()
-        self._no_registry()
-        self._zcode_home([_copy(INDIVIDUAL), _copy(CUSTOM)])
+        self._wired_by_5_17_3()
 
-    def test_proxy_on_wires_the_plans_and_proxy_off_removes_them(self):
+    def test_proxy_on_removes_what_5_17_3_left_and_proxy_off_keeps_it_gone(self):
         with patch.multiple(
             AgentInstaller,
             install_proxy_daemon=classmethod(lambda cls: (True, "daemon")),
@@ -288,12 +249,46 @@ class TestInstallAssertion(_Sandbox):
         ):
             on = AgentInstaller.proxy_on()
             self.assertTrue(on["wiring_zcode_plans"]["ok"], on)
-            self.assertEqual(AgentInstaller._zcode_account_plans_wired(), ["account:zai-individual-coding-plan"])
-            self.assertEqual(AgentInstaller.proxy_status()["zcode_account_plans"],
-                             ["account:zai-individual-coding-plan"])
+            self.assertEqual(on["wiring_zcode_plans"]["removed"], 2)
+            self.assertIn("not proxied", on["wiring_zcode_plans"]["message"])
+            self.assertEqual(AgentInstaller._zcode_account_plans_wired(), [])
+            self.assertEqual(AgentInstaller.proxy_status()["zcode_account_plans"], [])
             off = AgentInstaller.proxy_off()
             self.assertTrue(off["unwired_zcode_plans"]["ok"], off)
-            self.assertEqual(AgentInstaller._zcode_account_plans_wired(), [])
+            self.assertEqual(self._rules(), [INDIVIDUAL, CUSTOM])
+
+
+class TestStatusLines(unittest.TestCase):
+    """A plan going direct is the design; a plan still on the proxy is 5.17.3's."""
+
+    def _status(self, **overrides):
+        state = {"health": True, "opted_out": False, "claude_code_wired": False,
+                 "claude_code_env_value": None, "zcode_providers": [], "zcode_account_plans": [],
+                 "zcode_direct": {}, "codex_wired": False, "cursor_wired": False,
+                 "cursor_base_url": None, "model_routes": {}, "traffic_age_seconds": None,
+                 "heartbeat_age_seconds": None}
+        state.update(overrides)
+        out = io.StringIO()
+        with patch.object(AgentInstaller, "proxy_status", return_value=state), \
+                patch.object(AgentInstaller, "ZCODE_PROVIDER_CONFIG", __file__), \
+                contextlib.redirect_stdout(out):
+            handle_proxy("proxy", ["proxy", "status"], _cli())
+        return out.getvalue()
+
+    def test_a_plan_going_direct_is_not_a_warning(self):
+        text = self._status(zcode_direct={"account:zai-start-plan -> zcode.z.ai": 3})
+        self.assertIn("ZCode plans:       ○ direct", text)
+        self.assertNotIn("for a plan", text)
+        self.assertNotIn("⚠ at least", text)
+
+    def test_a_custom_provider_bypassing_the_proxy_still_is_one(self):
+        text = self._status(zcode_direct={"deepseek -> api.deepseek.com": 1})
+        self.assertIn("⚠ at least 1 model request(s)", text)
+        self.assertIn("for a custom provider", text)
+
+    def test_a_plan_left_on_the_proxy_by_5_17_3_is_named(self):
+        text = self._status(zcode_account_plans=["account:zai-start-plan"])
+        self.assertIn("account:zai-start-plan still point at the proxy (left by 5.17.3)", text)
 
 
 class TestUpstreamHintRoute(unittest.TestCase):
@@ -478,34 +473,6 @@ class TestDirectTrafficReport(_Sandbox):
         self.assertGreater(sum(tail.values()), 0)
         self.assertLess(sum(tail.values()), 400)
 
-
-class TestProviderRegistryLocation(_Sandbox):
-    """The registry is found in the layouts the Windows Setup and Linux use."""
-
-    def _only_here(self):
-        # This machine may have the real app: nothing outside the sandbox exists for the lookup.
-        real = os.path.isfile
-        return patch("os.path.isfile", side_effect=lambda p: real(p) and str(p).startswith(self.tmp))
-
-    def test_a_per_user_install_is_found_by_localappdata(self):
-        root = os.path.join(self.tmp, "LocalAppData", "Programs", "zcode")
-        path = os.path.join(root, "resources", "config", "provider", "zcode-builtin.json")
-        os.makedirs(os.path.dirname(path))
-        open(path, "w").close()
-        with patch.dict(os.environ, {"LOCALAPPDATA": os.path.join(self.tmp, "LocalAppData")}), self._only_here():
-            self.assertEqual(AgentInstaller._zcode_provider_registry_path(), path)
-
-    def test_a_per_machine_install_is_found_by_programfiles(self):
-        root = os.path.join(self.tmp, "Program Files", "ZCode", "resources")
-        path = os.path.join(root, "config", "provider", "zcode-builtin.json")
-        os.makedirs(os.path.dirname(path))
-        open(path, "w").close()
-        with patch.dict(os.environ, {"PROGRAMFILES": os.path.join(self.tmp, "Program Files")}), self._only_here():
-            self.assertEqual(AgentInstaller._zcode_provider_registry_path(), path)
-
-    def test_nothing_installed_means_no_registry(self):
-        with patch.dict(os.environ, {"LOCALAPPDATA": "", "PROGRAMFILES": "", "PROGRAMFILES(X86)": ""}), self._only_here():
-            self.assertIsNone(AgentInstaller._zcode_provider_registry_path())
 
 
 if __name__ == "__main__":
