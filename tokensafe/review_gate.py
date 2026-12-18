@@ -119,6 +119,9 @@ class VerificationEvidence:
     unknowns: List[Dict[str, str]] = field(default_factory=list)
     bundle_verdict: str = "skipped"
     bundle_sha256: str = ""
+    oumv_verdict: str = "skipped"  # skipped | passed | failed
+    oumv_stack: str = ""
+    oumv_details: Dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         payload: Dict[str, Any] = {
@@ -135,6 +138,10 @@ class VerificationEvidence:
         if self.bundle_verdict != "skipped" or self.bundle_sha256:
             payload["bundle_verdict"] = self.bundle_verdict
             payload["bundle_sha256"] = self.bundle_sha256
+        if self.oumv_verdict != "skipped" or self.oumv_details:
+            payload["oumv_verdict"] = self.oumv_verdict
+            payload["oumv_stack"] = self.oumv_stack
+            payload["oumv_details"] = self.oumv_details
         return payload
 
 
@@ -240,12 +247,85 @@ def _git_cat_file_batch(workspace: str, specs: List[Tuple[str, str]]) -> Dict[st
     return out
 
 
+def _run_oumv_verification(
+    workspace: str,
+    assessment: RiskAssessment,
+    evidence: VerificationEvidence,
+) -> None:
+    """Offline OUMV static verify for changed files inside an OUMV-supported stack.
+
+    Evidence only: nothing is executed and no finding is emitted. ``UNKNOWN``
+    (target not in the static graph) is not proof of a regression, and real
+    static failures (syntax, missing workspace) already block via the checks above.
+    """
+    try:
+        from tokensafe.oumv_gateway import OUMVGateway
+        from tokensafe.retrofit import is_path_in_supported_oumv_scope
+    except Exception:
+        return
+    verify_static = getattr(OUMVGateway, "_static_verify", None)
+    if verify_static is None:
+        return
+
+    targets: List[str] = []
+    providers: List[str] = []
+    for cf in assessment.files:
+        if cf.ignored_asset or cf.is_doc:
+            continue
+        try:
+            pkg = is_path_in_supported_oumv_scope(workspace, cf.path, use_cache=True)
+        except Exception:
+            pkg = None
+        if not isinstance(pkg, dict):
+            continue
+        targets.append(cf.path)
+        provider = str(pkg.get("provider") or pkg.get("role") or "").strip()
+        if provider and provider not in providers:
+            providers.append(provider)
+    if not targets:
+        return
+
+    evidence.oumv_stack = ",".join(providers)
+    details: Dict[str, Any] = {}
+    passed = 0
+    failed = 0
+    for rel in targets[:10]:
+        try:
+            res = verify_static(rel, "invoke", {}, workspace, None) or {}
+        except Exception as exc:
+            details[rel] = {"status": "ERROR", "reason": str(exc)[:160]}
+            continue
+        status = str(res.get("status") or "UNKNOWN").upper()
+        checks = res.get("checks") if isinstance(res.get("checks"), dict) else {}
+        surface = checks.get("staticSurface") if isinstance(checks.get("staticSurface"), dict) else {}
+        entry: Dict[str, Any] = {"status": status, "mode": res.get("mode")}
+        if surface:
+            entry["staticSurface"] = surface
+        syntax = checks.get("syntax") if isinstance(checks.get("syntax"), dict) else {}
+        if syntax:
+            entry["syntax"] = syntax.get("status")
+        details[rel] = entry
+        if status == "FAILED":
+            failed += 1
+        elif status == "STATIC_PASSED":
+            passed += 1
+    evidence.oumv_details = details
+    if failed:
+        evidence.oumv_verdict = "failed"
+        evidence.details.append(
+            f"OUMV static verify: {failed} of {len(details)} changed file(s) failed static checks"
+        )
+    elif passed:
+        evidence.oumv_verdict = "passed"
+
+
 def run_deterministic_gate(
     workspace: str,
     assessment: RiskAssessment,
     *,
     test_cmd: Optional[str] = None,
     test_timeout: float = 120.0,
+    oumv_verify: bool = False,
 ) -> Tuple[VerificationEvidence, List[ReviewFinding]]:
     """Run zero-LLM security, secret, syntax, and optional test checks."""
     ws = os.path.abspath(workspace or ".")
@@ -336,6 +416,9 @@ def run_deterministic_gate(
 
     if not syntax_ran and evidence.syntax_check == "passed":
         evidence.syntax_check = "skipped"
+
+    if oumv_verify:
+        _run_oumv_verification(ws, assessment, evidence)
 
     if test_cmd:
         evidence.tests_source = "local"
@@ -1017,6 +1100,7 @@ def evaluate_review(
         assessment,
         test_cmd=effective_test_cmd,
         test_timeout=float(cfg.get("test_timeout_seconds") or 120),
+        oumv_verify=bool(cfg.get("oumv_verify", False)),
     )
     if dropped_repo_test_cmd:
         evidence.details.append(

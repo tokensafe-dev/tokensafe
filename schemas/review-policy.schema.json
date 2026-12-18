@@ -14,6 +14,10 @@
     "tier1_max_score": {"type": "integer", "minimum": 1, "maximum": 100},
     "critical_paths": {"type": "array", "items": {"type": "string"}},
     "check_ci": {"type": "boolean"},
+    "oumv_verify": {
+      "type": "boolean",
+      "description": "Run offline OUMV static verification for changed files inside an OUMV-supported stack (evidence only, never blocks on UNKNOWN)."
+    },
     "test_command": {"type": "string"},
     "max_pre_review_loops": {"type": "integer", "minimum": 1},
     "rollout": {
