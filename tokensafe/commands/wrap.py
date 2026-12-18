@@ -318,6 +318,72 @@ def handle_benchmark(command: str, args: List[str], cli: Any) -> None:
     _first_path_arg = cli._first_path_arg
     _run_config_command = cli._run_config_command
 
+    def _flag(name: str, default: str = "") -> str:
+        for i, arg in enumerate(args):
+            if arg == name and i + 1 < len(args):
+                return args[i + 1]
+            if arg.startswith(name + "="):
+                return arg.split("=", 1)[1]
+        return default
+
+    _repo_flag = _flag("--repo")
+    _tasks_flag = _flag("--tasks")
+    _arms_flag = _flag("--arms")
+    # Eval-backed mode: `bench --repo DIR --tasks FILE --arms A,B` runs the same
+    # harness as `tokensafe eval` against one repository and prints the delta
+    # against the plain baseline. `--real --repo=KEY` keeps its clone semantics.
+    if (_tasks_flag or _arms_flag or (_repo_flag and "--real" not in args and "--here" not in args)):
+        from tokensafe.eval_harness import (
+            ARMS, is_valid_arm, load_tasks, render_delta_table,
+            render_markdown as _render_eval_markdown, run_matrix, write_artifacts,
+        )
+        _repo = os.path.abspath(_repo_flag or os.getcwd())
+        if not os.path.isdir(_repo):
+            print(f"\n  bench: --repo is not a directory: {_repo}\n")
+            sys.exit(1)
+        if not _tasks_flag or not os.path.exists(_tasks_flag):
+            print("\n  bench: --tasks FILE is required (same JSON shape as `tokensafe eval --tasks`)\n")
+            sys.exit(1)
+        try:
+            _tasks = load_tasks(_tasks_flag)
+        except (ValueError, json.JSONDecodeError) as exc:
+            print(f"\n  bench: --tasks: {exc}\n")
+            sys.exit(1)
+        _arms = [part.strip() for part in (_arms_flag or "plain,default").split(",") if part.strip()]
+        _unknown = [part for part in dict.fromkeys(_arms) if not is_valid_arm(part)]
+        if _unknown or not _arms:
+            print(f"\n  bench: unknown arm(s) {', '.join(_unknown or _arms)}; arms are "
+                  f"{', '.join(ARMS)}, plus +skel / +rule[@NAME] modifiers\n")
+            sys.exit(1)
+        _arms = list(dict.fromkeys(_arms))
+        _runs = max(1, int(_flag("--runs", "1") or 1))
+        _max_steps = max(1, int(_flag("--max-steps", "12") or 12))
+        _budget = float(_flag("--budget", "0.5") or 0.5)
+        _model = _flag("--model") or os.environ.get("TOKENSAFE_EVAL_MODEL", "deepseek-chat")
+        if "--dry-run" in args:
+            print(json.dumps({
+                "repo": _repo,
+                "tasks": [task["id"] for task in _tasks],
+                "arms": _arms,
+                "runs": _runs,
+                "max_steps": _max_steps,
+                "model": _model,
+                "budget_usd": _budget,
+                "dry_run": True,
+                "note": "no provider call was made",
+            }, indent=2))
+            return
+        from tokensafe.bench.driver import DeepSeekClient
+        _report = run_matrix(_tasks, _arms, _repo, DeepSeekClient(model=_model), runs=_runs,
+                             max_steps=_max_steps, budget_usd=_budget, repos=[_repo])
+        print(_render_eval_markdown(_report))
+        _delta = render_delta_table(_report)
+        if _delta:
+            print(_delta)
+        _paths = write_artifacts(_report)
+        print(f"\n  artifacts: {_paths['json']}\n             {_paths['markdown']}")
+        return
+
     if "--real" in args:
         # Measured real-repo mode: pre-registered scenarios (tokensafe/bench_scenarios.json),
         # zero-loss gates, real clones — see tokensafe/benchmark_real.py methodology header.

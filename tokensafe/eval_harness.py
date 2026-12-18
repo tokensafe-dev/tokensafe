@@ -1241,3 +1241,60 @@ def publish(report: Dict[str, Any], target_dir: str = "") -> Dict[str, str]:
     with open(md_path, 'w', encoding='utf-8') as handle:
         handle.write(render_markdown(report))
     return {'json': json_path, 'markdown': md_path}
+
+
+# Metrics compared against `plain`: (field, label, higher_is_better).
+_DELTA_METRICS = (
+    ("calls_per_solved", "model calls / solved", False),
+    ("cache_hit_pct", "cache hit %", True),
+    ("cost_per_solved", "USD / solved", False),
+    ("turns_per_solved", "turns / solved", False),
+    ("mean_schema_share_of_input", "schema share of input", False),
+)
+
+
+def _baseline_key(key: str) -> str:
+    """`plain` counterpart of an arm column (`default` or `repo:default`)."""
+    if ":" in key:
+        return key.rsplit(":", 1)[0] + ":plain"
+    return "plain"
+
+
+def render_delta_table(report: Dict[str, Any]) -> str:
+    """Each arm's delta against `plain` in the same repo.
+
+    `better` compares the direction of the metric, so a lower cost and a
+    higher cache-hit rate both read as an improvement. Missing values stay
+    n/a rather than becoming zero.
+    """
+    arms = report.get("arms") or {}
+    if not arms:
+        return ""
+    lines = [
+        "## Delta vs plain",
+        "",
+        "| arm | metric | value | plain | delta | better |",
+        "| --- | --- | ---: | ---: | ---: | --- |",
+    ]
+    rows = 0
+    for key, item in arms.items():
+        if not isinstance(item, dict) or str(item.get("arm") or "") == "plain":
+            continue
+        base = arms.get(_baseline_key(key)) or {}
+        if not isinstance(base, dict) or not base:
+            continue
+        for metric, label, higher_better in _DELTA_METRICS:
+            value = item.get(metric)
+            base_value = base.get(metric)
+            if value is None or base_value is None:
+                continue
+            delta = round(float(value) - float(base_value), 4)
+            better = delta >= 0 if higher_better else delta <= 0
+            lines.append(
+                f"| {key} | {label} | {value} | {base_value} | {delta:+} | "
+                f"{'yes' if better else 'no'} |"
+            )
+            rows += 1
+    if not rows:
+        return ""
+    return "\n".join(lines)

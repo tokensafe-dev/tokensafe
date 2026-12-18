@@ -108,6 +108,11 @@ COMMANDS: Tuple[Command, ...] = (
                "then optionally fixes ghost tokens, orphan hooks and prod permissions."),
 
     # ------------------------------------------------------------------ everyday
+    _c("report", "Waste report: repeat reads, loops, cache misses and the fix.",
+       _ED, "tokensafe report --waste [--days N] [--json]",
+       details="Read-only breakdown of repeat reads, loops/mistakes, apply_edits "
+               "without path, folded large results, cache misses and guard blocks. "
+               "--waste is accepted; the report is the command's only job."),
     _c("stats", "Savings report for the terminal.", _ED, "tokensafe stats [--json]",
        aliases=("dashboard",),
        details="--json prints the same canonical numbers as `tokensafe savings --json`."),
@@ -281,7 +286,10 @@ COMMANDS: Tuple[Command, ...] = (
     _c("acp", "ACP agent server over stdio (Zed, JetBrains, Neovim, Emacs).",
        _SX, "tokensafe acp [--print-command]"),
     _c("benchmark", "Zero-loss benchmark suite over simulated scenarios.",
-       _SX, "tokensafe benchmark [--real [--repo=KEY | --here]]", aliases=("bench",)),
+       _SX, "tokensafe benchmark [--real [--repo=KEY | --here]]", aliases=("bench",),
+       details="--repo DIR --tasks FILE --arms A,B runs the eval harness against one repo "
+               "and prints each arm's delta to plain; add --dry-run to print the plan "
+               "without a provider call."),
     _c("eval", "Measured agent eval: turns, bytes, schema tax, verify time.",
        _SX, "tokensafe eval --tasks FILE [--repo DIR ...] [--arms A,B] [--rule FILE] [--publish]",
        details="Flags: --repos A,B, --max-steps N, --budget USD, --model M, --rule FILE (repeatable), "
