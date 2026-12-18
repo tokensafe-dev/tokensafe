@@ -335,6 +335,15 @@ def handle_doctor(command: str, args: List[str], cli: Any) -> None:
         print()
 
     print(EnvironmentAuditor.format_cli_report())
+    # Guard coverage: scanned vs blocked, so "nothing to block" is distinguishable
+    # from "the guard never ran".
+    try:
+        from tokensafe.guard_telemetry import format_line as _guard_scan_line
+        print("\n\033[1m\033[36m\U0001f6e1\ufe0f GUARD SCANS \U0001f6e1\ufe0f\033[0m")
+        print("  " + _guard_scan_line())
+        print()
+    except Exception:
+        pass
     if "--prod" in args:
         if "--fix" in args:
             fixed_perms = EnvironmentAuditor.fix_prod_permissions()

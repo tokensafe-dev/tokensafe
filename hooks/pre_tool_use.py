@@ -755,6 +755,13 @@ def _handle(payload: dict) -> dict:
         from tokensafe.command_sanitizer import CommandSanitizer
         cmd = str(args.get("CommandLine") or args.get("command") or "")
         guard_res = TokenSafeGuard.inspect_command(cmd, cwd=hook_cwd)
+        try:
+            from tokensafe.guard_telemetry import record_scan
+            record_scan("antigravity",
+                        decision="deny" if guard_res.blocked else ("warn" if guard_res.warning_only else "allow"),
+                        check=str(getattr(guard_res, "check_name", "") or ""))
+        except Exception:
+            pass
         if guard_res.blocked:
             tracker.record_event(
                 session_id=conversation_id,

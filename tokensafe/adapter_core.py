@@ -360,6 +360,11 @@ def guard_command(command: str, agent: str, session_id: str = "", cwd: str = "",
     cmd = command.strip()
 
     screened = screen_command(cmd, cwd=cwd)
+    try:
+        from tokensafe.guard_telemetry import record_scan
+        record_scan(agent, decision=screened["decision"], check=screened.get("kind") or "")
+    except Exception:
+        pass
     if screened["decision"] != "allow":
         est = max(50, len(cmd) // 4)  # floor: the blocked output size is unknowable
         tracker = _get_tracker()
