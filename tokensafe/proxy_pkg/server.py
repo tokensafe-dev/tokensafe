@@ -993,6 +993,60 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
         if cold_restart:
             self._log("Cold prompt cache detected — forcing a history fold to shrink the uncached bill.")
 
+        # 0.9 Wire guard activation: only sessions the hooks cannot see
+        #     (subagents, hookless hosts) unless TOKENSAFE_WIRE_GUARD=all.
+        wire_active = False
+        wire_cwd = ""
+        try:
+            from tokensafe.wire_guard import guarded_for_session
+            wire_active = guarded_for_session(proxy_session_id, tracker=proxy_tracker)
+            if wire_active:
+                try:
+                    from tokensafe.paths import get_active_workspace
+                    wire_cwd = get_active_workspace() or ""
+                except Exception:
+                    wire_cwd = ""
+        except Exception:
+            wire_active = False
+
+        # 0.95 Wire guard request screen: quarantine injected tool results and
+        #      block a request carrying a canary token (refusal echoes it).
+        if wire_active and messages and not is_quota_exceeded:
+            try:
+                from tokensafe.wire_guard import screen_request
+                wg = screen_request(messages)
+                if wg.get("blocked"):
+                    try:
+                        proxy_tracker.record_event(
+                            session_id=proxy_session_id,
+                            event_type="WIRE_GUARD_BLOCK",
+                            original_tokens=max(1, len(wg.get("reason") or "") // 4),
+                            optimized_tokens=0,
+                            details={"where": wg.get("blocked_where"),
+                                     "reason": (wg.get("reason") or "")[:200]},
+                        )
+                    except Exception:
+                        pass
+                    self._log(f"Wire guard blocked request ({wg.get('blocked_where')}).")
+                    self._send_json_error(400, wg.get("reason") or "Blocked by TokenSafe Wire Guard")
+                    return
+                if wg.get("quarantined"):
+                    payload["messages"] = messages
+                    try:
+                        proxy_tracker.record_event(
+                            session_id=proxy_session_id,
+                            event_type="WIRE_GUARD_QUARANTINE",
+                            original_tokens=int(wg.get("quarantined") or 0) * 100,
+                            optimized_tokens=0,
+                            details={"quarantined": wg["quarantined"],
+                                     "findings": (wg.get("findings") or [])[:5]},
+                        )
+                    except Exception:
+                        pass
+                    self._log(f"Wire guard quarantined {wg['quarantined']} tool result(s).")
+            except Exception:
+                pass
+
         # 1.4 Proxy image shrink: a screenshot is resent every turn, so an
         #     oversized image is rewritten once here — same picture, fewer
         #     vision tokens, invisible to the client. Fail-open.
@@ -1435,6 +1489,15 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                         # Anthropic upstream chains: Anthropic SSE -> chat chunks -> events.
                         responses_t = _OpenAISSEToResponsesTranslator(str(payload.get("model") or ""))
                         sse_t = _ChainedSSETranslator(sse_t, responses_t) if sse_t else responses_t
+                    wire_buf = None
+                    if wire_active and not client_responses:
+                        try:
+                            from tokensafe.proxy_pkg.wire_stream import WireSSEBuffer
+                            wire_buf = WireSSEBuffer(
+                                "anthropic" if client_anthropic else "openai", cwd=wire_cwd
+                            )
+                        except Exception:
+                            wire_buf = None
                     reader = getattr(resp, "read1", None) or resp.read
                     # Best-effort usage capture from the stream tail: Anthropic
                     # reports final usage in the trailing message_delta events.
@@ -1451,6 +1514,8 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                             chunk = resp.read()
                             if chunk:
                                 out = sse_t.feed(chunk) if sse_t else chunk
+                                if out and wire_buf is not None:
+                                    out = wire_buf.feed(out)
                                 if out:
                                     self.wfile.write(out)
                                     self.wfile.flush()
@@ -1462,14 +1527,41 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                             if len(sse_tail) > 65536:
                                 del sse_tail[: len(sse_tail) - 65536]
                         out = sse_t.feed(chunk) if sse_t else chunk
+                        if out and wire_buf is not None:
+                            out = wire_buf.feed(out)
                         if out:
                             self.wfile.write(out)
                             self.wfile.flush()
                     if sse_t:
                         tail = sse_t.flush()
+                        if tail and wire_buf is not None:
+                            tail = wire_buf.feed(tail)
                         if tail:
                             self.wfile.write(tail)
                             self.wfile.flush()
+                    if wire_buf is not None:
+                        wg_tail = wire_buf.flush()
+                        if wg_tail:
+                            self.wfile.write(wg_tail)
+                            self.wfile.flush()
+                        if wire_buf.blocked or wire_buf.unchecked:
+                            try:
+                                self._log(
+                                    f"Wire guard stream: blocked {wire_buf.blocked} tool call(s)"
+                                    + (", stopped screening (buffer overflow)" if wire_buf.unchecked else "")
+                                )
+                                if wire_buf.blocked:
+                                    proxy_tracker.record_event(
+                                        session_id=proxy_session_id,
+                                        event_type="WIRE_GUARD_BLOCK",
+                                        original_tokens=wire_buf.blocked * 50,
+                                        optimized_tokens=0,
+                                        details={"where": "response_stream",
+                                                 "kinds": wire_buf.kinds[:5],
+                                                 "reasons": wire_buf.reasons[:3]},
+                                    )
+                            except Exception:
+                                pass
                     # Parse the trailing usage from every dialect: a passthrough
                     # stream (openai client -> openai upstream) carries its usage
                     # chunk too, and skipping it left cache telemetry blind on
@@ -1558,6 +1650,30 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                                 ),
                                 ensure_ascii=False,
                             ).encode("utf-8")
+                        except Exception:
+                            pass
+                    if wire_active:
+                        try:
+                            from tokensafe.wire_guard import screen_response
+                            raw_wg = json.loads(resp_data.decode("utf-8"))
+                            wg_res = screen_response(raw_wg, cwd=wire_cwd)
+                            if wg_res.get("blocked"):
+                                resp_data = json.dumps(raw_wg, ensure_ascii=False).encode("utf-8")
+                                self._log(
+                                    f"Wire guard blocked {wg_res['blocked']} generated tool call(s)."
+                                )
+                                try:
+                                    proxy_tracker.record_event(
+                                        session_id=proxy_session_id,
+                                        event_type="WIRE_GUARD_BLOCK",
+                                        original_tokens=wg_res["blocked"] * 50,
+                                        optimized_tokens=0,
+                                        details={"where": "response",
+                                                 "kinds": wg_res.get("kinds") or [],
+                                                 "reasons": (wg_res.get("reasons") or [])[:3]},
+                                    )
+                                except Exception:
+                                    pass
                         except Exception:
                             pass
                     self.send_header("Content-Length", str(len(resp_data)))
