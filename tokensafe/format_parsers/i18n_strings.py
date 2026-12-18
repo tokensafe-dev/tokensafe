@@ -421,7 +421,8 @@ def render_digest(
         lines.append("# arrays: " + "; ".join(arrays[:8]))
 
     lines.append(
-        '# values: run_helper(action=\'dict\', command="show --locale <locale> --keys a.b[,c.d]", '
+        '# values: smart_read_file(path, keys=["a.b","c.d"]) or '
+        "run_helper(action='dict', command=\"show --locale <locale> --keys a.b[,c.d]\", "
         "root='<project>') or smart_read_file(start_line=..., end_line=...)"
     )
     return "\n".join(lines)
@@ -483,3 +484,46 @@ class StringCatalogReducer:
             return content, False
         _hash8, marker = stash_block(content, source="catalog")
         return f"{digest}\n{marker}" if marker else digest, True
+
+    @classmethod
+    def select(cls, content: str, wanted: List[str], filename: str = "") -> Optional[str]:
+        """Exact values for the keys the caller named, instead of the digest.
+
+        A name matches one leaf (`v2.homeHero.title`) or a prefix
+        (`v2.contextPage`, `landing.rows[0]`) and returns every leaf under it.
+        The whole file is stashed so a full restore is still one expand away.
+        """
+        entries, error = try_parse(content)
+        if error or not entries:
+            return None
+        normalized = [str(item).strip() for item in wanted or [] if str(item).strip()]
+        if not normalized:
+            return None
+        selected: List[CatalogEntry] = []
+        seen = set()
+        missing: List[str] = []
+        for want in normalized:
+            hits = [
+                entry for entry in entries
+                if entry.path == want
+                or entry.path.startswith(want + ".")
+                or entry.path.startswith(want + "[")
+            ]
+            if not hits:
+                missing.append(want)
+            for entry in hits:
+                if entry.path not in seen:
+                    seen.add(entry.path)
+                    selected.append(entry)
+        _hash8, marker = stash_block(content, source="catalog")
+        lines = [
+            f"# [TokenSafe Catalog Selection: file={os.path.basename(filename) or 'catalog'} | "
+            f"{len(selected)} of {len(entries)} keys | asked {len(normalized)}]"
+        ]
+        for entry in selected:
+            lines.append(f"{entry.path} = {entry.value!r}  # line {entry.line}")
+        if missing:
+            lines.append("# not found: " + ", ".join(missing[:20]))
+        if marker:
+            lines.append(marker)
+        return "\n".join(lines)

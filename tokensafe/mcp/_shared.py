@@ -741,7 +741,7 @@ def _multi_repo_child_hint(bases: Any, raw_path: Any) -> Tuple[Optional[Dict[str
         children = fget("_multi_repo_children", _multi_repo_children)(base)
         if not children:
             continue
-        exists_in = [c for c in children if os_mod.path.isfile(os_mod.path.join(base, c, raw))]
+        exists_in = [c for c in children if os_mod.path.exists(os_mod.path.join(base, c, raw))]
         if len(exists_in) == 1:
             example = {"root": os_mod.path.join(base, exists_in[0]), "path": raw}
             break
@@ -753,7 +753,7 @@ def _multi_repo_child_hint(bases: Any, raw_path: Any) -> Tuple[Optional[Dict[str
         if len(close) != 1:
             import difflib
             close = difflib.get_close_matches(first, children, n=1, cutoff=0.5)
-        if len(close) == 1 and os_mod.path.isfile(os_mod.path.join(base, close[0], rest)):
+        if len(close) == 1 and os_mod.path.exists(os_mod.path.join(base, close[0], rest)):
             if note is None:
                 note = f"did you mean '{close[0]}/{rest}' (repo '{close[0]}' under '{base}')?"
             if example is None:
@@ -2589,7 +2589,7 @@ def _expand_page_bytes() -> int:
 
 def _expand_page_lines(text: str, offset: int, budget: int) -> int:
     """How many lines of `text` from `offset` fit one page, footer included."""
-    room = budget - 160  # the "[TokenSafe: lines A-B of T — call expand_ref with offset=N …]" line
+    room = budget - 220  # the "[TokenSafe: lines A-B of T (hash H) — next page: run_helper(...)]" line
     count = 0
     used = 0
     for line in text.splitlines()[offset:]:

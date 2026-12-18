@@ -137,6 +137,32 @@ class TestFooterPiggyback(unittest.TestCase):
         with patch.dict(os.environ, {"TOKENSAFE_FOOTER_PIGGYBACK": "1"}):
             self.assertTrue(self.protocol._footer_piggyback_enabled())
 
+    def test_call_context_accepts_the_bound_conversation(self):
+        """The transport thread reads the binding from CallContext after the
+        worker sets it; a missing __slots__ entry made every assignment a
+        silent AttributeError and the footer never piggybacked."""
+        from tokensafe.call_context import CallContext
+        ctx = CallContext("smart_read_file")
+        ctx.host_conversation_id = "conv-p"
+
+        class _Call:
+            pass
+
+        call = _Call()
+        call.ctx = ctx
+        self.assertEqual(self.protocol._call_conversation(call), "conv-p")
+
+    def test_handle_tool_call_hands_the_binding_to_the_context(self):
+        from tokensafe import call_context
+        from tokensafe.mcp import protocol
+        ctx = call_context.CallContext("scoped_search")
+        with patch("tokensafe.host_session.resolve_conversation_details",
+                   return_value=("conv-p", True, "tool_marker")):
+            with call_context.bind(ctx):
+                protocol.handle_tool_call("zz_probe_noop", {})
+        self.assertEqual(ctx.host_conversation_id, "conv-p")
+        self.assertEqual(protocol._call_conversation(type("C", (), {"ctx": ctx})()), "conv-p")
+
 
 class TestFooterUnits(unittest.TestCase):
     """The footer shows tokens only (no dollar guess) and scales to billions."""

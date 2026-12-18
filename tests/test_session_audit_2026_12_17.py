@@ -210,6 +210,11 @@ class MultiRepoRootHintTest(unittest.TestCase):
     def test_unknown_path_gives_no_hint(self):
         self.assertEqual(_shared._multi_repo_child_hint([self.root], "nope/x.ts"), (None, None))
 
+    def test_unique_child_directory_is_suggested(self):
+        os.makedirs(os.path.join(self.root, "tokensafe-site", "scripts"), exist_ok=True)
+        example, _note = _shared._multi_repo_child_hint([self.root], "scripts")
+        self.assertEqual(example, {"root": os.path.join(self.root, "tokensafe-site"), "path": "scripts"})
+
     def test_folder_with_one_repo_binds_to_it(self):
         with tempfile.TemporaryDirectory() as container:
             only = os.path.join(container, "only")

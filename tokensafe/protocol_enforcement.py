@@ -797,6 +797,32 @@ def multi_edit_verdict(tool_name: str, tool_input: Dict[str, Any] = None,
                            workspace, str(tool_name or ""))
 
 
+def _native_edit_ready_payload(payload: Dict[str, Any], path: str) -> str:
+    """A ready apply_edits call built from the native Edit fields just sent.
+
+    ZCode batches several native Edit calls in one message and every denial
+    cost a round-trip; re-shaping the same fields removes the guesswork.
+    """
+    old = payload.get("old_string")
+    new = payload.get("new_string")
+    if not (isinstance(old, str) and isinstance(new, str)):
+        return ""
+    if len(old) + len(new) > 1500:
+        return (
+            " The call you sent maps 1:1: apply_edits(edits=[{path: <file_path>, "
+            "hunks: [{target: <old_string as array of lines>, "
+            "replacement: <new_string as array of lines>}]}])."
+        )
+    hunk: Dict[str, Any] = {
+        "target": old.split("\n"),
+        "replacement": new.split("\n"),
+    }
+    if payload.get("replace_all"):
+        hunk["replace_all"] = True
+    ready = [{"path": path or "<file_path>", "hunks": [hunk]}]
+    return " Ready payload (call apply_edits with): edits=" + json.dumps(ready, ensure_ascii=False)
+
+
 def native_edit_verdict(tool_name: str, tool_input: Dict[str, Any] = None,
                         workspace: str = "", session_id: str = "",
                         tracker: Optional[Any] = None) -> Dict[str, Any]:
@@ -835,7 +861,7 @@ def native_edit_verdict(tool_name: str, tool_input: Dict[str, Any] = None,
         "run in the same call. Do not retry Edit file by file: collect every file of "
         "this turn into ONE apply_edits call (a top-level `path` shorthand fills "
         "edits[i].path)."
-    )
+    ) + _native_edit_ready_payload(payload, path)
     advisory = (
         "[TokenSafe MCP protocol] Native Edit auto-redirect: in strict mode a workspace "
         "edit is routed to tokensafe:apply_edits — pass the same hunks as "

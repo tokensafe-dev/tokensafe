@@ -2565,9 +2565,17 @@ class MetricsTracker:
                 wiring_notice = str(notice.get("text") or "") or None
         except Exception:
             wiring_notice = None
+        install_notice = None
+        try:
+            from tokensafe.install_drift import notice as _install_drift_notice
+            install_notice = _install_drift_notice(
+                _server_version, os.path.realpath(root) if root else "")
+        except Exception:
+            install_notice = None
         return {
             "basis": basis,
             "server_version": _server_version,
+            "install_notice": install_notice,
             "wiring_notice": wiring_notice,
             "saved_tokens": turn_saved,
             "estimated_saved_tokens": turn_saved_estimated,
@@ -2915,9 +2923,16 @@ class MetricsTracker:
                     mark_wiring_notice_seen(conv)
         except Exception:
             wiring_notice = None
+        install_notice = None
+        try:
+            from tokensafe.install_drift import notice as _install_drift_notice
+            install_notice = _install_drift_notice(_server_version, wanted_root)
+        except Exception:
+            install_notice = None
         return {
             "basis": basis,
             "server_version": _server_version,
+            "install_notice": install_notice,
             "wiring_notice": wiring_notice,
             "saved_tokens": turn_saved,
             "estimated_saved_tokens": turn_saved_estimated,

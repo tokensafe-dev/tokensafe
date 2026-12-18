@@ -427,6 +427,35 @@ class TestCoverageAndSurfaces(CatalogRepoMixin, unittest.TestCase):
         self.assertIn("TOCP Raw Slice: lines 1-", text)
         self.assertNotIn("Catalog Digest", text)
 
+    def test_force_full_returns_the_raw_catalog_not_the_digest(self):
+        from tokensafe.mcp_server import handle_tool_call
+        path = self.write("ru", "landing.ts", BASE_TS)
+        result = handle_tool_call("smart_read_file", {"path": path, "force_full": True})
+        text = result["content"][0]["text"]
+        self.assertNotIn("Catalog Digest", text)
+        self.assertIn(BASE_TS.splitlines()[0], text)
+
+    def test_keys_filter_returns_exact_values_instead_of_the_digest(self):
+        from tokensafe.mcp_server import handle_tool_call
+        path = self.write("ru", "landing.ts", BASE_TS)
+        result = handle_tool_call("smart_read_file", {"path": path, "keys": ["landing.hero.title1"]})
+        text = result["content"][0]["text"]
+        self.assertNotIn("Catalog Digest", text)
+        self.assertIn("landing.hero.title1", text)
+        self.assertIn("You pay for lines nobody reads.", text)
+        self.assertIn("1 of", text)
+        self.assertNotIn("landing.footer", text)
+
+    def test_keys_filter_accepts_a_prefix_and_comma_string(self):
+        from tokensafe.mcp_server import handle_tool_call
+        path = self.write("ru", "landing.ts", BASE_TS)
+        result = handle_tool_call("smart_read_file", {"path": path, "key": "landing.hero,landing.nope"})
+        text = result["content"][0]["text"]
+        self.assertIn("landing.hero.deck", text)
+        self.assertIn("landing.hero.title1", text)
+        self.assertNotIn("landing.footer.note", text)
+        self.assertIn("# not found: landing.nope", text)
+
     def test_digest_advises_the_real_show_syntax(self):
         from tokensafe.mcp_server import handle_tool_call
         path = self.write("ru", "landing.ts", BASE_TS)

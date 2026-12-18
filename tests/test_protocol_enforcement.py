@@ -255,6 +255,28 @@ class TestStrictVerdicts(_EnvTest):
             self.assertEqual(verdict["decision"], "deny")
             self.assertIn("apply_edits", verdict["reason"])
 
+    def test_native_edit_denial_carries_a_ready_apply_edits_payload(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _fresh_env(tmp)
+            ws = os.path.join(tmp, "ws")
+            os.makedirs(ws)
+            target = os.path.join(ws, "mod.py")
+            with open(target, "w", encoding="utf-8") as f:
+                f.write("x = 1\n")
+            os.environ["TOKENSAFE_MCP_ENFORCEMENT"] = "deny"
+            verdict = pe.native_edit_verdict(
+                "Edit",
+                {"file_path": target, "old_string": "x = 1", "new_string": "x = 2\ny = 3"},
+                workspace=ws, session_id="s9b",
+            )
+            self.assertEqual(verdict["decision"], "deny")
+            reason = verdict["reason"]
+            self.assertIn("Ready payload", reason)
+            payload = json.loads(reason.split("Ready payload (call apply_edits with): edits=", 1)[1])
+            self.assertEqual(payload[0]["path"], target)
+            self.assertEqual(payload[0]["hunks"][0]["target"], ["x = 1"])
+            self.assertEqual(payload[0]["hunks"][0]["replacement"], ["x = 2", "y = 3"])
+
     def test_native_edit_allows_mcp_tools_and_outside_workspace(self):
         with tempfile.TemporaryDirectory() as tmp:
             _fresh_env(tmp)

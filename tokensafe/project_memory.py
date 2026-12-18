@@ -16,6 +16,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import time
 import uuid
 from typing import Any, Dict, List, Optional
@@ -134,22 +135,137 @@ def _normalize_files(root: str, files: Optional[List[str]]) -> List[str]:
     return out[:20]
 
 
-def _command_kind(cmd: str) -> str:
-    lowered = cmd.lower()
-    if any(token in lowered for token in ("test", "pytest", "unittest", "vitest", "jest", "go test", "cargo test")):
-        return "test"
-    if any(token in lowered for token in ("build", "compile", "bundle", "tsc", "go build", "cargo build", "make")):
-        return "build"
-    if any(token in lowered for token in ("lint", "ruff", "eslint", "flake8", "mypy", "typecheck")):
-        return "lint"
-    if any(token in lowered for token in ("dev", "serve", "start", "watch")):
-        return "dev"
-    if any(token in lowered for token in ("install", "npm i", "npm ci", "pip install", "bun add", "pnpm add")):
-        return "install"
-    if lowered.startswith(("git ", "gh ")):
-        return "git"
-    return "other"
+# Commands are classified by the program that actually runs, per shell segment:
+# a substring check saw "unittest discover" inside `ps aux | grep ...` and filed
+# a process listing as a known-good test command (2026-12-18 transcript).
+_SHELL_WRAPPERS = frozenset({"sudo", "time", "nohup", "exec", "command", "env"})
+_RUNNER_WRAPPERS = frozenset({"npx", "bunx", "pnpx"})
+_VIEWER_PROGRAMS = frozenset({
+    "ps", "grep", "egrep", "fgrep", "rg", "ag", "ack", "head", "tail", "cat", "ls",
+    "find", "sed", "awk", "gawk", "wc", "sort", "uniq", "cut", "tr", "echo", "printf",
+    "true", "false", "which", "type", "file", "stat", "du", "df", "date", "sleep",
+    "kill", "pkill", "pgrep", "pwd", "tree", "less", "more", "top", "lsof", "netstat",
+    "xargs", "set", "export", "cd", "pushd", "popd", "id", "whoami", "uname", "open",
+})
+_TEST_PROGRAMS = frozenset({
+    "pytest", "py.test", "vitest", "jest", "phpunit", "rspec", "tox", "nosetests",
+    "ava", "mocha", "ctest", "playwright",
+})
+_LINT_PROGRAMS = frozenset({
+    "eslint", "ruff", "flake8", "mypy", "pyright", "biome", "stylelint",
+    "golangci-lint", "prettier",
+})
+_BUILD_PROGRAMS = frozenset({"tsc", "webpack", "esbuild", "rollup", "parcel", "swc"})
+_DEV_PROGRAMS = frozenset({
+    "vite", "nodemon", "uvicorn", "gunicorn", "flask", "streamlit", "hugo", "jekyll",
+})
+_SCRIPT_TOKENS = (
+    ("test", ("test", "pytest", "unittest", "vitest", "jest", "spec")),
+    ("build", ("build", "compile", "bundle")),
+    ("lint", ("lint", "ruff", "eslint", "flake8", "mypy", "typecheck")),
+    ("dev", ("dev", "serve", "start", "watch")),
+    ("install", ("install", "add")),
+)
 
+
+def _script_kind(script: str) -> str:
+    lowered = str(script or "").lower()
+    if not lowered:
+        return ""
+    for kind, tokens in _SCRIPT_TOKENS:
+        if any(token in lowered for token in tokens):
+            return kind
+    return ""
+
+
+def _first_positional(rest: List[str]) -> str:
+    for word in rest:
+        if not word.startswith("-"):
+            return word
+    return ""
+
+
+def _runner_kind(prog: str, rest: List[str]) -> str:
+    pos = _first_positional(rest)
+    if prog in _TEST_PROGRAMS:
+        return "test"
+    if prog in ("python", "python3", "py", "node") and "-m" in rest:
+        idx = rest.index("-m")
+        module = rest[idx + 1] if idx + 1 < len(rest) else ""
+        return "test" if module in ("pytest", "unittest", "nose", "tox") else ""
+    if prog in ("go", "cargo", "dotnet", "mvn", "mvnw", "gradle", "gradlew", "mix", "rake", "swift", "zig", "deno"):
+        if pos == "test":
+            return "test"
+        if pos in ("build", "b"):
+            return "build"
+        if prog == "cargo" and pos == "clippy":
+            return "lint"
+        if pos in ("install", "add", "get", "fetch"):
+            return "install"
+        return ""
+    if prog in ("npm", "pnpm", "yarn", "bun"):
+        if not pos:
+            return ""
+        if pos in ("test", "t"):
+            return "test"
+        if pos in ("install", "i", "ci", "add", "uninstall", "remove", "update", "up"):
+            return "install"
+        if pos in ("exec", "dlx", "x"):
+            idx = rest.index(pos)
+            tail = rest[idx + 1:]
+            return _runner_kind(os.path.basename(tail[0]).lower(), tail[1:]) if tail else ""
+        if pos == "run":
+            script = next((w for w in rest[rest.index("run") + 1:] if not w.startswith("-")), "")
+            return _script_kind(script)
+        return _script_kind(pos)
+    if prog in ("make", "just"):
+        return _script_kind(pos)
+    if prog in _BUILD_PROGRAMS:
+        if prog == "tsc" and "--noemit" in rest:
+            return "lint"
+        return "build"
+    if prog in _LINT_PROGRAMS:
+        return "lint"
+    if prog in _DEV_PROGRAMS:
+        if prog == "vite":
+            return "build" if pos == "build" else "dev"
+        return "dev"
+    if prog == "next":
+        return "build" if pos == "build" else ("lint" if pos == "lint" else "dev")
+    if prog in ("pip", "pip3", "poetry", "uv"):
+        return "install" if pos in ("install", "add", "sync") else ""
+    if prog in ("brew", "apt", "apt-get", "gem"):
+        return "install" if pos == "install" else ""
+    if prog in ("git", "gh"):
+        return "git"
+    return ""
+
+
+def _command_kind(cmd: str) -> str:
+    """Classify by the program that actually runs, segment by segment."""
+    for segment in re.split(r"\s*(?:&&|\|\||;|\|)\s*", str(cmd or "")):
+        words = segment.strip().split()
+        while words:
+            head = words[0]
+            if head in _SHELL_WRAPPERS:
+                words.pop(0)
+                continue
+            if "=" in head and not head.startswith("-") and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", head):
+                words.pop(0)
+                continue
+            break
+        if not words:
+            continue
+        prog = os.path.basename(words[0]).lower()
+        rest = [word.lower() for word in words[1:]]
+        while prog in _RUNNER_WRAPPERS and rest:
+            prog = os.path.basename(rest.pop(0)).lower()
+        if prog in _VIEWER_PROGRAMS:
+            continue
+        kind = _runner_kind(prog, rest)
+        if kind:
+            return kind
+    return "other"
 
 def _prune_data(data: Dict[str, Any]) -> List[Dict[str, Any]]:
     """Drop noise rows and expired candidates in place; return what was dropped."""

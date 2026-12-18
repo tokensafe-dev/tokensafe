@@ -539,6 +539,15 @@ def handle_context_budget(name: str, args: dict, tracker: Any, quota: dict, is_q
         "status": "warming",
         "note": "the full environment audit is running in the background; call budget again in a few seconds",
     }
+    try:
+        from tokensafe.install_drift import notice as _install_drift_notice
+        from tokensafe.mcp_status import serving_version as _serving_version
+        from tokensafe.version_checker import CURRENT_VERSION as _current_version
+        serving = _serving_version() or _current_version
+        budget_root = str(args.get("root") or args.get("project_path") or "") or fget("_workspace_root", _workspace_root)()
+        budget["install_notice"] = _install_drift_notice(serving, budget_root)
+    except Exception:
+        pass
     return {"content": [{"type": "text", "text": fget("json", json).dumps(budget, indent=2, ensure_ascii=False)}]}
 
 
@@ -1037,6 +1046,43 @@ def handle_expand_ref(name: str, args: dict, tracker: Any, quota: dict, is_quota
                 "isError": True,
                 "content": [{"type": "text", "text": f"Error: Stashed reference '{raw_hash}' not found or expired (retention is 7 days)."}]
             }
+        query = str(args.get("query") or args.get("grep") or args.get("pattern") or "").strip()
+        if query:
+            # Filter instead of paging: a 400-line catalog restored in 3 pages took
+            # 10 expands in the 2026-12-18 transcript when only a few keys were
+            # wanted. Matching lines keep their original line numbers; offset and
+            # limit walk the match list.
+            terms = [term for term in query.lower().split() if term]
+            all_lines = full.splitlines()
+            matches = [
+                (lineno, line) for lineno, line in enumerate(all_lines, 1)
+                if all(term in line.lower() for term in terms)
+            ]
+            if not matches:
+                return {"content": [{"type": "text", "text": (
+                    f"[TokenSafe: no line of {raw_hash} matches '{query}' ({len(all_lines)} lines in the block)]"
+                )}]}
+            page_budget = fget("_expand_page_bytes", _expand_page_bytes)()
+            selected = matches[offset:offset + limit] if limit is not None else matches[offset:]
+            rendered: List[str] = []
+            used = 0
+            for lineno, line in selected:
+                piece = f"{lineno}: {line}"
+                size = fget("_wire_bytes", _wire_bytes)(piece + "\n")
+                if rendered and used + size > page_budget - 220:
+                    break
+                rendered.append(piece)
+                used += size
+            first_match = offset + 1
+            last_match = offset + len(rendered)
+            footer = f"\n[TokenSafe: {len(matches)} of {len(all_lines)} lines match '{query}'"
+            if last_match < len(matches):
+                footer += (
+                    f" — matches {first_match}-{last_match}; more: run_helper(action=\"expand\", "
+                    f"hash=\"{raw_hash}\", query=\"{query}\", offset={last_match})"
+                )
+            footer += "]"
+            return {"content": [{"type": "text", "text": "\n".join(rendered) + footer}]}
         # One page per response (v5.8.0): an uncapped restore was cut in
         # the middle by the host above ~10K chars — 15 of 28 expands in the
         # 2026-12-04 transcripts. A block that fits still comes back exact.
@@ -1058,13 +1104,24 @@ def handle_expand_ref(name: str, args: dict, tracker: Any, quota: dict, is_quota
             start_line = offset + 1 if total_lines else 0
             end_line = min(total_lines, offset + (total_lines - offset if limit is None else limit))
             if content:
-                content += (
-                    f"\n[TokenSafe: lines {start_line}-{end_line} of {total_lines}"
-                    + (f" — call expand_ref with offset={end_line} for the rest]"
-                       if end_line < total_lines else "]")
-                )
+                if end_line < total_lines:
+                    # The hash and a callable tool name belong in the footer:
+                    # the bare `expand_ref` name is not in every host's tool list
+                    # (ZCode hides it) and without the hash a retry guesses the
+                    # block from memory (2026-12-18 transcript).
+                    content += (
+                        f"\n[TokenSafe: lines {start_line}-{end_line} of {total_lines} "
+                        f"(hash {raw_hash}) — next page: run_helper(action=\"expand\", "
+                        f"hash=\"{raw_hash}\", offset={end_line})]"
+                    )
+                else:
+                    content += f"\n[TokenSafe: lines {start_line}-{end_line} of {total_lines}]"
             else:
-                content = f"[TokenSafe: offset {offset} is past the end ({total_lines} lines)]"
+                last_index = max(0, total_lines - 1)
+                content = (
+                    f"[TokenSafe: offset {offset} is past the end ({total_lines} lines); "
+                    f"offset is a 0-based line number (0-{last_index})]"
+                )
         return {"content": [{"type": "text", "text": content}]}
     except Exception as e:
         return fget("_fallback_error", _fallback_error)("expand_ref", f"cannot retrieve stashed ref: {e}")

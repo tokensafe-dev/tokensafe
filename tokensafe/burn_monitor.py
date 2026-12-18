@@ -995,6 +995,7 @@ def get_burn_warnings(
     source: str = "",
     repeat_cooldown_seconds: float = 1800.0,
     max_tokens: int = 0,
+    max_cooldown_seconds: float = 21600.0,
 ) -> Optional[str]:
     """Returns a concise formatted burn alert banner (rate-limited per session+code), or None.
 
@@ -1006,7 +1007,9 @@ def get_burn_warnings(
     Two dedupe layers: each code waits `cooldown_seconds`, and an identical
     banner (same numbers as the last one the model saw) stays quiet for
     `repeat_cooldown_seconds` — re-injecting the same block every cooldown
-    tick only pays its tokens again. `max_tokens` caps the banner: bullets are
+    tick only pays its tokens again. A code that keeps emitting the same
+    message doubles its own wait per emission, up to `max_cooldown_seconds`
+    (changing numbers reset the wait). `max_tokens` caps the banner: bullets are
     dropped from the end before the header is ever cut."""
     snap = collect_live_burn_snapshot(
         agent=agent, session_id=session_id, transcript_path=transcript_path, home_dir=home_dir
@@ -1041,11 +1044,30 @@ def get_burn_warnings(
     fresh: List[Dict[str, str]] = []
     sess_key = session_id or os.path.basename((snap or {}).get("file_path") or "default")
     pending: Dict[str, Any] = {}
+    prev_codes: Dict[str, Dict[str, Any]] = {}
     for w in warnings:
         key = f"{sess_key}:{w['code']}"
-        if cooldown_seconds <= 0 or (now - _dedup_ts(state.get(key))) >= cooldown_seconds:
+        entry = state.get(key)
+        prev_repeats = 0
+        prev_msg = ""
+        if isinstance(entry, dict):
+            try:
+                prev_repeats = int(entry.get("repeats") or 0)
+            except (TypeError, ValueError):
+                prev_repeats = 0
+            prev_msg = str(entry.get("msg") or "")
+        msg = str(w.get("message") or "")
+        # An unchanged warning already emitted N times waits N doublings before
+        # it nags again: the same advice at the same numbers earns no re-read.
+        wait = cooldown_seconds
+        if wait > 0 and prev_msg and prev_msg == msg and prev_repeats > 0:
+            wait = wait * (2 ** min(prev_repeats, 8))
+            if max_cooldown_seconds > 0:
+                wait = min(wait, max_cooldown_seconds)
+        if cooldown_seconds <= 0 or (now - _dedup_ts(entry)) >= wait:
             fresh.append(w)
-            pending[key] = {"ts": now, "msg": str(w.get("message") or "")}
+            pending[key] = {"ts": now, "msg": msg, "repeats": prev_repeats}
+            prev_codes[key] = {"repeats": prev_repeats, "msg": prev_msg}
 
     if not fresh:
         return None
@@ -1068,6 +1090,13 @@ def get_burn_warnings(
         and prev.get("hash") == banner_hash
         and (now - _dedup_ts(prev)) < repeat_cooldown_seconds
     )
+    if not unchanged:
+        # Only a warning the model actually sees counts toward its repeat count;
+        # a suppressed banner leaves the streak where it was.
+        for key, entry in pending.items():
+            seen = prev_codes.get(key) or {}
+            same = bool(seen.get("msg")) and seen.get("msg") == entry.get("msg")
+            entry["repeats"] = int(seen.get("repeats") or 0) + 1 if same else 0
     state.update(pending)
     if not unchanged and cooldown_seconds > 0:
         state[banner_key] = {"ts": now, "hash": banner_hash}

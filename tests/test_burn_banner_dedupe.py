@@ -69,6 +69,44 @@ class BurnBannerDedupeTest(unittest.TestCase):
         self.now[0] = 1400.0
         self.assertIsNotNone(self._warn(cooldown_seconds=300, repeat_cooldown_seconds=0))
 
+    def test_identical_warning_backs_off_between_emissions(self):
+        single = [{"code": "context_bloat", "message": "Context is 112,536 tokens (56% of window)."}]
+        self.warnings[:] = single
+        self.assertIsNotNone(self._warn(cooldown_seconds=300, repeat_cooldown_seconds=0))
+        # Same numbers: the wait doubles on every emission of the same text.
+        self.now[0] = 1300.0
+        self.assertIsNotNone(self._warn(cooldown_seconds=300, repeat_cooldown_seconds=0))
+        self.now[0] = 1750.0
+        self.assertIsNone(self._warn(cooldown_seconds=300, repeat_cooldown_seconds=0))
+        self.now[0] = 1901.0
+        self.assertIsNotNone(self._warn(cooldown_seconds=300, repeat_cooldown_seconds=0))
+        self.now[0] = 3100.0
+        self.assertIsNone(self._warn(cooldown_seconds=300, repeat_cooldown_seconds=0))
+        self.now[0] = 3102.0
+        self.assertIsNotNone(self._warn(cooldown_seconds=300, repeat_cooldown_seconds=0))
+
+    def test_changed_numbers_reset_the_backoff(self):
+        single = [{"code": "context_bloat", "message": "Context is 112,536 tokens (56% of window)."}]
+        self.warnings[:] = single
+        self.assertIsNotNone(self._warn(cooldown_seconds=300, repeat_cooldown_seconds=0))
+        self.now[0] = 1300.0
+        self.assertIsNotNone(self._warn(cooldown_seconds=300, repeat_cooldown_seconds=0))
+        self.now[0] = 1600.0
+        self.assertIsNone(self._warn(cooldown_seconds=300, repeat_cooldown_seconds=0))
+        self.warnings[0]["message"] = "Context is 150,000 tokens (75% of window)."
+        self.assertIsNotNone(self._warn(cooldown_seconds=300, repeat_cooldown_seconds=0))
+
+    def test_backoff_is_capped(self):
+        single = [{"code": "context_bloat", "message": "Context is 112,536 tokens (56% of window)."}]
+        self.warnings[:] = single
+        self.assertIsNotNone(self._warn(cooldown_seconds=300, repeat_cooldown_seconds=0, max_cooldown_seconds=500))
+        self.now[0] = 1300.0
+        self.assertIsNotNone(self._warn(cooldown_seconds=300, repeat_cooldown_seconds=0, max_cooldown_seconds=500))
+        self.now[0] = 1600.0
+        self.assertIsNone(self._warn(cooldown_seconds=300, repeat_cooldown_seconds=0, max_cooldown_seconds=500))
+        self.now[0] = 1801.0
+        self.assertIsNotNone(self._warn(cooldown_seconds=300, repeat_cooldown_seconds=0, max_cooldown_seconds=500))
+
 
 if __name__ == "__main__":
     unittest.main()

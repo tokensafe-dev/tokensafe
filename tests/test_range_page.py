@@ -215,8 +215,10 @@ class ExpandPageTest(unittest.TestCase):
     def test_a_large_expand_is_paged_and_never_exceeds_the_budget(self):
         text = self._expand()
         self.assertLessEqual(mcp._wire_bytes(text), mcp._expand_page_bytes())
-        match = re.search(r"\[TokenSafe: lines 1-(\d+) of 600 — call expand_ref with offset=(\d+) for the rest\]$", text)
-        self.assertIsNotNone(match, text[-120:])
+        match = re.search(
+            r"\[TokenSafe: lines 1-(\d+) of 600 \(hash " + re.escape(self.hash8) + r"\) — next page: "
+            r"run_helper\(action=\"expand\", hash=\"" + re.escape(self.hash8) + r"\", offset=(\d+)\)\]$", text)
+        self.assertIsNotNone(match, text[-160:])
         self.assertEqual(match.group(1), match.group(2))
         self.assertLess(int(match.group(1)), 600)
 
@@ -227,7 +229,7 @@ class ExpandPageTest(unittest.TestCase):
             text = self._expand(offset=offset)
             body, _, footer = text.rpartition("\n[TokenSafe: lines ")
             parts.append(body)
-            if "for the rest]" not in footer:
+            if "next page:" not in footer:
                 break
             offset = int(re.search(r"offset=(\d+)", footer).group(1))
         self.assertEqual("".join(parts), self.BLOCK)
@@ -242,17 +244,40 @@ class ExpandPageTest(unittest.TestCase):
     def test_an_explicit_limit_above_the_page_is_reduced(self):
         text = self._expand(limit=5000)
         self.assertLessEqual(mcp._wire_bytes(text), mcp._expand_page_bytes())
-        self.assertIn("for the rest]", text)
+        self.assertIn("next page:", text)
 
     def test_a_small_explicit_limit_is_honoured_as_before(self):
         text = self._expand(limit=5)
-        self.assertTrue(text.endswith("[TokenSafe: lines 1-5 of 600 — call expand_ref with offset=5 for the rest]"))
+        self.assertTrue(text.endswith(
+            f"[TokenSafe: lines 1-5 of 600 (hash {self.hash8}) — next page: "
+            f"run_helper(action=\"expand\", hash=\"{self.hash8}\", offset=5)]"))
         self.assertEqual(text.count("\n"), 5 + 1)
 
     def test_run_helper_expand_pages_the_same_way(self):
         res = mcp.handle_tool_call("run_helper", {"action": "expand", "hash": self.hash8})
         self.assertLessEqual(mcp._wire_bytes(res["content"][0]["text"]), mcp._expand_page_bytes())
-        self.assertIn("call expand_ref with offset=", res["content"][0]["text"])
+        self.assertIn("next page: run_helper(action=\"expand\", hash=\"" + self.hash8, res["content"][0]["text"])
+
+    def test_past_end_offset_says_it_is_a_zero_based_line_number(self):
+        text = self._expand(offset=600)
+        self.assertIn("offset 600 is past the end (600 lines)", text)
+        self.assertIn("0-based line number (0-599)", text)
+
+    def test_query_returns_only_matching_lines_with_their_line_numbers(self):
+        text = self._expand(query="line 00042")
+        self.assertIn("43: line 00042", text)
+        self.assertNotIn("line 00041", text)
+        self.assertIn("1 of 600 lines match 'line 00042'", text)
+
+    def test_query_with_no_match_says_so(self):
+        text = self._expand(query="nope-not-there")
+        self.assertIn("no line of", text)
+        self.assertIn("600 lines in the block", text)
+
+    def test_query_matches_are_paged_by_offset(self):
+        text = self._expand(query="line 000", limit=2)
+        self.assertIn("matches 1-2; more: run_helper(action=\"expand\"", text)
+        self.assertIn("offset=2", text)
 
     def test_a_missing_reference_is_still_an_error(self):
         res = mcp.handle_tool_call("expand_ref", {"hash": "deadbeef"})

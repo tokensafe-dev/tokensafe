@@ -46,12 +46,23 @@ class CallCancelled(BaseException):
 class CallContext:
     """Cancellation state of one tools/call, shared by supervisor and runner."""
 
-    __slots__ = ("tool_name", "deadline", "reason", "write_phase_done", "write_phase_done_at", "_cancelled")
+    __slots__ = (
+        "tool_name",
+        "deadline",
+        "reason",
+        "write_phase_done",
+        "write_phase_done_at",
+        "host_conversation_id",
+        "_cancelled",
+    )
 
     def __init__(self, tool_name: str = "", deadline: Optional[float] = None):
         self.tool_name = tool_name
         self.deadline = deadline  # time.monotonic() value, or None
         self.reason = ""
+        # Set by the tool-call worker once PreToolUse resolved the host session;
+        # read on the transport thread to piggyback the turn footer.
+        self.host_conversation_id = ""
         # Set once a write call's bytes are on disk (apply_edits before verify).
         self.write_phase_done = False
         # time.monotonic() of that moment: the EOF drain gives the reply this

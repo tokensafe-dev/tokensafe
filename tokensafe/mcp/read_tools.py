@@ -1366,6 +1366,18 @@ def _oumv_read_hint(args: dict, result: dict) -> str:
         return ""
 
 
+def _catalog_key_filter(args: dict) -> List[str]:
+    """`keys=[...]` or `key="a.b,c.d"`: the i18n keys the caller named."""
+    raw = args.get("keys")
+    if raw is None:
+        raw = args.get("key")
+    if raw is None:
+        return []
+    if isinstance(raw, (list, tuple)):
+        return [str(item).strip() for item in raw if str(item).strip()][:64]
+    return [part.strip() for part in str(raw).replace("\n", ",").split(",") if part.strip()][:64]
+
+
 def handle_smart_read_file(name: str, args: dict, tracker: Any, quota: dict, is_quota_exceeded: bool) -> dict:
     result = _handle_smart_read_file_core(name, args, tracker, quota, is_quota_exceeded)
     hint = _oumv_read_hint(args if isinstance(args, dict) else {}, result)
@@ -1665,7 +1677,7 @@ def _handle_smart_read_file_core(name: str, args: dict, tracker: Any, quota: dic
     # Bloated lockfiles (package-lock.json, Cargo.lock, poetry.lock, pnpm-lock.yaml):
     # Extract compact dependency bill with reversible hash anchor instead of a 30k token dump.
     from tokensafe.format_parsers.lockfiles import LockfileReducer
-    if LockfileReducer.is_lockfile(path) and start_line is None and end_line is None:
+    if LockfileReducer.is_lockfile(path) and start_line is None and end_line is None and not force_full:
         try:
             with open(path, "r", encoding="utf-8", errors="replace") as f:
                 raw_lock_text = f.read()
@@ -1687,7 +1699,7 @@ def _handle_smart_read_file_core(name: str, args: dict, tracker: Any, quota: dic
     # Tabular and database dump files (CSV, TSV, SQL, HAR):
     # Extract schema, data types, and sample rows instead of dumping 10k rows into context.
     from tokensafe.format_parsers.tabular import TabularReducer
-    if TabularReducer.is_tabular_or_dump(path) and start_line is None and end_line is None:
+    if TabularReducer.is_tabular_or_dump(path) and start_line is None and end_line is None and not force_full:
         try:
             with open(path, "r", encoding="utf-8", errors="replace") as f:
                 raw_data_text = f.read()
@@ -1720,10 +1732,25 @@ def _handle_smart_read_file_core(name: str, args: dict, tracker: Any, quota: dic
     # named a line range: that is a read (v5.8.0; the digest used to come back
     # for it too, while advising exactly that ranged read).
     from tokensafe.format_parsers.i18n_strings import StringCatalogReducer
-    if StringCatalogReducer.is_string_catalog(path) and start_line is None and end_line is None:
+    if StringCatalogReducer.is_string_catalog(path) and start_line is None and end_line is None and not force_full:
         try:
             with open(path, "r", encoding="utf-8", errors="replace") as f:
                 raw_cat_text = f.read()
+            wanted_keys = _catalog_key_filter(args)
+            if wanted_keys:
+                selected_cat = StringCatalogReducer.select(raw_cat_text, wanted_keys, path)
+                if selected_cat:
+                    orig_t = fget("count_tokens", count_tokens)(raw_cat_text)
+                    opt_t = fget("count_tokens", count_tokens)(selected_cat)
+                    tracker.record_event(
+                        session_id=fget("_mcp_session_id", _mcp_session_id)(),
+                        event_type="STRING_CATALOG_SELECT",
+                        original_tokens=orig_t,
+                        optimized_tokens=opt_t,
+                        details={"file": fget("os", os).path.basename(path),
+                                 "keys": len(wanted_keys), "saved": orig_t - opt_t}
+                    )
+                    return {"content": [{"type": "text", "text": selected_cat}]}
             reduced_cat, was_cat = StringCatalogReducer.reduce(raw_cat_text, path)
             if was_cat:
                 orig_t = fget("count_tokens", count_tokens)(raw_cat_text)
@@ -1740,7 +1767,7 @@ def _handle_smart_read_file_core(name: str, args: dict, tracker: Any, quota: dic
             pass
 
     # Kubernetes manifests (.yaml / .yml with multiple resources):
-    if path.lower().endswith((".yaml", ".yml")) and start_line is None and end_line is None:
+    if path.lower().endswith((".yaml", ".yml")) and start_line is None and end_line is None and not force_full:
         from tokensafe.format_parsers.docker_k8s import ContainerAndK8sReducer
         try:
             with open(path, "r", encoding="utf-8", errors="replace") as f:
@@ -1761,7 +1788,7 @@ def _handle_smart_read_file_core(name: str, args: dict, tracker: Any, quota: dic
             pass
 
     # Structured NDJSON / JSON log files (.ndjson, .log, .jsonl):
-    if path.lower().endswith((".ndjson", ".log", ".jsonl")) and start_line is None and end_line is None:
+    if path.lower().endswith((".ndjson", ".log", ".jsonl")) and start_line is None and end_line is None and not force_full:
         from tokensafe.format_parsers.json_log import JSONLogReducer
         try:
             with open(path, "r", encoding="utf-8", errors="replace") as f:
@@ -1787,7 +1814,7 @@ def _handle_smart_read_file_core(name: str, args: dict, tracker: Any, quota: dic
     # symbol returns the exact node/object block instead of the whole scene.
     from tokensafe.format_parsers.game_assets import GameAssetSlicer
     game_kind = GameAssetSlicer.detect(path)
-    if game_kind and start_line is None and end_line is None:
+    if game_kind and start_line is None and end_line is None and not force_full:
         sliced_game, ginfo = GameAssetSlicer.slice_file(fget("os", os).path.abspath(path), symbol or "")
         if sliced_game:
             orig_t = st.st_size // 4
@@ -1807,7 +1834,7 @@ def _handle_smart_read_file_core(name: str, args: dict, tracker: Any, quota: dic
     # `symbol` carries the target (a spec path, model, type or table); an empty
     # symbol yields a compact overview instead of a 20k-50k token dump.
     schema_kind = fget("SchemaSlicer", SchemaSlicer).detect(fget("os", os).path.abspath(path))
-    if schema_kind and start_line is None and end_line is None:
+    if schema_kind and start_line is None and end_line is None and not force_full:
         sliced, sinfo = fget("SchemaSlicer", SchemaSlicer).slice_file(fget("os", os).path.abspath(path), target=(symbol or ""))
         if sliced:
             orig_t = st.st_size // 4

@@ -73,6 +73,14 @@ class ProjectMemoryTest(unittest.TestCase):
         passing = next(item for item in entries if item["cmd"].startswith("python3"))
         self.assertEqual(passing["ok"], 2)
 
+    def test_a_process_listing_is_not_filed_as_a_test_command(self):
+        from tokensafe.project_memory import _command_kind
+        self.assertEqual(_command_kind('ps aux | grep "unittest discover" | head -n 5'), "other")
+        self.assertIsNone(self.memory.record_command('ps aux | grep "unittest discover" | head -n 5'))
+        self.assertEqual(_command_kind("cd tokensafe-site && bun run test"), "test")
+        self.assertEqual(_command_kind("git commit -m 'fix the build'"), "git")
+        self.assertEqual(_command_kind("npx vitest run"), "test")
+
     def test_commands_are_capped(self):
         for i in range(MAX_COMMANDS + 15):
             self.memory.record_command(f"pytest tests/test_{i}.py", exit_code=0)
