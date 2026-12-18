@@ -892,7 +892,11 @@ def _render_image_peek(path: str, args: dict, tracker=None) -> dict:
     crop_args = {"region": region} if region else {}
     meta = ImageDownscaler.optimize(path, max_edge=max_edge, **crop_args)
     if not meta.get("success"):
-        return fget("_fallback_error", _fallback_error)("smart_read_file", str(meta.get("error") or "image optimization failed"))
+        err = str(meta.get("error") or "image optimization failed")
+        return fget("_fallback_error", _fallback_error)(
+            "smart_read_file", err,
+            hint="the image was NOT shown to you — do not describe it; convert it to PNG/JPEG and read that",
+        )
     optimized = str(meta.get("optimized_path") or path)
     dims = meta.get("dimensions") or meta.get("new_dimensions") or (0, 0)
     width, height = (int(dims[0]), int(dims[1])) if isinstance(dims, (list, tuple)) and len(dims) >= 2 else (0, 0)
@@ -916,6 +920,17 @@ def _render_image_peek(path: str, args: dict, tracker=None) -> dict:
         return fget("_fallback_error", _fallback_error)("smart_read_file", "image could not be read")
     ext = fget("os", os).path.splitext(optimized)[1].lower() or fget("os", os).path.splitext(path)[1].lower()
     mime = fget("_IMAGE_MIME", _IMAGE_MIME).get(ext, "application/octet-stream")
+    # A container the upstream would reject must never be reported as a
+    # delivered image: the model would believe it saw the picture.
+    from tokensafe.binary_files import is_vision_mime as _is_vision_mime
+    if not _is_vision_mime(mime):
+        from tokensafe.image_downscale import missing_decoder_hint as _missing_decoder_hint
+        source_ext = fget("os", os).path.splitext(path)[1].lower() or ext
+        return fget("_fallback_error", _fallback_error)(
+            "smart_read_file",
+            f"{base} was NOT shown to you: {_missing_decoder_hint(source_ext)}",
+            hint="install the decoder or convert the file to PNG/JPEG/WEBP and read that; do not describe the image",
+        )
 
     # Delta screenshots (2.2): a re-read of an edited image that kept most tiles
     # identical sends only the bounding box of the changed tiles.

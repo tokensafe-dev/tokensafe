@@ -22,13 +22,36 @@ from tokensafe.binary_files import (
     IMAGE_EXTENSIONS,
     IMAGE_MIME,
     OPTIONAL_IMAGE_MIME,
+    VISION_MIME,
     image_mime_for,
+    is_vision_mime,
 )
+
+
+# Container extensions that carry an image Pillow can read but no vision API
+# accepts inline: the cache/delivery copy is written as PNG instead.
+CONVERT_ON_DELIVERY = frozenset({".tif", ".tiff", ".heic", ".avif", ".bmp", ".ico"})
+
+_PLUGINS_REGISTERED = False
+
+
+def register_optional_decoders() -> None:
+    """Register HEIF/AVIF decoders when pillow-heif is installed (once)."""
+    global _PLUGINS_REGISTERED
+    if _PLUGINS_REGISTERED:
+        return
+    _PLUGINS_REGISTERED = True
+    try:
+        import pillow_heif  # type: ignore
+        pillow_heif.register_heif_opener()
+    except Exception:
+        pass
 
 
 def pillow_can_decode_ext(ext: str) -> bool:
     """True when the installed Pillow registers a decoder for `ext`."""
     try:
+        register_optional_decoders()
         from PIL import Image
         Image.init()
         wanted = str(ext or "").lower().lstrip(".")
@@ -51,9 +74,15 @@ def optional_decoder_available(ext: str) -> bool:
 def missing_decoder_hint(ext: str) -> str:
     """Actionable message for an image format this machine cannot decode."""
     ext = str(ext or "").lower()
+    if ext in (".heic", ".heif", ".avif"):
+        plugin = "pip install pillow-heif"
+    elif ext in (".tif", ".tiff"):
+        plugin = "pip install pillow"
+    else:
+        plugin = "pip install pillow"
     return (
-        f"{ext} image cannot be decoded on this machine: install Pillow with the "
-        "HEIF/AVIF plugin (pip install pillow-heif) or convert the file to PNG."
+        f"{ext} image cannot be decoded on this machine: install the decoder "
+        f"({plugin}) or convert the file to PNG."
     )
 
 
@@ -210,11 +239,17 @@ class ImageDownscaler:
                     w, h = rw, rh
 
         orig_tokens = estimate_vision_tokens(w, h)
+        orig_tokens = estimate_vision_tokens(w, h)
 
-        if max(w, h) <= max_edge and not region_box:
+        # Formats a vision provider rejects inline (tiff/heic/avif/bmp) always
+        # need a delivery copy in a supported MIME, even without a resize.
+        needs_format_convert = ext in CONVERT_ON_DELIVERY
+
+        if max(w, h) <= max_edge and not region_box and not needs_format_convert:
             return {
                 "success": True,
                 "was_downscaled": False,
+                "converted": False,
                 "original_path": image_path,
                 "optimized_path": image_path,
                 "dimensions": (w, h),
@@ -222,7 +257,6 @@ class ImageDownscaler:
                 "estimated_tokens": orig_tokens,
                 "saved_tokens": 0
             }
-
         # Compute new dimensions maintaining aspect ratio (a crop that already
         # fits max_edge keeps its size but still needs its own output file).
         if max(w, h) <= max_edge:
@@ -243,13 +277,17 @@ class ImageDownscaler:
         hasher.update(str(max_edge).encode("utf-8"))
         if region_box:
             hasher.update(repr(region_box).encode("utf-8"))
+        if ext in CONVERT_ON_DELIVERY:
+            hasher.update(b"png")
         cache_key = hasher.hexdigest()[:16]
-        optimized_path = os.path.join(target_dir, f"{cache_key}{ext}")
+        out_ext = ".png" if ext in CONVERT_ON_DELIVERY else ext
+        optimized_path = os.path.join(target_dir, f"{cache_key}{out_ext}")
 
         engine_used = None
 
         # 1. Try Pillow
         try:
+            register_optional_decoders()
             from PIL import Image
             with Image.open(image_path) as img:
                 if region_box:
@@ -306,6 +344,8 @@ class ImageDownscaler:
             return {
                 "success": True,
                 "was_downscaled": False,
+                "converted": False,
+                "original_path": image_path,
                 "original_path": image_path,
                 "optimized_path": image_path,
                 "dimensions": (w, h),
@@ -322,6 +362,7 @@ class ImageDownscaler:
         return {
             "success": True,
             "was_downscaled": new_w != w or new_h != h,
+            "converted": ext in CONVERT_ON_DELIVERY,
             "cropped": bool(region_box),
             "engine": engine_used,
             "original_path": image_path,
@@ -350,13 +391,14 @@ def optimize_bytes(
     returned with ``was_downscaled: False``.
     """
     if not data:
-        return {"success": False, "was_downscaled": False, "data": data, "mime": mime}
+        return {"success": False, "was_downscaled": False, "converted": False, "data": data, "mime": mime}
     try:
         import io
         from PIL import Image
     except Exception:
-        return {"success": True, "was_downscaled": False, "data": data, "mime": mime, "note": "Pillow unavailable"}
+        return {"success": True, "was_downscaled": False, "converted": False, "data": data, "mime": mime, "note": "Pillow unavailable"}
     try:
+        register_optional_decoders()
         with Image.open(io.BytesIO(data)) as img:
             orig_w, orig_h = img.size
             box = None
@@ -375,8 +417,11 @@ def optimize_bytes(
             w, h = work.size
             orig_tokens = estimate_vision_tokens(w, h)
             needs_resize = max(w, h) > max_edge
-            if not needs_resize and not box:
-                return {"success": True, "was_downscaled": False, "data": data, "mime": mime,
+            detected = str(img.format or "").upper()
+            src_mime = (mime or "").lower() or str(Image.MIME.get(detected, "")).lower()
+            needs_convert = bool(src_mime) and not is_vision_mime(src_mime)
+            if not needs_resize and not box and not needs_convert:
+                return {"success": True, "was_downscaled": False, "converted": False, "data": data, "mime": mime,
                         "dimensions": (w, h), "orig_tokens": orig_tokens,
                         "new_tokens": orig_tokens, "saved_tokens": 0}
             if needs_resize and w >= h:
@@ -388,6 +433,8 @@ def optimize_bytes(
             resample = getattr(Image.Resampling, "LANCZOS", Image.LANCZOS if hasattr(Image, "LANCZOS") else 1)
             resized = work.resize((new_w, new_h), resample=resample) if (new_w, new_h) != (w, h) else work
             src_mime = (mime or "").lower()
+            if not src_mime:
+                src_mime = detected.lower()
             fmt, out_mime = "PNG", "image/png"
             if src_mime in ("image/jpeg", "image/jpg"):
                 fmt, out_mime = "JPEG", "image/jpeg"
@@ -415,14 +462,15 @@ def optimize_bytes(
                 resized.save(buf, format="PNG")
                 fmt, out_mime = "PNG", "image/png"
             out = buf.getvalue()
-            if not out or (len(out) >= len(data) and not box):
+            if not out or (len(out) >= len(data) and not box and not needs_convert):
                 # Never hand back a "downscale" larger than the original.
-                return {"success": True, "was_downscaled": False, "data": data, "mime": mime,
+                return {"success": True, "was_downscaled": False, "converted": False, "data": data, "mime": mime,
                         "dimensions": (w, h), "orig_tokens": orig_tokens,
                         "new_tokens": orig_tokens, "saved_tokens": 0}
             new_tokens = estimate_vision_tokens(new_w, new_h)
             return {
                 "success": True, "was_downscaled": (new_w, new_h) != (w, h), "engine": "pillow",
+                "converted": needs_convert, "orig_mime": src_mime,
                 "cropped": bool(box), "data": out, "mime": out_mime,
                 "orig_dimensions": (w, h), "dimensions": (new_w, new_h),
                 "orig_tokens": orig_tokens, "new_tokens": new_tokens,
@@ -430,7 +478,7 @@ def optimize_bytes(
                 "orig_bytes": len(data), "new_bytes": len(out),
             }
     except Exception as exc:
-        return {"success": True, "was_downscaled": False, "data": data, "mime": mime,
+        return {"success": True, "was_downscaled": False, "converted": False, "data": data, "mime": mime,
                 "note": f"decode failed: {exc}"}
 
 

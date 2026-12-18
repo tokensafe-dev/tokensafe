@@ -32,6 +32,16 @@ OPTIONAL_IMAGE_MIME = {
 
 IMAGE_EXTENSIONS = frozenset(set(IMAGE_MIME) | set(OPTIONAL_IMAGE_MIME))
 
+# Formats every vision provider accepts inline. Anything else (tiff, heic,
+# avif, bmp, ico) must be re-encoded to one of these before it travels as
+# an image block, or the upstream rejects the whole request.
+VISION_MIME = frozenset({"image/png", "image/jpeg", "image/webp", "image/gif"})
+
+
+def is_vision_mime(mime: str) -> bool:
+    """True for a MIME type a vision provider takes as-is."""
+    return str(mime or "").strip().lower() in VISION_MIME
+
 
 def image_mime_for(path: str) -> str:
     """MIME type for an image path; application/octet-stream for anything else."""

@@ -1056,8 +1056,10 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                 img_stats = shrink_request_images(payload, session_id=proxy_session_id)
                 if img_stats.get("changed"):
                     messages = payload.get("messages") or messages
+                    omitted = int(img_stats.get("omitted") or 0)
                     self._log(
-                        f"Proxy image shrink: {img_stats['images']} image(s), "
+                        f"Proxy image rewrite: {img_stats['images']} image(s) rewritten, "
+                        f"{omitted} omitted (unsupported format), "
                         f"~{img_stats['saved_tokens']} vision tokens lighter."
                     )
                     try:
@@ -1067,6 +1069,7 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                             original_tokens=img_stats["orig_tokens"],
                             optimized_tokens=img_stats["new_tokens"],
                             details={"images": img_stats["images"],
+                                     "omitted": omitted,
                                      "blocks": img_stats["details"]},
                         )
                     except Exception:
