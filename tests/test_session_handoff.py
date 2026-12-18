@@ -571,5 +571,47 @@ class RealTranscriptHeuristicsTest(unittest.TestCase):
         self.assertNotIn("additionalContext", json.dumps(prompt_out))
 
 
+class HandoffConstraintRepeatTest(unittest.TestCase):
+    def setUp(self):
+        self.ws = tempfile.mkdtemp(prefix="tokensafe_handoff_ws_")
+        self.addCleanup(shutil.rmtree, self.ws, ignore_errors=True)
+        self.data = tempfile.mkdtemp(prefix="tokensafe_handoff_data_")
+        self.addCleanup(shutil.rmtree, self.data, ignore_errors=True)
+        self.env = mock.patch.dict(os.environ, {"TOKENSAFE_DATA_DIR": self.data})
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        self.tp = os.path.join(self.data, "constraint-session.jsonl")
+
+    def _records(self):
+        return [
+            {"type": "user", "uuid": "u1", "timestamp": "2026-12-03T10:00:00Z", "cwd": self.ws,
+             "message": {"role": "user", "content": [{"type": "text", "text": "Never use retries for refresh rotation, the race repeats under load"}]}},
+            {"type": "assistant", "uuid": "a1", "timestamp": "2026-12-03T10:01:00Z",
+             "message": {"role": "assistant", "content": [{"type": "text", "text": "I decided to serialize refresh token rotation with a per-user lock instead of optimistic retries."}]}},
+        ]
+
+    def test_growing_transcript_does_not_count_the_same_constraint_as_repeat(self):
+        _write_jsonl(self.tp, self._records())
+        extract_and_save("sess-c1", self.tp, agent="claude_code", cwd=self.ws)
+        # A new record on the same session re-runs the extraction.
+        with open(self.tp, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps({
+                "type": "assistant", "uuid": "a2", "timestamp": "2026-12-03T10:02:00Z",
+                "message": {"role": "assistant", "content": [{"type": "text", "text": "Remaining follow-up: add an integration test."}]},
+            }) + "\n")
+        extract_and_save("sess-c1", self.tp, agent="claude_code", cwd=self.ws)
+        stats = ProjectMemory(self.ws).stats(days=30)
+        self.assertEqual(stats["constraints"], 1)
+        self.assertEqual(stats["repeats"], 0)
+
+        # A different session restating the same constraint is a real repeat.
+        tp2 = os.path.join(self.data, "constraint-session-2.jsonl")
+        _write_jsonl(tp2, self._records())
+        extract_and_save("sess-c2", tp2, agent="claude_code", cwd=self.ws)
+        stats = ProjectMemory(self.ws).stats(days=30)
+        self.assertEqual(stats["constraints"], 1)
+        self.assertEqual(stats["repeats"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()

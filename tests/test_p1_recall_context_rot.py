@@ -1,4 +1,7 @@
 """P1 recall / context-rot scenario and offline release gate."""
+import os
+import tempfile
+
 from tokensafe.context_gate import run_context_continuity_gate
 from tokensafe.governor import ContextGovernor
 
@@ -47,3 +50,21 @@ def test_offline_context_continuity_release_gate_passes():
         "compactor_digest_keeps_full_request",
         "epoch_summary_recall_checklist",
     }
+
+
+def test_offline_context_gate_keeps_memory_out_of_the_real_store():
+    store = tempfile.mkdtemp(prefix="ts_gate_store_")
+    prior = os.environ.get("TOKENSAFE_DATA_DIR")
+    os.environ["TOKENSAFE_DATA_DIR"] = store
+    try:
+        report = run_context_continuity_gate()
+        after = os.environ.get("TOKENSAFE_DATA_DIR")
+    finally:
+        if prior is None:
+            os.environ.pop("TOKENSAFE_DATA_DIR", None)
+        else:
+            os.environ["TOKENSAFE_DATA_DIR"] = prior
+    assert report["ok"] is True, report["blocking"]
+    # The gate used to write a project entry under the caller's real data dir.
+    assert os.listdir(store) == []
+    assert after == store
