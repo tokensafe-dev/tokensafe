@@ -993,6 +993,33 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
         if cold_restart:
             self._log("Cold prompt cache detected — forcing a history fold to shrink the uncached bill.")
 
+        # 1.4 Proxy image shrink: a screenshot is resent every turn, so an
+        #     oversized image is rewritten once here — same picture, fewer
+        #     vision tokens, invisible to the client. Fail-open.
+        if messages and not is_quota_exceeded:
+            try:
+                from tokensafe.proxy_pkg.image_shrink import shrink_request_images
+                img_stats = shrink_request_images(payload, session_id=proxy_session_id)
+                if img_stats.get("changed"):
+                    messages = payload.get("messages") or messages
+                    self._log(
+                        f"Proxy image shrink: {img_stats['images']} image(s), "
+                        f"~{img_stats['saved_tokens']} vision tokens lighter."
+                    )
+                    try:
+                        proxy_tracker.record_event(
+                            session_id=proxy_session_id,
+                            event_type="PROXY_IMAGE_DOWNSCALE",
+                            original_tokens=img_stats["orig_tokens"],
+                            optimized_tokens=img_stats["new_tokens"],
+                            details={"images": img_stats["images"],
+                                     "blocks": img_stats["details"]},
+                        )
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+
         # 1.5 Tool Result Ledger: fold aged, oversized tool results into compact
         #     anchors + local archive (idempotent via marker; cache-aware ROI gate).
         if messages and not is_quota_exceeded:
