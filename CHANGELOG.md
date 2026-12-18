@@ -1,5 +1,22 @@
 # Changelog
 
+## 5.17.2 — 2026-12-18
+
+### Fixed
+
+- **Turn footer (`tokensafe/mcp/_shared.py`, `tokensafe/metrics.py`)**: the footer is recorded once per host conversation even when the conversation slot was not bound yet; the missing-row reminder dedupes without a turn id and a printed footer is not re-audited without its text.
+- **`smart_read_file` reducers honor `force_full` (`tokensafe/mcp/read_tools.py`)**: lockfile, tabular, string-catalog, YAML, ndjson/log, game and schema reducers no longer force the skeleton when the caller asked for the full file.
+- **Lossless page tail and range stash (`tokensafe/mcp/read_tools.py`)**: a mid-file page stashes exactly the omitted tail (not the whole slice), and a repeated read of the same file reports the stored read-dedupe hash instead of re-reading.
+- **`expand` paging footer (`tokensafe/mcp/read_tools.py`)**: names the hash, tool and line offset needed to continue instead of a generic hint.
+- **Directory reads (`tokensafe/workspace_roots.py`)**: keep the multi-repo child hint with a valid retry example; a missing path suggests the nearest existing sibling or a corrected directory component, and a sticky last root resolves a follow-up relative path.
+- **Native `Edit` denial (`tokensafe/protocol_enforcement.py`, `tokensafe/mcp/edit_tools.py`)**: returns a ready-to-send `apply_edits` payload; edit and read bypasses get their own reminder and a degraded edit still carries the redirect hint; `test` runner commands leave no bypass event.
+- **Guard classification (`tokensafe/guard.py`, `tokensafe/adapter_core.py`)**: `_command_kind` unwraps `ps`/`grep`/`head` wrappers, bounded searches over explicitly named files and placeholder-list SQL interpolation (`IN (%s)` built from `join`) are no longer blocked, and follow-through stats count followed and ignored reminders.
+- **MCP error payloads (`tokensafe/mcp/read_tools.py`, `tokensafe/batch_editor.py`, `tokensafe/mcp/protocol.py`)**: an empty read path reports the keys actually received (`got keys: ...`), a malformed `edits` argument names its type and keys with a fix example, verify failures list the failure names (+ how many more), and `replacement_file` is back in the edit schema.
+- **String catalogs (`tokensafe/format_parsers/i18n_strings.py`, `smart_read_file`, `expand`)**: the new `keys` filter returns exact values for requested keys or key prefixes instead of the digest.
+- **Stale-engine notice (`tokensafe/install_drift.py`, `session_context`)**: `turn` and `budget` gain an `install_notice` line when the workspace holds a TokenSafe checkout newer than the MCP server process actually serving the session.
+- **Burn Guard dedupe (`tokensafe/burn_monitor.py`)**: an unchanged banner waits `repeat_cooldown_seconds` (30 min) before re-injection, `max_tokens` caps it, and a warning re-emitted with an unchanged message doubles its own cooldown per emission up to `max_cooldown_seconds` (6 h), reset when the numbers change.
+- **Project memory (`tokensafe/project_memory.py`, `session_handoff`)**: context gate writes are isolated to a temp data dir, and promoted handoff constraints are remembered once per handoff instead of on every Stop.
+
 ## 5.17.1 — 2026-12-18
 
 ### Fixed
