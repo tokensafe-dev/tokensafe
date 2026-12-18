@@ -51,11 +51,18 @@ def _keep_rank(path: str) -> int:
     return len(_KEEP_PREFERENCE)
 
 
+def _short_path(path: str) -> str:
+    """Last two path components, so two mcp_config.json files stay tellable apart."""
+    norm = path.replace("\\", "/").rstrip("/")
+    parts = [p for p in norm.split("/") if p]
+    return "/".join(parts[-2:]) if len(parts) >= 2 else norm
+
+
 def _label(source: Dict[str, Any]) -> str:
     path = str(source.get("path") or "")
     if source.get("kind") == "plugin":
         return f"plugin {os.path.basename(os.path.dirname(path))}"
-    return os.path.basename(path)
+    return _short_path(path)
 
 
 def find_duplicates(sources: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -146,9 +153,9 @@ def _remedy(keep: Dict[str, Any], drop: Dict[str, Any]) -> str:
     if drop.get("kind") == "plugin":
         plugin = os.path.basename(os.path.dirname(str(drop.get("path") or "")))
         return (f"disable the '{plugin}' plugin (its server cannot be turned off on its own) "
-                f"or keep it and drop the copy in {os.path.basename(str(keep.get('path') or ''))}")
+                f"or keep it and drop the copy in {_short_path(str(keep.get('path') or ''))}")
     return (f"move '{drop.get('name')}' to disabledMcpServers in "
-            f"{os.path.basename(str(drop.get('path') or ''))}")
+            f"{_short_path(str(drop.get('path') or ''))}")
 
 
 def format_duplicates(duplicates: List[Dict[str, Any]]) -> str:
