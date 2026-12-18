@@ -1,7 +1,13 @@
 """Intentional public exports and stdlib handler overrides preserved for callers."""
 # flake8: noqa
 from tokensafe.agent_rules import UNIFIED_TOKENSAFE_RULE
-from tokensafe.binary_files import describe_binary, is_image_file, is_text_file
+from tokensafe.binary_files import (
+    describe_binary,
+    image_mime_for,
+    is_image_file,
+    is_text_file,
+    is_vision_mime,
+)
 from tokensafe.oumv_policy import WRITE_TOOLS, deny_text, is_read_only, spawn_env, with_session_token
 from tokensafe.pricing import cost_of
 from tokensafe.read_baseline import store, was_read
@@ -51,9 +57,11 @@ _KEEP = (
     deny_text,
     describe_binary,
     ensure_utf8_stdio,
+    image_mime_for,
     is_image_file,
     is_read_only,
     is_text_file,
+    is_vision_mime,
     mark_wiring_notice_seen,
     normalize_route,
     outcome_problems,

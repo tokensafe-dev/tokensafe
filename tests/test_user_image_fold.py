@@ -3,6 +3,7 @@
 import base64
 import io
 import os
+import sys
 import unittest
 from unittest.mock import patch
 
@@ -119,6 +120,18 @@ class FoldUserImagesTest(unittest.TestCase):
         )
         self.assertEqual(stats["folded"], 0)
         self.assertTrue(stats["deferred_roi"])
+
+    def test_dims_are_read_without_pillow(self):
+        # A minimal 64x64 PNG header: the anchor must still carry 64x64 on
+        # installs without Pillow (the CI 3.10 job has none).
+        import struct
+        header = (b"\x89PNG\r\n\x1a\n" + b"\x00\x00\x00\rIHDR"
+                  + struct.pack(">II", 64, 64) + b"\x08\x02\x00\x00\x00")
+        data = base64.b64encode(header + b"\x00" * 2048).decode("ascii")
+        block = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": data}}
+        from tokensafe.result_ledger import _user_image_dims
+        with patch.dict(sys.modules, {"PIL": None, "PIL.Image": None}):
+            self.assertEqual(_user_image_dims("data:image/png;base64," + data), "64x64")
 
 
 if __name__ == "__main__":

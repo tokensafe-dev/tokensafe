@@ -628,8 +628,51 @@ def _user_image_payload(block: Any) -> str:
     return str(holder or "")
 
 
+def _image_dims_from_header(blob: bytes) -> str:
+    """'<w>x<h>' read from the PNG/GIF/JPEG/WebP header, no Pillow needed."""
+    try:
+        if blob[:8] == b"\x89PNG\r\n\x1a\n" and len(blob) >= 24:
+            w = int.from_bytes(blob[16:20], "big")
+            h = int.from_bytes(blob[20:24], "big")
+            return f"{w}x{h}"
+        if blob[:6] in (b"GIF87a", b"GIF89a") and len(blob) >= 10:
+            return f"{int.from_bytes(blob[6:8], 'little')}x{int.from_bytes(blob[8:10], 'little')}"
+        if blob[:4] == b"RIFF" and blob[8:12] == b"WEBP" and len(blob) >= 30:
+            chunk = blob[12:16]
+            if chunk == b"VP8X":
+                return f"{1 + int.from_bytes(blob[24:27], 'little')}x{1 + int.from_bytes(blob[27:30], 'little')}"
+            if chunk == b"VP8 ":
+                return f"{int.from_bytes(blob[26:28], 'little') & 0x3fff}x{int.from_bytes(blob[28:30], 'little') & 0x3fff}"
+            if chunk == b"VP8L" and len(blob) >= 25:
+                bits = int.from_bytes(blob[21:25], 'little')
+                return f"{(bits & 0x3fff) + 1}x{((bits >> 14) & 0x3fff) + 1}"
+        if blob[:2] == b"\xff\xd8":
+            pos = 2
+            while pos + 9 < len(blob):
+                if blob[pos] != 0xFF:
+                    pos += 1
+                    continue
+                marker = blob[pos + 1]
+                if marker in (0xD8, 0xD9, 0x01) or 0xD0 <= marker <= 0xD7:
+                    pos += 2
+                    continue
+                seg_len = int.from_bytes(blob[pos + 2:pos + 4], "big")
+                if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+                    h = int.from_bytes(blob[pos + 5:pos + 7], "big")
+                    w = int.from_bytes(blob[pos + 7:pos + 9], "big")
+                    if w and h:
+                        return f"{w}x{h}"
+                    return ""
+                if seg_len < 2:
+                    return ""
+                pos += 2 + seg_len
+    except Exception:
+        return ""
+    return ""
+
+
 def _user_image_dims(payload: str) -> str:
-    """'<w>x<h>' from a base64 image when Pillow is available, else ''."""
+    """'<w>x<h>' from a base64 image, else ''."""
     import base64 as _b64
     import io as _io
     data = payload
@@ -638,8 +681,15 @@ def _user_image_dims(payload: str) -> str:
     if not data:
         return ""
     try:
+        blob = _b64.b64decode(data)
+    except Exception:
+        return ""
+    sniffed = _image_dims_from_header(blob)
+    if sniffed:
+        return sniffed
+    try:
         from PIL import Image
-        with Image.open(_io.BytesIO(_b64.b64decode(data))) as img:
+        with Image.open(_io.BytesIO(blob)) as img:
             return f"{img.size[0]}x{img.size[1]}"
     except Exception:
         return ""
