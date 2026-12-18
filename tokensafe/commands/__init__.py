@@ -26,6 +26,7 @@ from tokensafe.commands.stats import (
     handle_metrics,
     handle_telemetry,
     handle_mistakes,
+    handle_report,
 )
 from tokensafe.commands.install import (
     handle_setup,
@@ -236,6 +237,7 @@ COMMAND_HANDLERS: Dict[str, Callable[[str, List[str], Any], None]] = {
     'test_integrity': handle_test_integrity,
     'telemetry': handle_telemetry,
     'mistakes': handle_mistakes,
+    'report': handle_report,
     'deadends': handle_mistakes,
     'reset': handle_reset,
     'panel': handle_panel,

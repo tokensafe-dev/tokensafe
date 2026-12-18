@@ -420,6 +420,16 @@ def handle_apply_edits(name: str, args: dict, tracker: Any, quota: dict, is_quot
         if isinstance(edits, list):
             for index, edit in enumerate(edits):
                 if not (isinstance(edit, dict) and str(edit.get("path") or "").strip()):
+                    try:
+                        fget("_get_safe_tracker", _get_safe_tracker)().record_event(
+                            session_id=fget("_mcp_session_id", _mcp_session_id)(),
+                            event_type="APPLY_EDITS_NO_PATH",
+                            original_tokens=0,
+                            optimized_tokens=0,
+                            details={"tool": "apply_edits", "index": index},
+                        )
+                    except Exception:
+                        pass
                     suggested_root = args.get("root") or args.get("cwd") or fget("_workspace_root", _workspace_root)() or "/abs/repo"
                     return fget("_input_error", _input_error)(
                         "apply_edits",

@@ -1256,3 +1256,30 @@ def handle_mistakes(command: str, args: List[str], cli: Any) -> None:
             if guard:
                 print(f"\n\033[33mActive prompt guard:\033[0m\n{guard}\n")
 
+
+def handle_report(command: str, args: List[str], cli: Any) -> None:
+    """`tokensafe report --waste [--days N] [--json]` -- read-only waste report.
+
+    Where the savings dashboards say what TokenSafe saved, this says which
+    patterns still cost tokens and the one action that removes each.
+    """
+    from tokensafe.waste_report import build_waste_report, render_waste_report
+
+    days = 7
+    for index, arg in enumerate(args or []):
+        if arg == "--days" and index + 1 < len(args):
+            try:
+                days = max(1, int(args[index + 1]))
+            except (TypeError, ValueError):
+                pass
+        elif str(arg).startswith("--days="):
+            try:
+                days = max(1, int(str(arg).split("=", 1)[1]))
+            except (TypeError, ValueError):
+                pass
+    tracker = cli.MetricsTracker()
+    report = build_waste_report(days=days, tracker=tracker)
+    if "--json" in (args or []):
+        print(cli.json.dumps(report, indent=2, ensure_ascii=False))
+        return
+    print(render_waste_report(report))

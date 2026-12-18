@@ -2146,6 +2146,60 @@ class MetricsTracker:
                 row = cursor.fetchone()
                 return int(row["monthly_saved"]) if row else 0
 
+    def get_events_since(self, since_iso: str, event_types: Optional[List[str]] = None) -> List[Dict[str, Any]]:
+        """Events recorded at/after ``since_iso``, oldest first.
+
+        ``report --waste`` needs every event in a time window, not the newest N:
+        a busy week has more than any fixed LIMIT. ``event_types`` narrows the
+        scan with the index instead of filtering Python-side.
+        """
+        sql = ("SELECT id, session_id, timestamp, event_type, original_tokens,"
+               " optimized_tokens, saved_tokens, measurement, details"
+               " FROM events WHERE timestamp >= ?")
+        params: List[Any] = [str(since_iso)]
+        if event_types:
+            wanted = [str(t) for t in event_types if t]
+            if wanted:
+                sql += " AND event_type IN (" + ",".join("?" for _ in wanted) + ")"
+                params.extend(wanted)
+        sql += " ORDER BY id ASC"
+        try:
+            with self._get_connection() as conn:
+                rows = conn.cursor().execute(sql, tuple(params)).fetchall()
+        except Exception:
+            return []
+        return [self._event_row(row) for row in rows]
+
+    def get_cache_miss_summary(self, days: int = 7) -> Dict[str, Any]:
+        """Per-call cache misses over the usage ledger window.
+
+        A cache miss is a prompt token billed at the fresh rate: turns with any
+        fresh tokens are the ones that broke the prefix. Returns
+        ``{turns, fresh_tokens, cache_read_tokens, cache_hit_pct}``.
+        """
+        cutoff = utc_cutoff_iso(days=max(1, int(days)))
+        empty = {"turns": 0, "fresh_tokens": 0, "cache_read_tokens": 0, "cache_hit_pct": 0.0}
+        try:
+            with self._get_connection() as conn:
+                row = conn.cursor().execute(
+                    "SELECT COALESCE(SUM(CASE WHEN fresh_tokens > 0 THEN 1 ELSE 0 END), 0) AS turns,"
+                    " COALESCE(SUM(fresh_tokens), 0) AS fresh,"
+                    " COALESCE(SUM(cache_read_tokens), 0) AS cached"
+                    " FROM usage_turns WHERE ts >= ?",
+                    (cutoff,),
+                ).fetchone()
+        except Exception:
+            return dict(empty)
+        fresh = int(row["fresh"] or 0)
+        cached = int(row["cached"] or 0)
+        total = fresh + cached
+        return {
+            "turns": int(row["turns"] or 0),
+            "fresh_tokens": fresh,
+            "cache_read_tokens": cached,
+            "cache_hit_pct": round(cached / total * 100.0, 2) if total else 0.0,
+        }
+
     def get_recent_events(self, limit: int = 10) -> List[Dict[str, Any]]:
         """Returns the most recent optimization events."""
         with self._get_connection() as conn:
@@ -2409,7 +2463,7 @@ class MetricsTracker:
                     " COALESCE(SUM(CASE WHEN measurement = 'measured' THEN 1 ELSE 0 END), 0) AS measured_events"
                     f" FROM events WHERE id > ? AND event_type NOT IN ('BUDGET_NUDGE','BUDGET_WARNING','FOOTER_MISSING',"
                     "  'FOOTER_PRINTED','FOOTER_REMINDER','FOOTER_SERVED','NOTIFICATION_TURN','PRIOR_CONTEXT_INJECTED',"
-                    "  'PROTOCOL_REMINDER','SUBAGENT_BUDGET_WARN','SUBAGENT_BUDGET_STOP','TURN_END','TURN_START','TURN_SUPERSEDED',"
+                    "  'APPLY_EDITS_NO_PATH','PROTOCOL_REMINDER','SUBAGENT_BUDGET_WARN','SUBAGENT_BUDGET_STOP','TURN_END','TURN_START','TURN_SUPERSEDED',"
                     "  'TURN_STEP','TURN_STEP_REMINDER')"
                     " AND NOT (event_type IN ('MCP_TOOL_USED','TOOL_CALL')"
                     "          AND details LIKE '%\"tool\": \"session_context\"%')"
@@ -2655,7 +2709,7 @@ class MetricsTracker:
                         " FROM events WHERE id > ? AND measurement <> 'invalid'"
                         " AND event_type NOT IN ('BUDGET_NUDGE','BUDGET_WARNING','FOOTER_MISSING',"
                         "  'FOOTER_PRINTED','FOOTER_REMINDER','FOOTER_SERVED','NOTIFICATION_TURN','PRIOR_CONTEXT_INJECTED',"
-                        "  'PROTOCOL_REMINDER','SUBAGENT_BUDGET_WARN','SUBAGENT_BUDGET_STOP','TURN_END','TURN_START','TURN_SUPERSEDED',"
+                        "  'APPLY_EDITS_NO_PATH','PROTOCOL_REMINDER','SUBAGENT_BUDGET_WARN','SUBAGENT_BUDGET_STOP','TURN_END','TURN_START','TURN_SUPERSEDED',"
                     "  'TURN_STEP','TURN_STEP_REMINDER')"
                         " AND NOT (event_type IN ('MCP_TOOL_USED','TOOL_CALL')"
                         "          AND details LIKE '%\"tool\": \"session_context\"%')"
