@@ -47,21 +47,18 @@ providers (encrypted keys) in `~/.zcode/v2/provider_config.json`. `on`:
 - registers a **model route** for each custom provider that names its upstream
   (`personalModelIds` or `modelOrder` + `api.baseUrl`), because an encrypted key
   cannot be fingerprinted and therefore cannot be cloned;
-- overlays every **account plan** (Start Plan, Individual/Team Coding Plan). A
-  plan is an `account:*` provider the app declares in its own registry, not a
-  config.json entry: there is nothing to clone, its key is never in clear text,
-  and two plans serve the same model ids, so a model route cannot tell them apart.
-  The plan's rule in `provider_config.json` gets `api.baseUrl` = the proxy plus
-  the request header `x-tokensafe-upstream: <the plan's real base URL>`, and the
-  proxy routes on that header ahead of every route table. The plans are read
-  from the app's registry, so one added by a ZCode update is wired by the next
-  `install` / `update`;
+- leaves every **account plan** (Start Plan, Individual/Team Coding Plan) direct.
+  A plan is an `account:*` provider the app declares in its own registry, and
+  its gateway serves only the official ZCode client: pointed at the proxy,
+  every plan turn is refused with `405 Unsupported client`. 5.17.3 overlaid
+  the plans' rules; `on`, `install` and `update` take that overlay out and
+  write none;
 - reports providers it cannot route instead of guessing: no base URL, no models,
   or a base URL that already points at the proxy (that one still needs a route to
   the real upstream — see below).
 
-Restart the ZCode app afterwards. `proxy off` removes the clones and the plan
-overlays and re-enables the originals.
+Restart the ZCode app afterwards. `proxy off` removes the clones, takes out any
+plan overlay 5.17.3 left, and re-enables the originals.
 
 ### Codex CLI — automatic
 
@@ -155,9 +152,10 @@ default upstream. `TOKENSAFE_ALLOW_UNROUTED=1` restores the old fallback.
 
 A host that knows its own upstream can also name it per request:
 `x-tokensafe-upstream: https://…` (a base URL; the proxy appends the endpoint).
-It wins over key and model routes — that is how two ZCode plans serving the same
-model id stay apart — is ignored when it names the proxy itself or is not an
-http(s) URL, and is never forwarded to the upstream.
+It wins over key and model routes, is ignored when it names the proxy itself or is
+not an http(s) URL, and is never forwarded to the upstream. The installer does
+not write it: ZCode plans are the case it was built for, and their gateway
+refuses the proxy (see above).
 
 ## Team Cache: what the proxy shares
 

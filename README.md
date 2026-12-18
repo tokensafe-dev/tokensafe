@@ -695,7 +695,7 @@ tokensafe proxy off     # rollback: removes every wiring it added (previous valu
 | Agent | Layer 1 (MCP/hooks/rules) | Layer 2 (proxy) |
 |---|---|---|
 | Claude Code | ✅ | ✅ auto — `ANTHROPIC_BASE_URL=http://127.0.0.1:8765` in `~/.claude/settings.json` |
-| ZCode | ✅ | ✅ auto — a TokenSafe clone of every enabled provider, an overlay for every account plan (Start Plan, Coding Plan), and a model route per custom provider |
+| ZCode | ✅ | ✅ auto — a TokenSafe clone of every enabled provider and a model route per custom provider. Account plans (Start Plan, Coding Plan) are left direct: their gateway serves only the official ZCode client |
 | Codex CLI | ✅ | ✅ auto — a labelled `[model_providers.tokensafe]` block in `~/.codex/config.toml` (`wire_api = "responses"`), `model_provider = "tokensafe"`, and a route for the configured model |
 | Cursor / Grok Build | ✅ (one shared `.cursor/mcp.json`; Grok Build is the same app) | ✅ auto while the app is closed: the base URL is written into its state store. It only matters once you turn on **Use OpenAI API Key** and paste your key once in Settings → Models — TokenSafe sets the URL, never that switch, because a key it cannot see would break a working setup. Cursor's bundled models go through Cursor's backend and cannot be proxied |
 | Cline / Roo Code, Aider | ✅ | ⚠️ manual: OpenAI-compatible base URL `http://127.0.0.1:8765/v1` |
@@ -715,7 +715,7 @@ tokensafe proxy route remove --model deepseek-chat
 
 A base URL is enough: the proxy appends the endpoint (`…/v1` → `…/v1/chat/completions`, `…/anthropic` → `…/v1/messages`). The match is on the exact model id sent by the host. A wired proxy with no route for a request **answers 502 with the command to fix it** instead of forwarding to the default upstream (`TOKENSAFE_ALLOW_UNROUTED=1` restores the old fallback), and a route that names the proxy itself is refused rather than looping. `tokensafe proxy status` prints the wired agents, the model routes and the age of the last proxied request, and warns when the daemon is up but nothing has reached it.
 
-**ZCode plans go through the proxy by a named upstream.** The Start Plan and the Individual/Team Coding Plan are `account:*` providers of the ZCode app: no entry to clone, no key in clear text, and two plans serve the same model ids, so a model name cannot route them. `install`, `update` and the Windows Setup point each plan at the proxy and add `x-tokensafe-upstream: <the plan's real base URL>` to its rule; the proxy routes on that header first. Restart ZCode afterwards.
+**ZCode account plans are not proxied.** The Start Plan and the Individual/Team Coding Plan are `account:*` providers of the ZCode app, served by its own gateway — which answers anything but the official ZCode client with `405 Unsupported client`. `install`, `update` and the Windows Setup leave every plan direct. 5.17.3 pointed the plans at the proxy; the next `install`, `update` or `proxy on` takes that overlay out — restart ZCode afterwards if `tokensafe proxy status` still names a plan on the proxy.
 
 Full per-agent steps: [docs/PROXY.md](docs/PROXY.md).
 

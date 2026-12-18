@@ -91,31 +91,16 @@ class _McpWiringMixin:
 
     _ZCODE_CLONE_SUFFIX = "-tokensafe"
 
-    # ZCode plans (Start Plan, Individual/Team Coding Plan) are `account:*`
-    # providers the app defines in its own registry: no entry in config.json to
-    # clone, no clear-text key to fingerprint, and two plans serve the same model
-    # ids. A plan's rule points at the proxy and names its real base URL in this
-    # request header, which the proxy routes on ahead of every route table.
+    # ZCode account plans (Start Plan, Individual/Team Coding Plan) are not
+    # proxied — see `_wire_zcode_account_plans`. This header is what 5.17.3 put
+    # in a plan's rule to route it; it is known only so that it can be taken out.
     ZCODE_PLAN_UPSTREAM_HEADER = "x-tokensafe-upstream"
 
-    ZCODE_PROVIDER_REGISTRY = os.path.join("config", "provider", "zcode-builtin.json")
+    _ZCODE_PLANS_NOT_PROXIED = (
+        "ZCode account plans are not proxied: the plan gateway only serves the official ZCode client"
+    )
 
     ZCODE_LOG_DIR = os.path.join(HOME, ".zcode", "cli", "log")
-
-    # The plans of ZCode 2026-12-14, for an install whose registry is not where
-    # any known layout keeps it. A readable registry wins.
-    ZCODE_ACCOUNT_PLANS = {
-        "account:zai-start-plan": "https://zcode.z.ai/api/v1/zcode-plan/anthropic",
-        "account:bigmodel-start-plan": "https://zcode.z.ai/api/v1/zcode-plan/anthropic",
-        "account:zai-individual-coding-plan": "https://api.z.ai/api/anthropic",
-        "account:zai-team-coding-plan": "https://api.z.ai/api/anthropic",
-        "account:bigmodel-individual-coding-plan": "https://open.bigmodel.cn/api/anthropic",
-        "account:bigmodel-team-coding-plan": "https://open.bigmodel.cn/api/anthropic",
-        "account:zai-offpeak-idle-plan": "https://zcode.z.ai/api/v1/off-peak/anthropic",
-        "account:bigmodel-offpeak-idle-plan": "https://zcode.z.ai/api/v1/off-peak/anthropic",
-        "account:zai-highspeed-card": "https://zcode.z.ai/api/v1/highspeed/anthropic",
-        "account:bigmodel-highspeed-card": "https://zcode.z.ai/api/v1/highspeed/anthropic",
-    }
 
     @classmethod
     def proxy_health(cls, timeout: float = 1.5) -> bool:
@@ -549,85 +534,6 @@ class _McpWiringMixin:
         return (True, f"ZCode unwired: {len(clone_keys)} provider clone(s) removed (restart the app)")
 
     @staticmethod
-    def _zcode_install_dirs(base: str) -> List[str]:
-        """`base` itself and its `zcode*` subdirectories (the app's folder name varies)."""
-        found = [base]
-        try:
-            found.extend(fget("os", os).path.join(base, name) for name in fget("os", os).listdir(base)
-                         if name.lower().startswith("zcode"))
-        except OSError:
-            pass
-        return found
-
-    @classmethod
-    def _zcode_provider_registry_path(cls) -> Optional[str]:
-        """Where the installed ZCode app keeps its built-in provider registry.
-
-        The app bundle on macOS, then every layout electron-builder and the
-        Setup use elsewhere: `<install>/resources/config/provider` next to the
-        app, under `/opt`, `%LOCALAPPDATA%\\Programs`, `%PROGRAMFILES%` or
-        `%PROGRAMFILES(X86)%`.
-        """
-        env = fget("os", os).environ
-        bases = ["/opt", env.get("PROGRAMFILES") or "", env.get("PROGRAMFILES(X86)") or ""]
-        if env.get("LOCALAPPDATA"):
-            bases.insert(0, fget("os", os).path.join(env["LOCALAPPDATA"], "Programs"))
-        roots = [
-            fget("os", os).path.join("/Applications", "ZCode.app", "Contents", "Resources"),
-            fget("os", os).path.join(fget("HOME", HOME), "Applications", "ZCode.app", "Contents", "Resources"),
-        ]
-        for base in bases:
-            if base:
-                roots.extend(cls._zcode_install_dirs(base))
-        for root in roots:
-            # A base that already is `resources`, and one that contains it.
-            for relative in (cls.ZCODE_PROVIDER_REGISTRY,
-                             fget("os", os).path.join("resources", cls.ZCODE_PROVIDER_REGISTRY)):
-                path = fget("os", os).path.join(root, relative)
-                if fget("os", os).path.isfile(path):
-                    return path
-        return None
-
-    @classmethod
-    def _registry_account_plans(cls, node: Any, out: Dict[str, str]) -> Dict[str, str]:
-        """Collects `{providerId: config.api.baseUrl}` of every account provider.
-
-        Walks the whole document: the registry stores its tables as encoded maps
-        and the layout is the app's to change.
-        """
-        if isinstance(node, dict):
-            config = node.get("config")
-            api = config.get("api") if isinstance(config, dict) else None
-            base = api.get("baseUrl") if isinstance(api, dict) else None
-            provider_id = node.get("providerId")
-            if (isinstance(provider_id, str) and provider_id.startswith("account:")
-                    and isinstance(base, str) and base.strip()):
-                out[provider_id] = base.strip().rstrip("/")
-            for value in node.values():
-                cls._registry_account_plans(value, out)
-        elif isinstance(node, list):
-            for item in node:
-                cls._registry_account_plans(item, out)
-        return out
-
-    @classmethod
-    def _zcode_account_plans(cls) -> Tuple[Dict[str, str], bool]:
-        """The account plans ZCode declares, and whether its registry named them.
-
-        The registry is read so a plan added by a ZCode update is wired by the
-        next install/update; the built-in table stands in when the file is not
-        where any known install keeps it.
-        """
-        registry = cls._zcode_provider_registry_path()
-        if not registry:
-            return dict(cls.ZCODE_ACCOUNT_PLANS), False
-        try:
-            with open(registry, "r", encoding="utf-8") as f:
-                return cls._registry_account_plans(fget("json", json).load(f), {}), True
-        except Exception:
-            return dict(cls.ZCODE_ACCOUNT_PLANS), False
-
-    @staticmethod
     def _zcode_plan_rules(data: Dict[str, Any], create: bool) -> Optional[List[Any]]:
         """ZCode's `providerRules` list, created when `create` asks for it."""
         config = data.get("config")
@@ -652,104 +558,24 @@ class _McpWiringMixin:
 
     @classmethod
     def _wire_zcode_account_plans(cls) -> Tuple[bool, str]:
-        """Points ZCode's account plans (Start Plan, Coding Plan) at the proxy.
+        """Leaves ZCode's account plans (Start Plan, Coding Plan) alone and takes
+        out the overlay 5.17.3 wrote into their rules.
 
-        A plan has no entry in config.json to clone and no clear-text key to
-        fingerprint, and two plans serve the same model ids, so a model route
-        cannot tell them apart either. Its rule in provider_config.json gets an
-        `api` overlay instead: base URL = the proxy, plus a header naming the
-        plan's real base URL, which the proxy routes on ahead of every route
-        table. Nothing else in the rule is touched; the app takes notice after
-        a restart.
+        5.17.3 pointed every plan at the proxy through an `api` overlay plus a
+        routing header. The plan gateway (`zcode.z.ai`) answers anything but the
+        official ZCode client with 405 «Unsupported client» — with every client
+        header forwarded verbatim (live, 2026-12-19) — so after a ZCode restart
+        each plan turn failed. The plans are not proxied; install, update and
+        `proxy on` call this to unwind what that version left behind.
         """
-        if not cls.proxy_health():
-            return (False, "proxy is not running on 127.0.0.1:8765 — start it first")
-        path = cls.ZCODE_PROVIDER_CONFIG
-        existed = fget("os", os).path.isfile(path)
-        data, err = cls._load_json_with_backup(path)
-        if err or not isinstance(data, dict):
-            return (False, err or f"Failed to parse {path}")
-        plans, declared = cls._zcode_account_plans()
-        rules = cls._zcode_plan_rules(data, create=True)
-        # Without a readable registry a plan id is not proof that this ZCode
-        # declares it, and a rule for an unknown id comes back as an incomplete
-        # personal provider: wire the plans it already keeps a rule for only.
-        known = {str(r.get("providerId") or "") for r in rules if isinstance(r, dict)}
-        header = cls.ZCODE_PLAN_UPSTREAM_HEADER
-        changed = False
-        wired: List[str] = []
-        for provider_id in sorted(plans):
-            upstream = plans[provider_id]
-            if not declared and provider_id not in known:
-                continue
-            rule = next((r for r in rules if isinstance(r, dict) and r.get("providerId") == provider_id), None)
-            if rule is None:
-                rule = {"providerId": provider_id}
-                rules.append(rule)
-            rule_config = rule.get("config")
-            if not isinstance(rule_config, dict):
-                rule_config = {}
-                rule["config"] = rule_config
-            api = rule_config.get("api")
-            if not isinstance(api, dict):
-                api = {}
-                rule_config["api"] = api
-            headers = api.get("headers")
-            if not isinstance(headers, dict):
-                headers = {}
-                api["headers"] = headers
-            if api.get("baseUrl") != cls.PROXY_BASE_URL or headers.get(header) != upstream:
-                cls._remember_zcode_plan_overlay(provider_id, api, headers)
-                api["baseUrl"] = cls.PROXY_BASE_URL
-                headers[header] = upstream
-                changed = True
-            wired.append(provider_id)
-        if declared:
-            # A plan the app no longer declares must not keep a stale route.
-            for rule in list(rules):
-                if isinstance(rule, dict) and str(rule.get("providerId") or "") not in plans:
-                    changed = cls._remove_zcode_plan_overlay(rules, rule) or changed
-        if not wired:
-            return (False, "no ZCode account plan could be wired: the registry lists none "
-                           "and no plan has a rule in provider_config.json")
-        if not existed:
-            # A file ZCode never wrote: the smallest document its schema accepts.
-            data.setdefault("schemaVersion", 1)
-            data["config"].setdefault(
-                "modelConfigRules", {"providerModelRules": [], "manualProviderModelRules": []}
-            )
-            changed = True
-        if not changed:
-            return (True, f"ZCode account plans already wired ({len(wired)})")
-        cls._atomic_write_json(path, data)
-        return (True, f"ZCode account plans wired: {', '.join(wired)} "
-                      f"(rollback: tokensafe proxy off; restart the ZCode app)")
-
-    @classmethod
-    def _remember_zcode_plan_overlay(cls, provider_id: str, api: Dict[str, Any], headers: Dict[str, Any]) -> None:
-        """Saves what a plan's `api` overlay held before the wiring replaced it."""
-        try:
-            backup_path = cls._wiring_backup_path()
-            fget("os", os).makedirs(fget("os", os).path.dirname(backup_path), exist_ok=True)
-            backup: Dict[str, Any] = {}
-            if fget("os", os).path.exists(backup_path):
-                try:
-                    with open(backup_path, "r", encoding="utf-8") as f:
-                        loaded = fget("json", json).load(f)
-                    backup = loaded if isinstance(loaded, dict) else {}
-                except Exception:
-                    backup = {}
-            section = backup.setdefault("zcode_account_plans", {})
-            if not isinstance(section, dict):
-                section = {}
-                backup["zcode_account_plans"] = section
-            section.setdefault(provider_id, {
-                "baseUrl": api.get("baseUrl"),
-                "header": headers.get(cls.ZCODE_PLAN_UPSTREAM_HEADER),
-            })
-            cls._atomic_write_json(backup_path, backup)
-        except Exception:
-            pass
+        left = cls._zcode_account_plans_wired()
+        ok, msg = cls._unwire_zcode_account_plans()
+        if not ok:
+            return (False, msg)
+        if left:
+            return (True, f"{cls._ZCODE_PLANS_NOT_PROXIED}; the 5.17.3 overlay was removed "
+                          f"from {len(left)} plan(s) — restart the ZCode app")
+        return (True, cls._ZCODE_PLANS_NOT_PROXIED)
 
     @classmethod
     def _zcode_plan_overlays_remembered(cls) -> Dict[str, Any]:
@@ -1542,8 +1368,9 @@ WantedBy=default.target
             report["wiring"] = {"ok": w_ok, "message": w_msg}
             z_ok, z_msg = cls._wire_zcode_provider()
             report["wiring_zcode"] = {"ok": z_ok, "message": z_msg}
+            left = cls._zcode_account_plans_wired()
             p_ok, p_msg = cls._wire_zcode_account_plans()
-            report["wiring_zcode_plans"] = {"ok": p_ok, "message": p_msg}
+            report["wiring_zcode_plans"] = {"ok": p_ok, "message": p_msg, "removed": len(left)}
             c_ok, c_msg = cls._wire_codex_provider()
             report["wiring_codex"] = {"ok": c_ok, "message": c_msg}
             cu_ok, cu_msg = cls._wire_cursor_provider()
@@ -1690,11 +1517,17 @@ WantedBy=default.target
                 print(f"  {GREEN}✔{RESET} Proxy model routes: {routes_added} registered for ZCode custom providers")
             for note in route_notes:
                 print(f"    {DIM}{note}{RESET}")
+            left = cls._zcode_account_plans_wired()
             plans_ok, plans_msg = cls._wire_zcode_account_plans()
-            if plans_ok:
-                print(f"  {GREEN}✔{RESET} {plans_msg}")
-            elif plans_msg and fget("os", os).path.isfile(cls.ZCODE_PROVIDER_CONFIG):
-                print(f"  {YELLOW}⚠{RESET} ZCode account plans: {plans_msg}")
+            # Plans are not proxied: to a ZCode install the line is the reason,
+            # and after 5.17.3 it is also the note that the overlay came out.
+            if fget("os", os).path.isfile(cls.ZCODE_PROVIDER_CONFIG) and plans_msg:
+                if not plans_ok:
+                    print(f"  {YELLOW}⚠{RESET} ZCode account plans: {plans_msg}")
+                elif left:
+                    print(f"  {GREEN}✔{RESET} {plans_msg}")
+                else:
+                    print(f"  {DIM}ℹ{RESET} {plans_msg}")
             if cls._wait_proxy_health(10.0):
                 if wired_ok and zcode_ok:
                     print(f"  {GREEN}✔{RESET} TokenSafe proxy daemon active — Claude Code / ZCode routed through the local optimizer.")
