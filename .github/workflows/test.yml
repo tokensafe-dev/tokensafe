@@ -331,7 +331,6 @@ jobs:
             tokensafe/oumv_policy.py \
             tokensafe/read_baseline.py \
             tokensafe/review_contracts.py \
-
             tokensafe/stdio_io.py \
             tokensafe/workspace_roots.py
           ruff check --select C901,PLR0915 \
@@ -344,7 +343,6 @@ jobs:
             tokensafe/oumv_policy.py \
             tokensafe/read_baseline.py \
             tokensafe/review_contracts.py \
-
             tokensafe/stdio_io.py
           vulture \
             tokensafe/repo_layout.py \
@@ -356,7 +354,6 @@ jobs:
             tokensafe/oumv_policy.py \
             tokensafe/read_baseline.py \
             tokensafe/review_contracts.py \
-
             tokensafe/stdio_io.py \
             tokensafe/workspace_roots.py \
             vulture_whitelist.py --min-confidence 60
