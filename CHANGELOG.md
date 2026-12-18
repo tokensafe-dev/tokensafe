@@ -1,6 +1,6 @@
 # Changelog
 
-## 5.17.0 — unreleased
+## 5.17.0 — 2026-12-18
 
 ### Added — reading and vision
 
