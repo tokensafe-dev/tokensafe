@@ -2354,6 +2354,10 @@ def _execute_batch_edits_impl(
                 "duration_seconds": round(elapsed, 2),
                 "output": compact_out.strip() or "(no output)"
             }
+            if proc.returncode != 0:
+                _failures = _summarize_verify_failures(compact_out)
+                if _failures:
+                    result["verify"]["failures"] = _failures
             if auto_run_note:
                 result["verify"]["note"] = auto_run_note
             # Exit 5 is pytest's (and Python 3.12+ unittest's) "no tests ran":
@@ -2394,13 +2398,22 @@ def _execute_batch_edits_impl(
             elif proc.returncode != 0:
                 result["success"] = False
                 _rollback_after_verify_failure()
-        except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired as _to_exc:
+            # A timeout is still a verdict: keep the tail of whatever the runner
+            # printed before the cut so the caller sees where it hung instead of
+            # re-running the suite blind.
+            _partial = _to_exc.output if isinstance(_to_exc.output, str) else (
+                (_to_exc.output or b"").decode("utf-8", "replace") if _to_exc.output else "")
+            _partial = strip_ansi(_partial or "").strip()
             result["verify"] = {
                 "command": cmd_str,
                 "passed": False,
                 "exit_code": -1,
+                "duration_seconds": round(time.time() - t0, 2),
                 "error": f"Verification command timed out after {verify_timeout_sec}s"
             }
+            if _partial:
+                result["verify"]["output"] = _partial[-1500:]
             result["success"] = False
             _rollback_after_verify_failure()
         except _VerifyCancelled:
@@ -2471,6 +2484,39 @@ def _verify_runner_missing(argv: Optional[List[str]], returncode: int, output: s
     if returncode == 127 or "is not recognized as an internal or external command" in head:
         return "the test runner is not installed (command not found)"
     return ""
+
+
+_VERIFY_FAILURE_PATTERNS = (
+    # pytest: FAILED tests/test_x.py::Cls::test_y - AssertionError
+    re.compile(r"^(?:FAILED|ERROR)\s+([^\s]+::[^\s]+)"),
+    # unittest: FAIL: test_name (module.Class)
+    re.compile(r"^(?:FAIL|ERROR):\s+([^\s(]+)"),
+    # go test: --- FAIL: TestName (0.00s)
+    re.compile(r"^---\s+FAIL:\s+([^\s(]+)"),
+    # go build failure: FAIL\tgithub.com/x/y [build failed]
+    re.compile(r"^FAIL\t([^\s\[]+)"),
+)
+
+
+def _summarize_verify_failures(output: str, limit: int = 8) -> List[str]:
+    """Names of the tests/packages that failed, in order of appearance.
+
+    The verdict line names them ("failed: test_a, test_b") so a red verify is
+    readable without parsing the whole output block; a build failure names the
+    package instead of a test."""
+    seen: List[str] = []
+    for line in (output or "").splitlines():
+        line = line.rstrip()
+        for pat in _VERIFY_FAILURE_PATTERNS:
+            m = pat.match(line)
+            if m:
+                name = m.group(1).strip()
+                if name and name not in seen:
+                    seen.append(name)
+                break
+        if len(seen) >= limit:
+            break
+    return seen
 
 
 # --- Structural edit planners -------------------------------------------------

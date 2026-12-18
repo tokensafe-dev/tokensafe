@@ -393,6 +393,19 @@ def handle_apply_edits(name: str, args: dict, tracker: Any, quota: dict, is_quot
                 fix="pass a non-empty `edits` array of {path, hunks:[{target, replacement}]} objects",
                 example={"edits": [{"path": _example_path_from(args), "hunks": [{"target": "old", "replacement": ["new"]}]}]},
             )
+        if not isinstance(edits, list):
+            _keys = ", ".join(sorted(str(k) for k in args.keys())[:8]) or "none"
+            return fget("_input_error", _input_error)(
+                "apply_edits",
+                f"'edits' must be an array of {{path, hunks}} objects, got {type(edits).__name__} "
+                f"(keys received: {_keys})",
+                fix="send `edits` as a JSON array: [{path, hunks:[{target, replacement}]}] — after a "
+                    "host 'could not be parsed as JSON' failure, retry with start_line/end_line + "
+                    "replacement as an array of lines",
+                example={"edits": [{"path": _example_path_from(args),
+                                     "hunks": [{"start_line": 10, "end_line": 12,
+                                                "replacement": ["new line 1"]}]}]},
+            )
         # Single-file shorthand: a top-level `path` fills every edit that omits one.
         # ZCode validates tool input against this schema before dispatch, so rejecting
         # {path, edits:[{hunks}]} costs a whole round trip and the model re-emits the
@@ -836,6 +849,12 @@ def handle_apply_edits(name: str, args: dict, tracker: Any, quota: dict, is_quot
                     )
                 elif v.get("note"):
                     lines.append(f"  ↳ {v['note']}")
+            if v.get("failures"):
+                _fails = [str(x) for x in v["failures"][:6]]
+                _more = len(v["failures"]) - len(_fails)
+                lines.append(
+                    "  ↳ failed: " + ", ".join(_fails) + (f" (+{_more} more)" if _more > 0 else "")
+                )
             if v.get('slow_seconds'):
                 try:
                     tracker.record_event(

@@ -809,7 +809,12 @@ FULL_TOOLS = [   {   'annotations': {'readOnlyHint': True},
                                         'replacement_file': {'type': 'string'},
                                         'allow_unread_range': {'type': 'boolean'},
                                     },
-                                    'required': ['replacement'],
+                                    # A hunk may carry its replacement in replacement_file:
+                                    # require one of the two, not 'replacement' alone
+                                    # (host rejected replacement_file-only hunks with the
+                                    # opaque 'Tool input failed inputSchema validation').
+                                    'anyOf': [{'required': ['replacement']},
+                                              {'required': ['replacement_file']}],
                                 },
                             },
                         },
@@ -1136,7 +1141,8 @@ TOOLS = [{'name': 'smart_read_file',
                                                                                                        'match_whitespace': {'type': 'boolean'},
                                                                                                        'replacement_file': {'type': 'string'},
                                                                                                        'allow_unread_range': {'type': 'boolean'}},
-                                                                                        'required': ['replacement']}}},
+                                                                                        'anyOf': [{'required': ['replacement']},
+                                                                                                  {'required': ['replacement_file']}]}}},
                                                      }},
                                  'path': {'type': 'string',
                                           'description': 'Single-file shorthand: fills the path of every edit '
@@ -2709,7 +2715,7 @@ def _shape_result(tool_name: str, raw: Any, tool_args: Optional[Dict[str, Any]] 
             )
     except Exception:
         pass
-    if tool_name == "smart_read_file":
+    if fget("_canonical_tool_name", _canonical_tool_name)(tool_name) == "smart_read_file":
         text = "".join(
             str(block.get("text") or "")
             for block in (shaped.get("content") or [])

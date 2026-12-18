@@ -79,6 +79,9 @@ _EVENT_BYPASS = "MCP_BYPASS"
 _EVENT_MCP_USED = "MCP_TOOL_USED"
 _EVENT_DEGRADED = "MCP_ENFORCEMENT_DEGRADED"
 _EVENT_AUDIT = "MCP_PROTOCOL_AUDIT"
+_EVENT_SHELL_BOUNDED = "SHELL_BOUNDED_READ"
+_EVENT_SHELL_SCRIPT = "SHELL_SCRIPT_READ"
+_PYTHON_TOKENS = ("python", "python3", "python2", "py", "pypy3")
 
 REMINDER_TEXT = (
     "[TokenSafe MCP protocol] A raw code-inspection call bypassed the TokenSafe tools. Route it through:\n"
@@ -372,21 +375,29 @@ def _resolve_path(tool_input: Dict[str, Any], cwd: str = "") -> str:
     return os.path.abspath(os.path.join(cwd or os.getcwd(), raw))
 
 
-def _repeat_read_in_session(session_id: str, path: str) -> bool:
-    """True when this session already Read this exact file (any range)."""
+def _repeat_read_entry(session_id: str, path: str) -> Optional[Dict[str, Any]]:
+    """The stored read_dedupe entry when this session already Read this file."""
     if not session_id:
-        return False
+        return None
     try:
         from tokensafe.paths import resolve_data_dir
         state_path = os.path.join(resolve_data_dir(), "read_dedupe.json")
         with open(state_path, "r", encoding="utf-8") as fh:
             state = json.load(fh)
         if not isinstance(state, dict):
-            return False
+            return None
         prefix = f"{session_id}::{os.path.realpath(path)}::"
-        return any(str(key).startswith(prefix) for key in state)
+        for key, entry in state.items():
+            if str(key).startswith(prefix) and isinstance(entry, dict):
+                return entry
     except Exception:
-        return False
+        return None
+    return None
+
+
+def _repeat_read_in_session(session_id: str, path: str) -> bool:
+    """True when this session already Read this exact file (any range)."""
+    return _repeat_read_entry(session_id, path) is not None
 
 
 def _max_bounded_lines() -> int:
@@ -457,7 +468,8 @@ def read_facts(tool_input: Dict[str, Any], cwd: str = "",
     try:
         opts = _options(agent)
         size = os.path.getsize(path)
-        repeat = _repeat_read_in_session(session_id, path)
+        repeat_entry = _repeat_read_entry(session_id, path)
+        repeat = repeat_entry is not None
         if size < opts["min_bytes"]:
             if not (repeat and size >= REPEAT_READ_MIN_BYTES):
                 return None
@@ -472,6 +484,7 @@ def read_facts(tool_input: Dict[str, Any], cwd: str = "",
             "bytes": size,
             "tokens": max(1, size // 4),
             "repeat": bool(repeat),
+            "repeat_hash": str((repeat_entry or {}).get("hash") or ""),
             "wide_range": bool(is_wide_range),
         }
     except Exception:
@@ -532,12 +545,17 @@ def read_verdict(tool_input: Dict[str, Any], cwd: str = "", workspace: str = "",
     repeat = bool(facts.get("repeat"))
     lead = "Repeat Read" if repeat else "Unbounded Read"
     if repeat:
+        _hash = str(facts.get("repeat_hash") or "")
+        _restore = (
+            f" or restore the earlier copy via run_helper(action='expand', hash='{_hash}')"
+            if _hash else ""
+        )
         reason = (
             f"[TokenSafe MCP enforcement] Blocked repeat read of '{name}' "
             f"({facts['lines']} lines, ~{facts['tokens']:,} tokens): this session already "
             f"delivered this file. Request a different range or reuse the earlier copy "
             f"(smart_read_file(path='{facts['path']}', force_full=true) only when the full "
-            f"body is needed again)."
+            f"body is needed again{_restore})."
         )
     else:
         reason = (
@@ -686,7 +704,24 @@ def shell_read_verdict(command: str, cwd: str = "", workspace: str = "",
         return _allow()
     if not argv:
         return _allow()
-    tool_name = os.path.basename(argv[0])
+    tool_name = os.path.basename(argv[0]).lower()
+    # python -c "print(open('src/app.py').read())" bypasses the firewall without
+    # naming cat/sed: log the bypass (never deny — the script may do real work).
+    if tool_name in _PYTHON_TOKENS and any(a == "-c" or a == "-" for a in argv[1:3]):
+        script = argv[argv.index("-c") + 1] if "-c" in argv and argv.index("-c") + 1 < len(argv) else ""
+        if script:
+            _base = workspace or cwd or os.getcwd()
+            for token in re.findall(r"[\w./\\-]+\.(?:py|js|ts|tsx|jsx|go|rs|java|rb|php|cs|swift|kt)", script):
+                _abs = os.path.abspath(os.path.join(cwd or os.getcwd(), token))
+                if os.path.isfile(_abs) and _in_workspace(_abs, _base):
+                    _record(
+                        tracker, session_id, _EVENT_SHELL_SCRIPT,
+                        details={"tool": tool_name, "file": os.path.basename(_abs),
+                                 "tokens_approx": max(1, os.path.getsize(_abs) // 4),
+                                 "cmd": command[:120]},
+                    )
+                    break
+        return _allow()
     if tool_name not in _SHELL_READ_TOKENS + _SHELL_BOUNDED_READ_TOKENS + _SHELL_SCRIPT_READ_TOKENS:
         return _allow()
     max_bounded = _max_bounded_lines()
@@ -697,6 +732,14 @@ def shell_read_verdict(command: str, cwd: str = "", workspace: str = "",
         if os.path.splitext(path)[1].lower() not in CODE_EXTS:
             continue
         if span is not None and span <= max_bounded:
+            # Bounded reads stay allowed, but they are still code read outside
+            # smart_read_file: record the volume so the panel can show the bypass
+            # rate instead of it being invisible.
+            _record(
+                tracker, session_id, _EVENT_SHELL_BOUNDED,
+                details={"tool": tool_name, "file": os.path.basename(path), "span": span,
+                         "tokens_approx": max(1, os.path.getsize(path) // 4)},
+            )
             continue
         read_input: Dict[str, Any] = {"Path": path}
         if span is not None:

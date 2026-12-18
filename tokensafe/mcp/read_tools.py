@@ -1455,9 +1455,8 @@ def _handle_smart_read_file_core(name: str, args: dict, tracker: Any, quota: dic
                     )
                     if bound:
                         path = bound
+                        resolved = bound
                         resolve_err = None
-                if resolve_err and example is None:
-                    example = child_example
             if resolve_err:
                 return fget("_input_error", _input_error)(
                     "smart_read_file",
@@ -1465,13 +1464,17 @@ def _handle_smart_read_file_core(name: str, args: dict, tracker: Any, quota: dic
                     fix="pass a valid repository-relative path with root='/abs/repo' or an existing absolute path",
                     example=example,
                 )
-        path = resolved
+        path = resolved or path
 
     if not path or not fget("os", os).path.exists(path):
+        _got = sorted(k for k in (args or {}).keys() if k not in ("cwd", "root"))
+        _msg = f"File not found: {path or '<empty>'}"
+        if not path and _got:
+            _msg += f" (no path/file_path/file argument; got keys: {', '.join(_got[:8])})"
         return fget("_input_error", _input_error)(
             "smart_read_file",
-            f"File not found: {path or '<empty>'}",
-            fix="pass `path` (or `endpoint` / `targets` / `package_name`+`symbol`) pointing to an existing file",
+            _msg,
+            fix="pass `path` (or `file_path`) or `endpoint` / `targets` / `package_name`+`symbol` pointing to an existing file",
             example={"path": "src/app.py", "symbol": "main"},
         )
     blocked_read = fget("_blocked_sensitive_read_path", _blocked_sensitive_read_path)(
@@ -1921,12 +1924,20 @@ def _handle_smart_read_file_core(name: str, args: dict, tracker: Any, quota: dic
         # 15 tail lines with a hole in the middle. The prelude goes first.
         range_hash = ""
         if fget("_wire_bytes", _wire_bytes)(content or "") > fget("_RESPONSE_BUDGET_BYTES", _RESPONSE_BUDGET_BYTES):
-            try:
-                from tokensafe.stash import stash_block
-                _hash8, _ = stash_block(content or "", source="range_continuation")
-                range_hash = _hash8 or ""
-            except Exception:
-                range_hash = ""
+            # Probe with no hash: only the lines left after the cut are stashed,
+            # not the whole slice (stashing the whole file made every folded read
+            # look like the full body had been delivered).
+            _pf0, _pt0, _cut0 = fget("_page_range_slice", _page_range_slice)(
+                prefetch_block, fget("os", os).path.basename(path), slice_first, content or "", ""
+            )
+            if _cut0:
+                try:
+                    from tokensafe.stash import stash_block
+                    _tail_text = "\n".join((content or "").splitlines()[_cut0 - 1:])
+                    _hash8, _ = stash_block(_tail_text, source="range_continuation")
+                    range_hash = _hash8 or ""
+                except Exception:
+                    range_hash = ""
         prefetch_block, page_text, cut = fget("_page_range_slice", _page_range_slice)(
             prefetch_block, fget("os", os).path.basename(path), slice_first, content or "", range_hash
         )
@@ -2125,8 +2136,13 @@ def _handle_smart_read_file_core(name: str, args: dict, tracker: Any, quota: dic
                 range_hash = ""
                 try:
                     from tokensafe.stash import stash_block
-                    _hash8, _ = stash_block(raw_content, source="read_continuation")
-                    range_hash = _hash8 or ""
+                    _pf0, _pt0, _cut0 = fget("_page_range_slice", _page_range_slice)(
+                        "", fget("os", os).path.basename(path), 1, raw_content, ""
+                    )
+                    if _cut0:
+                        _tail_text = "\n".join(raw_content.splitlines()[_cut0 - 1:])
+                        _hash8, _ = stash_block(_tail_text, source="read_continuation")
+                        range_hash = _hash8 or ""
                 except Exception:
                     range_hash = ""
                 _pf, page_text, cut = fget("_page_range_slice", _page_range_slice)(

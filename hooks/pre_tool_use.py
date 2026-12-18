@@ -779,7 +779,7 @@ def _handle(payload: dict) -> dict:
         # raw read through the shell; bounded head/tail/sed -n stay allowed.
         from tokensafe.protocol_enforcement import shell_read_verdict
         shell_verdict = shell_read_verdict(cmd, cwd=hook_cwd, workspace=hook_cwd,
-                                           session_id=conversation_id)
+                                           session_id=conversation_id, tracker=tracker)
         if shell_verdict["decision"] == "deny":
             _trigger_bg_sync()
             return {"decision": "deny", "reason": shell_verdict["reason"]}

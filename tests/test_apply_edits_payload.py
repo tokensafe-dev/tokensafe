@@ -25,7 +25,12 @@ class TestApplyEditsSchema(unittest.TestCase):
                 declared = hunk["properties"][field]["type"]
                 self.assertIsInstance(declared, list, f"{field} must accept arrays")
                 self.assertEqual(set(declared), {"string", "array"}, field)
-            self.assertEqual(hunk["required"], ["replacement"], "target is optional for a range hunk")
+            # `replacement` is required unless `replacement_file` carries it
+            # (the host rejected replacement_file-only hunks before this).
+            any_of = hunk.get("anyOf") or []
+            self.assertIn({"required": ["replacement"]}, any_of)
+            self.assertIn({"required": ["replacement_file"]}, any_of)
+            self.assertNotIn("required", hunk, "target is optional for a range hunk")
             self.assertIn("start_line", hunk["properties"])
             self.assertIn("end_line", hunk["properties"])
             self.assertIn("match_whitespace", hunk["properties"])

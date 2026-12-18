@@ -223,13 +223,33 @@ class TokenSafeGuard:
         if not skip_code_checks:
             _db_clients = r"(?:cursor|cur|conn|connection|db|pool|client|knex|session|sequelize|prisma)"
             _sql_kw = r"(?:\s*SELECT|\s*INSERT|\s*UPDATE|\s*DELETE|\s*DROP|\s*ALTER|\s*TRUNCATE)"
+
+            def _placeholder_only(match) -> bool:
+                """True when the interpolation splices ONLY placeholders."""
+                tail = code_snippet[match.end(): match.end() + 200]
+                # `"... IN (%s)" % ",".join(["%s"] * len(ids))` and
+                # `"... IN (" + ",".join("?" * len(ids)) + ")"` build a
+                # placeholder list, not SQL text: no user value reaches the query.
+                joined = re.match(
+                    r"^\s*\(?\s*[\"']?[^\"'()]{0,4}[\"']?\s*\.join\s*\(\s*(?:\[)?\s*"
+                    r"[\"'](?:%s|\?|\$\d+)[,\s]*(?:[\"'])?\]?\s*\*\s*(?:len\s*\(|\d+)",
+                    tail,
+                )
+                if joined:
+                    return True
+                multiplied = re.match(
+                    r"^\s*\(?\s*[\"'](?:%s|\?|\$\d+)[,\s]*[\"']\s*\]?\s*\*\s*(?:len\s*\(|\d+)",
+                    tail,
+                )
+                return bool(multiplied)
+
             # Python: f-string or + concatenation inside .execute()
             py_fstring_sql = re.search(
                 rf"""\b{_db_clients}\.execute\s*\(\s*(?:f["']{_sql_kw}|["']{_sql_kw}[^"']*["']\s*\+)""",
                 code_snippet,
                 re.IGNORECASE
             )
-            if py_fstring_sql:
+            if py_fstring_sql and not _placeholder_only(py_fstring_sql):
                 return GuardResult(
                     blocked=True,
                     check_name="SQL_INJECTION",
@@ -246,7 +266,7 @@ class TokenSafeGuard:
                 code_snippet,
                 re.IGNORECASE
             )
-            if py_format_sql:
+            if py_format_sql and not _placeholder_only(py_format_sql):
                 return GuardResult(
                     blocked=True,
                     check_name="SQL_INJECTION",
@@ -263,7 +283,7 @@ class TokenSafeGuard:
                 code_snippet,
                 re.IGNORECASE
             )
-            if js_template_sql:
+            if js_template_sql and not _placeholder_only(js_template_sql):
                 return GuardResult(
                     blocked=True,
                     check_name="SQL_INJECTION",
@@ -969,9 +989,18 @@ class TokenSafeGuard:
                 if first_tok in ("cat", "less", "more"):
                     # `cat src/app.py | grep foo`: the reading stage names the code
                     # file, so the pipeline is a raw code search even though the
-                    # grep stage itself carries no path.
+                    # grep stage itself carries no path. A bounded consumer
+                    # (cat src/app.py | head -20) is NOT a search: it only prints
+                    # the first lines, the same as head -20 on its own.
+                    _downstream = [
+                        cls._stage_cmd_tokens(stage)[0] for stage in pipe_parts[1:]
+                    ]
+                    _search_stage = any(
+                        tok in ("grep", "egrep", "rg", "ripgrep", "ag", "ack", "find")
+                        for tok in _downstream
+                    )
                     search_base = cwd or os.getcwd()
-                    if any(
+                    if _search_stage and any(
                         any(a.lower().endswith(ext) for ext in cls.CODE_EXTENSIONS)
                         and not cls._is_non_source_path(a, search_base)
                         for a in first_args
@@ -993,8 +1022,22 @@ class TokenSafeGuard:
                     # targets. A single existing file is a cheap search and stays
                     # allowed; directories, globs, recursion and repo-wide git grep
                     # are what the MCP search replaces.
-                    positionals = [a for a in effective_args if not a.startswith("-")]
-                    path_args = positionals[1:] if positionals else []
+                    _vflags = {"-e", "-f", "-m", "-A", "-B", "-C", "-g", "--glob", "--type", "-t", "-name", "-iname", "-path"}
+                    positionals = []
+                    _skip = False
+                    for _a in effective_args:
+                        if _skip:
+                            _skip = False
+                            continue
+                        if _a in _vflags:
+                            _skip = True
+                            continue
+                        if _a.startswith("-"):
+                            continue
+                        positionals.append(_a)
+                    _has_e = any(a == "-e" or a.startswith("--regexp") for a in effective_args)
+                    # With -e the pattern is a flag value, so every positional is a path.
+                    path_args = positionals if _has_e else positionals[1:]
                     search_root = cwd or os.getcwd()
                     # Artifacts are not the code graph: rg foo dist/ is allowed.
                     if path_args and all(
@@ -1006,18 +1049,20 @@ class TokenSafeGuard:
                         for a in effective_args
                     )
                     is_rg = cmd_tok in ("rg", "ripgrep", "ag", "ack")
-                    # A flag value (`-C 15`) is a positional too: judge by the one
-                    # positional that resolves to an existing file.
+                    # Explicit existing files are a bounded search (the caller named
+                    # the exact files), the same as a single file: `grep -n foo a.py b.py`
+                    # is cheaper than any MCP round trip and must not be blocked.
                     existing_files = [
                         p for p in path_args if os.path.isfile(os.path.join(search_root, p))
                     ]
-                    single_file = (
-                        len(existing_files) == 1
-                        and not is_recursive_grep
-                        and not any(ch in existing_files[0] for ch in "*?[")
+                    _non_file = [p for p in path_args if p not in existing_files]
+                    explicit_files = (
+                        bool(existing_files)
+                        and all(p.replace(".", "", 1).isdigit() for p in _non_file)
+                        and not any(ch in p for p in existing_files for ch in "*?[")
                         and not any(os.path.isdir(os.path.join(search_root, p)) for p in path_args)
                     )
-                    if single_file:
+                    if explicit_files:
                         continue
                     has_code_ext = any(
                         cls._mentions_code_ext(p)

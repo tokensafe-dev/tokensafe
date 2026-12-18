@@ -24,6 +24,7 @@ from tokensafe.protocol_enforcement import (
     CODE_EXTS as _CODE_EXTS,
     multi_edit_verdict,
     native_edit_verdict,
+    native_write_verdict,
     normalize_mcp_tool,
     read_verdict,
     search_verdict,
@@ -712,6 +713,41 @@ def check_and_record_read_dedupe(
     except Exception:
         return False, 0
 
+def record_native_read(
+    file_path: str,
+    agent: str,
+    session_id: str = "",
+    cwd: str = "",
+    tool_input: Optional[Dict[str, Any]] = None,
+    offset: Any = None,
+    limit: Any = None,
+) -> None:
+    """Persist a native Read that the hook allowed, so a later repeat can point at it.
+
+    Kept apart from guard_read so the PreToolUse caller can run the repeat
+    enforcement first: recording before read_verdict made every first native
+    Read of a large file look like a repeat and be denied.
+    """
+    if not file_path or not _read_dedupe_enabled():
+        return
+    try:
+        abs_path = os.path.abspath(os.path.join(cwd, file_path) if (cwd and not os.path.isabs(file_path)) else file_path)
+        if not os.path.isfile(abs_path):
+            return
+        real_path = os.path.realpath(abs_path)
+        st = os.stat(real_path)
+        if not (_READ_DEDUPE_MIN_BYTES <= st.st_size <= _READ_DEDUPE_MAX_BYTES):
+            return
+        ti_eff = dict(tool_input) if isinstance(tool_input, dict) else {}
+        if offset is not None and "offset" not in ti_eff:
+            ti_eff["offset"] = offset
+        if limit is not None and "limit" not in ti_eff:
+            ti_eff["limit"] = limit
+        sess = session_id or f"hook_{agent}"
+        record_read_seen(real_path, agent=agent, session_id=sess, cwd=cwd, tool_input=ti_eff)
+    except Exception:
+        pass
+
 def guard_read(
     file_path: str,
     agent: str,
@@ -721,6 +757,7 @@ def guard_read(
     offset: Any = None,
     limit: Any = None,
     tool_input: Optional[Dict[str, Any]] = None,
+    record: bool = True,
 ) -> Dict[str, Any]:
     """Pre-read guard: denies lockfiles/bundles/dist junk and exact repeat Reads."""
     result = {"decision": "allow", "reason": "", "saved_tokens": 0}
@@ -806,12 +843,11 @@ def guard_read(
                             "hash": hash8,
                         })
                         return result
-                    ti_eff = dict(tool_input) if isinstance(tool_input, dict) else {}
-                    if offset is not None and "offset" not in ti_eff:
-                        ti_eff["offset"] = offset
-                    if limit is not None and "limit" not in ti_eff:
-                        ti_eff["limit"] = limit
-                    record_read_seen(real_path, agent=agent, session_id=sess, cwd=cwd, tool_input=ti_eff)
+                    if record:
+                        record_native_read(
+                            file_path, agent, session_id, cwd=cwd, tool_input=tool_input,
+                            offset=offset, limit=limit,
+                        )
         except Exception:
             pass
     return result
@@ -1505,7 +1541,8 @@ def _evaluate_cc_pre_tool_use_impl(payload: Dict[str, Any], agent: str) -> Dict[
                 return _cc_decision("ask", f"[TokenSafe Anti-Stuck Guard] {m_reason}")
         except Exception:
             pass
-        shell = shell_read_verdict(command, cwd=cwd, workspace=cwd, session_id=session_id)
+        shell = shell_read_verdict(command, cwd=cwd, workspace=cwd, session_id=session_id,
+                                   tracker=_get_tracker())
         if shell["decision"] == "deny":
             return _cc_decision("deny", shell["reason"])
         try:
@@ -1583,6 +1620,9 @@ def _evaluate_cc_pre_tool_use_impl(payload: Dict[str, Any], agent: str) -> Dict[
                 return _cc_decision("ask", f"[TokenSafe Anti-Stuck Guard] {m_reason}")
         except Exception:
             pass
+        native = native_write_verdict(tool, tool_input, workspace=cwd, session_id=session_id)
+        if native["decision"] == "deny":
+            return _cc_decision("deny", native["reason"])
         verdict = guard_write(file_path, str(content or ""), append, agent, session_id, transcript_path=tp)
         if verdict["decision"] in ("deny", "ask"):
             return _cc_decision(verdict["decision"], verdict["reason"])
@@ -1658,7 +1698,14 @@ def _evaluate_cc_pre_tool_use_impl(payload: Dict[str, Any], agent: str) -> Dict[
 
     if canon == "read":
         file_path = _extract_path(tool_input)
-        verdict = guard_read(file_path, agent, session_id, transcript_path=tp, cwd=cwd, tool_input=tool_input)
+        # Check the repeat verdict against the state *before* this read is
+        # recorded: guard_read used to write read_dedupe.json here and
+        # read_verdict then saw that fresh entry as a repeat, denying the very
+        # first native Read of a large file (2026-12-18 session evidence).
+        verdict = guard_read(
+            file_path, agent, session_id, transcript_path=tp, cwd=cwd,
+            tool_input=tool_input, record=False,
+        )
         if verdict["decision"] == "deny":
             return _cc_decision("deny", verdict["reason"])
         enforcement = read_verdict(
@@ -1666,6 +1713,7 @@ def _evaluate_cc_pre_tool_use_impl(payload: Dict[str, Any], agent: str) -> Dict[
         )
         if enforcement["decision"] == "deny":
             return _cc_decision("deny", enforcement["reason"])
+        record_native_read(file_path, agent, session_id, cwd=cwd, tool_input=tool_input)
         reread_hint = _smart_read_reread_advisory(file_path, tp, cwd=cwd)
         advisories = [
             msg for msg in (

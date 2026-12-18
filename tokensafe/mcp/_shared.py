@@ -339,32 +339,44 @@ def _forget_delivered_for_read(tool_args: Optional[Dict[str, Any]]) -> None:
     one key (not the whole epoch) keeps every other pointer intact.
     """
     args = dict(tool_args or {})
-    path = args.get("path") or args.get("file_path") or args.get("file") or ""
-    if not path:
+    targets: List[Dict[str, Any]] = []
+    raw_targets = args.get("targets")
+    if isinstance(raw_targets, list):
+        for item in raw_targets:
+            if isinstance(item, dict):
+                targets.append(item)
+    if args.get("path") or args.get("file_path") or args.get("file"):
+        targets.append(args)
+    if not targets:
         return
-    symbol = str(args.get("symbol") or args.get("sym") or args.get("target") or "").strip()
-    try:
-        _inc_deps, dep_mode = fget("_resolve_dep_mode", _resolve_dep_mode)(args)
-        abs_path = fget("_resolve_read_cache_path", _resolve_read_cache_path)(path, args.get("root") or args.get("cwd"))
-    except Exception:
-        return
-    if not abs_path:
-        return
-    with fget("_DELIVERED_LOCK", _DELIVERED_LOCK):
-        fget("_ensure_delivered_loaded", _ensure_delivered_loaded)()
-        if fget("_IN_PROCESS_DELIVERED", _IN_PROCESS_DELIVERED).pop((abs_path, symbol, dep_mode), None) is not None:
-            fget("_schedule_delivered_save", _schedule_delivered_save)()
-    # The Zero-Spill fold removed part (or all) of a range/symbol/endpoint
-    # body. Invalidating every delivered window for this file is deliberately
-    # conservative: a later read may re-deliver some bytes, but it can never
-    # answer "already delivered" for lines the model did not receive.
-    try:
-        key = fget("_window_key", _window_key)(abs_path)
-        with fget("_LAST_READ_WINDOWS_LOCK", _LAST_READ_WINDOWS_LOCK):
-            fget("_LAST_READ_WINDOWS", _LAST_READ_WINDOWS).pop(key, None)
-            fget("_READ_SNAPSHOTS", _READ_SNAPSHOTS).pop(key, None)
-    except Exception:
-        pass
+    for target in targets:
+        path = target.get("path") or target.get("file_path") or target.get("file") or ""
+        if not path:
+            continue
+        symbol = str(target.get("symbol") or target.get("sym") or target.get("target") or "").strip()
+        root = target.get("root") or target.get("cwd") or args.get("root") or args.get("cwd")
+        try:
+            _inc_deps, dep_mode = fget("_resolve_dep_mode", _resolve_dep_mode)(target)
+            abs_path = fget("_resolve_read_cache_path", _resolve_read_cache_path)(path, root)
+        except Exception:
+            continue
+        if not abs_path:
+            continue
+        with fget("_DELIVERED_LOCK", _DELIVERED_LOCK):
+            fget("_ensure_delivered_loaded", _ensure_delivered_loaded)()
+            if fget("_IN_PROCESS_DELIVERED", _IN_PROCESS_DELIVERED).pop((abs_path, symbol, dep_mode), None) is not None:
+                fget("_schedule_delivered_save", _schedule_delivered_save)()
+        # The Zero-Spill fold removed part (or all) of a range/symbol/endpoint
+        # body. Invalidating every delivered window for this file is deliberately
+        # conservative: a later read may re-deliver some bytes, but it can never
+        # answer "already delivered" for lines the model did not receive.
+        try:
+            key = fget("_window_key", _window_key)(abs_path)
+            with fget("_LAST_READ_WINDOWS_LOCK", _LAST_READ_WINDOWS_LOCK):
+                fget("_LAST_READ_WINDOWS", _LAST_READ_WINDOWS).pop(key, None)
+                fget("_READ_SNAPSHOTS", _READ_SNAPSHOTS).pop(key, None)
+        except Exception:
+            pass
 
 
 def _bump_delivered_epoch() -> None:
@@ -2620,9 +2632,12 @@ def _default_verify_timeout() -> int:
     except (TypeError, ValueError):
         configured = 120
     try:
-        client_budget = int(fget("os", os).environ.get("TOKENSAFE_TOOL_TIMEOUT", "30"))
+        # 120 s matches the verify default and the transport budget _tool_timeout
+        # grants apply_edits (declared + 5): a 30 s host assumption cut every
+        # 25-60 s suite (9 false timeouts in one session).
+        client_budget = int(fget("os", os).environ.get("TOKENSAFE_TOOL_TIMEOUT", "120"))
     except (TypeError, ValueError):
-        client_budget = 30
+        client_budget = 120
     return max(1, min(configured, max(5, client_budget - 5)))
 
 
