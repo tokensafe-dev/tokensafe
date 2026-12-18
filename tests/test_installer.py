@@ -178,8 +178,10 @@ class TestAntigravityPluginInstall(unittest.TestCase):
     def setUp(self):
         self.repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
-    def test_canonical_symlink_created_and_legacy_symlink_removed(self):
+    def test_canonical_plugin_installed_without_mcp_manifest(self):
         with tempfile.TemporaryDirectory() as tmpdir:
+            home = os.path.join(tmpdir, "home")
+            os.makedirs(home)
             plugins = os.path.join(tmpdir, "plugins")
             os.makedirs(plugins)
             target = os.path.join(plugins, "tokensafe")
@@ -195,18 +197,21 @@ class TestAntigravityPluginInstall(unittest.TestCase):
                 "detect_path": tmpdir,
             }
             try:
-                # PROJECT_ROOT patched: the tmpdir has no mcp_config.json, so the
-                # user-level MCP migration (a real-config side effect) must not run.
-                with patch("tokensafe.installer.PROJECT_ROOT", tmpdir):
+                with patch("tokensafe.installer.PROJECT_ROOT", tmpdir), \
+                     patch("tokensafe.installer.HOME", home):
                     ok, msg = AgentInstaller.install_mcp_config("antigravity")
                 self.assertTrue(ok)
-                self.assertTrue(os.path.islink(target))
-                self.assertEqual(os.path.realpath(target), os.path.realpath(tmpdir))
+                self.assertTrue(os.path.isdir(target))
+                self.assertFalse(os.path.islink(target))
+                self.assertFalse(os.path.isfile(os.path.join(target, "mcp_config.json")),
+                                 "plugin must not declare its own MCP server")
                 self.assertFalse(os.path.lexists(legacy), "stale legacy symlink must be removed")
+                user_cfg = os.path.join(home, ".gemini", "antigravity", "mcp_config.json")
+                with open(user_cfg, "r", encoding="utf-8") as f:
+                    self.assertIn("tokensafe", json.load(f)["mcpServers"])
+                self.assertIn("user-level MCP server 'tokensafe' registered", msg)
             finally:
                 AGENTS_REGISTRY["antigravity"] = orig_entry
-                if os.path.islink(target):
-                    os.unlink(target)
 
     def test_real_legacy_directory_is_not_touched(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -228,16 +233,16 @@ class TestAntigravityPluginInstall(unittest.TestCase):
                 "detect_path": tmpdir,
             }
             try:
-                with patch("tokensafe.installer.PROJECT_ROOT", tmpdir):
+                with patch("tokensafe.installer.PROJECT_ROOT", tmpdir), \
+                     patch("tokensafe.installer.HOME", os.path.join(tmpdir, "home")):
                     ok, msg = AgentInstaller.install_mcp_config("antigravity")
                 self.assertTrue(ok)
                 self.assertTrue(os.path.isdir(legacy))
                 self.assertTrue(os.path.isfile(sentinel))
-                self.assertTrue(os.path.islink(target))
+                self.assertTrue(os.path.isdir(target))
+                self.assertFalse(os.path.islink(target))
             finally:
                 AGENTS_REGISTRY["antigravity"] = orig_entry
-                if os.path.islink(target):
-                    os.unlink(target)
 
     def test_install_without_legacy_key(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -253,14 +258,14 @@ class TestAntigravityPluginInstall(unittest.TestCase):
                 "detect_path": tmpdir,
             }
             try:
-                with patch("tokensafe.installer.PROJECT_ROOT", tmpdir):
+                with patch("tokensafe.installer.PROJECT_ROOT", tmpdir), \
+                     patch("tokensafe.installer.HOME", os.path.join(tmpdir, "home")):
                     ok, msg = AgentInstaller.install_mcp_config("antigravity")
                 self.assertTrue(ok)
-                self.assertTrue(os.path.islink(target))
+                self.assertTrue(os.path.isdir(target))
+                self.assertFalse(os.path.islink(target))
             finally:
                 AGENTS_REGISTRY["antigravity"] = orig_entry
-                if os.path.islink(target):
-                    os.unlink(target)
 
     def test_antigravity_refreshes_existing_gemini_md_rule(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -279,7 +284,8 @@ class TestAntigravityPluginInstall(unittest.TestCase):
                 "detect_path": tmpdir,
             }
             try:
-                with patch("tokensafe.installer.PROJECT_ROOT", tmpdir):
+                with patch("tokensafe.installer.PROJECT_ROOT", tmpdir), \
+                     patch("tokensafe.installer.HOME", os.path.join(tmpdir, "home")):
                     ok, _ = AgentInstaller.install_mcp_config("antigravity")
                 self.assertTrue(ok)
                 with open(gemini_md, "r", encoding="utf-8") as f:
@@ -296,8 +302,6 @@ class TestAntigravityPluginInstall(unittest.TestCase):
                 self.assertNotIn("<!-- tokensafe -->", after_u)
             finally:
                 AGENTS_REGISTRY["antigravity"] = orig_entry
-                if os.path.islink(target):
-                    os.unlink(target)
 
     def test_cli_install_self_heal_runs_without_interactive_prompt(self):
         import sys
@@ -338,7 +342,7 @@ class TestUserLevelMcpMigration(unittest.TestCase):
                 json.dump({"mcpServers": {"tokensafe": {"command": "sh"}}}, f)
         return home, cfg, fake_repo
 
-    def _install_antigravity(self, tmpdir, fake_repo):
+    def _install_antigravity(self, tmpdir, fake_repo, legacy_mcp=False):
         plugins = os.path.join(tmpdir, "plugins")
         target = os.path.join(plugins, "tokensafe")
         orig_entry = AGENTS_REGISTRY["antigravity"]
@@ -348,20 +352,20 @@ class TestUserLevelMcpMigration(unittest.TestCase):
             "target_path": target,
             "detect_path": tmpdir,
         }
+        env = {"TOKENSAFE_ANTIGRAVITY_PLUGIN_MCP": "1"} if legacy_mcp else {}
         try:
             with patch("tokensafe.installer.PROJECT_ROOT", fake_repo), \
-                 patch("tokensafe.installer.HOME", os.path.join(tmpdir, "home")):
+                 patch("tokensafe.installer.HOME", os.path.join(tmpdir, "home")), \
+                 patch.dict(os.environ, env):
                 ok, msg = AgentInstaller.install_mcp_config("antigravity")
         finally:
             AGENTS_REGISTRY["antigravity"] = orig_entry
-            if os.path.islink(target):
-                os.unlink(target)
-        return ok, msg
+        return ok, msg, target
 
     def test_removes_user_level_entry_with_backup(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             home, cfg, fake_repo = self._fake_home_and_repo(tmpdir, plugin_declares_mcp=True)
-            ok, msg = self._install_antigravity(tmpdir, fake_repo)
+            ok, msg, _target = self._install_antigravity(tmpdir, fake_repo, legacy_mcp=True)
             self.assertTrue(ok)
             self.assertIn("migrated", msg)
             with open(cfg, "r", encoding="utf-8") as f:
@@ -373,13 +377,45 @@ class TestUserLevelMcpMigration(unittest.TestCase):
     def test_noop_when_plugin_does_not_declare_mcp(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             home, cfg, fake_repo = self._fake_home_and_repo(tmpdir, plugin_declares_mcp=False)
-            ok, msg = self._install_antigravity(tmpdir, fake_repo)
+            ok, msg, _target = self._install_antigravity(tmpdir, fake_repo, legacy_mcp=True)
             self.assertTrue(ok)
             self.assertNotIn("migrated", msg)
             with open(cfg, "r", encoding="utf-8") as f:
                 data = json.load(f)
             self.assertIn("tokensafe", data["mcpServers"])
             self.assertFalse(os.path.exists(cfg + ".backup"))
+
+    def test_default_registration_is_single_user_level_entry(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            home, cfg, fake_repo = self._fake_home_and_repo(tmpdir, plugin_declares_mcp=True)
+            ok, msg, target = self._install_antigravity(tmpdir, fake_repo)
+            self.assertTrue(ok)
+            self.assertIn("user-level MCP server 'tokensafe' registered", msg)
+            self.assertNotIn("migrated", msg)
+            self.assertFalse(os.path.isfile(os.path.join(target, "mcp_config.json")),
+                             "plugin copy must not ship the MCP manifest")
+            self.assertTrue(os.path.isdir(target))
+            with open(cfg, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            srv = data["mcpServers"]["tokensafe"]
+            self.assertNotEqual(srv.get("command"), "node")
+            self.assertIn("other-server", data["mcpServers"])
+
+    def test_explicit_disable_falls_back_to_plugin_manifest(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            home, cfg, fake_repo = self._fake_home_and_repo(tmpdir, plugin_declares_mcp=True)
+            with open(cfg, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            data["disabledMcpServers"] = {"tokensafe": {"command": "node"}}
+            with open(cfg, "w", encoding="utf-8") as f:
+                json.dump(data, f)
+            ok, msg, target = self._install_antigravity(tmpdir, fake_repo)
+            self.assertTrue(ok)
+            self.assertTrue(os.path.isfile(os.path.join(target, "mcp_config.json")),
+                            "disabled user-level entry means the plugin must declare the server")
+            with open(cfg, "r", encoding="utf-8") as f:
+                after = json.load(f)
+            self.assertIn("tokensafe", after["disabledMcpServers"])
 
 
 class TestAgentsPluginsConfig(unittest.TestCase):

@@ -224,6 +224,44 @@ class EnvironmentAuditor:
         return False
 
     @classmethod
+    def antigravity_registration(cls) -> Dict[str, Any]:
+        """Which MCP registrations Antigravity loads and the tool prefix each yields.
+
+        The plugin directory is named `tokensafe`; a plugin-declared server is
+        mounted as `<plugin>_<server>` = `tokensafe_tokensafe`, so the model sees
+        `mcp_tokensafe_tokensafe_*`. A user-level entry under `tokensafe` yields
+        the plain `mcp_tokensafe_*`. Both together register the server twice.
+        """
+        plugin_manifest = os.path.isfile(
+            os.path.join(cls.get_plugins_dir(), "tokensafe", "mcp_config.json"))
+        disabled = cls._get_disabled_plugin_names()
+        if "tokensafe" in disabled:
+            plugin_manifest = False
+        user_level = False
+        home = os.path.expanduser("~")
+        for path in (
+            os.path.join(home, ".gemini", "antigravity", "mcp_config.json"),
+            os.path.join(home, ".gemini", "config", "mcp_config.json"),
+        ):
+            if not os.path.isfile(path):
+                continue
+            active, _disabled = cls.read_host_servers(path)
+            if "tokensafe" in active:
+                user_level = True
+        prefixes: List[str] = []
+        if user_level:
+            prefixes.append("mcp_tokensafe_")
+        if plugin_manifest:
+            prefixes.append("mcp_tokensafe_tokensafe_")
+        return {
+            "user_level": user_level,
+            "plugin_manifest": plugin_manifest,
+            "plugin_disabled": "tokensafe" in disabled,
+            "prefixes": prefixes,
+            "double": bool(plugin_manifest and user_level),
+        }
+
+    @classmethod
     def _get_disabled_plugin_names(cls) -> set:
         """Plugin directory names that are switched off. plugins.md: the
         enable-state lives in config.json under a `plugins` map keyed by the
@@ -1260,6 +1298,25 @@ class EnvironmentAuditor:
                 except Exception:
                     pass
 
+        # POSIX default: the plugin ships hooks/skills only. A plugin-declared
+        # MCP server is mounted by Antigravity as `<plugin>_<server>` =
+        # `tokensafe_tokensafe` — the double prefix the model then calls as
+        # `mcp_tokensafe_tokensafe_*`. TOKENSAFE_ANTIGRAVITY_PLUGIN_MCP=1 opts
+        # back into that legacy layout.
+        if os.name != "nt" and os.environ.get("TOKENSAFE_ANTIGRAVITY_PLUGIN_MCP", "").strip() != "1":
+            plugin_mcp_cfg = os.path.join(plugin_dir, "mcp_config.json")
+            if os.path.isfile(plugin_mcp_cfg):
+                issues.append({
+                    "type": "ANTIGRAVITY_DOUBLE_PREFIX_MCP",
+                    "path": plugin_mcp_cfg,
+                    "description": (
+                        "Antigravity plugin 'tokensafe' also declares MCP server 'tokensafe', so the "
+                        "host mounts it as tokensafe_tokensafe (mcp_tokensafe_tokensafe_*); "
+                        "`tokensafe doctor --fix` removes the plugin manifest and keeps the "
+                        "single user-level 'tokensafe' server"
+                    ),
+                })
+
         # A renamed bundled skill can survive an upgrade inside the plugin copy
         # (`token-optimizer` -> `tokensafe-context` in 5.11): Antigravity loads
         # every SKILL.md under skills/, so the model kept reading the old one.
@@ -1804,6 +1861,35 @@ class EnvironmentAuditor:
                         skipped.append(f"Could not rewrite Windows Antigravity plugin manifests in {plugin_dir}")
             except Exception as exc:
                 skipped.append(f"Could not repair Windows Antigravity plugin: {exc}")
+
+        # 2b1. Single Antigravity MCP registration: the plugin keeps hooks and
+        # skills, the server stays in the user-level config under `tokensafe`.
+        try:
+            plugin_dir = os.path.join(cls.get_plugins_dir(), "tokensafe")
+            plugin_mcp_cfg = os.path.join(plugin_dir, "mcp_config.json")
+            if (os.name != "nt" and os.path.isfile(plugin_mcp_cfg)
+                    and os.environ.get("TOKENSAFE_ANTIGRAVITY_PLUGIN_MCP", "").strip() != "1"):
+                from tokensafe.installer import AgentInstaller
+                written = AgentInstaller._ensure_user_level_tokensafe_mcp()
+                if written:
+                    stamp = time.strftime("%Y%m%d-%H%M%S")
+                    marker = os.path.join(plugin_dir, f"mcp_config.json.disabled-{stamp}")
+                    try:
+                        shutil.copy2(plugin_mcp_cfg, marker)
+                        os.unlink(plugin_mcp_cfg)
+                        fixed.append(
+                            "Removed the plugin-declared Antigravity MCP manifest "
+                            f"(double prefix tokensafe_tokensafe); kept user-level 'tokensafe' ({marker})"
+                        )
+                    except OSError as exc:
+                        skipped.append(f"Could not disable {plugin_mcp_cfg}: {exc}")
+                else:
+                    skipped.append(
+                        "Antigravity plugin declares the MCP server while the user-level entry "
+                        "is missing or disabled; left the plugin manifest in place"
+                    )
+        except Exception:
+            pass
 
         # 2b2. Remove renamed legacy skills left in the Antigravity plugin copy
         try:

@@ -344,6 +344,30 @@ def handle_doctor(command: str, args: List[str], cli: Any) -> None:
         print()
     except Exception:
         pass
+    # MCP registration: which tool prefix the host actually exposes, and how
+    # many calls the server answered with `unknown tool` in the last 7 days.
+    try:
+        _reg = EnvironmentAuditor.antigravity_registration()
+        _prefixes = ", ".join(p + "*" for p in _reg.get("prefixes") or []) or "not registered"
+        _unknown = 0
+        try:
+            from tokensafe.metrics import MetricsTracker as _MT
+            from tokensafe.timeutil import utc_cutoff_iso as _cutoff
+            _unknown = _MT().count_all_events("UNKNOWN_TOOL", _cutoff(days=7))
+        except Exception:
+            pass
+        print("\n\033[1m\033[36m\U0001f50c MCP REGISTRATION \U0001f50c\033[0m")
+        print(f"  Antigravity tool prefix: {_prefixes}")
+        print(f"  unknown tool calls (7d): {_unknown}")
+        if _reg.get("double"):
+            print("  \033[33m\u26a0\033[0m TokenSafe MCP is registered twice (plugin + user-level): run `tokensafe doctor --fix`")
+        elif not _reg.get("prefixes") and not _reg.get("plugin_disabled"):
+            print("  \033[33m\u26a0\033[0m TokenSafe MCP server is not registered for Antigravity: run `tokensafe repair`")
+        if _unknown:
+            print("  \033[33m\u26a0\033[0m The host advertised a tool name the server does not know \u2014 check the prefix above")
+        print()
+    except Exception:
+        pass
     if "--prod" in args:
         if "--fix" in args:
             fixed_perms = EnvironmentAuditor.fix_prod_permissions()

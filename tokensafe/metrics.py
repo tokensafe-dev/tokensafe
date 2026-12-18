@@ -2227,6 +2227,20 @@ class MetricsTracker:
         except Exception:
             return 0
 
+    def count_all_events(self, event_type: str, since_iso: str = "") -> int:
+        """Events of one type across every session (doctor-wide counters)."""
+        try:
+            sql = "SELECT COUNT(*) FROM events WHERE event_type = ?"
+            params: list = [event_type]
+            if since_iso:
+                sql += " AND timestamp >= ?"
+                params.append(since_iso)
+            with self._get_connection() as conn:
+                row = conn.execute(sql, tuple(params)).fetchone()
+            return int(row[0]) if row else 0
+        except Exception:
+            return 0
+
     def count_events_after(self, session_id: str, event_type: str, after_id: int = 0) -> int:
         """Events of one type for a session recorded after `after_id` (row id order)."""
         try:

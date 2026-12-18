@@ -2082,6 +2082,7 @@ def _canonical_tool_name(name: str) -> str:
 
 
 def _dispatch_tool_call(name: str, args: dict) -> dict:
+    raw_name = str(name or "")
     name = fget("_canonical_tool_name", _canonical_tool_name)(name)
     prep = _prepare_dispatch(name, args)
     if isinstance(prep, dict):
@@ -2096,6 +2097,20 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
     handler = _TOOL_DISPATCH_TABLE.get(name)
     if handler is not None:
         return handler(name, args, tracker, quota, is_quota_exceeded)
+    # `doctor` counts these: a steady stream of UNKNOWN_TOOL events means the
+    # host advertises a tool name the server does not recognise (wrong prefix
+    # or a renamed tool), not that the model invented one.
+    try:
+        if hasattr(tracker, "record_event"):
+            tracker.record_event(
+                session_id=fget("_mcp_session_id", _mcp_session_id)(),
+                event_type="UNKNOWN_TOOL",
+                original_tokens=0,
+                optimized_tokens=0,
+                details={"name": raw_name, "resolved": name},
+            )
+    except Exception:
+        pass
     return fget("_fallback_error", _fallback_error)(name, f"unknown tool '{name}'")
 
 

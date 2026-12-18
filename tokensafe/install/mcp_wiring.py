@@ -1351,7 +1351,8 @@ WantedBy=default.target
             # hook twice per turn. Remove only stale legacy SYMLINKS — a real
             # directory there is user data and must not be touched.
             target = info["target_path"]
-            copied = cls._install_plugin_dir(target)
+            plugin_mcp = cls._antigravity_plugin_mcp_enabled()
+            copied = cls._install_plugin_dir(target, include_mcp_config=plugin_mcp)
             legacy = info.get("legacy_path")
             if legacy:
                 try:
@@ -1361,19 +1362,30 @@ WantedBy=default.target
                         cls._remove_path_safely(legacy)
                 except Exception:
                     pass
-            # Once the plugin declares its own mcp_config.json (loaded by
-            # Antigravity together with the plugin), a leftover user-level
-            # tokensafe entry would register the MCP server twice. Migrate it
-            # away — but only when the plugin manifest can actually start the
-            # server. On Windows that means copying instead of symlinking and
-            # rewriting `sh -c` / `python3`; if the target is still a link,
-            # write a user-level fallback entry so MCP is never left unattached.
+            # One registration only. A plugin named `tokensafe` that also declares
+            # an MCP server named `tokensafe` is mounted by Antigravity as
+            # `tokensafe_tokensafe` (`mcp_tokensafe_tokensafe_*` tools) — and next
+            # to a user-level entry the same server is registered twice. The
+            # plugin now ships hooks/skills only; the MCP server lives in the
+            # user-level config under the plain name `tokensafe`.
+            # TOKENSAFE_ANTIGRAVITY_PLUGIN_MCP=1 restores the old plugin-declared
+            # manifest as an escape hatch.
             plugin_ready = cls._rewrite_plugin_manifests(target) if fget("os", os).name == "nt" else True
             plugin_disabled = cls._antigravity_plugin_disabled()
             migrated = False
             fallback_written = False
             preserved_user_mcp = False
-            if fget("os", os).name == "nt":
+            if not plugin_mcp:
+                fallback_written = cls._ensure_user_level_tokensafe_mcp()
+                if not fallback_written:
+                    # The user-level entry was not written (or the user disabled
+                    # it in disabledMcpServers): fall back to the plugin-declared
+                    # server so MCP is never left unattached.
+                    plugin_mcp = True
+                    copied = cls._install_plugin_dir(target, include_mcp_config=True) or copied
+                    if fget("os", os).name == "nt":
+                        plugin_ready = cls._rewrite_plugin_manifests(target)
+            if plugin_mcp and fget("os", os).name == "nt":
                 # Windows Antigravity reads ~/.gemini/antigravity/mcp_config.json
                 # and mounts the plugin-declared server only after a host
                 # restart. Every update before 5.10.7 migrated that entry away,
@@ -1384,7 +1396,7 @@ WantedBy=default.target
                 fallback_written = cls._ensure_user_level_tokensafe_mcp()
                 if plugin_ready and not plugin_disabled:
                     preserved_user_mcp = fallback_written
-            elif not plugin_disabled and fget("os", os).path.isfile(fget("os", os).path.join(fget("PROJECT_ROOT", PROJECT_ROOT), "mcp_config.json")):
+            elif plugin_mcp and not plugin_disabled and fget("os", os).path.isfile(fget("os", os).path.join(fget("PROJECT_ROOT", PROJECT_ROOT), "mcp_config.json")):
                 migrated = cls._remove_user_level_tokensafe_mcp()
             gemini_md = fget("os", os).path.join(info.get("detect_path") or fget("os", os).path.join(fget("HOME", HOME), ".gemini"), "GEMINI.md")
             try:
@@ -1394,10 +1406,13 @@ WantedBy=default.target
                 cls._inject_global_rule(gemini_md, fget("UNIFIED_TOKENSAFE_RULE", UNIFIED_TOKENSAFE_RULE))
             except OSError:
                 pass
-            if fget("os", os).name == "nt" and not plugin_ready and not fallback_written and not copied:
+            if not plugin_mcp and not fallback_written:
+                return False, f"Could not write the user-level MCP entry and no plugin was installed into {target}"
+            if fget("os", os).name == "nt" and plugin_mcp and not plugin_ready and not copied and not fallback_written:
                 return False, f"Could not install the Antigravity plugin into {target} and no MCP fallback was written"
-            action_word = "Installed plugin copy into" if (fget("os", os).name == "nt" and copied) else "Symlinked plugin into"
-            msg = f"{action_word} {target}"
+            msg = f"Installed plugin into {target}"
+            if not plugin_mcp:
+                msg += "; user-level MCP server 'tokensafe' registered"
             if migrated:
                 msg += "; migrated user-level MCP entry to the plugin-declared server"
             elif preserved_user_mcp:
@@ -1894,6 +1909,14 @@ WantedBy=default.target
         return removed
 
     @staticmethod
+    def _antigravity_plugin_mcp_enabled() -> bool:
+        """True when the env escape hatch asks for the legacy plugin-declared MCP server.
+
+        Default is off: the plugin ships hooks/skills only and the single
+        `tokensafe` server is registered in the user-level config."""
+        return str(fget("os", os).environ.get("TOKENSAFE_ANTIGRAVITY_PLUGIN_MCP", "")).strip() == "1"
+
+    @staticmethod
     def _antigravity_plugin_disabled() -> bool:
         """True when ~/.gemini/config/config.json explicitly disables the tokensafe plugin."""
         cfg_path = fget("os", os).path.join(fget("HOME", HOME), ".gemini", "config", "config.json")
@@ -1910,18 +1933,34 @@ WantedBy=default.target
 
     @classmethod
     def _ensure_user_level_tokensafe_mcp(cls) -> bool:
-        """Windows: writes or refreshes the user-level Antigravity MCP entry.
+        """Writes or refreshes the user-level Antigravity MCP entry.
 
         Creates the documented ``~/.gemini/antigravity/mcp_config.json`` entry
         even when it is absent: every update before 5.10.7 deleted it, so the
         upgrade itself has to put it back. Existing entries are refreshed in
-        place; ``disabledMcpServers`` is the explicit opt-out in each file."""
+        place; ``disabledMcpServers`` is the explicit opt-out in each file.
+        Returns True when a runnable entry exists afterwards."""
         desired = {"command": fget("PYTHON_BIN", PYTHON_BIN), "args": [cls._mcp_server_path()]}
-        written = False
-        for index, cfg_path in enumerate((
+        paths = (
             fget("os", os).path.join(fget("HOME", HOME), ".gemini", "antigravity", "mcp_config.json"),
             fget("os", os).path.join(fget("HOME", HOME), ".gemini", "config", "mcp_config.json"),
-        )):
+        )
+        # Antigravity merges both files: an opt-out in either one disables the
+        # server, so writing the other file would silently undo the user's choice.
+        for cfg_path in paths:
+            if not fget("os", os).path.isfile(cfg_path):
+                continue
+            try:
+                with open(cfg_path, "r", encoding="utf-8") as handle:
+                    peek = fget("json", json).load(handle)
+            except Exception:
+                continue
+            if isinstance(peek, dict):
+                disabled = peek.get("disabledMcpServers")
+                if isinstance(disabled, dict) and "tokensafe" in disabled:
+                    return False
+        written = False
+        for index, cfg_path in enumerate(paths):
             parent = fget("os", os).path.dirname(cfg_path)
             # The antigravity file is the documented registry and is always
             # created; the config/ variant only when that tree already exists.
@@ -2098,11 +2137,14 @@ WantedBy=default.target
                 existing_names = fget("os", os).listdir(target)
             except OSError:
                 existing_names = []
-            complete = (
-                any(name.startswith("mcp_config.json.disabled") for name in existing_names)
-                or "mcp_config.json" in existing_names
-                or "kimi.plugin.json" in existing_names
-            )
+            has_manifest = "mcp_config.json" in existing_names
+            has_disabled_marker = any(name.startswith("mcp_config.json.disabled") for name in existing_names)
+            if include_mcp_config:
+                complete = has_manifest or has_disabled_marker
+            else:
+                # A copy that must not carry the plugin-declared MCP manifest
+                # is only complete when the manifest is really gone.
+                complete = not has_manifest and (has_disabled_marker or "kimi.plugin.json" in existing_names)
             if version_marker in existing_names and complete:
                 return True
         # A user who renamed the manifest to mcp_config.json.disabled* made a
