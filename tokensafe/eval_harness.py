@@ -1059,6 +1059,13 @@ def render_markdown(report: Dict[str, Any]) -> str:
                 dist = "yes" if stat.get("distinguishable_from_one") else "no"
                 lines.append(f"| {label} | {metric_label} | {stat.get('ratio')} | {ci_txt} | {dist} |")
     verdict = report.get("verdict") or {}
+    notes = report.get("notes") or []
+    if notes:
+        lines.append("")
+        lines.append("## Notes")
+        lines.append("")
+        for line in notes:
+            lines.append(f"- {line}")
     if verdict.get("blocking") or verdict.get("warnings"):
         lines.append("")
         lines.append("## Verdict")
@@ -1081,6 +1088,12 @@ def stats_protocol() -> Dict[str, Any]:
         "parity_arms": ["plain", "default", "lean", "default+skel", "baseline-parity"],
         "provenance": ["prompt_sha256", "task_sha256", "arms", "task_set_sha256"],
         "solved": "task oracle / verify command only; a chat answer never counts as solved",
+        "notes": [
+            "The hook-level native-Read redirect (TOKENSAFE_MCP_ENFORCEMENT=deny, and the",
+            "mcp_enforcement.redirect_native_read gate) is not part of any arm: this harness",
+            "calls the MCP tools directly, so a cheaper arm shows the surface cost, not",
+            "what the redirect saves. Measure the redirect separately before quoting it.",
+        ],
     }
 
 
@@ -1185,6 +1198,7 @@ def run_matrix(tasks: List[Dict[str, Any]], arms: List[str], root: str, client: 
         "arms": list(arms),
     }
     report["stats_protocol"] = stats_protocol()
+    report["notes"] = list(stats_protocol().get("notes") or [])
     report.update(summarize(rows))
     if include_ci:
         report["comparisons"] = compute_study_comparisons(rows, weights=weights)

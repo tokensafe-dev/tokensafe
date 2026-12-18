@@ -149,6 +149,12 @@ def _options(agent: str = "") -> Dict[str, Any]:
         "deny_shell_read": _as_bool(block.get("deny_shell_read"), True),
         "deny_multi_file_edit": _as_bool(block.get("deny_multi_file_edit"), True),
         "deny_native_edit": _as_bool(block.get("deny_native_edit"), True),
+        # Config gate for the native-Read redirect: false keeps recording and
+        # advising the bypass but never denies the host's own Read.
+        "redirect_native_read": _as_bool(
+            os.environ.get("TOKENSAFE_NATIVE_READ_REDIRECT", block.get("redirect_native_read")),
+            True,
+        ),
     }
 
 
@@ -548,6 +554,13 @@ def read_verdict(tool_input: Dict[str, Any], cwd: str = "", workspace: str = "",
         f"smart_read_file(path='{facts['path']}', symbol=...) or a bounded range; "
         f"images/screenshots go through include_image=true."
     )
+    if enforcement_mode() != MODE_OFF and not _options(agent).get("redirect_native_read", True):
+        # Redirect disabled by config: the bypass is still visible, never blocked.
+        _record_bypass(tracker, session_id, "read", "advise", facts, tool)
+        out = _allow()
+        out["advisory"] = advisory
+        out["kind"] = "read"
+        return out
     return _deny_or_advise(tracker, session_id, "read", reason, facts,
                            workspace or cwd, tool, advisory=advisory)
 

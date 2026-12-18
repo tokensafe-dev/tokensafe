@@ -464,6 +464,18 @@ class TestArtifactsAndRender(unittest.TestCase):
         self.assertNotIn(self.repo, text)
         self.assertNotIn("median bytes returned", text)
 
+    def test_report_notes_name_the_hook_redirect_gap(self):
+        protocol = eval_harness.stats_protocol()
+        notes = " ".join(protocol.get("notes") or [])
+        self.assertIn("redirect", notes.lower())
+        self.assertIn("TOKENSAFE_MCP_ENFORCEMENT", notes)
+        report = eval_harness.run_matrix(
+            [TASK], ["plain"], self.repo, FakeClient("one_helper in lib.py"), runs=1,
+            max_steps=2, budget_usd=1.0,
+        )
+        text = eval_harness.render_markdown(report)
+        self.assertIn("## Notes", text)
+
     def test_publish_writes_into_the_named_folder_only(self):
         report = eval_harness.run_matrix(
             [TASK], ["plain"], self.repo, FakeClient("one_helper in lib.py"), runs=1,

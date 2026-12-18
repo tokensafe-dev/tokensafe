@@ -48,7 +48,8 @@ class _EnvTest(unittest.TestCase):
     the next test module (the loop detector resolves STATE_FILE at import)."""
 
     _KEYS = ("TOKENSAFE_DATA_DIR", "TOKENSAFE_DB_PATH",
-             "TOKENSAFE_TELEMETRY_DISABLED", "TOKENSAFE_MCP_ENFORCEMENT")
+             "TOKENSAFE_TELEMETRY_DISABLED", "TOKENSAFE_MCP_ENFORCEMENT",
+             "TOKENSAFE_NATIVE_READ_REDIRECT")
 
     def setUp(self):
         self._env_prev = {key: os.environ.get(key) for key in self._KEYS}
@@ -671,6 +672,52 @@ class TestNativeWriteRedirect(_EnvTest):
                                                      session_id="sw3")["decision"], "allow")
             self.assertEqual(pe.native_write_verdict("Write", {"file_path": target}, workspace=ws,
                                                      session_id="sw3")["decision"], "allow")
+
+
+class TestNativeReadRedirectGate(_EnvTest):
+    """The native-Read redirect is config-gated: off keeps the bypass visible
+    """
+
+    def test_config_gate_turns_deny_into_advise(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _fresh_env(tmp)
+            ws = os.path.join(tmp, "ws")
+            os.makedirs(ws)
+            big = _big_py(ws)
+            with open(os.path.join(tmp, "config.json"), "w", encoding="utf-8") as f:
+                json.dump({"mcp_enforcement": {"mode": "deny",
+                                              "redirect_native_read": False}}, f)
+            verdict = pe.read_verdict({"Path": big}, cwd=ws, workspace=ws,
+                                      session_id="rg1", tool="read_file")
+            self.assertEqual(verdict["decision"], "allow")
+            self.assertIn("smart_read_file", verdict.get("advisory", ""))
+            details = MetricsTracker().get_last_event("rg1", "MCP_BYPASS")["details"]
+            self.assertEqual(details.get("action"), "advise")
+
+    def test_env_gate_overrides_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _fresh_env(tmp)
+            ws = os.path.join(tmp, "ws")
+            os.makedirs(ws)
+            big = _big_py(ws)
+            with open(os.path.join(tmp, "config.json"), "w", encoding="utf-8") as f:
+                json.dump({"mcp_enforcement": {"mode": "deny",
+                                              "redirect_native_read": False}}, f)
+            os.environ["TOKENSAFE_NATIVE_READ_REDIRECT"] = "1"
+            verdict = pe.read_verdict({"Path": big}, cwd=ws, workspace=ws,
+                                      session_id="rg2", tool="read_file")
+            self.assertEqual(verdict["decision"], "deny")
+
+    def test_default_still_redirects(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _fresh_env(tmp)
+            ws = os.path.join(tmp, "ws")
+            os.makedirs(ws)
+            big = _big_py(ws)
+            os.environ["TOKENSAFE_MCP_ENFORCEMENT"] = "deny"
+            verdict = pe.read_verdict({"Path": big}, cwd=ws, workspace=ws,
+                                      session_id="rg3", tool="read_file")
+            self.assertEqual(verdict["decision"], "deny")
 
 
 if __name__ == "__main__":
