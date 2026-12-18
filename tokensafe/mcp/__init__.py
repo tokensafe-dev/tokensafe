@@ -186,6 +186,7 @@ from tokensafe.mcp.read_tools import (  # noqa: F401
     _IMAGE_MIME,
     _MAX_IMAGE_BASE64_BYTES,
     _render_image_peek,
+    _parse_region,
     _image_payload,
     _is_pdf_path,
     _mark_image_delivered,

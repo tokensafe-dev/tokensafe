@@ -211,7 +211,7 @@ class ImageDownscaler:
 
         orig_tokens = estimate_vision_tokens(w, h)
 
-        if max(w, h) <= max_edge:
+        if max(w, h) <= max_edge and not region_box:
             return {
                 "success": True,
                 "was_downscaled": False,
@@ -223,8 +223,11 @@ class ImageDownscaler:
                 "saved_tokens": 0
             }
 
-        # Compute new dimensions maintaining aspect ratio
-        if w >= h:
+        # Compute new dimensions maintaining aspect ratio (a crop that already
+        # fits max_edge keeps its size but still needs its own output file).
+        if max(w, h) <= max_edge:
+            new_w, new_h = w, h
+        elif w >= h:
             new_w = max_edge
             new_h = max(1, int(round(h * (max_edge / float(w)))))
         else:
@@ -318,7 +321,8 @@ class ImageDownscaler:
 
         return {
             "success": True,
-            "was_downscaled": True,
+            "was_downscaled": new_w != w or new_h != h,
+            "cropped": bool(region_box),
             "engine": engine_used,
             "original_path": image_path,
             "optimized_path": optimized_path,
@@ -337,8 +341,9 @@ def optimize_bytes(
     max_edge: int = 1024,
     mime: str = "",
     convert_large_png_to_jpeg: bool = True,
+    region: Optional[Tuple[int, int, int, int]] = None,
 ) -> Dict[str, Any]:
-    """Downscale an in-memory image (a proxied request's image block).
+    """Downscale (and optionally crop) an in-memory image (a proxied request's image block).
 
     Pillow only: the proxy must not spawn sips/magick per request. Fail-open:
     when Pillow is missing or the bytes cannot be decoded the original data is
@@ -353,18 +358,35 @@ def optimize_bytes(
         return {"success": True, "was_downscaled": False, "data": data, "mime": mime, "note": "Pillow unavailable"}
     try:
         with Image.open(io.BytesIO(data)) as img:
-            w, h = img.size
+            orig_w, orig_h = img.size
+            box = None
+            if region:
+                try:
+                    rx, ry, rw, rh = (int(v) for v in region)
+                except (TypeError, ValueError):
+                    rx = ry = rw = rh = 0
+                rx = max(0, min(rx, max(0, orig_w - 1)))
+                ry = max(0, min(ry, max(0, orig_h - 1)))
+                rw = min(rw, orig_w - rx)
+                rh = min(rh, orig_h - ry)
+                if rw > 0 and rh > 0:
+                    box = (rx, ry, rx + rw, ry + rh)
+            work = img.crop(box) if box else img
+            w, h = work.size
             orig_tokens = estimate_vision_tokens(w, h)
-            if max(w, h) <= max_edge:
+            needs_resize = max(w, h) > max_edge
+            if not needs_resize and not box:
                 return {"success": True, "was_downscaled": False, "data": data, "mime": mime,
                         "dimensions": (w, h), "orig_tokens": orig_tokens,
                         "new_tokens": orig_tokens, "saved_tokens": 0}
-            if w >= h:
+            if needs_resize and w >= h:
                 new_w, new_h = max_edge, max(1, int(round(h * (max_edge / float(w)))))
-            else:
+            elif needs_resize:
                 new_h, new_w = max_edge, max(1, int(round(w * (max_edge / float(h)))))
+            else:
+                new_w, new_h = w, h
             resample = getattr(Image.Resampling, "LANCZOS", Image.LANCZOS if hasattr(Image, "LANCZOS") else 1)
-            resized = img.resize((new_w, new_h), resample=resample)
+            resized = work.resize((new_w, new_h), resample=resample) if (new_w, new_h) != (w, h) else work
             src_mime = (mime or "").lower()
             fmt, out_mime = "PNG", "image/png"
             if src_mime in ("image/jpeg", "image/jpg"):
@@ -393,15 +415,15 @@ def optimize_bytes(
                 resized.save(buf, format="PNG")
                 fmt, out_mime = "PNG", "image/png"
             out = buf.getvalue()
-            if not out or len(out) >= len(data):
+            if not out or (len(out) >= len(data) and not box):
                 # Never hand back a "downscale" larger than the original.
                 return {"success": True, "was_downscaled": False, "data": data, "mime": mime,
                         "dimensions": (w, h), "orig_tokens": orig_tokens,
                         "new_tokens": orig_tokens, "saved_tokens": 0}
             new_tokens = estimate_vision_tokens(new_w, new_h)
             return {
-                "success": True, "was_downscaled": True, "engine": "pillow",
-                "data": out, "mime": out_mime,
+                "success": True, "was_downscaled": (new_w, new_h) != (w, h), "engine": "pillow",
+                "cropped": bool(box), "data": out, "mime": out_mime,
                 "orig_dimensions": (w, h), "dimensions": (new_w, new_h),
                 "orig_tokens": orig_tokens, "new_tokens": new_tokens,
                 "saved_tokens": max(0, orig_tokens - new_tokens),
