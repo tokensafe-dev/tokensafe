@@ -306,7 +306,7 @@ def handle_doctor(command: str, args: List[str], cli: Any) -> None:
                     print(f"  \033[32m✔\033[0m removed duplicate {item['channel']} copy: {where}")
             except Exception as exc:
                 print(f"  \033[33m⚠\033[0m duplicate cleanup failed: {exc}")
-        fix_res = EnvironmentAuditor.auto_fix()
+        fix_res = EnvironmentAuditor.auto_fix(dry_run="--dry-run" in args)
         for item in fix_res.get("fixed", []):
             print(f"  \033[32m✔\033[0m {item}")
         for item in fix_res.get("skipped", []):
@@ -365,6 +365,15 @@ def handle_doctor(command: str, args: List[str], cli: Any) -> None:
             print("  \033[33m\u26a0\033[0m TokenSafe MCP server is not registered for Antigravity: run `tokensafe repair`")
         if _unknown:
             print("  \033[33m\u26a0\033[0m The host advertised a tool name the server does not know \u2014 check the prefix above")
+        print()
+    except Exception:
+        pass
+    # Duplicate MCP registrations for one host: hygiene, not token savings.
+    try:
+        from tokensafe import mcp_duplicates as _mcp_dups
+        _dups = EnvironmentAuditor.duplicate_mcp_servers()
+        print("\n\033[1m\033[36m\U0001f9f9 DUPLICATE MCP SERVERS \U0001f9f9\033[0m")
+        print(_mcp_dups.format_duplicates(_dups))
         print()
     except Exception:
         pass

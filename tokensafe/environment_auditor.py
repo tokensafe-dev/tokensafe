@@ -262,6 +262,65 @@ class EnvironmentAuditor:
         }
 
     @classmethod
+    def mcp_registration_sources(cls) -> List[Dict[str, Any]]:
+        """Every place a host reads an MCP server from, with its source path.
+
+        Config files and plugin-declared manifests are both listed: the same
+        process launched from two of them is what `mcp_duplicates` collapses.
+        Disabled entries and disabled plugins are not listed."""
+        sources: List[Dict[str, Any]] = []
+        for entry in cls.get_config_files():
+            path = entry["path"]
+            if not os.path.isfile(path):
+                continue
+            host = "Antigravity" if entry["host"].startswith("Antigravity") else entry["host"]
+            active, _disabled = cls.read_host_servers(path)
+            for name, cfg in active.items():
+                sources.append({"host": host, "name": str(name), "path": path,
+                                "kind": "config", "cfg": cfg})
+        disabled = cls._get_disabled_plugin_names()
+        plugins_dir = cls.get_plugins_dir()
+        if os.path.isdir(plugins_dir):
+            for plugin in sorted(os.listdir(plugins_dir)):
+                if plugin in disabled or plugin.endswith(".disabled"):
+                    continue
+                cfg_path = os.path.join(plugins_dir, plugin, "mcp_config.json")
+                if not os.path.isfile(cfg_path):
+                    continue
+                try:
+                    with open(cfg_path, "r", encoding="utf-8") as handle:
+                        loaded = json.load(handle)
+                except (OSError, ValueError):
+                    continue
+                servers = loaded.get("mcpServers") if isinstance(loaded, dict) else None
+                if not isinstance(servers, dict):
+                    continue
+                for name, cfg in servers.items():
+                    sources.append({"host": "Antigravity", "name": f"{plugin}_{name}",
+                                    "raw_name": str(name), "path": cfg_path,
+                                    "kind": "plugin", "cfg": cfg})
+        zcode_plugin = os.path.join(os.path.expanduser("~"), ".zcode", "cli", "plugins",
+                                    "tokensafe", "mcp_config.json")
+        if os.path.isfile(zcode_plugin):
+            try:
+                with open(zcode_plugin, "r", encoding="utf-8") as handle:
+                    loaded = json.load(handle)
+                servers = loaded.get("mcpServers") if isinstance(loaded, dict) else None
+                if isinstance(servers, dict):
+                    for name, cfg in servers.items():
+                        sources.append({"host": "ZCode", "name": str(name), "path": zcode_plugin,
+                                        "kind": "plugin", "cfg": cfg})
+            except (OSError, ValueError):
+                pass
+        return sources
+
+    @classmethod
+    def duplicate_mcp_servers(cls) -> List[Dict[str, Any]]:
+        """Servers launched twice for one host (config + plugin, or two files)."""
+        from tokensafe import mcp_duplicates
+        return mcp_duplicates.find_duplicates(cls.mcp_registration_sources())
+
+    @classmethod
     def _get_disabled_plugin_names(cls) -> set:
         """Plugin directory names that are switched off. plugins.md: the
         enable-state lives in config.json under a `plugins` map keyed by the
@@ -1773,16 +1832,25 @@ class EnvironmentAuditor:
         }
 
     @classmethod
-    def auto_fix(cls, workspace_root: Optional[str] = None) -> Dict[str, Any]:
+    def auto_fix(cls, workspace_root: Optional[str] = None, dry_run: bool = False) -> Dict[str, Any]:
         """Automatically fixes safe, recoverable context/config issues found by `doctor`:
         1. Repairs corrupted [mcp_servers.tokensafe] / orphaned lines in Codex config.toml.
         2. Removes stale duplicate tokensafe_tokensafe-mcp schema directory.
         3. Backs up & consolidates redundant cross-IDE rule files into AGENTS.md pointer stubs
            and strips large inactive comment blocks from rule files.
-        4. Cleans conflicting orphan competitor hooks/rules."""
+        4. Cleans conflicting orphan competitor hooks/rules.
+        5. Moves duplicate MCP registrations into disabledMcpServers (with a
+           backup). With dry_run=True nothing is written: the duplicates are
+           reported as [dry-run] lines and the run stops there."""
         root = workspace_root or os.getcwd()
         fixed: List[str] = []
         skipped: List[str] = []
+
+        if dry_run:
+            from tokensafe import mcp_duplicates
+            dup_res = mcp_duplicates.fix_duplicates(cls.duplicate_mcp_servers(), dry_run=True)
+            return {"fixed": dup_res["fixed"], "skipped": dup_res["skipped"],
+                    "backup_dir": None, "dry_run": True}
 
         try:
             from tokensafe.paths import resolve_data_dir
@@ -1925,6 +1993,17 @@ class EnvironmentAuditor:
                     fixed.append(f"Disabled duplicate ZCode plugin MCP manifest ({zcode_plugin}.disabled); restart ZCode")
             except Exception as exc:
                 skipped.append(f"Could not disable duplicate ZCode plugin manifest: {exc}")
+
+        # 2d. Duplicate MCP registrations: hygiene, not savings. The redundant
+        # entry moves into disabledMcpServers (after a .backup copy); dry_run
+        # only prints what would change.
+        try:
+            from tokensafe import mcp_duplicates
+            dup_res = mcp_duplicates.fix_duplicates(cls.duplicate_mcp_servers(), dry_run=dry_run)
+            fixed.extend(dup_res["fixed"])
+            skipped.extend(dup_res["skipped"])
+        except Exception:
+            pass
 
         # 3. Consolidate cross-IDE ghost rule duplicates & strip large dead HTML comment blocks
         ghost_fix = cls.fix_ghost_rules(root)
