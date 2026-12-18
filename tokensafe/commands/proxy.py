@@ -78,6 +78,9 @@ def handle_proxy(command: str, args: List[str], cli: Any) -> None:
         print(f"  Wiring:    {'✔ ' + w['message'] if w['ok'] else '✖ ' + w['message']}")
         if z:
             print(f"  ZCode:     {'✔ ' + z['message'] if z['ok'] else '✖ ' + z['message']}")
+        zp = report.get("wiring_zcode_plans")
+        if zp and (zp["ok"] or os.path.isfile(AgentInstaller.ZCODE_PROVIDER_CONFIG)):
+            print(f"  ZCode plans: {'✔ ' + zp['message'] if zp['ok'] else '✖ ' + zp['message']}")
         c = report.get("wiring_codex")
         if c:
             print(f"  Codex:     {'✔ ' + c['message'] if c['ok'] else '✖ ' + c['message']}")
@@ -104,6 +107,9 @@ def handle_proxy(command: str, args: List[str], cli: Any) -> None:
         zc = report.get("unwired_zcode")
         if zc:
             print(f"  ZCode:     {'✔ ' + zc['message'] if zc['ok'] else '✖ ' + zc['message']}")
+        zp = report.get("unwired_zcode_plans")
+        if zp and (zp["ok"] or os.path.isfile(AgentInstaller.ZCODE_PROVIDER_CONFIG)):
+            print(f"  ZCode plans: {'✔ ' + zp['message'] if zp['ok'] else '✖ ' + zp['message']}")
         cx = report.get("unwired_codex")
         if cx:
             print(f"  Codex:     {'✔ ' + cx['message'] if cx['ok'] else '✖ ' + cx['message']}")
@@ -122,6 +128,18 @@ def handle_proxy(command: str, args: List[str], cli: Any) -> None:
         print(f"  Claude Code wired: {'✔ ' + str(st['claude_code_env_value']) if st['claude_code_wired'] else '○ not wired'}")
         zcode = st.get("zcode_providers") or []
         print(f"  ZCode wired:       {'✔ ' + ', '.join(zcode) if zcode else '○ not wired'}")
+        plans = st.get("zcode_account_plans") or []
+        direct = st.get("zcode_direct") or {}
+        if plans or direct or os.path.isfile(AgentInstaller.ZCODE_PROVIDER_CONFIG):
+            print(f"  ZCode plans:       {'✔ ' + ', '.join(plans) if plans else '○ not wired'}")
+        if direct:
+            total = sum(direct.values())
+            summary = ", ".join(f"{name} ×{count}" for name, count in sorted(direct.items(), key=lambda kv: -kv[1]))
+            print(f"  ZCode direct:      ⚠ at least {total} model request(s) today went straight to the provider: {summary}")
+            if any(name.startswith("account:") for name in direct):
+                print("                     → for a plan: `tokensafe proxy on`, then restart ZCode")
+            if any(not name.startswith("account:") for name in direct):
+                print("                     → for a custom provider: set its base URL to http://127.0.0.1:8765 in ZCode, then restart")
         print(f"  Codex wired:       {'✔ model_provider = tokensafe' if st.get('codex_wired') else '○ not wired'}")
         print(f"  Cursor wired:      {'✔ openAIBaseUrl = ' + str(st['cursor_base_url']) if st.get('cursor_wired') else '○ not wired'}")
         model_routes = st.get("model_routes") or {}

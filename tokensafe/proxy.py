@@ -166,6 +166,7 @@ from tokensafe.proxy_pkg import (  # noqa: F401
     run_proxy,
     unrouted_reason,
     unwrap_user_prompt,
+    upstream_hint,
 )
 
 __all__ = [
@@ -191,6 +192,7 @@ __all__ = [
     "scrub_log_should_emit",
     "unrouted_reason",
     "unwrap_user_prompt",
+    "upstream_hint",
 ]
 
 if __name__ == "__main__":

@@ -791,10 +791,43 @@ def _is_self_url(url: str) -> bool:
     return host in _LOOPBACK_ORIGIN_HOSTS and port in _SELF_PORTS
 
 
-def _apply_route_override(incoming_key: str, custom_url: str, model: str = "") -> str:
-    """Returns the upstream URL for this request, in order: installer-registered
-    key route, explicit model route, TOKENSAFE_UPSTREAM_URL env, then the default
-    provider resolution (the caller)."""
+UPSTREAM_HINT_HEADER = "x-tokensafe-upstream"
+
+
+def upstream_hint(headers: Any) -> str:
+    """The upstream a host named for this request, or ''.
+
+    ZCode plans (Start Plan, Coding Plan) are account providers: the app keeps
+    their key encrypted and two plans serve the same model ids, so neither a key
+    route nor a model route can tell them apart. The installer points the plan at
+    the proxy and names its real base URL in this request header instead. Only
+    an http(s) URL that is not the proxy itself is honoured; anything else is
+    ignored and the route tables answer as before.
+    """
+    try:
+        raw = str(headers.get(UPSTREAM_HINT_HEADER) or "").strip() if hasattr(headers, "get") else ""
+    except Exception:
+        raw = ""
+    if not raw or "\n" in raw or "\r" in raw:
+        return ""
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+    except ValueError:
+        return ""
+    if (parsed.scheme or "").lower() not in ("http", "https") or not parsed.hostname:
+        return ""
+    if _is_self_url(raw):
+        return ""
+    return raw
+
+
+def _apply_route_override(incoming_key: str, custom_url: str, model: str = "", hint: str = "") -> str:
+    """Returns the upstream URL for this request, in order: the upstream the host
+    named in `x-tokensafe-upstream`, installer-registered key route, explicit
+    model route, TOKENSAFE_UPSTREAM_URL env, then the default provider resolution
+    (the caller)."""
+    if hint:
+        return hint
     if incoming_key:
         route = fget("_load_proxy_routes", _load_proxy_routes)().get(_key_fingerprint(incoming_key))
         if isinstance(route, dict) and route.get("upstream_url"):

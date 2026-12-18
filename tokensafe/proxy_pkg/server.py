@@ -81,6 +81,7 @@ from tokensafe.proxy_pkg.redaction import (
     _workspace_guard_cached,
     prepend_system_context,
     unrouted_reason,
+    upstream_hint,
     unwrap_user_prompt,
 )
 from tokensafe.proxy_pkg.logs import (
@@ -717,7 +718,8 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
         active_model = str(payload.get("model") or "")
         self._set_log_ctx(model=active_model)
         custom_url = fget("_apply_route_override", _apply_route_override)(
-            incoming_key, os.environ.get("TOKENSAFE_UPSTREAM_URL", ""), active_model
+            incoming_key, os.environ.get("TOKENSAFE_UPSTREAM_URL", ""), active_model,
+            fget("upstream_hint", upstream_hint)(self.headers)
         )
         unrouted = fget("unrouted_reason", unrouted_reason)(custom_url, incoming_key, active_model)
         if unrouted:
@@ -922,7 +924,8 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                 incoming_key = ""
         active_model = str(payload.get("model") or "")
         custom_url = fget("_apply_route_override", _apply_route_override)(
-            incoming_key, os.environ.get("TOKENSAFE_UPSTREAM_URL", ""), active_model
+            incoming_key, os.environ.get("TOKENSAFE_UPSTREAM_URL", ""), active_model,
+            fget("upstream_hint", upstream_hint)(self.headers)
         )
         # A wired proxy that cannot place this request must say so. Falling back
         # to DEFAULT_UPSTREAM (api.deepseek.com) forwards another provider's

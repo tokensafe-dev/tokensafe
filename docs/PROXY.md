@@ -15,7 +15,8 @@ Everything below is about the second layer.
 
 ```bash
 tokensafe proxy on          # install the keep-alive daemon and wire every agent it safely can
-tokensafe proxy status      # health, wired agents, model routes, age of the last proxied request
+tokensafe proxy status      # health, wired agents, model routes, last proxied request,
+                            # and the ZCode profiles seen going straight to the provider
 tokensafe proxy off         # remove every wiring it added and restore the previous values
 tokensafe proxy route add --model <id> --upstream <base url>
 tokensafe proxy route list
@@ -46,12 +47,21 @@ providers (encrypted keys) in `~/.zcode/v2/provider_config.json`. `on`:
 - registers a **model route** for each custom provider that names its upstream
   (`personalModelIds` or `modelOrder` + `api.baseUrl`), because an encrypted key
   cannot be fingerprinted and therefore cannot be cloned;
+- overlays every **account plan** (Start Plan, Individual/Team Coding Plan). A
+  plan is an `account:*` provider the app declares in its own registry, not a
+  config.json entry: there is nothing to clone, its key is never in clear text,
+  and two plans serve the same model ids, so a model route cannot tell them apart.
+  The plan's rule in `provider_config.json` gets `api.baseUrl` = the proxy plus
+  the request header `x-tokensafe-upstream: <the plan's real base URL>`, and the
+  proxy routes on that header ahead of every route table. The plans are read
+  from the app's registry, so one added by a ZCode update is wired by the next
+  `install` / `update`;
 - reports providers it cannot route instead of guessing: no base URL, no models,
   or a base URL that already points at the proxy (that one still needs a route to
   the real upstream — see below).
 
-Restart the ZCode app afterwards. `proxy off` removes the clones and re-enables
-the originals.
+Restart the ZCode app afterwards. `proxy off` removes the clones and the plan
+overlays and re-enables the originals.
 
 ### Codex CLI — automatic
 
@@ -142,6 +152,12 @@ it would recurse until the sockets run out.
 A wired proxy with no route for a request answers **502** with the model name and
 the exact command to add, instead of forwarding another provider's traffic to the
 default upstream. `TOKENSAFE_ALLOW_UNROUTED=1` restores the old fallback.
+
+A host that knows its own upstream can also name it per request:
+`x-tokensafe-upstream: https://…` (a base URL; the proxy appends the endpoint).
+It wins over key and model routes — that is how two ZCode plans serving the same
+model id stay apart — is ignored when it names the proxy itself or is not an
+http(s) URL, and is never forwarded to the upstream.
 
 ## Team Cache: what the proxy shares
 

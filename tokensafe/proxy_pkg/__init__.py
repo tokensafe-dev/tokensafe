@@ -127,6 +127,7 @@ from tokensafe.proxy_pkg.redaction import (
     model_route,
     prepend_system_context,
     unrouted_reason,
+    upstream_hint,
     unwrap_user_prompt,
 )
 from tokensafe.proxy_pkg.server import (
