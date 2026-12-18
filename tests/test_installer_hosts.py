@@ -94,11 +94,11 @@ class InstallerHostMatrixTest(unittest.TestCase):
             with patch.object(wp.os, "name", "nt"), \
                  patch("tokensafe.installer.HOME", fake_home), \
                  patch("tokensafe.installer.PROJECT_ROOT", fake_repo), \
-                 patch.dict(os.environ, {"TOKENSAFE_NO_STABLE_LINK": "1"}):
+                 patch.dict(os.environ, {"TOKENSAFE_NO_STABLE_LINK": "1", "TOKENSAFE_ANTIGRAVITY_PLUGIN_MCP": "1"}):
                 ok, msg = installer.AgentInstaller.install_mcp_config("antigravity")
             self.assertTrue(ok)
             self.assertFalse(os.path.islink(target), "Windows plugin install must copy instead of symlinking")
-            self.assertIn("Installed plugin copy", msg)
+            self.assertIn("kept user-level MCP entry", msg)
             with open(os.path.join(target, "mcp_config.json"), "r", encoding="utf-8") as f:
                 mcp_data = json.load(f)
             srv = mcp_data["mcpServers"]["tokensafe"]
@@ -305,7 +305,7 @@ class InstallerHostMatrixTest(unittest.TestCase):
             with patch.object(wp.os, "name", "nt"), \
                  patch("tokensafe.installer.HOME", fake_home), \
                  patch("tokensafe.installer.PROJECT_ROOT", fake_repo), \
-                 patch.dict(os.environ, {"TOKENSAFE_NO_STABLE_LINK": "1"}):
+                 patch.dict(os.environ, {"TOKENSAFE_NO_STABLE_LINK": "1", "TOKENSAFE_ANTIGRAVITY_PLUGIN_MCP": "1"}):
                 ok, msg = installer.AgentInstaller.install_mcp_config("antigravity")
             self.assertTrue(ok)
             self.assertIn("kept user-level MCP entry", msg)
@@ -381,7 +381,7 @@ class InstallerHostMatrixTest(unittest.TestCase):
             with patch.object(wp.os, "name", "nt"), \
                  patch("tokensafe.installer.HOME", fake_home), \
                  patch("tokensafe.installer.PROJECT_ROOT", fake_repo), \
-                 patch.dict(os.environ, {"TOKENSAFE_NO_STABLE_LINK": "1"}):
+                 patch.dict(os.environ, {"TOKENSAFE_NO_STABLE_LINK": "1", "TOKENSAFE_ANTIGRAVITY_PLUGIN_MCP": "1"}):
                 ok, msg = installer.AgentInstaller.install_mcp_config("antigravity")
             self.assertTrue(ok)
             self.assertIn("kept user-level MCP entry", msg)
@@ -392,6 +392,39 @@ class InstallerHostMatrixTest(unittest.TestCase):
             self.assertEqual(data["mcpServers"]["tokensafe"]["command"], installer.PYTHON_BIN)
         finally:
             installer.AGENTS_REGISTRY["antigravity"] = orig_entry
+
+    def test_windows_antigravity_default_registers_user_level_mcp_only(self):
+        tmp = tempfile.mkdtemp(prefix="tokensafe_win_agy_default_")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        fake_repo = os.path.join(tmp, "repo")
+        fake_home = os.path.join(tmp, "home")
+        os.makedirs(os.path.join(fake_repo, "tokensafe"))
+        with open(os.path.join(fake_repo, "tokensafe", "mcp_server.py"), "w", encoding="utf-8") as f:
+            f.write("# stub\n")
+        with open(os.path.join(fake_repo, "mcp_config.json"), "w", encoding="utf-8") as f:
+            json.dump({"mcpServers": {"tokensafe": {"command": "sh", "args": ["-c", "exec sh x"]}}}, f)
+        os.makedirs(os.path.join(fake_home, ".gemini", "config"))
+        target = os.path.join(fake_home, ".gemini", "config", "plugins", "tokensafe")
+        orig_entry = installer.AGENTS_REGISTRY["antigravity"]
+        installer.AGENTS_REGISTRY["antigravity"] = {
+            "name": "Google Antigravity",
+            "type": "plugin",
+            "target_path": target,
+            "detect_path": os.path.join(fake_home, ".gemini"),
+        }
+        try:
+            with patch.object(wp.os, "name", "nt"), \
+                 patch("tokensafe.installer.HOME", fake_home), \
+                 patch("tokensafe.installer.PROJECT_ROOT", fake_repo), \
+                 patch.dict(os.environ, {"TOKENSAFE_NO_STABLE_LINK": "1"}):
+                ok, msg = installer.AgentInstaller.install_mcp_config("antigravity")
+            self.assertTrue(ok)
+            self.assertIn("user-level MCP server 'tokensafe' registered", msg)
+            fallback_cfg = os.path.join(fake_home, ".gemini", "antigravity", "mcp_config.json")
+            self.assertTrue(os.path.isfile(fallback_cfg))
+        finally:
+            installer.AGENTS_REGISTRY["antigravity"] = orig_entry
+
 
 if __name__ == "__main__":
     unittest.main()

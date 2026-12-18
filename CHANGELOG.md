@@ -1,5 +1,37 @@
 # Changelog
 
+## 5.17.0 — unreleased
+
+### Added — reading and vision
+
+- **PDF as a normal file (`tokensafe/pdf_reader.py`, `smart_read_file`)**: `.pdf` (and a `%PDF-` magic header) is read before the binary check — text layer via pymupdf → pypdf → `pdftotext`, `pages='1-3'|'1,4-6'|'all'`, bounded to 20 pages / 20k chars, `no_text_layer` reported honestly; `include_image=true&page=N` renders the page into the existing downscale + per-session dedupe path; no backend installed yields a `pip install pymupdf` hint, never a traceback. Metrics: `PDF_TEXT` (measured), `IMAGE_PDF_PAGE` (estimated).
+- **Delta screenshots and region crop (`tokensafe/image_delta.py`, `smart_read_file`)**: `region='x,y,w,h'` crops before downscale (PDF pages too); a re-read of an edited image whose tiles are ≥80% unchanged (`TOKENSAFE_DELTA_MIN_UNCHANGED`) returns only the changed-tile bottom line with a `[TS image delta]` header and an `IMAGE_DELTA` event; visually identical recompression sends no image; `force_full=true` sends the frame.
+- **TIFF/HEIC/AVIF and omission honesty (`tokensafe/binary_files.py`, `tokensafe/image_downscale.py`, proxy)**: `VISION_MIME`/`is_vision_mime` name the formats providers accept inline; TIFF/HEIC/AVIF/BMP are re-encoded to PNG on delivery (pillow-heif registered when present), a container that cannot be converted is reported as NOT shown, and the proxy rewrites such user images in place or replaces an undecodable one with an explicit `You did not see this content` marker. SVG stays a text asset.
+- **Proxy image care (`proxy_pkg/`)**: user-attached images are auto-downscaled before dispatch (`TOKENSAFE_PROXY_IMAGE_MAX_EDGE`, `PROXY_IMAGE_DOWNSCALE`), and an attachment aged out of the recent window (past the frozen cache boundary) becomes a deterministic `[TokenSafe Ledger: image <sha12> ... folded]` anchor instead of being re-sent verbatim (`TOKENSAFE_FOLD_USER_IMAGES=0` disables).
+
+### Added — proxy budgets and the wire guard
+
+- **Session/subagent budgets (`tokensafe/session_budgets.py`)**: per-session and subagent call/token ledgers (6h TTL); budgets default to 0 (accounting only) and are set via `TOKENSAFE_SESSION_TOKEN_BUDGET` / `_CALL_BUDGET` / `TOKENSAFE_SUBAGENT_TOKEN_BUDGET` or the `session_token_budget` / `session_call_budget` / `subagent_token_budget` config keys. Soft limit: one-time tail nudge + `SUBAGENT_BUDGET_WARN`. Hard limit: harder fold first, then `429` + `SUBAGENT_BUDGET_STOP` when folding saves <20%.
+- **Wire guard for hookless sessions (`TOKENSAFE_WIRE_GUARD=auto|all|off`)**: subagents and hosts that skip hooks get the same policy at the proxy boundary — injected instructions in tool results are quarantined, canaries block, generated commands go through `screen_command()` and generated writes through `TokenSafeGuard.inspect_file_write()`; a blocked call is replaced by a refusal in both JSON dialects and in streamed SSE (tool-call events buffered to 64 KiB). `WIRE_GUARD_BLOCK` / `WIRE_GUARD_QUARANTINE` recorded as estimated.
+
+### Added — hooks and eval honesty
+
+- **Native-Read redirect gate (`mcp_enforcement.redirect_native_read`, `TOKENSAFE_NATIVE_READ_REDIRECT`)**: `false` records/advises the bypass but never denies the host's own Read. `eval_harness.stats_protocol().notes` and a `## Notes` report section state that no eval arm runs host hooks, so the redirect is not measured there (`docs/eval/NOTES.md`).
+
+### Added — Antigravity wiring and diagnostics
+
+- **Shell-guard telemetry (`tokensafe/guard_telemetry.py`)**: per-agent counters in `data/guard_scans.json` (scanned, blocked, warned, by_check), recorded on every live scan in `adapter_core.guard_command` and the Antigravity `pre_tool_use` shell branch; `tokensafe doctor` prints `GUARD SCANS` with the block rate, so “nothing to block” is distinguishable from “the guard never ran”.
+- **Single user-level Antigravity registration**: the plugin ships hooks/skills only; the MCP server is registered once in `~/.gemini/antigravity/mcp_config.json` under the plain name `tokensafe` (no more `mcp_tokensafe_tokensafe_*`), with `TOKENSAFE_ANTIGRAVITY_PLUGIN_MCP=1` as the legacy escape hatch and `disabledMcpServers` honored as opt-out. `doctor` prints the actual tool prefix and the 7-day `UNKNOWN_TOOL` count.
+- **Duplicate MCP registrations (`tokensafe/mcp_duplicates.py`, `doctor`, `doctor --fix`)**: finds servers launched twice for one host (user config + plugin manifest, two configs, same command under two names), names the owner of each copy, and `doctor --fix` disables the redundant entry (with a `.backup`) or renames the redundant plugin manifest; `--dry-run` prints without writing.
+
+### Added — waste report, self-benchmark and verification evidence
+
+- **`tokensafe report --waste` (`tokensafe/waste_report.py`)**: read-only report over the metrics DB ranking what still costs tokens — repeated reads, loops/mistakes, `apply_edits` without `path` (`APPLY_EDITS_NO_PATH` event), large folded results, fold-then-expand, cache misses, guard blocks — each with count, tokens at stake and the concrete action.
+- **`tokensafe bench --repo DIR --tasks FILE --arms A,B` (`eval_harness.render_delta_table`)**: the eval harness pointed at one repository, with a `## Delta vs plain` table (model calls / solved, cache hit %, USD / solved, turns / solved, schema share of input; direction-aware “better”); `--dry-run` prints the plan as JSON and makes no provider call.
+- **OUMV static-verify evidence (`review_gate.py`, `review_policy.py`)**: `VerificationEvidence` gains `oumv_verdict` / `oumv_stack` / `oumv_details`; the opt-in `oumv_verify` policy key (absent from defaults, so existing policy hashes do not move) runs offline static verify for changed files inside an OUMV-supported stack. Evidence only: `UNKNOWN` stays `skipped`, failures never add blocking findings.
+- **Browser telemetry in live `oumv verify` results (`oumv_gateway.py`)**: `browserTelemetry` from OUMV 1.20+ is bounded to the schema caps (errors ≤10, network errors ≤20) and gets a one-line `summary` (console/network error counts, layout shift, aria).
+- **Shared Context Bus, step 1 (`tokensafe/context_bus.py`)**: a per-project, machine-local append-only fact stream (`data/projects/<hash>/context_bus.jsonl`, redacted, 400-char text, 12h default TTL, 200-entry cap) with `publish` / `recent` / `digest`. `session_context(action='remember')` also publishes to the bus (unless the memory guard quarantined the entry) and `recall` returns other sessions' fresh bus hits under `shared`.
+
 ## 5.16.19 — 2026-12-18
 
 ### Added — P4 safety suite: untrusted content, canaries, memory poisoning, test integrity
