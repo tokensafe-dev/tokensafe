@@ -58,6 +58,27 @@ from tokensafe.workspace_roots import (
 )
 
 from tokensafe.mcp import _shared
+def _screen_web_content(content: str, origin: str) -> str:
+    """Quarantine web page text that carries an injection before the model sees it.
+
+    A fetched page is the archetypal untrusted origin: whoever controls it is
+    writing into the conversation. Clean pages come back byte-identical; a
+    flagged page comes back wrapped in the untrusted-content frame, still
+    readable as data.
+    """
+    try:
+        from tokensafe import content_screen
+    except Exception:
+        return content
+    try:
+        report = content_screen.screen(content, origin=origin)
+    except Exception:
+        return content
+    if report.get("verdict") == "clean":
+        return content
+    return content_screen.quarantine(content, report, origin=origin)
+
+
 from tokensafe.mcp._shared import (
     _DIGEST_CACHE, _FINGERPRINT_EXTS, _FINGERPRINT_SKIP, _QUALITY_AUDIT_CACHE,
     _file_digest, _quality_score_for_budget, _repo_fingerprint, _repo_fingerprint_from_root,
@@ -1043,6 +1064,7 @@ def handle_read_web_page(name: str, args: dict, tracker: Any, quota: dict, is_qu
             with ThreadPoolExecutor(max_workers=min(8, len(targets))) as pool:
                 fetched = list(pool.map(_one, targets))
             content = "\n\n".join(f"## {link}\n{text}" for link, text in fetched)
+            content = _screen_web_content(content, "web page batch")
             tracker.record_event(
                 session_id=fget("_mcp_session_id", _mcp_session_id)(),
                 event_type="WEB_READ",
@@ -1069,6 +1091,7 @@ def handle_read_web_page(name: str, args: dict, tracker: Any, quota: dict, is_qu
         if not ok:
             return fget("_fallback_error", _fallback_error)("read_web_page", err or "failed to fetch web page")
         view = getattr(WebReader, "last_view", "body")
+        content = _screen_web_content(content, f"web page {target_url[:80]}")
         tier = getattr(WebReader, "last_tier", "live")
         sent_bytes = len(content.encode("utf-8", errors="replace"))
         orig_t = max(1000, len(content) // 2)

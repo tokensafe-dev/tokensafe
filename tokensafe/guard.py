@@ -154,6 +154,18 @@ class TokenSafeGuard:
         )
 
     @classmethod
+    def _canary_guard(cls, text: str, where: str) -> Optional[GuardResult]:
+        """Honeytoken tripwire: no legitimate task touches a canary."""
+        try:
+            from tokensafe import canary as _canary
+        except Exception:
+            return None
+        hit = _canary.touches(text, where=where)
+        if not hit:
+            return None
+        return GuardResult(blocked=True, check_name="HONEYTOKEN", reason=hit)
+
+    @classmethod
     def inspect_file_write(cls, file_path: str, code_snippet: str) -> GuardResult:
         """
         Audits file writes and surgical code edits before applying to disk.
@@ -161,6 +173,11 @@ class TokenSafeGuard:
         """
         if not code_snippet or not isinstance(code_snippet, str):
             return GuardResult(blocked=False)
+
+        canary_hit = cls._canary_guard(code_snippet, "file write")
+        if canary_hit is not None:
+            return canary_hit
+
 
         is_test = cls.is_test_file(file_path)
         is_doc = cls.is_doc_file(file_path)
@@ -429,6 +446,11 @@ class TokenSafeGuard:
         """
         if not command or not isinstance(command, str):
             return GuardResult(blocked=False)
+
+        canary_hit = cls._canary_guard(command, "shell command")
+        if canary_hit is not None:
+            return canary_hit
+
 
         cmd = command.strip()
         stages = [st for _, st in CommandSanitizer.split_stages(cmd) if st]

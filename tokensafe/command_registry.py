@@ -171,6 +171,25 @@ COMMANDS: Tuple[Command, ...] = (
                "delivered, model-invented, model-output or absent. A string found first "
                "in response.reasoning, with a clean request in that same call, is the "
                "model's own invention — not an injection."),
+    _c("screen", "Screen untrusted content for prompt injection before the model reads it.",
+       _ED, "tokensafe screen \"<text>\" [--origin web] [--json] | --file PATH",
+       aliases=("content-screen",),
+       details="Two-stage: deterministic heuristics on every piece (instruction "
+               "overrides, role spoofing, concealment, hidden text, encoded payloads, "
+               "honey tokens), then stage two only on what stage one flagged. "
+               "Verdicts: clean, suspect, quarantined (exit code 1)."),
+    _c("canary", "Honey-token tripwires: mint, scan, rotate canaries an honest agent never touches.",
+       _ED, "tokensafe canary <list|mint|scan|revoke|rotate> [args] [--json]",
+       aliases=("honeytoken", "honeytokens"),
+       details="A canary is a TS-CANARY-… string planted where a secret would be. "
+               "Touching it in a command, a file write or tool output blocks with a "
+               "refusal that echoes the token, so the block survives a subagent hand-off."),
+    _c("test-integrity", "Advisory: did an edit weaken tests instead of fixing the code?",
+       _ED, "tokensafe test-integrity --diff <file|-> | <test paths...> [--json]",
+       aliases=("test_integrity",),
+       details="Flags grading config edits, removed assertions, skips, early exits, "
+               "tautological asserts and empty test bodies. Advisory only: exit 1 when "
+               "a high-severity finding is present."),
     _c("dict", "String catalogs: list suspect keys, then write values back in place.",
        _ED, "tokensafe dict <lint|coverage|show|apply> --locale L [--base en] [--json]",
        aliases=("i18n",),

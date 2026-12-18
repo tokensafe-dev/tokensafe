@@ -279,6 +279,32 @@ class ProjectMemory:
         if not cleaned:
             raise ValueError("memory text is empty")
         reason = _redact(str(why or "").strip())[:600]
+        # Memory poisoning: anything the user did not write and a human did
+        # not add by hand is screened before it becomes durable. A suspect
+        # entry is queued for confirmation and never auto-promoted; the
+        # verdict is echoed so the caller can say why.
+        if kind != "preference" and who != "user" and src != "manual":
+            try:
+                from tokensafe import memory_guard as _memory_guard
+                verdict = _memory_guard.screen_entry(cleaned, source=src, author=who)
+            except Exception:
+                verdict = {"suspect": False, "reasons": []}
+            if verdict.get("suspect"):
+                queued = self.add_pending(cleaned, files=files, reason="screened", source="auto_stop")
+                try:
+                    _memory_guard.record_quarantined(
+                        {"kind": kind, "text": cleaned, "source": src, "author": who,
+                         "reasons": verdict.get("reasons", [])},
+                        root=self.root,
+                    )
+                except Exception:
+                    pass
+                return {
+                    "id": (queued or {}).get("id", ""),
+                    "kind": kind,
+                    "quarantined": True,
+                    "reasons": verdict.get("reasons", []),
+                }
         data = self.load()
         now = time.time()
         if kind == "preference":
