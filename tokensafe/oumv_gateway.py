@@ -2523,6 +2523,35 @@ class OUMVGateway:
             raise RuntimeError(denial)
 
     # 5. Tool: oumv_verify
+    @staticmethod
+    def _normalize_browser_telemetry(raw: Any) -> Dict[str, Any]:
+        """Bound ``browserTelemetry`` to the schema caps and summarise it in one line."""
+        if not isinstance(raw, dict):
+            return {}
+        errors = raw.get("errors")
+        network_errors = raw.get("networkErrors")
+        out: Dict[str, Any] = {
+            "errors": list(errors)[:10] if isinstance(errors, list) else [],
+            "networkErrors": list(network_errors)[:20] if isinstance(network_errors, list) else [],
+        }
+        if isinstance(raw.get("layoutShift"), dict):
+            out["layoutShift"] = raw["layoutShift"]
+        if isinstance(raw.get("aria"), dict):
+            out["aria"] = raw["aria"]
+        parts = [f"console errors: {len(out['errors'])}", f"network errors: {len(out['networkErrors'])}"]
+        ls = out.get("layoutShift") or {}
+        for key in ("cls", "score", "value"):
+            if key in ls:
+                parts.append(f"layoutShift {key}={ls[key]}")
+                break
+        aria = out.get("aria") or {}
+        if isinstance(aria.get("violations"), list):
+            parts.append(f"aria violations: {len(aria['violations'])}")
+        elif aria.get("ok") is not None:
+            parts.append(f"aria ok={bool(aria.get('ok'))}")
+        out["summary"] = ", ".join(parts)
+        return out
+
     @classmethod
     @_tracks_request
     def verify(cls, target: str, action: str = "invoke", payload: Optional[dict] = None, runtime: str = "auto", workspace_dir: Optional[str] = None, sandbox: Optional[dict] = None) -> Any:
@@ -2595,6 +2624,11 @@ class OUMVGateway:
                 queued = "queued/background work (HTTP 202 Accepted)"
                 if queued not in not_executed:
                     not_executed.insert(0, queued)
+            # Optional browser telemetry (OUMV 1.20+, wire 1.11.0): bound it to
+            # the schema caps and add a one-line summary so a noisy console cannot
+            # dominate the reply.
+            if res.get("browserTelemetry") is not None:
+                res["browserTelemetry"] = cls._normalize_browser_telemetry(res.get("browserTelemetry"))
         return res
 
     @classmethod
