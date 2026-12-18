@@ -1,6 +1,38 @@
 # Changelog
 
-## Unreleased
+## 5.16.19 — 2026-12-18
+
+### Added — P4 safety suite: untrusted content, canaries, memory poisoning, test integrity
+
+- **Content screening (`tokensafe/content_screen.py`)**: a two-stage screen judges untrusted text (a fetched web page, a tool's output) and `quarantine()` wraps a flagged page in the untrusted-content frame instead of dropping it; `read_web_page` routes every fetched page through it and clean pages come back byte-identical. `tokensafe screen "<text>" [--file PATH]` from the CLI.
+- **Honey-token canaries (`tokensafe/canary.py`)**: a canary is a `TS-CANARY-…` string planted where a secret would be; touching it in a command, a file write or tool output blocks with a refusal that echoes the token, so the block survives a subagent hand-off. `tokensafe canary <list|mint|scan|revoke|rotate>`.
+- **Memory-poisoning guard (`tokensafe/memory_guard.py`, `tokensafe/project_memory.py`)**: an entry the user did not write and a human did not add by hand is screened against absolute thresholds before it becomes durable; a suspect entry is queued for confirmation (`quarantined: true`) and never auto-promoted.
+- **Test-integrity advisory (`tokensafe/test_integrity.py`)**: `tokensafe test-integrity --diff <file|->` flags grading-config edits, removed assertions, skips, tautological asserts and empty test bodies; advice, not a block.
+- Tests: `tests/test_p4_safety.py`.
+
+### Added — subagent parity: a delegated agent starts oriented
+
+- **`SubagentStart` (`hooks/claude_code_hook.py`, `hooks/kimi_hook.py`, `tokensafe/install/hooks.py`, `.claude-plugin/hooks.json`)**: a subagent is a fresh context window, so it gets the short orientation a `SessionStart` gets — resume card, dead-end guard, provenance — without the full project banner that would eat its budget; the one-shot marker is keyed per `agent_id`, so the parent's own marker cannot starve it. The installer registers the event and the plugin manifest declares it. Tests: `tests/test_subagent_parity.py`.
+
+### Added — context continuity (P0–P3)
+
+- Epoch ledger persistence, eval provenance and gates, the one-shot resume card (`[TokenSafe Resume Card]`) folded into `SessionStart`, and `apply_edits` payload robustness (dense-code retry, array hunks, mismatch reporting).
+
+### Added — hook budget, review calibration and team reviewers
+
+- Hook-budget report plus a CI gate against the baseline, `review calibrate`, a Tier-0 coach, inline review annotations and team reviewers.
+
+### Fixed — the orientation digest path no longer diverges
+
+- **`build_orientation_digest` (`tokensafe/history_compactor.py`)**: the step-based builder now mirrors the incremental fold — the same `model_io` turn-boundary normalization and the verbatim active request — so both paths return the same digest (was a pre-existing `tests/test_perf_regressions.py` mismatch).
+
+### Fixed — Antigravity session-log findings
+
+- Installer removes stale legacy skills on upgrade and doctor-checks them; host-session binding uses the `call_mcp_tool` marker with a prompt fallback; host app directories are no longer taken as a workspace root; the mistakes guard skips test-runner failures; `smart_read_file` chunks to the response budget and swaps a reversed range; OUMV-capable workspaces without OUMV use get the nudge; command-rewrite details are surfaced.
+
+### Changed — dead-code sweep and the proxy opt-out
+
+- Removed verified-dead helpers (`archive_guard`, `review_platform`, duplicated benchmark gate and others) and wired the proxy opt-out end to end: `proxy off` persists the choice, `proxy on` clears it, install/update/repair defaults honour it, `status` shows it.
 
 ### Fixed — a pasted host reminder is not the footer
 
