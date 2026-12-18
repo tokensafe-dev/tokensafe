@@ -27,6 +27,12 @@ import subprocess
 from typing import Tuple, List, Optional, Dict
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# The pipeline imports the package it is about to release (the context
+# continuity gate, the eval harness). Running as `python3 scripts/release.py`
+# puts scripts/ on sys.path[0], so without this the import resolves to the
+# previously installed release in site-packages instead of this tree.
+if PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, PROJECT_ROOT)
 
 # Files the bumper owns. Anything else dirty before packaging is a
 # concurrent edit and must never be shipped in this release's artifacts.
