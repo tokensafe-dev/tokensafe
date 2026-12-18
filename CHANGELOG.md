@@ -1,5 +1,11 @@
 # Changelog
 
+## 5.17.3 — 2026-12-18
+
+### Fixed
+
+- **ZCode account plans through the proxy (`tokensafe/install/mcp_wiring.py`, `tokensafe/proxy_pkg/`, `tokensafe/commands/proxy.py`)**: the Start Plan, the Individual/Team Coding Plan, the off-peak idle plan and the highspeed card are `account:*` providers ZCode declares in its own registry — no config.json entry to clone, no clear-text key to fingerprint, and two plans share a model id — so every plan session bypassed the proxy while `proxy status` reported a legacy clone as wired. `tokensafe install`, `tokensafe update` and the Windows Setup now point each plan at the proxy by overlaying its rule in `~/.zcode/v2/provider_config.json` with the proxy base URL and the request header `x-tokensafe-upstream: <the plan's real base URL>`; the proxy routes on that header ahead of the key and model routes, ignores it when it names the proxy itself or is not an http(s) URL, and never forwards it upstream. `proxy off` restores each rule. `proxy status` lists the wired plans and names the ZCode profiles whose requests reached a provider directly today. Restart ZCode after wiring.
+
 ## 5.17.2 — 2026-12-18
 
 ### Fixed
