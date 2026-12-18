@@ -65,6 +65,51 @@ def handle(event: str, payload: dict, agent: str = AGENT) -> dict:
             pass
         return {}
 
+    if event == "SubagentStart":
+        # Parity for delegated work: a subagent is a fresh context window, so it
+        # gets the short orientation a SessionStart gets (resume card + dead
+        # ends + provenance), without the full project banner that would eat
+        # the subagent's budget before it reads anything.
+        try:
+            parts = []
+            try:
+                from tokensafe.session_handoff import resume_card_for_session
+                # Key the one-shot marker per subagent (agent_id), not on the
+                # parent session: the parent's SessionStart already consumed its
+                # own marker, and every subagent starts with an empty context.
+                _sub_key = "%s:subagent:%s" % (session_id or payload.get("cwd") or "", payload.get("agent_id") or "agent")
+                _card = resume_card_for_session(
+                    _sub_key, str(payload.get("cwd") or os.getcwd()),
+                    source=str(payload.get("source") or "startup"), max_chars=500,
+                )
+                if _card:
+                    parts.append(_card)
+            except Exception:
+                pass
+            try:
+                from tokensafe.mistakes import MistakesLedger
+                _guard = MistakesLedger.get_guard_prompt(project_root=str(payload.get("cwd") or os.getcwd()))
+                if _guard:
+                    parts.append(_guard)
+            except Exception:
+                pass
+            if not parts:
+                return {}
+            try:
+                from tokensafe.injection_frame import provenance_note
+                parts.append(provenance_note())
+            except Exception:
+                pass
+            from tokensafe.injection_frame import frame as _frame
+            return {
+                "hookSpecificOutput": {
+                    "hookEventName": "SubagentStart",
+                    "additionalContext": _frame("\n\n".join(parts)),
+                }
+            }
+        except Exception:
+            return {}
+
     if event == "SessionStart":
         # One-shot session injection (mirrors the Antigravity SessionStart
         # hook): persistent directives instead of per-turn re-injection.

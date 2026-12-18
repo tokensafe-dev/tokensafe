@@ -288,6 +288,10 @@ class _HooksMixin:
 
             changed = any([
                 cls._sync_claude_event(hooks, "SessionStart", [session_entry], claude_cmd),
+                # Subagents are a fresh context window too: same orientation
+                # (resume card, dead ends, provenance) as a SessionStart, with
+                # no project banner so the subagent budget stays free.
+                cls._sync_claude_event(hooks, "SubagentStart", [session_entry], claude_cmd),
                 cls._sync_claude_event(hooks, "UserPromptSubmit", [prompt_entry], claude_cmd),
                 cls._sync_claude_event(hooks, "PreToolUse", [bash_entry, write_entry, read_entry, stale_edit_entry, search_entry, mcp_entry], claude_cmd),
                 cls._sync_claude_event(hooks, "PostToolUse", [post_bash_entry, post_track_entry], claude_cmd),

@@ -33,9 +33,9 @@ AGENT = "kimi_code"
 def handle(event: str, payload: dict) -> dict:
     session_id = str(payload.get("session_id") or "") or f"hook_{AGENT}"
 
-    if event in ("PreCompact", "PostCompact"):
+    if event in ("PreCompact", "PostCompact", "SubagentStart"):
         # Kimi speaks the Claude Code hook contract; reuse the shared handler so
-        # compaction survival stays single-sourced.
+        # compaction survival (and subagent orientation) stays single-sourced.
         from hooks.claude_code_hook import handle as _cc_handle
         return _cc_handle(event, payload, agent=AGENT)
 
