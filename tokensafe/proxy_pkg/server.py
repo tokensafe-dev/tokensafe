@@ -1041,6 +1041,29 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
             except Exception:
                 pass
 
+        # 1.52 User image Ledger: an attachment from turn 1 is re-sent on every
+        #      later request. Outside the recent window it becomes a deterministic
+        #      text anchor (sha + dims), gated by the same cache-aware ROI rule.
+        if messages and not is_quota_exceeded:
+            try:
+                from tokensafe.result_ledger import fold_user_images
+                messages, img_fold_stats = fold_user_images(
+                    messages,
+                    model=active_model,
+                    provider=provider,
+                    cache_warm=session_cache_warm,
+                    force_fold=cold_restart,
+                    frozen_from=stage_frozen_from,
+                )
+                payload["messages"] = messages
+                if img_fold_stats.get("folded"):
+                    self._log(
+                        f"User image Ledger: folded {img_fold_stats['folded']} image(s), "
+                        f"~{img_fold_stats['saved_tokens']} input tokens lighter."
+                    )
+            except Exception:
+                pass
+
         # 1.55 String Catalog Policy: a tool result that is an i18n catalog is
         #      replaced by a digest immediately, regardless of age. This is the
         #      only stage that sees native host reads (read_file), so it runs

@@ -615,3 +615,159 @@ def fold_tool_results(
             pass
 
     return messages, stats
+
+
+def _user_image_payload(block: Any) -> str:
+    """Raw base64 (or data URI) carried by a user image block."""
+    if block.get("type") == "image":
+        src = block.get("source") if isinstance(block.get("source"), dict) else {}
+        return str(src.get("data") or "")
+    holder = block.get("image_url")
+    if isinstance(holder, dict):
+        return str(holder.get("url") or "")
+    return str(holder or "")
+
+
+def _user_image_dims(payload: str) -> str:
+    """'<w>x<h>' from a base64 image when Pillow is available, else ''."""
+    import base64 as _b64
+    import io as _io
+    data = payload
+    if data.startswith("data:"):
+        data = data.split(";base64,", 1)[1] if ";base64," in data else ""
+    if not data:
+        return ""
+    try:
+        from PIL import Image
+        with Image.open(_io.BytesIO(_b64.b64decode(data))) as img:
+            return f"{img.size[0]}x{img.size[1]}"
+    except Exception:
+        return ""
+
+
+def _user_image_note(block: Any, est_tokens: int) -> str:
+    """Deterministic fold anchor for one user image block."""
+    payload = _user_image_payload(block)
+    sha = hashlib.sha256(payload.encode("utf-8", "replace")).hexdigest()[:12] if payload else "unknown"
+    dims = _user_image_dims(payload)
+    dims_part = f" {dims}" if dims else ""
+    return (
+        f"{FOLD_MARKER} image {sha}{dims_part} ~{est_tokens} tokens folded — "
+        "re-attach to view]"
+    )
+
+
+def fold_user_images(
+    messages: List[Dict[str, Any]],
+    session_id: str = "proxy_session",
+    keep_recent: int = 6,
+    model: str = "",
+    provider: str = "",
+    cache_warm: Optional[bool] = None,
+    remaining_turns: int = 8,
+    force_fold: bool = False,
+    frozen_from: Optional[int] = None,
+    record_metrics: bool = True,
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """Fold aged user-attached images into deterministic text anchors.
+
+    A screenshot attached on turn 1 is re-sent on every later turn; once it is
+    outside the recent window it is replaced by `[TokenSafe Ledger: image
+    <sha12> <dims> ~N tokens folded — re-attach to view]`. Same gates as
+    fold_tool_results: TOKENSAFE_FOLD_USER_IMAGES=0 disables, the recent tail
+    and the frozen (warm-cached) prefix are never touched, and
+    evaluate_fold_roi decides whether the mutation beats the cache break.
+    The base64 is not archived — the marker carries sha + dims only.
+    """
+    stats: Dict[str, Any] = {
+        "folded": 0,
+        "orig_tokens": 0,
+        "new_tokens": 0,
+        "saved_tokens": 0,
+        "deferred_roi": False,
+        "frozen_from": frozen_from,
+    }
+    if not messages or not _env_flag("TOKENSAFE_FOLD_USER_IMAGES"):
+        return messages, stats
+
+    protected_from = max(0, len(messages) - keep_recent)
+    pending: List[Tuple[int, Dict[str, Any], List[Tuple[Any, int]], int, List[str], int]] = []
+    for idx, msg in enumerate(messages):
+        if idx >= protected_from or not isinstance(msg, dict) or msg.get("role") != "user":
+            continue
+        if frozen_from is not None and idx < frozen_from:
+            continue
+        content = msg.get("content")
+        if not isinstance(content, list):
+            continue
+        if any(isinstance(b, dict) and b.get("type") == "text"
+               and FOLD_MARKER in str(b.get("text") or "") for b in content):
+            continue  # already folded — idempotence marker
+        found: List[Tuple[Any, int]] = []
+        for block in content:
+            info = _image_block_info(block)
+            if info is not None:
+                found.append((block, info[1]))
+        if not found:
+            continue
+        orig_tokens = sum(est for _, est in found)
+        notes = [_user_image_note(block, est) for block, est in found]
+        new_tokens = sum(count_tokens(n) for n in notes)
+        if orig_tokens <= new_tokens:
+            continue
+        pending.append((idx, msg, found, orig_tokens, notes, new_tokens))
+
+    if not pending:
+        return messages, stats
+
+    total_saved = sum(max(0, orig - new) for _, _, _, orig, _, new in pending)
+    earliest_idx = pending[0][0]
+    tail_only = frozen_from is not None and earliest_idx >= frozen_from
+    stats["cache_free_fold"] = tail_only
+    from tokensafe.burn_monitor import evaluate_fold_roi
+    roi = evaluate_fold_roi(
+        messages,
+        earliest_fold_idx=earliest_idx,
+        saved_tokens=total_saved,
+        model=model,
+        provider=provider,
+        cache_warm=False if tail_only else cache_warm,
+        remaining_turns=remaining_turns,
+        force_fold=force_fold,
+        frozen_from=frozen_from,
+    )
+    stats["roi"] = roi
+    if not roi["should_fold"]:
+        stats["deferred_roi"] = True
+        return messages, stats
+
+    for _, msg, found, orig_tokens, notes, new_tokens in pending:
+        image_ids = {id(block) for block, _ in found}
+        note_iter = iter(notes)
+        rebuilt: List[Any] = []
+        for block in msg["content"]:
+            if id(block) in image_ids:
+                rebuilt.append({"type": "text", "text": next(note_iter)})
+            else:
+                rebuilt.append(block)
+        msg["content"] = rebuilt
+        stats["folded"] += len(found)
+        stats["orig_tokens"] += orig_tokens
+        stats["new_tokens"] += new_tokens
+        stats["saved_tokens"] += max(0, orig_tokens - new_tokens)
+
+    if stats["folded"] and record_metrics:
+        try:
+            from tokensafe.metrics import MetricsTracker
+            MetricsTracker().record_event(
+                session_id=session_id,
+                event_type="TOOL_LEDGER",
+                original_tokens=stats["orig_tokens"],
+                optimized_tokens=stats["new_tokens"],
+                details={"folded": 0, "user_images_folded": stats["folded"]},
+                measurement="measured",
+            )
+        except Exception:
+            pass
+
+    return messages, stats
