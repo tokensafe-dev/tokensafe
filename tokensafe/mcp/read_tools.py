@@ -896,9 +896,33 @@ def _render_image_peek(path: str, args: dict, tracker=None) -> dict:
         f"// [TS image] {fget('os', os).path.basename(path)} "
         f"({width}x{height}, {mime}, {len(blob):,} bytes, ~{tokens} vision tokens)"
     )
+    payload = _image_payload(
+        text, blob, mime, tracker, event_type="IMAGE_PEEK",
+        original_tokens=tokens, optimized_tokens=tokens,
+        details={"file": fget('os', os).path.basename(path), "bytes": len(blob), "mime": mime},
+    )
+    if dedupe_key is not None:
+        _mark_image_delivered(dedupe_key)
+    return payload
+
+
+def _image_payload(
+    text: str,
+    blob: bytes,
+    mime: str,
+    tracker=None,
+    *,
+    event_type: str = "IMAGE_PEEK",
+    original_tokens: int = 0,
+    optimized_tokens: int = 0,
+    details: Optional[Dict[str, Any]] = None,
+) -> dict:
+    """Text block + base64 image block shared by image peek and PDF pages."""
+    import base64
+
     encoded = base64.b64encode(blob).decode("ascii")
     if len(encoded) <= fget("_MAX_IMAGE_BASE64_BYTES", _MAX_IMAGE_BASE64_BYTES):
-        payload = {
+        payload: dict = {
             "content": [
                 {"type": "text", "text": text},
                 {"type": "image", "data": encoded, "mimeType": mime},
@@ -915,18 +939,168 @@ def _render_image_peek(path: str, args: dict, tracker=None) -> dict:
         if tracker is not None:
             tracker.record_event(
                 session_id=fget("_mcp_session_id", _mcp_session_id)(),
-                event_type="IMAGE_PEEK",
-                original_tokens=tokens,
-                optimized_tokens=tokens,
-                details={"file": fget("os", os).path.basename(path), "bytes": len(blob), "mime": mime},
+                event_type=event_type,
+                original_tokens=original_tokens,
+                optimized_tokens=optimized_tokens,
+                details=details or {},
             )
     except Exception:
         pass
-    if dedupe_key is not None:
-        fget("_IMAGE_DELIVERED", _IMAGE_DELIVERED)[dedupe_key] = 1
-        while len(fget("_IMAGE_DELIVERED", _IMAGE_DELIVERED)) > fget("_MAX_IMAGE_DELIVERED", _MAX_IMAGE_DELIVERED):
-            fget("_IMAGE_DELIVERED", _IMAGE_DELIVERED).popitem(last=False)
     return payload
+
+
+def _is_pdf_path(path: str) -> bool:
+    """A .pdf path (or a %PDF- header on a misnamed file)."""
+    try:
+        from tokensafe.pdf_reader import is_pdf
+        return bool(is_pdf(path))
+    except Exception:
+        return fget("os", os).path.splitext(path)[1].lower() == ".pdf"
+
+
+def _mark_image_delivered(dedupe_key: Any) -> None:
+    store = fget("_IMAGE_DELIVERED", _IMAGE_DELIVERED)
+    store[dedupe_key] = 1
+    while len(store) > fget("_MAX_IMAGE_DELIVERED", _MAX_IMAGE_DELIVERED):
+        store.popitem(last=False)
+
+
+def _render_pdf_page_peek(path: str, args: dict, tracker=None) -> dict:
+    """Render one PDF page as an image block (deduped per session/page)."""
+    from tokensafe import pdf_reader
+    from tokensafe.image_downscale import estimate_vision_tokens
+
+    base = fget("os", os).path.basename(path)
+    try:
+        page = int(args.get("page") or 1)
+    except (TypeError, ValueError):
+        page = 0
+    if page < 1:
+        return fget("_input_error", _input_error)(
+            "smart_read_file",
+            f"invalid page {args.get('page')!r} — pages are 1-based",
+            fix="pass page=1 (1-based) with include_image=true",
+            example={"path": path, "include_image": True, "page": 1},
+        )
+    force_full = bool(args.get("force_full"))
+    dedupe_key = None
+    if not force_full:
+        try:
+            digest = fget("AgentFirewall", AgentFirewall)._file_content_hash(path)
+        except Exception:
+            digest = ""
+        if digest:
+            dedupe_key = (fget("_mcp_session_id", _mcp_session_id)(), f"{digest}:pdf:{page}")
+            if dedupe_key in fget("_IMAGE_DELIVERED", _IMAGE_DELIVERED):
+                try:
+                    if tracker is not None:
+                        tracker.record_event(
+                            session_id=fget("_mcp_session_id", _mcp_session_id)(),
+                            event_type="IMAGE_DEDUPE",
+                            original_tokens=300,
+                            optimized_tokens=0,
+                            details={"file": base, "page": page, "sha256": digest[:16]},
+                        )
+                except Exception:
+                    pass
+                return {"content": [{"type": "text", "text": (
+                    f"// [TokenSafe: PDF page {page} of {base} already delivered this session — "
+                    "pass force_full=true to re-read.]")}]}
+    try:
+        max_edge = int(args.get("max_edge") or 1024)
+    except (TypeError, ValueError):
+        max_edge = 1024
+    max_edge = max(256, min(max_edge, 1024))
+    rendered = pdf_reader.render_page(path, page=page, max_edge=max_edge)
+    if not rendered.get("success"):
+        return fget("_fallback_error", _fallback_error)(
+            "smart_read_file",
+            f"{base}: {rendered.get('error') or 'PDF page render failed'}",
+            hint="install pymupdf (`pip install pymupdf`) or poppler-utils, or read the text with smart_read_file(path, pages=...)",
+        )
+    blob = rendered.get("data") or b""
+    width = int(rendered.get("width") or 0)
+    height = int(rendered.get("height") or 0)
+    tokens = estimate_vision_tokens(width, height)
+    count = pdf_reader.page_count(path)
+    of_total = f"/{count}" if count else ""
+    text = (
+        f"// [TS pdf page] {base} page {page}{of_total} "
+        f"({width}x{height}, image/png, {len(blob):,} bytes, ~{tokens} vision tokens, "
+        f"rendered by {rendered.get('backend')})"
+    )
+    try:
+        raw_tokens = max(1, fget("os", os).path.getsize(path) // 4)
+    except OSError:
+        raw_tokens = max(1, len(blob) // 4)
+    payload = _image_payload(
+        text, blob, "image/png", tracker, event_type="IMAGE_PDF_PAGE",
+        original_tokens=raw_tokens, optimized_tokens=tokens,
+        details={"file": base, "page": page, "bytes": len(blob), "backend": rendered.get("backend")},
+    )
+    if dedupe_key is not None:
+        _mark_image_delivered(dedupe_key)
+    return payload
+
+
+def _read_pdf_text(path: str, args: dict, tracker=None) -> dict:
+    """Extract a PDF's text layer (pages='1-3' or all pages, bounded)."""
+    from tokensafe import pdf_reader
+
+    base = fget("os", os).path.basename(path)
+    pages_arg = args.get("pages")
+    if pages_arg is None and args.get("page") is not None:
+        pages_arg = args.get("page")
+    result = pdf_reader.extract_text(path, pages=pages_arg)
+    if not result.get("success"):
+        message = f"{base}: {result.get('error') or 'PDF text extraction failed'}"
+        if result.get("no_backend"):
+            return fget("_fallback_error", _fallback_error)(
+                "smart_read_file", message,
+                hint="install pymupdf (`pip install pymupdf`), use include_image=true&page=N, or the host's native read",
+            )
+        return fget("_input_error", _input_error)(
+            "smart_read_file", message,
+            fix="pass pages='1-3' (1-based) or page=1; omit pages for the whole document",
+            example={"path": path, "pages": "1-2"},
+        )
+    count = result.get("page_count")
+    pages = result.get("pages") or []
+    page_range = (f"{pages[0]}-{pages[-1]}" if len(pages) > 1 else str(pages[0])) if pages else "?"
+    if result.get("no_text_layer"):
+        return {"content": [{"type": "text", "text": (
+            f"// [TS pdf] {base} ({count or '?'} page(s), no text layer on pages {page_range}) — "
+            "this looks scanned or image-only. Call smart_read_file(path, include_image=true, "
+            f"page={pages[0] if pages else 1}) to get the page as an image block.")}]}
+    text = str(result.get("text") or "")
+    header = (
+        f"// [TS pdf] {base} — {count if count is not None else '?'} page(s), pages {page_range}, "
+        f"text layer via {result.get('backend')}"
+        + (", truncated to fit context" if result.get("truncated") else "")
+    )
+    delivered = f"{header}\n{text}"
+    try:
+        if tracker is not None:
+            full_tokens = fget("count_tokens", count_tokens)(str(result.get("full_text") or text))
+            kept_tokens = fget("count_tokens", count_tokens)(delivered)
+            tracker.record_event(
+                session_id=fget("_mcp_session_id", _mcp_session_id)(),
+                event_type="PDF_TEXT",
+                original_tokens=max(full_tokens, kept_tokens),
+                optimized_tokens=kept_tokens,
+                details={"file": base, "pages": page_range, "backend": result.get("backend"),
+                         "truncated": bool(result.get("truncated"))},
+            )
+    except Exception:
+        pass
+    return {"content": [{"type": "text", "text": delivered}]}
+
+
+def _read_pdf(path: str, args: dict, tracker=None) -> dict:
+    """smart_read_file PDF branch: text layer by default, a rendered page with include_image."""
+    if args.get("include_image"):
+        return fget("_render_pdf_page_peek", _render_pdf_page_peek)(path, args, tracker)
+    return fget("_read_pdf_text", _read_pdf_text)(path, args, tracker)
 
 
 _RETRY_SUBDIR_PROBE_CAP = 400
@@ -1210,6 +1384,12 @@ def _handle_smart_read_file_core(name: str, args: dict, tracker: Any, quota: dic
                 example={"path": path, "include_image": True},
             )
         return fget("_render_image_peek", _render_image_peek)(path, args, tracker)
+
+    # PDFs are binary to is_binary_file, but carry a text layer (or a renderable
+    # page): handle them before the binary gate so `pages="1-2"` returns text
+    # and `include_image=true&page=1` returns an image block.
+    if fget("_is_pdf_path", _is_pdf_path)(path):
+        return fget("_read_pdf", _read_pdf)(path, args, tracker)
 
     if fget("is_binary_file", is_binary_file)(path):
         return fget("_fallback_error", _fallback_error)(
