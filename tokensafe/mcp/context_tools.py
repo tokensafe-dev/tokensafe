@@ -239,8 +239,11 @@ def _project_memory_action(action: str, args: dict) -> dict:
     """`session_context(remember|recall|forget)` — project memory without a new tool.
 
     Memory is machine-local (``~/.tokensafe/data/projects/<hash>/memory.json``),
-    so it survives sessions and can never leak into a public repository.
+    so it survives sessions and can never leak into a public repository. A
+    remember also goes onto the Shared Context Bus (``context_bus.py``) so a
+    sibling session or subagent in the same workspace sees it while it is fresh.
     """
+    from tokensafe import context_bus
     from tokensafe.project_memory import ProjectMemory
 
     root = str(
@@ -276,9 +279,35 @@ def _project_memory_action(action: str, args: dict) -> dict:
                 example={"action": "remember", "kind": "decision", "text": text},
             )
         payload = {"ok": True, "action": "remember", "entry": entry, "stored_at": memory.path}
+        try:
+            if isinstance(entry, dict) and entry.get("quarantined"):
+                shared = None
+            else:
+                shared = context_bus.publish(
+                    root,
+                    text,
+                    kind=str(args.get("kind") or "decision"),
+                    author=str(args.get("author") or "agent"),
+                    session_id=str(fget("_mcp_session_id", _mcp_session_id)() or ""),
+                    files=args.get("files") if isinstance(args.get("files"), list) else None,
+                )
+            if shared:
+                payload["shared"] = shared.get("id")
+        except Exception:
+            pass
     elif action == "recall":
         payload = memory.recall(str(args.get("query") or ""), limit=int(args.get("limit") or 10))
         payload["ok"] = True
+        try:
+            shared_hits = context_bus.recent(
+                root,
+                limit=int(args.get("limit") or 10),
+                query=str(args.get("query") or ""),
+                exclude_session=str(fget("_mcp_session_id", _mcp_session_id)() or ""),
+            )
+            payload["shared"] = shared_hits
+        except Exception:
+            payload["shared"] = []
     else:
         payload = {"ok": memory.forget(str(args.get("id") or "")), "path": memory.path}
     return {"content": [{"type": "text", "text": fget("json", json).dumps(payload, indent=2, ensure_ascii=False)}]}
