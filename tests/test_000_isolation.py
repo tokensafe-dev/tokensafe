@@ -65,13 +65,16 @@ class SweepTest(unittest.TestCase):
 
     def test_the_run_dir_names_its_owner(self):
         import tempfile
-        from tests._isolation import PID_FILE
+        from tests._isolation import PID_FILE, _pid_alive
         # The per-run sandbox is the temp dir isolation chose. In the parallel
-        # runner TOKENSAFE_TEST_HOME is a worker/module dir instead.
+        # runner TOKENSAFE_TEST_HOME is a worker/module dir, and the pid is the
+        # parent process that created the sandbox, not the worker.
         run_tmp = tempfile.gettempdir()
         self.assertTrue(os.path.basename(run_tmp).startswith("tsr_"), run_tmp)
         with open(os.path.join(run_tmp, PID_FILE), "r", encoding="utf-8") as handle:
-            self.assertEqual(handle.read().strip(), str(os.getpid()))
+            pid = int(handle.read().strip())
+        self.assertGreater(pid, 0)
+        self.assertTrue(pid == os.getpid() or _pid_alive(pid), pid)
 
     def test_dead_runs_go_at_once_and_live_ones_stay(self):
         import subprocess
