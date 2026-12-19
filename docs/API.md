@@ -20,25 +20,30 @@ TokenSafe Cloud enforces strict zero-trust boundaries between the local client a
 | `POST` | `/api/team/seat/create` | **Bearer Auth** | `Authorization: Bearer <jwt\|key>`, JSON `{ owner_email, member_email }` | Generates a cryptographically signed seat license for a team member. |
 | `POST` | `/api/team/seat/revoke` | **Bearer Auth** | `Authorization: Bearer <jwt\|key>`, JSON `{ owner_email, license_key }` | Revokes an active team seat license key. |
 | `POST` | `/api/telemetry/sync` | **License Auth** | JSON `{ license_key, email, events: [...] }` | Syncs batch telemetry events (enforces max 50 events/batch). |
-| `POST` | `/api/distill` | **License Auth** | `Authorization: Bearer <key>` (or JSON `license_key`), JSON `{ prompt, mode }` | Review critic only: `mode: "review"` returns a JSON findings array in `distilled`. Prompt/history modes are retired and answer 410. Requires Solo+ and a provider key. |
+| `POST` | `/api/review/critic` | **Team License** | `Authorization: Bearer <key>` (or JSON `license_key`), JSON `{ prompt }` | Review Gatekeeper semantic critic (Team/Enterprise only). Returns a JSON `{"findings":[...]}` string in `result`; powered by DeepSeek (`DEEPSEEK_API_KEY`). |
+| `POST` | `/api/distill` | **Team License** | `Authorization: Bearer <key>` (or JSON `license_key`), JSON `{ prompt, mode }` | Deprecated alias for `/api/review/critic` (`mode: "review"`); prompt/history modes are retired and answer 410. |
 
-### `POST /api/distill` — review mode
+### `POST /api/review/critic` — Review Gatekeeper semantic critic
+
+The hosted critic is a TokenSafe Cloud Team/Enterprise feature; Solo and free keys are refused. The engine sends only the secret-redacted Critic Bundle, the API wraps it in the review prompt and calls DeepSeek (`deepseek-chat` by default; `TOKENSAFE_CRITIC_MODEL` overrides the model, `TOKENSAFE_CRITIC_API_URL` overrides the endpoint) with `DEEPSEEK_API_KEY`.
 
 ```http
-POST /api/distill
+POST /api/review/critic
 Authorization: Bearer TS2....
 Content-Type: application/json
 
-{ "prompt": "<critic bundle>", "mode": "review" }
+{ "prompt": "<critic bundle>" }
 ```
 
 ```json
-{ "success": true, "distilled": "[{\"file\":\"a.py\",\"symbol\":\"run\",\"line\":2,\"severity\":\"warning\",\"category\":\"edge_case\",\"quote\":\"    return 2\",\"fix_hint\":\"...\"}]", "cached": false }
+{ "success": true, "result": "{\"findings\":[{\"file\":\"a.py\",\"symbol\":\"run\",\"line\":2,\"severity\":\"warning\",\"category\":\"edge_case\",\"quote\":\"    return 2\",\"fix_hint\":\"...\"}]}", "cached": false, "provider": "deepseek" }
 ```
 
-Every finding must carry `quote` — the exact added or removed diff line it refers to. The hosted GitHub/GitLab app drops findings without a matching quoted line and reports the count as `critic_dropped` in the decision record.
+Every finding must carry `quote` — the exact added or removed diff line it refers to. Engine and hosted app drop findings without a matching quoted line and report the count as `critic_dropped` in the decision record.
 
-Review mode is deliberately **not** cached in the shared team cache (each PR diff is unique) and returns `success: false` with a 4xx when the provider key is absent. Client-side callers treat a 200 whose `distilled` is not a JSON array as `*_unparsed`, never as "no findings"; the hosted GitHub/GitLab app reports `skipped_no_license` (no paid master license) and `unavailable` (provider key missing/timeout) in its brief instead of failing the review.
+Review mode is deliberately **not** cached in the shared team cache (each PR diff is unique); a short-lived in-memory cache handles identical requests and returns `cached: true`. The API answers `success: false` with a 5xx when `DEEPSEEK_API_KEY` is absent. Client-side callers treat a 200 whose `result` is not parseable review JSON (`{"findings":[...]}` or a bare array) as `cloud_unparsed`, never as "no findings"; the hosted GitHub/GitLab app reports `skipped_no_license` (no Team/Enterprise master license) and `unavailable` (provider key missing/timeout) in its brief instead of failing the review.
+
+`POST /api/distill` remains as a deprecated compatibility alias for older engines: it accepts the same payload plus `mode: "review"`, returns a `Deprecation: true` header, and answers 410 for any other mode.
 
 ## Review Gatekeeper endpoints
 

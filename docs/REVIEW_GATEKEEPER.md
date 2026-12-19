@@ -48,7 +48,7 @@ whenever a hotspot is present.
   "test_command": "",
   "test_timeout_seconds": 120,
   "check_ci": true,
-  "semantic_critic": {"enabled": false, "blocking": true, "max_bundle_tokens": 4000, "provider": "cloud"},
+  "semantic_critic": {"enabled": false, "blocking": true, "max_bundle_tokens": 4000},
   "rollout": {
     "stage": "report",
     "probation_clean_tier0": 10,
@@ -321,9 +321,10 @@ window, baseline, percentile reporting, synthetic + opt-in repositories) is in
   CLI policy key `blocking` defaults to **true**, the hosted GitHub/GitLab
   setting `semantic_critic_blocking` defaults to **false** (advisory).
   `*_unparsed`, `unavailable`, `skipped_no_license` and `skipped_empty` are
-  reported as status, never as a clean review. The CLI waits 25 s for the
-  critic (server 12 s); the BYOK fallback model is
-  `TOKENSAFE_REVIEW_GEMINI_MODEL` (default `gemini-2.5-flash`).
+  reported as status, never as a clean review. The critic is a hosted-only
+  TokenSafe Cloud Team/Enterprise feature (`/api/review/critic`, DeepSeek
+  `deepseek-chat` by default); client engines never call an LLM provider
+  directly. The CLI waits 25 s for the critic (server 20 s).
 
 ## GitHub App
 

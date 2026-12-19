@@ -775,11 +775,11 @@ def mcp_registry_login() -> Tuple[bool, str]:
         priv = None
 
 
-def check_api_gemini_key() -> Optional[bool]:
+def check_api_critic_key() -> Optional[bool]:
     """Presence check for the review critic's provider key (None = no admin key).
 
     Reads /api/admin/overview with X-Admin-Key and returns whether the
-    gemini_api_key ops entry reports configured=true. It never returns the key
+    deepseek_api_key ops entry reports configured=true. It never returns the key
     and never blocks a release: a missing key only degrades the critic to
     'unavailable'.
     """
@@ -798,7 +798,7 @@ def check_api_gemini_key() -> Optional[bool]:
         return False
     entries = ((data.get("ops") or {}).get("entries") or [])
     for entry in entries:
-        if isinstance(entry, dict) and entry.get("key") == "gemini_api_key":
+        if isinstance(entry, dict) and entry.get("key") == "deepseek_api_key":
             return bool(entry.get("configured"))
     return False
 
@@ -1248,14 +1248,14 @@ def run_release(target: str, otp: Optional[str] = None, no_bump: bool = False, s
     health_ok = wait_for_prod_version(next_v, attempts=health_attempts, delay=health_delay)
     print(f"  {'✔' if health_ok else '⚠' if api_head_sha else 'ℹ'} prod /health: "
           f"{'v' + next_v if health_ok else 'still rolling — check https://api.tokensafe.dev/health'}")
-    critic_key = check_api_gemini_key()
+    critic_key = check_api_critic_key()
     if critic_key is None:
-        print("  ℹ critic GEMINI_API_KEY: skipped (set TOKENSAFE_ADMIN_KEY to check)")
+        print("  ℹ critic DEEPSEEK_API_KEY: skipped (set TOKENSAFE_ADMIN_KEY to check)")
     else:
-        print(f"  {'✔' if critic_key else '⚠'} critic GEMINI_API_KEY: "
+        print(f"  {'✔' if critic_key else '⚠'} critic DEEPSEEK_API_KEY: "
               f"{'configured' if critic_key else 'missing — review critic answers unavailable'}")
         if not critic_key:
-            pending.append("critic GEMINI_API_KEY missing on the API container")
+            pending.append("critic DEEPSEEK_API_KEY missing on the API container")
     print(f"  {'✔' if pypi_version_published(next_v) else '⚠'} PyPI {next_v}")
     print(f"  {'✔' if npm_version_published(next_v) else '⚠'} npm {next_v}")
     print(f"  {'✔' if registry_version_published(next_v) else '⚠'} MCP Registry {next_v} active")

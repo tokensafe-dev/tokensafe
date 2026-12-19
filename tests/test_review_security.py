@@ -359,7 +359,7 @@ class TestEvidenceAndCritic(unittest.TestCase):
             status = 200
 
             def read(self):
-                return json.dumps({"success": True, "distilled": "(AUDIT x [ ])"}).encode("utf-8")
+                return json.dumps({"success": True, "result": "(AUDIT x [ ])"}).encode("utf-8")
 
             def __enter__(self):
                 return self
@@ -371,16 +371,21 @@ class TestEvidenceAndCritic(unittest.TestCase):
             "tokensafe.license_manager.LicenseManager.get_active_license_key", return_value="TS2_FAKE"
         ), patch("urllib.request.urlopen", return_value=_Resp()):
             status, findings = run_semantic_critic("review this")
-        self.assertEqual(status, "cloud_gemini_unparsed")
+        self.assertEqual(status, "cloud_unparsed")
         self.assertEqual(findings, [])
 
     def test_critic_timeout_is_unavailable(self):
         with patch(
             "tokensafe.license_manager.LicenseManager.get_active_license_key", return_value="TS2_FAKE"
-        ), patch("urllib.request.urlopen", side_effect=TimeoutError("timed out")), \
-             patch.dict(os.environ, {"GEMINI_API_KEY": ""}, clear=False):
+        ), patch("urllib.request.urlopen", side_effect=TimeoutError("timed out")):
             status, findings = run_semantic_critic("review this")
         self.assertEqual(status, "unavailable")
+        self.assertEqual(findings, [])
+
+    def test_critic_without_license_is_skipped(self):
+        with patch("tokensafe.license_manager.LicenseManager.get_active_license_key", return_value=""):
+            status, findings = run_semantic_critic("review this")
+        self.assertEqual(status, "skipped_no_license")
         self.assertEqual(findings, [])
 
     def test_critic_bundle_respects_hard_cap(self):

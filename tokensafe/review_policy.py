@@ -106,7 +106,6 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "semantic_critic": {
         "enabled": False,
         "max_bundle_tokens": 4000,
-        "provider": "cloud",
     },
 }
 
@@ -518,14 +517,17 @@ def _normalize_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
         gitlab_entry["project_id"] = gitlab_project_id
     cfg["platforms"] = {"github": github_entry, "gitlab": gitlab_entry}
 
-    critic = cfg.get("semantic_critic")
-    if not isinstance(critic, dict):
-        critic = copy.deepcopy(DEFAULT_CONFIG["semantic_critic"])
-    critic["enabled"] = bool(critic.get("enabled", False))
-    critic["max_bundle_tokens"] = _coerce_int(critic.get("max_bundle_tokens", 4000), 4000, 500)
-    critic["provider"] = str(critic.get("provider") or "cloud").strip().lower() or "cloud"
-    if "blocking" in critic:
-        critic["blocking"] = bool(critic["blocking"])
+    raw_critic = cfg.get("semantic_critic")
+    if not isinstance(raw_critic, dict):
+        raw_critic = copy.deepcopy(DEFAULT_CONFIG["semantic_critic"])
+    critic: Dict[str, Any] = {
+        "enabled": bool(raw_critic.get("enabled", False)),
+        "max_bundle_tokens": _coerce_int(raw_critic.get("max_bundle_tokens", 4000), 4000, 500),
+    }
+    # The critic is hosted-only; legacy provider keys (e.g. "byok") are dropped
+    # so the canonical policy matches the Go mirror.
+    if "blocking" in raw_critic:
+        critic["blocking"] = bool(raw_critic["blocking"])
     cfg["semantic_critic"] = critic
     cfg["policy_hash"] = canonical_policy_hash(cfg)
     return cfg

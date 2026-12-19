@@ -68,7 +68,7 @@ class TestReviewGateAndBrief(unittest.TestCase):
                 loop_msg = format_agent_loopback_message(report)
                 self.assertIn("worker.py", loop_msg)
 
-    def test_optional_cloud_gemini_critic_and_brief_render(self):
+    def test_optional_cloud_critic_and_brief_render(self):
         with tempfile.TemporaryDirectory() as tmp:
             _init_repo(tmp)
             with open(os.path.join(tmp, "worker.py"), "w", encoding="utf-8") as fh:
@@ -76,7 +76,7 @@ class TestReviewGateAndBrief(unittest.TestCase):
 
             critic_payload = {
                 "success": True,
-                "distilled": json.dumps([
+                "result": json.dumps([
                     {
                         "file": "worker.py",
                         "symbol": "run",
@@ -95,11 +95,12 @@ class TestReviewGateAndBrief(unittest.TestCase):
             ):
                 report = evaluate_review(tmp, run_critic=True, include_bundle=True)
                 self.assertTrue(report.allowed)
-                self.assertEqual(report.critic_status, "cloud_gemini_ok")
+                self.assertEqual(report.critic_status, "cloud_ok")
                 self.assertTrue(mock_open.called)
                 req_obj = mock_open.call_args[0][0]
                 sent = json.loads(req_obj.data.decode("utf-8"))
-                self.assertEqual(sent["mode"], "review")
+                self.assertTrue(req_obj.full_url.endswith("/api/review/critic"))
+                self.assertNotIn("mode", sent)
                 self.assertIsNotNone(report.critic_bundle)
 
                 md = render_markdown(report)
@@ -119,7 +120,7 @@ class TestReviewGateAndBrief(unittest.TestCase):
     def _run(self, blocking):
         critic_payload = {
             "success": True,
-            "distilled": json.dumps([{
+            "result": json.dumps([{
                 "file": "worker.py",
                 "symbol": "run",
                 "line": 2,
@@ -144,7 +145,7 @@ class TestReviewGateAndBrief(unittest.TestCase):
     def test_critic_findings_without_quoted_line_are_dropped(self):
         critic_payload = {
             "success": True,
-            "distilled": json.dumps([
+            "result": json.dumps([
                 {
                     "file": "worker.py",
                     "symbol": "run",
