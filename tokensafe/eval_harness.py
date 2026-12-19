@@ -299,10 +299,15 @@ def _profile_tools(root: str, workspace: str, profile: str, test_cmd: str = "",
                    skeletons: bool = False, firewall: Any = None):
     # The real MCP surface for a profile, dispatched through handle_tool_call, so
     # the schema share the report prints is the product's, not a harness stub.
+    from tokensafe.mcp.protocol import _lean_tool
     from tokensafe.mcp_server import TOOLS, _LEAN_TOOL_NAMES, handle_tool_call
     from tokensafe.oracle_firewall import wrap_tool_with_firewall
 
-    schemas = [item for item in TOOLS if profile != "lean" or item["name"] in _LEAN_TOOL_NAMES]
+    schemas = [
+        _lean_tool(item) if profile == "lean" else item
+        for item in TOOLS
+        if profile != "lean" or item["name"] in _LEAN_TOOL_NAMES
+    ]
     registry: Dict[str, Callable[..., Any]] = {}
 
     def _dispatch(name: str):
@@ -417,20 +422,49 @@ def _plain_tools(root: str, workspace: str, test_cmd: str = "",
 
 
 
-def _timed(registry: Dict[str, Callable[..., Any]], timings: Dict[str, float]) -> Dict[str, Callable[..., Any]]:
-    """Wraps every tool so the report can say where the wall time went."""
+def _result_is_error(tool_name: str, result: Any) -> bool:
+    if isinstance(result, dict):
+        if result.get("isError") or result.get("ok") is False:
+            return True
+    text = _text_of(result).lstrip()
+    if not text:
+        return False
+    if text.startswith(("error:", "✖", "Error:")):
+        return True
+    if tool_name == "run_tests" and text.startswith("exit code:"):
+        first = text.splitlines()[0]
+        return first.strip() != "exit code: 0"
+    return False
+
+
+def _timed(registry: Dict[str, Callable[..., Any]], timings: Dict[str, float],
+           retry_meter: Optional[Dict[str, int]] = None) -> Dict[str, Callable[..., Any]]:
+    """Wraps every tool so the report can say where the wall time and retries went."""
 
     wrapped: Dict[str, Callable[..., Any]] = {}
     for name, fn in registry.items():
         def make(tool_name: str, call: Callable[..., Any]) -> Callable[..., Any]:
             def runner(**kwargs: Any) -> Any:
                 started = time.perf_counter()
+                failed = False
                 try:
-                    return call(**kwargs)
+                    out = call(**kwargs)
+                    failed = _result_is_error(tool_name, out)
+                    return out
+                except Exception:
+                    failed = True
+                    raise
                 finally:
                     timings[tool_name] = timings.get(tool_name, 0.0) + (
                         time.perf_counter() - started
                     ) * 1000.0
+                    if retry_meter is not None:
+                        if failed:
+                            retry_meter["tool_errors"] = retry_meter.get("tool_errors", 0) + 1
+                        if tool_name in ("apply_edits", "edit_file", "write_file"):
+                            retry_meter["edit_attempts"] = retry_meter.get("edit_attempts", 0) + 1
+                        if tool_name == "run_tests":
+                            retry_meter["verify_attempts"] = retry_meter.get("verify_attempts", 0) + 1
 
             return runner
 
@@ -456,7 +490,8 @@ def evaluate_answer(answer_text: str, oracle: List[Dict[str, Any]]) -> Tuple[int
 
 def _derive(result: Dict[str, Any], task: Dict[str, Any], wall_s: float,
             timings: Dict[str, float], schema_tokens: int, solved: bool,
-            oracle_passed: int, verify: Optional[Dict[str, float]] = None) -> Dict[str, Any]:
+            oracle_passed: int, verify: Optional[Dict[str, float]] = None,
+            retries: Optional[Dict[str, int]] = None) -> Dict[str, Any]:
     import hashlib
 
     usage = result.get("usage") or {}
@@ -480,6 +515,11 @@ def _derive(result: Dict[str, Any], task: Dict[str, Any], wall_s: float,
     # Verify time is whatever ran the suite: the explicit run_tests tool, and
     # the inline verify inside apply_edits. A reused verdict costs no run.
     verify_ms = timings.get("run_tests", 0.0) + float(verify.get("ran_s") or 0.0) * 1000.0
+    retry_info = retries or {}
+    tool_errors = int(retry_info.get("tool_errors") or 0)
+    edit_attempts = int(retry_info.get("edit_attempts") or 0)
+    verify_attempts = int(retry_info.get("verify_attempts") or 0)
+    retried = (tool_errors > 0) or (edit_attempts > 1) or (verify_attempts > 1)
     return {
         'task': task['id'],
         'smoke': bool(task.get('smoke')),
@@ -500,6 +540,10 @@ def _derive(result: Dict[str, Any], task: Dict[str, Any], wall_s: float,
         'verify_share_of_wall': round(min(1.0, verify_ms / wall_ms), 4),
         'inline_verify_runs': int(verify.get('ran') or 0),
         'verify_reused': int(verify.get('reused') or 0),
+        'tool_errors': tool_errors,
+        'edit_attempts': edit_attempts,
+        'verify_attempts': verify_attempts,
+        'retried': retried,
         "bytes_returned": bytes_returned,
         "bytes_per_call": round(bytes_returned / max(1, tool_calls), 1),
         "prompt_sha256": hashlib.sha256(
@@ -645,7 +689,8 @@ def _run_task_in(client: Any, task: Dict[str, Any], arm: str, root: str, max_ste
         tools = _as_function_tools(profile_schemas) + [_TOOL_WRITE]
         if editable:
             tools += [_TOOL_RUN_TESTS]
-    registry = _timed(registry, timings)
+    retry_meter: Dict[str, int] = {"tool_errors": 0, "edit_attempts": 0, "verify_attempts": 0}
+    registry = _timed(registry, timings, retry_meter=retry_meter)
 
     answer_path = os.path.join(workspace, ANSWER_FILE)
 
@@ -717,6 +762,7 @@ def _run_task_in(client: Any, task: Dict[str, Any], arm: str, root: str, max_ste
         solved,
         passed,
         verify=verify_meter,
+        retries=retry_meter,
     )
     row["arm"] = arm
     row["rule"] = rule_name
@@ -759,6 +805,16 @@ def summarize(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
         per_call = sorted(row.get("bytes_per_call", 0.0) for row in scored)
         median_per_call = per_call[len(per_call) // 2] if per_call else 0.0
         solved_count = sum(1 for row in scored if row["solved"])
+        total_usd = sum(row["cost_usd"] for row in scored)
+        failed_usd = sum(row["cost_usd"] for row in scored if not row["solved"])
+        retry_runs = sum(1 for row in scored if row.get("retried"))
+        total_tool_errors = sum(int(row.get("tool_errors") or 0) for row in scored)
+        cost_per_solved = round(total_usd / solved_count, 6) if solved_count else None
+        verified_per_100 = (
+            round(100.0 / cost_per_solved, 1)
+            if cost_per_solved and cost_per_solved > 0
+            else None
+        )
         # Billed tokens, not bytes of description: at a high cache hit rate the
         # schema is a cache-priced rent, so the decision columns count model
         # calls and priced tokens.
@@ -788,11 +844,13 @@ def summarize(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
             "mean_tool_ms": round(sum(row["tool_ms"] for row in scored) / count, 1),
             "inline_verify_runs": sum(int(row.get("inline_verify_runs") or 0) for row in scored),
             "verify_reused": sum(int(row.get("verify_reused") or 0) for row in scored),
-            "cost_per_solved": (
-                round(sum(row["cost_usd"] for row in scored) / solved_count, 6)
-                if solved_count
-                else None
-            ),
+            "cost_per_solved": cost_per_solved,
+            "cost_per_verified_task": cost_per_solved,
+            "verified_tasks_per_100_usd": verified_per_100,
+            "unverified_failed_usd": round(failed_usd, 6),
+            "retry_runs": retry_runs,
+            "rework_retry_rate": round(retry_runs / count, 4) if scored else 0.0,
+            "total_tool_errors": total_tool_errors,
             "turns_per_solved": (
                 round(sum(row["steps"] for row in scored) / solved_count, 2)
                 if solved_count
@@ -1007,7 +1065,11 @@ def render_markdown(report: Dict[str, Any]) -> str:
             ("mean_verify_share_of_wall", "verify share of wall"),
             ('median_bytes_per_call', 'median bytes per tool call'),
             ('mean_usd', 'mean USD'),
-            ('cost_per_solved', 'USD per solved task'),
+            ('cost_per_solved', 'USD per solved/verified task'),
+            ('verified_tasks_per_100_usd', 'verified tasks per $100'),
+            ('unverified_failed_usd', 'USD spent on failed runs'),
+            ('rework_retry_rate', 'rework / retry rate'),
+            ('total_tool_errors', 'tool errors'),
             ('turns_per_solved', 'turns per solved task'),
             ('calls_per_solved', 'model calls per solved task'),
             ('output_tokens_per_solved', 'output tokens per solved task'),
@@ -1019,6 +1081,12 @@ def render_markdown(report: Dict[str, Any]) -> str:
         for key, label in fields:
             cells = [str(arm.get(key, "")) for arm in arms.values()]
             lines.append(f"| {label} | " + " | ".join(cells) + " |")
+        lines.append("")
+        lines.append(
+            "> Economic reading: token savings per call do not automatically lower task cost. "
+            "Compare `USD per solved/verified task`, `verified tasks per $100`, `USD spent on failed runs`, "
+            "`rework / retry rate`, and `schema share of input` under the same model and acceptance criteria."
+        )
         lines.append("")
     gates = report.get("gates") or []
     if gates:
@@ -1088,6 +1156,12 @@ def stats_protocol() -> Dict[str, Any]:
         "parity_arms": ["plain", "default", "lean", "default+skel", "baseline-parity"],
         "provenance": ["prompt_sha256", "task_sha256", "arms", "task_set_sha256"],
         "solved": "task oracle / verify command only; a chat answer never counts as solved",
+        "economic_metrics": (
+            "saved tokens (per-call/input reduction) are reported separately from end-to-end "
+            "task economics: cost_per_verified_task (same oracle-verified figure as cost_per_solved), "
+            "verified_tasks_per_100_usd (100 / cost_per_verified_task), unverified_failed_usd, "
+            "and rework_retry_rate (share of scored runs with tool errors or >1 edit/verify attempt)."
+        ),
         "notes": [
             "The hook-level native-Read redirect (TOKENSAFE_MCP_ENFORCEMENT=deny, and the",
             "mcp_enforcement.redirect_native_read gate) is not part of any arm: this harness",
@@ -1247,7 +1321,9 @@ def publish(report: Dict[str, Any], target_dir: str = "") -> Dict[str, str]:
 _DELTA_METRICS = (
     ("calls_per_solved", "model calls / solved", False),
     ("cache_hit_pct", "cache hit %", True),
-    ("cost_per_solved", "USD / solved", False),
+    ("cost_per_solved", "USD / verified task", False),
+    ("verified_tasks_per_100_usd", "verified tasks / $100", True),
+    ("rework_retry_rate", "rework / retry rate", False),
     ("turns_per_solved", "turns / solved", False),
     ("mean_schema_share_of_input", "schema share of input", False),
 )

@@ -1,0 +1,57 @@
+{
+  "_comment": "Realistic larger-repo eval task bank for testing H0 (economic proposition) and H1 (Agent-Native DX). Unlike 1-line inline fixtures (which measure fixed tool-surface cost), these tasks run against a real multi-file repository checkout (default: tokensafe itself) plus the multi-file shop-bug edit fixture. Run with: tokensafe eval --tasks docs/eval-tasks.realistic.json --repo . --arms plain,lean,default --runs 2",
+  "tasks": [
+    {
+      "id": "repo-mcp-lean-profile",
+      "prompt": "In this repository, find the constant that lists the MCP `lean` profile tool names, the function that strips property descriptions for `lean`, and the Python file that defines both. Write one fact per line.",
+      "oracle": [
+        {"name": "constant", "regex": "_LEAN_TOOL_NAMES"},
+        {"name": "helper", "regex": "_lean_tool|_compress_schema"},
+        {"name": "file", "regex": "protocol\\.py"}
+      ]
+    },
+    {
+      "id": "repo-eval-gate-thresholds",
+      "prompt": "In tokensafe/eval_harness.py, what are the numeric thresholds for `verify_share_of_wall` and `schema_share_of_input` in GATES, and which metric key compares TokenSafe arms against `plain` in _COMPARISONS? Write one fact per line.",
+      "oracle": [
+        {"name": "verify_threshold", "regex": "0\\.20?"},
+        {"name": "schema_threshold", "regex": "0\\.15"},
+        {"name": "comparison_metric", "regex": "cost_per_solved"}
+      ]
+    },
+    {
+      "id": "repo-guard-exfiltration",
+      "prompt": "Find the module implementing TokenSafe Guard's shell-flow-aware network data exfiltration check. Name the file path, the compiled regex constant used for matching sensitive file uploads, and one example sensitive filename pattern it protects (for example `.env`, `id_rsa`, or `credentials.json`).",
+      "oracle": [
+        {"name": "file", "regex": "guard\\.py"},
+        {"name": "constant", "regex": "_EXFIL_COMPILED|_EXFIL_PATTERNS"},
+        {"name": "sensitive_file", "regex": "\\.env|id_rsa|id_ed25519|credentials\\.json|\\.pem|\\.key"}
+      ]
+    },
+    {
+      "id": "repo-review-rollout-stages",
+      "prompt": "In the Review Gatekeeper documentation or config, what are the three rollout stages for Tier 0 auto-merge, which stage is the default, and what is the committed config file path? Write one fact per line.",
+      "oracle": [
+        {"name": "stages", "regex": "report.*approval.*full|full.*approval.*report"},
+        {"name": "default_stage", "regex": "default[^\\n]*report|stage[\"']?\\s*[:=]\\s*[\"']?report"},
+        {"name": "config_path", "regex": "review\\.json"}
+      ]
+    },
+    {
+      "id": "repo-proxy-team-cache",
+      "prompt": "What single artifact name does the local TokenSafe proxy share via Team Cache, and what host:port does the local proxy bind to by default? Write one fact per line.",
+      "oracle": [
+        {"name": "artifact", "regex": "ARCH_INDEX|ARCH_BANNER_V1"},
+        {"name": "bind", "regex": "127\\.0\\.0\\.1:8765"}
+      ]
+    },
+    {
+      "id": "edit-shop-loyalty-bug",
+      "kind": "edit",
+      "prompt": "tests/test_checkout.py fails: a gold customer is charged the wrong total. The bug is somewhere in the `shop` package and the test does not say where. Find it, fix the source, then run the tests until they pass.",
+      "verify_cmd": "{python} -m unittest discover -s tests -q",
+      "fixture_dir": "eval-fixtures/shop-bug",
+      "oracle": []
+    }
+  ]
+}
