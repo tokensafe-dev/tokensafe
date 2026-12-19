@@ -300,7 +300,7 @@ Full table and raw data: [docs/BENCHMARK_REAL.md](docs/BENCHMARK_REAL.md) · [to
 
 ### Agent matrix (measured, Go + React, DeepSeek)
 
-Five Go tasks and three React tasks, five runs per task per arm, with a 12-assertion oracle re-run after every step; tokens and cost come from the provider's `usage` payload (matrix v8, wire 1.11.0). `baseline` is file/command tools; `tokensafe` is this MCP server; `oumv` is the Sextant runtime.
+Five Go tasks and three React tasks, five runs per task per arm, with a 12-assertion oracle re-run after every step; tokens and cost come from the provider's `usage` payload (matrix v8). `baseline` is file/command tools; `tokensafe` is this MCP server; `oumv` is the Sextant runtime.
 
 | Arm | Solved | Mean steps | Mean input tokens | Cost/run |
 |---|---:|---:|---:|---:|
