@@ -167,6 +167,10 @@ def handle_setup(command: str, args: List[str], cli: Any) -> None:
     elif "--refresh" in args or "--sync-installed" in args:
         res = AgentInstaller.refresh_installed_agents()
         print(f"\n\033[32m✔ Synchronized {res['synced_count']} installed/configured agent environment(s).\033[0m\n")
+        # A fresh binary reached through `tokensafe update` may still have
+        # per-workspace indexes built by the old version; compact them in a
+        # detached child so this command never waits on a large VACUUM.
+        AgentInstaller.spawn_self_heal_background()
     elif not sys.stdin.isatty():
         res = AgentInstaller.install_all(force=False)
         configured = sum(1 for item in res["agents"].values() if item["success"])

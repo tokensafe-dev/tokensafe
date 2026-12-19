@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 DEFAULT_IGNORED_DIRS = frozenset({
-    ".git", ".hg", ".svn", "node_modules", ".venv", "venv", "__pycache__", "dist", "build",
+    ".git", ".hg", ".svn", "node_modules", "vendor", ".venv", "venv", "__pycache__", "dist", "build",
     ".next", ".turbo", ".idea", ".vscode", "coverage", ".pytest_cache",
     ".mypy_cache", ".gemini", ".system_generated", "data", "tokensafe.egg-info",
     "Library", "Applications", "Pictures", "Movies", "Music", "Downloads",
