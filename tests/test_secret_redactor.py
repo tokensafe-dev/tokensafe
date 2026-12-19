@@ -183,6 +183,78 @@ MIIEowIBAAKCAQEA0Y2X9w8s7d6f5g4h3j2k1l0m9n8b7v6c5x4z3a2s1d0f
             self.assertGreaterEqual(count, 1, raw)
             self.assertNotIn(raw, text)
 
+    def test_bunny_scoped_api_key_redacted_and_guarded(self):
+        from tokensafe.adapter_core import screen_command
+
+        fake_bunny = "bny" + "scpd_" + "AbCdEf012345" + "_" + "GhIjKlMnOpQrStUvWxYz0123456789ab"
+        redacted, count, types = SecretRedactor.redact_text(f"AccessKey: {fake_bunny}")
+        self.assertEqual(count, 1)
+        self.assertIn("bunny_scoped_api_key", types)
+        self.assertNotIn(fake_bunny, redacted)
+        self.assertIn("bnyscpd_MOCK_TOKENSafe_ANCHOR", redacted)
+
+        # Idempotent
+        redacted2, count2, _ = SecretRedactor.redact_text(redacted)
+        self.assertEqual(count2, 0)
+        self.assertEqual(redacted2, redacted)
+
+        is_bad, _ = SecretRedactor.check_secret_fallback(f'KEY = "{fake_bunny}"', file_path="app.py")
+        self.assertTrue(is_bad)
+        self.assertEqual(screen_command(f'curl -H "AccessKey: {fake_bunny}" https://api.bunny.net/')["decision"], "deny")
+
+    def test_telegram_bot_token_full_url_and_split(self):
+        from tokensafe.adapter_core import screen_command
+
+        bot_id = "1234567890"
+        secret = "AAH" + "AbCdEfGhIjKlMnOpQrStUvWxYz012345"
+        full = f"{bot_id}:{secret}"
+
+        # Combined token
+        redacted, count, types = SecretRedactor.redact_text(f"TG_TOKEN={full}")
+        self.assertEqual(count, 1)
+        self.assertEqual(types, ["telegram_bot_token"])
+        self.assertNotIn(secret, redacted)
+        self.assertNotIn(full, redacted)
+        self.assertEqual(SecretRedactor.redact_text(redacted)[1], 0)
+
+        # Bot API URL with bot prefix immediately before digits
+        url = f"https://api.telegram.org/bot{full}/sendMessage"
+        redacted_url, count_url, types_url = SecretRedactor.redact_text(url)
+        self.assertEqual(count_url, 1)
+        self.assertEqual(types_url, ["telegram_bot_token"])
+        self.assertIn("/bot1234567890:AA_MOCK_TELEGRAM_BOT_TOKEN/sendMessage", redacted_url)
+        self.assertNotIn(secret, redacted_url)
+
+        # Split into two separate values (env/vars/concat)
+        split_text = f'BOT_ID = "{bot_id}"\nBOT_SECRET = "{secret}"'
+        redacted_split, count_split, types_split = SecretRedactor.redact_text(split_text)
+        self.assertEqual(count_split, 1)
+        self.assertEqual(types_split, ["telegram_bot_secret"])
+        self.assertNotIn(secret, redacted_split)
+        self.assertEqual(SecretRedactor.redact_text(redacted_split)[1], 0)
+
+        # Standalone secret half
+        redacted_sec, count_sec, types_sec = SecretRedactor.redact_text(secret)
+        self.assertEqual(count_sec, 1)
+        self.assertEqual(types_sec, ["telegram_bot_secret"])
+        self.assertNotIn(secret, redacted_sec)
+
+        # Guard checks on file writes and shell commands
+        self.assertTrue(SecretRedactor.check_secret_fallback(f'TOKEN = "{full}"', file_path="bot.py")[0])
+        self.assertTrue(SecretRedactor.check_secret_fallback(f'SECRET = "{secret}"', file_path="bot.py")[0])
+        self.assertEqual(screen_command(f"curl https://api.telegram.org/bot{full}/getMe")["decision"], "deny")
+        self.assertEqual(screen_command(f'echo "{secret}"')["decision"], "deny")
+
+        # False-positive guards: ALL-CAPS constant, all-lowercase word, padded base64
+        for safe in (
+            "AAERROR_HANDLING_CONFIGURATION_MODE",
+            "aahabcdefghijklmnopqrstuvwxyz012345",
+            secret + "=",
+            "AAHshortToken123",
+        ):
+            _, c, _ = SecretRedactor.redact_text(safe)
+            self.assertEqual(c, 0, safe)
+
 
 if __name__ == "__main__":
     unittest.main()

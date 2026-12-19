@@ -159,6 +159,27 @@ class SecretRedactor:
             "pplx-MOCK_TOKENSafe_ANCHOR"
         ),
         (
+            "bunny_scoped_api_key",
+            re.compile(r"\bbnyscpd_[A-Za-z0-9_-]{24,}\b"),
+            "bnyscpd_MOCK_TOKENSafe_ANCHOR"
+        ),
+        (
+            "telegram_bot_token",
+            re.compile(r"\b(bot)?\d{8,12}:(?:AA[A-Za-z0-9_-]{32,33}|[A-Za-z0-9_-]{35})\b"),
+            r"\g<1>1234567890:AA_MOCK_TELEGRAM_BOT_TOKEN"
+        ),
+        (
+            "telegram_bot_secret",
+            re.compile(
+                r"(?<![A-Za-z0-9_+/-])"
+                r"(?=AA[E-Z][A-Za-z0-9_-]{0,31}[a-z])"
+                r"(?=AA[E-Z][A-Za-z0-9_-]{0,31}[A-Z0-9])"
+                r"AA[E-Z][A-Za-z0-9_-]{31,32}"
+                r"(?![A-Za-z0-9_+/=-])"
+            ),
+            "AA_MOCK_TELEGRAM_BOT_SECRET"
+        ),
+        (
             "bearer_token",
             re.compile(r"(?i)\b(Authorization\s*:\s*Bearer\s+)([A-Za-z0-9._\-]{20,})"),
             r"\1[REDACTED_BEARER_TOKEN]"
@@ -226,6 +247,21 @@ class SecretRedactor:
         (
             re.compile(r"""(?i)['"]?(?:aws_secret_access_key|aws_secret_key)['"]?\s*[:=]\s*['"]?[A-Za-z0-9/+=]{40}(?![A-Za-z0-9/+=])"""),
             "Detected AWS secret access key hardcoded in code",
+        ),
+        (re.compile(r"\bbnyscpd_[A-Za-z0-9_-]{24,}\b"), "Detected Bunny.net scoped API key hardcoded in code"),
+        (
+            re.compile(r"\b(?:bot)?\d{8,12}:(?:AA[A-Za-z0-9_-]{32,33}|[A-Za-z0-9_-]{35})\b"),
+            "Detected Telegram bot token hardcoded in code",
+        ),
+        (
+            re.compile(
+                r"(?<![A-Za-z0-9_+/-])"
+                r"(?=AA[E-Z][A-Za-z0-9_-]{0,31}[a-z])"
+                r"(?=AA[E-Z][A-Za-z0-9_-]{0,31}[A-Z0-9])"
+                r"AA[E-Z][A-Za-z0-9_-]{31,32}"
+                r"(?![A-Za-z0-9_+/=-])"
+            ),
+            "Detected Telegram bot token secret hardcoded in code",
         ),
     )
 

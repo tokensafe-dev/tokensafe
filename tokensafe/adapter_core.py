@@ -114,6 +114,9 @@ _SECRET_PATTERNS = [
     r"ghp_[0-9a-zA-Z]{30,}",
     r"xox[baprs]-[0-9a-zA-Z-]{10,}",
     r"-----BEGIN [A-Z ]*PRIVATE KEY-----",
+    r"\bbnyscpd_[A-Za-z0-9_-]{24,}\b",
+    r"\b(?:bot)?\d{8,12}:(?:AA[A-Za-z0-9_-]{32,33}|[A-Za-z0-9_-]{35})\b",
+    r"(?<![A-Za-z0-9_+/-])(?=AA[E-Z][A-Za-z0-9_-]{0,31}[a-z])(?=AA[E-Z][A-Za-z0-9_-]{0,31}[A-Z0-9])AA[E-Z][A-Za-z0-9_-]{31,32}(?![A-Za-z0-9_+/=-])",
 ]
 _DESTRUCTIVE_PATTERNS = [
     r"rm\s+(-[a-zA-Z]*\s+)*-?[rf]{2,}[a-zA-Z]*\s+(--\s+)?/(?:\s|$)",   # rm -rf /
