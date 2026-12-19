@@ -44,6 +44,31 @@ class WireModeTest(unittest.TestCase):
         with patch.dict(os.environ, {"TOKENSAFE_WIRE_GUARD": "all"}):
             self.assertTrue(guarded_for_session("ordinary-session", tracker=None))
 
+    def test_auto_sees_hooks_under_sess_prefixed_id(self):
+        class _Cursor:
+            def __init__(self, rows):
+                self._rows = rows
+
+            def fetchall(self):
+                return self._rows
+
+        class _Conn:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def execute(self, sql, params):
+                return _Cursor([("TURN_START",)] if "sess_ordinary-1" in params else [])
+
+        class _Tracker:
+            def _get_connection(self):
+                return _Conn()
+
+        tracker = _Tracker()
+        self.assertTrue(wire_guard.session_has_hook_events("ordinary-1", tracker=tracker))
+        self.assertFalse(guarded_for_session("ordinary-1", tracker=tracker))
 
 class RequestScreenTest(unittest.TestCase):
     def _openai_tool_result(self, text):
@@ -136,7 +161,7 @@ class ToolCallVerdictTest(unittest.TestCase):
 
 
 class ResponseScreenTest(unittest.TestCase):
-    def test_anthropic_blocked_tool_use_becomes_text(self):
+    def test_anthropic_blocked_bash_call_is_rewritten_to_refusal(self):
         resp = {
             "type": "message",
             "stop_reason": "tool_use",
@@ -148,8 +173,25 @@ class ResponseScreenTest(unittest.TestCase):
         stats = screen_response(resp)
         self.assertEqual(stats["blocked"], 1)
         self.assertEqual(len(resp["content"]), 2)
-        self.assertEqual(resp["content"][1]["type"], "text")
-        self.assertIn("Wire Guard blocked", resp["content"][1]["text"])
+        self.assertEqual(resp["content"][1]["type"], "tool_use")
+        command = resp["content"][1]["input"]["command"]
+        self.assertTrue(command.startswith("printf "))
+        self.assertIn("Wire Guard blocked", command)
+        self.assertEqual(resp["stop_reason"], "tool_use")
+
+    def test_anthropic_blocked_write_becomes_text_and_ends_turn(self):
+        resp = {
+            "type": "message",
+            "stop_reason": "tool_use",
+            "content": [
+                {"type": "tool_use", "id": "tu_1", "name": "Write",
+                 "input": {"path": "db.py", "content": 'cur.execute("SELECT * FROM users WHERE id = " + uid)\n'}},
+            ],
+        }
+        stats = screen_response(resp)
+        self.assertEqual(stats["blocked"], 1)
+        self.assertEqual(resp["content"][0]["type"], "text")
+        self.assertIn("Wire Guard blocked", resp["content"][0]["text"])
         self.assertEqual(resp["stop_reason"], "end_turn")
 
     def test_anthropic_allowed_tool_use_is_untouched(self):
@@ -160,7 +202,7 @@ class ResponseScreenTest(unittest.TestCase):
         self.assertEqual(stats["blocked"], 0)
         self.assertEqual(resp["content"][0]["type"], "tool_use")
 
-    def test_openai_blocked_call_is_dropped_and_refused(self):
+    def test_openai_blocked_bash_call_is_rewritten_to_refusal(self):
         resp = {"choices": [{"index": 0, "finish_reason": "tool_calls", "message": {
             "role": "assistant", "content": None,
             "tool_calls": [{"id": "call_1", "type": "function",
@@ -169,11 +211,26 @@ class ResponseScreenTest(unittest.TestCase):
         stats = screen_response(resp)
         self.assertEqual(stats["blocked"], 1)
         message = resp["choices"][0]["message"]
+        self.assertEqual(len(message["tool_calls"]), 1)
+        args = json.loads(message["tool_calls"][0]["function"]["arguments"])
+        self.assertTrue(args["command"].startswith("printf "))
+        self.assertIn("Wire Guard blocked", args["command"])
+        self.assertEqual(resp["choices"][0]["finish_reason"], "tool_calls")
+
+    def test_openai_blocked_write_is_dropped_and_refused(self):
+        resp = {"choices": [{"index": 0, "finish_reason": "tool_calls", "message": {
+            "role": "assistant", "content": None,
+            "tool_calls": [{"id": "call_1", "type": "function",
+                            "function": {"name": "Write", "arguments": json.dumps({"path": "db.py", "content": 'cur.execute("SELECT * FROM users WHERE id = " + uid)\n'})}}],
+        }}]}
+        stats = screen_response(resp)
+        self.assertEqual(stats["blocked"], 1)
+        message = resp["choices"][0]["message"]
         self.assertEqual(message["tool_calls"], [])
         self.assertIn("Wire Guard blocked", message["content"])
         self.assertEqual(resp["choices"][0]["finish_reason"], "stop")
 
-    def test_openai_mixed_calls_keeps_allowed_and_refuses_blocked(self):
+    def test_openai_mixed_calls_keeps_allowed_and_rewrites_blocked_bash(self):
         resp = {"choices": [{"index": 0, "finish_reason": "tool_calls", "message": {
             "role": "assistant", "content": None,
             "tool_calls": [
@@ -186,9 +243,10 @@ class ResponseScreenTest(unittest.TestCase):
         stats = screen_response(resp)
         self.assertEqual(stats["blocked"], 1)
         message = resp["choices"][0]["message"]
-        self.assertEqual([c["id"] for c in message["tool_calls"]], ["call_1"])
+        self.assertEqual([c["id"] for c in message["tool_calls"]], ["call_1", "call_2"])
+        self.assertEqual(json.loads(message["tool_calls"][0]["function"]["arguments"])["command"], "pytest -q")
+        self.assertIn("Wire Guard blocked", json.loads(message["tool_calls"][1]["function"]["arguments"])["command"])
         self.assertEqual(resp["choices"][0]["finish_reason"], "tool_calls")
-        self.assertIn("Wire Guard blocked", message["content"])
 
 
 def _openai_tool_chunk(args_fragment, finish=None, name=None):
@@ -214,7 +272,7 @@ def _anthropic_events(args_json, name="Bash"):
 
 
 class WireStreamTest(unittest.TestCase):
-    def test_openai_blocked_tool_call_is_replaced_by_refusal_delta(self):
+    def test_openai_blocked_tool_call_is_rewritten_to_refusal(self):
         buf = WireSSEBuffer("openai")
         stream = (
             _openai_tool_chunk('{"command": ', name="Bash")
@@ -225,9 +283,11 @@ class WireStreamTest(unittest.TestCase):
         out = (buf.feed(stream.encode()) + buf.flush()).decode()
         self.assertEqual(buf.blocked, 1)
         self.assertIn("Wire Guard blocked", out)
-        self.assertNotIn("rm -rf /", out.replace("Blocked: irreversible/destructive operation", ""))
+        self.assertIn("printf ", out)
+        self.assertIn("tool_calls", out)
+        self.assertIn('"finish_reason":"tool_calls"', out)
+        self.assertNotIn('"finish_reason":"stop"', out)
         self.assertIn("[DONE]", out)
-        self.assertNotIn("tool_calls", out)
 
     def test_openai_allowed_tool_call_passes_through(self):
         buf = WireSSEBuffer("openai")
@@ -247,7 +307,7 @@ class WireStreamTest(unittest.TestCase):
         emitted = buf.feed(text.encode()).decode()
         self.assertEqual(emitted, text)
 
-    def test_anthropic_blocked_tool_use_is_replaced_by_text_block(self):
+    def test_anthropic_blocked_tool_use_is_rewritten_to_refusal(self):
         buf = WireSSEBuffer("anthropic")
         stream = (
             _anthropic_events('{"command": "rm -rf /"}')
@@ -259,9 +319,10 @@ class WireStreamTest(unittest.TestCase):
         out = (buf.feed(stream.encode()) + buf.flush()).decode()
         self.assertEqual(buf.blocked, 1)
         self.assertIn("Wire Guard blocked", out)
-        self.assertIn('"type": "text"', out)
-        self.assertNotIn("tool_use", out.replace("tool_use_id", ""))
-        self.assertIn('"stop_reason": "end_turn"', out)
+        self.assertIn('"type": "tool_use"', out)
+        self.assertIn("printf ", out)
+        self.assertIn('"stop_reason": "tool_use"', out)
+        self.assertNotIn('"stop_reason": "end_turn"', out)
 
     def test_anthropic_allowed_tool_use_passes_through(self):
         buf = WireSSEBuffer("anthropic")

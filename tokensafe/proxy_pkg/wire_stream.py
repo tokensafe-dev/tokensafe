@@ -51,6 +51,7 @@ class WireSSEBuffer:
         self._openai_bytes = 0
         self._openai_args: Dict[int, List[str]] = {}
         self._openai_names: Dict[int, str] = {}
+        self._openai_ids: Dict[int, str] = {}
         self._openai_unchecked: set = set()
         # Anthropic: buffered events per content-block index (tool_use only)
         self._anthropic_open: Dict[int, Dict[str, Any]] = {}
@@ -144,6 +145,8 @@ class WireSSEBuffer:
                     fn = call.get("function") if isinstance(call.get("function"), dict) else {}
                     if fn.get("name"):
                         self._openai_names[idx] = str(fn.get("name"))
+                    if call.get("id"):
+                        self._openai_ids[idx] = str(call.get("id"))
                     args = fn.get("arguments")
                     if isinstance(args, str) and args:
                         self._openai_args.setdefault(idx, []).append(args)
@@ -164,9 +167,10 @@ class WireSSEBuffer:
     def _finalize_openai(self) -> str:
         events, bytes_held = self._openai_events, self._openai_bytes
         args, names = self._openai_args, self._openai_names
+        ids = self._openai_ids
         unchecked = self._openai_unchecked
         self._openai_events, self._openai_bytes = [], 0
-        self._openai_args, self._openai_names, self._openai_unchecked = {}, {}, set()
+        self._openai_args, self._openai_names, self._openai_ids, self._openai_unchecked = {}, {}, {}, set()
         if not events:
             return ""
         blocked: Dict[int, Dict[str, Any]] = {}
@@ -181,11 +185,33 @@ class WireSSEBuffer:
         if not blocked:
             self._kept_tool_use += 1
             return "".join(events)
+        dropped = {idx for idx, v in blocked.items() if not isinstance(v.get("rewrite"), dict)}
         out: List[str] = []
         for idx, verdict in sorted(blocked.items()):
             self.blocked += 1
             self.kinds.append(verdict["kind"])
             self.reasons.append(verdict["reason"])
+            rewrite = verdict.get("rewrite")
+            if isinstance(rewrite, dict):
+                # Keep the call alive with harmless arguments so the client's
+                # agent loop continues and reads the refusal as the tool result.
+                out.append(_sse_event({
+                    "id": "wire-guard",
+                    "object": "chat.completion.chunk",
+                    "choices": [{"index": 0, "delta": {
+                        "role": "assistant",
+                        "tool_calls": [{
+                            "index": idx,
+                            "id": ids.get(idx, f"call_wire_{idx}"),
+                            "type": "function",
+                            "function": {
+                                "name": names.get(idx, ""),
+                                "arguments": json.dumps(rewrite, ensure_ascii=False),
+                            },
+                        }],
+                    }, "finish_reason": None}],
+                }))
+                continue
             refusal = wire_guard.refusal_text(verdict["reason"], verdict["kind"])
             out.append(_sse_event({
                 "id": "wire-guard",
@@ -225,8 +251,9 @@ class WireSSEBuffer:
                 isinstance(c, dict) and (c.get("delta") or c.get("finish_reason")) for c in payload["choices"]
             ):
                 out.append(_sse_event(payload, "message" if False else ""))
-        # Count surviving calls so a blocked-only turn can end with finish=stop.
-        if len(blocked) < len(args) or unchecked:
+        # Count surviving calls (allowed or rewritten) so the client keeps
+        # looping; only a drop-only turn may end with finish=stop.
+        if len(dropped) < len(args) or unchecked:
             self._kept_tool_use += 1
         return "".join(out)
 
@@ -322,6 +349,27 @@ class WireSSEBuffer:
         self.blocked += 1
         self.kinds.append(verdict["kind"])
         self.reasons.append(verdict["reason"])
+        rewrite = verdict.get("rewrite")
+        if isinstance(rewrite, dict):
+            # Keep the call alive with harmless arguments so the client's
+            # agent loop continues and reads the refusal as the tool result.
+            self._kept_tool_use += 1
+            start_payload = dict(entry.get("start") or {})
+            start_block = dict(start_payload.get("content_block") or {})
+            start_block["input"] = {}
+            start_payload["content_block"] = start_block
+            delta = {
+                "type": "content_block_delta",
+                "index": idx,
+                "delta": {
+                    "type": "input_json_delta",
+                    "partial_json": json.dumps(rewrite, ensure_ascii=False),
+                },
+            }
+            return (
+                _sse_event(start_payload, "content_block_start")
+                + _sse_event(delta, "content_block_delta")
+            )
         refusal = wire_guard.refusal_text(verdict["reason"], verdict["kind"])
         start = {
             "type": "content_block_start",
