@@ -323,6 +323,12 @@ def _measure_spec(spec: Dict[str, Any]) -> Dict[str, Any]:
         env["USERPROFILE"] = workdir
         env["XDG_CONFIG_HOME"] = os.path.join(workdir, ".config")
         env["XDG_DATA_HOME"] = os.path.join(workdir, ".local", "share")
+        # The measured hook must not leave background work behind: a detached
+        # warm child crawls the real checkout into this one-shot workdir and
+        # outlives the cleanup below (see tokensafe.startup_warm), and the
+        # telemetry outbox keeps writing into it after the hook has answered.
+        env["TOKENSAFE_STARTUP_WARM"] = "0"
+        env["TOKENSAFE_TELEMETRY_DISABLED"] = "1"
         env.update({str(k): str(v) for k, v in (spec.get("env") or {}).items()})
         for script, payload in spec.get("prime") or []:
             _run_hook(script, payload, env)

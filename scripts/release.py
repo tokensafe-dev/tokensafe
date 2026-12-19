@@ -9,7 +9,7 @@ Capabilities:
 3. build: Performs pre-publish clean, builds sdist & wheel, validates twine check, and tests npm packaging.
 4. current: Prints the current canonical project version.
 5. verify: Checks every version location carries the canonical version.
-6. release: Full pipeline — preflight, tests, bump, build, git tag, GitHub release,
+6. release: Full pipeline — preflight, bump, tests, build, git tag, GitHub release,
    PyPI (CI OIDC job), npm (the tag workflow owns it, org NPM_TOKEN;
    TOKENSAFE_NPM_PUBLISH=1 for a local publish), MCP Registry (auto DNS re-login),
    public repo sync and rollout verification. Idempotent: re-running resumes past
@@ -874,6 +874,48 @@ def run_eval_gate() -> bool:
     return True
 
 
+def run_suite(timeout: int = 1800) -> Tuple[int, str]:
+    """The serial suite in a child process, loaded exactly as unittest
+    discovers it. Serial on purpose: it is the only local gate for state that
+    leaks between modules in one process, which CI would report only after
+    PyPI has published."""
+    return _sh([sys.executable, "-m", "unittest", "discover", "tests"], timeout=timeout)
+
+
+def revert_bump(previous: str) -> None:
+    """Writes ``previous`` back into the version-owned files: the exact inverse
+    of bump_version(), so an edit someone else made in those files survives."""
+    import contextlib
+    import io
+
+    with contextlib.redirect_stdout(io.StringIO()):
+        bump_version(previous)
+
+
+def bump_and_test(current: str, target: str, suite_timeout: int = 1800) -> bool:
+    """Phase 1: bump, then one serial run on the tree that will be tagged.
+
+    The suite used to run twice, before and after the bump, which added 6-18
+    min per release to re-test code whose only change was the version literal.
+    A red run leaves no bump behind. False stops the release.
+    """
+    bumped = current != target
+    if bumped:
+        bump_version(target)
+    else:
+        print(f"  ℹ version already {target} — skipping bump (resume run)")
+    code, out = run_suite(suite_timeout)
+    if code == 0:
+        return True
+    print(out[-1500:])
+    if bumped:
+        revert_bump(current)
+        print("❌ Test suite failed on the bumped tree. Bump reverted. Aborting.")
+    else:
+        print("❌ Test suite failed. Aborting.")
+    return False
+
+
 def run_release(target: str, otp: Optional[str] = None, no_bump: bool = False, skip_cloud: bool = False):
     """Full release pipeline. Every phase is idempotent: re-running after a
     failure or an interactive gate (npm OTP) resumes where it stopped."""
@@ -960,30 +1002,21 @@ def run_release(target: str, otp: Optional[str] = None, no_bump: bool = False, s
             sys.exit(1)
     print(f"  ✔ main, clean tree, v{v} consistent" + (" (API backend sync enabled)\n" if api_root else "\n"))
 
-    # Phase 1: tests + bump + tests + verify ------------------------------
-    print("── Phase 1: tests, bump, tests")
+    # Phase 1: bump, tests, verify -----------------------------------------
+    print("── Phase 1: bump, tests")
     # The serial suite is ~4.5 min on a quiet machine and the old 300 s budget
     # left 13 % of headroom: a loaded box (a second session, an indexer) killed
     # the run mid-suite and the release read that as a test failure.
     suite_timeout = 1800
-    code, out = _sh([sys.executable, "-m", "unittest", "discover", "tests"], timeout=suite_timeout)
-    if code != 0:
-        print(out[-1500:])
-        print("❌ Test suite failed. Aborting.")
+    bumped = v != next_v
+    if not bump_and_test(v, next_v, suite_timeout):
         sys.exit(1)
-    if v == next_v:
-        print(f"  ℹ version already {v} — skipping bump (resume run)")
-    else:
-        bump_version(next_v)
-        code, out = _sh([sys.executable, "-m", "unittest", "discover", "tests"], timeout=suite_timeout)
-        if code != 0:
-            print(out[-1500:])
-            print("❌ Post-bump test suite failed. Aborting.")
-            sys.exit(1)
     ok, problems = verify_version_consistency(next_v)
     if not ok:
         for p in problems:
             print(f"   {p}")
+        if bumped:
+            revert_bump(v)
         print("❌ Version inconsistency after bump. Aborting.")
         sys.exit(1)
     print("  ✔ tests green, v{0} consistent across all files\n".format(next_v))
@@ -1008,6 +1041,9 @@ def run_release(target: str, otp: Optional[str] = None, no_bump: bool = False, s
         print("❌ Working tree has changes the release does not own; refusing to package them:")
         for line in unexpected[:10]:
             print(f"   {line}")
+        if bumped:
+            revert_bump(v)
+            print("   The version bump made by this run was reverted.")
         print("   Commit or stash them, then re-run.")
         sys.exit(1)
 

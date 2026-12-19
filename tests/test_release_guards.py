@@ -1,7 +1,9 @@
 """Release guards: only version-owned files may be dirty before packaging, and
 the measured eval gate reads the harness verdict instead of guessing."""
 
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import shutil
@@ -174,6 +176,50 @@ class McpServerVersionTest(unittest.TestCase):
         version = release.get_current_version()
         ok, problems = release.verify_version_consistency(version)
         self.assertTrue(ok, problems)
+
+
+class PhaseOneTest(unittest.TestCase):
+    """One serial run, on the bumped tree; a red run leaves no bump behind."""
+
+    def _run(self, code, current="1.2.3", target="1.2.4"):
+        calls = []
+        with patch.object(release, "bump_version", side_effect=lambda v: calls.append(("bump", v))), \
+             patch.object(release, "run_suite", return_value=(code, "suite output")) as suite, \
+             patch.object(release, "revert_bump", side_effect=lambda v: calls.append(("revert", v))):
+            ok = release.bump_and_test(current, target, 60)
+        return ok, calls, suite.call_count
+
+    def test_a_green_suite_bumps_once_and_runs_once(self):
+        ok, calls, runs = self._run(0)
+        self.assertTrue(ok)
+        self.assertEqual(calls, [("bump", "1.2.4")])
+        self.assertEqual(runs, 1)
+
+    def test_a_red_suite_reverts_the_bump(self):
+        ok, calls, runs = self._run(1)
+        self.assertFalse(ok)
+        self.assertEqual(calls, [("bump", "1.2.4"), ("revert", "1.2.3")])
+        self.assertEqual(runs, 1)
+
+    def test_a_resume_run_neither_bumps_nor_reverts(self):
+        ok, calls, runs = self._run(1, current="1.2.4", target="1.2.4")
+        self.assertFalse(ok)
+        self.assertEqual(calls, [])
+        self.assertEqual(runs, 1)
+
+    def test_the_whole_script_starts_the_serial_suite_once(self):
+        # The second pass (after the bump) doubled Phase 1 for a version-literal change.
+        with open(os.path.join(REPO, "scripts", "release.py"), encoding="utf-8") as handle:
+            source = handle.read()
+        self.assertEqual(source.count('"-m", "unittest", "discover", "tests"'), 1)
+
+    def test_revert_bump_is_the_inverse_of_bump_version(self):
+        calls = []
+        with patch.object(release, "bump_version", side_effect=lambda v: calls.append(v)), \
+             contextlib.redirect_stdout(io.StringIO()) as sink:
+            release.revert_bump("1.2.3")
+        self.assertEqual(calls, ["1.2.3"])
+        self.assertEqual(sink.getvalue(), "")
 
 
 if __name__ == "__main__":

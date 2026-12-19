@@ -9,7 +9,8 @@ hook either loses the God-Nodes banner or makes the hook time out.
 ``warm_async`` spawns a detached child after the hook has returned; ``warm_now``
 is that child: graph first, then the index, both best-effort and bounded. Repeat
 roots are skipped for ``MARKER_TTL_SECONDS`` so a chatty host cannot pile up
-children. Off with ``TOKENSAFE_STARTUP_WARM=0``.
+children. Off with ``TOKENSAFE_STARTUP_WARM=0``, and off by default under the test
+suite (``TOKENSAFE_TESTS=1``).
 """
 
 from __future__ import annotations
@@ -28,7 +29,14 @@ _MARKER_DIR = "warm"
 
 def enabled() -> bool:
     raw = os.environ.get("TOKENSAFE_STARTUP_WARM", "").strip().lower()
-    return raw not in ("0", "false", "no", "off")
+    if raw:
+        return raw not in ("0", "false", "no", "off")
+    # Under the suite a hook runs as a subprocess of a test and inherits this
+    # switch unset. Its detached child then crawled the real checkout next to
+    # the running tests (minutes of CPU) and wrote a 100 MB index into a data
+    # dir the test removes meanwhile, so the child re-created that dir after
+    # the cleanup. A test that wants the child sets the switch to "1".
+    return os.environ.get("TOKENSAFE_TESTS", "") != "1"
 
 
 def _marker_path(root: str) -> str:
