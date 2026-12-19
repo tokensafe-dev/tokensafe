@@ -1,5 +1,11 @@
 # Changelog
 
+## 5.17.7 — 2026-12-19
+
+### Fixed
+
+- **`proxy status` reads the real last-traffic time (`tokensafe/install/mcp_wiring.py`, `tokensafe/commands/proxy.py`)**: the age came from `proxy.log`'s mtime, but the proxy writes a log line only when it CHANGES something (a fold, a quarantine, an image shrink) — a quiet healthy session never touched the file, so `Last traffic` stayed at the daemon's startup time and after 6 h it warned "The daemon is up but nothing reaches it" while requests were flowing. The age now comes from the request marker the daemon rewrites on every model request (`.proxy_active`), with the log mtime kept as the fallback for a daemon that predates it; the duplicate `Heartbeat` line is gone and "no proxy log yet" now reads "no request yet".
+
 ## 5.17.6 — 2026-12-19
 
 ### Changed

@@ -154,7 +154,7 @@ def handle_proxy(command: str, args: List[str], cli: Any) -> None:
         print(f"  Model routes:      {'✔ ' + ', '.join(sorted(model_routes)) if model_routes else '○ none (custom providers need one)'}")
         traffic = st.get("traffic_age_seconds")
         if traffic is None:
-            print("  Last traffic:      no proxy log yet")
+            print("  Last traffic:      no request yet")
         else:
             hours = traffic / 3600.0
             label = f"{int(hours)}h ago" if hours >= 1 else f"{int(traffic)}s ago"
@@ -165,8 +165,7 @@ def handle_proxy(command: str, args: List[str], cli: Any) -> None:
                     "pointed at 127.0.0.1:8765. Run `tokensafe proxy on`, or for a custom provider "
                     "set its base URL to the proxy and add `tokensafe proxy route add --model …`."
                 )
-        hb = st.get("heartbeat_age_seconds")
-        print(f"  Heartbeat:         {f'{hb}s ago' if hb is not None else 'no heartbeat yet'}\n")
+        print()
         return
     port_arg = None
     for pi, parg in enumerate(args[1:], start=1):

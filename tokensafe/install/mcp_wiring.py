@@ -1425,17 +1425,21 @@ WantedBy=default.target
                     heartbeat_age = int(fget("time", time).time()) - int(f.read().strip() or 0)
         except Exception:
             pass
-        # A live daemon with an old log is the "wired but unused" state: the host
-        # was never pointed at it, or points a profile whose key cannot be cloned
-        # (custom providers keep theirs encrypted in credentials.json).
-        traffic_age = None
-        try:
-            from tokensafe.paths import resolve_data_dir
-            log_path = fget("os", os).path.join(resolve_data_dir(), "proxy.log")
-            if fget("os", os).path.exists(log_path):
-                traffic_age = int(fget("time", time).time() - fget("os", os).path.getmtime(log_path))
-        except Exception:
-            pass
+        # The daemon rewrites `.proxy_active` on every model request, so that
+        # stamp is the real last-traffic time. proxy.log only gets a line when
+        # the proxy CHANGES something (a fold, a quarantine, an image shrink):
+        # a quiet healthy session never touched the file, so its mtime read as
+        # "nothing reaches the daemon". The log mtime stays as the fallback
+        # for a daemon that predates the marker.
+        traffic_age = heartbeat_age
+        if traffic_age is None:
+            try:
+                from tokensafe.paths import resolve_data_dir
+                log_path = fget("os", os).path.join(resolve_data_dir(), "proxy.log")
+                if fget("os", os).path.exists(log_path):
+                    traffic_age = int(fget("time", time).time() - fget("os", os).path.getmtime(log_path))
+            except Exception:
+                pass
         return {
             "health": cls.proxy_health(),
             "opted_out": cls.proxy_opted_out(),
