@@ -1,5 +1,16 @@
 # Changelog
 
+## 5.17.6 — 2026-12-19
+
+### Changed
+
+- **One serial test run per release (`scripts/release.py`)**: Phase 1 now bumps the version first and runs the serial suite once on the bumped tree instead of running it before and after the bump. A red suite, a version-inconsistency check or a foreign dirty file reverts the bump (`revert_bump`, the inverse of `bump_version`) so a failed run leaves no trace. Halves the test time Phase 1 adds to every release.
+
+### Fixed
+
+- **Test runs stop leaving temp directories behind (`tokensafe/startup_warm.py`, `tokensafe/hook_budget.py`, `tokensafe/telemetry_sync.py`, `tests/_isolation.py`)**: the detached SessionStart warm child crawled the real checkout into the per-run temp home during the suite and re-created that home after coverage cleanup — each hook-budget measurement left a ~100 MB index behind. The warm child is now off under `TOKENSAFE_TESTS=1`, hook-budget measurement passes `TOKENSAFE_STARTUP_WARM=0` and `TOKENSAFE_TELEMETRY_DISABLED=1`, the telemetry background worker exits at once under tests unless a local `TOKENSAFE_CLOUD_URL` is set, and the test sandbox records its pid (`.tsr.pid`) so the next run sweeps directories of dead runs immediately instead of waiting six hours.
+- **Install & update E2E npm race (`.github/workflows/install-e2e.yml`)**: the `npm-update` job waited only for `dist-tags.latest == <version>` and could run the updater while the versioned tarball still answered 404 (the failure seen on the 5.17.4 tag). It now waits for the tarball to download as well.
+
 ## 5.17.5 — 2026-12-19
 
 ### Fixed
