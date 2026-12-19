@@ -36,6 +36,9 @@ _STOPWORDS = {
     "how", "why", "did", "does", "can", "could", "should", "would", "there",
     "their", "then", "than", "into", "over", "under", "about", "after", "before",
     "use", "using", "used", "file", "files", "code", "line", "lines",
+    "session", "sessions", "log", "logs", "give", "show", "me", "please",
+    "my", "get", "all", "new", "changes", "check", "fix", "help", "run",
+    "make", "tell", "find", "need", "want", "list", "dump", "export",
 }
 
 _ERROR_RE = re.compile(r"\b(traceback|assertionerror|exception|error|failed|failure|panic|fatal)\b", re.IGNORECASE)
@@ -691,7 +694,7 @@ def match_for_prompt(
     exclude_transcript: str = "",
     max_files: int = 8,
     time_budget_ms: int = 120,
-    min_score: float = 1.5,
+    min_score: float = 2.0,
     limit: int = 2,
     max_chars: int = 450,
 ) -> Optional[str]:

@@ -1309,18 +1309,31 @@ def _session_marker_path(session_id: str) -> str:
     )
 
 
-def _gc_session_markers(max_age_sec: float = 7 * 86400) -> None:
+def _rotate_log_if_large(path: str, max_bytes: int = 2 * 1024 * 1024) -> None:
+    """Keeps one `.old` backup when a TokenSafe runtime log exceeds max_bytes."""
+    try:
+        if os.path.isfile(path) and os.path.getsize(path) > max_bytes:
+            os.replace(path, f"{path}.old")
+    except OSError:
+        pass
+
+
+def _gc_session_markers(max_age_sec: float = 3 * 86400) -> None:
     try:
         now = time.time()
-        for name in os.listdir(_data_dir()):
-            if not name.startswith(".mcp_session_"):
+        ddir = _data_dir()
+        for name in os.listdir(ddir):
+            if not (name.startswith(".mcp_session_") or ".tmp." in name):
                 continue
-            path = os.path.join(_data_dir(), name)
+            path = os.path.join(ddir, name)
             try:
-                if now - os.path.getmtime(path) > max_age_sec:
+                ttl = 3600 if ".tmp." in name else max_age_sec
+                if now - os.path.getmtime(path) > ttl:
                     os.unlink(path)
             except OSError:
                 pass
+        for log_name in ("mcp.log", "proxy.log"):
+            _rotate_log_if_large(os.path.join(ddir, log_name))
     except Exception:
         pass
 

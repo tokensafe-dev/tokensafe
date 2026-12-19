@@ -888,6 +888,18 @@ def handle_batch_search(name: str, args: dict, tracker: Any, quota: dict, is_quo
             # `query` is the scoped_search spelling; batch items use `pattern`.
             if not q_copy.get("pattern") and q_copy.get("query"):
                 q_copy["pattern"] = q_copy.pop("query")
+            # Callers frequently pass `scope` (a scoped_search parameter) inside
+            # batch items: when it points to an existing subpath under `cwd`, map
+            # it to `path` instead of silently ignoring it and scanning 0 files.
+            if not q_copy.get("path") and q_copy.get("scope"):
+                _sc = str(q_copy.get("scope") or "").strip()
+                if _sc and _sc not in ("all", "code", "docs", "config", "tests"):
+                    _cand = fget("os", os).path.realpath(fget("os", os).path.join(cwd, _sc))
+                    try:
+                        if fget("os", os).path.exists(_cand) and fget("os", os).path.commonpath([real_cwd, _cand]) == real_cwd:
+                            q_copy["path"] = _sc
+                    except ValueError:
+                        pass
             if is_quota_exceeded:
                 q_copy["max_results"] = min(fget("_safe_int", _safe_int)(q_copy.get("max_results"), 3, lo=1, hi=100), 3)
             safe_queries.append(q_copy)

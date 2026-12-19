@@ -295,7 +295,7 @@ def _parse_antigravity(line: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         "miss": inp,
         "output": out,
         "reasoning_chars": len(str(line.get("thinking") or "")),
-        "visible_chars": 0,
+        "visible_chars": len(str(line.get("content") or "")),
         "tool_calls": len(line.get("tool_calls") or []) if isinstance(line.get("tool_calls"), list) else 0,
         "model": str(line.get("model") or ""),
         # Antigravity timestamps each record `created_at`; `timestamp` is absent,

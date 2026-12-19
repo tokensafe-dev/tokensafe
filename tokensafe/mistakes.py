@@ -545,6 +545,28 @@ class MistakesLedger:
         return f"{int(seconds // 86400)}d ago"
 
     @staticmethod
+    def _fit_guard_line(text: Any, limit: int) -> str:
+        """Casts summary to one line while preserving the error reason after ' — '."""
+        collapsed = one_line(text, 0)
+        if limit <= 0 or len(collapsed) <= limit:
+            return collapsed
+        sep = " — "
+        if sep in collapsed:
+            head, reason = collapsed.rsplit(sep, 1)
+            max_reason = max(24, min(len(reason), limit // 2))
+            reason_fit = one_line(reason, max_reason)
+            head_budget = limit - len(sep) - len(reason_fit)
+            if head_budget >= 20:
+                if len(head) > head_budget:
+                    keep_l = max(12, head_budget - 14)
+                    keep_r = max(0, head_budget - keep_l - 1)
+                    head_fit = f"{head[:keep_l].rstrip()}…{head[-keep_r:].lstrip()}" if keep_r else f"{head[:head_budget - 1].rstrip()}…"
+                else:
+                    head_fit = head
+                return f"{head_fit}{sep}{reason_fit}"
+        return one_line(collapsed, limit)
+
+    @staticmethod
     def _guard_key(summary: str) -> str:
         """Identity of a dead-end for display: counts and whitespace do not matter.
 
@@ -649,7 +671,7 @@ class MistakesLedger:
                 break
             if active_sub and cls._belongs_to_other_subrepo(m, active_sub, subrepos):
                 continue
-            summary = one_line(m.get("summary"), cls.GUARD_LINE_CHARS)
+            summary = cls._fit_guard_line(m.get("summary"), cls.GUARD_LINE_CHARS)
             key = cls._guard_key(summary)
             if not summary or key in seen or summary.endswith(":"):
                 # A summary ending in a colon was cut before the part that
@@ -666,7 +688,7 @@ class MistakesLedger:
         for tm in team_mistakes:
             if team_added >= 2 or len(lines) - 1 >= max_items + 2:
                 break
-            summary = one_line(tm.get("summary"), cls.GUARD_LINE_CHARS)
+            summary = cls._fit_guard_line(tm.get("summary"), cls.GUARD_LINE_CHARS)
             key = cls._guard_key(summary)
             if not summary or key in seen:
                 continue

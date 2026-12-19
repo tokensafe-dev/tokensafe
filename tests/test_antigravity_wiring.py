@@ -168,10 +168,14 @@ class DoublePrefixAuditTest(_AntigravityCase):
         self.assertFalse(os.path.isfile(plugin_manifest))
         self.assertTrue(any(name.startswith("mcp_config.json.disabled-")
                             for name in os.listdir(self.target)))
+        canonical_cfg = os.path.join(self.home, ".gemini", "config", "mcp_config.json")
+        with open(canonical_cfg, "r", encoding="utf-8") as handle:
+            canonical_servers = json.load(handle)["mcpServers"]
+        self.assertIn("tokensafe", canonical_servers)
         with open(self._user_cfg(), "r", encoding="utf-8") as handle:
-            servers = json.load(handle)["mcpServers"]
-        self.assertIn("tokensafe", servers)
-        self.assertIn("other", servers)
+            legacy_servers = json.load(handle)["mcpServers"]
+        self.assertNotIn("tokensafe", legacy_servers)
+        self.assertIn("other", legacy_servers)
 
     def test_fix_leaves_manifest_when_user_disabled_the_entry(self):
         os.makedirs(self.target, exist_ok=True)

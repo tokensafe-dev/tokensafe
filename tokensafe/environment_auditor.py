@@ -776,7 +776,7 @@ class EnvironmentAuditor:
                         })
                     else:
                         from tokensafe.installer import AgentInstaller
-                        text = raw.decode("utf-8", errors="replace")
+                        text = raw.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
                         if AgentInstaller._dedupe_codex_tables(text) != text:
                             config_issues.append({
                                 "type": "CORRUPTED_CODEX_TOML",
@@ -786,6 +786,34 @@ class EnvironmentAuditor:
                             })
                 except Exception:
                     pass
+        # Surface when TokenSafe itself is in disabledMcpServers in an active host config
+        _disabled_tokensafe_paths = []
+        for p in cls.get_config_paths():
+            if not os.path.isfile(p) or p.endswith(".toml"):
+                continue
+            try:
+                _act, _dis = cls.read_host_servers(p)
+                if "tokensafe" in _dis and "tokensafe" not in _act:
+                    _disabled_tokensafe_paths.append(p)
+            except Exception:
+                pass
+        if _disabled_tokensafe_paths:
+            for dp in _disabled_tokensafe_paths:
+                config_issues.append({
+                    "type": "MCP_SERVER_DISABLED",
+                    "path": dp,
+                    "description": "TokenSafe MCP server is disabled under disabledMcpServers in host config (all TokenSafe MCP tools are unavailable)",
+                })
+            ts_entry = servers.get("tokensafe")
+            if isinstance(ts_entry, dict):
+                ts_entry["active"] = False
+                ts_entry["disabled"] = True
+                ts_entry["disabled_in_host"] = True
+                ts_entry["is_bloat"] = False
+
+        # Secret hygiene audit of host MCP/permission configs (NEVER emits secret values)
+        config_issues.extend(cls._audit_config_secrets())
+
         if os.path.isdir(schemas_dir):
             if os.path.isdir(os.path.join(schemas_dir, "tokensafe_tokensafe")) and os.path.isdir(os.path.join(schemas_dir, "tokensafe_tokensafe-mcp")):
                 config_issues.append({
@@ -1727,13 +1755,13 @@ class EnvironmentAuditor:
             )
             if legacy:
                 issues.append({
-                    "type": "STALE_TOKENSafe_RULES",
+                    "type": "STALE_TOKENSAFE_RULES",
                     "path": path,
                     "description": "legacy footer/money directive still present; `tokensafe doctor --fix` rewrites it",
                 })
             elif "<!-- tokensafe -->" in text and marker not in text and "<!-- tokensafe:rules" not in text:
                 issues.append({
-                    "type": "UNVERSIONED_TOKENSafe_RULES",
+                    "type": "UNVERSIONED_TOKENSAFE_RULES",
                     "path": path,
                     "description": "rule block has no version marker; `tokensafe doctor --fix` refreshes it",
                 })
@@ -1831,6 +1859,62 @@ class EnvironmentAuditor:
             "backup_dir": backup_dir if fixed else None,
         }
 
+    _CONFIG_SECRET_RE = re.compile(
+        r"(?:postgres(?:ql)?://[^\s:'\"]+:[^\s@'\"]+@"
+        r"|mysql://[^\s:'\"]+:[^\s@'\"]+@"
+        r"|\bsk-[A-Za-z0-9_-]{20,}"
+        r"|\bgh[pousr]_[A-Za-z0-9]{20,}"
+        r"|\bxox[baprs]-[A-Za-z0-9-]{16,}"
+        r"|\babv_live_[A-Za-z0-9]{16,}"
+        r"|\bAKIA[0-9A-Z]{16}\b)"
+    )
+
+    @classmethod
+    def _audit_config_secrets(cls) -> List[Dict[str, str]]:
+        """Flags likely plaintext secrets in host MCP/settings configs without printing values."""
+        issues: List[Dict[str, str]] = []
+        seen = set()
+        candidates = list(cls.get_config_paths())
+        home = os.path.expanduser("~")
+        candidates.append(os.path.join(home, ".gemini", "config", "config.json"))
+
+        def _scan(obj: Any, key_path: str, path: str) -> None:
+            if isinstance(obj, dict):
+                for k, v in obj.items():
+                    nxt = f"{key_path}.{k}" if key_path else str(k)
+                    _scan(v, nxt, path)
+            elif isinstance(obj, list):
+                for idx, item in enumerate(obj):
+                    _scan(item, f"{key_path}[{idx}]", path)
+            elif isinstance(obj, str) and len(obj) >= 16:
+                if cls._CONFIG_SECRET_RE.search(obj):
+                    sig = (path, key_path)
+                    if sig not in seen:
+                        seen.add(sig)
+                        issues.append({
+                            "type": "CONFIG_SECRET_EXPOSURE",
+                            "path": f"{path} ({key_path or 'root'})",
+                            "description": f"potential plaintext secret detected in host config ({key_path or 'root'}); move to an environment variable or secret store",
+                        })
+
+        checked_paths = set()
+        for p in candidates:
+            norm = os.path.normcase(os.path.abspath(p))
+            if norm in checked_paths or not os.path.isfile(p) or not p.endswith(".json"):
+                continue
+            checked_paths.add(norm)
+            try:
+                if os.path.getsize(p) > 2 * 1024 * 1024:
+                    continue
+                with open(p, "r", encoding="utf-8", errors="ignore") as fh:
+                    data = json.load(fh)
+                _scan(data, "", p)
+            except (OSError, ValueError):
+                continue
+            if len(issues) >= 10:
+                break
+        return issues
+
     @classmethod
     def auto_fix(cls, workspace_root: Optional[str] = None, dry_run: bool = False) -> Dict[str, Any]:
         """Automatically fixes safe, recoverable context/config issues found by `doctor`:
@@ -1868,7 +1952,7 @@ class EnvironmentAuditor:
                 with open(p, "rb") as fb:
                     raw_bytes = fb.read()
                 _, parse_err = _parse_codex_toml_servers(raw_bytes)
-                orig_text = raw_bytes.decode("utf-8", errors="replace")
+                orig_text = raw_bytes.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
                 from tokensafe.installer import AgentInstaller
                 cleaned = AgentInstaller._clean_codex_orphans(orig_text)
                 # A duplicate [model_providers.tokensafe] / [mcp_servers.tokensafe]
@@ -1883,7 +1967,7 @@ class EnvironmentAuditor:
                             toml_compat.loads(cleaned)
                         except ImportError:
                             pass
-                        with open(p, "w", encoding="utf-8") as f:
+                        with open(p, "w", encoding="utf-8", newline="\n") as f:
                             f.write(cleaned)
                         fixed.append(f"Repaired TOML syntax/orphans in {p} (backup: {p}.backup)")
                     except Exception as e2:
@@ -2329,6 +2413,8 @@ class EnvironmentAuditor:
                     status = f"\033[31m\033[1m✖ {name:<18} ({s['tool_count']:>3} tools) [CRITICAL BLOAT: ~{s['est_tokens_per_turn']:,} tok/turn]\033[0m"
                 else:
                     status = f"\033[32m✔ {name:<18} ({s['tool_count']:>3} tools) [~{s['est_tokens_per_turn']:,} tok/turn]\033[0m"
+            elif s.get("disabled_in_host"):
+                status = f"\033[31m\033[1m✖ {name:<18} ({s['tool_count']:>3} tools) [Disabled in host config]\033[0m"
             elif s.get("unrunnable"):
                 status = f"\033[31m\033[1m✖ {name:<18} ({s['tool_count']:>3} tools) [Broken Windows manifest — run tokensafe doctor --fix]\033[0m"
             else:
@@ -2368,7 +2454,8 @@ class EnvironmentAuditor:
         if config_issues:
             lines.append("\n  \033[33m\033[1m⚠ Config / Schema Issues Detected:\033[0m")
             for ci in config_issues:
-                lines.append(f"    • {ci['description']}")
+                where = f" [{ci['path']}]" if ci.get("path") else ""
+                lines.append(f"    • {ci['description']}{where}")
 
         ghost = report.get("ghost_tokens") or {}
         if ghost.get("has_ghost_tokens"):
@@ -2386,8 +2473,12 @@ class EnvironmentAuditor:
         schema_cap_issues = [
             ci for ci in config_issues if ci.get("type") == "TOOL_SCHEMA_OVER_HOST_CAP"
         ]
+        non_fixable = {
+            "TOOL_SCHEMA_OVER_HOST_CAP", "STALE_MCP_SERVER",
+            "MCP_SERVER_DISABLED", "CONFIG_SECRET_EXPOSURE",
+        }
         fixable_issues = [
-            ci for ci in config_issues if ci.get("type") != "TOOL_SCHEMA_OVER_HOST_CAP"
+            ci for ci in config_issues if ci.get("type") not in non_fixable
         ]
         has_auto_fixable = bool(ghost.get("has_ghost_tokens") or fixable_issues)
         low_grade = q_score.get("grade") in ("C", "F")

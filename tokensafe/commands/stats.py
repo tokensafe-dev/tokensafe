@@ -73,7 +73,9 @@ def handle_status(command: str, args: List[str], cli: Any) -> None:
         pass
     # The value moment: recent measured savings
     weekly = tracker.get_weekly_saved()
-    print(f"  This Week: \033[32m\033[1m{weekly['saved_tokens']:,} tokens saved\033[0m across {weekly['events']:,} events (≈${weekly['usd_saved']:.2f})")
+    _est_w = int(weekly.get("saved_tokens_estimated", 0) or 0)
+    _est_suffix = f" (+{_est_w:,} est.)" if _est_w else ""
+    print(f"  This Week: \033[32m\033[1m{weekly['saved_tokens']:,} measured tokens saved\033[0m{_est_suffix} across {weekly['events']:,} events")
     # Tier + quota state
     tier, payload = LicenseManager.get_active_license()
     quota = LicenseManager.check_quota(tracker)
@@ -120,7 +122,11 @@ def handle_status(command: str, args: List[str], cli: Any) -> None:
             reason = sync_status.get("last_error") or f"license {state}"
             print(f"  Cloud:     \033[33m⚠ {reason}\033[0m ({pending:,} events queued)")
         elif pending:
-            print(f"  Cloud:     {pending:,} events queued for telemetry sync (background)")
+            if failures:
+                reason = sync_status.get("last_error") or f"{failures} consecutive sync failure(s)"
+                print(f"  Cloud:     \033[33m⚠ {pending:,} events queued — last sync error: {reason}\033[0m")
+            else:
+                print(f"  Cloud:     {pending:,} events queued for telemetry sync (background)")
         elif failures:
             reason = sync_status.get("last_error") or "last sync failed"
             print(f"  Cloud:     \033[33m⚠ {reason}\033[0m")

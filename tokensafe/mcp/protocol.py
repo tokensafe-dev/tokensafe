@@ -848,11 +848,10 @@ FULL_TOOLS = [   {   'annotations': {'readOnlyHint': True},
     },
  {'name': 'edit_file',
   'annotations': {'readOnlyHint': False, 'destructiveHint': True},
-  'description': 'Single-file editor: the flat apply_edits form (path + hunks). Dense code as ONE '
-                 'hunk per call; on a JSON parse failure retry a line range with no target.',
+  'description': 'Edit one file with hunks (target/replacement or start_line/end_line).',
   'inputSchema': {'type': 'object',
                   'properties': {'path': {'type': 'string'},
-                                 'hunks': {'type': 'array', 'items': {'type': 'object'}},
+                                 'hunks': {'type': 'array', 'items': {'type': 'object', 'properties': {'target': {'type': 'string'}, 'replacement': {'type': 'string'}, 'start_line': {'type': 'integer'}, 'end_line': {'type': 'integer'}}}},
                                  'root': {'type': 'string'},
                                  'cwd': {'type': 'string'},
                                  'verify': {'type': ['string', 'boolean']},
@@ -1173,13 +1172,11 @@ TOOLS = [{'name': 'smart_read_file',
                   'required': ['edits']}},
  {'name': 'edit_file',
   'annotations': {'readOnlyHint': False, 'destructiveHint': True},
-  'description': 'Single-file editor: the flat apply_edits form (path + hunks). Send dense code '
-                 '(quotes/tabs/backslashes) as ONE hunk per call; if the host reports "could not be '
-                 'parsed as JSON", retry with start_line/end_line + replacement and no target. verify '
-                 'defaults to the project test command.',
+  'description': 'Edit one file with hunks (target/replacement or start_line/end_line). '
+                 'One hunk for dense code; verify defaults to auto.',
   'inputSchema': {'type': 'object',
                   'properties': {'path': {'type': 'string'},
-                                 'hunks': {'type': 'array', 'items': {'type': 'object'}},
+                                 'hunks': {'type': 'array', 'items': {'type': 'object', 'properties': {'target': {'type': 'string'}, 'replacement': {'type': 'string'}, 'start_line': {'type': 'integer'}, 'end_line': {'type': 'integer'}}}},
                                  'root': {'type': 'string'},
                                  'cwd': {'type': 'string'},
                                  'verify': {'type': ['string', 'boolean']},
@@ -2506,6 +2503,7 @@ class _ToolCall:
         self.locks_released = False
         self.timeout = fget("MCP_TOOL_TIMEOUT", MCP_TOOL_TIMEOUT)
         self.started_at: Optional[float] = None  # time.monotonic() when the handler started
+        self.thread_id: Optional[int] = None
         self.ctx = fget("_call_context", _call_context).CallContext(tool_name)
 
     def release_slot(self) -> None:
@@ -2580,6 +2578,7 @@ def _run_call(call: _ToolCall, roots: List[str]) -> None:
             else:
                 call.started = start = True
                 call.started_at = fget("time", time).monotonic()
+                call.thread_id = fget("threading", threading).get_ident()
                 call.ctx.deadline = call.started_at + call.timeout
         if not start:
             call.release_slot()
@@ -3170,9 +3169,45 @@ def _watchdog_tick(now: Optional[float] = None) -> bool:
             f"stuck handler past timeout + {fget('_hard_kill_seconds', _hard_kill_seconds)():.0f}s: {', '.join(names)}"
         )
     try:
+        import json as _json
+        import traceback as _tb
+        from datetime import datetime as _dt, timezone as _tz
+        _now_mono = float(now if now is not None else fget("time", time).monotonic())
+        _frames = fget("sys", sys)._current_frames()
+        _details = []
+        for _call in stuck:
+            _started = getattr(_call, "started_at", None)
+            _elapsed_s = round(max(0.0, _now_mono - float(_started)), 1) if _started is not None else None
+            _raw_args = getattr(_call, "args", None)
+            _arg_hint = {}
+            if isinstance(_raw_args, dict):
+                for _k in ("action", "root", "cwd", "path", "scope", "project_path"):
+                    if _k in _raw_args and _raw_args[_k] is not None:
+                        _arg_hint[_k] = str(_raw_args[_k])[:120]
+            _tid = getattr(_call, "thread_id", None)
+            _stack_tail = ""
+            if _tid is not None and _tid in _frames:
+                _stack_tail = " | ".join(
+                    ln.strip() for ln in _tb.format_stack(_frames[_tid], limit=4) if ln.strip()
+                )[:400]
+            _details.append({
+                "tool": _call.tool_name or "?",
+                "elapsed_s": _elapsed_s,
+                "args": _arg_hint,
+                "stack": _stack_tail,
+            })
+        _record = {
+            "ts": _dt.now(_tz.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
+            "pid": fget("os", os).getpid(),
+            "event": "stuck_handler_abandoned",
+            "hard_kill_s": round(fget("_hard_kill_seconds", _hard_kill_seconds)(), 1),
+            "tools": names,
+            "handlers": _details,
+        }
         fget("sys", sys).stderr.write(
             f"tokensafe-mcp: abandoning stuck handler(s) past timeout + "
-            f"{fget('_hard_kill_seconds', _hard_kill_seconds)():.0f}s: {', '.join(names)}\n"
+            f"{fget('_hard_kill_seconds', _hard_kill_seconds)():.0f}s: {', '.join(names)} "
+            f"{_json.dumps(_record, ensure_ascii=False)}\n"
         )
         fget("sys", sys).stderr.flush()
     except Exception:
@@ -3387,7 +3422,11 @@ def run_mcp_server():
     try:
         from tokensafe.mcp_status import register
         from tokensafe.version_checker import CURRENT_VERSION as _server_version
-        register(_server_version, fget("os", os).path.dirname(fget("os", os).path.dirname(fget("os", os).path.realpath(__file__))))
+        # protocol.py lives at <install_root>/tokensafe/mcp/protocol.py (3 levels deep).
+        _pkg_root = fget("os", os).path.dirname(
+            fget("os", os).path.dirname(fget("os", os).path.dirname(fget("os", os).path.realpath(__file__)))
+        )
+        register(_server_version, _pkg_root)
     except Exception:
         pass
     # Cross-process liveness for strict hook enforcement: the PreToolUse hook

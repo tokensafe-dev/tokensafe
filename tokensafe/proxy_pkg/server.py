@@ -2038,6 +2038,11 @@ def run_proxy(port: int = DEFAULT_PORT, host: str = DEFAULT_HOST):
     # used to leave a phantom port in the self-route set, so a later real
     # upstream on that port was treated as the proxy itself.
     _SELF_PORTS.add(port)
+    from tokensafe.stdio_io import ensure_utf8_stdio
+
+    # Ensure U+26A1 in the startup banner never crashes on cp1252 pipes even
+    # when run_proxy() is invoked directly without going through main().
+    ensure_utf8_stdio()
     display_host = "localhost" if host in ("0.0.0.0", "", "127.0.0.1") else host
     print(f"\n⚡ TokenSafe Local AI Proxy running on: http://{display_host}:{port} (bound to {host})")
     print(f"   Dashboard: http://{display_host}:{port}/dashboard")

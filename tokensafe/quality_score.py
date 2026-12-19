@@ -96,9 +96,21 @@ class ContextQualityScore:
             hygiene_base -= 3.0
             deductions.append("Conflicting / orphan tool hooks detected (-3 pts)")
 
+        config_issues = audit.get("config_issues") or []
+        ts_disabled = any(ci.get("type") == "MCP_SERVER_DISABLED" for ci in config_issues)
+        if any(ci.get("type") == "CONFIG_SECRET_EXPOSURE" for ci in config_issues):
+            hygiene_base -= 3.0
+            deductions.append("Potential plaintext secret in host config (-3 pts)")
+        if any(ci.get("type") == "STALE_MCP_SERVER" for ci in config_issues):
+            hygiene_base -= 2.0
+            deductions.append("Stale running MCP server(s) detected (-2 pts)")
+
         hygiene_score = max(0.0, min(10.0, hygiene_base))
 
         total_score = max(0, min(100, int(round(headroom_score + static_score + hygiene_score))))
+        if ts_disabled and used_pct is not None:
+            total_score = min(total_score, 39)
+            deductions.append("TokenSafe MCP server is disabled in host config (capped to F)")
 
         # Determine Letter Grade & Label
         estimate_limited = False

@@ -2159,8 +2159,13 @@ WantedBy=default.target
             fget("os", os).path.join(fget("HOME", HOME), ".gemini", "antigravity", "mcp_config.json"),
             fget("os", os).path.join(fget("HOME", HOME), ".gemini", "config", "mcp_config.json"),
         )
-        # Antigravity merges both files: an opt-out in either one disables the
-        # server, so writing the other file would silently undo the user's choice.
+        try:
+            from tokensafe.mcp_duplicates import is_auto_deduped as _is_auto_deduped
+        except Exception:
+            _is_auto_deduped = lambda _p, _n: False
+        # Antigravity merges both files: an explicit user opt-out in either one
+        # disables the server, so writing the other file would silently undo the
+        # user's choice. Ignore entries previously moved by TokenSafe's own deduper.
         for cfg_path in paths:
             if not fget("os", os).path.isfile(cfg_path):
                 continue
@@ -2172,7 +2177,8 @@ WantedBy=default.target
             if isinstance(peek, dict):
                 disabled = peek.get("disabledMcpServers")
                 if isinstance(disabled, dict) and "tokensafe" in disabled:
-                    return False
+                    if not _is_auto_deduped(cfg_path, "tokensafe"):
+                        return False
         written = False
         for index, cfg_path in enumerate(paths):
             parent = fget("os", os).path.dirname(cfg_path)
@@ -2188,7 +2194,7 @@ WantedBy=default.target
                     peek = None
                 if isinstance(peek, dict):
                     disabled = peek.get("disabledMcpServers")
-                    if isinstance(disabled, dict) and "tokensafe" in disabled:
+                    if isinstance(disabled, dict) and "tokensafe" in disabled and not _is_auto_deduped(cfg_path, "tokensafe"):
                         continue
                     peek_servers = peek.get("mcpServers")
                     if isinstance(peek_servers, dict) and peek_servers.get("tokensafe") == desired:
@@ -2199,7 +2205,11 @@ WantedBy=default.target
                 continue
             disabled = data.get("disabledMcpServers")
             if isinstance(disabled, dict) and "tokensafe" in disabled:
-                continue
+                if not _is_auto_deduped(cfg_path, "tokensafe"):
+                    continue
+                disabled.pop("tokensafe", None)
+                if not disabled:
+                    data.pop("disabledMcpServers", None)
             servers = data.get("mcpServers")
             if not isinstance(servers, dict):
                 servers = {}

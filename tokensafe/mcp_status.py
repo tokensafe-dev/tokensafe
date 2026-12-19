@@ -44,16 +44,117 @@ def serving_version() -> str:
         return ""
 
 
+def _process_created_at(pid: int) -> Optional[float]:
+    """Best-effort OS process start time as Unix epoch seconds (detects PID reuse)."""
+    if pid <= 0:
+        return None
+    if os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class _FILETIME(ctypes.Structure):
+                _fields_ = [("dwLowDateTime", wintypes.DWORD), ("dwHighDateTime", wintypes.DWORD)]
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            handle = kernel32.OpenProcess(0x1000, False, int(pid))
+            if not handle:
+                return None
+            try:
+                ct, et, kt, ut = _FILETIME(), _FILETIME(), _FILETIME(), _FILETIME()
+                if not kernel32.GetProcessTimes(handle, ctypes.byref(ct), ctypes.byref(et), ctypes.byref(kt), ctypes.byref(ut)):
+                    return None
+                ticks = (int(ct.dwHighDateTime) << 32) | int(ct.dwLowDateTime)
+                return (ticks - 116444736000000000) / 10_000_000.0
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return None
+    try:
+        result = subprocess.run(
+            ["ps", "-p", str(int(pid)), "-o", "etimes="],
+            capture_output=True, text=True, timeout=2,
+        )
+        if result.returncode == 0:
+            raw = result.stdout.strip()
+            if raw.isdigit():
+                return time.time() - float(int(raw))
+    except Exception:
+        pass
+    return None
+
+
+def _process_cmdline(pid: int) -> str:
+    """Best-effort command line for one PID (used to guard against PID reuse)."""
+    if pid <= 0:
+        return ""
+    if os.name == "nt":
+        try:
+            script = f"(Get-CimInstance Win32_Process -Filter 'ProcessId={int(pid)}').CommandLine"
+            result = subprocess.run(
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+                capture_output=True, text=True, timeout=5,
+            )
+            return result.stdout.strip() if result.returncode == 0 else ""
+        except Exception:
+            return ""
+    try:
+        result = subprocess.run(
+            ["ps", "-p", str(int(pid)), "-o", "command="],
+            capture_output=True, text=True, timeout=2,
+        )
+        return result.stdout.strip() if result.returncode == 0 else ""
+    except Exception:
+        return ""
+
+
+def _matches_record(record: Dict[str, Any]) -> bool:
+    """True only when `pid` is still the same TokenSafe MCP process recorded."""
+    try:
+        pid = int(record.get("pid") or 0)
+    except (TypeError, ValueError):
+        return False
+    if not is_alive(pid):
+        return False
+    recorded_ct = record.get("process_created_at")
+    if recorded_ct is not None:
+        actual_ct = _process_created_at(pid)
+        if actual_ct is not None:
+            try:
+                if abs(actual_ct - float(recorded_ct)) > 5.0:
+                    return False
+            except (TypeError, ValueError):
+                pass
+    else:
+        # Legacy record without process_created_at: guard against PID reuse
+        # by ensuring started_at is not earlier than the live process start time.
+        started_at = record.get("started_at")
+        if started_at is not None:
+            actual_ct = _process_created_at(pid)
+            if actual_ct is not None:
+                try:
+                    if actual_ct > float(started_at) + 5.0:
+                        return False
+                except (TypeError, ValueError):
+                    pass
+    cmd = _process_cmdline(pid)
+    if cmd and not _is_mcp_command(cmd):
+        return False
+    return True
+
+
 def register(version: str, package_root: str) -> None:
     """Records this process as a live MCP server (best effort, never raises)."""
     try:
         os.makedirs(_dir(), exist_ok=True)
+        now = time.time()
         record = {
             "pid": os.getpid(),
             "version": str(version or ""),
             "package_root": os.path.abspath(package_root or ""),
-            "started_at": time.time(),
-            "last_seen": time.time(),
+            "started_at": now,
+            "process_created_at": _process_created_at(os.getpid()),
+            "last_seen": now,
             "argv": list(sys.argv[:6]),
             "platform": sys.platform,
         }
@@ -140,7 +241,7 @@ def list_servers(include_dead: bool = False) -> List[Dict[str, Any]]:
             pid = int(record.get("pid") or 0)
         except (OSError, ValueError):
             continue
-        alive = is_alive(pid)
+        alive = _matches_record(record)
         try:
             record["last_seen"] = max(float(record.get("last_seen") or 0), os.path.getmtime(path))
         except OSError:
@@ -211,13 +312,20 @@ def _scan_processes() -> List[Tuple[int, str]]:
 def stale_servers(current_version: str, expected_root: str,
                   include_unregistered: bool = True) -> List[Dict[str, Any]]:
     """Running servers whose engine version or package path is not the installed one."""
-    expected = os.path.normcase(os.path.abspath(expected_root or ""))
+    try:
+        expected = os.path.normcase(os.path.realpath(expected_root)) if expected_root else ""
+    except Exception:
+        expected = os.path.normcase(os.path.abspath(expected_root or ""))
     stale: List[Dict[str, Any]] = []
     seen = set()
     for record in list_servers():
         pid = int(record.get("pid") or 0)
         version = str(record.get("version") or "")
-        root = os.path.normcase(os.path.abspath(str(record.get("package_root") or "")))
+        raw_root = str(record.get("package_root") or "")
+        try:
+            root = os.path.normcase(os.path.realpath(raw_root)) if raw_root else ""
+        except Exception:
+            root = os.path.normcase(os.path.abspath(raw_root))
         if version and version == str(current_version) and (not expected or root == expected):
             continue
         record["reason"] = "version" if version and version != str(current_version) else "path"
@@ -243,7 +351,7 @@ def stop_all(include_unregistered: bool = True) -> int:
         pid = int(record.get("pid") or 0)
         if pid in (os.getpid(), os.getppid()):
             continue
-        if terminate(pid):
+        if terminate(pid, expected_record=record):
             stopped += 1
         seen.add(pid)
     if include_unregistered:
@@ -255,10 +363,21 @@ def stop_all(include_unregistered: bool = True) -> int:
     return stopped
 
 
-def terminate(pid: int) -> bool:
-    """Terminates one TokenSafe MCP process (opt-in repair path only)."""
+def terminate(pid: int, expected_record: Optional[Dict[str, Any]] = None) -> bool:
+    """Terminates one TokenSafe MCP process (opt-in repair path only).
+
+    Verifies the target PID is still the expected TokenSafe MCP process so
+    OS PID reuse can never kill an unrelated app (e.g. a browser).
+    """
     if pid <= 0 or pid in (os.getpid(), os.getppid()):
         return False
+    if expected_record is not None:
+        if not _matches_record(expected_record):
+            return False
+    else:
+        cmd = _process_cmdline(pid)
+        if cmd and not _is_mcp_command(cmd):
+            return False
     if os.name == "nt":
         try:
             result = subprocess.run(

@@ -61,8 +61,8 @@ class FindDuplicatesTest(unittest.TestCase):
         ]
         dups = mcp_duplicates.find_duplicates(srcs)
         self.assertEqual(len(dups), 1)
-        self.assertTrue(dups[0]["keep"]["path"].endswith(".gemini/antigravity/mcp_config.json"))
-        self.assertTrue(dups[0]["drop"]["path"].endswith(".gemini/config/mcp_config.json"))
+        self.assertTrue(dups[0]["keep"]["path"].endswith(".gemini/config/mcp_config.json"))
+        self.assertTrue(dups[0]["drop"]["path"].endswith(".gemini/antigravity/mcp_config.json"))
 
     def test_different_hosts_are_not_duplicates(self):
         srcs = [

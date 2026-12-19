@@ -100,6 +100,7 @@ def main():
     # brief. A plain chat with neither field must stay banner-free.
     workspace_root = workspace_paths[0] if workspace_paths else (payload_cwd or os.getcwd())
     explicit_root = workspace_paths[0] if workspace_paths else payload_cwd
+    conversation_id = str(payload.get("conversationId") or payload.get("sessionId") or "")
     try:
         from tokensafe.paths import save_active_workspace, ensure_tokensafe_gitignore
         from tokensafe.paths import is_project_root, is_plugin_or_system_dir
@@ -200,9 +201,10 @@ def main():
 
     system_sections = [directives]
 
+    mistake_guard = None
     try:
         from tokensafe.mistakes import MistakesLedger
-        mistake_guard = MistakesLedger.get_guard_prompt(project_root=workspace_root)
+        mistake_guard = MistakesLedger.get_guard_prompt(project_root=workspace_root, session_id=conversation_id)
         if mistake_guard:
             system_sections.append(mistake_guard)
     except Exception:
@@ -241,6 +243,21 @@ def main():
 
     try:
         tracker = MetricsTracker()
+        if mistake_guard:
+            try:
+                import hashlib as _hashlib
+                import re as _re
+                _norm = _re.sub(r"(?m)^•\s+(?:just now|\d+[smhd]\s+ago|earlier):\s*", "• ", mistake_guard)
+                _ghash = _hashlib.sha256(_norm.encode("utf-8", errors="replace")).hexdigest()[:16]
+                tracker.record_event(
+                    session_id=conversation_id,
+                    event_type="ANTI_STUCK_INJECTED",
+                    original_tokens=0,
+                    optimized_tokens=0,
+                    details={"guard_hash": _ghash, "source": "session_start"},
+                )
+            except Exception:
+                pass
         quota = LicenseManager.check_quota(tracker)
         if quota.get("warning"):
             inject_steps.append(_rendered_step(quota["warning"]))

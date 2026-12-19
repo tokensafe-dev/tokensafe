@@ -292,6 +292,53 @@ def handle_doctor(command: str, args: List[str], cli: Any) -> None:
             sys.exit(1)
         return
 
+    if "--json" in args:
+        _out: Dict[str, Any] = {}
+        if "--fix" in args:
+            _out["fix"] = EnvironmentAuditor.auto_fix(dry_run="--dry-run" in args)
+        _audit = EnvironmentAuditor.audit()
+        _out["audit"] = _audit
+        try:
+            from tokensafe.quality_score import ContextQualityScore
+            from tokensafe.governor import ContextBudget
+            _window = ContextBudget.resolve_window()
+            _overhead = (
+                int(_audit.get("total_static_tokens_per_turn", 0) or 0)
+                + int((_audit.get("ghost_tokens") or {}).get("ghost_tokens_per_turn", 0) or 0)
+                + int((_audit.get("rules") or {}).get("total_tokens", 0) or 0)
+            )
+            _used_pct = round(min(100.0, (_overhead / _window) * 100.0), 1) if _window > 0 else 0.0
+            _out["quality_score"] = ContextQualityScore.calculate(
+                budget={"used_estimated": _overhead, "window_tokens": _window, "used_pct": _used_pct},
+                audit=_audit,
+            )
+        except Exception:
+            _out["quality_score"] = None
+        try:
+            from tokensafe.guard_telemetry import snapshot as _gs_snap
+            _out["guard_scans"] = _gs_snap()
+        except Exception:
+            _out["guard_scans"] = {}
+        try:
+            _out["mcp_registration"] = EnvironmentAuditor.antigravity_registration()
+        except Exception:
+            _out["mcp_registration"] = {}
+        try:
+            _out["duplicate_mcp_servers"] = EnvironmentAuditor.duplicate_mcp_servers()
+        except Exception:
+            _out["duplicate_mcp_servers"] = []
+        try:
+            from tokensafe.host_capabilities import matrix_rows
+            _out["host_capabilities"] = matrix_rows()
+        except Exception:
+            _out["host_capabilities"] = []
+        try:
+            _out["conflicts"] = CompetitorAuditor.audit()
+        except Exception:
+            _out["conflicts"] = []
+        print(json.dumps(_out, indent=2, ensure_ascii=False, default=str))
+        return
+
     if "--fix" in args:
         print("\n\033[1m\033[36m🔧 TOKENSAFE ENVIRONMENT AUTO-FIX 🔧\033[0m\n")
         if os.name == "nt":

@@ -17,9 +17,13 @@ from typing import Any, Dict, List, Optional
 
 from tokensafe.burn_monitor import _duplicate_tail
 
-# When one server is declared in several files of the same host, the documented
-# Antigravity registry wins over its legacy twin.
-_KEEP_PREFERENCE = (os.path.join(".gemini", "antigravity", "mcp_config.json"),)
+# When one server is declared in several files of the same host, Antigravity's
+# documented global registry (~/.gemini/config/mcp_config.json) wins over its
+# legacy twin (~/.gemini/antigravity/mcp_config.json).
+_KEEP_PREFERENCE = (
+    os.path.join(".gemini", "config", "mcp_config.json"),
+    os.path.join(".gemini", "antigravity", "mcp_config.json"),
+)
 
 
 def _fingerprint(cfg: Any) -> str:
@@ -149,11 +153,67 @@ def find_duplicates(sources: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return duplicates
 
 
+def _is_antigravity_twin_pair(keep: Dict[str, Any], drop: Dict[str, Any]) -> bool:
+    """True when keep and drop are the two merged Antigravity user MCP configs."""
+    kp = str(keep.get("path") or "").replace("\\", "/")
+    dp = str(drop.get("path") or "").replace("\\", "/")
+    markers = (".gemini/config/mcp_config.json", ".gemini/antigravity/mcp_config.json")
+    return kp != dp and kp.endswith(markers) and dp.endswith(markers)
+
+
+def _deduped_sidecar_path() -> str:
+    from tokensafe.paths import resolve_data_dir
+    return os.path.join(resolve_data_dir(), "deduped_mcp.json")
+
+
+def _record_auto_deduped(path: str, name: str) -> None:
+    """Records that TokenSafe's duplicate fixer disabled (path, name)."""
+    try:
+        sc_path = _deduped_sidecar_path()
+        os.makedirs(os.path.dirname(sc_path), exist_ok=True)
+        try:
+            with open(sc_path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            if not isinstance(data, dict):
+                data = {}
+        except (OSError, ValueError):
+            data = {}
+        key = os.path.normcase(os.path.abspath(path))
+        entries = data.get(key)
+        if not isinstance(entries, list):
+            entries = []
+        if name not in entries:
+            entries.append(name)
+        data[key] = entries
+        tmp = sc_path + ".tmp"
+        with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+            json.dump(data, fh, indent=2, ensure_ascii=False)
+        os.replace(tmp, sc_path)
+    except OSError:
+        pass
+
+
+def is_auto_deduped(path: str, name: str) -> bool:
+    """True when (path, name) was moved into disabledMcpServers by doctor --fix."""
+    try:
+        with open(_deduped_sidecar_path(), "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if not isinstance(data, dict):
+            return False
+        entries = data.get(os.path.normcase(os.path.abspath(path)))
+        return isinstance(entries, list) and name in entries
+    except (OSError, ValueError):
+        return False
+
+
 def _remedy(keep: Dict[str, Any], drop: Dict[str, Any]) -> str:
     if drop.get("kind") == "plugin":
         plugin = os.path.basename(os.path.dirname(str(drop.get("path") or "")))
         return (f"disable the '{plugin}' plugin (its server cannot be turned off on its own) "
                 f"or keep it and drop the copy in {_short_path(str(keep.get('path') or ''))}")
+    if drop.get("name") == "tokensafe" and _is_antigravity_twin_pair(keep, drop):
+        return (f"remove duplicate '{drop.get('name')}' from "
+                f"{_short_path(str(drop.get('path') or ''))} (do not add to disabledMcpServers)")
     return (f"move '{drop.get('name')}' to disabledMcpServers in "
             f"{_short_path(str(drop.get('path') or ''))}")
 
@@ -205,14 +265,23 @@ def disable_duplicate(dup: Dict[str, Any], dry_run: bool = False) -> tuple:
         return False, f"{os.path.basename(path)} is not a JSON object"
 
     moved = False
+    removed_only = False
+    keep = dup.get("keep") or {}
     servers = data.get("mcpServers")
     if isinstance(servers, dict) and name in servers:
-        target = data.get("disabledMcpServers")
-        if not isinstance(target, dict):
-            target = {}
-            data["disabledMcpServers"] = target
-        target[name] = servers.pop(name)
-        moved = True
+        if name == "tokensafe" and _is_antigravity_twin_pair(keep, drop):
+            # Antigravity merges both files: putting `tokensafe` in disabledMcpServers
+            # in either file disables it globally across both! Remove the twin entry only.
+            servers.pop(name)
+            removed_only = True
+            moved = True
+        else:
+            target = data.get("disabledMcpServers")
+            if not isinstance(target, dict):
+                target = {}
+                data["disabledMcpServers"] = target
+            target[name] = servers.pop(name)
+            moved = True
     else:
         nested = data.get("mcp")
         inner = nested.get("servers") if isinstance(nested, dict) else None
@@ -227,15 +296,22 @@ def disable_duplicate(dup: Dict[str, Any], dry_run: bool = False) -> tuple:
         return False, f"'{name}' is not declared in {os.path.basename(path)} anymore"
 
     if dry_run:
+        if removed_only:
+            return True, f"[dry-run] would remove duplicate '{name}' from {path}"
         return True, f"[dry-run] would move '{name}' to disabledMcpServers in {path}"
     try:
         shutil.copy2(path, path + ".backup")
         tmp = path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as handle:
+        with open(tmp, "w", encoding="utf-8", newline="\n") as handle:
             json.dump(data, handle, indent=2, ensure_ascii=False)
         os.replace(tmp, path)
+        if not removed_only:
+            _record_auto_deduped(path, name)
     except OSError as exc:
         return False, f"Could not write {path}: {exc}"
+    if removed_only:
+        return True, (f"Removed duplicate MCP server '{name}' from {path} "
+                      f"(backup: {os.path.basename(path)}.backup)")
     return True, (f"Moved duplicate MCP server '{name}' to disabledMcpServers in {path} "
                   f"(backup: {os.path.basename(path)}.backup)")
 
