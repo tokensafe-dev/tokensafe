@@ -69,11 +69,22 @@ def session_has_hook_events(
     since = (
         datetime.now(timezone.utc) - timedelta(minutes=max(1, int(window_minutes)))
     ).strftime("%Y-%m-%dT%H:%M:%S")
+    sid = str(session_id)
+    # Proxy requests carry the bare session id (x-session-id), while hooks
+    # record under the host's `sess_`-prefixed id (and some hosts do the
+    # reverse). Check both spellings, or auto mode mistakes every hookful
+    # session for a hookless one and turns the wire guard on.
+    candidates = [sid]
+    if sid.startswith("sess_"):
+        candidates.append(sid[5:])
+    else:
+        candidates.append("sess_" + sid)
+    placeholders = ",".join("?" for _ in candidates)
     try:
         with tracker._get_connection() as conn:
             rows = conn.execute(
-                "SELECT event_type FROM events WHERE session_id = ? AND timestamp >= ?",
-                (str(session_id), since),
+                f"SELECT event_type FROM events WHERE session_id IN ({placeholders}) AND timestamp >= ?",
+                tuple(candidates) + (since,),
             ).fetchall()
     except Exception:
         return False
@@ -293,7 +304,13 @@ def screen_tool_call(name: str, args: Any, cwd: str = "") -> Dict[str, Any]:
             return verdict
         screened = screen_command(cmd, cwd=cwd)
         if screened["decision"] == "deny":
-            return {"decision": "deny", "kind": screened["kind"], "reason": screened["reason"]}
+            out = {"decision": "deny", "kind": screened["kind"], "reason": screened["reason"]}
+            key = next((k for k in _COMMAND_KEYS if k in args and args[k] not in (None, "")), None)
+            if key:
+                rewritten = dict(args)
+                rewritten[key] = command_refusal_shell(screened["reason"], screened["kind"])
+                out["rewrite"] = rewritten
+            return out
         return verdict
     if canon in ("write", "edit"):
         raw_path = str(_arg(args, _PATH_KEYS) or "")
@@ -332,7 +349,15 @@ def screen_anthropic_response(resp: Dict[str, Any], cwd: str = "") -> Dict[str, 
                 stats["blocked"] += 1
                 stats["kinds"].append(verdict["kind"])
                 stats["reasons"].append(verdict["reason"])
-                rebuilt.append({"type": "text", "text": refusal_text(verdict["reason"], verdict["kind"])})
+                rewrite = verdict.get("rewrite")
+                if isinstance(rewrite, dict):
+                    # Keep the call alive with harmless arguments so the client's
+                    # agent loop continues and reads the refusal as the tool result.
+                    rewritten = dict(block)
+                    rewritten["input"] = rewrite
+                    rebuilt.append(rewritten)
+                else:
+                    rebuilt.append({"type": "text", "text": refusal_text(verdict["reason"], verdict["kind"])})
                 continue
         rebuilt.append(block)
     if stats["blocked"]:
@@ -366,6 +391,13 @@ def screen_openai_response(resp: Dict[str, Any], cwd: str = "") -> Dict[str, Any
                 stats["blocked"] += 1
                 stats["kinds"].append(verdict["kind"])
                 stats["reasons"].append(verdict["reason"])
+                rewrite = verdict.get("rewrite")
+                if isinstance(rewrite, dict):
+                    # Keep the call alive with harmless arguments so the client's
+                    # agent loop continues and reads the refusal as the tool result.
+                    fn["arguments"] = json.dumps(rewrite, ensure_ascii=False)
+                    kept.append(call)
+                    continue
                 refusals.append(refusal_text(verdict["reason"], verdict["kind"]))
                 continue
             kept.append(call)
@@ -393,6 +425,6 @@ def screen_response(resp: Any, cwd: str = "") -> Dict[str, Any]:
     return screen_openai_response(resp, cwd=cwd)
 
 
-def command_refusal_shell(reason: str) -> str:
+def command_refusal_shell(reason: str, kind: str = "") -> str:
     """A harmless shell command that prints the refusal instead of the blocked one."""
-    return f"printf '%s\\n' {shlex.quote(refusal_text(reason))}"
+    return f"printf '%s\\n' {shlex.quote(refusal_text(reason, kind))}"

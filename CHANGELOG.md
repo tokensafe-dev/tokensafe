@@ -1,5 +1,12 @@
 # Changelog
 
+## 5.17.5 — 2026-12-19
+
+### Fixed
+
+- **Wire guard no longer interrupts hookful sessions (`tokensafe/wire_guard.py`)**: proxy requests carry the bare session id in `x-session-id`, while hooks record metrics under the host's `sess_`-prefixed id. `session_has_hook_events()` compared the raw id only, so in `auto` mode every ordinary ZCode session looked hookless and the wire guard screened its responses — a blocked raw `grep`/`find` became a text refusal with `stop_reason: end_turn`, which the client read as a finished turn and the agent stopped mid-task. The lookup now checks both id spellings, keeping the wire guard for genuinely hookless sessions (subagents).
+- **Hookless sessions keep working after a blocked command (`tokensafe/wire_guard.py`, `tokensafe/proxy_pkg/wire_stream.py`)**: for a denied shell command the wire guard now rewrites the call's arguments to a harmless `printf` of the refusal instead of replacing the tool call with text. The client executes the harmless command, receives the refusal as the tool result, and the agent loop continues — in both JSON dialects and streamed SSE. Blocked writes/edits (non-rewritable) keep the text refusal and end the turn.
+
 ## 5.17.4 — 2026-12-19
 
 ### Fixed
