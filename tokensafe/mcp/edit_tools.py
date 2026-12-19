@@ -810,9 +810,14 @@ def handle_apply_edits(name: str, args: dict, tracker: Any, quota: dict, is_quot
             if _argv:
                 verify_command = _shlex.join(_argv)
                 verify_source = _source
+                _display_argv = _argv
+                _extra = ""
+                if len(_argv) > 10:
+                    _display_argv = _argv[:8]
+                    _extra = f" (+{len(_argv) - 8} more)"
                 verify_advisory = (
                     f"  ↳ verification skipped (verify='off'); project test command: "
-                    f"{verify_command} [{_source}]"
+                    f"{_shlex.join(_display_argv)}{_extra} [{_source}]"
                 )
             else:
                 verify_advisory = (

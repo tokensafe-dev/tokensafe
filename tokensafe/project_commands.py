@@ -157,16 +157,27 @@ def _make_command(workspace: str, kind: str) -> Optional[List[str]]:
 
 
 def _js_manager(workspace: str) -> str:
-    for marker, manager in (
-        ("bun.lock", "bun"),
-        ("bun.lockb", "bun"),
-        ("pnpm-lock.yaml", "pnpm"),
-        ("yarn.lock", "yarn"),
-        ("package-lock.json", "npm"),
-        ("npm-shrinkwrap.json", "npm"),
-    ):
-        if os.path.isfile(os.path.join(workspace, marker)):
-            return manager
+    """Detect the JS package manager, walking up monorepo parents to `.git`."""
+    cur = os.path.abspath(workspace)
+    seen = set()
+    while cur and cur not in seen:
+        seen.add(cur)
+        for marker, manager in (
+            ("bun.lock", "bun"),
+            ("bun.lockb", "bun"),
+            ("pnpm-lock.yaml", "pnpm"),
+            ("yarn.lock", "yarn"),
+            ("package-lock.json", "npm"),
+            ("npm-shrinkwrap.json", "npm"),
+        ):
+            if os.path.isfile(os.path.join(cur, marker)):
+                return manager
+        if os.path.exists(os.path.join(cur, ".git")):
+            break
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
     return "npm"
 
 

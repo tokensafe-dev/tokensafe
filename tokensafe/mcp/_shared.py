@@ -1498,7 +1498,7 @@ def _default_read_text(abs_path: str):
     except OSError:
         return "", 0, 0, "raw"
     try:
-        prefetch_block, _ = fget("DependencyPrefetcher", DependencyPrefetcher).prefetch_for_file(abs_path)
+        prefetch_block, _ = fget("DependencyPrefetcher", DependencyPrefetcher).prefetch_for_session(abs_path, session_id=fget("_mcp_session_id", _mcp_session_id)())
     except Exception:
         prefetch_block = ""
     max_raw_bytes = 512 * 1024
@@ -2396,6 +2396,31 @@ def _fold_text_for_guard(
                     candidate = note.lstrip() + head + footer
                     if fget("_wire_bytes", _wire_bytes)(candidate) <= limit_bytes:
                         return candidate
+
+    # Keep whole declarations when folding an AST skeleton: head+tail slicing
+    # cuts right through multiline TS/Py signatures leaving orphaned return types.
+    if tool_name in fget("_SLICE_TOOLS", _SLICE_TOOLS) and clean_text.startswith("// [TOCP AST Skeleton:"):
+        note = "\n... [remaining declarations folded by TokenSafe Zero-Spill Guard; use symbol= or start_line=/end_line=] ...\n"
+        room = budget - fget("_wire_bytes", _wire_bytes)(note + footer)
+        _decl_start_re = fget("re", re).compile(
+            r"^(?:export\s+(?:default\s+|async\s+)?(?:function|class|const|let|var|type|interface|enum)\b|"
+            r"(?:async\s+)?(?:def|class|function)\b|//\s*=====|/\*\*)"
+        )
+        kept_skel: List[str] = []
+        last_safe_idx = 0
+        used_skel = 0
+        for line in clean_text.splitlines():
+            need = fget("_wire_bytes", _wire_bytes)(line + "\n")
+            if used_skel + need > room:
+                break
+            if not line.strip() or _decl_start_re.match(line):
+                if len(kept_skel) >= 3:
+                    last_safe_idx = len(kept_skel)
+            kept_skel.append(line)
+            used_skel += need
+        if kept_skel:
+            cut_lines = kept_skel[:last_safe_idx] if last_safe_idx >= 3 else kept_skel
+            return "\n".join(cut_lines).rstrip() + "\n" + note + footer
 
     # A raw line slice keeps its order: fill the budget from the top and cut
     # at the end. Head+tail once answered 51 ranged reads with a hole in the

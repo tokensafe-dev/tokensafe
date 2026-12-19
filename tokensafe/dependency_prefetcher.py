@@ -13,6 +13,34 @@ from tokensafe.tokenizer import count_tokens
 class DependencyPrefetcher:
     """Extracts and formats signatures of local relative imported dependencies."""
 
+    _SESSION_CACHE: Dict[Tuple[str, str], Tuple[int, str]] = {}
+    _SESSION_CACHE_MAX = 512
+
+    @classmethod
+    def prefetch_for_session(
+        cls, file_path: str, session_id: str = "", max_deps: int = 3
+    ) -> Tuple[str, int]:
+        """Deduplicated per-session wrapper: avoids repeating identical dep headers."""
+        if not file_path or not os.path.exists(file_path):
+            return "", 0
+        sid = str(session_id or "").strip()
+        if not sid:
+            return cls.prefetch_for_file(file_path, max_deps=max_deps)
+        abs_path = os.path.abspath(file_path)
+        try:
+            mtime_ns = os.stat(abs_path).st_mtime_ns
+        except OSError:
+            return "", 0
+        key = (sid, abs_path)
+        cached = cls._SESSION_CACHE.get(key)
+        if cached is not None and cached[0] == mtime_ns:
+            return "", 0
+        block, saved = cls.prefetch_for_file(abs_path, max_deps=max_deps)
+        if len(cls._SESSION_CACHE) >= cls._SESSION_CACHE_MAX:
+            cls._SESSION_CACHE.clear()
+        cls._SESSION_CACHE[key] = (mtime_ns, block)
+        return block, saved
+
     @classmethod
     def prefetch_for_file(cls, file_path: str, max_deps: int = 3) -> Tuple[str, int]:
         """

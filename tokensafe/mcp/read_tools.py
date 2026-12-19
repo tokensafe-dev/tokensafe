@@ -1963,7 +1963,7 @@ def _handle_smart_read_file_core(name: str, args: dict, tracker: Any, quota: dic
         requested_last = slice_first + len(requested_lines) - 1 if requested_lines else max(1, slice_first - 1)
         prefetch_block = ""
         if not sym_clean or eff_dep_mode == "full":
-            prefetch_block, _ = fget("DependencyPrefetcher", DependencyPrefetcher).prefetch_for_file(path)
+            prefetch_block, _ = fget("DependencyPrefetcher", DependencyPrefetcher).prefetch_for_session(path, session_id=fget("_mcp_session_id", _mcp_session_id)())
         # One response, filled from the top and cut at the end (v5.8.0): 51
         # ranged reads in the 2026-12-04 transcripts came back as 20 head +
         # 15 tail lines with a hole in the middle. The prelude goes first.
@@ -2084,7 +2084,7 @@ def _handle_smart_read_file_core(name: str, args: dict, tracker: Any, quota: dic
             )
             prefetch_block = ""
             if eff_dep_mode == "full":
-                prefetch_block, _ = fget("DependencyPrefetcher", DependencyPrefetcher).prefetch_for_file(path)
+                prefetch_block, _ = fget("DependencyPrefetcher", DependencyPrefetcher).prefetch_for_session(path, session_id=fget("_mcp_session_id", _mcp_session_id)())
             header = f"// [TokenSafe Team-Cached Skeleton for '{symbol}' | shared by a teammate]\n"
             fget("_remember_symbol_window", _remember_symbol_window)(path, symbol)
             return {"content": [{"type": "text", "text": (prefetch_block or "") + header + team_skel}]}
@@ -2139,7 +2139,7 @@ def _handle_smart_read_file_core(name: str, args: dict, tracker: Any, quota: dic
                 fget("_team_skeleton_prewarm", _team_skeleton_prewarm)(path, symbol, graph_skel, saved, dep_mode=eff_dep_mode)
                 prefetch_block = ""
                 if eff_dep_mode == "full":
-                    prefetch_block, _ = fget("DependencyPrefetcher", DependencyPrefetcher).prefetch_for_file(path)
+                    prefetch_block, _ = fget("DependencyPrefetcher", DependencyPrefetcher).prefetch_for_session(path, session_id=fget("_mcp_session_id", _mcp_session_id)())
                 fget("_remember_symbol_window", _remember_symbol_window)(path, symbol)
                 return {"content": [{"type": "text", "text": (prefetch_block or "") + header + graph_skel}]}
         except Exception:
@@ -2152,7 +2152,7 @@ def _handle_smart_read_file_core(name: str, args: dict, tracker: Any, quota: dic
             content, _ = fget("_read_line_slice", _read_line_slice)(path, s_line, e_line)
             prefetch_block = ""
             if eff_dep_mode == "full":
-                prefetch_block, _ = fget("DependencyPrefetcher", DependencyPrefetcher).prefetch_for_file(path)
+                prefetch_block, _ = fget("DependencyPrefetcher", DependencyPrefetcher).prefetch_for_session(path, session_id=fget("_mcp_session_id", _mcp_session_id)())
             header = f"// [TOCP Targeted Window: lines {s_line}-{e_line} for '{symbol}']\n"
             fget("_remember_read_window", _remember_read_window)(path, s_line, e_line)
             return {"content": [{"type": "text", "text": (prefetch_block or "") + header + (content or "")}]}
@@ -2177,7 +2177,7 @@ def _handle_smart_read_file_core(name: str, args: dict, tracker: Any, quota: dic
             raw_content = content or ""
             prefetch_block = ""
             try:
-                prefetch_block, _ = fget("DependencyPrefetcher", DependencyPrefetcher).prefetch_for_file(path)
+                prefetch_block, _ = fget("DependencyPrefetcher", DependencyPrefetcher).prefetch_for_session(path, session_id=fget("_mcp_session_id", _mcp_session_id)())
             except Exception:
                 prefetch_block = ""
             if prefetch_block and raw_content.startswith(prefetch_block):
@@ -2312,12 +2312,54 @@ def handle_smart_bundle(name: str, args: dict, tracker: Any, quota: dict, is_quo
         return {"isError": True, "content": [{"type": "text", "text": f"File(s) not found: {', '.join(missing)}{where}"}]}
 
     bundle_max_bytes = 512 * 1024
-    file_sections: List[Tuple[str, str, List[str]]] = []  # (abs_path, skeleton, import_lines)
+    file_sections: List[Tuple[str, str, List[str]]] = []  # (abs_path, body, import_lines)
     dep_lines: List[str] = []
     seen_dep_lines: set = set()
     orig_tokens_est = 0
+    bundle_force_full = bool(args.get("force_full"))
+    # Collect per-file range / force_full requests so {path, start_line, end_line}
+    # inside `targets` returns real lines instead of silently skeletonizing.
+    range_requests: Dict[str, List[Tuple[Optional[int], Optional[int], bool]]] = {}
+    full_files: set = set()
+    for _t in targets:
+        if not isinstance(_t, dict):
+            continue
+        _rp = str(_t.get("path") or "").strip()
+        if not _rp:
+            continue
+        if fget("os", os).path.isabs(_rp):
+            _tp = fget("os", os).path.abspath(_rp)
+        else:
+            _tp, _m, _e = fget("resolve_input_path", resolve_input_path)(
+                _rp, base=bundle_bases, mode="read", must_exist=True
+            )
+            if not _tp:
+                continue
+        _sl = _t.get("start_line")
+        _el = _t.get("end_line")
+        _ff = bool(_t.get("force_full") or bundle_force_full)
+        if _sl is not None or _el is not None:
+            try:
+                _sl_i = max(1, int(_sl)) if _sl is not None else 1
+                _el_i = max(_sl_i, int(_el)) if _el is not None else None
+            except (TypeError, ValueError):
+                _sl_i, _el_i = None, None
+            if _sl_i is not None:
+                range_requests.setdefault(_tp, []).append((_sl_i, _el_i, _ff))
+        elif _ff and not str(_t.get("symbol") or "").strip():
+            full_files.add(_tp)
 
     _imp_line_re = fget("re", re).compile(r"^\s*(?:import\s|from\s+\S+\s+import\b|use\s|using\s|#include|require(?:_relative)?\s|extern crate\s).*$", fget("re", re).MULTILINE)
+
+    def _is_complete_import_line(line: str) -> bool:
+        s = line.strip()
+        if not s:
+            return False
+        # Never pull the opening line of a multiline import (`import {`, `from x import (`)
+        # out of its block, which leaves broken dangling identifier lists.
+        if s.count("{") != s.count("}") or s.count("(") != s.count(")") or s.endswith((",", "\\", "{", "(")):
+            return False
+        return True
 
     for p, symbols in by_file.items():
         try:
@@ -2328,9 +2370,27 @@ def handle_smart_bundle(name: str, args: dict, tracker: Any, quota: dict, is_quo
             return fget("_fallback_error", _fallback_error)("smart_bundle", f"cannot read {p}: {e}")
         orig_tokens_est += max(200, st_b.st_size // 4)
         ext = fget("os", os).path.splitext(p)[1].lower()
-        keep = {s for s in symbols if s} or None
-        skel = fget("Skeletonizer", Skeletonizer).skeletonize_code(code, ext, keep_symbols=keep)
-        imp_lines = sorted({m.group(0).strip() for m in _imp_line_re.finditer(skel)})
+        if p in range_requests:
+            all_lines = code.splitlines()
+            chunks: List[str] = []
+            for _sl_i, _el_i, _ff in range_requests[p]:
+                _end = min(len(all_lines), _el_i) if _el_i is not None else len(all_lines)
+                chunks.append(f"// --- L{_sl_i}-L{_end}")
+                chunks.extend(all_lines[_sl_i - 1:_end])
+            skel = "\n".join(chunks)
+            imp_lines: List[str] = []
+            keep = None
+        elif p in full_files:
+            skel = code
+            imp_lines = sorted({m.group(0).strip() for m in _imp_line_re.finditer(skel) if _is_complete_import_line(m.group(0))})
+            keep = None
+        else:
+            keep = {s for s in symbols if s} or None
+            if bundle_force_full and keep:
+                skel = fget("Skeletonizer", Skeletonizer).skeletonize_code(code, ext, keep_symbols=keep)
+            else:
+                skel = fget("Skeletonizer", Skeletonizer).skeletonize_code(code, ext, keep_symbols=keep)
+            imp_lines = sorted({m.group(0).strip() for m in _imp_line_re.finditer(skel) if _is_complete_import_line(m.group(0))})
         file_sections.append((p, skel, imp_lines))
 
         if inc_deps and keep:
@@ -2371,7 +2431,12 @@ def handle_smart_bundle(name: str, args: dict, tracker: Any, quota: dict, is_quo
         body = skel
         if shared:
             body = "\n".join(ln for ln in body.splitlines() if ln.strip() not in shared)
-        parts.append(f"\n// ===== {fget('os', os).path.basename(p)} ({len(by_file[p])} symbol target(s)) =====")
+        label = (
+            f"{len(range_requests[p])} line range(s)"
+            if p in range_requests
+            else ("full file" if p in full_files else f"{len(by_file[p])} symbol target(s)")
+        )
+        parts.append(f"\n// ===== {fget('os', os).path.basename(p)} ({label}) =====")
         parts.append(body)
     if dep_lines:
         parts.append("\n// [Merged 1-hop dependency signatures (deduplicated)]")

@@ -9,7 +9,7 @@ import json
 import base64
 import html as html_lib
 from datetime import datetime, timezone
-from typing import Dict, Any, List
+from typing import Dict, Any, List, Optional
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if BASE_DIR not in sys.path:
@@ -330,10 +330,11 @@ class Dashboard:
 
         return "\n".join(out)
 
-    def render_markdown(self) -> str:
+    def render_markdown(self, session_id: Optional[str] = None) -> str:
         """Returns GitHub-flavored Markdown report."""
         summary = self.tracker.get_summary()
-        recent = self.tracker.get_recent_events(limit=10)
+        recent = self.tracker.get_recent_events(limit=10, session_id=session_id)
+        self._recent_scoped = bool(session_id)
 
         ht = honest_totals(summary)
         orig = summary["total_original_tokens"]
@@ -450,7 +451,8 @@ class Dashboard:
             md.append(f"| Clean | {clean_c.get('n', 0)} | {f'{clean_pct:.1f}%' if clean_pct is not None else '—'} |")
             md.append(f"| Mutated (folded) | {mut_c.get('n', 0)} | {f'{mut_pct:.1f}%' if mut_pct is not None else '—'} |")
 
-        md.append("\n### Recent Optimization Events\n")
+        _ev_label = "this session" if getattr(self, "_recent_scoped", False) else "all workspaces"
+        md.append(f"\n### Recent Optimization Events ({_ev_label})\n")
         md.append("| Timestamp | Event Type | Basis | Scope | Tokens Before ➔ After | Saved |")
         md.append("| :--- | :--- | :--- | :--- | :--- | :--- |")
         for ev in recent:

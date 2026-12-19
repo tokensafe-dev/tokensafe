@@ -905,7 +905,7 @@ def handle_slice_diff(name: str, args: dict, tracker: Any, quota: dict, is_quota
 
 def handle_get_token_savings_metrics(name: str, args: dict, tracker: Any, quota: dict, is_quota_exceeded: bool) -> dict:
     dashboard = fget("Dashboard", Dashboard)(tracker)
-    text = dashboard.render_markdown()
+    text = dashboard.render_markdown(session_id=fget("_mcp_session_id", _mcp_session_id)() or None)
     adoption = tracker.get_tool_adoption()
     repo = adoption.get("repo_map") or {}
     repo_sessions = adoption.get("repo_map_sessions") or {}
@@ -956,8 +956,9 @@ def handle_get_token_savings_metrics(name: str, args: dict, tracker: Any, quota:
         text += (f"- fresh {cost['fresh']:,} · cached {cost['cache_read']:,} · "
                  f"written {cost['cache_write']:,} · output {cost['output']:,}\n")
         if cost.get("unpriced_tokens"):
+            from tokensafe.pricing import config_path as _pricing_path
             text += (f"- {cost['unpriced_tokens']:,} tokens on models without a published price "
-                     f"(left unpriced on purpose)\n")
+                     f"(left unpriced on purpose — add verified rates in {_pricing_path()})\n")
         text += f"- price snapshot {cost['pricing_snapshot']}\n"
     return {"content": [{"type": "text", "text": text}]}
 

@@ -2310,19 +2310,31 @@ class MetricsTracker:
             "cache_hit_pct": round(cached / total * 100.0, 2) if total else 0.0,
         }
 
-    def get_recent_events(self, limit: int = 10) -> List[Dict[str, Any]]:
-        """Returns the most recent optimization events."""
+    def get_recent_events(self, limit: int = 10, session_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        """Returns the most recent optimization events (optionally scoped to one session)."""
         with self._get_connection() as conn:
             cursor = conn.cursor()
-            cursor.execute("""
-                SELECT id, session_id, timestamp, event_type, original_tokens,
-                       optimized_tokens, saved_tokens, reduction_pct, est_usd_saved, details,
-                       measurement
-                FROM events
-                WHERE event_type NOT IN ('TOOL_CALL', 'TURN_START', 'TURN_END')
-                ORDER BY id DESC
-                LIMIT ?
-            """, (limit,))
+            if session_id:
+                cursor.execute("""
+                    SELECT id, session_id, timestamp, event_type, original_tokens,
+                           optimized_tokens, saved_tokens, reduction_pct, est_usd_saved, details,
+                           measurement
+                    FROM events
+                    WHERE event_type NOT IN ('TOOL_CALL', 'TURN_START', 'TURN_END')
+                      AND session_id = ?
+                    ORDER BY id DESC
+                    LIMIT ?
+                """, (session_id, limit))
+            else:
+                cursor.execute("""
+                    SELECT id, session_id, timestamp, event_type, original_tokens,
+                           optimized_tokens, saved_tokens, reduction_pct, est_usd_saved, details,
+                           measurement
+                    FROM events
+                    WHERE event_type NOT IN ('TOOL_CALL', 'TURN_START', 'TURN_END')
+                    ORDER BY id DESC
+                    LIMIT ?
+                """, (limit,))
             rows = cursor.fetchall()
 
         events = []

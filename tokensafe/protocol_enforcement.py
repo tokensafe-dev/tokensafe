@@ -948,7 +948,7 @@ def protocol_reminder(tracker: Optional[Any], session_id: str) -> str:
     if tr is None or not session_id:
         return ""
     try:
-        latest = tr.get_last_events(session_id, [_EVENT_BYPASS, "PROTOCOL_REMINDER"])
+        latest = tr.get_last_events(session_id, [_EVENT_BYPASS, "PROTOCOL_REMINDER", _EVENT_DEGRADED])
         bypass = latest.get(_EVENT_BYPASS)
         if not bypass:
             return ""
@@ -957,6 +957,14 @@ def protocol_reminder(tracker: Optional[Any], session_id: str) -> str:
         reminded_id = int(details.get("bypass_id", 0) or 0)
         if int(bypass.get("id", 0) or 0) <= reminded_id:
             return ""
+        # Do not scold the agent for falling back to native read right after
+        # TokenSafe itself degraded/failed in the same session window.
+        degraded = latest.get(_EVENT_DEGRADED) or {}
+        degraded_id = int(degraded.get("id", 0) or 0)
+        if degraded_id and 0 < int(bypass["id"]) - degraded_id <= 12:
+            b_details = bypass.get("details") if isinstance(bypass.get("details"), dict) else {}
+            if str(b_details.get("kind") or "").lower() not in ("edit", "write"):
+                return ""
         tr.record_event(
             session_id=session_id,
             event_type="PROTOCOL_REMINDER",

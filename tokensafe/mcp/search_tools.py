@@ -608,6 +608,13 @@ def handle_scoped_search(name: str, args: dict, tracker: Any, quota: dict, is_qu
                     single_file = target_path
                     target_path = fget("os", os).path.dirname(target_path)
                 scope = "all"
+            else:
+                return fget("_input_error", _input_error)(
+                    "scoped_search",
+                    f"invalid scope '{raw_scope}' (not found under '{target_path}')",
+                    fix="use scope='code'|'config'|'all' and pass subdirectories via `path` (and repo root via `root`)",
+                    example={"query": query, "scope": "code", "path": raw_scope, "root": target_path},
+                )
 
     # Explicit `glob` / `file_type` are the typed form of the open-ended
     # `scope` values (an extension or a glob). They win over `scope`, which

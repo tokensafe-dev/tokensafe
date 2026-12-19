@@ -1235,8 +1235,11 @@ class ScopedSearch:
                 line_no = 0
             return os.path.normcase(os.path.normpath(path)), line_no
 
+        def _posix(path: str) -> str:
+            return str(path or "").replace("\\", "/")
+
         per_file_cap = cls._resolve_per_file(per_file, max_results)
-        decls = [dict(m, declaration=True) for m in symbol_result.get("matches") or []]
+        decls = [dict(m, file=_posix(m.get("file", "")), declaration=True) for m in symbol_result.get("matches") or []]
         decl_lines = {_key(m["file"], m.get("line")) for m in decls}
         counts: Dict[str, int] = {}
         for m in decls:
@@ -1244,10 +1247,14 @@ class ScopedSearch:
             counts[fkey] = counts.get(fkey, 0) + 1
 
         merged: List[Dict[str, Any]] = list(decls)
-        overflow: Dict[str, int] = dict(text_result.get("overflow_by_file") or {})
+        overflow: Dict[str, int] = {}
+        for _of, _oc in (text_result.get("overflow_by_file") or {}).items():
+            _op = _posix(_of)
+            overflow[_op] = overflow.get(_op, 0) + _oc
         dropped = 0
         for m in text_result.get("matches") or []:
-            key = _key(m.get("file", ""), m.get("line"))
+            m_norm = dict(m, file=_posix(m.get("file", "")))
+            key = _key(m_norm["file"], m_norm.get("line"))
             if key in decl_lines:
                 continue
             if len(merged) >= max_results:
@@ -1255,10 +1262,10 @@ class ScopedSearch:
                 continue
             seen = counts.get(key[0], 0)
             if seen >= per_file_cap:
-                overflow[m.get("file", "")] = overflow.get(m.get("file", ""), 0) + 1
+                overflow[m_norm["file"]] = overflow.get(m_norm["file"], 0) + 1
                 continue
             counts[key[0]] = seen + 1
-            merged.append(m)
+            merged.append(m_norm)
 
         text_source = str(text_result.get("source") or "disk_scan")
         text_cov = text_result.get("coverage") or {}

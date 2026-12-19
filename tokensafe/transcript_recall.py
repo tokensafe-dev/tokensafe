@@ -533,8 +533,23 @@ def _redact(text: str) -> str:
         return text
 
 
+_TS_NOISE_BLOCK_RE = re.compile(
+    r"(?://|#)\s*\[TOCP PREFETCHED DEPENDENCIES.*?(?://|#)\s*\[End Prefetched Signatures\]\s*",
+    re.DOTALL,
+)
+_TS_NOISE_LINE_RE = re.compile(
+    r"(?://|#)\s*\[TOCP [^\]]+\]|⚡\s*\*\*TokenSafe\*\*:.*$",
+    re.MULTILINE,
+)
+
+def _strip_tokensafe_noise(text: str) -> str:
+    cleaned = _TS_NOISE_BLOCK_RE.sub(" ", text or "")
+    cleaned = _TS_NOISE_LINE_RE.sub(" ", cleaned)
+    return cleaned
+
 def _snippet(text: str, limit: int = SNIPPET_CHARS) -> str:
-    clean = " ".join((text or "").split())
+    clean = _strip_tokensafe_noise(text)
+    clean = " ".join(clean.split())
     clean = _redact(clean)
     return clean[: limit - 1] + "…" if len(clean) > limit else clean
 
@@ -565,6 +580,22 @@ def _since_ok(ts: str, since: str, until: str) -> bool:
     return True
 
 
+def _dedupe_transcript_pairs(entries: List[Tuple[str, str]]) -> List[Tuple[str, str]]:
+    """Prefer transcript_full.jsonl over compact transcript.jsonl in the same folder."""
+    has_full = {
+        os.path.normcase(os.path.dirname(os.path.abspath(p)))
+        for _a, p in entries
+        if os.path.basename(p).lower() == "transcript_full.jsonl"
+    }
+    out: List[Tuple[str, str]] = []
+    for agent, path in entries:
+        base = os.path.basename(path).lower()
+        parent = os.path.normcase(os.path.dirname(os.path.abspath(path)))
+        if base == "transcript.jsonl" and parent in has_full:
+            continue
+        out.append((agent, path))
+    return out
+
 def search(
     query: str = "",
     scope: str = "project",
@@ -575,16 +606,42 @@ def search(
     until: str = "",
     limit: int = DEFAULT_LIMIT,
     budget_chars: int = DEFAULT_BUDGET,
+    exclude_current: bool = True,
 ) -> Dict[str, Any]:
     """Rank turns from the selected transcripts and render a bounded result."""
     limit = max(1, min(int(limit or DEFAULT_LIMIT), 50))
-    paths = discover(scope, cwd, session_id, transcript_path)
+    paths = _dedupe_transcript_pairs(discover(scope, cwd, session_id, transcript_path))
+    if exclude_current and scope != "this" and session_id:
+        sid_norm = session_id.strip().lower()
+        current_info = lookup_session(session_id)
+        current_path = str((current_info or {}).get("path") or "")
+        current_dir = (
+            os.path.normcase(os.path.dirname(os.path.abspath(current_path)))
+            if current_path
+            else ""
+        )
+        filtered: List[Tuple[str, str]] = []
+        for agent, path in paths:
+            p_norm = path.replace("\\", "/").lower()
+            p_dir = os.path.normcase(os.path.dirname(os.path.abspath(path)))
+            if sid_norm and sid_norm in p_norm:
+                continue
+            if current_dir and p_dir == current_dir and os.path.basename(path).lower().startswith("transcript"):
+                continue
+            filtered.append((agent, path))
+        paths = filtered
     turns: List[Turn] = []
     seen: set = set()
+    seen_turn_keys: set = set()
     for agent, path in paths:
+        p_dir = os.path.normcase(os.path.dirname(os.path.abspath(path)))
         for turn in iter_turns(path, agent):
             if not _since_ok(turn.ts, since, until):
                 continue
+            t_key = (p_dir, turn.index, turn.role, turn.ts)
+            if t_key in seen_turn_keys:
+                continue
+            seen_turn_keys.add(t_key)
             digest = hashlib.sha1(turn.searchable().encode("utf-8", "replace")).hexdigest()
             if digest in seen:
                 continue

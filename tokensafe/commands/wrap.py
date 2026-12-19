@@ -501,11 +501,29 @@ def handle_tests(command: str, args: List[str], cli: Any) -> None:
     want_json = "--json" in args
     limit, plain_args = _pop_timeout_flag([a for a in args[1:] if a != "--json"])
     tests_dir = os.path.join(PROJECT_ROOT, "tests")
-    if not os.path.isdir(tests_dir):
-        # Installed package: `tests` is documented as `tokensafe tests [cmd]`,
-        # so run the project's own suite instead of refusing (the engine
-        # checkout path below still runs THIS repo's unittest suite).
-        raw_args = list(plain_args)
+    raw_args = list(plain_args)
+    first_arg = raw_args[0].strip() if raw_args else ""
+    cwd = os.getcwd()
+    cwd_is_engine_repo = (
+        os.path.isfile(os.path.join(cwd, "pyproject.toml"))
+        and os.path.isfile(os.path.join(cwd, "tokensafe", "__init__.py"))
+    )
+    is_engine_checkout = (
+        os.path.isdir(tests_dir)
+        and (
+            os.path.realpath(cwd) == os.path.realpath(PROJECT_ROOT)
+            or cwd_is_engine_repo
+        )
+    )
+    explicit_foreign_cmd = bool(
+        first_arg
+        and not first_arg.startswith("-")
+        and first_arg not in ("unittest", "pytest")
+    )
+    if not is_engine_checkout or explicit_foreign_cmd:
+        # Installed package (even when shipped with PROJECT_ROOT/tests/) or
+        # explicit command like `tokensafe tests "bun test ..."`: delegate to
+        # the current project's runner instead of TokenSafe's own unittest suite.
         explicit = " ".join(raw_args).strip() if raw_args and not raw_args[0].startswith("-") else ""
         if not explicit:
             from tokensafe.batch_editor import detect_verify_command

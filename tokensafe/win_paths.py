@@ -127,6 +127,9 @@ _PLUGIN_SEGMENTS = (
     ("application support", "google", "antigravity"),
     ("appdata", "roaming", "antigravity"),
     ("appdata", "local", "antigravity"),
+    ("appdata", "local", "programs", "antigravity"),
+    ("program files", "antigravity"),
+    ("applications", "antigravity.app"),
 )
 
 
