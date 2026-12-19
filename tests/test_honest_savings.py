@@ -6,6 +6,7 @@ Markdown/terminal/HTML report and SessionStart banner, per-row basis markers,
 and the file-size counterfactual for blocked junk reads.
 """
 
+import json
 import os
 import shutil
 import sqlite3
@@ -137,6 +138,69 @@ class TestLifetimeSplitMigration(_TrackerCase):
     def test_stale_edit_ask_defaults_to_estimated(self):
         r = self.tracker.record_event("s", "STALE_EDIT_ASK", 2000, 0)
         self.assertEqual(r["measurement"], "estimated")
+
+    def test_repo_compute_defaults_to_estimated(self):
+        r = self.tracker.record_event("s", "REPO_COMPUTE", 4000, 1000)
+        self.assertEqual(r["measurement"], "estimated")
+
+    def test_v13_relabels_repo_compute_and_refunds_quota(self):
+        from tokensafe.timeutil import local_day_key, utc_now_iso
+
+        now_iso = utc_now_iso()
+        day = local_day_key()
+        self.tracker.close()
+        con = sqlite3.connect(self.db_path)
+        con.execute(
+            "INSERT INTO events (session_id, timestamp, event_type, original_tokens, optimized_tokens,"
+            " saved_tokens, reduction_pct, est_usd_saved, details, measurement, conversation_id)"
+            " VALUES ('s', ?, 'REPO_COMPUTE', 6500, 1500, 5000, 76.9, 0.015, '{}', 'measured', 'c1')",
+            (now_iso,),
+        )
+        con.execute(
+            "INSERT INTO events (session_id, timestamp, event_type, original_tokens, optimized_tokens,"
+            " saved_tokens, reduction_pct, est_usd_saved, details, measurement, conversation_id)"
+            " VALUES ('s', ?, 'TOOL_READ', 900, 400, 500, 55.6, 0.0015, '{}', 'measured', 'c1')",
+            (now_iso,),
+        )
+        con.execute(
+            "INSERT INTO conversation_totals (conversation_id, measured_saved, estimated_saved,"
+            " first_event_at, updated_at) VALUES ('c1', 5500, 0, ?, ?)",
+            (now_iso, now_iso),
+        )
+        con.execute(
+            "INSERT INTO quota_daily (day_key, measured_saved, updated_at) VALUES (?, 5500, ?)",
+            (day, now_iso),
+        )
+        con.execute("PRAGMA user_version = 12")
+        con.commit()
+        con.close()
+        mirror_path = self.tracker._quota_mirror_path()
+        with open(mirror_path, "w", encoding="utf-8") as f:
+            json.dump({"days": {day: 5500}, "server_floor": 0, "server_floor_ts": 0}, f)
+        metrics_mod._INITIALIZED_METRICS_DBS.clear()
+        self.tracker = MetricsTracker(self.db_path)
+        self.addCleanup(self.tracker.close)
+
+        con = sqlite3.connect(self.db_path)
+        self.addCleanup(con.close)
+        labels = dict(con.execute("SELECT event_type, measurement FROM events").fetchall())
+        self.assertEqual(labels["REPO_COMPUTE"], "estimated")
+        self.assertEqual(labels["TOOL_READ"], "measured")
+        self.assertEqual(con.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
+        quota = con.execute(
+            "SELECT measured_saved FROM quota_daily WHERE day_key = ?", (day,)
+        ).fetchone()[0]
+        self.assertEqual(quota, 500)
+        conv = con.execute(
+            "SELECT measured_saved, estimated_saved FROM conversation_totals WHERE conversation_id = 'c1'"
+        ).fetchone()
+        self.assertEqual(tuple(conv), (500, 5000))
+        with open(mirror_path, "r", encoding="utf-8") as f:
+            mirror = json.load(f)
+        self.assertEqual(mirror["days"].get(day), 500)
+        summary = self.tracker.get_summary()
+        self.assertEqual(summary["total_saved_tokens_measured"], 500)
+        self.assertEqual(summary["total_saved_tokens_estimated"], 5000)
 
     def test_reset_clears_split(self):
         self.tracker.record_event("s", "TOOL_READ", 1000, 200)

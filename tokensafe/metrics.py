@@ -80,6 +80,10 @@ ESTIMATED_EVENT_TYPES = frozenset({
     # would have reached the model otherwise), never a metered read.
     "WIRE_GUARD_BLOCK",
     "WIRE_GUARD_QUARANTINE",
+    # Out-of-context repo compute: the sandbox reads the input files locally and
+    # only its JSON result reaches the model, so `original` is bytes/4 of the
+    # inputs — a counterfactual of a read that never ran.
+    "REPO_COMPUTE",
 })
 
 # Zero-value bookkeeping events. They must not open or force a turn, change its
@@ -105,7 +109,10 @@ ESTIMATED_EVENT_TYPES = frozenset({
 # offset. `_migrate_timestamps_to_utc` rewrites the legacy rows once;
 # `quota_daily.day_key` stays a local calendar day because it names the user's
 # day, not an instant.
-SCHEMA_VERSION = 12
+# v13 relabels REPO_COMPUTE rows as estimated (the sandbox computes over repo
+# files locally; its saved mass is bytes/4 of inputs that never entered the
+# model) and takes their mass back out of the quota ledgers.
+SCHEMA_VERSION = 13
 
 # Lifetime rollup split columns (user_version 7). Pre-v7 rollup mass is
 # total_* minus these, i.e. legacy.
@@ -625,6 +632,60 @@ class MetricsTracker:
                     continue
         return converted
 
+    def _migrate_repo_compute_to_estimated(self, cursor) -> Dict[str, int]:
+        """user_version 13: REPO_COMPUTE is a bytes/4 counterfactual, not metered I/O.
+
+        Relabels its historical rows as `estimated` and takes their mass back out
+        of the quota ledgers (quota_daily, the conversation split and the
+        .qledger.json mirror) so a compute call no longer burns the Community
+        quota. Returns the per-local-day totals removed from quota_daily so the
+        caller can subtract them from the mirror as well."""
+        rows = cursor.execute(
+            "SELECT COALESCE(conversation_id, ''), saved_tokens, timestamp "
+            "FROM events WHERE event_type = 'REPO_COMPUTE' AND measurement = 'measured';"
+        ).fetchall()
+        if not rows:
+            return {}
+        conv_sums: Dict[str, int] = {}
+        day_sums: Dict[str, int] = {}
+        for row in rows:
+            saved = int(row[1] or 0)
+            if saved <= 0:
+                continue
+            conv_id = str(row[0] or "")
+            if conv_id:
+                conv_sums[conv_id] = conv_sums.get(conv_id, 0) + saved
+            try:
+                day_row = cursor.execute(
+                    "SELECT date(?, 'localtime');", (row[2],)
+                ).fetchone()
+                day_key = str(day_row[0] or "") if day_row else ""
+            except sqlite3.Error:
+                day_key = ""
+            if day_key:
+                day_sums[day_key] = day_sums.get(day_key, 0) + saved
+        for conv_id, amount in conv_sums.items():
+            cursor.execute(
+                "UPDATE conversation_totals SET "
+                "measured_saved = MAX(0, measured_saved - ?), "
+                "estimated_saved = estimated_saved + ? "
+                "WHERE conversation_id = ?;",
+                (amount, amount, conv_id),
+            )
+        for day_key, amount in day_sums.items():
+            try:
+                cursor.execute(
+                    "UPDATE quota_daily SET measured_saved = MAX(0, measured_saved - ?) WHERE day_key = ?;",
+                    (amount, day_key),
+                )
+            except sqlite3.Error:
+                pass
+        cursor.execute(
+            "UPDATE events SET measurement = 'estimated' "
+            "WHERE event_type = 'REPO_COMPUTE' AND measurement = 'measured';"
+        )
+        return day_sums
+
     def _init_db(self):
         with _METRICS_INIT_LOCK:
             if self.db_path in _INITIALIZED_METRICS_DBS and os.path.exists(self.db_path) and os.path.getsize(self.db_path) > 0:
@@ -735,6 +796,10 @@ class MetricsTracker:
                             cursor.execute(_V7_RELABEL_SQL)
                         if user_ver < 12:
                             self._migrate_timestamps_to_utc(cursor)
+                        if user_ver < 13:
+                            repo_compute_days = self._migrate_repo_compute_to_estimated(cursor)
+                            if repo_compute_days:
+                                self._subtract_quota_mirror_days(repo_compute_days)
                         try:
                             cursor.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
                         except sqlite3.Error:
@@ -792,6 +857,10 @@ class MetricsTracker:
                     "'GUARD_JUNK_READ', 'GUARD_INFINITE', 'GUARD_RAW_CODE_SEARCH');"
                 )
                 cursor.execute(_V7_RELABEL_SQL)
+                cursor.execute(
+                    "UPDATE events SET measurement = 'estimated' "
+                    "WHERE measurement = 'measured' AND event_type = 'REPO_COMPUTE';"
+                )
                 cursor.execute("""
                     CREATE TABLE IF NOT EXISTS lifetime_aggregates (
                         id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -1030,6 +1099,47 @@ class MetricsTracker:
         except Exception:
             pass
         return 0
+
+    def _subtract_quota_mirror_days(self, day_sums: Dict[str, int]) -> None:
+        """Best-effort: drop relabelled REPO_COMPUTE mass from the .qledger.json mirror."""
+        if not day_sums:
+            return
+        mirror_path = self._quota_mirror_path()
+
+        def _do():
+            if not os.path.exists(mirror_path):
+                return
+            try:
+                with open(mirror_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+            except Exception:
+                return
+            if not isinstance(data, dict):
+                return
+            days = dict(data.get("days") or {})
+            changed = False
+            for day_key, amount in day_sums.items():
+                current = int(days.get(day_key, 0) or 0)
+                if current <= 0:
+                    continue
+                new_value = max(0, current - int(amount))
+                if new_value != current:
+                    days[day_key] = new_value
+                    changed = True
+            if changed:
+                data["days"] = days
+                try:
+                    self._qledger_write_atomic(mirror_path, data)
+                except Exception:
+                    pass
+
+        try:
+            self._qledger_locked(mirror_path, _do)
+        except Exception:
+            try:
+                _do()
+            except Exception:
+                pass
 
     def record_event(
         self,
