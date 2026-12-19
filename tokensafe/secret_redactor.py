@@ -159,7 +159,7 @@ class SecretRedactor:
             "pplx-MOCK_TOKENSafe_ANCHOR"
         ),
         (
-            "bunny_scoped_api_key",
+            "bny_scoped_api_key",
             re.compile(r"\bbnyscpd_[A-Za-z0-9_-]{24,}\b"),
             "bnyscpd_MOCK_TOKENSafe_ANCHOR"
         ),
@@ -248,7 +248,7 @@ class SecretRedactor:
             re.compile(r"""(?i)['"]?(?:aws_secret_access_key|aws_secret_key)['"]?\s*[:=]\s*['"]?[A-Za-z0-9/+=]{40}(?![A-Za-z0-9/+=])"""),
             "Detected AWS secret access key hardcoded in code",
         ),
-        (re.compile(r"\bbnyscpd_[A-Za-z0-9_-]{24,}\b"), "Detected Bunny.net scoped API key hardcoded in code"),
+        (re.compile(r"\bbnyscpd_[A-Za-z0-9_-]{24,}\b"), "Detected scoped CDN API key (bnyscpd_) hardcoded in code"),
         (
             re.compile(r"\b(?:bot)?\d{8,12}:(?:AA[A-Za-z0-9_-]{32,33}|[A-Za-z0-9_-]{35})\b"),
             "Detected Telegram bot token hardcoded in code",

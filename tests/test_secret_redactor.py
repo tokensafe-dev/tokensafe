@@ -183,13 +183,13 @@ MIIEowIBAAKCAQEA0Y2X9w8s7d6f5g4h3j2k1l0m9n8b7v6c5x4z3a2s1d0f
             self.assertGreaterEqual(count, 1, raw)
             self.assertNotIn(raw, text)
 
-    def test_bunny_scoped_api_key_redacted_and_guarded(self):
+    def test_bny_scoped_api_key_redacted_and_guarded(self):
         from tokensafe.adapter_core import screen_command
 
         fake_bunny = "bny" + "scpd_" + "AbCdEf012345" + "_" + "GhIjKlMnOpQrStUvWxYz0123456789ab"
         redacted, count, types = SecretRedactor.redact_text(f"AccessKey: {fake_bunny}")
         self.assertEqual(count, 1)
-        self.assertIn("bunny_scoped_api_key", types)
+        self.assertIn("bny_scoped_api_key", types)
         self.assertNotIn(fake_bunny, redacted)
         self.assertIn("bnyscpd_MOCK_TOKENSafe_ANCHOR", redacted)
 
@@ -200,7 +200,7 @@ MIIEowIBAAKCAQEA0Y2X9w8s7d6f5g4h3j2k1l0m9n8b7v6c5x4z3a2s1d0f
 
         is_bad, _ = SecretRedactor.check_secret_fallback(f'KEY = "{fake_bunny}"', file_path="app.py")
         self.assertTrue(is_bad)
-        self.assertEqual(screen_command(f'curl -H "AccessKey: {fake_bunny}" https://api.bunny.net/')["decision"], "deny")
+        self.assertEqual(screen_command(f'curl -H "AccessKey: {fake_bunny}" https://api.example.com/')["decision"], "deny")
 
     def test_telegram_bot_token_full_url_and_split(self):
         from tokensafe.adapter_core import screen_command
