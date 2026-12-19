@@ -86,9 +86,9 @@ class TestReviewOptimizations(unittest.TestCase):
         self.assertNotIn("b.py::beta", g.symbols)
         self.assertIn("a.py::alpha", g.symbols)
 
-    def test_critic_cache_and_byok_response_schema(self):
-        with patch.dict(os.environ, {"TOKENSAFE_HOME": os.path.join(self.tmp.name, ".thome"), "GEMINI_API_KEY": "fake-key"}):
-            seen_bodies = []
+    def test_critic_cache_and_cloud_response_schema(self):
+        with patch.dict(os.environ, {"TOKENSAFE_HOME": os.path.join(self.tmp.name, ".thome"), "GEMINI_API_KEY": "decoy-key"}):
+            seen_urls = []
 
             class _FakeResp:
                 status = 200
@@ -101,39 +101,33 @@ class TestReviewOptimizations(unittest.TestCase):
 
                 def read(self):
                     payload = {
-                        "candidates": [{
-                            "content": {
-                                "parts": [{
-                                    "text": json.dumps([{
-                                        "file": "app.py",
-                                        "symbol": "f",
-                                        "line": 2,
-                                        "severity": "warning",
-                                        "category": "bug",
-                                        "quote": "return 1 / 0",
-                                        "fix_hint": "guard divisor",
-                                    }])
-                                }]
-                            }
-                        }]
+                        "success": True,
+                        "result": json.dumps({"findings": [{
+                            "file": "app.py",
+                            "symbol": "f",
+                            "line": 2,
+                            "severity": "warning",
+                            "category": "bug",
+                            "quote": "return 1 / 0",
+                            "fix_hint": "guard divisor",
+                        }]}),
                     }
                     return json.dumps(payload).encode("utf-8")
 
-            def _fake_open(req, timeout=0):
-                seen_bodies.append(json.loads(req.data.decode("utf-8")))
+            def _fake_open(req, timeout=0, **kwargs):
+                seen_urls.append(req.full_url)
                 return _FakeResp()
 
-            with patch("urllib.request.urlopen", side_effect=_fake_open):
-                status1, f1 = review_gate.run_semantic_critic("bundle text", provider="byok", cache_key="k123")
-            self.assertEqual(status1, "byok_gemini_ok")
+            with patch("tokensafe.license_manager.LicenseManager.get_active_license_key", return_value="TS2_FAKE"), patch("urllib.request.urlopen", side_effect=_fake_open):
+                status1, f1 = review_gate.run_semantic_critic("bundle text", cache_key="k123")
+            self.assertEqual(status1, "cloud_ok")
             self.assertEqual(len(f1), 1)
-            gen_cfg = seen_bodies[0]["generationConfig"]
-            self.assertEqual(gen_cfg["responseMimeType"], "application/json")
-            self.assertIn("responseSchema", gen_cfg)
+            self.assertTrue(seen_urls[0].endswith("/api/review/critic"))
+            self.assertEqual(f1[0].quote, "return 1 / 0")
 
-            with patch("urllib.request.urlopen", side_effect=AssertionError("should hit cache")):
-                status2, f2 = review_gate.run_semantic_critic("bundle text", provider="byok", cache_key="k123")
-            self.assertEqual(status2, "byok_gemini_ok")
+            with patch("tokensafe.license_manager.LicenseManager.get_active_license_key", return_value="TS2_FAKE"), patch("urllib.request.urlopen", side_effect=AssertionError("should hit cache")):
+                status2, f2 = review_gate.run_semantic_critic("bundle text", cache_key="k123")
+            self.assertEqual(status2, "cloud_ok")
             self.assertEqual(len(f2), 1)
             self.assertEqual(f2[0].quote, "return 1 / 0")
 

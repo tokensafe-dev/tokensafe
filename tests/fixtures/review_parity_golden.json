@@ -3,7 +3,7 @@
     {
       "name": "default",
       "override": {},
-      "expected_hash": "8da9e9494464ca282dbb36d1368977f5481caa63daa03c9cca928648118b5181"
+      "expected_hash": "3bb3def402972156aa573f16053be0c6ea89a0cb3d41e90e73dc1b558907d3ed"
     },
     {
       "name": "enforce_custom_critical",
@@ -11,45 +11,53 @@
         "mode": "enforce",
         "tier0_max_score": 15,
         "tier1_max_score": 50,
-        "critical_paths": ["payments", "billing/*", "src/auth"]
+        "critical_paths": [
+          "payments",
+          "billing/*",
+          "src/auth"
+        ]
       },
-      "expected_hash": "1eb605ca9855dfa360b9d7f0ab773ab15fac18b5e49eab0004eed9e3cba4c8d6"
+      "expected_hash": "9e96d7382e9d63e2962aced07320ebda70f3bd1812d64f31be32dd902921537e"
     },
     {
       "name": "html_escape_chars",
       "override": {
         "mode": "enforce",
-        "critical_paths": ["a<b&c>d"],
+        "critical_paths": [
+          "a<b&c>d"
+        ],
         "rollout": {
           "stage": "approval",
           "freeze": true,
           "freeze_reason": "hold <1> & 2"
         }
       },
-      "expected_hash": "104b575877061c2545ee56087d55de3ee30930db57d334c0a4e8a64ec7088dee"
+      "expected_hash": "5ed3387aa9c2c908b33c7ce553740af0762e873c68309fdcaa484c6cbb7d5d38"
     },
     {
       "name": "rules_overrides",
       "override": {
         "rules": {
-          "packs": ["migrations", "network"],
+          "packs": [
+            "migrations",
+            "network"
+          ],
           "overrides": {
             "network.new_outbound": "off"
           }
         }
       },
-      "expected_hash": "182b7ed1b4d523ce53b6348542d16421743e7e37ad7a4c2ae15556d22d8666e2"
+      "expected_hash": "4a872fa10e1dc34d145023e1e05caa4454ae4419731781fe54b8f7a38c31f4ce"
     },
     {
       "name": "semantic_critic_enabled",
       "override": {
         "semantic_critic": {
           "enabled": true,
-          "max_bundle_tokens": 3000,
-          "provider": "cloud"
+          "max_bundle_tokens": 3000
         }
       },
-      "expected_hash": "363b979c2502ddd1eb32f1b064062af610fe1037521d554b532be7d4949e85a3"
+      "expected_hash": "53368308640138ad3bc8061391227ae8aa1104d55141689be2e98f47d3c04b3f"
     }
   ],
   "decision_chain": [
@@ -71,13 +79,18 @@
       "policy_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       "policy_source": "repo",
       "evaluator": "cloud-files",
-      "signals": ["files"],
+      "signals": [
+        "files"
+      ],
       "rules_fired": [],
       "findings": [],
       "critic_status": "disabled",
       "tests_check": "passed",
       "ci_checks": "passed",
-      "actor": {"type": "github_app", "id": "app-1"},
+      "actor": {
+        "type": "github_app",
+        "id": "app-1"
+      },
       "merge_commit": "",
       "outcome_id": "",
       "team_id": "team_alpha",
@@ -102,8 +115,12 @@
       "policy_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       "policy_source": "repo",
       "evaluator": "cloud-files",
-      "signals": ["files"],
-      "rules_fired": ["critical_path"],
+      "signals": [
+        "files"
+      ],
+      "rules_fired": [
+        "critical_path"
+      ],
       "findings": [
         {
           "severity": "warning",
@@ -116,7 +133,10 @@
       "critic_status": "disabled",
       "tests_check": "passed",
       "ci_checks": "passed",
-      "actor": {"type": "github_app", "id": "app-1"},
+      "actor": {
+        "type": "github_app",
+        "id": "app-1"
+      },
       "merge_commit": "",
       "outcome_id": "",
       "team_id": "team_alpha",
@@ -141,13 +161,18 @@
       "policy_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       "policy_source": "repo",
       "evaluator": "cloud-files",
-      "signals": ["files"],
+      "signals": [
+        "files"
+      ],
       "rules_fired": [],
       "findings": [],
       "critic_status": "disabled",
       "tests_check": "passed",
       "ci_checks": "passed",
-      "actor": {"type": "github_app", "id": "app-1"},
+      "actor": {
+        "type": "github_app",
+        "id": "app-1"
+      },
       "merge_commit": "",
       "outcome_id": "",
       "team_id": "team_alpha",
@@ -159,59 +184,117 @@
     {
       "name": "docs_only",
       "truncated": false,
-      "files": [{"path": "docs/guide.md", "status": "modified", "patch": "@@ -1,1 +1,2 @@\n+Docs note\n"}],
+      "files": [
+        {
+          "path": "docs/guide.md",
+          "status": "modified",
+          "patch": "@@ -1,1 +1,2 @@\n+Docs note\n"
+        }
+      ],
       "expect_tier": "tier_0",
       "expect_critical_empty": true
     },
     {
       "name": "test_only",
       "truncated": false,
-      "files": [{"path": "tests/test_math.py", "status": "modified", "patch": "@@ -1,1 +1,2 @@\n+def test_add():\n+    assert 1 + 1 == 2\n"}],
+      "files": [
+        {
+          "path": "tests/test_math.py",
+          "status": "modified",
+          "patch": "@@ -1,1 +1,2 @@\n+def test_add():\n+    assert 1 + 1 == 2\n"
+        }
+      ],
       "expect_tier": "tier_1",
       "expect_critical_empty": true
     },
     {
       "name": "weakened_test",
       "truncated": false,
-      "files": [{"path": "tests/test_math.py", "status": "modified", "patch": "@@ -1,2 +1,2 @@\n-@pytest.mark.parametrize\n+@pytest.mark.skip\n-assert 1 == 1\n"}],
+      "files": [
+        {
+          "path": "tests/test_math.py",
+          "status": "modified",
+          "patch": "@@ -1,2 +1,2 @@\n-@pytest.mark.parametrize\n+@pytest.mark.skip\n-assert 1 == 1\n"
+        }
+      ],
       "expect_tier": "tier_1",
       "expect_critical_empty": true
     },
     {
       "name": "test_config_conftest",
       "truncated": false,
-      "files": [{"path": "tests/conftest.py", "status": "modified", "patch": "@@ -1,0 +1,1 @@\n+TIMEOUT = 999\n"}],
+      "files": [
+        {
+          "path": "tests/conftest.py",
+          "status": "modified",
+          "patch": "@@ -1,0 +1,1 @@\n+TIMEOUT = 999\n"
+        }
+      ],
       "expect_tier": "tier_2",
       "expect_critical_empty": true
     },
     {
       "name": "truncated_pr",
       "truncated": true,
-      "files": [{"path": "docs/guide.md", "status": "modified", "patch": "@@ -1,1 +1,2 @@\n+Docs note\n"}],
+      "files": [
+        {
+          "path": "docs/guide.md",
+          "status": "modified",
+          "patch": "@@ -1,1 +1,2 @@\n+Docs note\n"
+        }
+      ],
       "expect_tier": "tier_2"
     },
     {
       "name": "critical_auth_segment_hit",
       "truncated": false,
-      "files": [{"path": "src/auth/login.py", "status": "modified", "patch": "@@ -1,0 +1,2 @@\n+def login():\n+    return True\n"}],
+      "files": [
+        {
+          "path": "src/auth/login.py",
+          "status": "modified",
+          "patch": "@@ -1,0 +1,2 @@\n+def login():\n+    return True\n"
+        }
+      ],
       "expect_tier": "tier_2",
-      "expect_critical": ["auth"]
+      "expect_critical": [
+        "auth"
+      ]
     },
     {
       "name": "critical_false_positive_suppressed",
       "truncated": false,
       "files": [
-        {"path": "src/author.py", "status": "modified", "patch": "@@ -1,0 +1,2 @@\n+def author_name():\n+    return 'a'\n"},
-        {"path": "src/oracle_firewall.py", "status": "modified", "patch": "@@ -1,0 +1,2 @@\n+def check():\n+    return True\n"}
+        {
+          "path": "src/author.py",
+          "status": "modified",
+          "patch": "@@ -1,0 +1,2 @@\n+def author_name():\n+    return 'a'\n"
+        },
+        {
+          "path": "src/oracle_firewall.py",
+          "status": "modified",
+          "patch": "@@ -1,0 +1,2 @@\n+def check():\n+    return True\n"
+        }
       ],
       "expect_max_tier": "tier_1",
       "expect_critical_empty": true
     },
     {
       "name": "network_comment_svg_ignored_vs_fetch",
-      "packs": ["network"],
-      "ignore_files": [{"path": "src/icon.tsx", "patch": "@@ -1,0 +1,3 @@\n+// docs: https://example.com\n+const svgNS = \"http://www.w3.org/2000/svg\";\n"}],
-      "hit_files": [{"path": "src/api.ts", "patch": "@@ -1,0 +1,1 @@\n+const res = await fetch(\"https://api.example.com/v1\");\n"}],
+      "packs": [
+        "network"
+      ],
+      "ignore_files": [
+        {
+          "path": "src/icon.tsx",
+          "patch": "@@ -1,0 +1,3 @@\n+// docs: https://example.com\n+const svgNS = \"http://www.w3.org/2000/svg\";\n"
+        }
+      ],
+      "hit_files": [
+        {
+          "path": "src/api.ts",
+          "patch": "@@ -1,0 +1,1 @@\n+const res = await fetch(\"https://api.example.com/v1\");\n"
+        }
+      ],
       "expect_rule": "network.new_outbound"
     }
   ],
@@ -219,12 +302,32 @@
     "small_estimated": {
       "min_sample": 30,
       "decisions": [
-        {"decision_id": "s1", "tier": "tier_0"},
-        {"decision_id": "s2", "tier": "tier_2"}
+        {
+          "decision_id": "s1",
+          "tier": "tier_0"
+        },
+        {
+          "decision_id": "s2",
+          "tier": "tier_2"
+        }
       ],
       "outcomes": [
-        {"decision_id": "s1", "state": "merged", "time_to_merge_seconds": 120, "reverted": false, "hotfix": false, "incident": false},
-        {"decision_id": "s2", "state": "merged", "time_to_merge_seconds": 900, "returned": false, "changes_requested": 0, "review_comments": 0}
+        {
+          "decision_id": "s1",
+          "state": "merged",
+          "time_to_merge_seconds": 120,
+          "reverted": false,
+          "hotfix": false,
+          "incident": false
+        },
+        {
+          "decision_id": "s2",
+          "state": "merged",
+          "time_to_merge_seconds": 900,
+          "returned": false,
+          "changes_requested": 0,
+          "review_comments": 0
+        }
       ],
       "expected": {
         "basis": "estimated",
