@@ -42,17 +42,27 @@ jobs:
           $prev = $tags[1].TrimStart('v')
           Write-Host "current=$version previous=$prev"
           npm install -g "tokensafe@$prev"
-          # The previous release's updater installs `tokensafe@latest`, so wait
-          # for the dist-tag, not just the version document.
+          # The previous release's updater installs `tokensafe@latest`. The
+          # dist-tag can move before the tarball is served (npm's read path is
+          # eventually consistent), and then `npm install tokensafe@latest`
+          # answers 404 for the new version — the race that failed the 5.17.4
+          # run. Wait until `latest` points at this release AND its tarball
+          # downloads.
           $ready = $false
+          $tarball = "https://registry.npmjs.org/tokensafe/-/tokensafe-$version.tgz"
           # npm's validation queue has taken close to an hour; do not fail the
           # upgrade proof because the registry is slow.
           for ($i = 0; $i -lt 240; $i++) {
             $latest = npm view tokensafe dist-tags.latest 2>$null
-            if ($latest -eq $version) { $ready = $true; break }
+            if ($latest -eq $version) {
+              try {
+                $resp = Invoke-WebRequest -Uri $tarball -UseBasicParsing -TimeoutSec 20
+                if ($resp.StatusCode -eq 200) { $ready = $true; break }
+              } catch { }
+            }
             Start-Sleep -Seconds 15
           }
-          if (-not $ready) { throw "npm latest did not move to $version after 60 minutes" }
+          if (-not $ready) { throw "npm latest/tarball for $version not installable after 60 minutes" }
           $env:TOKENSAFE_HOME = Join-Path $env:RUNNER_TEMP 'ts-home-npm'
           $env:TOKENSAFE_DATA_DIR = Join-Path $env:RUNNER_TEMP 'ts-data-npm'
           $env:TOKENSAFE_TELEMETRY_DISABLED = '1'

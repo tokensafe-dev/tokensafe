@@ -48,5 +48,49 @@ class TestSuiteIsolation(unittest.TestCase):
         self.assertFalse(os.path.exists(root))
 
 
+# A dead run's directory goes at the next start, not six hours later.
+class SweepTest(unittest.TestCase):
+    def _run_dir(self, base, name, pid=None, age_seconds=0):
+        import time
+        from tests._isolation import PID_FILE
+        path = os.path.join(base, name)
+        os.makedirs(path)
+        if pid is not None:
+            with open(os.path.join(path, PID_FILE), "w", encoding="utf-8") as handle:
+                handle.write(str(pid))
+        if age_seconds:
+            stamp = time.time() - age_seconds
+            os.utime(path, (stamp, stamp))
+        return path
+
+    def test_the_run_dir_names_its_owner(self):
+        from tests._isolation import PID_FILE
+        run_tmp = os.path.dirname(os.environ["TOKENSAFE_TEST_HOME"])
+        with open(os.path.join(run_tmp, PID_FILE), "r", encoding="utf-8") as handle:
+            self.assertEqual(handle.read().strip(), str(os.getpid()))
+
+    def test_dead_runs_go_at_once_and_live_ones_stay(self):
+        import subprocess
+        import sys
+        import tempfile
+        from tests._isolation import _sweep_stale_runs
+        gone = subprocess.Popen([sys.executable, "-c", "pass"])
+        gone.wait()
+        base = tempfile.mkdtemp()
+        dead = self._run_dir(base, "tsr_dead", pid=gone.pid)
+        live = self._run_dir(base, "tsr_live", pid=os.getpid())
+        # Started by an older checkout: no pid file, may still be running.
+        fresh = self._run_dir(base, "tsr_no_pid_running")
+        old = self._run_dir(base, "tsr_no_pid_old", age_seconds=7 * 3600)
+        foreign = os.path.join(base, "unrelated")
+        os.makedirs(foreign)
+        _sweep_stale_runs(base)
+        self.assertFalse(os.path.exists(dead))
+        self.assertTrue(os.path.exists(live))
+        self.assertTrue(os.path.exists(fresh))
+        self.assertFalse(os.path.exists(old))
+        self.assertTrue(os.path.exists(foreign))
+
+
 if __name__ == "__main__":
     unittest.main()

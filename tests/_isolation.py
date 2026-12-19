@@ -24,8 +24,30 @@ import time
 
 
 RUN_PREFIX = "tsr_"
+# The creating process writes its pid here, so the next run can tell a dead
+# run's leftover from a directory a live process still works in.
+PID_FILE = ".tsr.pid"
 # A run killed before atexit leaves its dir behind; the next run sweeps it.
 STALE_RUN_SECONDS = 6 * 3600
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True  # exists, but belongs to another user
+    return True
+
+
+def _owned_by_a_live_run(run_dir: str) -> bool:
+    try:
+        with open(os.path.join(run_dir, PID_FILE), "r", encoding="utf-8") as handle:
+            pid = int(handle.read().strip() or 0)
+    except (OSError, ValueError):
+        return False
+    return pid > 0 and _pid_alive(pid)
 
 
 def _sweep_stale_runs(base: str) -> None:
@@ -38,7 +60,14 @@ def _sweep_stale_runs(base: str) -> None:
         if not entry.name.startswith((RUN_PREFIX, "tokensafe_test_home_")):
             continue
         try:
-            if entry.is_dir(follow_symlinks=False) and now - entry.stat(follow_symlinks=False).st_mtime > STALE_RUN_SECONDS:
+            if not entry.is_dir(follow_symlinks=False):
+                continue
+            stale = now - entry.stat(follow_symlinks=False).st_mtime > STALE_RUN_SECONDS
+            # A directory without a pid file comes from an older checkout or
+            # was re-created by a leaked child after its cleanup. Age is the
+            # only safe test there, so a live older run is never hit.
+            has_pid = os.path.exists(os.path.join(entry.path, PID_FILE))
+            if stale or (has_pid and not _owned_by_a_live_run(entry.path)):
                 _force_rmtree(entry.path)
         except OSError:
             pass
@@ -85,6 +114,11 @@ def _isolate_tempdir() -> str:
     base = tempfile.gettempdir()
     _sweep_stale_runs(base)
     run_tmp = tempfile.mkdtemp(prefix=RUN_PREFIX, dir=base)
+    try:
+        with open(os.path.join(run_tmp, PID_FILE), "w", encoding="utf-8") as handle:
+            handle.write(str(os.getpid()))
+    except OSError:
+        pass
     atexit.register(_force_rmtree, run_tmp)
     os.environ["TMPDIR"] = run_tmp
     tempfile.tempdir = run_tmp

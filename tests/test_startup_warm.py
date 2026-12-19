@@ -37,10 +37,24 @@ class TestStartupWarm(unittest.TestCase):
                 os.environ[key] = value
 
     def test_enabled_honours_the_opt_out(self):
+        os.environ["TOKENSAFE_STARTUP_WARM"] = "1"
         self.assertTrue(startup_warm.enabled())
         for value in ("0", "false", "off", "NO"):
             os.environ["TOKENSAFE_STARTUP_WARM"] = value
             self.assertFalse(startup_warm.enabled(), value)
+
+    def test_enabled_is_off_under_the_suite_unless_asked(self):
+        # A hook run by a test inherits TOKENSAFE_TESTS. With the switch unset
+        # its detached child crawled the real checkout into the per-run temp
+        # home and re-created that home after the cleanup.
+        with patch.dict(os.environ, {"TOKENSAFE_TESTS": "1"}), \
+             patch.object(startup_warm.subprocess, "Popen") as popen:
+            os.environ.pop("TOKENSAFE_STARTUP_WARM", None)
+            self.assertFalse(startup_warm.enabled())
+            self.assertFalse(startup_warm.warm_async(self.repo))
+            popen.assert_not_called()
+            os.environ["TOKENSAFE_STARTUP_WARM"] = "1"
+            self.assertTrue(startup_warm.enabled())
 
     def test_warm_now_builds_the_index_and_writes_the_marker(self):
         graph = MagicMock()
@@ -59,6 +73,7 @@ class TestStartupWarm(unittest.TestCase):
         self.assertGreater(result["fts_indexed"], 0)
 
     def test_warm_async_spawns_a_detached_child_once(self):
+        os.environ["TOKENSAFE_STARTUP_WARM"] = "1"
         popen = MagicMock()
         with patch.object(startup_warm.subprocess, "Popen", popen):
             self.assertTrue(startup_warm.warm_async(self.repo))

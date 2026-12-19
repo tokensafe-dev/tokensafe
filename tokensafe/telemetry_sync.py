@@ -1065,6 +1065,12 @@ def _claim_worker_lock(claim_token: str) -> bool:
 
 if __name__ == "__main__":
     is_bg = "--background" in sys.argv
+    # A detached worker spawned while the suite runs (a hook subprocess inherits
+    # TOKENSAFE_TESTS=1) must not reach the real cloud or re-create a per-run data
+    # dir the suite has already removed. Tests that drive the worker set a local
+    # TOKENSAFE_CLOUD_URL and still run it.
+    if is_bg and os.environ.get("TOKENSAFE_TESTS") == "1" and not os.environ.get("TOKENSAFE_CLOUD_URL"):
+        sys.exit(0)
     claim_token = ""
     for arg in sys.argv[1:]:
         if arg.startswith("--claim-token="):

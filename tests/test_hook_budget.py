@@ -3,6 +3,7 @@ import os
 import subprocess
 import sys
 import unittest
+from unittest.mock import patch
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
@@ -74,6 +75,38 @@ class BudgetReportTest(unittest.TestCase):
             self.assertEqual(budgets["kimi:SessionStart:default"], 350)
         finally:
             os.unlink(path)
+
+
+class MeasureSpecTest(unittest.TestCase):
+    def test_the_measured_hook_cannot_leave_background_work_behind(self):
+        # A detached warm child or the telemetry outbox outlives the one-shot
+        # workdir and re-creates it after the cleanup: 100 MB per measurement.
+        seen = {}
+
+        def fake_run(script, payload, env):
+            seen[script] = dict(env)
+            return {}
+
+        with patch.object(hook_budget, "_run_hook", fake_run):
+            hook_budget._measure_spec({"script": "session_start.py", "payload": {}})
+        env = seen["session_start.py"]
+        self.assertEqual(env["TOKENSAFE_STARTUP_WARM"], "0")
+        self.assertEqual(env["TOKENSAFE_TELEMETRY_DISABLED"], "1")
+
+    def test_the_measurement_removes_its_workdir(self):
+        workdirs = []
+        real_mkdtemp = hook_budget.tempfile.mkdtemp
+
+        def spy(*args, **kwargs):
+            path = real_mkdtemp(*args, **kwargs)
+            workdirs.append(path)
+            return path
+
+        with patch.object(hook_budget.tempfile, "mkdtemp", spy), \
+             patch.object(hook_budget, "_run_hook", return_value={}):
+            hook_budget._measure_spec({"script": "session_start.py", "payload": {}})
+        self.assertEqual(len(workdirs), 1)
+        self.assertFalse(os.path.exists(workdirs[0]))
 
 
 class DoctorCliTest(unittest.TestCase):
