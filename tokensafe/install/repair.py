@@ -152,18 +152,31 @@ class _RepairMixin:
         else happens. Concurrent hook/MCP/CLI processes race for one lock; the
         losers skip. Prints nothing (safe for MCP stdio parents)."""
         version = version or fget("_engine_version", _engine_version)()
-        if not cls.self_heal_needed(version):
+        from tokensafe.context_index import ContextIndex
+        need_heal = cls.self_heal_needed(version)
+        try:
+            need_maint = ContextIndex.maintenance_needed()
+        except Exception:
+            need_maint = False
+        if not need_heal and not need_maint:
             return {"action": "up-to-date"}
-        state = cls._read_wiring_state()
-        last_attempt = int(state.get("last_attempt") or 0)
-        if state.get("failures") and fget("time", time).time() - last_attempt < 600:
-            return {"action": "deferred", "retry_in": int(600 - (fget("time", time).time() - last_attempt))}
         lock = cls._acquire_self_heal_lock()
         if not lock:
             return {"action": "locked"}
         try:
+            # Index compaction is versioned separately from agent wiring: it
+            # must still run when only the engine's index layout changed.
+            if need_maint:
+                try:
+                    ContextIndex.maintain_all()
+                except Exception:
+                    pass
             if not cls.self_heal_needed(version):
                 return {"action": "up-to-date"}
+            state = cls._read_wiring_state()
+            last_attempt = int(state.get("last_attempt") or 0)
+            if state.get("failures") and fget("time", time).time() - last_attempt < 600:
+                return {"action": "deferred", "retry_in": int(600 - (fget("time", time).time() - last_attempt))}
             if not cls.any_agent_configured():
                 cls.record_agents_synced(version)
                 return {"action": "not-installed"}
@@ -183,7 +196,9 @@ class _RepairMixin:
         stdio is discarded, so it can never write into the MCP stdout stream."""
         try:
             if not cls.self_heal_needed(version):
-                return False
+                from tokensafe.context_index import ContextIndex
+                if not ContextIndex.maintenance_needed():
+                    return False
             # -m works for npm, .exe and pip layouts alike: an installed wheel
             # has no <package-root>/bin/tokensafe to execute.
             cmd = [fget("PYTHON_BIN", PYTHON_BIN) or fget("sys", sys).executable, "-m", "tokensafe.cli", "install", "--self-heal"]

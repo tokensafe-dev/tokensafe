@@ -27,6 +27,7 @@ import time
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 from tokensafe.paths import resolve_data_dir
+from tokensafe.repo_layout import DEFAULT_IGNORED_DIRS
 
 #: Bumped only when the physical layout below changes incompatibly.
 #: v2: ``code_line_spans`` maps each file to the rowid range of its
@@ -34,6 +35,14 @@ from tokensafe.paths import resolve_data_dir
 #: ``_schema_ok`` requires the span table, so a v1 index runs
 #: ``_create_schema`` once and gets its spans derived from the existing rows.
 INDEX_SCHEMA_VERSION = 2
+
+#: Bumped when existing index databases need a one-time compaction pass.
+#: Each workspace index records the version it was maintained for; a newer
+#: engine value makes ``ContextIndex.maintain_all()`` drop rows for newly
+#: ignored directories and VACUUM the file once in a detached background
+#: process (DELETE alone never shrinks the SQLite file).
+INDEX_MAINTENANCE_VERSION = 1
+_MAINTENANCE_MARKER = ".maintenance"
 
 _GRAPH_TABLES = (
     "graph_meta",
@@ -128,6 +137,14 @@ _TEXT_LINE_SKIP_OVER = 10000
 
 def _root_key(root: str) -> str:
     return hashlib.sha256(os.path.abspath(root).encode("utf-8")).hexdigest()[:16]
+
+
+def _rel_path_ignored(rel_path: str) -> bool:
+    """True when the path lives under a directory the graph walker ignores."""
+    parts = [p for p in str(rel_path or "").replace("\\", "/").split("/") if p]
+    if len(parts) < 2:
+        return False
+    return any(p in DEFAULT_IGNORED_DIRS or p.startswith(".") for p in parts[:-1])
 
 
 def index_db_path(root: str) -> str:
@@ -750,6 +767,144 @@ class ContextIndex:
             for row in rows
         ]
 
+    # ---------------------------------------------------------- maintenance
+    @staticmethod
+    def _maintenance_version(con: sqlite3.Connection) -> int:
+        try:
+            row = con.execute(
+                "SELECT val FROM graph_meta WHERE key = 'maintenance_version'"
+            ).fetchone()
+        except sqlite3.Error:
+            return 0
+        try:
+            return int(row[0]) if row and row[0] is not None else 0
+        except (TypeError, ValueError):
+            return 0
+
+    @classmethod
+    def maintenance_needed(cls) -> bool:
+        """Cheap gate: True when an upgrade left per-workspace indexes to compact."""
+        index_dir = os.path.join(resolve_data_dir(), "index")
+        marker = os.path.join(index_dir, _MAINTENANCE_MARKER)
+        try:
+            with open(marker, "r", encoding="utf-8") as fh:
+                if fh.read().strip() == str(INDEX_MAINTENANCE_VERSION):
+                    return False
+        except OSError:
+            pass
+        try:
+            return any(
+                name.startswith("idx_") and name.endswith(".db")
+                for name in os.listdir(index_dir)
+            )
+        except OSError:
+            return False
+
+    @classmethod
+    def _maintain_db(cls, db_path: str) -> Dict[str, Any]:
+        """Drops rows that new ignore rules exclude, then VACUUMs once per version.
+
+        ``DELETE`` never returns pages to the filesystem, so an index whose
+        corpus shrank (e.g. vendor files newly ignored) stays large until
+        ``VACUUM``. A failure (busy database) leaves the marker unset so the
+        pass is retried later; the index is only a cache.
+        """
+        result: Dict[str, Any] = {
+            "db": os.path.basename(db_path or ""),
+            "status": "skipped",
+            "purged": 0,
+            "freed_bytes": 0,
+        }
+        if not db_path or not os.path.exists(db_path):
+            return result
+        try:
+            size_before = os.path.getsize(db_path)
+            con = sqlite3.connect(db_path, timeout=10.0)
+            try:
+                con.execute("PRAGMA busy_timeout = 10000")
+                tables = {
+                    row[0]
+                    for row in con.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table'"
+                    ).fetchall()
+                }
+                if "graph_meta" not in tables:
+                    return result
+                if cls._maintenance_version(con) >= INDEX_MAINTENANCE_VERSION:
+                    return result
+                purged = 0
+                if "file_meta" in tables and "code_lines" in tables:
+                    drop = [
+                        row[0]
+                        for row in con.execute("SELECT rel_path FROM file_meta").fetchall()
+                        if _rel_path_ignored(row[0])
+                    ]
+                    if drop:
+                        cur = con.cursor()
+                        with con:
+                            for rel_path in drop:
+                                cls._delete_text_rows(cur, rel_path)
+                        purged = len(drop)
+                else:
+                    con.commit()
+                # VACUUM needs the connection outside a transaction.
+                con.execute("VACUUM")
+                with con:
+                    con.execute(
+                        "INSERT OR REPLACE INTO graph_meta (key, val) VALUES (?, ?)",
+                        ("maintenance_version", str(INDEX_MAINTENANCE_VERSION)),
+                    )
+                try:
+                    con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                except sqlite3.Error:
+                    pass
+                size_after = os.path.getsize(db_path)
+                result.update(
+                    status="ok",
+                    purged=purged,
+                    freed_bytes=max(0, size_before - size_after),
+                )
+            finally:
+                con.close()
+        except (sqlite3.Error, OSError) as exc:
+            result.update(status="error", error=str(exc))
+        return result
+
+    @classmethod
+    def maintain_all(cls) -> Dict[str, Any]:
+        """Runs the versioned maintenance pass over every per-workspace index."""
+        index_dir = os.path.join(resolve_data_dir(), "index")
+        try:
+            names = sorted(
+                name for name in os.listdir(index_dir)
+                if name.startswith("idx_") and name.endswith(".db")
+            )
+        except OSError:
+            names = []
+        results: List[Dict[str, Any]] = []
+        failed = 0
+        for name in names:
+            res = cls._maintain_db(os.path.join(index_dir, name))
+            if res.get("status") == "error":
+                failed += 1
+            if res.get("status") in ("ok", "error"):
+                results.append(res)
+        if not failed:
+            try:
+                os.makedirs(index_dir, exist_ok=True)
+                with open(os.path.join(index_dir, _MAINTENANCE_MARKER), "w", encoding="utf-8") as fh:
+                    fh.write(str(INDEX_MAINTENANCE_VERSION))
+            except OSError:
+                pass
+        return {
+            "version": INDEX_MAINTENANCE_VERSION,
+            "maintained": sum(1 for r in results if r.get("status") == "ok"),
+            "failed": failed,
+            "purged": sum(int(r.get("purged", 0)) for r in results),
+            "freed_bytes": sum(int(r.get("freed_bytes", 0)) for r in results),
+            "results": results,
+        }
+
     # ------------------------------------------------------------- retention
     @classmethod
     def prune(
@@ -772,7 +927,10 @@ class ContextIndex:
         try:
             if time.time() - os.path.getmtime(marker) < 3600:
                 _prune_legacy_dirs(data_dir, keep_path, max_age_days)
-                return {"removed": 0, "freed_bytes": 0}
+                freed = 0
+                if keep_path:
+                    freed = max(0, int(cls._maintain_db(keep_path).get("freed_bytes", 0)))
+                return {"removed": 0, "freed_bytes": freed}
         except OSError:
             pass
         try:
@@ -809,6 +967,8 @@ class ContextIndex:
         except OSError:
             pass
         _prune_legacy_dirs(data_dir, keep_path, max_age_days)
+        if keep_path:
+            freed += max(0, int(cls._maintain_db(keep_path).get("freed_bytes", 0)))
         return {"removed": removed, "freed_bytes": freed}
 
 

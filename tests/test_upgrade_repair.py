@@ -122,6 +122,14 @@ class WiringStateTest(unittest.TestCase):
             res = installer.AgentInstaller.maybe_self_heal()
         self.assertEqual(res["action"], "deferred")
 
+    def test_self_heal_runs_index_maintenance_without_a_version_change(self):
+        with patch.object(installer.AgentInstaller, "self_heal_needed", return_value=False), \
+             patch("tokensafe.context_index.ContextIndex.maintenance_needed", return_value=True), \
+             patch("tokensafe.context_index.ContextIndex.maintain_all", return_value={"maintained": 1}) as maint:
+            res = installer.AgentInstaller.maybe_self_heal()
+        self.assertEqual(res["action"], "up-to-date")
+        maint.assert_called_once_with()
+
 
 class IdempotentConfigWriteTest(unittest.TestCase):
     def test_identical_json_is_not_rewritten(self):

@@ -219,6 +219,57 @@ class ContextIndexTest(unittest.TestCase):
         self.assertTrue(os.path.exists(fresh))
         self.assertTrue(os.path.exists(index.db_path))
 
+    def test_vendor_directory_is_not_indexed(self):
+        os.makedirs(os.path.join(self.ws, "vendor", "dep"), exist_ok=True)
+        self._write("vendor/dep/lib.go", "func vendored_dep() {}\n")
+        graph = CodeGraph(self.ws, use_disk_cache=True)
+        graph.scan()
+
+        index = ContextIndex(self.ws)
+        con = sqlite3.connect(index.db_path)
+        try:
+            text_files = {row[0] for row in con.execute("SELECT rel_path FROM file_meta")}
+            graph_files = {row[0] for row in con.execute("SELECT rel_path FROM file_stats")}
+        finally:
+            con.close()
+        self.assertNotIn("vendor/dep/lib.go", text_files)
+        self.assertNotIn("vendor/dep/lib.go", graph_files)
+        self.assertFalse(CodeFTSIndex(self.ws).search("vendored_dep"))
+
+    def test_maintenance_drops_newly_ignored_rows_and_vacuums_once(self):
+        index = ContextIndex(self.ws)
+        os.makedirs(os.path.join(self.ws, "vendor", "dep"), exist_ok=True)
+        self._write("vendor/dep/lib.go", "func vendored_dep() {}\n" * 40)
+        index.sync_text(["vendor/dep/lib.go"])
+        con = sqlite3.connect(index.db_path)
+        try:
+            self.assertEqual(
+                con.execute("SELECT COUNT(*) FROM file_meta WHERE rel_path = ?", ("vendor/dep/lib.go",)).fetchone()[0],
+                1,
+            )
+        finally:
+            con.close()
+
+        self.assertTrue(ContextIndex.maintenance_needed())
+        res = ContextIndex.maintain_all()
+        self.assertEqual(res["maintained"], 1)
+        self.assertEqual(res["purged"], 1)
+        self.assertEqual(res["failed"], 0)
+        self.assertFalse(ContextIndex.maintenance_needed())
+
+        con = sqlite3.connect(index.db_path)
+        try:
+            self.assertEqual(
+                con.execute("SELECT COUNT(*) FROM file_meta WHERE rel_path = ?", ("vendor/dep/lib.go",)).fetchone()[0], 0)
+            row = con.execute(
+                "SELECT val FROM graph_meta WHERE key = 'maintenance_version'"
+            ).fetchone()
+            self.assertIsNotNone(row)
+        finally:
+            con.close()
+        # An already-maintained database is skipped on the next pass.
+        self.assertEqual(ContextIndex.maintain_all()["maintained"], 0)
+
     def test_identifier_search_reports_the_index_age(self):
         GraphEngine.get_instance(self.ws)
         result = ScopedSearch.search("core_fn", project_path=self.ws)
