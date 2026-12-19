@@ -64,8 +64,12 @@ class SweepTest(unittest.TestCase):
         return path
 
     def test_the_run_dir_names_its_owner(self):
+        import tempfile
         from tests._isolation import PID_FILE
-        run_tmp = os.path.dirname(os.environ["TOKENSAFE_TEST_HOME"])
+        # The per-run sandbox is the temp dir isolation chose. In the parallel
+        # runner TOKENSAFE_TEST_HOME is a worker/module dir instead.
+        run_tmp = tempfile.gettempdir()
+        self.assertTrue(os.path.basename(run_tmp).startswith("tsr_"), run_tmp)
         with open(os.path.join(run_tmp, PID_FILE), "r", encoding="utf-8") as handle:
             self.assertEqual(handle.read().strip(), str(os.getpid()))
 
