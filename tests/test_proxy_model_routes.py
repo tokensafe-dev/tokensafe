@@ -12,6 +12,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -112,18 +113,52 @@ class TestMisrouteGuard(_RoutesFile):
 
 
 class TestProxyStatusTraffic(_RoutesFile):
-    def test_an_old_log_is_reported_as_stale_traffic(self):
-        data_dir = os.path.join(self._tmp.name, "data")
-        os.makedirs(data_dir, exist_ok=True)
+    def _status(self, data_dir):
+        with patch("tokensafe.paths.resolve_data_dir", return_value=data_dir), \
+             patch.object(AgentInstaller, "proxy_health", return_value=True):
+            return AgentInstaller.proxy_status()
+
+    def _marker(self, data_dir, age_seconds):
+        marker = os.path.join(data_dir, ".proxy_active")
+        with open(marker, "w", encoding="utf-8") as f:
+            f.write(str(int(time.time()) - age_seconds))
+        return marker
+
+    def _log(self, data_dir, age_seconds):
         log_path = os.path.join(data_dir, "proxy.log")
         with open(log_path, "w", encoding="utf-8") as f:
             f.write("[TokenSafe] POST /v1/messages\n")
-        old = os.path.getmtime(log_path) - 7 * 3600
-        os.utime(log_path, (old, old))
-        with patch("tokensafe.paths.resolve_data_dir", return_value=data_dir), \
-             patch.object(AgentInstaller, "proxy_health", return_value=True):
-            status = AgentInstaller.proxy_status()
+        stamp = time.time() - age_seconds
+        os.utime(log_path, (stamp, stamp))
+        return log_path
+
+    def test_an_old_log_is_reported_as_stale_traffic(self):
+        # No marker yet (a daemon that predates it): the log mtime is the fallback.
+        data_dir = os.path.join(self._tmp.name, "data")
+        os.makedirs(data_dir, exist_ok=True)
+        self._log(data_dir, 7 * 3600)
+        status = self._status(data_dir)
         self.assertIsNotNone(status["traffic_age_seconds"])
+        self.assertGreater(status["traffic_age_seconds"], 6 * 3600)
+
+    def test_a_quiet_session_is_not_reported_as_stale(self):
+        # proxy.log only gets a line when the proxy CHANGES something; a fresh
+        # request marker with an untouched log is live traffic, not "nothing
+        # reaches the daemon".
+        data_dir = os.path.join(self._tmp.name, "data")
+        os.makedirs(data_dir, exist_ok=True)
+        self._log(data_dir, 7 * 3600)
+        self._marker(data_dir, 5)
+        status = self._status(data_dir)
+        self.assertLess(status["traffic_age_seconds"], 60)
+
+    def test_a_fresh_log_does_not_mask_a_stale_marker(self):
+        # A startup banner bumps the log mtime without any traffic.
+        data_dir = os.path.join(self._tmp.name, "data")
+        os.makedirs(data_dir, exist_ok=True)
+        self._log(data_dir, 5)
+        self._marker(data_dir, 7 * 3600)
+        status = self._status(data_dir)
         self.assertGreater(status["traffic_age_seconds"], 6 * 3600)
 
 
