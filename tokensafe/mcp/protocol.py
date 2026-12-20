@@ -1116,8 +1116,8 @@ TOOLS = [{'name': 'smart_read_file',
                                                        }}}}}},
  {'name': 'apply_edits',
   'annotations': {'readOnlyHint': False, 'destructiveHint': True},
-  'description': 'Atomic edits + verify (auto-runs live OUMV verify on behavioral code). '
-                 'edits=[{path,hunks:[{target,replacement}|{start_line,end_line}]}] (arrays, never strings).',
+  'description': 'Atomic edits + live OUMV verify. '
+                 'edits=[{path, hunks:[{target, replacement}]}] (arrays of lines, never a string, or {start_line,end_line}).',
   'inputSchema': {'type': 'object',
                   'properties': {'edits': {'type': 'array',
                                            'maxItems': 50,

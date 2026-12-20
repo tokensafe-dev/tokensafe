@@ -62,7 +62,7 @@ class DelegationTest(_TempRepo):
             res = self._call()
         self.assertTrue(res.get("_oumv_delegated"))
         text = res["content"][0]["text"]
-        self.assertIn("// [TS: oumv brief app.ts]", text)
+        self.assertIn("// [OUMV live · brief app.ts]", text)
         self.assertIn('"targetResolved":true', text)
         brief.assert_called_once()
         record.assert_not_called()
@@ -86,7 +86,7 @@ class DelegationTest(_TempRepo):
                    return_value='{"target":"app.ts","targetResolved":true}'):
             res = self._call()
         self.assertTrue(res.get("_oumv_delegated"))
-        self.assertIn("// [TS: oumv brief app.ts]", res["content"][0]["text"])
+        self.assertIn("// [OUMV static · brief app.ts]", res["content"][0]["text"])
 
     def test_read_mode_live_keeps_the_bridge_gate(self):
         with patch("tokensafe.mcp_server._oumv_live", return_value=False), \
