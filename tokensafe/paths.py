@@ -17,11 +17,11 @@ active directory is identical for every agent on the machine.
 """
 
 import os
+import re
 import shutil
 import sqlite3
-from typing import Any, Optional
-
-from tokensafe.win_paths import is_plugin_dir, is_system_root, transient_roots
+import subprocess
+from typing import Any, Dict, List, Optional
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -282,6 +282,12 @@ _INNER_GITIGNORE_CONTENT = (
     + "".join(f"!{name}\n" for name in COMMITTABLE_TOKENSAFE_FILES)
 )
 
+LOCAL_ONLY_TOKENSAFE_FILES = ("oumv.json", "mistakes.jsonl", "runtime.json", ".gitignore")
+
+_ROOT_GITIGNORE_LEGACY_BLOCK = (
+    "# TokenSafe local cache & runtime metrics\n"
+    ".tokensafe/"
+)
 _ROOT_GITIGNORE_BLOCK = (
     "\n# TokenSafe local cache & runtime metrics\n"
     ".tokensafe/*\n"
@@ -424,6 +430,246 @@ def ensure_local_git_exclude(project_root: Optional[str]) -> bool:
         pass
 
     return updated
+
+
+def _resolve_git_dir(project_root: str) -> Optional[str]:
+    """Return the real git dir for ``project_root`` (supporting worktrees)."""
+    git_dir = os.path.join(project_root, ".git")
+    if os.path.isfile(git_dir):
+        try:
+            with open(git_dir, "r", encoding="utf-8") as f:
+                pointer = f.read().strip()
+            if pointer.startswith("gitdir:"):
+                return os.path.abspath(os.path.join(project_root, pointer.split(":", 1)[1].strip()))
+        except OSError:
+            return None
+        return None
+    return git_dir if os.path.isdir(git_dir) else None
+
+
+def _parse_check_ignore_line(line: str) -> Optional[Dict[str, Any]]:
+    """Parse one line from ``git check-ignore -v --no-index``."""
+    if "\t" not in line:
+        return None
+    meta, rel_path = line.rstrip("\r\n").split("\t", 1)
+    match = re.match(r"^(.*?):(\d+):(.*)$", meta)
+    if not match:
+        return None
+    source, line_no, pattern = match.group(1), match.group(2), match.group(3)
+    return {
+        "path": rel_path,
+        "source": source,
+        "line": int(line_no),
+        "pattern": pattern,
+    }
+
+
+def check_tokensafe_gitignore(project_root: Optional[str]) -> Dict[str, Any]:
+    """Audit effective git ignore rules for ``.tokensafe/`` via ``git check-ignore``.
+
+    Verifies two invariants:
+    1. Committable policy files (``review.json``, ``team.json``) are NOT ignored.
+    2. Local runtime artifacts (``oumv.json``, ``mistakes.jsonl``, ``runtime.json``,
+       ``.gitignore``) ARE ignored when ``.tokensafe/`` exists.
+    """
+    report: Dict[str, Any] = {
+        "checked": False,
+        "ok": True,
+        "has_tokensafe_dir": False,
+        "blocked_committable": [],
+        "exposed_local": [],
+        "fixable_legacy_root": False,
+        "fixable_legacy_local": False,
+        "recommendation": "",
+    }
+    if not project_root or not os.path.isdir(project_root):
+        return report
+    git_dir = _resolve_git_dir(project_root)
+    if not git_dir:
+        return report
+
+    proj_tokensafe = os.path.join(project_root, ".tokensafe")
+    has_ts_dir = os.path.isdir(proj_tokensafe)
+    report["has_tokensafe_dir"] = has_ts_dir
+
+    root_gitignore = os.path.join(project_root, ".gitignore")
+    if os.path.isfile(root_gitignore):
+        try:
+            with open(root_gitignore, "r", encoding="utf-8", errors="replace") as f:
+                if _ROOT_GITIGNORE_LEGACY_BLOCK in f.read():
+                    report["fixable_legacy_root"] = True
+        except OSError:
+            pass
+
+    inner_ignore = os.path.join(proj_tokensafe, ".gitignore")
+    if os.path.isfile(inner_ignore):
+        try:
+            with open(inner_ignore, "r", encoding="utf-8", errors="replace") as f:
+                if f.read() == _INNER_GITIGNORE_LEGACY:
+                    report["fixable_legacy_local"] = True
+        except OSError:
+            pass
+
+    exclude_path = os.path.join(git_dir, "info", "exclude")
+    if os.path.isfile(exclude_path):
+        try:
+            with open(exclude_path, "r", encoding="utf-8", errors="replace") as f:
+                if _LOCAL_EXCLUDE_LEGACY_BLOCK in f.read():
+                    report["fixable_legacy_local"] = True
+        except OSError:
+            pass
+
+    committable_paths = [f".tokensafe/{name}" for name in COMMITTABLE_TOKENSAFE_FILES]
+    local_paths = [f".tokensafe/{name}" for name in LOCAL_ONLY_TOKENSAFE_FILES]
+    probe_paths = committable_paths + (local_paths if has_ts_dir else [])
+    try:
+        proc = subprocess.run(
+            [
+                "git", "-C", project_root, "-c", "core.quotepath=false",
+                "check-ignore", "-v", "--no-index", *probe_paths,
+            ],
+            capture_output=True, text=True, timeout=2.0,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return report
+    if proc.returncode not in (0, 1):
+        return report
+
+    report["checked"] = True
+    matches: Dict[str, Dict[str, Any]] = {}
+    for line in proc.stdout.splitlines():
+        parsed = _parse_check_ignore_line(line)
+        if parsed:
+            matches[parsed["path"]] = parsed
+
+    blocked: List[Dict[str, Any]] = []
+    for rel in committable_paths:
+        info = matches.get(rel)
+        if info and not info["pattern"].startswith("!"):
+            blocked.append(info)
+
+    exposed: List[str] = []
+    if has_ts_dir:
+        for rel in local_paths:
+            info = matches.get(rel)
+            if not info or info["pattern"].startswith("!"):
+                exposed.append(rel)
+
+    report["blocked_committable"] = blocked
+    report["exposed_local"] = exposed
+    report["ok"] = not blocked and not exposed
+    if blocked:
+        all_fixable = all(
+            (item["source"] == ".gitignore" and report["fixable_legacy_root"])
+            or (item["source"] != ".gitignore" and report["fixable_legacy_local"])
+            for item in blocked
+        )
+        if all_fixable:
+            report["recommendation"] = (
+                "Run 'tokensafe doctor --fix' to upgrade the legacy .tokensafe/ rule "
+                "to .tokensafe/* with negations for review.json and team.json."
+            )
+        else:
+            report["recommendation"] = (
+                "Replace .tokensafe/ with:\n"
+                "  .tokensafe/*\n"
+                "  !.tokensafe/review.json\n"
+                "  !.tokensafe/team.json"
+            )
+    elif exposed:
+        report["recommendation"] = (
+            "Run 'tokensafe doctor --fix' (or add .tokensafe/* with negations for "
+            "review.json and team.json to .gitignore)."
+        )
+    return report
+
+
+def upgrade_tokensafe_gitignore(project_root: Optional[str], dry_run: bool = False) -> Dict[str, Any]:
+    """Explicitly upgrade legacy auto-generated ``.tokensafe/`` ignore templates.
+
+    Never creates a new ``.gitignore`` or ``.tokensafe/`` directory, and never
+    modifies custom user-written rules. Only rewrites TokenSafe's exact legacy
+    blanket blocks so ``review.json`` and ``team.json`` become committable.
+    """
+    result: Dict[str, Any] = {"upgraded": [], "skipped": []}
+    if not project_root or not os.path.isdir(project_root):
+        return result
+    git_dir = _resolve_git_dir(project_root)
+    if not git_dir:
+        return result
+
+    proj_tokensafe = os.path.join(project_root, ".tokensafe")
+    inner_ignore = os.path.join(proj_tokensafe, ".gitignore")
+    if os.path.isfile(inner_ignore):
+        try:
+            with open(inner_ignore, "r", encoding="utf-8", errors="replace") as f:
+                existing = f.read()
+            if existing == _INNER_GITIGNORE_LEGACY:
+                if not dry_run:
+                    with open(inner_ignore, "w", encoding="utf-8") as f:
+                        f.write(_INNER_GITIGNORE_CONTENT)
+                result["upgraded"].append(".tokensafe/.gitignore")
+        except OSError as exc:
+            result["skipped"].append(f".tokensafe/.gitignore: {exc}")
+
+    exclude_path = os.path.join(git_dir, "info", "exclude")
+    if os.path.isfile(exclude_path):
+        try:
+            with open(exclude_path, "r", encoding="utf-8", errors="replace") as f:
+                content = f.read()
+            if _LOCAL_EXCLUDE_LEGACY_BLOCK in content:
+                if not dry_run:
+                    new_content = content.replace(
+                        _LOCAL_EXCLUDE_LEGACY_BLOCK,
+                        _LOCAL_EXCLUDE_BLOCK.rstrip("\n"),
+                        1,
+                    )
+                    with open(exclude_path, "w", encoding="utf-8") as f:
+                        f.write(new_content)
+                result["upgraded"].append(".git/info/exclude")
+        except OSError as exc:
+            result["skipped"].append(f".git/info/exclude: {exc}")
+
+    root_gitignore = os.path.join(project_root, ".gitignore")
+    if os.path.isfile(root_gitignore):
+        try:
+            with open(root_gitignore, "r", encoding="utf-8", errors="replace") as f:
+                content = f.read()
+            if _ROOT_GITIGNORE_LEGACY_BLOCK in content:
+                if not dry_run:
+                    new_content = content.replace(
+                        _ROOT_GITIGNORE_LEGACY_BLOCK,
+                        _ROOT_GITIGNORE_BLOCK.lstrip("\n").rstrip("\n"),
+                        1,
+                    )
+                    with open(root_gitignore, "w", encoding="utf-8") as f:
+                        f.write(new_content)
+                result["upgraded"].append(".gitignore")
+        except OSError as exc:
+            result["skipped"].append(f".gitignore: {exc}")
+
+    return result
+
+
+def format_tokensafe_gitignore_warning(report: Dict[str, Any]) -> str:
+    """Format a compact multi-line warning from ``check_tokensafe_gitignore``."""
+    lines: List[str] = []
+    for item in report.get("blocked_committable") or []:
+        lines.append(
+            f"  \033[33m\u26a0\033[0m {item['path']} is ignored by "
+            f"{item['source']}:{item['line']} ({item['pattern']})"
+        )
+    exposed = report.get("exposed_local") or []
+    if exposed:
+        lines.append(
+            f"  \033[33m\u26a0\033[0m Local TokenSafe artifact(s) not ignored: "
+            f"{', '.join(exposed)}"
+        )
+    rec = str(report.get("recommendation") or "").strip()
+    if lines and rec:
+        for rec_line in rec.splitlines():
+            lines.append(f"    {rec_line}")
+    return "\n".join(lines)
 
 
 _PROJECT_MARKER_FILES = (
