@@ -281,8 +281,9 @@ jobs:
 
       - name: Verify version is active in MCP Registry
         if: steps.check.outputs.skip != 'true'
+        env:
+          VERSION: ${{ steps.check.outputs.version }}
         run: |
-          VERSION="${{ steps.check.outputs.version }}"
           for i in $(seq 1 12); do
             STATUS=$(curl -sf "https://registry.modelcontextprotocol.io/v0.1/servers/dev.tokensafe%2Ftokensafe/versions/${VERSION}" \
               | python3 -c "import json,sys; d=json.load(sys.stdin); print(d.get('_meta',{}).get('io.modelcontextprotocol.registry/official',{}).get('status',''))" 2>/dev/null || echo "")
