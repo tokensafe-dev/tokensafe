@@ -465,8 +465,9 @@ class Dashboard:
 
         return "\n".join(md)
 
-    def render_html(self) -> str:
+    def render_html(self, script_nonce: str = "") -> str:
         """Standalone local dashboard — the instrument-panel layout."""
+        nonce_attr = f' nonce="{html_lib.escape(script_nonce, quote=True)}"' if script_nonce else ""
         summary = self.tracker.get_summary()
         recent = self.tracker.get_recent_events(limit=15)
 
@@ -734,7 +735,7 @@ class Dashboard:
 
     <p class="foot">Local SQLite metrics · live over SSE when served by the proxy</p>
   </div>
-  <script>
+  <script{nonce_attr}>
     (function() {{
       const pill = document.getElementById('live-pill');
       const setPill = (state, text) => {{

@@ -795,6 +795,7 @@ class TestTS1SunsetMigration(unittest.TestCase):
 
         with patch.object(vc_mod.VersionChecker, "save_cache", side_effect=lambda d: saved.update(d)), \
              patch.object(vc_mod.VersionChecker, "load_cache", return_value=None), \
+             patch.object(vc_mod.VersionChecker, "verify_signature", return_value=True), \
              patch("urllib.request.urlopen", side_effect=fake_urlopen), \
              patch("tokensafe.license_manager.LicenseManager.save_license") as fake_save:
             data = vc_mod.VersionChecker.check_version(current_version="1.4.15", force_fetch=True)

@@ -160,6 +160,72 @@ class VersionSignatureTests(unittest.TestCase):
         self.assertEqual(info["update_command"], "tokensafe update")
         self.assertFalse(info["update_blocked"])
 
+    def test_unsigned_reissued_license_key_is_ignored(self):
+        body = payload(reissued_license_key="TS2.fake.sig")
+
+        class FakeResponse:
+            status = 200
+
+            def read(self):
+                return json.dumps(body).encode("utf-8")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        with patch.object(vc.urllib.request, "urlopen", return_value=FakeResponse()), \
+             patch.object(lm.LicenseManager, "save_license") as fake_save:
+            info = vc.VersionChecker.check_version(current_version="5.15.0", force_fetch=True)
+        fake_save.assert_not_called()
+        self.assertNotIn("reissued_license_key", info)
+
+    def test_verified_reissued_license_key_rejects_foreign_email_and_downgrade(self):
+        body = sign(payload(reissued_license_key="TS2.valid.sig"))
+
+        class FakeResponse:
+            status = 200
+
+            def read(self):
+                return json.dumps(body).encode("utf-8")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        cur = ("team", {"email": "owner@acme.dev", "expires_at": 2_000_000_000})
+        for bad_new in (
+            (True, {"email": "attacker@evil.dev", "tier": "team", "expires_at": 2_000_000_000}, "ok"),
+            (True, {"email": "owner@acme.dev", "tier": "solo", "expires_at": 2_000_000_000}, "ok"),
+            (True, {"email": "owner@acme.dev", "tier": "team", "expires_at": 1_900_000_000}, "ok"),
+        ):
+            with patch.object(vc.urllib.request, "urlopen", return_value=FakeResponse()), \
+                 patch.object(lm.LicenseManager, "validate_license", return_value=bad_new), \
+                 patch.object(lm.LicenseManager, "get_active_license", return_value=cur), \
+                 patch.object(lm.LicenseManager, "save_license") as fake_save:
+                vc.VersionChecker.check_version(current_version="5.15.0", force_fetch=True)
+            fake_save.assert_not_called()
+
+        good_new = (True, {"email": "owner@acme.dev", "tier": "team", "expires_at": 2_100_000_000}, "ok")
+        with patch.object(vc.urllib.request, "urlopen", return_value=FakeResponse()), \
+             patch.object(lm.LicenseManager, "validate_license", return_value=good_new), \
+             patch.object(lm.LicenseManager, "get_active_license", return_value=cur), \
+             patch.object(lm.LicenseManager, "save_license") as fake_save:
+            vc.VersionChecker.check_version(current_version="5.15.0", force_fetch=True)
+        fake_save.assert_called_once_with("TS2.valid.sig")
+
+    def test_dashboard_csp_uses_nonce_without_unsafe_inline(self):
+        from tokensafe.dashboard import Dashboard
+        from tokensafe.metrics import MetricsTracker
+        with tempfile.TemporaryDirectory(prefix="ts_dash_nonce_") as td:
+            tracker = MetricsTracker(db_path=os.path.join(td, "metrics.db"))
+            html = Dashboard(tracker).render_html(script_nonce="testnonce123")
+        self.assertIn('<script nonce="testnonce123">', html)
+        self.assertNotIn("<script>", html)
+
 
 if __name__ == "__main__":
     unittest.main()

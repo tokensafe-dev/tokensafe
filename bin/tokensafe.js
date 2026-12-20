@@ -351,11 +351,12 @@ function validateTarArchive(archivePath, maxFiles, maxBytes) {
     if (typeChar === 'c' || typeChar === 'b' || typeChar === 'p' || typeChar === 'h') {
       throw new Error(`archive_unsafe: disallowed device/fifo/hardlink entry (${line.slice(0, 80)})`);
     }
-    // Extract member path (last token; symlinks have "name -> target")
+    // Extract member path preserving spaces (skip metadata columns through timestamp/time).
     const arrowIdx = typeChar === 'l' ? line.lastIndexOf(' -> ') : -1;
     const beforeArrow = arrowIdx >= 0 ? line.slice(0, arrowIdx) : line;
     const parts = beforeArrow.trim().split(/\s+/);
-    const memberName = parts[parts.length - 1] || '';
+    const timeMatch = beforeArrow.match(/\s\d{1,2}:\d{2}(?::\d{2})?\s+(.*)$/);
+    const memberName = (timeMatch ? timeMatch[1] : (parts[parts.length - 1] || '')).trim();
     const norm = memberName.replace(/\\/g, '/');
     if (norm.startsWith('/') || /^[A-Za-z]:/.test(norm) || norm.split('/').includes('..')) {
       throw new Error(`archive_unsafe: unsafe archive path (${memberName})`);

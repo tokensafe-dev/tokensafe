@@ -178,7 +178,10 @@ class PanelHandler(BaseHTTPRequestHandler):
         """Reject DNS-rebinding Host headers (anything other than loopback/bound host)."""
         raw_host = (self.headers.get("Host") or "").strip().lower()
         if not raw_host:
-            return True
+            if getattr(self, "request_version", "") == "HTTP/1.0":
+                return True
+            self._error(403, "missing host header refused")
+            return False
         host, port = self._server.server_address[:2]
         allowed_hosts = {str(host).lower(), "127.0.0.1", "localhost", "[::1]", "::1"}
         allowed = set()

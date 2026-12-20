@@ -412,11 +412,36 @@ class VersionChecker:
                         data["update_available"] = False
                     # TS1 sunset: transparently swap in the reissued TS2 key.
                     # Never persist the key inside version_cache.json — it is a secret.
+                    # Security best practice (PY-AUTH-001): only accept an auto-reissued
+                    # key from a verified (signed) response, and refuse foreign email or
+                    # tier/expiry downgrades over an active valid license.
                     reissued = data.pop("reissued_license_key", "")
-                    if reissued and reissued.startswith("TS2."):
+                    if (
+                        data.get("signature_status") == "verified"
+                        and isinstance(reissued, str)
+                        and reissued.startswith("TS2.")
+                    ):
                         try:
                             from tokensafe.license_manager import LicenseManager
-                            LicenseManager.save_license(reissued)
+                            new_valid, new_payload, _ = LicenseManager.validate_license(reissued)
+                            if new_valid and isinstance(new_payload, dict):
+                                cur_tier, cur_payload = LicenseManager.get_active_license()
+                                tier_rank = {"guest": 0, "free": 1, "solo": 2, "team": 3, "enterprise": 4}
+                                allow_swap = True
+                                if cur_tier in tier_rank and tier_rank[cur_tier] >= 2 and isinstance(cur_payload, dict):
+                                    cur_email = str(cur_payload.get("email") or "").strip().lower()
+                                    new_email = str(new_payload.get("email") or "").strip().lower()
+                                    new_tier = str(new_payload.get("tier") or "").strip().lower()
+                                    cur_exp = int(cur_payload.get("expires_at") or 0)
+                                    new_exp = int(new_payload.get("expires_at") or 0)
+                                    if cur_email and new_email != cur_email:
+                                        allow_swap = False
+                                    elif tier_rank.get(new_tier, 0) < tier_rank.get(cur_tier, 0):
+                                        allow_swap = False
+                                    elif cur_exp > 0 and 0 < new_exp < cur_exp:
+                                        allow_swap = False
+                                if allow_swap:
+                                    LicenseManager.save_license(reissued)
                         except Exception:
                             pass
                     # Preserve last OS notification timestamps across cache refreshes

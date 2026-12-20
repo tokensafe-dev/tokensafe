@@ -7,6 +7,7 @@ import os
 import queue
 import re
 import hmac
+import secrets
 import sys
 import threading
 import time
@@ -358,7 +359,10 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
         """Reject DNS-rebinding Host headers when bound to a loopback address."""
         raw_host = (self.headers.get("Host") or "").strip().lower()
         if not raw_host:
-            return True
+            if getattr(self, "request_version", "") == "HTTP/1.0":
+                return True
+            self._send_json_error(403, "Forbidden: Missing Host header rejected")
+            return False
         server = getattr(self, "server", None)
         addr = getattr(server, "server_address", None)
         if not addr or len(addr) < 2:
@@ -508,7 +512,8 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
 
         if self.path in ("/", "/dashboard", "/dashboard.html"):
             tracker = fget("_shared_metrics_tracker", _shared_metrics_tracker)()
-            html_bytes = Dashboard(tracker).render_html().encode("utf-8")
+            nonce = secrets.token_urlsafe(16)
+            html_bytes = Dashboard(tracker).render_html(script_nonce=nonce).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(html_bytes)))
@@ -518,7 +523,7 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
             self.send_header("Referrer-Policy", "no-referrer")
             self.send_header(
                 "Content-Security-Policy",
-                "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
+                f"default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-{nonce}'; "
                 "img-src data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
             )
             self.end_headers()
