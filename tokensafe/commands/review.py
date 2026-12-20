@@ -341,12 +341,18 @@ def handle_review(command: str, args: List[str], cli: Any) -> None:
         store = review_store.ReviewStore(
             os.environ.get("TOKENSAFE_REVIEW_REPO") or os.path.basename(os.path.abspath(ws))
         )
-        limit = int(_opt_val("--limit", "2000") or 2000)
-        min_sample = int(
-            _opt_val("--min-sample", "")
-            or (cfg.get("roi") or {}).get("min_sample")
-            or 30
-        )
+        def _parse_int_flag(flag: str, raw: Optional[str], default: int, minimum: int = 0) -> int:
+            if raw is None or raw == "":
+                return default
+            try:
+                return max(minimum, int(raw))
+            except ValueError:
+                print(f"\n  review calibrate: invalid integer for {flag}: {raw!r}\n", file=sys.stderr)
+                sys.exit(2)
+
+        limit = _parse_int_flag("--limit", _opt_val("--limit", "2000"), 2000, 1)
+        default_min_sample = int((cfg.get("roi") or {}).get("min_sample") or 30)
+        min_sample = _parse_int_flag("--min-sample", _opt_val("--min-sample", ""), default_min_sample, 1)
         decisions = store.decisions(limit)
         outcomes = store.outcomes(limit)
         payload = {
@@ -357,15 +363,16 @@ def handle_review(command: str, args: List[str], cli: Any) -> None:
         }
         sweep_raw = _opt_val("--sweep")
         if sweep_raw is not None:
-            step = max(1, int(sweep_raw or 5))
+            step = _parse_int_flag("--sweep", sweep_raw, 5, 1)
             rows = review_calibrate.simulate_sweep(
                 decisions, outcomes, step=step, min_sample=min_sample
             )
             payload.update({"mode": "sweep", "step": step, "rows": rows})
         else:
-            current = int(cfg.get("tier0_max_score") or 20)
+            t0_raw = cfg.get("tier0_max_score")
+            current = int(t0_raw) if t0_raw is not None else 20
             thresh_raw = _opt_val("--threshold")
-            threshold = int(thresh_raw) if thresh_raw is not None else current
+            threshold = _parse_int_flag("--threshold", thresh_raw, current, 0) if thresh_raw is not None else current
             payload.update({
                 "mode": "single",
                 "current_threshold": current,
@@ -438,7 +445,12 @@ def handle_review(command: str, args: List[str], cli: Any) -> None:
         from tokensafe import review_fix
         from tokensafe.review_router import collect_git_diff
 
-        raw_diff, base_ref, _head_ref = collect_git_diff(ws, staged="--staged" in args)
+        raw_diff, base_ref, _head_ref = collect_git_diff(
+            ws,
+            base=_opt_val("--base"),
+            head=_opt_val("--head"),
+            staged="--staged" in args,
+        )
         report = review_gate.evaluate_review(
             ws,
             raw_diff=raw_diff,

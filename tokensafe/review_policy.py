@@ -16,11 +16,14 @@ import ipaddress
 import json
 import os
 import re
+import socket
 import time
 import urllib.parse
 from typing import Any, Dict, List, Optional, Tuple
 
 from tokensafe.atomic_io import write_atomic, write_text_atomic
+from tokensafe.oumv_home import file_write_lock
+from tokensafe.review_safety import append_jsonl_secure
 
 TEAM_TIERS = frozenset({"team", "enterprise"})
 VALID_MODES = frozenset({"dry_run", "enforce"})
@@ -192,6 +195,53 @@ def _is_public_ip(ip: ipaddress._BaseAddress) -> bool:
     )
 
 
+def _parse_ipv4_flexible(host: str) -> Optional[ipaddress.IPv4Address]:
+    """Parse standard, shorthand (127.1), decimal, octal (0177.0.0.1), or hex (0x7f.0.0.1) IPv4."""
+    text = str(host or "").strip().rstrip(".")
+    if not text:
+        return None
+    parts = text.split(".")
+    if not (1 <= len(parts) <= 4):
+        return None
+    vals: List[int] = []
+    for part in parts:
+        if not part:
+            return None
+        try:
+            if part.lower().startswith("0x"):
+                if not re.fullmatch(r"0[xX][0-9a-fA-F]+", part):
+                    return None
+                val = int(part, 16)
+            elif len(part) > 1 and part.startswith("0"):
+                if not re.fullmatch(r"0[0-7]+", part):
+                    return None
+                val = int(part, 8)
+            else:
+                if not part.isdigit():
+                    return None
+                val = int(part, 10)
+        except ValueError:
+            return None
+        if val < 0:
+            return None
+        vals.append(val)
+    if len(vals) == 1:
+        if vals[0] > 0xFFFFFFFF:
+            return None
+        return ipaddress.IPv4Address(vals[0])
+    for v in vals[:-1]:
+        if v > 255:
+            return None
+    rem_bits = 8 * (5 - len(vals))
+    if vals[-1] >= (1 << rem_bits):
+        return None
+    num = 0
+    for i, v in enumerate(vals[:-1]):
+        num |= v << (8 * (3 - i))
+    num |= vals[-1]
+    return ipaddress.IPv4Address(num)
+
+
 def validate_outbound_url(
     url: str,
     *,
@@ -213,12 +263,15 @@ def validate_outbound_url(
     if parsed.username or parsed.password or "@" in (parsed.netloc or ""):
         return False, "URL must not embed userinfo"
 
+    parsed_ip: Optional[ipaddress._BaseAddress] = None
+    try:
+        parsed_ip = ipaddress.ip_address(host)
+    except ValueError:
+        parsed_ip = _parse_ipv4_flexible(host)
+
     is_loopback_host = host in ("localhost", "127.0.0.1", "::1") or host.endswith(".localhost")
-    if not is_loopback_host:
-        try:
-            is_loopback_host = ipaddress.ip_address(host).is_loopback
-        except ValueError:
-            pass
+    if not is_loopback_host and parsed_ip is not None:
+        is_loopback_host = parsed_ip.is_loopback
 
     allow_insecure = (os.environ.get("TOKENSAFE_REVIEW_ALLOW_INSECURE_HTTP") or "").strip().lower() in _TRUTHY
     if scheme == "http" and not allow_insecure and not (allow_http_loopback and is_loopback_host):
@@ -228,19 +281,23 @@ def validate_outbound_url(
     if require_public and not allow_private:
         if host in _BLOCKED_OUTBOUND_HOSTS or host.endswith(".local") or host.endswith(".internal"):
             return False, f"refusing internal or metadata host '{host}'"
-        try:
-            ip = ipaddress.ip_address(host)
-            if not _is_public_ip(ip):
+        if parsed_ip is not None:
+            if not _is_public_ip(parsed_ip):
                 return False, f"refusing non-public IP address '{host}'"
-        except ValueError:
-            # Reject decimal/octal/hex integer IPv4 encodings (e.g. 2130706433, 0x7f000001).
-            if re.fullmatch(r"(?:0x[0-9a-f]+|0[0-7]+|\d+)", host):
-                try:
-                    val = int(host, 0)
-                    if 0 <= val <= 0xFFFFFFFF and not _is_public_ip(ipaddress.IPv4Address(val)):
-                        return False, f"refusing non-public IPv4 address '{host}'"
-                except ValueError:
-                    pass
+        else:
+            try:
+                infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+                for info in infos:
+                    addr_str = info[4][0]
+                    try:
+                        resolved_ip = ipaddress.ip_address(addr_str)
+                    except ValueError:
+                        continue
+                    if not _is_public_ip(resolved_ip):
+                        return False, f"refusing host '{host}' resolving to non-public IP '{addr_str}'"
+            except OSError:
+                # Offline/unresolvable hostnames are pinned and re-checked by _safe_opener at connect time.
+                pass
     return True, ""
 
 
@@ -371,10 +428,28 @@ def _deep_merge_config(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[s
     merged = copy.deepcopy(base)
     for k, v in (override or {}).items():
         if isinstance(v, dict) and isinstance(merged.get(k), dict):
-            merged[k].update(v)
+            merged[k] = _deep_merge_config(merged[k], v)
         elif v is not None:
-            merged[k] = v
+            merged[k] = copy.deepcopy(v)
     return merged
+
+
+def _fail_closed_config(source: str = "corrupt", reason: str = "corrupt or unreadable .tokensafe/review.json") -> Dict[str, Any]:
+    """Return a fail-closed enforce/frozen policy when policy JSON is corrupt or unreadable."""
+    cfg = copy.deepcopy(DEFAULT_CONFIG)
+    cfg["mode"] = "enforce"
+    cfg["auto_merge_tier0"] = False
+    cfg["rollout"]["freeze"] = True
+    cfg["rollout"]["freeze_reason"] = reason
+    effective = _normalize_config(cfg)
+    effective["mode"] = "enforce"
+    effective["auto_merge_tier0"] = False
+    effective["rollout"]["freeze"] = True
+    effective["rollout"]["freeze_reason"] = reason
+    effective["policy_source"] = source
+    effective["corrupt_policy"] = True
+    effective["policy_error"] = reason
+    return effective
 
 
 def _normalize_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
@@ -414,7 +489,8 @@ def _normalize_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
     stage = str(rollout.get("stage") or "report").strip().lower()
     if stage not in STAGES:
         stage = "report"
-    legacy_full = bool(cfg.get("auto_merge_tier0")) and stage == "report"
+    explicit_stage = bool(cfg.pop("_explicit_rollout_stage", False))
+    legacy_full = bool(cfg.get("auto_merge_tier0")) and stage == "report" and not explicit_stage
     if legacy_full:
         # 5.0/5.1 teams that already enabled auto-merge keep the previous
         # behaviour; the flag is surfaced so the UI can ask for a re-confirmation.
@@ -539,11 +615,19 @@ def load_config_from_dict(raw: Any, *, source: str = "override") -> Dict[str, An
     The GitHub App uses this with `.tokensafe/review.json` read from the BASE
     ref: a pull request must never be able to choose its own gate policy.
     """
+    if raw is not None and not isinstance(raw, dict):
+        return _fail_closed_config(source=source, reason="policy root must be a JSON object")
+    if isinstance(raw, dict) and raw.get("corrupt_policy"):
+        return _fail_closed_config(
+            source=str(raw.get("policy_source") or source or "corrupt"),
+            reason=str(raw.get("policy_error") or "corrupt or unreadable policy"),
+        )
     base = copy.deepcopy(DEFAULT_CONFIG)
     if isinstance(raw, dict):
+        explicit_stage = isinstance(raw.get("rollout"), dict) and ("stage" in raw["rollout"])
         base = _deep_merge_config(base, raw)
-    else:
-        base.setdefault("policy_source", source)
+        if explicit_stage:
+            base["_explicit_rollout_stage"] = True
     cfg = _normalize_config(base)
     cfg["policy_source"] = source
     return cfg
@@ -553,7 +637,8 @@ def load_config(workspace: str, *, config_override: Optional[Dict[str, Any]] = N
     """Load effective repo review config merged over safe defaults.
 
     `config_override` bypasses the on-disk file entirely (base-ref policy for
-    the GitHub App).
+    the GitHub App). An existing unreadable or malformed `.tokensafe/review.json`
+    fails closed (`mode=enforce`, `rollout.freeze=True`).
     """
     if config_override is not None:
         return load_config_from_dict(config_override, source="override")
@@ -565,11 +650,15 @@ def load_config(workspace: str, *, config_override: Optional[Dict[str, Any]] = N
         try:
             with open(path, "r", encoding="utf-8") as fh:
                 raw = json.load(fh)
-            if isinstance(raw, dict):
-                cfg = _deep_merge_config(cfg, raw)
-                source = "repo"
-        except (OSError, json.JSONDecodeError):
-            source = "defaults"
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+            return _fail_closed_config(source="corrupt", reason=f"corrupt or unreadable .tokensafe/review.json: {exc}")
+        if not isinstance(raw, dict):
+            return _fail_closed_config(source="corrupt", reason=".tokensafe/review.json must be a JSON object")
+        explicit_stage = isinstance(raw.get("rollout"), dict) and ("stage" in raw["rollout"])
+        cfg = _deep_merge_config(cfg, raw)
+        if explicit_stage:
+            cfg["_explicit_rollout_stage"] = True
+        source = "repo"
 
     effective = _normalize_config(cfg)
     effective["policy_source"] = source
@@ -580,21 +669,39 @@ def save_config(workspace: str, cfg: Dict[str, Any]) -> str:
     """Persist repo review config atomically to .tokensafe/review.json."""
     path = config_path(workspace)
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    cleaned = {k: v for k, v in (cfg or {}).items() if k not in ("policy_hash", "policy_source")}
+    cleaned = {
+        k: v
+        for k, v in (cfg or {}).items()
+        if k not in ("policy_hash", "policy_source", "corrupt_policy", "policy_error", "_explicit_rollout_stage")
+    }
     normalized = _deep_merge_config(DEFAULT_CONFIG, cleaned)
     normalized.pop("policy_hash", None)
     normalized.pop("policy_source", None)
+    normalized.pop("corrupt_policy", None)
+    normalized.pop("policy_error", None)
+    normalized.pop("_explicit_rollout_stage", None)
     normalized["mode"] = _normalize_mode(normalized.get("mode"), "dry_run")
-    write_atomic(path, json.dumps(normalized, indent=2, ensure_ascii=False) + "\n")
+    with file_write_lock(path):
+        write_atomic(path, json.dumps(normalized, indent=2, ensure_ascii=False) + "\n")
     return path
 
 
 def ensure_repo_config(workspace: str, mode: Optional[str] = None) -> Tuple[str, Dict[str, Any]]:
     """Create .tokensafe/review.json if absent (or update mode if given)."""
-    cfg = load_config(workspace)
-    if mode is not None:
-        cfg["mode"] = _normalize_mode(mode, cfg["mode"])
-    path = save_config(workspace, cfg)
+    path = config_path(workspace)
+    with file_write_lock(path):
+        cfg = load_config(workspace)
+        if mode is not None:
+            cfg["mode"] = _normalize_mode(mode, cfg["mode"])
+        cleaned = {
+            k: v
+            for k, v in (cfg or {}).items()
+            if k not in ("policy_hash", "policy_source", "corrupt_policy", "policy_error", "_explicit_rollout_stage")
+        }
+        normalized = _deep_merge_config(DEFAULT_CONFIG, cleaned)
+        normalized["mode"] = _normalize_mode(normalized.get("mode"), "dry_run")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        write_atomic(path, json.dumps(normalized, indent=2, ensure_ascii=False) + "\n")
     return path, cfg
 
 
@@ -603,11 +710,19 @@ def set_mode(workspace: str, mode: str, auto_merge_tier0: Optional[bool] = None)
     norm = _normalize_mode(mode, "")
     if norm not in VALID_MODES:
         raise ValueError(f"Invalid review mode '{mode}'. Expected 'dry_run' or 'enforce'.")
-    cfg = load_config(workspace)
-    cfg["mode"] = norm
-    if auto_merge_tier0 is not None:
-        cfg["auto_merge_tier0"] = bool(auto_merge_tier0)
-    save_config(workspace, cfg)
+    path = config_path(workspace)
+    with file_write_lock(path):
+        cfg = load_config(workspace)
+        cfg["mode"] = norm
+        if auto_merge_tier0 is not None:
+            cfg["auto_merge_tier0"] = bool(auto_merge_tier0)
+        cleaned = {
+            k: v
+            for k, v in (cfg or {}).items()
+            if k not in ("policy_hash", "policy_source", "corrupt_policy", "policy_error", "_explicit_rollout_stage")
+        }
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        write_atomic(path, json.dumps(_deep_merge_config(DEFAULT_CONFIG, cleaned), indent=2, ensure_ascii=False) + "\n")
     return cfg
 
 
@@ -618,27 +733,41 @@ def set_stage(workspace: str, stage: str) -> Dict[str, Any]:
     norm = str(stage or "").strip().lower()
     if norm not in STAGES:
         raise ValueError(f"Invalid rollout stage '{stage}'. Expected one of {', '.join(STAGES)}.")
-    cfg = load_config(workspace)
-    rollout = dict(cfg.get("rollout") or {})
-    rollout["stage"] = norm
-    rollout["legacy_full_migrated"] = False
-    cfg["rollout"] = rollout
-    if norm != "full":
-        # An explicit demotion must stay demoted: the 5.0/5.1 legacy flag would
-        # otherwise be re-migrated to `full` on the very next load.
-        cfg["auto_merge_tier0"] = False
-    save_config(workspace, cfg)
+    path = config_path(workspace)
+    with file_write_lock(path):
+        cfg = load_config(workspace)
+        rollout = dict(cfg.get("rollout") or {})
+        rollout["stage"] = norm
+        rollout["legacy_full_migrated"] = False
+        cfg["rollout"] = rollout
+        if norm != "full":
+            cfg["auto_merge_tier0"] = False
+        cleaned = {
+            k: v
+            for k, v in (cfg or {}).items()
+            if k not in ("policy_hash", "policy_source", "corrupt_policy", "policy_error", "_explicit_rollout_stage")
+        }
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        write_atomic(path, json.dumps(_deep_merge_config(DEFAULT_CONFIG, cleaned), indent=2, ensure_ascii=False) + "\n")
     return load_config(workspace)
 
 
 def set_freeze(workspace: str, frozen: bool, reason: str = "") -> Dict[str, Any]:
     """Freeze/unfreeze auto-merge for a repo; checks and briefs keep running."""
-    cfg = load_config(workspace)
-    rollout = dict(cfg.get("rollout") or {})
-    rollout["freeze"] = bool(frozen)
-    rollout["freeze_reason"] = str(reason or "").strip() if frozen else ""
-    cfg["rollout"] = rollout
-    save_config(workspace, cfg)
+    path = config_path(workspace)
+    with file_write_lock(path):
+        cfg = load_config(workspace)
+        rollout = dict(cfg.get("rollout") or {})
+        rollout["freeze"] = bool(frozen)
+        rollout["freeze_reason"] = str(reason or "").strip() if frozen else ""
+        cfg["rollout"] = rollout
+        cleaned = {
+            k: v
+            for k, v in (cfg or {}).items()
+            if k not in ("policy_hash", "policy_source", "corrupt_policy", "policy_error", "_explicit_rollout_stage")
+        }
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        write_atomic(path, json.dumps(_deep_merge_config(DEFAULT_CONFIG, cleaned), indent=2, ensure_ascii=False) + "\n")
     return load_config(workspace)
 
 
@@ -657,7 +786,8 @@ def load_loop_state(workspace: str) -> Dict[str, Any]:
 def save_loop_state(workspace: str, state: Dict[str, Any]) -> None:
     path = state_path(workspace)
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    write_atomic(path, json.dumps(state, indent=2, ensure_ascii=False) + "\n")
+    with file_write_lock(path):
+        write_atomic(path, json.dumps(state, indent=2, ensure_ascii=False) + "\n")
 
 
 def record_review_run(
@@ -695,9 +825,14 @@ def record_review_run(
 
     hist = history_path(workspace)
     try:
-        os.makedirs(os.path.dirname(hist), exist_ok=True)
-        with open(hist, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        with file_write_lock(hist):
+            append_jsonl_secure(
+                hist,
+                json.dumps(entry, ensure_ascii=False) + "\n",
+                max_bytes=5 * 1024 * 1024,
+                backup_count=1,
+                fsync=False,
+            )
     except OSError:
         pass
 
@@ -808,7 +943,7 @@ def validate_policy_config(raw: Any, workspace: str = ".") -> Dict[str, Any]:
         errors.append("oumv_verify must be a boolean")
 
     mode_val = raw.get("mode")
-    if mode_val is not None and str(mode_val).strip().lower() not in VALID_MODES:
+    if mode_val is not None and _normalize_mode(mode_val, "") not in VALID_MODES:
         errors.append(f"invalid mode '{mode_val}'; expected one of {sorted(VALID_MODES)}")
 
     t0 = raw.get("tier0_max_score")
@@ -874,6 +1009,11 @@ def validate_policy_config(raw: Any, workspace: str = ".") -> Dict[str, Any]:
         gl_env = str(plat_gl.get("token_env") or "").strip()
         if gl_env and not is_safe_token_env(gl_env):
             errors.append(f"platforms.gitlab.token_env '{gl_env}' is not in the allowlist")
+        gl_url = str(plat_gl.get("base_url") or "").strip()
+        if gl_url:
+            ok_url, url_err = validate_outbound_url(gl_url, allow_http_loopback=True)
+            if not ok_url:
+                errors.append(f"platforms.gitlab.base_url rejected: {url_err}")
 
     normalized = load_config_from_dict(raw, source="validate")
     return {

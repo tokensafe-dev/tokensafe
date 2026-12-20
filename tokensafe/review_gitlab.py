@@ -29,6 +29,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from tokensafe.review_gate import evaluate_review
 from tokensafe.review_owners import all_owners, approver_allowed, is_bot, parse_codeowners
 from tokensafe.review_policy import load_config_from_dict, validate_outbound_url
+from tokensafe.review_safety import NoRedirectHandler, validate_commit_sha, validate_git_ref
 
 STATUS_NAME = "tokensafe/review-gate"
 _NOTE_MARKER = "<!-- tokensafe-review-brief -->"
@@ -69,9 +70,11 @@ def verify_webhook_token(secret: str, header: str) -> bool:
     return hmac.compare_digest(expected.encode("utf-8"), provided.encode("utf-8"))
 
 
-class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
-        raise urllib.error.URLError("HTTP redirects are blocked on outbound GitLab API requests")
+_NoRedirectHandler = NoRedirectHandler
+
+
+def _allow_file_clone() -> bool:
+    return (os.environ.get("TOKENSAFE_REVIEW_ALLOW_FILE_CLONE") or "").strip().lower() in ("1", "true", "yes", "on")
 
 
 def _gl_request(
@@ -95,8 +98,16 @@ def _gl_request(
     if data is not None:
         req.add_header("Content-Type", "application/json")
     try:
+        allow_private = (os.environ.get("TOKENSAFE_REVIEW_ALLOW_PRIVATE_URLS") or "").strip().lower() in ("1", "true", "yes", "on")
         if getattr(urllib.request.urlopen, "__module__", "") == "urllib.request":
-            resp_ctx = urllib.request.build_opener(_NoRedirectHandler()).open(req, timeout=timeout)
+            if not allow_private:
+                from tokensafe.web_reader import WebReader, _safe_opener
+
+                if not WebReader.is_safe_url(url):
+                    return 0, {"error": f"unsafe or unresolvable GitLab URL: {url}"}
+                resp_ctx = _safe_opener().open(req, timeout=timeout)
+            else:
+                resp_ctx = urllib.request.build_opener(NoRedirectHandler()).open(req, timeout=timeout)
         else:
             resp_ctx = urllib.request.urlopen(req, timeout=timeout)
         with resp_ctx as resp:
@@ -109,8 +120,18 @@ def _gl_request(
         except json.JSONDecodeError:
             payload = {"error": raw.decode("utf-8", "replace")}
         return exc.code, payload
-    except (urllib.error.URLError, TimeoutError) as exc:
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
         return 0, {"error": str(exc)}
+
+
+def _fail_closed_gitlab_policy(reason: str) -> Dict[str, Any]:
+    return {
+        "mode": "enforce",
+        "auto_merge_tier0": False,
+        "rollout": {"freeze": True, "freeze_reason": reason},
+        "corrupt_policy": True,
+        "policy_error": reason,
+    }
 
 
 def fetch_target_policy(project_id: int, ref: str, token: str, *, base_url: str = "") -> Optional[Dict[str, Any]]:
@@ -119,36 +140,50 @@ def fetch_target_policy(project_id: int, ref: str, token: str, *, base_url: str 
     status, data = _gl_request(
         "GET", f"/projects/{project_id}/repository/files/{encoded}/raw?{query}", token, base_url=base_url
     )
+    if status == 404:
+        return None
     if status != 200:
-        return None
-    if isinstance(data, dict) and "error" in data:
-        return None
-    raw = data if isinstance(data, str) else ""
-    # /raw returns text, but a mocked/known-json endpoint may return an object.
-    if not raw and isinstance(data, dict):
+        return _fail_closed_gitlab_policy(f"failed to fetch target policy (HTTP {status})")
+    if isinstance(data, dict):
+        if "error" in data:
+            return _fail_closed_gitlab_policy(f"target policy error: {data.get('error')}")
         return data
-    try:
-        parsed = json.loads(raw)
-    except (json.JSONDecodeError, TypeError):
+    if not isinstance(data, str):
+        return _fail_closed_gitlab_policy("target policy response is not valid JSON")
+    if not data.strip():
         return None
-    return parsed if isinstance(parsed, dict) else None
+    try:
+        parsed = json.loads(data)
+    except (json.JSONDecodeError, TypeError) as exc:
+        return _fail_closed_gitlab_policy(f"target policy is not valid JSON: {exc}")
+    if not isinstance(parsed, dict):
+        return _fail_closed_gitlab_policy("target policy must be a JSON object")
+    return parsed
 
 
-def fetch_target_file(project_id: int, ref: str, path: str, token: str, *, base_url: str = "") -> str:
+def fetch_target_file_status(project_id: int, ref: str, path: str, token: str, *, base_url: str = "") -> Tuple[int, str, str]:
     encoded = urllib.parse.quote(path, safe="")
     query = urllib.parse.urlencode({"ref": ref or "main"})
     status, data = _gl_request(
         "GET", f"/projects/{project_id}/repository/files/{encoded}/raw?{query}", token, base_url=base_url
     )
+    if status == 404:
+        return 404, "", "not_found"
     if status != 200 or not isinstance(data, str):
-        return ""
-    return data
+        return status, "", "error"
+    return status, data, "ok"
+
+
+def fetch_target_file(project_id: int, ref: str, path: str, token: str, *, base_url: str = "") -> str:
+    _st, text, state = fetch_target_file_status(project_id, ref, path, token, base_url=base_url)
+    return text if state == "ok" else ""
 
 
 def fetch_commit_status(project_id: int, sha: str, token: str, *, base_url: str = "") -> Dict[str, Any]:
     """Fold GitLab commit statuses into the shared CI evidence shape."""
+    safe_sha = validate_commit_sha(sha)
     status, data = _gl_request(
-        "GET", f"/projects/{project_id}/repository/commits/{sha}/statuses", token, base_url=base_url
+        "GET", f"/projects/{project_id}/repository/commits/{safe_sha}/statuses", token, base_url=base_url
     )
     if status != 200 or not isinstance(data, list):
         return {"status": "skipped", "failing": [], "pending": 0, "provider": "gitlab"}
@@ -182,17 +217,38 @@ def _status_state(report: Any) -> Tuple[str, str]:
 
 
 def publish_status(project_id: int, sha: str, token: str, report: Any, *, base_url: str = "", target_url: str = "") -> Dict[str, Any]:
+    safe_sha = validate_commit_sha(sha)
     state, description = _status_state(report)
     body: Dict[str, Any] = {"state": state, "name": STATUS_NAME, "description": description[:255]}
     if target_url:
         body["target_url"] = target_url
     status, data = _gl_request(
-        "POST", f"/projects/{project_id}/statuses/{sha}", token, body, base_url=base_url
+        "POST", f"/projects/{project_id}/statuses/{safe_sha}", token, body, base_url=base_url
     )
     return {"status": status, "state": state, "name": STATUS_NAME, "response": data}
 
 
-def publish_note(project_id: int, iid: int, token: str, body_md: str, *, base_url: str = "") -> Dict[str, Any]:
+def _note_author_trusted(note: Dict[str, Any], bot_username: str = "") -> bool:
+    author = note.get("author")
+    if not isinstance(author, dict):
+        return False
+    username = str(author.get("username") or "").strip().lower()
+    if bot_username and username:
+        return username == bot_username.lower()
+    if author.get("bot") is True:
+        return True
+    return is_bot(username)
+
+
+def publish_note(
+    project_id: int,
+    iid: int,
+    token: str,
+    body_md: str,
+    *,
+    base_url: str = "",
+    bot_username: str = "",
+) -> Dict[str, Any]:
     from tokensafe.review_brief import extract_verdict_hash
 
     notes_path = f"/projects/{project_id}/merge_requests/{iid}/notes"
@@ -201,7 +257,11 @@ def publish_note(project_id: int, iid: int, token: str, body_md: str, *, base_ur
     existing_body = ""
     if status == 200 and isinstance(notes, list):
         for note in notes:
-            if isinstance(note, dict) and _NOTE_MARKER in str(note.get("body") or ""):
+            if (
+                isinstance(note, dict)
+                and _NOTE_MARKER in str(note.get("body") or "")
+                and _note_author_trusted(note, bot_username)
+            ):
                 existing = str(note.get("id") or "")
                 existing_body = str(note.get("body") or "")
                 break
@@ -279,15 +339,26 @@ def clone_merge_request(
         raise ValueError("GitLab project payload has no git_http_url")
     if git_url.startswith("-") or "ext::" in git_url.lower():
         raise ValueError(f"Unsafe GitLab clone URL: {git_url}")
-    if not git_url.startswith("file://"):
+    is_file_url = git_url.lower().startswith("file://")
+    if is_file_url:
+        if not _allow_file_clone():
+            raise ValueError("file:// GitLab clone URLs are disabled; set TOKENSAFE_REVIEW_ALLOW_FILE_CLONE=1 to allow local clones")
+    else:
         ok_url, url_err = validate_outbound_url(git_url, allow_http_loopback=True)
         if not ok_url:
             raise ValueError(f"Unsafe GitLab clone URL: {url_err}")
+    safe_branch = validate_git_ref(target_branch)
+    safe_iid = int(iid)
+    if safe_iid <= 0:
+        raise ValueError(f"Invalid GitLab MR iid: {iid!r}")
     env = _git_env(token)
+    proto_flags = ["-c", "protocol.ext.allow=never"]
+    if not is_file_url:
+        proto_flags.extend(["-c", "protocol.file.allow=never"])
 
     def _git(args: List[str], timeout: float = 90.0) -> subprocess.CompletedProcess:
         return subprocess.run(
-            ["git", "-c", "protocol.ext.allow=never", *args],
+            ["git", *proto_flags, *args],
             capture_output=True,
             text=True,
             timeout=timeout,
@@ -295,12 +366,12 @@ def clone_merge_request(
             check=True,
         )
 
-    _git(["init", target_dir])
+    _git(["init", "--", target_dir])
     _git(["-C", target_dir, "remote", "add", "origin", "--", git_url])
-    _git(["-C", target_dir, "fetch", "--depth=100", "origin", f"refs/merge-requests/{iid}/head:refs/remotes/origin/mr"])
-    _git(["-C", target_dir, "fetch", "--depth=100", "origin", f"{target_branch}:refs/remotes/origin/target"])
+    _git(["-C", target_dir, "fetch", "--depth=100", "origin", "--", f"refs/merge-requests/{safe_iid}/head:refs/remotes/origin/mr"])
+    _git(["-C", target_dir, "fetch", "--depth=100", "origin", "--", f"{safe_branch}:refs/remotes/origin/target"])
     base = _git(["-C", target_dir, "merge-base", "refs/remotes/origin/target", "refs/remotes/origin/mr"]).stdout.strip()
-    _git(["-C", target_dir, "checkout", "-q", "-f", "refs/remotes/origin/mr"])
+    _git(["-C", target_dir, "checkout", "-q", "-f", "refs/remotes/origin/mr", "--"])
     return base
 
 
@@ -442,33 +513,61 @@ def handle_approval(payload: Dict[str, Any], token: Optional[str] = None) -> Dic
     head_sha = str((attrs.get("last_commit") or {}).get("id") or "").strip()
     if not head_sha:
         return {"auto_merge": False, "approver": approver, "approval_source": "rejected", "reason": "missing head_sha"}
-    status, mr = _gl_request("GET", f"/projects/{project_id}/merge_requests/{iid}", token)
-    author = str(((mr or {}).get("author") or {}).get("username") or "") if status == 200 else ""
-    target_branch = str((attrs.get("target_branch") or (mr or {}).get("target_branch") or "main"))
-    base_policy = fetch_target_policy(project_id, target_branch, token)
+    try:
+        head_sha = validate_commit_sha(head_sha)
+    except ValueError:
+        return {"auto_merge": False, "approver": approver, "approval_source": "rejected", "reason": "invalid head_sha"}
+    base_url = _base_url()
+    status, mr = _gl_request("GET", f"/projects/{project_id}/merge_requests/{iid}", token, base_url=base_url)
+    if status != 200 or not isinstance(mr, dict):
+        return {"auto_merge": False, "approver": approver, "approval_source": "api_error", "reason": f"failed to fetch MR (HTTP {status})"}
+    author = str((mr.get("author") or {}).get("username") or "")
+    target_branch = str((attrs.get("target_branch") or mr.get("target_branch") or "main"))
+    base_policy = fetch_target_policy(project_id, target_branch, token, base_url=base_url)
     policy_cfg = load_config_from_dict(base_policy or {}, source=f"gitlab:{target_branch}")
-    if bool((policy_cfg.get("rollout") or {}).get("freeze")):
+    if bool((policy_cfg.get("rollout") or {}).get("freeze")) or policy_cfg.get("corrupt_policy"):
         return {"auto_merge": False, "approver": approver, "approval_source": "rejected", "reason": "rollout frozen"}
-    owners_text = fetch_target_file(project_id, target_branch, "CODEOWNERS", token) or fetch_target_file(
-        project_id, target_branch, ".github/CODEOWNERS", token
-    )
+    owners_text = ""
+    owners_error = False
+    for candidate in ("CODEOWNERS", ".github/CODEOWNERS", "docs/CODEOWNERS"):
+        _st, text, state = fetch_target_file_status(project_id, target_branch, candidate, token, base_url=base_url)
+        if state == "error":
+            owners_error = True
+            break
+        if state == "ok" and text:
+            owners_text = text
+            break
+    if owners_error:
+        return {"auto_merge": False, "approver": approver, "approval_source": "api_error", "reason": "failed to fetch CODEOWNERS"}
     entries = parse_codeowners(owners_text)
     changed_files = [str(f) for f in (decision.get("files") or []) if str(f)]
+    if not changed_files:
+        c_status, changes_data = _gl_request(
+            "GET", f"/projects/{project_id}/merge_requests/{iid}/changes", token, base_url=base_url
+        )
+        if c_status == 200 and isinstance(changes_data, dict):
+            changed_files = [
+                str(ch.get("new_path") or ch.get("old_path") or "")
+                for ch in (changes_data.get("changes") or [])
+                if isinstance(ch, dict) and (ch.get("new_path") or ch.get("old_path"))
+            ]
     if changed_files:
         owners = all_owners(entries, changed_files)
     else:
         owners = {owner for _pattern, line_owners in entries for owner in line_owners}
+    require_codeowner = bool((policy_cfg.get("rollout") or {}).get("approval_requires_codeowner", True))
     allowed, source = approver_allowed(
         approver=approver,
         author=author,
         owners=owners,
-        require_codeowner=bool(policy_cfg.get("approval_requires_codeowner", True)),
+        require_codeowner=require_codeowner,
+        owners_error=owners_error,
     )
     result: Dict[str, Any] = {"approval_source": source, "approver": approver}
     if not allowed:
         result.update({"auto_merge": False, "reason": "approval rejected by CODEOWNER policy"})
         return result
-    result["merge"] = merge_when_pipeline_succeeds(project_id, iid, token, head_sha)
+    result["merge"] = merge_when_pipeline_succeeds(project_id, iid, token, head_sha, base_url=base_url)
     store.record_pr_event(iid, "approval", {"approver": approver, "source": source})
     result["auto_merge"] = bool(result.get("merge", {}).get("armed"))
     return result
@@ -491,7 +590,7 @@ def post_current_repo_mr(
     ws = os.path.abspath(workspace or ".")
     if "/" not in repo_full_name:
         raise ValueError("repo_full_name must be 'group/project'")
-    base_ref = str(target_branch or "main")
+    base_ref = validate_git_ref(str(target_branch or "main"))
     from tokensafe.review_github_app import _load_base_policy
 
     base_policy, policy_note = _load_base_policy(ws, base_ref)
@@ -605,6 +704,7 @@ def _make_gitlab_handler(webhook_secret: str) -> type:
 
     class _Handler(BaseHTTPRequestHandler):
         server_version = "TokenSafeGitLab/1.0"
+        timeout = 30
 
         def log_message(self, fmt: str, *args: Any) -> None:  # noqa: D401 - quiet server
             return
@@ -650,14 +750,16 @@ def _make_gitlab_handler(webhook_secret: str) -> type:
                 self.wfile.write(err)
                 return
             raw = self.rfile.read(length) if length > 0 else b""
+            keys: List[str] = []
             try:
                 payload = json.loads(raw.decode("utf-8") or "{}")
                 if not isinstance(payload, dict):
                     raise ValueError("JSON payload must be an object")
                 event = self.headers.get("X-Gitlab-Event", "")
-                from tokensafe.review_github_app import _remember_deliveries
+                from tokensafe.review_github_app import _forget_deliveries, _remember_deliveries
 
-                if not _remember_deliveries(delivery_keys(self.headers, raw)):
+                keys = delivery_keys(self.headers, raw)
+                if not _remember_deliveries(keys):
                     body = json.dumps({"received": True, "duplicate": True}).encode("utf-8")
                     self.send_response(200)
                 else:
@@ -665,9 +767,15 @@ def _make_gitlab_handler(webhook_secret: str) -> type:
                     body = json.dumps(result, ensure_ascii=False).encode("utf-8")
                     self.send_response(200)
             except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+                if keys:
+                    from tokensafe.review_github_app import _forget_deliveries
+                    _forget_deliveries(keys)
                 body = b'{"error":"invalid JSON payload"}'
                 self.send_response(400)
             except Exception:  # keep the webhook alive without leaking internals
+                if keys:
+                    from tokensafe.review_github_app import _forget_deliveries
+                    _forget_deliveries(keys)
                 body = b'{"error":"internal webhook error"}'
                 self.send_response(500)
             self.send_header("Content-Type", "application/json")

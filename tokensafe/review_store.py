@@ -15,26 +15,35 @@ repository code.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import os
 import re
 import sqlite3
 import threading
 import time
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, List, Optional
 
 from tokensafe.review_contracts import (
-    decision_core,
     new_outcome_id,
     verify_chain,
     wrap_decision,
 )
+from tokensafe.review_safety import append_jsonl_secure
 
-_SLUG_RE = re.compile(r"[^a-z0-9._-]+")
+_SLUG_RE = re.compile(r"[^a-z0-9_-]+")
+_MAX_NDJSON_BYTES = 25 * 1024 * 1024
 
 
 def _slug(value: str) -> str:
-    return _SLUG_RE.sub("-", str(value or "").strip().lower()).strip("-") or "repo"
+    raw = str(value or "").strip().lower()
+    if not raw or raw in (".", ".."):
+        raw = "repo"
+    # Strip leading dots/slashes/separators and collapse traversal segments.
+    cleaned = _SLUG_RE.sub("-", raw).strip("-._")
+    cleaned = cleaned or "repo"
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:8]
+    return f"{cleaned[:64]}-{digest}"
 
 
 def review_data_root() -> str:
@@ -55,9 +64,12 @@ class ReviewStore:
     def __init__(self, repo: str, root: Optional[str] = None):
         self.repo = str(repo or "repo")
         self.slug = _slug(self.repo)
-        self.root = os.path.abspath(root or review_data_root())
-        self.dir = os.path.join(self.root, self.slug)
-        os.makedirs(self.dir, exist_ok=True)
+        self.root = os.path.realpath(os.path.abspath(root or review_data_root()))
+        candidate_dir = os.path.realpath(os.path.join(self.root, self.slug))
+        if candidate_dir == self.root or not candidate_dir.startswith(self.root + os.sep):
+            raise ValueError(f"invalid review store path for repo {self.repo!r}")
+        self.dir = candidate_dir
+        os.makedirs(self.dir, mode=0o700, exist_ok=True)
         self.decisions_path = os.path.join(self.dir, "decisions.ndjson")
         self.outcomes_path = os.path.join(self.dir, "outcomes.ndjson")
         self.db_path = os.path.join(self.dir, "review.db")
@@ -81,7 +93,7 @@ class ReviewStore:
             fh = None
             self._lock_depth = 1
             try:
-                os.makedirs(self.dir, exist_ok=True)
+                os.makedirs(self.dir, mode=0o700, exist_ok=True)
                 fh = open(self._lock_path, "w", encoding="utf-8")
                 try:
                     import fcntl
@@ -103,7 +115,6 @@ class ReviewStore:
     # -- infrastructure -------------------------------------------------
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path, timeout=10)
-        conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA synchronous=NORMAL;")
         return conn
 
@@ -119,6 +130,10 @@ class ReviewStore:
 
     def _init_db(self) -> None:
         with self._lock, self._connection() as conn:
+            try:
+                conn.execute("PRAGMA journal_mode=WAL;")
+            except sqlite3.Error:
+                pass
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS decisions (
@@ -172,44 +187,37 @@ class ReviewStore:
 
     def _append_line(self, path: str, payload: Dict[str, Any]) -> None:
         line = json.dumps(payload, ensure_ascii=False, sort_keys=True) + "\n"
-        with open(path, "a", encoding="utf-8") as fh:
-            fh.write(line)
-            fh.flush()
-            try:
-                os.fsync(fh.fileno())
-            except OSError:
-                pass
+        append_jsonl_secure(path, line, max_bytes=_MAX_NDJSON_BYTES, backup_count=1, fsync=True)
 
     # -- decisions -------------------------------------------------------
+    def _last_decision_line(self) -> str:
+        if not os.path.isfile(self.decisions_path):
+            return ""
+        try:
+            with open(self.decisions_path, "rb") as fh:
+                fh.seek(0, os.SEEK_END)
+                size = fh.tell()
+                if size <= 0:
+                    return ""
+                pos = max(0, size - 8192)
+                while True:
+                    fh.seek(pos)
+                    chunk = fh.read(size - pos)
+                    lines = [ln.strip() for ln in chunk.decode("utf-8", "replace").splitlines() if ln.strip()]
+                    if pos == 0:
+                        return lines[-1] if lines else ""
+                    if len(lines) >= 2:
+                        return lines[-1]
+                    next_pos = max(0, pos - 16384)
+                    if next_pos == pos:
+                        return lines[-1] if lines else ""
+                    pos = next_pos
+        except OSError:
+            return ""
+
     def last_decision_hash(self) -> str:
         with self._cross_process_lock():
-            if not os.path.isfile(self.decisions_path):
-                return ""
-            last = ""
-            try:
-                with open(self.decisions_path, "rb") as fh:
-                    fh.seek(0, os.SEEK_END)
-                    size = fh.tell()
-                    if size <= 0:
-                        return ""
-                    pos = max(0, size - 8192)
-                    while True:
-                        fh.seek(pos)
-                        chunk = fh.read(size - pos)
-                        lines = [ln.strip() for ln in chunk.decode("utf-8", "replace").splitlines() if ln.strip()]
-                        if pos == 0:
-                            last = lines[-1] if lines else ""
-                            break
-                        if len(lines) >= 2:
-                            last = lines[-1]
-                            break
-                        next_pos = max(0, pos - 16384)
-                        if next_pos == pos:
-                            last = lines[-1] if lines else ""
-                            break
-                        pos = next_pos
-            except OSError:
-                return ""
+            last = self._last_decision_line()
             if not last:
                 return ""
             try:
@@ -223,7 +231,17 @@ class ReviewStore:
             existing = self.get_decision(str(record.get("decision_id") or ""))
             if existing:
                 return existing
-            chained = wrap_decision(record, self.last_decision_hash())
+            last_line = self._last_decision_line()
+            prev_hash = ""
+            if last_line:
+                try:
+                    parsed = json.loads(last_line)
+                    prev_hash = str(parsed.get("entry_hash") or "")
+                except json.JSONDecodeError as exc:
+                    raise ValueError(f"decisions log tail is corrupt; refusing to reset hash chain: {exc}") from exc
+                if not prev_hash:
+                    raise ValueError("decisions log tail is missing entry_hash; refusing to reset hash chain")
+            chained = wrap_decision(record, prev_hash)
             self._append_line(self.decisions_path, chained)
             with self._connection() as conn:
                 conn.execute(
@@ -252,7 +270,7 @@ class ReviewStore:
             return {}
         with self._lock, self._connection() as conn:
             row = conn.execute(
-                "SELECT payload FROM decisions WHERE decision_id = ?;", (decision_id,)
+                "SELECT payload FROM decisions WHERE repo = ? AND decision_id = ?;", (self.repo, decision_id)
             ).fetchone()
         if not row:
             return {}
@@ -294,8 +312,8 @@ class ReviewStore:
     def decisions(self, limit: int = 200) -> List[Dict[str, Any]]:
         with self._lock, self._connection() as conn:
             rows = conn.execute(
-                "SELECT payload FROM decisions ORDER BY rowid DESC LIMIT ?;",
-                (max(1, int(limit)),),
+                "SELECT payload FROM decisions WHERE repo = ? ORDER BY rowid DESC LIMIT ?;",
+                (self.repo, max(1, int(limit))),
             ).fetchall()
         out: List[Dict[str, Any]] = []
         for (payload,) in rows:
@@ -308,7 +326,7 @@ class ReviewStore:
     def verify(self) -> List[str]:
         """Re-read the NDJSON chain and verify every link."""
         records: List[Dict[str, Any]] = []
-        with self._lock:
+        with self._cross_process_lock():
             if not os.path.isfile(self.decisions_path):
                 return []
             try:
@@ -325,6 +343,80 @@ class ReviewStore:
                 return [f"cannot read decisions: {exc}"]
         return verify_chain(records)
 
+    def rebuild_index(self) -> Dict[str, int]:
+        """Rebuild SQLite index tables from append-only NDJSON sources."""
+        decisions_loaded = 0
+        outcomes_loaded = 0
+        with self._cross_process_lock(), self._connection() as conn:
+            conn.execute("DELETE FROM decisions WHERE repo = ?;", (self.repo,))
+            conn.execute("DELETE FROM outcomes WHERE repo = ?;", (self.repo,))
+            if os.path.isfile(self.decisions_path):
+                with open(self.decisions_path, "r", encoding="utf-8") as fh:
+                    for line in fh:
+                        line = line.strip()
+                        if not line:
+                            continue
+                        try:
+                            chained = json.loads(line)
+                        except json.JSONDecodeError:
+                            continue
+                        if not isinstance(chained, dict) or not chained.get("decision_id"):
+                            continue
+                        conn.execute(
+                            "INSERT OR REPLACE INTO decisions "
+                            "(decision_id, ts, repo, pr, tier, stage, action, policy_hash, evaluator, prev_hash, entry_hash, payload) "
+                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);",
+                            (
+                                str(chained.get("decision_id") or ""),
+                                int(chained.get("ts") or 0),
+                                str(chained.get("repo") or self.repo),
+                                int(chained.get("pr") or 0),
+                                str(chained.get("tier") or ""),
+                                str(chained.get("stage") or ""),
+                                str(chained.get("action") or ""),
+                                str(chained.get("policy_hash") or ""),
+                                str(chained.get("evaluator") or ""),
+                                str(chained.get("prev_hash") or ""),
+                                str(chained.get("entry_hash") or ""),
+                                json.dumps(chained, ensure_ascii=False, sort_keys=True),
+                            ),
+                        )
+                        decisions_loaded += 1
+            if os.path.isfile(self.outcomes_path):
+                with open(self.outcomes_path, "r", encoding="utf-8") as fh:
+                    for line in fh:
+                        line = line.strip()
+                        if not line:
+                            continue
+                        try:
+                            rec = json.loads(line)
+                        except json.JSONDecodeError:
+                            continue
+                        if not isinstance(rec, dict) or not rec.get("decision_id"):
+                            continue
+                        conn.execute(
+                            "INSERT OR REPLACE INTO outcomes "
+                            "(decision_id, outcome_id, repo, pr, tier, state, merged_at, reverted, hotfix, incident, returned, updated_at, payload) "
+                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);",
+                            (
+                                str(rec.get("decision_id") or ""),
+                                str(rec.get("outcome_id") or ""),
+                                str(rec.get("repo") or self.repo),
+                                int(rec.get("pr") or 0),
+                                str(rec.get("tier") or ""),
+                                str(rec.get("state") or "merged"),
+                                int(rec.get("merged_at") or 0),
+                                int(bool(rec.get("reverted"))),
+                                int(bool(rec.get("hotfix"))),
+                                int(bool(rec.get("incident"))),
+                                int(bool(rec.get("returned"))),
+                                int(rec.get("updated_at") or 0),
+                                json.dumps(rec, ensure_ascii=False, sort_keys=True),
+                            ),
+                        )
+                        outcomes_loaded += 1
+        return {"decisions": decisions_loaded, "outcomes": outcomes_loaded}
+
     def chain_head(self) -> str:
         return self.last_decision_hash()[:16]
 
@@ -334,7 +426,8 @@ class ReviewStore:
         record = dict(record)
         record.setdefault("outcome_id", new_outcome_id())
         record["updated_at"] = int(record.get("updated_at") or time.time())
-        with self._lock:
+        record["repo"] = str(record.get("repo") or self.repo)
+        with self._cross_process_lock():
             self._append_line(self.outcomes_path, record)
             with self._connection() as conn:
                 conn.execute(
@@ -344,11 +437,12 @@ class ReviewStore:
                     "ON CONFLICT(decision_id) DO UPDATE SET "
                     "outcome_id=excluded.outcome_id, state=excluded.state, merged_at=excluded.merged_at, "
                     "reverted=excluded.reverted, hotfix=excluded.hotfix, incident=excluded.incident, "
-                    "returned=excluded.returned, updated_at=excluded.updated_at, payload=excluded.payload;",
+                    "returned=excluded.returned, updated_at=excluded.updated_at, payload=excluded.payload "
+                    "WHERE outcomes.repo = excluded.repo;",
                     (
                         str(record.get("decision_id") or ""),
                         str(record.get("outcome_id") or ""),
-                        str(record.get("repo") or self.repo),
+                        record["repo"],
                         int(record.get("pr") or 0),
                         str(record.get("tier") or ""),
                         str(record.get("state") or "merged"),
@@ -366,7 +460,7 @@ class ReviewStore:
     def get_outcome(self, decision_id: str) -> Dict[str, Any]:
         with self._lock, self._connection() as conn:
             row = conn.execute(
-                "SELECT payload FROM outcomes WHERE decision_id = ?;", (decision_id,)
+                "SELECT payload FROM outcomes WHERE repo = ? AND decision_id = ?;", (self.repo, decision_id)
             ).fetchone()
         if not row:
             return {}
@@ -376,10 +470,10 @@ class ReviewStore:
             return {}
 
     def outcomes(self, limit: int = 500, tier: str = "") -> List[Dict[str, Any]]:
-        query = "SELECT payload FROM outcomes"
-        params: List[Any] = []
+        query = "SELECT payload FROM outcomes WHERE repo = ?"
+        params: List[Any] = [self.repo]
         if tier:
-            query += " WHERE tier = ?"
+            query += " AND tier = ?"
             params.append(tier)
         query += " ORDER BY updated_at DESC LIMIT ?;"
         params.append(max(1, int(limit)))
@@ -395,7 +489,7 @@ class ReviewStore:
 
     # -- PR events (ROI counting) ---------------------------------------
     def record_pr_event(self, pr: int, kind: str, payload: Dict[str, Any]) -> None:
-        with self._lock, self._connection() as conn:
+        with self._cross_process_lock(), self._connection() as conn:
             conn.execute(
                 "INSERT INTO pr_events (repo, pr, kind, ts, payload) VALUES (?, ?, ?, ?, ?);",
                 (
@@ -428,14 +522,21 @@ class ReviewStore:
             counts = {
                 row[0]: int(row[1])
                 for row in conn.execute(
-                    "SELECT tier, COUNT(*) FROM decisions GROUP BY tier;"
+                    "SELECT tier, COUNT(*) FROM decisions WHERE repo = ? GROUP BY tier;",
+                    (self.repo,),
                 ).fetchall()
             }
-            merged = int(conn.execute("SELECT COUNT(*) FROM outcomes WHERE state = 'merged';").fetchone()[0])
+            merged = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM outcomes WHERE repo = ? AND state = 'merged';",
+                    (self.repo,),
+                ).fetchone()[0]
+            )
             dirty = int(
                 conn.execute(
-                    "SELECT COUNT(*) FROM outcomes WHERE state='merged' "
-                    "AND (reverted=1 OR hotfix=1 OR incident=1);"
+                    "SELECT COUNT(*) FROM outcomes WHERE repo = ? AND state='merged' "
+                    "AND (reverted=1 OR hotfix=1 OR incident=1);",
+                    (self.repo,),
                 ).fetchone()[0]
             )
         return {

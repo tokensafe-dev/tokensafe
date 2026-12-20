@@ -100,12 +100,20 @@ def apply_hotfix(
     changed_files: Sequence[str],
     ref: str = "",
     window_days: Optional[int] = None,
+    commit_ts: Optional[int] = None,
 ) -> Dict[str, Any]:
     """A post-merge fix touching the same files is a hotfix signal."""
     if outcome.get("reverted"):
         return outcome
     if not is_hotfix_message(message):
         return outcome
+    if window_days is not None:
+        merged_at = int(outcome.get("merged_at") or 0)
+        if merged_at > 0:
+            import time as _time
+            ts = int(commit_ts if commit_ts is not None else _time.time())
+            if ts > merged_at + max(1, int(window_days)) * 86400:
+                return outcome
     if not same_file_overlap(outcome.get("files") or [], changed_files):
         return outcome
     updated = dict(outcome)

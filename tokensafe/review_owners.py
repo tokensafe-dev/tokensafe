@@ -145,6 +145,7 @@ def approver_allowed(
     owners: Set[str],
     require_codeowner: bool = True,
     known_team_members: Optional[Set[str]] = None,
+    owners_error: bool = False,
 ) -> Tuple[bool, str]:
     """Approval policy: never the author/bot; CODEOWNER when available.
 
@@ -155,6 +156,8 @@ def approver_allowed(
     if not login or is_bot(login):
         return False, "rejected"
     if login.lower() == str(author or "").strip().lower():
+        return False, "rejected"
+    if owners_error:
         return False, "rejected"
     if not require_codeowner:
         return True, "any_approver"
@@ -182,11 +185,22 @@ _HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 
 
 def _review_data_dir(workspace: str) -> str:
-    base = os.environ.get("TOKENSAFE_REVIEW_DATA_DIR") or os.path.join(
-        os.path.expanduser("~"), ".tokensafe", "review"
+    import hashlib
+
+    base = os.path.realpath(
+        os.path.abspath(
+            os.environ.get("TOKENSAFE_REVIEW_DATA_DIR")
+            or os.path.join(os.path.expanduser("~"), ".tokensafe", "review")
+        )
     )
-    slug = re.sub(r"[^A-Za-z0-9_.-]+", "-", os.path.basename(os.path.abspath(workspace or "."))).strip("-")
-    return os.path.join(base, slug or "repo")
+    ws_real = os.path.realpath(os.path.abspath(workspace or "."))
+    name = re.sub(r"[^a-z0-9_-]+", "-", os.path.basename(ws_real).lower()).strip("-._") or "repo"
+    digest = hashlib.sha256(ws_real.encode("utf-8")).hexdigest()[:8]
+    slug = f"{name[:64]}-{digest}"
+    target = os.path.realpath(os.path.join(base, slug))
+    if target == base or not target.startswith(base + os.sep):
+        raise ValueError(f"invalid review data dir for workspace {workspace!r}")
+    return target
 
 
 def _cache_path(workspace: str) -> str:
@@ -299,17 +313,28 @@ def blame_owners(
     base_ref: str = "",
 ) -> List[str]:
     """Rank logins by how many changed lines they last touched (git blame)."""
+    from tokensafe.review_safety import validate_git_ref
+
     counts: Dict[str, int] = {}
+    safe_base_ref = ""
+    if base_ref:
+        try:
+            safe_base_ref = validate_git_ref(base_ref)
+        except ValueError:
+            return []
     seen = 0
     for rel, ranges in changes.items():
         if seen >= max_files:
             break
+        rel_str = str(rel or "").strip()
+        if not rel_str or rel_str.startswith("-") or "\x00" in rel_str:
+            continue
         seen += 1
         for start, end in ranges[:max_ranges]:
-            cmd = ["git", "-C", os.path.abspath(workspace), "blame", "--porcelain", "-L", f"{start},{end}"]
-            if base_ref:
-                cmd.append(base_ref)
-            cmd.extend(["--", rel])
+            cmd = ["git", "-C", os.path.abspath(workspace), "blame", "--porcelain", "-L", f"{int(start)},{int(end)}"]
+            if safe_base_ref:
+                cmd.append(safe_base_ref)
+            cmd.extend(["--", rel_str])
             try:
                 proc = subprocess.run(
                     cmd,
@@ -379,13 +404,15 @@ def route_reviewers(
     files = [str(f) for f in changed_files or [] if str(f)]
     codeowners: List[str] = []
     source = "none"
+    codeowners_error = ""
     path = find_codeowners_file(workspace)
     if path:
         try:
             with open(path, "r", encoding="utf-8", errors="replace") as fh:
                 entries = parse_codeowners(fh.read())
-        except OSError:
+        except OSError as exc:
             entries = []
+            codeowners_error = str(exc)
         codeowners = sorted(all_owners(entries, files))
         if codeowners:
             source = "codeowners"
@@ -402,9 +429,12 @@ def route_reviewers(
         open_counts=open_counts,
         exclude_bots=exclude_bots,
     )
-    return {
+    out: Dict[str, Any] = {
         "source": source,
         "candidates": candidates,
         "reviewers": reviewers,
         "teams": [c for c in codeowners if "/" in c],
     }
+    if codeowners_error:
+        out["codeowners_error"] = codeowners_error
+    return out

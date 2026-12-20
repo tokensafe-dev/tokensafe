@@ -37,6 +37,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from tokensafe.review_brief import STICKY_COMMENT_MARKER, extract_verdict_hash, render_markdown
 from tokensafe.review_gate import ReviewReport, evaluate_review
 from tokensafe.review_policy import check_access, load_config_from_dict
+from tokensafe.review_safety import NoRedirectHandler, validate_commit_sha, validate_git_ref
 
 _TIER_LABELS = ("tokensafe:tier-0", "tokensafe:tier-1", "tokensafe:tier-2")
 _CHECK_NAME = "TokenSafe Review Gate"
@@ -135,7 +136,11 @@ def _gh_request(
 
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        if getattr(urllib.request.urlopen, "__module__", "") == "urllib.request":
+            cm = urllib.request.build_opener(NoRedirectHandler()).open(req, timeout=timeout)
+        else:
+            cm = urllib.request.urlopen(req, timeout=timeout)
+        with cm as resp:
             raw = resp.read().decode("utf-8", errors="replace")
             return resp.status, (json.loads(raw) if raw.strip() else {})
     except urllib.error.HTTPError as err:
@@ -145,6 +150,8 @@ def _gh_request(
         except json.JSONDecodeError:
             parsed = {"message": raw or str(err)}
         return err.code, parsed
+    except (urllib.error.URLError, OSError, TimeoutError, json.JSONDecodeError) as exc:
+        return 0, {"message": str(exc)}
 
 
 def get_installation_token(
@@ -254,7 +261,26 @@ def build_github_check_payload(report: ReviewReport, head_sha: str) -> Dict[str,
     }
 
 
-def _upsert_sticky_comment(owner: str, repo: str, pr_number: int, token: str, body_md: str) -> Dict[str, Any]:
+def _comment_author_trusted(comment: Dict[str, Any], bot_login: str = "") -> bool:
+    user = comment.get("user")
+    if not isinstance(user, dict):
+        return False
+    login = str(user.get("login") or "").strip().lower()
+    user_type = str(user.get("type") or "").strip()
+    if bot_login and login:
+        return login == bot_login.lower()
+    return user_type == "Bot" or login.endswith("[bot]")
+
+
+def _upsert_sticky_comment(
+    owner: str,
+    repo: str,
+    pr_number: int,
+    token: str,
+    body_md: str,
+    *,
+    bot_login: str = "",
+) -> Dict[str, Any]:
     base = _github_api_base()
     list_url = f"{base}/repos/{owner}/{repo}/issues/{pr_number}/comments?per_page=100"
     status, comments = _gh_request("GET", list_url, token)
@@ -262,7 +288,11 @@ def _upsert_sticky_comment(owner: str, repo: str, pr_number: int, token: str, bo
     existing_body = ""
     if status == 200 and isinstance(comments, list):
         for c in comments:
-            if isinstance(c, dict) and STICKY_COMMENT_MARKER in str(c.get("body") or ""):
+            if (
+                isinstance(c, dict)
+                and STICKY_COMMENT_MARKER in str(c.get("body") or "")
+                and _comment_author_trusted(c, bot_login)
+            ):
                 existing_id = c.get("id")
                 existing_body = str(c.get("body") or "")
                 break
@@ -443,26 +473,75 @@ def _git_auth_env(token: str) -> Dict[str, str]:
 
 
 def _load_base_policy(workspace: str, base_ref: str) -> Tuple[Optional[Dict[str, Any]], str]:
-    """Read `.tokensafe/review.json` from the BASE commit, never from the PR head."""
+    """Read `.tokensafe/review.json` from the BASE commit, never from the PR head.
+
+    Absent file returns `(None, ...)` (defaults apply). Corrupt/non-object JSON
+    or invalid ref fails closed (`corrupt_policy=True`, `mode='enforce'`, `freeze=True`).
+    """
     if not base_ref:
         return None, "missing base ref"
     try:
+        safe_ref = validate_git_ref(base_ref)
+    except ValueError as exc:
+        return (
+            {
+                "mode": "enforce",
+                "auto_merge_tier0": False,
+                "rollout": {"freeze": True, "freeze_reason": f"invalid base ref: {exc}"},
+                "corrupt_policy": True,
+                "policy_error": f"invalid base ref: {exc}",
+            },
+            f"invalid base ref: {exc}",
+        )
+    try:
         proc = subprocess.run(
-            ["git", "-C", workspace, "show", f"{base_ref}:.tokensafe/review.json"],
+            ["git", "-C", workspace, "show", "--end-of-options", f"{safe_ref}:.tokensafe/review.json"],
             capture_output=True,
             text=True,
             timeout=15,
             check=False,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
-        return None, f"base policy unreadable: {exc}"
+        reason = f"base policy unreadable: {exc}"
+        return (
+            {
+                "mode": "enforce",
+                "auto_merge_tier0": False,
+                "rollout": {"freeze": True, "freeze_reason": reason},
+                "corrupt_policy": True,
+                "policy_error": reason,
+            },
+            reason,
+        )
     if proc.returncode != 0 or not (proc.stdout or "").strip():
         return None, "base policy absent (defaults apply)"
     try:
         raw = json.loads(proc.stdout)
-    except json.JSONDecodeError:
-        return None, "base policy is not valid JSON (defaults apply)"
-    return (raw if isinstance(raw, dict) else None), "" if isinstance(raw, dict) else "base policy is not an object"
+    except json.JSONDecodeError as exc:
+        reason = f"base policy is not valid JSON (failing closed): {exc}"
+        return (
+            {
+                "mode": "enforce",
+                "auto_merge_tier0": False,
+                "rollout": {"freeze": True, "freeze_reason": reason},
+                "corrupt_policy": True,
+                "policy_error": reason,
+            },
+            reason,
+        )
+    if not isinstance(raw, dict):
+        reason = "base policy is not a JSON object (failing closed)"
+        return (
+            {
+                "mode": "enforce",
+                "auto_merge_tier0": False,
+                "rollout": {"freeze": True, "freeze_reason": reason},
+                "corrupt_policy": True,
+                "policy_error": reason,
+            },
+            reason,
+        )
+    return raw, ""
 
 
 def _fetch_ci_evidence(owner: str, repo: str, head_sha: str, token: str) -> Dict[str, Any]:
@@ -514,9 +593,20 @@ def _fetch_ci_evidence(owner: str, repo: str, head_sha: str, token: str) -> Dict
 
 def _clone_pr_workspace(clone_url: str, token: str, base_sha: str, head_sha: str, target_dir: str) -> None:
     """Clone PR head and base into an isolated temporary directory."""
+    safe_url = str(clone_url or "").strip()
+    if (
+        not safe_url
+        or safe_url.startswith("-")
+        or safe_url.lower().startswith("file://")
+        or "ext::" in safe_url.lower()
+    ):
+        raise ValueError(f"Unsafe GitHub clone URL: {safe_url!r}")
+    safe_base = validate_commit_sha(base_sha)
+    safe_head = validate_commit_sha(head_sha)
     env = _git_auth_env(token)
+    git_sec = ["git", "-c", "protocol.ext.allow=never", "-c", "protocol.file.allow=never"]
     subprocess.run(
-        ["git", "init", target_dir],
+        [*git_sec, "init", "--", target_dir],
         check=True,
         capture_output=True,
         text=True,
@@ -524,7 +614,7 @@ def _clone_pr_workspace(clone_url: str, token: str, base_sha: str, head_sha: str
         env=env,
     )
     subprocess.run(
-        ["git", "-C", target_dir, "remote", "add", "origin", clone_url],
+        [*git_sec, "-C", target_dir, "remote", "add", "origin", "--", safe_url],
         check=True,
         capture_output=True,
         text=True,
@@ -532,7 +622,7 @@ def _clone_pr_workspace(clone_url: str, token: str, base_sha: str, head_sha: str
         env=env,
     )
     subprocess.run(
-        ["git", "-C", target_dir, "fetch", "--depth=1", "origin", base_sha, head_sha],
+        [*git_sec, "-C", target_dir, "fetch", "--depth=50", "origin", "--", safe_base, safe_head],
         check=True,
         capture_output=True,
         text=True,
@@ -540,7 +630,7 @@ def _clone_pr_workspace(clone_url: str, token: str, base_sha: str, head_sha: str
         env=env,
     )
     subprocess.run(
-        ["git", "-C", target_dir, "checkout", "--force", head_sha],
+        [*git_sec, "-C", target_dir, "checkout", "--force", safe_head, "--"],
         check=True,
         capture_output=True,
         text=True,
@@ -587,9 +677,9 @@ def _store_for(repo_full: str):
     return ReviewStore(repo_full or "repo")
 
 
-def _pr_file_names(owner: str, repo: str, pr_number: int, token: str) -> List[str]:
+def _pr_file_names_checked(owner: str, repo: str, pr_number: int, token: str) -> Tuple[List[str], bool]:
     if not token or not pr_number:
-        return []
+        return [], False
     names: List[str] = []
     for page in range(1, 31):
         suffix = f"&page={page}" if page > 1 else ""
@@ -599,7 +689,7 @@ def _pr_file_names(owner: str, repo: str, pr_number: int, token: str) -> List[st
             token,
         )
         if status != 200 or not isinstance(data, list):
-            break
+            return names, False
         for item in data:
             if isinstance(item, dict):
                 name = str(item.get("filename") or "")
@@ -607,27 +697,44 @@ def _pr_file_names(owner: str, repo: str, pr_number: int, token: str) -> List[st
                     names.append(name)
         if len(data) < 100:
             break
+    return names, True
+
+
+def _pr_file_names(owner: str, repo: str, pr_number: int, token: str) -> List[str]:
+    names, _ok = _pr_file_names_checked(owner, repo, pr_number, token)
     return names
 
 
-def _fetch_base_file(owner: str, repo: str, ref: str, path: str, token: str) -> str:
-    """Read a file from the base ref via the contents API (CODEOWNERS, policy)."""
+def _fetch_base_file_status(owner: str, repo: str, ref: str, path: str, token: str) -> Tuple[int, str, str]:
+    """Read a base-ref file via contents API.
+
+    Returns (http_status, text, state) where state is 'ok', 'not_found' (404 only),
+    or 'error' (403/429/5xx/network/decode error).
+    """
     if not (owner and repo and ref and path and token):
-        return ""
+        return 0, "", "error"
     status, data = _gh_request(
         "GET",
         f"{_github_api_base()}/repos/{owner}/{repo}/contents/{urllib.parse.quote(path)}?ref={urllib.parse.quote(ref)}",
         token,
     )
+    if status == 404:
+        return 404, "", "not_found"
     if status != 200 or not isinstance(data, dict):
-        return ""
+        return status, "", "error"
     encoded = str(data.get("content") or "").replace("\n", "")
     if not encoded:
-        return ""
+        return status, "", "ok"
     try:
-        return base64.b64decode(encoded).decode("utf-8", "replace")
+        return status, base64.b64decode(encoded).decode("utf-8", "replace"), "ok"
     except (ValueError, TypeError):
-        return ""
+        return status, "", "error"
+
+
+def _fetch_base_file(owner: str, repo: str, ref: str, path: str, token: str) -> str:
+    """Read a file from the base ref via the contents API (CODEOWNERS, policy)."""
+    _status, text, state = _fetch_base_file_status(owner, repo, ref, path, token)
+    return text if state == "ok" else ""
 
 
 def handle_pr_closed_event(payload: Dict[str, Any], token: Optional[str] = None) -> Dict[str, Any]:
@@ -778,19 +885,50 @@ def handle_review_event(payload: Dict[str, Any], token: Optional[str] = None) ->
 
     token = _payload_token(payload, token)
     base_sha = str((pr.get("base") or {}).get("sha") or "")
-    files = _pr_file_names(owner, repo, number, token)
+    files, files_ok = _pr_file_names_checked(owner, repo, number, token)
+    if not files_ok:
+        result["approval_source"] = "api_error"
+        result["auto_merge"] = False
+        result["reason"] = "failed to fetch PR changed files"
+        return result
     codeowners_text = ""
+    codeowners_error = False
     for path in (".github/CODEOWNERS", "CODEOWNERS", "docs/CODEOWNERS"):
-        codeowners_text = _fetch_base_file(owner, repo, base_sha, path, token)
-        if codeowners_text:
+        _st, text, state = _fetch_base_file_status(owner, repo, base_sha, path, token)
+        if state == "error":
+            codeowners_error = True
             break
+        if state == "ok" and text:
+            codeowners_text = text
+            break
+    if codeowners_error:
+        result["approval_source"] = "api_error"
+        result["auto_merge"] = False
+        result["reason"] = "failed to fetch CODEOWNERS from base ref"
+        return result
     owners = all_owners(parse_codeowners(codeowners_text), files) if codeowners_text else set()
-    policy_text = _fetch_base_file(owner, repo, base_sha, ".tokensafe/review.json", token)
-    try:
-        policy = json.loads(policy_text) if policy_text.strip() else {}
-    except json.JSONDecodeError:
+    _pst, policy_text, policy_state = _fetch_base_file_status(owner, repo, base_sha, ".tokensafe/review.json", token)
+    if policy_state == "error":
+        result["approval_source"] = "policy_error"
+        result["auto_merge"] = False
+        result["reason"] = "failed to fetch .tokensafe/review.json from base ref"
+        return result
+    if policy_state == "ok" and policy_text.strip():
+        try:
+            policy = json.loads(policy_text)
+        except json.JSONDecodeError:
+            result["approval_source"] = "policy_error"
+            result["auto_merge"] = False
+            result["reason"] = "invalid JSON in base .tokensafe/review.json"
+            return result
+        if not isinstance(policy, dict):
+            result["approval_source"] = "policy_error"
+            result["auto_merge"] = False
+            result["reason"] = "base .tokensafe/review.json must be a JSON object"
+            return result
+    else:
         policy = {}
-    cfg = load_config_from_dict(policy if isinstance(policy, dict) else {})
+    cfg = load_config_from_dict(policy)
     if (cfg.get("rollout") or {}).get("freeze"):
         result["approval_source"] = "frozen"
         result["auto_merge"] = False
@@ -802,6 +940,7 @@ def handle_review_event(payload: Dict[str, Any], token: Optional[str] = None) ->
         author=str(((pr.get("user") or {})).get("login") or ""),
         owners=owners,
         require_codeowner=require_codeowner,
+        owners_error=codeowners_error,
     )
     result["approval_source"] = source
     if not allowed or is_bot(login):
@@ -1132,6 +1271,15 @@ def _remember_deliveries(delivery_ids: Sequence[str]) -> bool:
     return True
 
 
+def _forget_deliveries(delivery_ids: Sequence[str]) -> None:
+    ids = [item for item in delivery_ids if item]
+    if not ids:
+        return
+    with _DELIVERY_LOCK:
+        for item in ids:
+            _DELIVERIES.pop(item, None)
+
+
 def _remember_delivery(delivery_id: str) -> bool:
     """Return False when this X-GitHub-Delivery id was already accepted."""
     return _remember_deliveries([delivery_id])
@@ -1158,6 +1306,7 @@ def _inline_mode() -> bool:
 
 class _WebhookHandler(BaseHTTPRequestHandler):
     server_version = "TokenSafeGitHubApp/1.0"
+    timeout = 30
 
     def log_message(self, fmt: str, *args: Any) -> None:
         return
@@ -1215,21 +1364,25 @@ class _WebhookHandler(BaseHTTPRequestHandler):
             self._send_json(200, {"ignored": True, "event": event})
             return
 
-        delivery = (self.headers.get("X-GitHub-Delivery") or "").strip()
-        if not _remember_delivery(delivery):
-            self._send_json(200, {"duplicate": True, "delivery": delivery})
-            return
-
         try:
             payload = json.loads(raw_body.decode("utf-8"))
         except (json.JSONDecodeError, UnicodeDecodeError):
             self._send_json(400, {"error": "invalid JSON payload"})
+            return
+        if not isinstance(payload, dict):
+            self._send_json(400, {"error": "JSON payload must be an object"})
+            return
+
+        delivery = (self.headers.get("X-GitHub-Delivery") or "").strip()
+        if not _remember_delivery(delivery):
+            self._send_json(200, {"duplicate": True, "delivery": delivery})
             return
 
         if _inline_mode():
             try:
                 res = dispatch_webhook_event(event, payload)
             except Exception:
+                _forget_deliveries([delivery])
                 self._send_json(500, {"error": "internal webhook error"})
                 return
             self._send_json(200, res)
@@ -1238,6 +1391,7 @@ class _WebhookHandler(BaseHTTPRequestHandler):
         try:
             _WEBHOOK_QUEUE.put_nowait({"event": event, "payload": payload})
         except queue.Full:
+            _forget_deliveries([delivery])
             self._send_json(503, {"error": "queue full"})
             return
         self._send_json(202, {"queued": True, "event": event, "delivery": delivery})

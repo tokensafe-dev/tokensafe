@@ -463,7 +463,7 @@ class TestGitHubAppHardening(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             with patch("tokensafe.review_github_app.subprocess.run", side_effect=fake_run):
                 review_github_app._clone_pr_workspace(
-                    "https://github.com/acme/web.git", "ghs_supersecret", "base1", "head1", tmp
+                    "https://github.com/acme/web.git", "ghs_supersecret", "a" * 40, "b" * 40, tmp
                 )
         self.assertTrue(calls)
         for argv, _kwargs in calls:

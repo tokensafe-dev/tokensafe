@@ -4,15 +4,44 @@
     {
       "id": "deps.manifest_without_lock",
       "tier": "tier_2",
-      "reason": "Dependency manifest changed without its lockfile",
-      "path_basenames": [
-        "package.json", "pyproject.toml", "go.mod", "gemfile", "composer.json",
-        "cargo.toml", "requirements.txt"
-      ],
-      "requires_no_path_basenames": [
-        "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "bun.lock", "bun.lockb",
-        "poetry.lock", "uv.lock", "pdm.lock", "go.sum", "gemfile.lock", "composer.lock", "cargo.lock"
-      ]
+      "reason": "JS/TS dependency manifest changed without its lockfile",
+      "path_basenames": ["package.json"],
+      "requires_no_path_basenames": ["package-lock.json", "yarn.lock", "pnpm-lock.yaml", "bun.lock", "bun.lockb"]
+    },
+    {
+      "id": "deps.manifest_without_lock",
+      "tier": "tier_2",
+      "reason": "Python dependency manifest changed without its lockfile",
+      "path_basenames": ["pyproject.toml", "requirements.txt"],
+      "requires_no_path_basenames": ["poetry.lock", "uv.lock", "pdm.lock", "requirements.lock"]
+    },
+    {
+      "id": "deps.manifest_without_lock",
+      "tier": "tier_2",
+      "reason": "Go module manifest changed without go.sum",
+      "path_basenames": ["go.mod"],
+      "requires_no_path_basenames": ["go.sum"]
+    },
+    {
+      "id": "deps.manifest_without_lock",
+      "tier": "tier_2",
+      "reason": "Ruby Gemfile changed without Gemfile.lock",
+      "path_basenames": ["gemfile"],
+      "requires_no_path_basenames": ["gemfile.lock"]
+    },
+    {
+      "id": "deps.manifest_without_lock",
+      "tier": "tier_2",
+      "reason": "PHP composer.json changed without composer.lock",
+      "path_basenames": ["composer.json"],
+      "requires_no_path_basenames": ["composer.lock"]
+    },
+    {
+      "id": "deps.manifest_without_lock",
+      "tier": "tier_2",
+      "reason": "Rust Cargo.toml changed without Cargo.lock",
+      "path_basenames": ["cargo.toml"],
+      "requires_no_path_basenames": ["cargo.lock"]
     },
     {
       "id": "deps.range_widened",

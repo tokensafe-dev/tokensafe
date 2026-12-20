@@ -494,9 +494,12 @@ class TestGitHubEventHandlers(_StoreCase):
                 "user": {"login": "bob"},
             },
         }
-        with patch("tokensafe.review_github_app._pr_file_names", return_value=["app/core.py"]), patch(
-            "tokensafe.review_github_app._fetch_base_file",
-            side_effect=["* @alice\n", '{"rollout": {"stage": "approval"}}'],
+        with patch("tokensafe.review_github_app._pr_file_names_checked", return_value=(["app/core.py"], True)), patch(
+            "tokensafe.review_github_app._fetch_base_file_status",
+            side_effect=[
+                (200, "* @alice\n", "ok"),
+                (200, '{"rollout": {"stage": "approval"}}', "ok"),
+            ],
         ), patch(
             "tokensafe.review_github_app._enable_auto_merge", return_value={"status": 200}
         ) as merge:
@@ -531,9 +534,12 @@ class TestGitHubEventHandlers(_StoreCase):
                 "user": {"login": "bob"},
             },
         }
-        with patch("tokensafe.review_github_app._pr_file_names", return_value=["app/core.py"]), patch(
-            "tokensafe.review_github_app._fetch_base_file",
-            side_effect=["* @alice\n", "{}"],
+        with patch("tokensafe.review_github_app._pr_file_names_checked", return_value=(["app/core.py"], True)), patch(
+            "tokensafe.review_github_app._fetch_base_file_status",
+            side_effect=[
+                (200, "* @alice\n", "ok"),
+                (200, "{}", "ok"),
+            ],
         ), patch(
             "tokensafe.review_github_app._enable_auto_merge", return_value={"status": 200}
         ) as merge:

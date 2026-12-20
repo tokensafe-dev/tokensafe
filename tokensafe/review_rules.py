@@ -12,27 +12,36 @@ from __future__ import annotations
 import json
 import os
 import re
-from functools import lru_cache
 from typing import Any, Dict, Iterable, List, Optional, Tuple
-
-from tokensafe.file_kinds import matches_any
 
 RULES_DIR = os.path.join(os.path.dirname(__file__), "rules")
 VALID_TIERS = ("tier_0", "tier_1", "tier_2")
 DEFAULT_PACKS = ("migrations", "dependencies", "openapi", "network", "license")
 _TIER_RANK = {tier: idx for idx, tier in enumerate(VALID_TIERS)}
+_PACK_CACHE: Dict[str, List[Dict[str, Any]]] = {}
 
 
-@lru_cache(maxsize=32)
+def _compile_optional(pattern: Any) -> Optional[re.Pattern[str]]:
+    if not pattern:
+        return None
+    try:
+        return re.compile(str(pattern))
+    except re.error:
+        return None
+
+
 def _load_pack(name: str) -> List[Dict[str, Any]]:
     safe = os.path.basename(str(name or "").strip())
     if not safe:
         return []
+    if safe in _PACK_CACHE:
+        return _PACK_CACHE[safe]
     path = os.path.join(RULES_DIR, safe if safe.endswith(".json") else safe + ".json")
     try:
         with open(path, "r", encoding="utf-8") as fh:
             payload = json.load(fh)
     except (OSError, json.JSONDecodeError):
+        # Do not cache empty lists permanently on transient read errors.
         return []
     rules = payload.get("rules") if isinstance(payload, dict) else None
     out: List[Dict[str, Any]] = []
@@ -41,8 +50,17 @@ def _load_pack(name: str) -> List[Dict[str, Any]]:
             continue
         rule = dict(rule)
         rule.setdefault("pack", str(payload.get("pack") or safe))
+        rule["_compiled_added_regex"] = _compile_optional(rule.get("added_regex"))
+        rule["_compiled_removed_regex"] = _compile_optional(rule.get("removed_regex"))
+        rule["_compiled_ignore_regex"] = _compile_optional(rule.get("ignore_regex"))
         out.append(rule)
+    _PACK_CACHE[safe] = out
     return out
+
+
+def clear_pack_cache() -> None:
+    """Clear compiled rule-pack cache (used in tests and hot reloads)."""
+    _PACK_CACHE.clear()
 
 
 def load_rules(packs: Optional[Iterable[str]] = None) -> List[Dict[str, Any]]:
@@ -133,24 +151,18 @@ _COMMENT_LINE_RE = re.compile(r"^\s*(?:#(?!!)|//|/\*|\*|<!--|--\s)")
 
 
 def _first_match(
-    pattern: Optional[str],
+    pattern: Any,
     lines: List[Tuple[int, str]],
     *,
     ignore_comments: bool = False,
-    ignore_regex: Optional[str] = None,
+    ignore_regex: Any = None,
 ) -> Optional[Dict[str, Any]]:
     if not pattern:
         return None
-    try:
-        regex = re.compile(pattern)
-    except re.error:
+    regex = pattern if isinstance(pattern, re.Pattern) else _compile_optional(pattern)
+    if regex is None:
         return None
-    ignore_re = None
-    if ignore_regex:
-        try:
-            ignore_re = re.compile(ignore_regex)
-        except re.error:
-            ignore_re = None
+    ignore_re = ignore_regex if isinstance(ignore_regex, re.Pattern) else _compile_optional(ignore_regex)
     for line_no, text in lines:
         if ignore_comments and _COMMENT_LINE_RE.match(text):
             continue
@@ -168,10 +180,12 @@ def evaluate_rules(
     packs: Optional[Iterable[str]] = None,
     overrides: Optional[Dict[str, Any]] = None,
     critical_patterns: Optional[Iterable[str]] = None,
+    parsed_diff: Optional[Dict[str, Dict[str, List[Tuple[int, str]]]]] = None,
 ) -> List[Dict[str, Any]]:
     """Return rule hits ordered by tier (highest first) for a unified diff."""
     files = [_norm(f) for f in changed_files or [] if str(f).strip()]
-    return _evaluate_parsed(files, parse_diff(raw_diff), packs, overrides, critical_patterns)
+    parsed = parsed_diff if parsed_diff is not None else parse_diff(raw_diff)
+    return _evaluate_parsed(files, parsed, packs, overrides, critical_patterns)
 
 
 def evaluate_rule_patches(
@@ -214,7 +228,7 @@ def _evaluate_parsed(
 ) -> List[Dict[str, Any]]:
     all_paths = list(dict.fromkeys(files + [p for p in parsed if p not in files]))
     overrides = overrides or {}
-    hits: List[Dict[str, Any]] = []
+    hits_by_id: Dict[str, Dict[str, Any]] = {}
     for rule in load_rules(packs):
         rule_id = str(rule.get("id") or "").strip()
         if not rule_id:
@@ -228,24 +242,26 @@ def _evaluate_parsed(
         if tier not in VALID_TIERS:
             tier = "tier_1"
         evidence: List[Dict[str, Any]] = []
-        has_regex = bool(rule.get("added_regex") or rule.get("removed_regex"))
+        added_pat = rule.get("_compiled_added_regex") or rule.get("added_regex")
+        removed_pat = rule.get("_compiled_removed_regex") or rule.get("removed_regex")
+        ignore_pat = rule.get("_compiled_ignore_regex") or rule.get("ignore_regex")
+        has_regex = bool(added_pat or removed_pat)
         ignore_comments = bool(rule.get("ignore_comments", False))
-        ignore_regex = rule.get("ignore_regex")
         for path in all_paths:
             if not _file_matches(rule, path, all_paths):
                 continue
             entry = parsed.get(path) or {"added": [], "removed": []}
             added = _first_match(
-                rule.get("added_regex"),
+                added_pat,
                 entry["added"],
                 ignore_comments=ignore_comments,
-                ignore_regex=ignore_regex,
+                ignore_regex=ignore_pat,
             )
             removed = _first_match(
-                rule.get("removed_regex"),
+                removed_pat,
                 entry["removed"],
                 ignore_comments=ignore_comments,
-                ignore_regex=ignore_regex,
+                ignore_regex=ignore_pat,
             )
             if has_regex and not (added or removed):
                 continue
@@ -259,19 +275,31 @@ def _evaluate_parsed(
                 break
         if not evidence:
             continue
-        hits.append(
-            {
+        existing = hits_by_id.get(rule_id)
+        if existing is None:
+            hits_by_id[rule_id] = {
                 "id": rule_id,
                 "tier": tier,
                 "reason": str(rule.get("reason") or rule_id),
                 "pack": str(rule.get("pack") or ""),
                 "evidence": evidence,
             }
-        )
+        else:
+            if _TIER_RANK.get(tier, 1) > _TIER_RANK.get(str(existing["tier"]), 1):
+                existing["tier"] = tier
+                existing["reason"] = str(rule.get("reason") or rule_id)
+            seen_files = {(e["file"], e["line"]) for e in existing["evidence"]}
+            for item in evidence:
+                key = (item["file"], item["line"])
+                if key not in seen_files and len(existing["evidence"]) < 5:
+                    existing["evidence"].append(item)
+                    seen_files.add(key)
+    hits: List[Dict[str, Any]] = list(hits_by_id.values())
     if critical_patterns:
         patterns = [str(p) for p in critical_patterns if str(p).strip()]
         if patterns:
             from tokensafe.review_router import _is_critical_path
+
             evidence = [
                 {"file": path, "line": 0, "snippet": "critical path"}
                 for path in all_paths

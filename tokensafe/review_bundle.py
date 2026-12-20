@@ -12,11 +12,13 @@ import hmac
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 from typing import Any, Dict, List, Optional, Tuple
 
 from tokensafe.atomic_io import write_text_atomic
+from tokensafe.review_safety import scrub_subprocess_env
 
 BUNDLE_REVISION = "tokensafe-bundle-v1"
 _ALLOWED_POSIX_DEVICES = frozenset({"/dev/null", "/dev/zero", "/dev/stdin", "/dev/stdout", "/dev/stderr"})
@@ -166,11 +168,12 @@ def export_bundle(
     else:
         if not allow_execution:
             raise BundleError("execution_required", "export_bundle requires allow_execution=True or precomputed output")
-        exec_cmd = norm_cmd.replace("{python}", sys.executable).replace("{repo}", ws)
+        exec_cmd = norm_cmd.replace("{python}", shlex.quote(sys.executable)).replace("{repo}", shlex.quote(ws))
         proc = subprocess.run(
             exec_cmd,
             shell=True,
             cwd=ws,
+            env=scrub_subprocess_env(),
             capture_output=True,
             text=True,
             timeout=max(5.0, float(timeout)),
@@ -245,11 +248,12 @@ def verify_bundle(
     else:
         if not allow_execution:
             raise BundleError("execution_required", "verify_bundle requires allow_execution=True to run checks")
-        exec_cmd = norm_cmd.replace("{python}", python_bin or sys.executable).replace("{repo}", ws)
+        exec_cmd = norm_cmd.replace("{python}", shlex.quote(python_bin or sys.executable)).replace("{repo}", shlex.quote(ws))
         proc = subprocess.run(
             exec_cmd,
             shell=True,
             cwd=ws,
+            env=scrub_subprocess_env(),
             capture_output=True,
             text=True,
             timeout=max(5.0, float(timeout)),

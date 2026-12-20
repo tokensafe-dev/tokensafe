@@ -135,12 +135,13 @@ class TestReviewOptimizations(unittest.TestCase):
         body = review_brief.with_verdict_hash(f"{review_brief.STICKY_COMMENT_MARKER}\n### TIER 0\n")
         gh_calls = []
 
-        def _fake_gh(method, url, token, body_obj=None):
+        def _fake_gh(method, url, token, body=None):
             gh_calls.append(method)
             if method == "GET":
-                return 200, [{"id": 77, "body": body}]
+                return 200, [{"id": 77, "body": body_text, "user": {"login": "tokensafe[bot]", "type": "Bot"}}]
             raise AssertionError("PATCH must be skipped when verdict hash is unchanged")
 
+        body_text = body
         with patch.object(review_github_app, "_gh_request", side_effect=_fake_gh):
             res_gh = review_github_app._upsert_sticky_comment("o", "r", 1, "tok", body)
         self.assertEqual(res_gh["action"], "unchanged")
@@ -151,7 +152,7 @@ class TestReviewOptimizations(unittest.TestCase):
         def _fake_gl(method, path, token, body_obj=None, *, base_url=""):
             gl_calls.append(method)
             if method == "GET":
-                return 200, [{"id": 88, "body": body}]
+                return 200, [{"id": 88, "body": body, "author": {"username": "tokensafe-bot", "bot": True}}]
             raise AssertionError("PUT must be skipped when verdict hash is unchanged")
 
         with patch.object(review_gitlab, "_gl_request", side_effect=_fake_gl):

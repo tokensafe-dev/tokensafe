@@ -156,7 +156,11 @@ class TestMergeRequestEvaluation(unittest.TestCase):
             _git(src, "push", "-q", bare, "main")
             _git(src, "push", "-q", bare, "feature:refs/merge-requests/1/head")
 
-            env = {"TOKENSAFE_REVIEW_DATA_DIR": os.path.join(tmp, "data"), "GITLAB_TOKEN": "glpat-test"}
+            env = {
+                "TOKENSAFE_REVIEW_DATA_DIR": os.path.join(tmp, "data"),
+                "GITLAB_TOKEN": "glpat-test",
+                "TOKENSAFE_REVIEW_ALLOW_FILE_CLONE": "1",
+            }
             with patch.dict(os.environ, env), patch.object(
                 review_gitlab, "_gl_request", return_value=(200, [])
             ), patch.object(
@@ -199,7 +203,11 @@ class TestMergeRequestEvaluation(unittest.TestCase):
                     return 200, [{"name": "unit", "status": "failed"}]
                 return 200, {}
 
-            env = {"TOKENSAFE_REVIEW_DATA_DIR": os.path.join(tmp, "data"), "GITLAB_TOKEN": "glpat-test"}
+            env = {
+                "TOKENSAFE_REVIEW_DATA_DIR": os.path.join(tmp, "data"),
+                "GITLAB_TOKEN": "glpat-test",
+                "TOKENSAFE_REVIEW_ALLOW_FILE_CLONE": "1",
+            }
             with patch.dict(os.environ, env), patch.object(
                 review_gitlab, "_gl_request", side_effect=fake_api
             ), patch.object(
@@ -281,7 +289,7 @@ class TestApproval(unittest.TestCase):
             with patch.dict(os.environ, env), patch.object(
                 review_gitlab, "_gl_request", side_effect=fake_api
             ), patch.object(
-                review_gitlab, "fetch_target_file", return_value="* @alice\n"
+                review_gitlab, "fetch_target_file_status", return_value=(200, "* @alice\n", "ok")
             ), patch.object(
                 review_gitlab, "merge_when_pipeline_succeeds", return_value={"armed": True}
             ) as merge_mock:
@@ -303,7 +311,7 @@ class TestApproval(unittest.TestCase):
             with patch.dict(os.environ, env), patch.object(
                 review_gitlab, "_gl_request", side_effect=fake_api
             ), patch.object(
-                review_gitlab, "fetch_target_file", return_value="* @alice\n"
+                review_gitlab, "fetch_target_file_status", return_value=(200, "* @alice\n", "ok")
             ), patch.object(
                 review_gitlab, "merge_when_pipeline_succeeds", return_value={"armed": True}
             ) as merge_mock:

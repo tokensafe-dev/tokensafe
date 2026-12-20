@@ -15,7 +15,10 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from tokensafe.atomic_io import write_atomic
 from tokensafe.oracle_firewall import is_protected_review_path
+from tokensafe.oumv_home import file_write_locks
+from tokensafe.review_safety import resolve_in_workspace
 from tokensafe.secret_redactor import SecretRedactor
+from tokensafe.syntax_guard import check_syntax
 
 SECRET_ENV_NAMES = {
     "stripe_secret": "STRIPE_SECRET_KEY",
@@ -89,7 +92,7 @@ def _secret_literals(line: str) -> List[Tuple[str, str]]:
 
 def _env_expression(name: str, rel: str) -> str:
     if rel.lower().endswith(_PY_EXTS):
-        return f'os.environ[{name!r}]'
+        return f"os.environ[{name!r}]"
     return f"process.env.{name}"
 
 
@@ -127,12 +130,14 @@ def _read(path: str) -> str:
     try:
         with open(path, "r", encoding="utf-8") as fh:
             return fh.read()
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return ""
 
 
 def _dotenv_append(workspace: str, name: str) -> Optional[str]:
-    path = os.path.join(workspace, ".env.example")
+    path = resolve_in_workspace(workspace, ".env.example")
+    if not path:
+        return None
     text = _read(path)
     if re.search(rf"(?m)^{re.escape(name)}=", text):
         return None
@@ -142,10 +147,17 @@ def _dotenv_append(workspace: str, name: str) -> Optional[str]:
     return ".env.example"
 
 
-def _secret_fixes(workspace: str, raw_diff: str) -> Tuple[List[Dict[str, Any]], List[str]]:
+def _compute_secret_edits(
+    workspace: str,
+    raw_diff: str,
+    *,
+    apply: bool,
+) -> Tuple[List[Dict[str, Any]], List[str]]:
     fixes: List[Dict[str, Any]] = []
     skipped: List[str] = []
-    for rel, lines in added_lines(raw_diff).items():
+    changes = added_lines(raw_diff)
+    resolved_paths: Dict[str, str] = {}
+    for rel, lines in changes.items():
         if is_protected_review_path(rel):
             skipped.append(f"{rel}: protected test/policy path excluded from auto-fix")
             continue
@@ -153,59 +165,103 @@ def _secret_fixes(workspace: str, raw_diff: str) -> Tuple[List[Dict[str, Any]], 
             if any(_secret_literals(line) for line in lines):
                 skipped.append(f"{rel}: unsupported language for mechanical secret fix")
             continue
-        path = os.path.join(workspace, rel)
-        text = _read(path)
-        if not text:
-            skipped.append(f"{rel}: file missing or unreadable")
+        resolved = resolve_in_workspace(workspace, rel)
+        if not resolved:
+            skipped.append(f"{rel}: path escapes workspace")
             continue
-        new_text = text
-        changed = False
-        seen: set = set()
-        for line in lines:
-            for pattern_name, literal in _secret_literals(line):
-                if literal in seen:
+        resolved_paths[rel] = resolved
+
+    lock_targets = list(resolved_paths.values())
+    if apply and lock_targets:
+        dotenv_path = resolve_in_workspace(workspace, ".env.example")
+        if dotenv_path:
+            lock_targets.append(dotenv_path)
+
+    def _process() -> None:
+        for rel, path in resolved_paths.items():
+            lines = changes[rel]
+            text = _read(path)
+            if not text:
+                skipped.append(f"{rel}: file missing or unreadable")
+                continue
+            new_text = text
+            changed = False
+            file_fixes: List[Dict[str, Any]] = []
+            seen: set = set()
+            for line in lines:
+                for pattern_name, literal in _secret_literals(line):
+                    if literal in seen:
+                        continue
+                    seen.add(literal)
+                    count = new_text.count(literal)
+                    if count != 1:
+                        skipped.append(f"{rel}: secret appears {count} times, ambiguous")
+                        continue
+                    env_name = SECRET_ENV_NAMES.get(pattern_name) or re.sub(r"[^A-Za-z0-9]+", "_", pattern_name).upper() + "_SECRET"
+                    expression = _env_expression(env_name, rel)
+                    old_line = next((candidate for candidate in new_text.splitlines() if literal in candidate), "")
+                    if not old_line:
+                        continue
+                    new_line = old_line
+                    for q in ('"', "'", "`"):
+                        quoted = f"{q}{literal}{q}"
+                        if quoted in old_line:
+                            new_line = old_line.replace(quoted, expression, 1)
+                            break
+                    if new_line == old_line:
+                        new_line = old_line.replace(literal, expression, 1)
+                    new_text = new_text.replace(old_line, new_line, 1)
+                    changed = True
+                    file_fixes.append(
+                        {
+                            "kind": "secret_to_env",
+                            "file": rel,
+                            "env_var": env_name,
+                            "pattern": pattern_name,
+                            "hunk": {"path": rel, "old": old_line, "new": new_line},
+                        }
+                    )
+            if changed and rel.lower().endswith(_PY_EXTS):
+                new_text = _ensure_python_import_os(new_text)
+            if changed and apply:
+                syn = check_syntax(path, new_text)
+                if syn.get("status") == "failed":
+                    skipped.append(f"{rel}: auto-fix rolled back (syntax check failed: {syn.get('error', '')})")
                     continue
-                seen.add(literal)
-                if new_text.count(literal) != 1:
-                    skipped.append(f"{rel}: secret appears {new_text.count(literal)} times, ambiguous")
-                    continue
-                env_name = SECRET_ENV_NAMES.get(pattern_name) or re.sub(r"[^A-Za-z0-9]+", "_", pattern_name).upper() + "_SECRET"
-                expression = _env_expression(env_name, rel)
-                old_line = next((candidate for candidate in new_text.splitlines() if literal in candidate), "")
-                if not old_line:
-                    continue
-                new_line = old_line
-                for q in ('"', "'", "`"):
-                    quoted = f"{q}{literal}{q}"
-                    if quoted in old_line:
-                        new_line = old_line.replace(quoted, expression, 1)
-                        break
-                if new_line == old_line:
-                    new_line = old_line.replace(literal, expression, 1)
-                new_text = new_text.replace(old_line, new_line, 1)
-                changed = True
-                fixes.append(
-                    {
-                        "kind": "secret_to_env",
-                        "file": rel,
-                        "env_var": env_name,
-                        "pattern": pattern_name,
-                        "hunk": {"path": rel, "old": old_line, "new": new_line},
-                    }
-                )
-        if changed and rel.lower().endswith(_PY_EXTS):
-            new_text = _ensure_python_import_os(new_text)
-        if changed:
-            write_atomic(path, new_text)
-    for fix in fixes:
-        dotenv = _dotenv_append(workspace, fix["env_var"])
-        if dotenv:
-            fix["dotenv"] = dotenv
+                write_atomic(path, new_text)
+            fixes.extend(file_fixes)
+        if apply:
+            for fix in fixes:
+                dotenv = _dotenv_append(workspace, fix["env_var"])
+                if dotenv:
+                    fix["dotenv"] = dotenv
+
+    if apply and lock_targets:
+        with file_write_locks(lock_targets):
+            _process()
+    else:
+        _process()
     return fixes, skipped
 
 
+def _secret_fixes(workspace: str, raw_diff: str) -> Tuple[List[Dict[str, Any]], List[str]]:
+    return _compute_secret_edits(workspace, raw_diff, apply=True)
+
+
+def _preview_secret_fixes(workspace: str, raw_diff: str) -> Tuple[List[Dict[str, Any]], List[str]]:
+    """Dry-run variant: report the exact same hunks without writing anything."""
+    return _compute_secret_edits(workspace, raw_diff, apply=False)
+
+
 def _formatter_chain(workspace: str, files: Iterable[str]) -> List[List[str]]:
-    paths = [f for f in files if f.lower().endswith(_FORMATTER_FILES)]
+    paths: List[str] = []
+    for f in files:
+        if not f.lower().endswith(_FORMATTER_FILES):
+            continue
+        resolved = resolve_in_workspace(workspace, f)
+        if not resolved or not os.path.isfile(resolved):
+            continue
+        paths.append(os.path.relpath(resolved, os.path.realpath(os.path.abspath(workspace))))
     if not paths:
         return []
     py_files = [f for f in paths if f.lower().endswith(_PY_EXTS)]
@@ -214,16 +270,16 @@ def _formatter_chain(workspace: str, files: Iterable[str]) -> List[List[str]]:
     commands: List[List[str]] = []
     ruff = shutil.which("ruff")
     if py_files and "tool.ruff" in pyproject and ruff:
-        commands.append([ruff, "format", *py_files])
-        commands.append([ruff, "check", "--select", "I", "--fix", *py_files])
+        commands.append([ruff, "format", "--", *py_files])
+        commands.append([ruff, "check", "--select", "I", "--fix", "--", *py_files])
     else:
         black = shutil.which("black")
         if py_files and ("tool.black" in pyproject or not pyproject) and black:
-            commands.append([black, *py_files])
+            commands.append([black, "--", *py_files])
     package_json = _read(os.path.join(workspace, "package.json"))
     prettier = os.path.join(workspace, "node_modules", ".bin", "prettier")
     if js_files and ("prettier" in package_json) and os.path.isfile(prettier):
-        commands.append([prettier, "--write", *js_files])
+        commands.append([prettier, "--write", "--", *js_files])
     return commands
 
 
@@ -262,6 +318,17 @@ def plan_fixes(
 ) -> Dict[str, Any]:
     """Plan (and optionally apply) mechanical fixes for the current diff."""
     ws = os.path.abspath(workspace or ".")
+    if report is None:
+        return {
+            "apply": bool(apply),
+            "tier": "",
+            "refused": True,
+            "allowed": False,
+            "reason": "Review report is required before planning or applying auto-fixes.",
+            "fixes": [],
+            "skipped": [],
+            "formatter": [],
+        }
     tier = str(getattr(report, "tier", "") or "")
     result: Dict[str, Any] = {
         "apply": bool(apply),
@@ -285,7 +352,11 @@ def plan_fixes(
 
     changes = added_lines(raw_diff)
     raw_targets = list(files) if files is not None else list(changes)
-    target_files = [f for f in raw_targets if not is_protected_review_path(f)]
+    target_files = [
+        f
+        for f in raw_targets
+        if not is_protected_review_path(f) and resolve_in_workspace(ws, f) is not None
+    ]
     fixes, skipped = _secret_fixes(ws, raw_diff) if apply else _preview_secret_fixes(ws, raw_diff)
     result["fixes"] = fixes
     result["skipped"] = skipped
@@ -314,41 +385,3 @@ def plan_fixes(
         except Exception:
             pass
     return result
-
-
-def _preview_secret_fixes(workspace: str, raw_diff: str) -> Tuple[List[Dict[str, Any]], List[str]]:
-    """Dry-run variant: report the same hunks without writing anything."""
-    fixes: List[Dict[str, Any]] = []
-    skipped: List[str] = []
-    for rel, lines in added_lines(raw_diff).items():
-        if is_protected_review_path(rel):
-            skipped.append(f"{rel}: protected test/policy path excluded from auto-fix")
-            continue
-        if not (rel.lower().endswith(_PY_EXTS) or rel.lower().endswith(_JS_EXTS)):
-            if any(_secret_literals(line) for line in lines):
-                skipped.append(f"{rel}: unsupported language for mechanical secret fix")
-            continue
-        text = _read(os.path.join(workspace, rel))
-        if not text:
-            skipped.append(f"{rel}: file missing or unreadable")
-            continue
-        for line in lines:
-            for pattern_name, literal in _secret_literals(line):
-                count = text.count(literal)
-                if count != 1:
-                    skipped.append(f"{rel}: secret appears {count} times, ambiguous")
-                    continue
-                env_name = SECRET_ENV_NAMES.get(pattern_name) or re.sub(r"[^A-Za-z0-9]+", "_", pattern_name).upper() + "_SECRET"
-                old_line = next((candidate for candidate in text.splitlines() if literal in candidate), "")
-                if not old_line:
-                    continue
-                fixes.append(
-                    {
-                        "kind": "secret_to_env",
-                        "file": rel,
-                        "env_var": env_name,
-                        "pattern": pattern_name,
-                        "hunk": {"path": rel, "old": old_line, "new": old_line.replace(literal, _env_expression(env_name, rel))},
-                    }
-                )
-    return fixes, skipped

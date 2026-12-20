@@ -33,6 +33,7 @@ from tokensafe.cloud_url import cloud_base_url
 from tokensafe.guard import TokenSafeGuard
 from tokensafe.license_manager import LicenseManager
 from tokensafe.oumv_brief import build_brief
+from tokensafe.oumv_home import file_write_lock
 from tokensafe.review_contracts import decision_action
 from tokensafe.review_policy import (
     check_access,
@@ -40,8 +41,10 @@ from tokensafe.review_policy import (
     load_loop_state,
     record_review_run,
     save_loop_state,
+    state_path,
 )
 from tokensafe.review_router import RiskAssessment, assess_risk, resolve_workspace
+from tokensafe.review_safety import resolve_in_workspace, scrub_subprocess_env, validate_git_ref
 from tokensafe.secret_redactor import SecretRedactor
 from tokensafe.syntax_guard import check_syntax
 from tokensafe.tokenizer import count_tokens
@@ -51,7 +54,10 @@ from tokensafe.tokenizer import count_tokens
 # shell command the gate runs. The GitHub App already reads that file from the
 # base ref (review_github_app._load_base_policy); local callers have no
 # prompt of their own, so the repo value is ignored unless the user opts in.
-_UNTRUSTED_REPO_CONFIG_SOURCES = frozenset({"mcp", "acp", "panel", "hook", "hook_pre_push"})
+_UNTRUSTED_REPO_CONFIG_SOURCES = frozenset({
+    "mcp", "acp", "panel", "hook", "hook_pre_push",
+    "github_app", "github_app_post", "gitlab", "gitlab_post",
+})
 
 
 def _is_untrusted_repo_config_source(source: Any) -> bool:
@@ -193,9 +199,14 @@ class ReviewReport:
 
 def _git_cat_file_batch(workspace: str, specs: List[Tuple[str, str]]) -> Dict[str, str]:
     """Fetch multiple git blob specs (rel_path, git_object_spec) in one process."""
-    if not specs:
+    safe_specs = [
+        (rel, spec)
+        for rel, spec in (specs or [])
+        if spec and "\n" not in spec and "\r" not in spec and "\x00" not in spec and not spec.startswith("-")
+    ]
+    if not safe_specs:
         return {}
-    stdin_bytes = ("\n".join(spec for _, spec in specs) + "\n").encode("utf-8", errors="surrogateescape")
+    stdin_bytes = ("\n".join(spec for _, spec in safe_specs) + "\n").encode("utf-8", errors="surrogateescape")
     try:
         proc = subprocess.run(
             ["git", "cat-file", "--batch"],
@@ -212,7 +223,7 @@ def _git_cat_file_batch(workspace: str, specs: List[Tuple[str, str]]) -> Dict[st
     out: Dict[str, str] = {}
     buf = proc.stdout
     pos = 0
-    for rel_path, _ in specs:
+    for rel_path, _ in safe_specs:
         nl = buf.find(b"\n", pos)
         if nl == -1:
             break
@@ -326,8 +337,13 @@ def run_deterministic_gate(
         specs = [(cf.path, f":{cf.path}") for cf in assessment.files if not cf.ignored_asset and not cf.is_doc]
         batch_blobs = _git_cat_file_batch(ws, specs)
     elif head_ref and head_ref not in ("WORKING", "HEAD"):
-        specs = [(cf.path, f"{head_ref}:{cf.path}") for cf in assessment.files if not cf.ignored_asset and not cf.is_doc]
-        batch_blobs = _git_cat_file_batch(ws, specs)
+        try:
+            safe_head = validate_git_ref(head_ref)
+        except ValueError:
+            safe_head = ""
+        if safe_head:
+            specs = [(cf.path, f"{safe_head}:{cf.path}") for cf in assessment.files if not cf.ignored_asset and not cf.is_doc]
+            batch_blobs = _git_cat_file_batch(ws, specs)
 
     syntax_ran = False
     for cf in assessment.files:
@@ -374,8 +390,8 @@ def run_deterministic_gate(
                     )
                 )
 
-        abs_path = os.path.join(ws, cf.path)
-        if not cf.is_doc:
+        abs_path = resolve_in_workspace(ws, cf.path)
+        if not cf.is_doc and abs_path:
             head_ref = str(getattr(assessment, "head_ref", "") or "")
             full_content = batch_blobs.get(cf.path)
             try:
@@ -415,6 +431,7 @@ def run_deterministic_gate(
                 test_cmd,
                 shell=True,
                 cwd=ws,
+                env=scrub_subprocess_env(),
                 capture_output=True,
                 text=True,
                 timeout=max(10.0, float(test_timeout or 120.0)),
@@ -701,31 +718,32 @@ def _store_critic_cache(key: str, status: str, findings: List[ReviewFinding]) ->
         return
     path = _critic_cache_file()
     try:
-        data: Dict[str, Any] = {}
-        if os.path.isfile(path):
-            try:
-                with open(path, "r", encoding="utf-8") as fh:
-                    loaded = json.load(fh)
-                if isinstance(loaded, dict):
-                    data = loaded
-            except Exception:
-                data = {}
-        now = time.time()
-        data = {
-            k: v
-            for k, v in data.items()
-            if isinstance(v, dict) and (now - float(v.get("ts") or 0)) <= _CRITIC_CACHE_TTL_SEC
-        }
-        data[key] = {
-            "ts": now,
-            "status": status,
-            "findings": [f.to_dict() for f in findings],
-        }
-        if len(data) > _CRITIC_CACHE_MAX_ENTRIES:
-            ordered = sorted(data.items(), key=lambda kv: float((kv[1] or {}).get("ts") or 0), reverse=True)
-            data = dict(ordered[:_CRITIC_CACHE_MAX_ENTRIES])
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        write_text_atomic(path, json.dumps(data, ensure_ascii=False, separators=(",", ":")))
+        with file_write_lock(path):
+            data: Dict[str, Any] = {}
+            if os.path.isfile(path):
+                try:
+                    with open(path, "r", encoding="utf-8") as fh:
+                        loaded = json.load(fh)
+                    if isinstance(loaded, dict):
+                        data = loaded
+                except Exception:
+                    data = {}
+            now = time.time()
+            data = {
+                k: v
+                for k, v in data.items()
+                if isinstance(v, dict) and (now - float(v.get("ts") or 0)) <= _CRITIC_CACHE_TTL_SEC
+            }
+            data[key] = {
+                "ts": now,
+                "status": status,
+                "findings": [f.to_dict() for f in findings],
+            }
+            if len(data) > _CRITIC_CACHE_MAX_ENTRIES:
+                ordered = sorted(data.items(), key=lambda kv: float((kv[1] or {}).get("ts") or 0), reverse=True)
+                data = dict(ordered[:_CRITIC_CACHE_MAX_ENTRIES])
+            write_text_atomic(path, json.dumps(data, ensure_ascii=False, separators=(",", ":")))
     except Exception:
         pass
 
@@ -835,11 +853,15 @@ def _resolve_sha(workspace: str, ref: str) -> str:
     value = str(ref or "").strip()
     if not value or value in ("WORKING", "STAGED", "INDEX"):
         return ""
-    if re.fullmatch(r"[0-9a-fA-F]{7,40}", value):
+    if re.fullmatch(r"[0-9a-fA-F]{7,64}", value):
         return value
     try:
+        safe_ref = validate_git_ref(value)
+    except ValueError:
+        return ""
+    try:
         proc = subprocess.run(
-            ["git", "-C", workspace, "rev-parse", "--verify", "--quiet", value],
+            ["git", "-C", workspace, "rev-parse", "--verify", "--quiet", "--end-of-options", safe_ref],
             capture_output=True,
             text=True,
             timeout=10,
@@ -1060,17 +1082,30 @@ def evaluate_review(
             f"Pass test_cmd explicitly, or set {_REPO_TEST_CMD_OPT_IN_ENV}=1 to trust the repo policy."
         )
     findings.extend(_apply_ci_evidence(cfg, evidence, ci_evidence))
+    if cfg.get("corrupt_policy") or cfg.get("policy_source") == "corrupt":
+        findings.append(
+            ReviewFinding(
+                file=".tokensafe/review.json",
+                symbol="policy",
+                line=1,
+                severity="blocker",
+                category="policy",
+                message=str(cfg.get("policy_error") or "Corrupt or unreadable .tokensafe/review.json; failing closed."),
+                fix_hint="Restore valid JSON object syntax in .tokensafe/review.json.",
+            )
+        )
 
     if bundle_path:
         from tokensafe.review_bundle import BundleError, verify_bundle
 
+        allow_bundle_exec = not (_is_untrusted_repo_config_source(source) or _is_panel_job())
         try:
             verdict = verify_bundle(
                 ws,
                 bundle_path,
                 expected_sha256=str(expected_bundle_sha256 or ""),
                 timeout=float(cfg.get("test_timeout_seconds") or 120),
-                allow_execution=True,
+                allow_execution=allow_bundle_exec,
             )
             evidence.bundle_sha256 = str(verdict.get("bundle_sha256") or "")
             if verdict.get("passed"):
@@ -1165,15 +1200,11 @@ def evaluate_review(
     rule_hits: List[Dict[str, Any]] = []
     if rules_cfg.get("packs"):
         try:
-            from tokensafe.review_router import collect_git_diff
             from tokensafe.review_rules import escalate_tier, evaluate_rules
 
-            diff_text = raw_diff
-            if diff_text is None:
-                diff_text, _, _ = collect_git_diff(ws, base, head, staged=staged, for_push=for_push)
             rule_hits = evaluate_rules(
                 [getattr(changed, "path", str(changed)) for changed in assessment.files],
-                diff_text,
+                raw_diff or "",
                 packs=rules_cfg.get("packs"),
                 overrides=rules_cfg.get("overrides"),
                 critical_patterns=cfg.get("critical_paths"),
@@ -1186,37 +1217,63 @@ def evaluate_review(
                 rule_id = f"rule:{hit['id']}"
                 if rule_id not in assessment.escalated_by:
                     assessment.escalated_by.append(rule_id)
-        except Exception:
+        except Exception as exc:
             rule_hits = []
+            tier = "tier_2"
+            assessment.tier = "tier_2"
+            if "rules_error" not in assessment.escalated_by:
+                assessment.escalated_by.append("rules_error")
+            findings.append(
+                ReviewFinding(
+                    file="(rules)",
+                    symbol="evaluate_rules",
+                    line=1,
+                    severity="blocker",
+                    category="policy",
+                    message=f"Review rule evaluation failed (fail closed): {exc}",
+                    fix_hint="Check rule pack JSON syntax and review policy configuration.",
+                )
+            )
+            gate_passed = False
 
     rollout = cfg.get("rollout") or {}
     stage = str(rollout.get("stage") or "report")
     freeze = bool(rollout.get("freeze"))
     action = decision_action(stage, cfg["mode"], tier, gate_passed, freeze)
-    auto_merge_eligible = action == "enable_auto_merge"
+    if evidence.ci_checks == "pending" and action == "enable_auto_merge":
+        action = "request_approval" if stage == "approval" else "label"
+    auto_merge_eligible = action == "enable_auto_merge" and evidence.ci_checks != "pending"
 
-    # Update loop state for IDE agent loopback
-    prev_state = load_loop_state(ws)
+    # Update loop state for IDE agent loopback (single lock around read-modify-write).
     max_loops = int(cfg.get("max_pre_review_loops") or 2)
-    if prev_state.get("diff_hash") == assessment.diff_hash:
-        loop_count = int(prev_state.get("loop_count") or 0)
-    else:
-        loop_count = 0
+    lp = state_path(ws)
+    os.makedirs(os.path.dirname(lp), exist_ok=True)
+    with file_write_lock(lp):
+        prev_state = load_loop_state(ws)
+        if prev_state.get("diff_hash") == assessment.diff_hash:
+            loop_count = int(prev_state.get("loop_count") or 0)
+        else:
+            loop_count = 0
 
-    if not gate_passed and cfg["mode"] == "enforce":
-        loop_count += 1
+        if not gate_passed and cfg["mode"] == "enforce":
+            loop_count += 1
 
-    save_loop_state(
-        ws,
-        {
-            "diff_hash": assessment.diff_hash,
-            "tier": tier,
-            "mode": cfg["mode"],
-            "gate_passed": gate_passed,
-            "loop_count": loop_count,
-            "findings": [f.to_dict() for f in findings],
-        },
-    )
+        write_text_atomic(
+            lp,
+            json.dumps(
+                {
+                    "diff_hash": assessment.diff_hash,
+                    "tier": tier,
+                    "mode": cfg["mode"],
+                    "gate_passed": gate_passed,
+                    "loop_count": loop_count,
+                    "findings": [f.to_dict() for f in findings],
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
+            + "\n",
+        )
 
     if record_telemetry:
         record_review_run(

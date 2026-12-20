@@ -16,6 +16,7 @@ import re
 from typing import Iterable
 
 DOC_EXTS = frozenset({".md", ".mdx", ".markdown", ".rst", ".txt", ".adoc"})
+DEPENDENCY_TXT_RE = re.compile(r"^(?:requirements|constraints)(?:[-_.].*)?\.txt$", re.IGNORECASE)
 ASSET_EXTS = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico"})
 DOC_BASENAMES = frozenset({"license", "notice", "authors", "changelog", "contributing", ".gitignore"})
 TEST_FILE_RE = re.compile(
@@ -88,8 +89,10 @@ def _norm(rel: str) -> str:
 
 
 def is_doc_like(rel: str) -> bool:
-    """Markdown/reST/text documentation only (never JSON/YAML manifests)."""
+    """Markdown/reST/text documentation only (never JSON/YAML manifests or pip files)."""
     name = os.path.basename(_norm(rel))
+    if DEPENDENCY_TXT_RE.match(name):
+        return False
     if name in DOC_BASENAMES:
         return True
     return os.path.splitext(name)[1] in DOC_EXTS
@@ -98,6 +101,8 @@ def is_doc_like(rel: str) -> bool:
 def is_doc_or_asset(rel: str) -> bool:
     """Documentation or binary asset (the batch editor's low-risk set)."""
     name = os.path.basename(_norm(rel))
+    if DEPENDENCY_TXT_RE.match(name):
+        return False
     if name in DOC_BASENAMES:
         return True
     return os.path.splitext(name)[1] in (DOC_EXTS | ASSET_EXTS)

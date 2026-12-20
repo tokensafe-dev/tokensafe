@@ -14,6 +14,18 @@ _REVIEW_PROTECTED_PATTERNS = (
     ".tokensafe/review.json",
     ".github/workflows/*",
     ".gitlab-ci.yml",
+    ".github/codeowners",
+    "codeowners",
+    "docs/codeowners",
+    "pytest.ini",
+    "tox.ini",
+    "setup.cfg",
+    "conftest.py",
+    "jest.config.*",
+    "vitest.config.*",
+    "playwright.config.*",
+    "cypress.config.*",
+    "karma.conf.*",
 )
 
 
@@ -38,18 +50,22 @@ def _is_within(candidate: str, parent: str) -> bool:
 
 def is_protected_review_path(rel_path: str) -> bool:
     """True when `rel_path` is a policy/CI/test file that auto-fixers must never rewrite."""
-    norm = str(rel_path or "").replace("\\", "/")
+    norm = str(rel_path or "").replace("\\", "/").strip()
     while norm.startswith("./"):
         norm = norm[2:]
+    norm = norm.lstrip("/").lower()
     if not norm:
         return False
-    for pat in _REVIEW_PROTECTED_PATTERNS:
-        if fnmatch.fnmatch(norm, pat):
-            return True
     parts = norm.split("/")
+    base = parts[-1]
+    for pat in _REVIEW_PROTECTED_PATTERNS:
+        if "/" in pat:
+            if fnmatch.fnmatch(norm, pat):
+                return True
+        elif fnmatch.fnmatch(base, pat):
+            return True
     if any(p in ("tests", "__tests__", "test", "spec") for p in parts[:-1]):
         return True
-    base = parts[-1].lower()
     if (
         base.startswith("test_")
         or base.endswith(("_test.py", "_test.go", ".test.js", ".test.ts", ".test.tsx", ".spec.js", ".spec.ts", ".spec.tsx"))

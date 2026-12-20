@@ -19,9 +19,9 @@
       "expect": {"mode": "enforce", "stage": "full", "legacy_full_migrated": true}
     },
     {
-      "name": "explicit_report_plus_auto_merge_still_migrates",
+      "name": "explicit_report_plus_auto_merge_stays_report",
       "input": {"mode": "enforce", "auto_merge_tier0": true, "rollout": {"stage": "report"}},
-      "expect": {"mode": "enforce", "stage": "full", "legacy_full_migrated": true}
+      "expect": {"mode": "enforce", "stage": "report", "legacy_full_migrated": false}
     },
     {
       "name": "explicit_approval_is_preserved",

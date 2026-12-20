@@ -229,12 +229,19 @@ def resolve_workspace(workspace: str) -> str:
 
 
 def _resolve_base_ref(workspace: str, preferred: str) -> str:
-    candidates = [preferred] if preferred else []
+    from tokensafe.review_safety import validate_git_ref
+
+    candidates: List[str] = []
+    if preferred:
+        try:
+            candidates.append(validate_git_ref(preferred))
+        except ValueError:
+            pass
     for fallback in ("origin/main", "main", "origin/master", "master", "HEAD~1"):
         if fallback not in candidates:
             candidates.append(fallback)
     for ref in candidates:
-        rc, _ = _run_git(workspace, ["rev-parse", "--verify", "--quiet", ref])
+        rc, _ = _run_git(workspace, ["rev-parse", "--verify", "--quiet", "--end-of-options", ref])
         if rc == 0:
             return ref
     return "HEAD"
@@ -294,14 +301,16 @@ def collect_git_diff(
         return (out if rc == 0 else ""), "INDEX", "STAGED"
 
     if base or head:
+        from tokensafe.review_safety import validate_git_ref
+
         b_ref = _resolve_base_ref(ws, base or "main")
-        h_ref = head or "HEAD"
+        h_ref = validate_git_ref(head) if head else "HEAD"
         if b_ref == h_ref:
-            rc, out = _run_git(ws, ["-c", "core.quotepath=false", "diff", "-U2", "HEAD"])
+            rc, out = _run_git(ws, ["-c", "core.quotepath=false", "diff", "-U2", "HEAD", "--"])
             return (out if rc == 0 else ""), "HEAD", "WORKING"
-        rc, out = _run_git(ws, ["-c", "core.quotepath=false", "diff", "-U2", f"{b_ref}...{h_ref}"])
+        rc, out = _run_git(ws, ["-c", "core.quotepath=false", "diff", "-U2", f"{b_ref}...{h_ref}", "--"])
         if rc != 0 or not out.strip():
-            rc, out = _run_git(ws, ["-c", "core.quotepath=false", "diff", "-U2", b_ref, h_ref])
+            rc, out = _run_git(ws, ["-c", "core.quotepath=false", "diff", "-U2", b_ref, h_ref, "--"])
         return (out if rc == 0 else ""), b_ref, h_ref
 
     cfg = load_config(ws)
@@ -342,6 +351,20 @@ def _decode_git_path(raw: str) -> str:
     return path.replace("\\", "/")
 
 
+_IGNORED_EXTS = (".lock", ".lockb", ".sum", ".map", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".woff2")
+_IGNORED_BASENAMES = frozenset(p.lower() for p in DiffSlicer.IGNORED_DIFF_PATTERNS if not p.startswith("."))
+_IGNORED_SUFFIXES = tuple(p.lower() for p in DiffSlicer.IGNORED_DIFF_PATTERNS if p.startswith(".")) + _IGNORED_EXTS
+
+
+def _is_ignored_diff_path(rel_path: str) -> bool:
+    """Match ignored asset/lockfile patterns by basename or exact suffix (never substring)."""
+    low = str(rel_path or "").replace("\\", "/").strip().lower()
+    if not low:
+        return False
+    base = low.rsplit("/", 1)[-1]
+    return base in _IGNORED_BASENAMES or base.endswith(_IGNORED_SUFFIXES)
+
+
 def _diff_git_paths(line: str) -> Tuple[str, str]:
     """Return (a_path, b_path) from `diff --git a/... b/...` (rename-aware)."""
     body = line[len("diff --git ") :].strip()
@@ -352,8 +375,23 @@ def _diff_git_paths(line: str) -> Tuple[str, str]:
         else:
             a_raw = b_raw = body
     else:
-        a_raw, sep, b_raw = body.partition(" b/")
-        b_raw = "b/" + b_raw if sep else body
+        # Try symmetric split first when paths match (handles names containing ' b/').
+        a_raw = b_raw = ""
+        if body.startswith("a/"):
+            idx = body.find(" b/")
+            while idx != -1:
+                cand_a = body[2:idx]
+                cand_b = body[idx + 3 :]
+                if cand_a == cand_b:
+                    a_raw, b_raw = "a/" + cand_a, "b/" + cand_b
+                    break
+                idx = body.find(" b/", idx + 1)
+        if not a_raw:
+            a_part, sep, b_part = body.rpartition(" b/")
+            if sep:
+                a_raw, b_raw = a_part, "b/" + b_part
+            else:
+                a_raw = b_raw = body
     a_path = _decode_git_path(a_raw)
     b_path = _decode_git_path(b_raw)
     if a_path.startswith("a/"):
@@ -361,6 +399,14 @@ def _diff_git_paths(line: str) -> Tuple[str, str]:
     if b_path.startswith("b/"):
         b_path = b_path[2:]
     return a_path, b_path
+
+
+def _apply_path_flags(cf: ChangedFile, rel: str, *, keep_unignored: bool = False) -> None:
+    lower = rel.lower()
+    cf.ignored_asset = False if keep_unignored else _is_ignored_diff_path(rel)
+    cf.is_test = TokenSafeGuard.is_test_file(rel)
+    cf.is_doc = is_doc_like(rel)
+    cf.is_schema = lower.endswith(_SCHEMA_EXTS) or os.path.basename(lower) in _SCHEMA_FILES
 
 
 def parse_unified_diff(raw_diff: str) -> List[ChangedFile]:
@@ -374,18 +420,8 @@ def parse_unified_diff(raw_diff: str) -> List[ChangedFile]:
         if line.startswith("diff --git "):
             a_path, b_path = _diff_git_paths(line)
             rel = b_path or a_path
-            is_ignored = any(p in rel for p in DiffSlicer.IGNORED_DIFF_PATTERNS) or rel.endswith(
-                (".lock", ".lockb", ".sum", ".map", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".woff2")
-            )
-            lower = rel.lower()
-            cur_file = ChangedFile(
-                path=rel,
-                old_path="",
-                ignored_asset=is_ignored,
-                is_test=TokenSafeGuard.is_test_file(rel),
-                is_doc=is_doc_like(rel),
-                is_schema=lower.endswith(_SCHEMA_EXTS) or os.path.basename(lower) in _SCHEMA_FILES,
-            )
+            cur_file = ChangedFile(path=rel, old_path="")
+            _apply_path_flags(cur_file, rel)
             files.append(cur_file)
             cur_hunk = None
             continue
@@ -397,12 +433,15 @@ def parse_unified_diff(raw_diff: str) -> List[ChangedFile]:
             cur_file.old_path = _decode_git_path(line[len("rename from ") :])
             cur_file.status = "renamed"
             # Do not stay skipped if renaming FROM non-ignored source TO an ignored ext (e.g. auth.py -> auth.lock).
-            if cur_file.ignored_asset and not cur_file.old_path.endswith((".lock", ".lockb", ".sum", ".map", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".woff2")):
+            if cur_file.ignored_asset and not _is_ignored_diff_path(cur_file.old_path):
                 cur_file.ignored_asset = False
             continue
         if line.startswith("rename to "):
-            cur_file.path = _decode_git_path(line[len("rename to ") :]) or cur_file.path
+            new_path = _decode_git_path(line[len("rename to ") :]) or cur_file.path
+            cur_file.path = new_path
             cur_file.status = "renamed"
+            keep_unignored = bool(cur_file.old_path) and not _is_ignored_diff_path(cur_file.old_path)
+            _apply_path_flags(cur_file, new_path, keep_unignored=keep_unignored)
             continue
         if cur_file.ignored_asset:
             continue
@@ -1011,8 +1050,10 @@ def assess_risk(
 
     score = min(100, score)
 
-    t0_max = int(cfg.get("tier0_max_score") or 20)
-    t1_max = int(cfg.get("tier1_max_score") or 55)
+    t0_raw = cfg.get("tier0_max_score")
+    t1_raw = cfg.get("tier1_max_score")
+    t0_max = int(t0_raw) if t0_raw is not None else 20
+    t1_max = int(t1_raw) if t1_raw is not None else 55
 
     # Hard escalation rules -> fail-closed Tier 2
     if escalated_by or (god_nodes_hit and contract_changes) or (routes_affected and contract_changes):

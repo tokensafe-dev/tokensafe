@@ -8,7 +8,6 @@ from typing import List
 
 from tokensafe.review_gate import ReviewReport
 from tokensafe import review_coach
-from tokensafe import review_coach
 
 STICKY_COMMENT_MARKER = "<!-- tokensafe-review-brief -->"
 _VERDICT_HASH_RE = re.compile(r"<!--\s*tokensafe-verdict-hash:([a-f0-9]{8,64})\s*-->")
@@ -41,7 +40,19 @@ _EST_SAVED_MIN = {
 
 def _md_text(value: str, limit: int = 0) -> str:
     """Neutralise PR-controlled text before it reaches a sticky comment."""
-    text = str(value or "").replace("`", "'").replace("|", "\\|")
+    text = (
+        str(value or "")
+        .replace("\r", " ")
+        .replace("\n", " ")
+        .replace("<!--", "&lt;!--")
+        .replace("-->", "--&gt;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace("[", "\\[")
+        .replace("]", "\\]")
+        .replace("`", "'")
+        .replace("|", "\\|")
+    )
     return text[:limit] if limit else text
 
 
@@ -52,7 +63,7 @@ def _md_code(value: str) -> str:
 def render_markdown(report: ReviewReport) -> str:
     """Render a compact 1-screen GitHub PR brief with collapsible mechanical details."""
     if not report.allowed:
-        return with_verdict_hash(f"{STICKY_COMMENT_MARKER}\n### TokenSafe Review Gatekeeper\n> {report.access_error}\n")
+        return with_verdict_hash(f"{STICKY_COMMENT_MARKER}\n### TokenSafe Review Gatekeeper\n> {_md_text(report.access_error)}\n")
 
     a = report.assessment
     ev = report.evidence
@@ -152,7 +163,7 @@ def render_markdown(report: ReviewReport) -> str:
     coach_lines = review_coach.render_plan(a)
     if coach_lines:
         lines.extend(["", "#### Tier-0 Coach: Suggested PR Split"])
-        lines.extend(f"- {line}" for line in coach_lines)
+        lines.extend(f"- {_md_text(line)}" for line in coach_lines)
 
     if report.mode == "dry_run":
         est_min = _EST_SAVED_MIN.get(report.tier, 0) if report.gate_passed else 0
