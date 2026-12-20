@@ -378,6 +378,7 @@ class OUMVGateway:
     # pass and never close any. The handshake result carries the sessionId the
     # runtime issued, and later calls reuse it.
     _handshake_cache: Dict[Tuple[str, str], Tuple[float, Dict[str, Any]]] = {}
+    _handshake_cache_lock = threading.Lock()
     _HANDSHAKE_TTL_SEC: float = 300.0
     _PORT_PROBE_TIMEOUT: float = 0.05
     # Descriptors left behind by a crashed dev server must not stay authoritative forever.
@@ -617,7 +618,10 @@ class OUMVGateway:
         base = parts[-1] if parts else ""
         if ".git" in parts:
             return True
-        if base in (".npmrc", ".pypirc", ".netrc", "credentials.json", "secrets.json"):
+        for idx in range(len(parts) - 1):
+            if parts[idx] == ".tokensafe" and parts[idx + 1] == "keys":
+                return True
+        if base in (".npmrc", ".pypirc", ".netrc", "credentials.json", "service_account.json", "secrets.json", "secrets.yaml", "secrets.yml"):
             return True
         if base == ".env" or base.startswith(".env."):
             if base not in (".env.example", ".env.sample", ".env.template"):
@@ -979,7 +983,8 @@ class OUMVGateway:
             return None
         key = (url, token or "")
         now = time.time()
-        cached = cls._handshake_cache.get(key)
+        with cls._handshake_cache_lock:
+            cached = cls._handshake_cache.get(key)
         if cached and now - cached[0] < cls._HANDSHAKE_TTL_SEC:
             return cached[1]
         try:
@@ -990,7 +995,8 @@ class OUMVGateway:
             negotiated = res.get("negotiatedVersion")
             if isinstance(negotiated, str) and negotiated and not _wire_at_least(negotiated, _CLIENT_MIN_VERSION):
                 return None
-            cls._handshake_cache[key] = (now, res)
+            with cls._handshake_cache_lock:
+                cls._handshake_cache[key] = (now, res)
             return res
         return None
 
@@ -1007,7 +1013,8 @@ class OUMVGateway:
                 headers["X-OUMV-Auth-Token"] = token
                 headers["X-OUMV-Session-Token"] = token
             params_obj: Dict[str, Any] = {"requestId": request_id}
-            cached = cls._handshake_cache.get((url, token or ""))
+            with cls._handshake_cache_lock:
+                cached = cls._handshake_cache.get((url, token or ""))
             if cached and isinstance(cached[1], dict) and cached[1].get("sessionId"):
                 params_obj["sessionId"] = cached[1]["sessionId"]
             payload = json.dumps({
@@ -1241,7 +1248,8 @@ class OUMVGateway:
         # Reuse the session the handshake issued instead of opening a new one on
         # every call; the handshake memo makes this the same session for the TTL.
         if method != "oumv/handshake":
-            cached = cls._handshake_cache.get((endpoint_url, token or ""))
+            with cls._handshake_cache_lock:
+                cached = cls._handshake_cache.get((endpoint_url, token or ""))
             if cached:
                 session_id = cached[1].get("sessionId")
                 if isinstance(session_id, str) and session_id:
@@ -1269,8 +1277,14 @@ class OUMVGateway:
             try:
                 result = _send_once()
             except OUMVRpcError as exc:
-                if exc.code == -32011 and method != "oumv/handshake":
-                    cls._handshake_cache.pop((endpoint_url, token or ""), None)
+                err_reason = str((exc.data or {}).get("reason") or "") if isinstance(exc.data, dict) else ""
+                is_session_error = exc.code == -32011 and (
+                    err_reason in ("session_required", "session_expired")
+                    or (not err_reason and "session" in str(exc).lower())
+                )
+                if is_session_error and method != "oumv/handshake":
+                    with cls._handshake_cache_lock:
+                        cls._handshake_cache.pop((endpoint_url, token or ""), None)
                     hs = cls._handshake(endpoint_url, token)
                     if isinstance(hs, dict) and isinstance(hs.get("sessionId"), str):
                         params["sessionId"] = hs["sessionId"]
@@ -1334,7 +1348,8 @@ class OUMVGateway:
                     except Exception:
                         pass
                     raise OUMVRpcError(f"reply from {endpoint_url} exceeds {_RPC_MAX_REPLY_BYTES} bytes")
-                will_close = (resp.getheader("Connection") or "").lower() == "close"
+                conn_hdr = (resp.getheader("Connection") or "").lower()
+                will_close = conn_hdr == "close" or (resp.version < 11 and conn_hdr != "keep-alive")
                 if will_close:
                     try:
                         conn.close()
@@ -1364,6 +1379,12 @@ class OUMVGateway:
                     pass
                 if reused and attempt == 0:
                     continue
+                raise
+            except Exception:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
                 raise
 
     @classmethod
@@ -2277,6 +2298,21 @@ class OUMVGateway:
                         "(oumv/applyEdit is not registered, spec §8.5); the edit was refused instead "
                         "of being written offline behind its back."
                     )
+                # Fail closed only when handshake itself is ambiguous (timeout/lost connection).
+                try:
+                    cls._rpc_call(url, "oumv/handshake", {"protocolVersion": _CLIENT_PROTOCOL_VERSION, "minVersion": _CLIENT_MIN_VERSION})
+                except OUMVRpcError as probe_exc:
+                    if probe_exc.transport in ("timeout", "lost"):
+                        raise RuntimeError(
+                            f"[OUMV PERMISSION_DENIED: -32007] cannot confirm read-only runtime at {url} "
+                            f"is offline ({probe_exc}); refusing offline fallback (spec §8.5)."
+                        ) from probe_exc
+                else:
+                    raise RuntimeError(
+                        "[OUMV PERMISSION_DENIED: -32007] the OUMV runtime is running read-only "
+                        "(oumv/applyEdit is not registered, spec §8.5); the edit was refused instead "
+                        "of being written offline behind its back."
+                    )
                 # Nothing answered: the dev server is offline, so the same guarded edit
                 # is performed locally and the result says why.
                 e = OUMVUnsupportedMethodError(str(e), code=getattr(e, "code", None))
@@ -2525,31 +2561,56 @@ class OUMVGateway:
     # 5. Tool: oumv_verify
     @staticmethod
     def _normalize_browser_telemetry(raw: Any) -> Dict[str, Any]:
-        """Bound ``browserTelemetry`` to the schema caps and summarise it in one line."""
+        """Bound ``browserTelemetry`` to schema caps and per-entry/total byte caps."""
         if not isinstance(raw, dict):
             return {}
+
+        def _cap_item(item: Any, max_chars: int = 512) -> Any:
+            if isinstance(item, str):
+                return item[:max_chars] + ("…" if len(item) > max_chars else "")
+            try:
+                encoded = json.dumps(item, ensure_ascii=False)
+            except (TypeError, ValueError):
+                text = str(item)
+                return text[:max_chars] + ("…" if len(text) > max_chars else "")
+            if len(encoded) <= max_chars:
+                return item
+            return {"truncated": True, "preview": encoded[:max_chars] + "…"}
+
         errors = raw.get("errors")
         network_errors = raw.get("networkErrors")
         out: Dict[str, Any] = {
-            "errors": list(errors)[:10] if isinstance(errors, list) else [],
-            "networkErrors": list(network_errors)[:20] if isinstance(network_errors, list) else [],
+            "errors": [_cap_item(e) for e in list(errors)[:10]] if isinstance(errors, list) else [],
+            "networkErrors": [_cap_item(e) for e in list(network_errors)[:20]] if isinstance(network_errors, list) else [],
         }
         if isinstance(raw.get("layoutShift"), dict):
-            out["layoutShift"] = raw["layoutShift"]
+            out["layoutShift"] = _cap_item(raw["layoutShift"], max_chars=1024)
         if isinstance(raw.get("aria"), dict):
-            out["aria"] = raw["aria"]
+            out["aria"] = _cap_item(raw["aria"], max_chars=1024)
         parts = [f"console errors: {len(out['errors'])}", f"network errors: {len(out['networkErrors'])}"]
-        ls = out.get("layoutShift") or {}
+        ls = out.get("layoutShift") if isinstance(out.get("layoutShift"), dict) else {}
         for key in ("cls", "score", "value"):
             if key in ls:
                 parts.append(f"layoutShift {key}={ls[key]}")
                 break
-        aria = out.get("aria") or {}
+        aria = out.get("aria") if isinstance(out.get("aria"), dict) else {}
         if isinstance(aria.get("violations"), list):
             parts.append(f"aria violations: {len(aria['violations'])}")
         elif aria.get("ok") is not None:
             parts.append(f"aria ok={bool(aria.get('ok'))}")
         out["summary"] = ", ".join(parts)
+        try:
+            if len(json.dumps(out, ensure_ascii=False)) > 4096:
+                out = {
+                    "summary": out["summary"],
+                    "truncated": True,
+                    "errors": [_cap_item(e, max_chars=256) for e in out["errors"][:3]],
+                    "networkErrors": [_cap_item(e, max_chars=256) for e in out["networkErrors"][:3]],
+                }
+                if len(json.dumps(out, ensure_ascii=False)) > 4096:
+                    out = {"summary": out["summary"][:512], "truncated": True}
+        except (TypeError, ValueError):
+            pass
         return out
 
     @classmethod

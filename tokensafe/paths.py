@@ -22,6 +22,7 @@ import shutil
 import sqlite3
 import subprocess
 from typing import Any, Dict, List, Optional
+from tokensafe.win_paths import is_plugin_dir, is_system_root, transient_roots
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 

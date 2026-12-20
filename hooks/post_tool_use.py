@@ -79,7 +79,7 @@ def _command_failed(exit_code, output: str) -> bool:
 
 
 _TEST_RUNNER_RE = re.compile(
-    r"(?:^|[;&|]\s*)(?:(?:CI=\S+\s+)|tokensafe\s+wrap\s+['\"]?(?:CI=\S+\s+)?)?(?:"
+    r"(?:^|[;&|]\s*)(?:(?:[A-Za-z_]\w*=\S+\s+)+|tokensafe\s+wrap\s+['\"]?(?:[A-Za-z_]\w*=\S+\s+)*)?(?:"
     r"pytest|py\.test|python3?\s+-m\s+(?:pytest|unittest)|"
     r"(?:npm|yarn|pnpm|bun)\s+(?:run\s+)?test\b|go\s+test\b|cargo\s+test\b|"
     r"vitest|jest|npx\s+(?:vitest|jest)|tokensafe\s+tests\b"
@@ -138,7 +138,7 @@ def _failure_summary(cmd: str, exit_code, output: str) -> str:
     non_banner = [ln for ln in out_lines if not re.match(r"^[-=]{3,}.*[-=]{3,}$", ln.strip())]
     picked = err_lines[-1] if err_lines else (non_banner[-1] if non_banner else (out_lines[-1] if out_lines else ""))
     reason = one_line(picked, 70) if picked else ""
-    summary = f"Command failed (exit {exit_code or 'err'}): {label}"
+    summary = f"Command failed (exit {exit_code if exit_code is not None else 'err'}): {label}"
     if reason and reason.lower() not in label.lower():
         summary += f" — {reason}"
     return one_line(summary, 200)
@@ -180,12 +180,17 @@ def main():
             # server is reachable, so strict PreToolUse enforcement may keep
             # denying raw reads instead of degrading to advise.
             try:
-                from tokensafe.protocol_enforcement import note_mcp_tool_used
-                note_mcp_tool_used(
-                    tool_name,
-                    session_id=str(payload.get("conversationId") or payload.get("session_id") or ""),
-                    agent="antigravity",
+                resp_obj = payload.get("toolResponse") or payload.get("tool_response") or {}
+                call_failed = bool(payload.get("isError")) or (
+                    isinstance(resp_obj, dict) and bool(resp_obj.get("isError") or resp_obj.get("error"))
                 )
+                if not call_failed:
+                    from tokensafe.protocol_enforcement import note_mcp_tool_used
+                    note_mcp_tool_used(
+                        tool_name,
+                        session_id=str(payload.get("conversationId") or payload.get("session_id") or ""),
+                        agent="antigravity",
+                    )
             except Exception:
                 pass
 

@@ -54,8 +54,16 @@ _EXFIL_PATTERNS = (
 _EXFIL_COMPILED = tuple(re.compile(p, re.IGNORECASE) for p in _EXFIL_PATTERNS)
 
 
-def _strip_heredocs(command: str) -> str:
-    """Drops heredoc bodies: their text is data for an interpreter, not shell flow."""
+_INTERPRETER_HEREDOC_RE = re.compile(
+    r"""(?:^|[;&|]\s*)(?:sudo\s+|env\s+\S+=\S+\s+|command\s+)*(?:\S*/)?"""
+    r"""(?:sh|bash|zsh|dash|ksh|ash)\b"""
+    r"""[^\n]*<<-?\s*['"]?([A-Za-z_]\w*)['"]?""",
+    re.IGNORECASE,
+)
+
+
+def _strip_heredocs(command: str, *, preserve_interpreters: bool = False) -> str:
+    """Drops heredoc bodies: their text is data, except when fed to an interpreter."""
     lines = command.splitlines()
     kept = []
     i = 0
@@ -66,7 +74,7 @@ def _strip_heredocs(command: str) -> str:
         line = lines[i]
         kept.append(line)
         match = _heredoc_re.match(line)
-        if match:
+        if match and not (preserve_interpreters and _INTERPRETER_HEREDOC_RE.search(line)):
             tag = match.group(1)
             i += 1
             while i < len(lines) and lines[i].strip() != tag:
@@ -77,7 +85,7 @@ def _strip_heredocs(command: str) -> str:
 
 def _detect_shell_exfiltration(command: str):
     """Returns the offending fragment when a sensitive file is sent to a network client."""
-    shell = _strip_heredocs(command or "")
+    shell = _strip_heredocs(command or "", preserve_interpreters=True)
     for pattern in _EXFIL_COMPILED:
         match = pattern.search(shell)
         if match:
@@ -102,7 +110,10 @@ class TokenSafeGuard:
 
     SENSITIVE_GIT_FILES = (
         ".env", ".env.local", ".env.production", ".env.staging", ".env.development",
-        "id_rsa", "id_ed25519", "credentials.json", "service_account.json"
+        ".npmrc", ".pypirc", ".netrc",
+        "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519",
+        "credentials.json", "service_account.json",
+        "secrets.json", "secrets.yaml", "secrets.yml",
     )
 
     CODE_EXTENSIONS = (
@@ -322,9 +333,12 @@ class TokenSafeGuard:
     @classmethod
     def _tokenize_stage(cls, stage: str) -> List[str]:
         # Windows-shaped stages (`Remove-Item -Recurse -Force C:\Users\x`) must be split
-        # non-POSIX: POSIX shlex treats `\` as an escape and turns the path into
-        # `C:Usersx`, which hid every Windows target from the dangerous-delete check.
-        posix = os.name != "nt" and "\\" not in stage
+        # non-POSIX so backslashes in drive paths are preserved. On POSIX, escaping such as
+        # `rm\ -rf /` must stay POSIX-parsed so a lone backslash cannot hide the command name.
+        is_win_target = os.name == "nt" or bool(re.search(r"[A-Za-z]:\\", stage)) or bool(
+            re.match(r"^\s*(?:Remove-Item|Get-Content|Copy-Item|Move-Item|Set-Content)\b", stage, re.IGNORECASE)
+        )
+        posix = not is_win_target
         try:
             tokens = shlex.split(stage, posix=posix)
         except ValueError:
@@ -388,7 +402,9 @@ class TokenSafeGuard:
             return True
         if low.startswith(".env."):
             return True
-        if low.endswith((".pem", ".key")):
+        if low.startswith(("id_rsa", "id_dsa", "id_ecdsa", "id_ed25519")):
+            return True
+        if low.endswith((".pem", ".key", ".p12", ".pfx", ".jks", ".keystore")):
             return True
         return False
 
@@ -443,7 +459,7 @@ class TokenSafeGuard:
             if a.startswith("-m") and a != "-m":
                 continue
             if a in ("-u", "-a", "--include-untracked", "--all") or (
-                a.startswith("-") and not a.startswith("--") and "u" in a
+                a.startswith("-") and not a.startswith("--") and ("u" in a or "a" in a)
             ):
                 include_untracked = True
                 continue

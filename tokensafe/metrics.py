@@ -327,10 +327,7 @@ class MetricsTracker:
         else:
             state.depth = depth
             if depth == 0:
-                try:
-                    conn.commit()
-                except sqlite3.Error:
-                    pass
+                conn.commit()
         finally:
             if depth == 0:
                 state.conn = None
@@ -365,9 +362,11 @@ class MetricsTracker:
                 os.close(fd)
             except FileExistsError:
                 return  # another active process is pruning right now
+            prune_ok = False
             try:
                 tracker = cls(db_path)
                 tracker.prune(days=tracker.retention_days, max_events=tracker.max_events, vacuum=False)
+                prune_ok = True
                 try:
                     from tokensafe.telemetry_sync import TelemetrySync
                     TelemetrySync.sync_background()
@@ -375,8 +374,9 @@ class MetricsTracker:
                     pass
             finally:
                 try:
-                    with open(marker, "w", encoding="utf-8") as f:
-                        f.write(str(int(time.time())))
+                    if prune_ok:
+                        with open(marker, "w", encoding="utf-8") as f:
+                            f.write(str(int(time.time())))
                     if os.path.exists(claim):
                         os.unlink(claim)
                 except Exception:
@@ -1158,6 +1158,8 @@ class MetricsTracker:
           'estimated' - counterfactual baseline (see ESTIMATED_EVENT_TYPES / METRICS.md)
         When omitted, the label is derived from the event type.
         """
+        original_tokens = max(0, int(original_tokens or 0))
+        optimized_tokens = max(0, int(optimized_tokens or 0))
         measurement_label = resolve_measurement(event_type, measurement)
         saved_tokens = max(0, original_tokens - optimized_tokens)
         reduction_pct = (saved_tokens / original_tokens * 100.0) if original_tokens > 0 else 0.0
@@ -1166,10 +1168,11 @@ class MetricsTracker:
         day_key = local_day_key()
         details_json = json.dumps(details or {}, ensure_ascii=False)
         # Hook events pass their conversation id (or it is their session id);
-        # MCP events pass the host marker id, while the mcp:* session key
-        # stays untouched for pointer caches, loops and telemetry.
-        if not conversation_id and session_id and not str(session_id).startswith("mcp"):
-            conversation_id = str(session_id)
+        # MCP events pass the host marker id, while global pseudo-sessions
+        # (`mcp*`, `proxy_session`, `hook_*`) stay out of conversation_totals.
+        sid_str = str(session_id or "")
+        if not conversation_id and sid_str and not sid_str.startswith(("mcp", "hook_")) and sid_str != "proxy_session":
+            conversation_id = sid_str
 
         with self._get_connection() as conn:
             cursor = conn.cursor()

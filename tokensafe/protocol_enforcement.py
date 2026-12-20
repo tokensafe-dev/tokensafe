@@ -461,7 +461,8 @@ def read_facts(tool_input: Dict[str, Any], cwd: str = "",
         if limit is not None and limit <= max_bounded:
             return None
         if start is not None and end is not None:
-            if (end - start + 1) <= max_bounded:
+            span = end - start + 1
+            if 0 < span <= max_bounded:
                 return None
             is_wide_range = True
         elif start is not None and end is None and limit is None:
@@ -575,14 +576,25 @@ def read_verdict(tool_input: Dict[str, Any], cwd: str = "", workspace: str = "",
             f"body is needed again{_restore})."
         )
     else:
-        reason = (
-            f"[TokenSafe MCP enforcement] Blocked unbounded read of "
-            f"'{name}' ({facts['lines']} lines, "
-            f"~{facts['tokens']:,} tokens). Use "
-            f"tokensafe:smart_read_file(path='{facts['path']}', symbol='<symbol>') "
-            f"to fetch just the slice you need (force_full=true only when the whole body is "
-            f"required). Bounded reads with start/end stay allowed."
-        )
+        if facts.get("wide_range"):
+            max_b = _max_bounded_lines()
+            reason = (
+                f"[TokenSafe MCP enforcement] Blocked wide read of "
+                f"'{name}' ({facts['lines']} lines, ~{facts['tokens']:,} tokens; "
+                f"bounded limit is {max_b} lines). Use "
+                f"tokensafe:smart_read_file(path='{facts['path']}', symbol='<symbol>') "
+                f"or narrow start/end to at most {max_b} lines "
+                f"(force_full=true only when the whole body is required)."
+            )
+        else:
+            reason = (
+                f"[TokenSafe MCP enforcement] Blocked unbounded read of "
+                f"'{name}' ({facts['lines']} lines, "
+                f"~{facts['tokens']:,} tokens). Use "
+                f"tokensafe:smart_read_file(path='{facts['path']}', symbol='<symbol>') "
+                f"to fetch just the slice you need (force_full=true only when the whole body is "
+                f"required). Bounded reads with start/end stay allowed."
+            )
     advisory = (
         f"[TokenSafe MCP protocol] {lead} of '{name}' ({facts['lines']} lines, "
         f"~{facts['tokens']:,} tokens) bypassed tokensafe:smart_read_file. Use "

@@ -2099,15 +2099,15 @@ def _execute_batch_edits_impl(
 
     applied_files_info: List[Dict[str, Any]] = []
     # Restore points for atomic rollback: registered BEFORE a file can be truncated.
-    backups: List[Tuple[str, Optional[bytes], Optional[bytes]]] = []
+    backups: List[Tuple[str, Optional[bytes], Optional[bytes], Optional[int]]] = []
     rolled_back = False
     rollback_conflicts: List[str] = []
+    rollback_errors: List[Dict[str, str]] = []
 
     def _restore_backups() -> None:
-        # Only undo bytes this call wrote. A strict_verify rollback used to
-        # overwrite whatever was on disk, including an edit another process made
-        # between our write and the failed verify.
-        for b_path, b_bytes, written_bytes in reversed(backups):
+        # Only undo bytes this call wrote, atomically preserving original mode.
+        from tokensafe.atomic_io import write_atomic
+        for b_path, b_bytes, written_bytes, b_mode in reversed(backups):
             try:
                 current: Optional[bytes] = None
                 if os.path.exists(b_path):
@@ -2120,10 +2120,9 @@ def _execute_batch_edits_impl(
                     if current is not None:
                         os.remove(b_path)
                 else:
-                    with open(b_path, "wb") as rf:
-                        rf.write(b_bytes)
-            except OSError:
-                pass
+                    write_atomic(b_path, b_bytes, mode=stat.S_IMODE(b_mode) if b_mode is not None else None)
+            except OSError as exc:
+                rollback_errors.append({"path": b_path, "error": str(exc)})
         backups.clear()
 
     # Write files to disk if not dry_run (atomic rollback on write/verify failure when best_effort=False)
@@ -2172,13 +2171,13 @@ def _execute_batch_edits_impl(
                 # external editor is not. Never overwrite bytes this call did not read.
                 snapshot = p_info.get("original_text")
                 if snapshot is not None and orig_bytes is not None and \
-                        orig_bytes.decode("utf-8", errors="replace") != snapshot:
+                        orig_bytes != snapshot.encode("utf-8"):
                     raise RuntimeError(
                         f"'{p_info['rel_path']}' changed on disk after it was read "
                         "(another writer); re-read it and retry"
                     )
                 # Register the restore point before any byte of this file changes.
-                backups.append((abs_p, orig_bytes, p_info["new_content"].encode("utf-8")))
+                backups.append((abs_p, orig_bytes, p_info["new_content"].encode("utf-8"), orig_mode))
                 os.makedirs(os.path.dirname(abs_p), exist_ok=True)
                 # A created file must be readable by the project's tools: mkstemp's
                 # 0600 default left every new source file owner-only.
@@ -2249,7 +2248,7 @@ def _execute_batch_edits_impl(
         # The bytes are on disk; an EOF drain may stop waiting for this call now.
         mark_write_phase_done()
 
-    total_changed_hunks = sum(int(p.get("hunk_count") or 0) for p in prepared_files.values())
+    total_changed_hunks = sum(int(info.get("hunks") or 0) for info in applied_files_info)
     result: Dict[str, Any] = {
         "success": len(applied_files_info) > 0 and len(failed_files) == 0,
         "applied_count": len(applied_files_info),
@@ -2277,13 +2276,22 @@ def _execute_batch_edits_impl(
                     "Pass strict_verify=true to restore the files on failure."
                 )
             return
-        _restore_backups()
+        from tokensafe import oumv_home
+        lock_paths = [entry[0] for entry in backups]
+        if lock_paths:
+            with oumv_home.file_write_locks(lock_paths):
+                _restore_backups()
+        else:
+            _restore_backups()
         rolled_back = True
         if rollback_conflicts:
             result["rollback_conflicts"] = list(rollback_conflicts)
+        if rollback_errors:
+            result["rollback_errors"] = list(rollback_errors)
         result["rolled_back"] = True
         result["applied_count"] = 0
         result["applied_files"] = []
+        result["changed_hunks"] = 0
         result["edits_kept"] = False
         if isinstance(result.get("verify"), dict):
             result["verify"]["rolled_back"] = True

@@ -397,6 +397,14 @@ class LicenseManager:
         with cls._VALIDATION_CACHE_LOCK:
             cached = cls._VALIDATION_CACHE.get(cache_key)
             if cached and now < cached[1]:
+                try:
+                    from tokensafe.revocation_feed import RevocationFeed
+                    RevocationFeed.maybe_refresh_async()
+                    if RevocationFeed.is_revoked(license_key):
+                        cls._VALIDATION_CACHE.pop(cache_key, None)
+                        return False, dict(cached[0]), "License has been revoked by the issuer"
+                except Exception:
+                    pass
                 return True, dict(cached[0]), "License is active and valid (cached)"
 
         parts = license_key.split(".")
@@ -455,7 +463,10 @@ class LicenseManager:
 
         # Check expiration
         now = int(time.time())
-        expires_at = payload.get("expires_at", 0)
+        try:
+            expires_at = int(payload.get("expires_at") or 0)
+        except (TypeError, ValueError):
+            expires_at = 0
         if expires_at > 0 and now > expires_at:
             expired_days_ago = (now - expires_at) // 86400
             return False, payload, f"License expired {expired_days_ago} day(s) ago"
@@ -480,9 +491,9 @@ class LicenseManager:
             if len(cls._VALIDATION_CACHE) >= cls._VALIDATION_CACHE_MAX:
                 oldest = min(cls._VALIDATION_CACHE, key=lambda k: cls._VALIDATION_CACHE[k][1])
                 cls._VALIDATION_CACHE.pop(oldest, None)
-            cls._VALIDATION_CACHE[cache_key] = (payload, now + ttl)
+            cls._VALIDATION_CACHE[cache_key] = (dict(payload), now + ttl)
 
-        return True, payload, "License is active and valid"
+        return True, dict(payload), "License is active and valid"
 
     @classmethod
     def _candidate_license_files(cls) -> List[str]:

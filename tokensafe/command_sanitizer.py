@@ -109,8 +109,8 @@ class CommandSanitizer:
         while i < n:
             ch = cmd[i]
             if quote:
-                # In POSIX shells, backslash only escapes inside "..." (not inside '...')
-                if ch == "\\" and quote == '"' and i + 1 < n:
+                # Backslash escapes inside "..." and `...` (not inside '...').
+                if ch == "\\" and quote in ('"', "`") and i + 1 < n:
                     buf.append(ch)
                     buf.append(cmd[i + 1])
                     i += 2
@@ -153,6 +153,26 @@ class CommandSanitizer:
                 continue
 
             if paren_depth == 0 and brace_depth == 0:
+                if ch == "<" and i + 1 < n and cmd[i + 1] == "<" and not (i + 2 < n and cmd[i + 2] == "<"):
+                    m_hd = re.match(r"""<<-?\s*['"]?([A-Za-z_]\w*)['"]?""", cmd[i:])
+                    if m_hd:
+                        tag = m_hd.group(1)
+                        nl = cmd.find("\n", i + m_hd.end())
+                        if nl != -1:
+                            pos = nl + 1
+                            end_pos = n
+                            while pos < n:
+                                next_nl = cmd.find("\n", pos)
+                                line_end = n if next_nl == -1 else next_nl
+                                if cmd[pos:line_end].strip() == tag:
+                                    end_pos = n if next_nl == -1 else next_nl + 1
+                                    break
+                                if next_nl == -1:
+                                    break
+                                pos = next_nl + 1
+                            buf.append(cmd[i:end_pos])
+                            i = end_pos
+                            continue
                 if ch == "&" and i + 1 < n and cmd[i + 1] == "&":
                     flush()
                     pending_op = "&&"
@@ -163,6 +183,14 @@ class CommandSanitizer:
                     pending_op = "||"
                     i += 2
                     continue
+                if ch == "&":
+                    prev_ch = cmd[i - 1] if i > 0 else ""
+                    next_ch = cmd[i + 1] if i + 1 < n else ""
+                    if prev_ch not in (">", "<", "|") and next_ch != ">":
+                        flush()
+                        pending_op = "&"
+                        i += 1
+                        continue
                 if ch == "|":
                     flush()
                     pending_op = "|"

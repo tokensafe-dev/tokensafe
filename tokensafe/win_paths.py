@@ -28,14 +28,17 @@ def norm_key(path: str) -> str:
     Windows alike.
     """
     try:
-        expanded = os.path.expanduser(str(path))
+        expanded = _path.expanduser(str(path))
     except (TypeError, ValueError):
         return ""
     if not expanded:
         return ""
     if os.name == "nt" and expanded.startswith("\\\\?\\"):
-        # Extended-length prefix: strip it so it compares with normal paths.
-        expanded = expanded[4:]
+        # Extended-length prefix: preserve UNC roots (`\\?\UNC\server\share` -> `\\server\share`).
+        if expanded.upper().startswith("\\\\?\\UNC\\"):
+            expanded = "\\\\" + expanded[8:]
+        else:
+            expanded = expanded[4:]
     try:
         real = _path.realpath(_path.abspath(expanded))
     except (OSError, ValueError):

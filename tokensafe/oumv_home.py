@@ -16,6 +16,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import secrets
 import time
 from contextlib import contextmanager
 from typing import Any, Dict, Iterator, List, Optional, Tuple
@@ -66,15 +67,16 @@ def record_session_token(workspace_dir: str, kind: str, token: str) -> str:
     """
     path = session_token_file(workspace_dir)
     os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
-    try:
-        data = _read_json(path)
-    except (OSError, ValueError):
-        data = {}
-    data[kind] = token
-    data["workspaceRoot"] = os.path.realpath(os.path.abspath(workspace_dir))
-    data["updatedAt"] = time.time()
-    from tokensafe.atomic_io import write_atomic
-    write_atomic(path, json.dumps(data), mode=0o600)
+    with file_write_lock(path):
+        try:
+            data = _read_json(path)
+        except (OSError, ValueError):
+            data = {}
+        data[kind] = token
+        data["workspaceRoot"] = os.path.realpath(os.path.abspath(workspace_dir))
+        data["updatedAt"] = time.time()
+        from tokensafe.atomic_io import write_atomic
+        write_atomic(path, json.dumps(data), mode=0o600)
     return path
 
 
@@ -189,8 +191,14 @@ def permission_denial(workspace_dir: Optional[str], action: str) -> Optional[str
 
 
 # --------------------------------------------------------------------------- #
-# Per-file advisory write lock
+# Cross-language per-file advisory write lock (O_EXCL + owner token + .reclaim)
+# Identical protocol & lock path to @oumv/runtime-core file-lock.ts.
 # --------------------------------------------------------------------------- #
+
+_LOCK_STALE_SEC = 60.0
+_RECLAIM_STALE_SEC = 5.0
+_EMPTY_LOCK_GRACE_SEC = 2.0
+
 
 def lock_path_for(path: str) -> str:
     canonical = os.path.realpath(os.path.abspath(path))
@@ -198,83 +206,168 @@ def lock_path_for(path: str) -> str:
     return os.path.join(tokensafe_home(), "locks", f"{digest}.lock")
 
 
-def _try_lock(fd: int) -> None:
+def _is_pid_alive(pid: int) -> bool:
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return False
+    if os.name != "posix":
+        return True
     try:
-        import fcntl
-    except ImportError:  # Windows
-        try:
-            import msvcrt
-        except ImportError:
-            return  # no locking primitive: no-op
-        os.lseek(fd, 0, os.SEEK_SET)
-        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-        return
-    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
 
 
-def _unlock(fd: int) -> None:
+def _read_lock_meta(lock_file: str) -> Optional[Dict[str, Any]]:
     try:
-        import fcntl
-    except ImportError:
+        with open(lock_file, "r", encoding="utf-8") as fh:
+            raw = fh.read().strip()
+        if not raw:
+            return None
+        data = json.loads(raw)
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _is_lock_stale(lock_file: str, stale_sec: float) -> bool:
+    try:
+        st = os.stat(lock_file)
+    except OSError:
+        return False
+    info = _read_lock_meta(lock_file)
+    if info is not None:
+        raw_pid = info.get("pid")
         try:
-            import msvcrt
-        except ImportError:
-            return
+            pid = int(raw_pid) if raw_pid is not None and not isinstance(raw_pid, bool) else 0
+        except (TypeError, ValueError):
+            pid = 0
+        if pid > 0 and os.name == "posix" and not _is_pid_alive(pid):
+            return True
+        raw_started = info.get("startedAt")
         try:
-            os.lseek(fd, 0, os.SEEK_SET)
-            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            started_ms = float(raw_started) if raw_started is not None else 0.0
+        except (TypeError, ValueError):
+            started_ms = 0.0
+        if started_ms > 0 and (time.time() - started_ms / 1000.0) > stale_sec:
+            return True
+        return False
+    # Empty or partially written lock file: wait past grace window so a live creator is never evicted.
+    grace = max(stale_sec, _EMPTY_LOCK_GRACE_SEC)
+    return (time.time() - st.st_mtime) > grace
+
+
+def _try_acquire_reclaim_guard(reclaim_path: str) -> Optional[int]:
+    try:
+        return os.open(reclaim_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError:
+        try:
+            if (time.time() - os.stat(reclaim_path).st_mtime) > _RECLAIM_STALE_SEC:
+                os.unlink(reclaim_path)
+                return os.open(reclaim_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except OSError:
+            return None
+        return None
+    except OSError:
+        return None
+
+
+def _try_reclaim_stale_lock(lock_file: str, stale_sec: float) -> bool:
+    if not _is_lock_stale(lock_file, stale_sec):
+        return False
+    reclaim_path = f"{lock_file}.reclaim"
+    guard_fd = _try_acquire_reclaim_guard(reclaim_path)
+    if guard_fd is None:
+        return False
+    try:
+        if not os.path.exists(lock_file):
+            return True
+        if not _is_lock_stale(lock_file, stale_sec):
+            return False
+        os.unlink(lock_file)
+        return True
+    except OSError:
+        return False
+    finally:
+        try:
+            os.close(guard_fd)
         except OSError:
             pass
-        return
+        try:
+            os.unlink(reclaim_path)
+        except OSError:
+            pass
+
+
+def _release_if_owner(lock_file: str, token: str) -> None:
     try:
-        fcntl.flock(fd, fcntl.LOCK_UN)
+        info = _read_lock_meta(lock_file)
+        if info is None or info.get("token") == token:
+            os.unlink(lock_file)
     except OSError:
         pass
 
 
 @contextmanager
-def file_write_lock(path: str, timeout: float = 10.0) -> Iterator[Optional[str]]:
-    """Exclusive advisory lock serializing TokenSafe's own writers of `path`.
+def file_write_lock(path: str, timeout: float = 10.0, stale_sec: float = _LOCK_STALE_SEC) -> Iterator[Optional[str]]:
+    """Exclusive cross-language advisory lock serializing TokenSafe and OUMV writers.
 
-    Held across read -> OCC check -> write by ``OUMVGateway.mutate`` and the
-    ``apply_edits`` write path, so two TokenSafe writers (two agents, or one
-    agent with parallel calls) cannot interleave between the version check and
-    ``os.replace``. The lock is advisory: external editors, IDEs, formatters
-    and dev servers do not take it, which is why callers keep their final
-    re-hash right before the rename.
-
-    POSIX uses ``fcntl.flock``; Windows ``msvcrt.locking``; elsewhere it is a
-    no-op. When the lock directory cannot be created (read-only home) the
-    write proceeds unlocked rather than failing. Yields the lock-file path,
-    or None when unlocked.
+    Uses ``O_CREAT | O_EXCL`` with JSON metadata ``{pid, startedAt, token}`` and a
+    ``.reclaim`` guard under ``$TOKENSAFE_HOME/locks/<sha256(realpath(abs))[:16]>.lock``
+    so Python and Node/TS runtimes contend on the exact same lock file across POSIX
+    and Windows without native bindings. When the lock directory cannot be created
+    (read-only home) the write proceeds unlocked rather than failing.
     """
     lock_file = lock_path_for(path)
     try:
         os.makedirs(os.path.dirname(lock_file), mode=0o700, exist_ok=True)
-        fd = os.open(lock_file, os.O_RDWR | os.O_CREAT, 0o600)
     except OSError:
         yield None
         return
+    token = secrets.token_hex(16)
     acquired = False
     try:
         deadline = time.monotonic() + max(0.0, timeout)
         while True:
             try:
-                _try_lock(fd)
-                acquired = True
-                break
-            except OSError:
+                fd = os.open(lock_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            except FileExistsError:
+                if _try_reclaim_stale_lock(lock_file, stale_sec):
+                    continue
                 if time.monotonic() >= deadline:
                     raise TimeoutError(
                         f"another TokenSafe writer holds the lock for {path} "
                         f"(waited {timeout:g}s); nothing was written"
                     )
                 time.sleep(0.02)
+                continue
+            except OSError:
+                yield None
+                return
+            try:
+                meta = json.dumps({
+                    "pid": os.getpid(),
+                    "startedAt": int(time.time() * 1000),
+                    "token": token,
+                }).encode("utf-8")
+                os.write(fd, meta)
+            except OSError:
+                pass
+            finally:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            acquired = True
+            break
         yield lock_file
     finally:
         if acquired:
-            _unlock(fd)
-        os.close(fd)
+            _release_if_owner(lock_file, token)
 
 
 @contextmanager

@@ -530,8 +530,21 @@ class WebReader:
             except Exception:
                 pass
 
-    @staticmethod
-    def _is_public_ip(ip: ipaddress._BaseAddress) -> bool:
+    _CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+    _NAT64_NET = ipaddress.ip_network("64:ff9b::/96")
+
+    @classmethod
+    def _is_public_ip(cls, ip: ipaddress._BaseAddress) -> bool:
+        if isinstance(ip, ipaddress.IPv6Address):
+            if ip.ipv4_mapped is not None:
+                return cls._is_public_ip(ip.ipv4_mapped)
+            if ip in cls._NAT64_NET:
+                embedded = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
+                return cls._is_public_ip(embedded)
+        if isinstance(ip, ipaddress.IPv4Address) and ip in cls._CGNAT_NET:
+            return False
+        if not ip.is_global:
+            return False
         return not (
             ip.is_private
             or ip.is_loopback
