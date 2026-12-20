@@ -697,7 +697,7 @@ class _RepairMixin:
                     lines = f.readlines()
                 new_lines = [
                     line for line in lines
-                    if not line.strip().startswith(".tokensafe")
+                    if not line.strip().startswith((".tokensafe", "!.tokensafe/", "/.tokensafe", "!/.tokensafe/"))
                     and not ("TokenSafe" in line and ("runtime" in line or "metric" in line or "cache" in line))
                 ]
                 if len(new_lines) != len(lines):
