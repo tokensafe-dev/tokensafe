@@ -68,7 +68,16 @@ def handle_review(command: str, args: List[str], cli: Any) -> None:
             sys.exit(2)
         mode_arg = _opt_val("--mode", "dry_run")
         cfg_path, cfg = review_policy.ensure_repo_config(ws, mode=mode_arg)
-        print(f"\n\033[32m✔ Initialized Review Gatekeeper config at {cfg_path} (mode={cfg['mode']})\033[0m\n")
+        print(f"\n\033[32m✔ Initialized Review Gatekeeper config at {cfg_path} (mode={cfg['mode']})\033[0m")
+        try:
+            from tokensafe.paths import check_tokensafe_gitignore, format_tokensafe_gitignore_warning
+            gi = check_tokensafe_gitignore(ws)
+            blocked = [item for item in gi.get("blocked_committable") or [] if item.get("path") == ".tokensafe/review.json"]
+            if blocked:
+                print(format_tokensafe_gitignore_warning({**gi, "blocked_committable": blocked, "exposed_local": []}))
+        except Exception:
+            pass
+        print()
         return
 
     if sub == "mode":
@@ -152,7 +161,12 @@ def handle_review(command: str, args: List[str], cli: Any) -> None:
         access = review_policy.check_access()
         cfg = review_policy.load_config(ws)
         roi = review_policy.summarize_roi(ws)
-        payload = {"access": access, "config": cfg, "roi": roi}
+        try:
+            from tokensafe.paths import check_tokensafe_gitignore, format_tokensafe_gitignore_warning
+            gi = check_tokensafe_gitignore(ws)
+        except Exception:
+            gi = {"checked": False, "ok": True, "blocked_committable": [], "exposed_local": []}
+        payload = {"access": access, "config": cfg, "roi": roi, "gitignore": gi}
         if "--json" in args:
             print(_json.dumps(payload, indent=2, ensure_ascii=False))
         else:
@@ -163,9 +177,11 @@ def handle_review(command: str, args: List[str], cli: Any) -> None:
             print(f"  Runs:    {roi['total_runs']} | Tier0={roi['tiers']['tier_0']} ({roi['tier0_pct']}%) | Est. saved={roi['estimated_hours_saved']}h")
             loop_state = review_policy.load_loop_state(ws)
             if loop_state:
-                print(f"  Loop:    diff={loop_state.get('diff_hash')} loops={loop_state.get('loop_count')} gate_passed={loop_state.get('gate_passed')}\n")
-            else:
-                print()
+                print(f"  Loop:    diff={loop_state.get('diff_hash')} loops={loop_state.get('loop_count')} gate_passed={loop_state.get('gate_passed')}")
+            blocked = [item for item in gi.get("blocked_committable") or [] if item.get("path") == ".tokensafe/review.json"]
+            if blocked:
+                print(format_tokensafe_gitignore_warning({**gi, "blocked_committable": blocked, "exposed_local": []}))
+            print()
         return
 
     if sub == "github-app-serve":

@@ -379,8 +379,17 @@ def handle_doctor(command: str, args: List[str], cli: Any) -> None:
                 print(f"  \033[31m✖\033[0m {path}: {err}")
         except Exception as exc:
             print(f"  \033[33m⚠\033[0m wiring repair failed: {exc}")
+        try:
+            from tokensafe.paths import upgrade_tokensafe_gitignore
+            gi_fix = upgrade_tokensafe_gitignore(os.getcwd(), dry_run="--dry-run" in args)
+            prefix = "would upgrade" if "--dry-run" in args else "upgraded"
+            for path in gi_fix.get("upgraded", []):
+                print(f"  \033[32m✔\033[0m {prefix} .tokensafe/ ignore rules in {path}")
+            for msg in gi_fix.get("skipped", []):
+                print(f"  \033[33m⚠\033[0m {msg}")
+        except Exception:
+            pass
         print()
-
     print(EnvironmentAuditor.format_cli_report())
     # Guard coverage: scanned vs blocked, so "nothing to block" is distinguishable
     # from "the guard never ran".
@@ -424,7 +433,20 @@ def handle_doctor(command: str, args: List[str], cli: Any) -> None:
         print()
     except Exception:
         pass
-    if "--prod" in args:
+    # Project .gitignore audit: warn when review.json/team.json are masked
+    # by a blanket .tokensafe/ rule or when local artifacts are exposed.
+    try:
+        from tokensafe.paths import check_tokensafe_gitignore, format_tokensafe_gitignore_warning
+        _gi = check_tokensafe_gitignore(os.getcwd())
+        if _gi.get("checked") and (_gi.get("has_tokensafe_dir") or not _gi.get("ok")):
+            print("\n\033[1m\033[36m\U0001f4e6 PROJECT .GITIGNORE \U0001f4e6\033[0m")
+            if _gi.get("ok"):
+                print("  \033[32m✔\033[0m .tokensafe/ local artifacts ignored; review.json & team.json visible")
+            else:
+                print(format_tokensafe_gitignore_warning(_gi))
+            print()
+    except Exception:
+        pass
         if "--fix" in args:
             fixed_perms = EnvironmentAuditor.fix_prod_permissions()
             for path in fixed_perms:
