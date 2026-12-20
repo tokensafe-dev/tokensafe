@@ -51,7 +51,7 @@ jobs:
           pip install -r requirements.txt
 
       - name: Run test suite
-        run: python3 -m unittest discover tests
+        run: python3 scripts/test_parallel.py --workers "$(nproc)"
 
       - name: Strip bytecode before packaging
         # `npm pack` honours package.json "files", and negations there ("!**/*.pyc")
@@ -102,14 +102,21 @@ jobs:
         # tarball itself, exactly like the backend's npm-dist-tag workflow does.
         run: |
           VERSION=$(python3 -c "import json;print(json.load(open('package.json'))['version'])")
-          for i in $(seq 1 26); do
+          DELAYS="15 30 60 120"
+          TOTAL=0
+          ATTEMPT=0
+          while [ "$TOTAL" -lt 3900 ]; do
+            ATTEMPT=$((ATTEMPT + 1))
             TARBALL=$(npm view "tokensafe@${VERSION}" dist.tarball 2>/dev/null || true)
             if [ -n "$TARBALL" ] && curl -fsSL -o /dev/null "$TARBALL"; then
-              echo "tokensafe@${VERSION} tarball is installable: $TARBALL"
+              echo "tokensafe@${VERSION} tarball is installable: $TARBALL (attempt ${ATTEMPT}, waited ${TOTAL}s)"
               exit 0
             fi
-            echo "attempt ${i}/26: tarball for tokensafe@${VERSION} does not answer yet (npm validation queue)"
-            sleep 150
+            # Adaptive backoff: 15s -> 30s -> 60s -> 120s (capped at ~65 min total).
+            DELAY=$(echo "$DELAYS" | awk -v n="$ATTEMPT" '{print (n<=NF ? $n : $NF)}')
+            echo "attempt ${ATTEMPT} (${TOTAL}s elapsed): tarball for tokensafe@${VERSION} not ready yet; retrying in ${DELAY}s"
+            sleep "$DELAY"
+            TOTAL=$((TOTAL + DELAY))
           done
           echo "::error::tokensafe@${VERSION} metadata exists but its tarball is still missing after ~65 minutes."
           echo "If the publish is staged, approve it on npmjs.com (package → pending publish) or rerun with an OTP."
