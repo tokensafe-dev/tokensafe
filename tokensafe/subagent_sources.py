@@ -125,22 +125,23 @@ def find_zcode_child_session_ids(con: sqlite3.Connection, parent_session_id: str
     ids = _session_id_variants(parent_session_id)
     if not ids:
         return []
-    placeholders = ",".join("?" for _ in ids)
+    first_id = ids[0]
+    second_id = ids[1] if len(ids) > 1 else first_id
     rows: List[tuple] = []
     try:
         rows = con.execute(
-            f"SELECT id, time_updated FROM session "
-            f"WHERE parent_id IN ({placeholders}) "
-            f"   OR id IN (SELECT child_session_id FROM session_task_link WHERE parent_session_id IN ({placeholders})) "
-            f"ORDER BY time_updated DESC LIMIT ?",
-            tuple(ids) + tuple(ids) + (_MAX_CHILD_SESSIONS,),
+            "SELECT id, time_updated FROM session "
+            "WHERE parent_id IN (?, ?) "
+            "   OR id IN (SELECT child_session_id FROM session_task_link WHERE parent_session_id IN (?, ?)) "
+            "ORDER BY time_updated DESC LIMIT ?",
+            (first_id, second_id, first_id, second_id, _MAX_CHILD_SESSIONS),
         ).fetchall()
     except sqlite3.Error:
         try:
             rows = con.execute(
-                f"SELECT id, time_updated FROM session WHERE parent_id IN ({placeholders}) "
-                f"ORDER BY time_updated DESC LIMIT ?",
-                tuple(ids) + (_MAX_CHILD_SESSIONS,),
+                "SELECT id, time_updated FROM session WHERE parent_id IN (?, ?) "
+                "ORDER BY time_updated DESC LIMIT ?",
+                (first_id, second_id, _MAX_CHILD_SESSIONS),
             ).fetchall()
         except sqlite3.Error:
             return []
