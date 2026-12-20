@@ -270,11 +270,72 @@ def get_active_workspace() -> Optional[str]:
     return None
 
 
+# Project-level config files inside .tokensafe/ that are documented as meant to
+# be committed (review gatekeeper policy, team sync policy). Local runtime
+# artifacts (mistakes.jsonl, oumv.json, runtime.json, .gitignore) stay ignored.
+COMMITTABLE_TOKENSAFE_FILES = ("review.json", "team.json")
+
+_INNER_GITIGNORE_LEGACY = "# TokenSafe local runtime artifacts & caches\n*\n!.gitignore\n"
+_INNER_GITIGNORE_CONTENT = (
+    "# TokenSafe local runtime artifacts & caches\n"
+    "*\n"
+    + "".join(f"!{name}\n" for name in COMMITTABLE_TOKENSAFE_FILES)
+)
+
+_ROOT_GITIGNORE_BLOCK = (
+    "\n# TokenSafe local cache & runtime metrics\n"
+    ".tokensafe/*\n"
+    + "".join(f"!.tokensafe/{name}\n" for name in COMMITTABLE_TOKENSAFE_FILES)
+)
+
+_LOCAL_EXCLUDE_LEGACY_BLOCK = (
+    "# TokenSafe local runtime artifacts (local-only, never committed)\n"
+    ".tokensafe/"
+)
+_LOCAL_EXCLUDE_BLOCK = (
+    "# TokenSafe local runtime artifacts (local-only, never committed)\n"
+    ".tokensafe/*\n"
+    + "".join(f"!.tokensafe/{name}\n" for name in COMMITTABLE_TOKENSAFE_FILES)
+)
+
+_TOKENSAFE_IGNORE_ENTRIES = frozenset({
+    ".tokensafe",
+    ".tokensafe/",
+    "/.tokensafe",
+    "/.tokensafe/",
+    ".tokensafe/*",
+    "/.tokensafe/*",
+})
+
+
+def _ensure_inner_tokensafe_gitignore(proj_tokensafe: str) -> bool:
+    """Create or upgrade the auto-generated .tokensafe/.gitignore.
+
+    Never overwrites a user-customized file; only writes when absent or when it
+    matches the exact legacy blanket template (which hid review.json/team.json
+    and surfaced .tokensafe/.gitignore once the parent rule switched to /*).
+    """
+    inner_ignore = os.path.join(proj_tokensafe, ".gitignore")
+    try:
+        if os.path.isfile(inner_ignore):
+            with open(inner_ignore, "r", encoding="utf-8", errors="replace") as f:
+                existing = f.read()
+            if existing != _INNER_GITIGNORE_LEGACY:
+                return False
+        with open(inner_ignore, "w", encoding="utf-8") as f:
+            f.write(_INNER_GITIGNORE_CONTENT)
+        return True
+    except Exception:
+        return False
+
+
 def ensure_tokensafe_gitignore(project_root: Optional[str]) -> bool:
     """
-    Ensures .tokensafe/ and local caches never leak into git.
-    1. If <project_root>/.tokensafe exists, drops an internal .gitignore (*\n!.gitignore\n).
-    2. If <project_root>/.gitignore exists, ensures .tokensafe/ is ignored.
+    Ensures local .tokensafe/ runtime artifacts never leak into git while
+    keeping committable team/review policies (review.json, team.json) visible.
+    1. If <project_root>/.tokensafe exists, drops/upgrades an internal .gitignore.
+    2. If <project_root>/.gitignore exists without a .tokensafe rule, appends
+       .tokensafe/* plus negations for review.json and team.json.
     """
     if not project_root or not os.path.isdir(project_root):
         return False
@@ -282,14 +343,8 @@ def ensure_tokensafe_gitignore(project_root: Optional[str]) -> bool:
     updated = False
     proj_tokensafe = os.path.join(project_root, ".tokensafe")
     if os.path.isdir(proj_tokensafe):
-        inner_ignore = os.path.join(proj_tokensafe, ".gitignore")
-        if not os.path.isfile(inner_ignore):
-            try:
-                with open(inner_ignore, "w", encoding="utf-8") as f:
-                    f.write("# TokenSafe local runtime artifacts & caches\n*\n!.gitignore\n")
-                updated = True
-            except Exception:
-                pass
+        if _ensure_inner_tokensafe_gitignore(proj_tokensafe):
+            updated = True
 
     root_gitignore = os.path.join(project_root, ".gitignore")
     if os.path.isfile(root_gitignore):
@@ -297,15 +352,12 @@ def ensure_tokensafe_gitignore(project_root: Optional[str]) -> bool:
             with open(root_gitignore, "r", encoding="utf-8", errors="replace") as f:
                 content = f.read()
             lines = [ln.strip() for ln in content.splitlines()]
-            has_entry = any(
-                ln in (".tokensafe", ".tokensafe/", "/.tokensafe", "/.tokensafe/")
-                for ln in lines
-            )
+            has_entry = any(ln in _TOKENSAFE_IGNORE_ENTRIES for ln in lines)
             if not has_entry:
                 with open(root_gitignore, "a", encoding="utf-8") as f:
                     if content and not content.endswith("\n"):
                         f.write("\n")
-                    f.write("\n# TokenSafe local cache & runtime metrics\n.tokensafe/\n")
+                    f.write(_ROOT_GITIGNORE_BLOCK)
                 updated = True
         except Exception:
             pass
@@ -314,14 +366,14 @@ def ensure_tokensafe_gitignore(project_root: Optional[str]) -> bool:
 
 
 def ensure_local_git_exclude(project_root: Optional[str]) -> bool:
-    """Ignores ``.tokensafe/`` WITHOUT editing any tracked file.
+    """Ignores local ``.tokensafe/`` artifacts WITHOUT editing any tracked file.
 
     ``ensure_tokensafe_gitignore`` appends to the project's ``.gitignore``, which
     is a tracked file — a visible diff in the user's repository. For the
     zero-trace injection flow we instead write to ``$GIT_DIR/info/exclude``
-    (local-only, never committed) and drop a self-ignoring
-    ``.tokensafe/.gitignore`` so the directory stays invisible even if a future
-    ``git add -f`` picks it up.
+    (local-only, never committed) and drop a selective
+    ``.tokensafe/.gitignore`` so local artifacts stay invisible while
+    ``review.json`` and ``team.json`` remain trackable.
     """
     if not project_root or not os.path.isdir(project_root):
         return False
@@ -329,14 +381,8 @@ def ensure_local_git_exclude(project_root: Optional[str]) -> bool:
     updated = False
     proj_tokensafe = os.path.join(project_root, ".tokensafe")
     if os.path.isdir(proj_tokensafe):
-        inner_ignore = os.path.join(proj_tokensafe, ".gitignore")
-        if not os.path.isfile(inner_ignore):
-            try:
-                with open(inner_ignore, "w", encoding="utf-8") as f:
-                    f.write("# TokenSafe local runtime artifacts & caches\n*\n!.gitignore\n")
-                updated = True
-            except Exception:
-                pass
+        if _ensure_inner_tokensafe_gitignore(proj_tokensafe):
+            updated = True
 
     git_dir = os.path.join(project_root, ".git")
     if os.path.isfile(git_dir):
@@ -358,12 +404,21 @@ def ensure_local_git_exclude(project_root: Optional[str]) -> bool:
             with open(exclude_path, "r", encoding="utf-8", errors="replace") as f:
                 content = f.read()
         entries = {ln.strip() for ln in content.splitlines()}
-        if not ({".tokensafe/", ".tokensafe"} & entries):
+        if _LOCAL_EXCLUDE_LEGACY_BLOCK in content:
+            new_content = content.replace(
+                _LOCAL_EXCLUDE_LEGACY_BLOCK,
+                _LOCAL_EXCLUDE_BLOCK.rstrip("\n"),
+                1,
+            )
+            with open(exclude_path, "w", encoding="utf-8") as f:
+                f.write(new_content)
+            updated = True
+        elif not (_TOKENSAFE_IGNORE_ENTRIES & entries):
             os.makedirs(os.path.dirname(exclude_path), exist_ok=True)
             with open(exclude_path, "a", encoding="utf-8") as f:
                 if content and not content.endswith("\n"):
                     f.write("\n")
-                f.write("# TokenSafe local runtime artifacts (local-only, never committed)\n.tokensafe/\n")
+                f.write(_LOCAL_EXCLUDE_BLOCK)
             updated = True
     except Exception:
         pass

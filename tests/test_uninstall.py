@@ -247,10 +247,19 @@ class TestUninstall(unittest.TestCase):
         with open(plugins_json, "w") as f:
             json.dump({"entries": [{"path": "tokensafe"}, {"path": "other"}]}, f)
 
-        # 4. .gitignore
+        # 4. .gitignore (selective block with negations + legacy entry)
         gitignore = os.path.join(proj_dir, ".gitignore")
         with open(gitignore, "w") as f:
-            f.write("node_modules\n.tokensafe/\n# TokenSafe local metrics\n.env\n")
+            f.write(
+                "node_modules\n"
+                "# TokenSafe local cache & runtime metrics\n"
+                ".tokensafe/*\n"
+                "!.tokensafe/review.json\n"
+                "!.tokensafe/team.json\n"
+                ".tokensafe/\n"
+                "# TokenSafe local metrics\n"
+                ".env\n"
+            )
 
         res = AgentInstaller.uninstall_project(proj_dir)
         self.assertTrue(res["success"])
