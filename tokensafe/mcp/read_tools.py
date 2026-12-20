@@ -1928,23 +1928,43 @@ def _handle_smart_read_file_core(name: str, args: dict, tracker: Any, quota: dic
         if is_loop:
             return {"isError": True, "content": [{"type": "text", "text": f"⚠️ {msg}"}]}
 
-    # OUMV-first on a supported stack with a live bridge: a compact brief
-    # replaces a whole-file/symbol read. Ranged, delta, quota and special
-    # reducers returned above; a cold graph is left to TokenSafe.
+    # Deterministic OUMV-first routing on supported code files (skips CSS/docs/config/i18n).
+    # Resolves the enclosing repo root so containers of multiple repos delegate cleanly.
     if (fget("_oumv_primary_mode", _oumv_primary_mode)() != "off" and not force_full
             and start_line is None and end_line is None
             and inc_deps and eff_dep_mode == "signature"
             and abs_path and fget("os", os).path.isfile(abs_path)
             and fget("os", os).path.getsize(abs_path) <= 512 * 1024):
-        oumv_ws = fget("_oumv_workspace_from_args", _oumv_workspace_from_args)(args)
+        fallback_ws = fget("_oumv_workspace_from_args", _oumv_workspace_from_args)(args)
         read_mode = fget("_oumv_read_mode", _oumv_read_mode)()
-        supported = fget("_oumv_supported_path", _oumv_supported_path)(oumv_ws, abs_path)
+        try:
+            from tokensafe.oumv_router import classify_file
+            verdict = classify_file(fallback_ws, abs_path, use_cache=True)
+        except Exception:
+            verdict = {"route": "skip", "repo_root": fallback_ws, "pkg": None, "rel_path": ""}
+        oumv_ws = verdict.get("repo_root") or fallback_ws
+        supported = verdict.get("route") in ("static", "live_eligible") and bool(verdict.get("pkg"))
+        if not supported and not verdict.get("pkg"):
+            # Back-compat fallback for tests patching `_oumv_supported_path` directly.
+            if verdict.get("route") != "skip" or verdict.get("reason") == "unsupported-stack":
+                supported = fget("_oumv_supported_path", _oumv_supported_path)(oumv_ws, abs_path)
         live_bridge = fget("_oumv_live", _oumv_live)(oumv_ws) if supported else False
+        if supported and not live_bridge and verdict.get("route") == "live_eligible":
+            try:
+                from tokensafe import dev_supervisor
+                dev_supervisor.ensure_live_runtime(oumv_ws, wait_sec=0.0, pkg=verdict.get("pkg"))
+            except Exception:
+                pass
         warm = fget("_oumv_graph_warm", _oumv_graph_warm)(oumv_ws) if supported else False
+        if supported and read_mode == "static" and not warm:
+            try:
+                warm = bool(fget("_oumv_await_warm", _oumv_await_warm)(oumv_ws, 1.5))
+            except Exception:
+                warm = False
         may_delegate = supported and read_mode != "off" and (
             (read_mode == "live" and live_bridge) or (read_mode == "static" and warm))
         if may_delegate:
-            if not fget("_oumv_graph_warm", _oumv_graph_warm)(oumv_ws):
+            if not warm:
                 fget("_oumv_warm_async", _oumv_warm_async)(oumv_ws)
             else:
                 try:
@@ -1959,11 +1979,12 @@ def _handle_smart_read_file_core(name: str, args: dict, tracker: Any, quota: dic
                     except Exception:
                         raw_tokens = max(1, fget("os", os).path.getsize(abs_path) // 4)
                     brief_tokens = fget("count_tokens", count_tokens)(brief_text)
+                    prov = "live" if live_bridge else "static"
                     fget("_oumv_record_delegated", _oumv_record_delegated)(
                         tracker, "brief", rel_path, raw_tokens, brief_tokens,
-                        provenance="live" if live_bridge else "static")
+                        provenance=prov)
                     return {"content": [{"type": "text", "text":
-                        f"// [TS: oumv brief {rel_path}]\n{brief_text}"}], "_oumv_delegated": True}
+                        f"// [OUMV {prov} · brief {rel_path}]\n{brief_text}"}], "_oumv_delegated": True}
 
     # Explicit line range (handles single-bound start_line or end_line as well as both)
     if start_line is not None or end_line is not None:

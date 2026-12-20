@@ -8,15 +8,21 @@ surfaces see one running server.
 
 from __future__ import annotations
 
+import json
 import os
 import re
+import shlex
 import signal
+import socket
 import subprocess
 import sys
+import threading
 import time
 from typing import Any, Dict, List, Optional
 
 _URL = re.compile(r"https?://(?:localhost|127\.0\.0\.1|\[::1\]):(\d+)")
+_SPAWN_LOCK = threading.Lock()
+DEFAULT_AUTO_IDLE_SEC = 25 * 60
 
 
 def _discovery():
@@ -137,14 +143,18 @@ def status(project: str) -> Dict[str, Any]:
         "live": bool(ports),
         "log": path,
         "startedAt": state.get("startedAt"),
+        "origin": state.get("origin") or "manual",
+        "lastUsedAt": state.get("lastUsedAt"),
     }
 
 
 def start(project: str, extra_args: Optional[List[str]] = None,
-          interpreter: Optional[str] = None) -> Dict[str, Any]:
+          interpreter: Optional[str] = None, origin: str = "manual",
+          argv_override: Optional[List[str]] = None) -> Dict[str, Any]:
     project = os.path.realpath(os.path.abspath(project))
     current = status(project)
     if current.get("running"):
+        touch(project)
         return current
     path = _log_path(project)
     try:
@@ -152,8 +162,11 @@ def start(project: str, extra_args: Optional[List[str]] = None,
         open(path, "wb").close()
     except OSError:
         pass
-    python = (interpreter or os.environ.get("TOKENSAFE_PYTHON") or sys.executable or "python3")
-    argv = [python, "-m", "tokensafe.cli", "dev"] + [str(a) for a in (extra_args or [])]
+    if argv_override:
+        argv = [str(a) for a in argv_override]
+    else:
+        python = (interpreter or os.environ.get("TOKENSAFE_PYTHON") or sys.executable or "python3")
+        argv = [python, "-m", "tokensafe.cli", "dev"] + [str(a) for a in (extra_args or [])]
     kwargs: Dict[str, Any] = {}
     if os.name == "posix":
         kwargs["start_new_session"] = True
@@ -173,6 +186,8 @@ def start(project: str, extra_args: Optional[List[str]] = None,
         "pid": int(proc.pid),
         "log": path,
         "project": project,
+        "origin": str(origin or "manual"),
+        "lastUsedAt": time.time(),
         "startedAt": time.strftime("%Y-%m-%dT%H:%M:%S"),
     })
     return status(project)
@@ -216,3 +231,229 @@ def log(project: str, max_bytes: int = 24000) -> Dict[str, Any]:
     except OSError:
         pass
     return {"path": path, "text": text}
+
+
+def _recipes_path(project: str) -> str:
+    from tokensafe.oumv_home import tokensafe_home, ws_id
+    return os.path.join(tokensafe_home(), "runtimes", "recipes", f"{ws_id(project)}.json")
+
+
+def _idle_ttl_sec() -> float:
+    try:
+        raw = os.environ.get("TOKENSAFE_OUMV_AUTO_IDLE_SEC", "").strip()
+        return max(60.0, float(raw)) if raw else float(DEFAULT_AUTO_IDLE_SEC)
+    except (TypeError, ValueError):
+        return float(DEFAULT_AUTO_IDLE_SEC)
+
+
+def _is_port_busy(port: int, host: str = "127.0.0.1") -> bool:
+    if not port or port <= 0 or port > 65535:
+        return False
+    try:
+        with socket.create_connection((host, int(port)), timeout=0.25):
+            return True
+    except OSError:
+        return False
+
+
+def save_recipe(
+    project: str,
+    kind: str,
+    command: str,
+    port: Optional[int] = None,
+    extra_args: Optional[List[str]] = None,
+) -> None:
+    """Persist a verified dev/backend launch command outside the repo."""
+    if not project or not command or not os.path.isdir(project):
+        return
+    project = os.path.realpath(os.path.abspath(project))
+    rpath = _recipes_path(project)
+    try:
+        os.makedirs(os.path.dirname(rpath), exist_ok=True)
+        existing: Dict[str, Any] = {}
+        if os.path.isfile(rpath):
+            try:
+                with open(rpath, "r", encoding="utf-8") as fh:
+                    loaded = json.load(fh)
+                if isinstance(loaded, dict):
+                    existing = loaded
+            except Exception:
+                existing = {}
+        entry: Dict[str, Any] = {
+            "command": str(command).strip(),
+            "updatedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        }
+        if port:
+            entry["port"] = int(port)
+        if extra_args:
+            entry["extraArgs"] = [str(a) for a in extra_args]
+        existing[str(kind)] = entry
+        tmp = f"{rpath}.tmp.{os.getpid()}"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(existing, fh, indent=2)
+        os.replace(tmp, rpath)
+    except OSError:
+        pass
+
+
+def load_recipe(project: str, kind: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    if not project or not os.path.isdir(project):
+        return None
+    rpath = _recipes_path(os.path.realpath(os.path.abspath(project)))
+    if not os.path.isfile(rpath):
+        return None
+    try:
+        with open(rpath, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if not isinstance(data, dict):
+            return None
+        if kind:
+            entry = data.get(kind)
+            return entry if isinstance(entry, dict) else None
+        return data
+    except Exception:
+        return None
+
+
+def touch(project: str) -> None:
+    """Refresh last-used timestamp so idle reaper keeps active auto servers alive."""
+    try:
+        project = os.path.realpath(os.path.abspath(project))
+        state = _discovery().get_dev_state(project) or {}
+        if state.get("pid"):
+            state = dict(state, lastUsedAt=time.time())
+            _discovery().set_dev_state(project, state)
+    except Exception:
+        pass
+
+
+def reap_idle(project: str) -> bool:
+    """Stop an auto-started dev server that exceeded the idle TTL. Manual servers stay."""
+    project = os.path.realpath(os.path.abspath(project))
+    state = _discovery().get_dev_state(project) or {}
+    if state.get("origin") != "auto":
+        return False
+    last_used = float(state.get("lastUsedAt") or 0.0)
+    if last_used and (time.time() - last_used) > _idle_ttl_sec():
+        stop(project)
+        return True
+    return False
+
+
+def _vite_auto_launchable(project: str, pkg: Optional[Dict[str, Any]] = None) -> bool:
+    if not os.path.isdir(os.path.join(project, "node_modules")):
+        return False
+    if pkg and pkg.get("role") == "frontend" and pkg.get("vite") and pkg.get("oumvSupported"):
+        return True
+    try:
+        from tokensafe.retrofit import detect_project_stack_cached
+        stack = detect_project_stack_cached(project)
+        fe = stack.get("frontend") or {}
+        return bool(fe.get("vite") and fe.get("oumv_supported"))
+    except Exception:
+        return False
+
+
+def _recipe_port(entry: Optional[Dict[str, Any]], default_port: int = 0) -> int:
+    if isinstance(entry, dict) and entry.get("port"):
+        try:
+            return int(entry["port"])
+        except (TypeError, ValueError):
+            pass
+    cmd = str((entry or {}).get("command") or "")
+    m = re.search(r"--port[= ](\d{2,5})", cmd)
+    if m:
+        return int(m.group(1))
+    return int(default_port or 0)
+
+
+def ensure_live_runtime(
+    project: str,
+    mode: Optional[str] = None,
+    wait_sec: float = 0.0,
+    pkg: Optional[Dict[str, Any]] = None,
+    target_role: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Return live OUMV runtime state, auto-starting only safe zero-footprint bridges.
+
+    Safe auto-start rules:
+    * Respects ``auto_live_mode`` (``auto`` | ``attach`` | ``off``).
+    * Never spawns when a target port is already held by another process.
+    * Only spawns zero-footprint Vite frontends or previously recorded backend recipes.
+    * Marks spawned servers with ``origin='auto'`` so idle TTL never kills user servers.
+    """
+    if not project or not os.path.isdir(project):
+        return {"state": "offline", "reason": "no_project"}
+    project = os.path.realpath(os.path.abspath(project))
+    from tokensafe.oumv_router import auto_live_mode
+    eff_mode = (mode or auto_live_mode(project)).strip().lower()
+
+    ports = _live_ports(project)
+    if ports:
+        touch(project)
+        return {"state": "live", "ports": ports, "origin": "existing"}
+
+    if eff_mode != "auto":
+        return {"state": "offline", "reason": f"auto_live={eff_mode}"}
+
+    with _SPAWN_LOCK:
+        ports = _live_ports(project)
+        if ports:
+            touch(project)
+            return {"state": "live", "ports": ports, "origin": "existing"}
+
+        reap_idle(project)
+        current = status(project)
+        if current.get("running"):
+            touch(project)
+            if wait_sec > 0:
+                waited = wait_live(project, timeout=wait_sec)
+                if waited.get("live"):
+                    return {"state": "live", "ports": waited.get("live_ports", []), "origin": current.get("origin") or "auto"}
+            return {"state": "starting", "pid": current.get("pid"), "origin": current.get("origin") or "auto"}
+
+        role = target_role or (pkg.get("role") if isinstance(pkg, dict) else None)
+        recipes = load_recipe(project) or {}
+
+        if role != "backend" and _vite_auto_launchable(project, pkg=pkg):
+            fe_recipe = recipes.get("frontend") if isinstance(recipes.get("frontend"), dict) else None
+            port = _recipe_port(fe_recipe, default_port=5173)
+            if _is_port_busy(port):
+                return {"state": "offline", "reason": "port_busy", "port": port}
+            extra_args = list(fe_recipe.get("extraArgs") or []) if fe_recipe else []
+            started = start(project, extra_args=extra_args or None, origin="auto")
+            if wait_sec > 0 and started.get("running"):
+                waited = wait_live(project, timeout=wait_sec)
+                if waited.get("live"):
+                    return {"state": "live", "ports": waited.get("live_ports", []), "origin": "auto"}
+            return {
+                "state": "starting" if started.get("running") else "offline",
+                "pid": started.get("pid", 0),
+                "origin": "auto",
+                "reason": "started_vite",
+            }
+
+        be_recipe = recipes.get("backend") if isinstance(recipes.get("backend"), dict) else None
+        if be_recipe and be_recipe.get("command"):
+            port = _recipe_port(be_recipe, default_port=0)
+            if port and _is_port_busy(port):
+                return {"state": "offline", "reason": "port_busy", "port": port}
+            try:
+                argv = shlex.split(str(be_recipe["command"]))
+            except ValueError:
+                return {"state": "offline", "reason": "invalid_recipe"}
+            if not argv:
+                return {"state": "offline", "reason": "invalid_recipe"}
+            started = start(project, origin="auto", argv_override=argv)
+            if wait_sec > 0 and started.get("running"):
+                waited = wait_live(project, timeout=wait_sec)
+                if waited.get("live"):
+                    return {"state": "live", "ports": waited.get("live_ports", []), "origin": "auto"}
+            return {
+                "state": "starting" if started.get("running") else "offline",
+                "pid": started.get("pid", 0),
+                "origin": "auto",
+                "reason": "started_backend_recipe",
+            }
+
+        return {"state": "offline", "reason": "no_recipe"}

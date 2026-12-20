@@ -1935,7 +1935,7 @@ def is_path_in_supported_oumv_scope(workspace_dir: str, file_path: str, use_cach
                         return pkg
                 return None
             if role == "backend":
-                if ext in (".go", ".py"):
+                if ext in (".go", ".py", ".java", ".php", ".cs"):
                     return pkg
                 # Express/Fastify/Elysia adapters ship from npm; their sources are in scope.
                 if pkg.get("provider") in ("node", "elysia") and ext in (".js", ".ts", ".mjs", ".cjs", ".jsx", ".tsx"):

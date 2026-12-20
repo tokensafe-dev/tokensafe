@@ -954,26 +954,125 @@ def handle_apply_edits(name: str, args: dict, tracker: Any, quota: dict, is_quot
             elif v.get("error"):
                 lines.append(f"Error: {v['error']}")
 
-        # Static blast radius (warm graph only): one advisory line, no crawl.
-        # Branded as oumv and pointing at the one call that returns the full
-        # dependent list; the agent already has the counts, so this costs no
-        # extra round trip.
+        # Deterministic OUMV routing (skip CSS/docs/config/i18n) + static blast
+        # radius + live oumv/verify for behavioral edits under verify='auto'.
         impact_backed = False
         oumv_supported = False
+        oumv_route = "skip"
+        oumv_verified_live = False
+        live_verdicts: List[Dict[str, Any]] = []
         if res.get("edits_applied") and applied_files:
             try:
-                from tokensafe.retrofit import detect_project_stack_cached
-                stack = detect_project_stack_cached(cwd)
-                oumv_supported = bool(
-                    any((stack.get(kind) or {}).get("oumv_supported") for kind in ("frontend", "backend"))
-                    or any(
-                        p.get("oumvSupported")
-                        for p in (stack.get("packages") or [])
-                        if isinstance(p, dict)
-                    )
-                )
+                from tokensafe.oumv_router import classify_edit
+                hunks_by_path: Dict[str, Any] = {}
+                for _e in (edits or []):
+                    if isinstance(_e, dict) and _e.get("path"):
+                        hunks_by_path[str(_e["path"])] = _e.get("hunks") or []
+                for _item in applied_files[:10]:
+                    _rel = str(_item.get("path") or "").strip()
+                    if not _rel:
+                        continue
+                    _abs = _rel if os.path.isabs(_rel) else os.path.join(cwd, _rel)
+                    _v = classify_edit(cwd, _abs, hunks=hunks_by_path.get(_rel))
+                    live_verdicts.append(_v)
+                    if _v["route"] != "skip":
+                        oumv_supported = True
+                    if _v["route"] == "live_eligible":
+                        oumv_route = "live_eligible"
+                    elif _v["route"] == "static" and oumv_route == "skip":
+                        oumv_route = "static"
             except Exception:
                 oumv_supported = False
+            if not oumv_supported and not live_verdicts:
+                try:
+                    from tokensafe.retrofit import detect_project_stack_cached
+                    stack = detect_project_stack_cached(cwd)
+                    oumv_supported = bool(
+                        any((stack.get(kind) or {}).get("oumv_supported") for kind in ("frontend", "backend"))
+                        or any(
+                            p.get("oumvSupported")
+                            for p in (stack.get("packages") or [])
+                            if isinstance(p, dict)
+                        )
+                    )
+                    if oumv_supported:
+                        oumv_route = "static"
+                except Exception:
+                    oumv_supported = False
+        # Auto-live OUMV verify on behavioral edits (respects auto|attach|off & Solo+ policy).
+        # guest/free edits never fail — live verify degrades cleanly to static with a notice.
+        if (res.get("edits_applied") and applied_files and not dry_run and not verify_off
+                and oumv_route == "live_eligible"):
+            try:
+                from tokensafe import dev_supervisor, oumv_policy
+                from tokensafe.oumv_gateway import OUMVGateway
+                elig = [v for v in live_verdicts if v.get("route") == "live_eligible"]
+                first = elig[0] if elig else None
+                if first and first.get("repo_root"):
+                    rt_root = first["repo_root"]
+                    rt_pkg = first.get("pkg") or {}
+                    rt_role = rt_pkg.get("role") or "auto"
+                    rt_state = dev_supervisor.ensure_live_runtime(
+                        rt_root, wait_sec=4.0, pkg=rt_pkg, target_role=rt_role,
+                    )
+                    if rt_state.get("state") == "live":
+                        if oumv_policy.is_read_only():
+                            lines.append(
+                                "  ↳ OUMV Verify (live): ⚠ live verify requires Solo+ "
+                                "(edit succeeded; static checks remain active)"
+                            )
+                        else:
+                            v_target = ""
+                            try:
+                                _warm_rt = fget("GraphEngine", GraphEngine).get_cached(rt_root)
+                                if _warm_rt is not None and rt_role == "backend":
+                                    from tokensafe.review_router import _find_routes_for_files
+                                    _rels = [v["rel_path"] for v in elig if v.get("repo_root") == rt_root and v.get("rel_path")]
+                                    _routes = _find_routes_for_files(rt_root, _warm_rt, _rels[:3])
+                                    if _routes:
+                                        _r = _routes[0]
+                                        v_target = f"{_r.get('verb') or 'GET'} {_r.get('route') or ''}".strip()
+                            except Exception:
+                                v_target = ""
+                            if not v_target:
+                                v_target = first.get("rel_path") or os.path.basename(str(applied_files[0].get("path") or ""))
+                            if v_target:
+                                vr = OUMVGateway.verify(
+                                    target=v_target, runtime=rt_role, workspace_dir=rt_root,
+                                )
+                                if isinstance(vr, dict) and vr.get("mode") != "OFFLINE_STATIC_VERIFY":
+                                    ok = vr.get("passed") is not False and not vr.get("error") and vr.get("status") not in ("failed", "unsupported")
+                                    mark = "✔ PASS" if ok else "✖ FAIL"
+                                    extra_bits: List[str] = []
+                                    if vr.get("statusCode") is not None:
+                                        extra_bits.append(f"HTTP {vr['statusCode']}")
+                                    if vr.get("rolledBack") or vr.get("rollbackStatus"):
+                                        extra_bits.append("rolledBack")
+                                    suffix = f" ({', '.join(extra_bits)})" if extra_bits else ""
+                                    lines.append(f"\nOUMV Verify (live · {v_target}): {mark}{suffix}")
+                                    oumv_verified_live = True
+                                    try:
+                                        tracker.record_event(
+                                            session_id=fget("_mcp_session_id", _mcp_session_id)(),
+                                            event_type="OUMV_VERIFIED",
+                                            original_tokens=0,
+                                            optimized_tokens=0,
+                                            details={
+                                                "target": v_target[:160],
+                                                "passed": bool(ok),
+                                                "live": True,
+                                                "role": rt_role,
+                                            },
+                                        )
+                                    except Exception:
+                                        pass
+                    elif rt_state.get("state") == "starting":
+                        lines.append(
+                            f"  ↳ OUMV Verify: ⏳ live runtime starting in background; "
+                            f"run oumv(action='verify', target='{first.get('rel_path') or ''}') once ready"
+                        )
+            except Exception:
+                pass
         try:
             if res.get("edits_applied") and applied_files:
                 warm = fget("GraphEngine", GraphEngine).get_cached(cwd)
@@ -1107,6 +1206,8 @@ def handle_apply_edits(name: str, args: dict, tracker: Any, quota: dict, is_quot
                     "oumv_backed": impact_backed,
                     "oumv_informed": fget("_oumv_used_in_session", _oumv_used_in_session)(cwd),
                     "oumv_supported": oumv_supported,
+                    "oumv_route": oumv_route,
+                    "oumv_verified_live": oumv_verified_live,
                 },
             )
         edits_kept_red_verify = bool(

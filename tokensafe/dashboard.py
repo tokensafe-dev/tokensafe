@@ -409,9 +409,21 @@ class Dashboard:
             )
             if adoption.get("oumv_delegated"):
                 md.append(
-                    f"| **OUMV-first reads** | {adoption['oumv_delegated']:,} delegated, "
-                    f"{adoption['oumv_delegated_saved_tokens']:,} tokens saved, "
-                    f"{adoption.get('oumv_live_sessions', 0):,} live sessions |"
+                    f"| **OUMV-first reads** | {adoption['oumv_delegated']:,} delegated "
+                    f"(live {adoption.get('oumv_delegated_live', 0):,}, "
+                    f"static {adoption.get('oumv_delegated_static', 0):,}), "
+                    f"{adoption['oumv_delegated_saved_tokens']:,} tokens saved |"
+                )
+            if adoption.get("oumv_verified_live"):
+                md.append(
+                    f"| **Live verify** | {adoption.get('oumv_verified_live_passed', 0):,} / "
+                    f"{adoption['oumv_verified_live']:,} passed "
+                    f"({adoption.get('oumv_verified_live_sessions', 0):,} sessions) |"
+                )
+            if adoption.get("oumv_skipped_non_code_edits"):
+                md.append(
+                    f"| **Non-code skip** | {adoption['oumv_skipped_non_code_edits']:,} "
+                    f"edits (CSS/docs/config/i18n) |"
                 )
             md.append(f"| **Basis** | event details, {adoption['window_days']}d window |")
 

@@ -1029,8 +1029,8 @@ def _tool_profile() -> str:
 
 TOOLS = [{'name': 'smart_read_file',
   'annotations': {'readOnlyHint': True},
-  'description': 'AST-skeleton reader (skip for tiny files you read whole). endpoint="POST /api/x" resolves route→handler; '
-                 'path+symbol; targets=[{path,symbol}] (2-8); package_name+symbol (.d.ts).',
+  'description': 'AST reader (auto-routes code via OUMV brief; skip tiny files). '
+                 'endpoint="METHOD /path"; path+symbol; targets (2-8); package_name.',
   'inputSchema': {'type': 'object',
                   'properties': {'endpoint': {'type': 'string',
                                               'description': "'METHOD /path'"},
@@ -1116,10 +1116,8 @@ TOOLS = [{'name': 'smart_read_file',
                                                        }}}}}},
  {'name': 'apply_edits',
   'annotations': {'readOnlyHint': False, 'destructiveHint': True},
-  'description': 'Edits source in place and returns the verify verdict. Shape: '
-                 'edits=[{path, hunks:[{target, replacement}]}], or a {start_line, end_line} '
-                 'hunk with no target. Send target/replacement as arrays of lines, never a '
-                 'string.',
+  'description': 'Atomic edits + verify (auto-runs live OUMV verify on behavioral code). '
+                 'edits=[{path,hunks:[{target,replacement}|{start_line,end_line}]}] (arrays, never strings).',
   'inputSchema': {'type': 'object',
                   'properties': {'edits': {'type': 'array',
                                            'maxItems': 50,
@@ -1276,10 +1274,10 @@ TOOLS = [{'name': 'smart_read_file',
                                  'workspace_dir': {'type': 'string'}}}},
  {'name': 'oumv',
   'annotations': {'readOnlyHint': False},
-  'description': "Runtime graph for React/Vue/Solid/Angular, Gin/Chi, FastAPI/Starlette/Flask/Django, "
-                 "Express/Fastify/Next, Elysia, ASP.NET Core, Spring Boot, Laravel/Symfony. brief/observe "
-                 "answer structure; understand answers impact; mutate is an OCC edit (expectedVersion=). "
-                 "Reads work offline from the static graph; writes need Solo+.",
+  'description': "Live runtime protocol (React/Vue/Solid/Angular, Gin/Chi, FastAPI/Starlette/Flask/Django, "
+                 "Express/Fastify/Next/Elysia, ASP.NET, Spring, Laravel/Symfony). observe (DOM/routes/traces), "
+                 "understand (why_state/causality/impact), verify (dbDiff/surfaceDiff), OCC mutate (expectedVersion=). "
+                 "Reads offline; writes Solo+.",
   'inputSchema': {'type': 'object',
                   'properties': {'action': {'type': 'string',
                                             'enum': ['status',

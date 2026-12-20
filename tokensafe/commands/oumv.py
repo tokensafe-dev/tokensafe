@@ -151,6 +151,24 @@ def handle_oumv(command: str, args: List[str], cli: Any) -> None:
             f"  backed edits:  {adoption['oumv_backed_edits']} / {adoption['supported_edits']} "
             f"({_pct(adoption.get('oumv_backed_share'))})"
         )
+        if adoption.get("oumv_delegated"):
+            print(
+                f"  delegated:     {adoption['oumv_delegated']:,} "
+                f"(live={adoption.get('oumv_delegated_live', 0):,}, "
+                f"static={adoption.get('oumv_delegated_static', 0):,}, "
+                f"saved={adoption.get('oumv_delegated_saved_tokens', 0):,} tok)"
+            )
+        if adoption.get("oumv_verified_live"):
+            print(
+                f"  live verify:   {adoption.get('oumv_verified_live_passed', 0):,} / "
+                f"{adoption['oumv_verified_live']:,} passed "
+                f"({adoption.get('oumv_verified_live_sessions', 0):,} sessions)"
+            )
+        if adoption.get("oumv_skipped_non_code_edits"):
+            print(
+                f"  non-code skip: {adoption['oumv_skipped_non_code_edits']:,} edits "
+                f"(CSS/docs/config/i18n excluded from OUMV)"
+            )
         print(f"  basis:         {adoption['basis']} · details kept {adoption['window_days']}d\n")
         return
 

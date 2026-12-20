@@ -1672,13 +1672,19 @@ class MetricsTracker:
         advisory_shown = 0
         advisory_sessions: set = set()
         delegated = 0
+        delegated_live = 0
+        delegated_static = 0
         delegated_sessions: set = set()
         delegated_saved = 0
+        verified_live = 0
+        verified_live_passed = 0
+        verified_live_sessions: set = set()
+        skipped_non_code_edits = 0
         try:
             with self._get_connection() as conn:
                 rows = conn.cursor().execute(
                     "SELECT session_id, timestamp, event_type, saved_tokens, details FROM events "
-                    "WHERE timestamp >= ? AND event_type IN ('TOOL_CALL', 'BATCH_EDIT', 'OUMV_NUDGE', 'OUMV_DELEGATED') "
+                    "WHERE timestamp >= ? AND event_type IN ('TOOL_CALL', 'BATCH_EDIT', 'OUMV_NUDGE', 'OUMV_DELEGATED', 'OUMV_VERIFIED') "
                     "ORDER BY timestamp ASC",
                     (cutoff,),
                 ).fetchall()
@@ -1699,8 +1705,18 @@ class MetricsTracker:
                 continue
             if row["event_type"] == "OUMV_DELEGATED":
                 delegated += 1
+                if details.get("live") is True or details.get("provenance") == "live":
+                    delegated_live += 1
+                else:
+                    delegated_static += 1
                 delegated_sessions.add(str(row["session_id"]))
                 delegated_saved += int(row["saved_tokens"] or 0)
+                continue
+            if row["event_type"] == "OUMV_VERIFIED":
+                verified_live += 1
+                if details.get("passed") is True:
+                    verified_live_passed += 1
+                verified_live_sessions.add(str(row["session_id"]))
                 continue
             if row["event_type"] == "TOOL_CALL":
                 tool_calls += 1
@@ -1738,6 +1754,8 @@ class MetricsTracker:
             else:
                 sid = str(row["session_id"])
                 edit_sessions.add(sid)
+                if details.get("oumv_route") == "skip":
+                    skipped_non_code_edits += 1
                 if details.get("oumv_supported") is True:
                     supported_edits += 1
                     supported_edit_sessions.add(sid)
@@ -1783,9 +1801,15 @@ class MetricsTracker:
             "oumv_advisory_shown": advisory_shown,
             "oumv_advisory_sessions": len(advisory_sessions),
             "oumv_delegated": delegated,
+            "oumv_delegated_live": delegated_live,
+            "oumv_delegated_static": delegated_static,
             "oumv_delegated_sessions": len(delegated_sessions),
             "oumv_delegated_saved_tokens": delegated_saved,
-            "oumv_live_sessions": len(delegated_sessions),
+            "oumv_verified_live": verified_live,
+            "oumv_verified_live_passed": verified_live_passed,
+            "oumv_verified_live_sessions": len(verified_live_sessions),
+            "oumv_skipped_non_code_edits": skipped_non_code_edits,
+            "oumv_live_sessions": len(delegated_sessions | verified_live_sessions),
             "oumv_backed_share": _share(backed_edits, supported_edits),
             "basis": "event_details",
             "note": (

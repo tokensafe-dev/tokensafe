@@ -1883,6 +1883,14 @@ class OUMVGateway:
         cls.mark_oumv_used(workspace_dir)
         target = cls._observe_target(target, path, workspace_dir)
         fe, be = cls.get_endpoints(workspace_dir=workspace_dir)
+        if not fe and not be:
+            ws_auto = workspace_dir or get_active_workspace()
+            try:
+                from tokensafe import dev_supervisor
+                if dev_supervisor.ensure_live_runtime(ws_auto, wait_sec=3.0).get("state") == "live":
+                    fe, be = cls.get_endpoints(workspace_dir=ws_auto)
+            except Exception:
+                pass
         if runtime == "backend" and not be:
             notice = cls._unsupported_backend_notice(workspace_dir, runtime)
             if notice:
@@ -2017,6 +2025,14 @@ class OUMVGateway:
         cls.mark_oumv_used(workspace_dir)
         target = cls._observe_target(target, path, workspace_dir)
         fe, be = cls.get_endpoints(workspace_dir=workspace_dir)
+        if not fe and not be:
+            ws_auto = workspace_dir or get_active_workspace()
+            try:
+                from tokensafe import dev_supervisor
+                if dev_supervisor.ensure_live_runtime(ws_auto, wait_sec=3.0).get("state") == "live":
+                    fe, be = cls.get_endpoints(workspace_dir=ws_auto)
+            except Exception:
+                pass
         if runtime == "backend" and not be:
             notice = cls._unsupported_backend_notice(workspace_dir, runtime)
             if notice:
@@ -2626,11 +2642,18 @@ class OUMVGateway:
         try:
             url = cls._resolve_client_url(runtime=runtime, target=target, workspace_dir=workspace_dir)
         except RuntimeError:
-            # No runtime endpoint at all: answer the static subset the graph can
-            # prove instead of a bare "No live OUMV runtime" the agent cannot act
-            # on. A runtime that IS found but rejects or fails the call keeps
-            # raising — "runtime answered with an error" is not "offline".
-            return cls._static_verify(target, action, payload or {}, workspace_dir, sandbox)
+            # Try safe auto-live bootstrap once before falling back to static verify.
+            try:
+                from tokensafe import dev_supervisor
+                ws_auto = workspace_dir or get_active_workspace()
+                if dev_supervisor.ensure_live_runtime(ws_auto, wait_sec=4.0).get("state") == "live":
+                    url = cls._resolve_client_url(runtime=runtime, target=target, workspace_dir=workspace_dir)
+                else:
+                    return cls._static_verify(target, action, payload or {}, workspace_dir, sandbox)
+            except RuntimeError:
+                return cls._static_verify(target, action, payload or {}, workspace_dir, sandbox)
+            except Exception:
+                return cls._static_verify(target, action, payload or {}, workspace_dir, sandbox)
         # A live verify dispatches application code (handlers, DOM actions):
         # policy applies. The static subset above executes nothing.
         cls._enforce_write_policy(workspace_dir, "verify")
