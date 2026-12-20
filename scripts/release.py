@@ -613,6 +613,32 @@ def wait_for_npm(version: str, attempts: int = 24, delay: int = 10) -> bool:
     return False
 
 
+def prod_version_live(version: str) -> bool:
+    """Returns True when https://api.tokensafe.dev/health reports `version`."""
+    try:
+        import urllib.request
+        target = str(version or "").strip().lstrip("v")
+        if not target:
+            return False
+        with urllib.request.urlopen("https://api.tokensafe.dev/health", timeout=10) as r:
+            data = json.load(r)
+        live = str(data.get("version") or "").strip().lstrip("v")
+        return bool(data.get("ok")) and live == target
+    except Exception:
+        return False
+
+
+def wait_for_prod_version(version: str, attempts: int = 8, delay: int = 15) -> bool:
+    """Waits for https://api.tokensafe.dev/health to roll out `version`."""
+    total = max(1, int(attempts))
+    for idx in range(total):
+        if prod_version_live(version):
+            return True
+        if idx + 1 < total:
+            time.sleep(delay)
+    return False
+
+
 def registry_version_published(version: str) -> bool:
     try:
         import urllib.request
