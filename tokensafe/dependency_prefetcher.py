@@ -237,9 +237,30 @@ class DependencyPrefetcher:
                 fm = fn_pattern.search(code)
                 if fm:
                     sig = fm.group(0).replace("export default ", "").replace("export ", "").strip()
+                    # Multi-line TS signatures end with '(', ',', or '<' on the first line.
+                    # Extend to the closing ')' and return type before '{' or ';' so we never
+                    # emit a broken half-signature like `function foo(`.
+                    end_pos = fm.end()
+                    if sig.endswith(("(", ",", "<")) or sig.count("(") > sig.count(")"):
+                        depth_p = sig.count("(") - sig.count(")")
+                        i = end_pos
+                        limit = min(len(code), end_pos + 400)
+                        while i < limit:
+                            ch = code[i]
+                            if ch == "(":
+                                depth_p += 1
+                            elif ch == ")":
+                                depth_p -= 1
+                            elif ch in ("{", ";") and depth_p <= 0:
+                                break
+                            i += 1
+                        if depth_p <= 0:
+                            sig = code[fm.start():i].replace("export default ", "").replace("export ", "").strip()
+                        else:
+                            sig = ""
                     sig = sig.rstrip("{").strip()
                     sig = re.sub(r"\s+", " ", sig)
-                    extracted.append(sig)
+                    extracted.append(sig if sig else sym)
                 else:
                     extracted.append(sym)
 

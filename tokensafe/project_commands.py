@@ -400,9 +400,10 @@ def _is_test_path(rel: str) -> bool:
         return True
     if name.endswith(".py") and (name.startswith("test_") or name.endswith("_test.py")):
         return True
+    if not name.endswith((".py", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts", ".go", ".rs", ".java", ".kt", ".php", ".cs", ".rb", ".swift")):
+        return False
     parts = rel.split("/")[:-1]
     return any(part in _TEST_DIR_PARTS for part in parts)
-
 
 def _rel_under(workspace: str, path: str) -> Optional[str]:
     abs_path = os.path.abspath(os.path.join(workspace, str(path)))

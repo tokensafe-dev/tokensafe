@@ -1359,8 +1359,15 @@ def _slice_coverage(path: str, start: Any, end: Any) -> Tuple[List[Tuple[int, in
         # a formatter, an external writer). The agent's copy is stale: never
         # answer "already delivered" for a file whose content changed.
         return [], last - first + 1
+    all_windows = list(windows)
+    try:
+        from tokensafe.file_state import FileState as _FS
+        for ws_lo, ws_hi in _FS.seen_ranges(real):
+            all_windows.append((ws_lo, ws_hi))
+    except Exception:
+        pass
     covered: List[Tuple[int, int]] = []
-    for window_start, window_end in windows:
+    for window_start, window_end in all_windows:
         lo, hi = max(first, window_start), min(last, window_end)
         if lo <= hi:
             covered.append((lo, hi))

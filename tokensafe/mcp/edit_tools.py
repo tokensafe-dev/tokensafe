@@ -14,6 +14,66 @@ import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
+_NON_CODE_IMPACT_EXTS = frozenset({
+    ".json", ".md", ".markdown", ".rst", ".txt", ".yaml", ".yml", ".toml",
+    ".ini", ".cfg", ".conf", ".env", ".lock", ".sum", ".csv", ".tsv",
+    ".svg", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".pdf",
+    ".woff", ".woff2", ".ttf", ".eot", ".map", ".html", ".css", ".scss",
+})
+
+_VERIFY_FAIL_RE = re.compile(
+    r"(?:^---\s*FAIL:|^FAIL\b|^FAILED\b|AssertionError|Error:|panic:|Traceback\s*\(|^\s*E\s+|^\s*[✗×✖]\s)",
+    re.MULTILINE,
+)
+
+_VERIFY_NOISE_RE = re.compile(
+    r"(?:Using local SQLite database at |\[Mailer\] No email credentials configured)",
+)
+
+
+def _compact_verify_output(out_txt: str, limit: int = 1800) -> Tuple[str, bool]:
+    """Compact failing inline verify output while keeping actual failure anchors.
+
+    Blind head+tail slicing dropped `--- FAIL: ...` in the middle of Go test
+    logs while keeping noisy SQLite/Mailer lines. Keep a window around failure
+    anchors plus the final summary lines first; fall back to head+tail only
+    when no failure anchor is present.
+    """
+    if len(out_txt) <= limit:
+        return out_txt, False
+    lines = out_txt.splitlines()
+    anchors = [i for i, ln in enumerate(lines) if _VERIFY_FAIL_RE.search(ln)]
+    if not anchors:
+        head = out_txt[:900].rstrip()
+        tail = out_txt[-700:].lstrip()
+        return f"{head}\n{tail}", True
+    keep_idx = set()
+    for a in anchors:
+        for i in range(max(0, a - 1), min(len(lines), a + 6)):
+            keep_idx.add(i)
+    for i in range(max(0, len(lines) - 5), len(lines)):
+        keep_idx.add(i)
+    selected = []
+    prev = -2
+    total_len = 0
+    for i in sorted(keep_idx):
+        ln = lines[i]
+        if _VERIFY_NOISE_RE.search(ln) and not _VERIFY_FAIL_RE.search(ln):
+            continue
+        if prev != -2 and i > prev + 1:
+            selected.append("...")
+            total_len += 4
+        if total_len + len(ln) + 1 > limit and selected:
+            break
+        selected.append(ln)
+        total_len += len(ln) + 1
+        prev = i
+    if not selected:
+        head = out_txt[:900].rstrip()
+        tail = out_txt[-700:].lstrip()
+        return f"{head}\n{tail}", True
+    return "\n".join(selected), True
+
 from tokensafe import call_context as _call_context
 from tokensafe import oumv_policy
 from tokensafe import route_index
@@ -813,8 +873,13 @@ def handle_apply_edits(name: str, args: dict, tracker: Any, quota: dict, is_quot
                 _display_argv = _argv
                 _extra = ""
                 if len(_argv) > 10:
-                    _display_argv = _argv[:8]
-                    _extra = f" (+{len(_argv) - 8} more)"
+                    _pytest_head = [a for a in _argv[:4] if not a.endswith(".py")]
+                    if "pytest" in _argv[:4] and _pytest_head:
+                        _display_argv = _pytest_head
+                        _extra = f" (+{len(_argv) - len(_pytest_head)} mapped tests)"
+                    else:
+                        _display_argv = _argv[:8]
+                        _extra = f" (+{len(_argv) - 8} more)"
                 verify_advisory = (
                     f"  ↳ verification skipped (verify='off'); project test command: "
                     f"{_shlex.join(_display_argv)}{_extra} [{_source}]"
@@ -881,10 +946,10 @@ def handle_apply_edits(name: str, args: dict, tracker: Any, quota: dict, is_quot
                         _vh, _ = stash_block(out_txt, source="inline_verify")
                     except Exception:
                         _vh = ""
-                    head = out_txt[:900].rstrip()
-                    tail = out_txt[-700:].lstrip()
+                    _compacted, _was_cut = _compact_verify_output(out_txt, limit=1800)
                     note_h = f" (full output stashed as #{_vh}; run_helper(action='expand', hash='{_vh}'))" if _vh else ""
-                    out_txt = f"{head}\n... [truncated {len(out_txt) - 1600} chars]{note_h}\n{tail}"
+                    if _was_cut:
+                        out_txt = f"{_compacted}\n... [compacted from {len(out_txt)} chars]{note_h}"
                 lines.append("```text\n" + out_txt + "\n```")
             elif v.get("error"):
                 lines.append(f"Error: {v['error']}")
@@ -920,26 +985,28 @@ def handle_apply_edits(name: str, args: dict, tracker: Any, quota: dict, is_quot
                     except Exception:
                         pass
                 if warm is not None:
-                    session_id = fget("_mcp_session_id", _mcp_session_id)()
-                    total_importers = 0
-                    total_callers = 0
-                    examples = []
-                    for item in applied_files[:5]:
-                        rel_file = str(item.get("path") or "").strip()
-                        if not rel_file:
-                            continue
-                        summary = warm.get_file_impact_summary(rel_file, limit=3)
-                        counts = summary.get("counts") or {}
-                        total_importers += int(counts.get("importers") or 0)
-                        total_callers += int(counts.get("callers") or 0)
-                        examples.extend(summary.get("importers") or [])
-                    if warm is not None:
-                        # Printed even at 0/0: silence now means "no graph",
-                        # not "no impact".
+                    code_applied = [
+                        item for item in applied_files[:5]
+                        if os.path.splitext(str(item.get("path") or ""))[1].lower() not in _NON_CODE_IMPACT_EXTS
+                    ]
+                    if code_applied:
+                        session_id = fget("_mcp_session_id", _mcp_session_id)()
+                        total_importers = 0
+                        total_callers = 0
+                        examples = []
+                        for item in code_applied:
+                            rel_file = str(item.get("path") or "").strip()
+                            if not rel_file:
+                                continue
+                            summary = warm.get_file_impact_summary(rel_file, limit=3)
+                            counts = summary.get("counts") or {}
+                            total_importers += int(counts.get("importers") or 0)
+                            total_callers += int(counts.get("callers") or 0)
+                            examples.extend(summary.get("importers") or [])
                         parts = [f"{total_importers} importer(s)",
                                  f"{total_callers} static caller(s)"]
                         dead: List[str] = []
-                        for item in applied_files[:5]:
+                        for item in code_applied:
                             rel_file = str(item.get("path") or "")
                             before_syms = _pre_symbols.get(rel_file)
                             if rel_file and before_syms:
@@ -952,7 +1019,7 @@ def handle_apply_edits(name: str, args: dict, tracker: Any, quota: dict, is_quot
                                             f"left (dead code candidate)")
                         if examples:
                             impact_line += f" — e.g. {', '.join(sorted(set(examples))[:3])}"
-                        target_file = str(applied_files[0].get("path") or "").strip()
+                        target_file = str(code_applied[0].get("path") or "").strip()
                         if target_file:
                             impact_line += (
                                 f"; full list: oumv(action='understand', query='impact', "

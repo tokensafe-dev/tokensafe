@@ -82,12 +82,12 @@ def budget_warning(tracker: Any, session_id: str, *, model: str = "",
     except (TypeError, ValueError):
         cur_pct = 0.0
     if prev_band == band:
-        if not (band == "critical" and cur_pct >= 150.0 and prev_pct < 150.0):
+        if not (band == "critical" and cur_pct >= 150.0 and int(cur_pct // 50) > int(prev_pct // 50)):
             return {}
     if host_agent == "antigravity" and not _proxy_active():
         action = (
-            "Context is large; consider running /compact or delegating independent "
-            "subtasks to a subagent before continuing."
+            "Context is large; consider running /compact (or session_context(action='compact')) "
+            "or delegating independent subtasks to a subagent before continuing."
         )
     elif transcript_path:
         action = (f"Call tokensafe:session_context(action='compact', "

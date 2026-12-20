@@ -525,6 +525,14 @@ def handle_tests(command: str, args: List[str], cli: Any) -> None:
         # explicit command like `tokensafe tests "bun test ..."`: delegate to
         # the current project's runner instead of TokenSafe's own unittest suite.
         explicit = " ".join(raw_args).strip() if raw_args and not raw_args[0].startswith("-") else ""
+        if first_arg == "pytest":
+            extra = raw_args[1:]
+            pytest_bin = shutil.which("pytest")
+            resolved_cmd = [pytest_bin, *extra] if pytest_bin else [sys.executable, "-m", "pytest", *extra]
+            explicit = shlex.join(resolved_cmd)
+        elif first_arg == "unittest":
+            extra = raw_args[1:] or ["discover", "tests"]
+            explicit = shlex.join([sys.executable, "-m", "unittest", *extra])
         if not explicit:
             from tokensafe.batch_editor import detect_verify_command
             detected = detect_verify_command(os.getcwd())

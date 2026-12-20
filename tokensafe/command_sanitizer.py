@@ -1366,12 +1366,15 @@ class CommandSanitizer:
                 return "tokensafe tests"
             return f"tokensafe wrap {shlex.quote(stage)}"
         if cmd_tok == "pytest" or (cmd_tok.startswith("python") and cls._python_module(cmd_args) == "pytest"):
-            rest = [a for a in cmd_args[2:] if not a.startswith("-")] if cmd_tok.startswith("python") else [a for a in cmd_args if not a.startswith("-")]
+            if cmd_tok.startswith("python"):
+                # Preserve the caller's exact interpreter, `-m` flags, and targets so
+                # `python3 -m pytest` never degrades to bare `pytest` (exit 127).
+                return f"tokensafe wrap {shlex.quote(stage)}"
+            rest = [a for a in cmd_args if not a.startswith("-")]
             if not rest or rest == ["tests"] or rest == ["tests/"]:
                 return "tokensafe tests pytest"
             return f"tokensafe wrap {shlex.quote(stage)}"
         return None
-
     @classmethod
     def classify_repair(
         cls, command: str, cwd: str = "", platform: Optional[str] = None

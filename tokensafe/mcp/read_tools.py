@@ -14,6 +14,35 @@ import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
+_FILE_MEASURED_CREDITED: Dict[Tuple[str, str], int] = {}
+_FILE_MEASURED_LOCK = threading.Lock()
+_FILE_MEASURED_MAX = 1024
+
+
+def _cap_file_measured_orig(session_id: str, path: str, orig_t: int, opt_t: int) -> int:
+    """Cap per-(session, file) measured skeleton savings to the file's own size.
+
+    Repeated `symbol=` reads or skeleton refreshes of the same file used to
+    credit the full file size on every call (2-3x over-counting in long audits).
+    Returns an adjusted `original_tokens` so `orig - opt_t` only counts the
+    incremental saving beyond the highest saving already credited this session.
+    """
+    proposed = max(0, int(orig_t or 0) - int(opt_t or 0))
+    if proposed <= 0 or not path:
+        return int(opt_t or 0)
+    sid = str(session_id or "")
+    try:
+        key = (sid, os.path.realpath(path))
+    except OSError:
+        key = (sid, os.path.abspath(path))
+    with _FILE_MEASURED_LOCK:
+        already = _FILE_MEASURED_CREDITED.get(key, 0)
+        credit = max(0, proposed - already)
+        if proposed > already:
+            if len(_FILE_MEASURED_CREDITED) >= _FILE_MEASURED_MAX:
+                _FILE_MEASURED_CREDITED.clear()
+            _FILE_MEASURED_CREDITED[key] = proposed
+    return int(opt_t or 0) + credit
 from tokensafe import call_context as _call_context
 from tokensafe import oumv_policy
 from tokensafe import route_index
@@ -2075,10 +2104,12 @@ def _handle_smart_read_file_core(name: str, args: dict, tracker: Any, quota: dic
                     raw_code = f.read()
             orig_t = fget("count_tokens", count_tokens)(raw_code)
             skel_t = fget("count_tokens", count_tokens)(team_skel)
+            _sid = fget("_mcp_session_id", _mcp_session_id)()
+            _capped_orig = _cap_file_measured_orig(_sid, path, orig_t, skel_t)
             tracker.record_event(
-                session_id=fget("_mcp_session_id", _mcp_session_id)(),
+                session_id=_sid,
                 event_type="TEAM_CACHE_HIT",
-                original_tokens=orig_t,
+                original_tokens=_capped_orig,
                 optimized_tokens=skel_t,
                 details={"file": fget("os", os).path.basename(path), "symbol": symbol, "dep_mode": eff_dep_mode, "source": "team_cache"}
             )
@@ -2111,15 +2142,18 @@ def _handle_smart_read_file_core(name: str, args: dict, tracker: Any, quota: dic
                 orig_t = fget("count_tokens", count_tokens)(raw_code)
                 skel_t = fget("count_tokens", count_tokens)(graph_skel)
                 saved = max(0, orig_t - skel_t)
+                _sid = fget("_mcp_session_id", _mcp_session_id)()
+                _capped_orig = _cap_file_measured_orig(_sid, path, orig_t, skel_t)
+                _credited = max(0, _capped_orig - skel_t)
                 tracker.record_event(
-                    session_id=fget("_mcp_session_id", _mcp_session_id)(),
+                    session_id=_sid,
                     event_type="GRAPH_SKELETON",
-                    original_tokens=orig_t,
+                    original_tokens=_capped_orig,
                     optimized_tokens=skel_t,
                     details={
                         "file": fget("os", os).path.basename(path),
                         "symbol": symbol,
-                        "saved_tokens": saved,
+                        "saved_tokens": _credited,
                         "include_deps": inc_deps,
                         "dep_mode": eff_dep_mode,
                     }
@@ -2160,14 +2194,28 @@ def _handle_smart_read_file_core(name: str, args: dict, tracker: Any, quota: dic
     # AST skeleton or bounded raw, rendered by the same helper `oumv observe`
     # uses to seed the read cache — one renderer means a pointer always refers
     # to text the model actually received.
-    content, orig_t, skel_t, source = fget("_default_read_text", _default_read_text)(path)
+    # Explicit force_full=true without symbol/range must deliver raw content (paged if over budget),
+    # never silently fold back into an AST skeleton and credit skeleton savings.
+    if force_full and not symbol:
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as _ff_fh:
+                content = _ff_fh.read()
+            orig_t = fget("count_tokens", count_tokens)(content)
+            skel_t = orig_t
+            source = "raw"
+        except OSError:
+            content, orig_t, skel_t, source = fget("_default_read_text", _default_read_text)(path)
+    else:
+        content, orig_t, skel_t, source = fget("_default_read_text", _default_read_text)(path)
     if source == "skeleton" and orig_t > skel_t:
+        _sid = fget("_mcp_session_id", _mcp_session_id)()
+        _capped_orig = _cap_file_measured_orig(_sid, path, orig_t, skel_t)
         tracker.record_event(
-            session_id=fget("_mcp_session_id", _mcp_session_id)(),
+            session_id=_sid,
             event_type="AST_SKELETON",
-            original_tokens=orig_t,
+            original_tokens=_capped_orig,
             optimized_tokens=skel_t,
-            details={"target_file": fget("os", os).path.basename(path), "saved_tokens": orig_t - skel_t}
+            details={"target_file": fget("os", os).path.basename(path), "saved_tokens": max(0, _capped_orig - skel_t)}
         )
     if source == "raw" and fget("_wire_bytes", _wire_bytes)(content or "") > fget("_RESPONSE_BUDGET_BYTES", _RESPONSE_BUDGET_BYTES):
         # A whole-file raw read must not fall through to the hard fold: the

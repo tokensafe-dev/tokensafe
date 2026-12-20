@@ -748,7 +748,7 @@ def handle_scoped_search(name: str, args: dict, tracker: Any, quota: dict, is_qu
         return {"content": [{"type": "text", "text": banner + degraded_header + md_text}]}
 
     res_tokens = fget("count_tokens", count_tokens)(md_text)
-    est_orig = max(1500, res_tokens * 8)
+    est_orig = res_tokens if not res.get("total_matches") else max(1500, res_tokens * 8)
     tracker.record_event(
         session_id=fget("_mcp_session_id", _mcp_session_id)(),
         event_type="SCOPED_SEARCH",
@@ -836,11 +836,23 @@ def handle_batch_search(name: str, args: dict, tracker: Any, quota: dict, is_quo
         q_copies: List[Any] = []
         path_abs: Dict[int, str] = {}
         outside: List[str] = []
+        # Inherit top-level path/scope/glob/file_type when `queries=[...]` is passed
+        # alongside an explicit root/cwd/project_path (previously silently dropped).
+        _batch_has_root = bool(args.get("root") or args.get("cwd") or args.get("project_path"))
+        _batch_defaults = {}
+        for _dk in ("path", "glob", "file_type", "scope", "output_mode", "case_sensitive", "max_results"):
+            if _dk == "path" and not _batch_has_root:
+                continue
+            if args.get(_dk) is not None:
+                _batch_defaults[_dk] = args.get(_dk)
         for q_item in queries:
             if not isinstance(q_item, dict):
                 q_copies.append(q_item)
                 continue
             q_copy = dict(q_item)
+            for _dk, _dv in _batch_defaults.items():
+                if q_copy.get(_dk) is None:
+                    q_copy[_dk] = _dv
             sub_p = q_copy.get("path")
             if sub_p:
                 sub_abs = fget("os", os).path.realpath(fget("os", os).path.normpath(fget("os", os).path.join(cwd, str(sub_p))))
@@ -1039,7 +1051,7 @@ def handle_get_architecture_graph(name: str, args: dict, tracker: Any, quota: di
         hit_original = 20000
         files_hint = int(payload.get("total_files") or 0)
         if files_hint > 0:
-            hit_original = min(50000, max(5000, min(80, files_hint) * 600))
+            hit_original = min(12000, max(1500, min(80, files_hint) * 150))
         tracker.record_event(
             session_id=fget("_mcp_session_id", _mcp_session_id)(),
             event_type="TEAM_CACHE_HIT",
@@ -1050,9 +1062,10 @@ def handle_get_architecture_graph(name: str, args: dict, tracker: Any, quota: di
         return {"content": [{"type": "text", "text": hit_text}]}
 
     graph = fget("GraphEngine", GraphEngine).get_instance(target_abs)
-    # Cap estimated crawl tokens to max 50,000 to prevent runaway spikes on large/root dirs
+    # Conservative counterfactual estimate (previously 600 tok/file up to 50k,
+    # which credited ~48k est for a 1.5 KB JSON of 7 god nodes).
     capped_files = min(80, len(graph.file_symbols))
-    est_crawl_tokens = min(50000, max(5000, capped_files * 600))
+    est_crawl_tokens = min(12000, max(1500, capped_files * 150))
     god_nodes = graph.get_god_nodes(7)
     banner = graph.format_topology_banner()
     payload = {
@@ -1111,9 +1124,9 @@ def handle_get_api_surface(name: str, args: dict, tracker: Any, quota: dict, is_
         return {"content": [{"type": "text", "text": team_cached_md}]}
 
     graph = fget("GraphEngine", GraphEngine).get_instance(target_abs)
-    # Cap estimated crawl tokens to max 60,000
+    # Conservative counterfactual estimate for API surface map
     capped_files = min(100, len(graph.file_symbols))
-    est_orig_tokens = min(60000, max(10000, capped_files * 600))
+    est_orig_tokens = min(15000, max(2000, capped_files * 150))
 
     surface_md = graph.generate_api_surface()
     surface_tokens = fget("count_tokens", count_tokens)(surface_md)

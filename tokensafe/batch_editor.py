@@ -2384,7 +2384,7 @@ def _execute_batch_edits_impl(
                     result['verify']['note'] = '; '.join(
                         part for part in (
                             _note,
-                            f'this verify takes ~{_slow:g} s; the verdict is reused while files stay unchanged',
+                            f"this verify takes ~{f'{_slow:.2f}'.rstrip('0').rstrip('.')} s; the verdict is reused while files stay unchanged",
                         ) if part
                     )
             except Exception:

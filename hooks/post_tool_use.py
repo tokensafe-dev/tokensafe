@@ -34,6 +34,9 @@ def _should_skip_fast() -> bool:
     return False
 
 _EXIT_CODE_TEXT_RE = re.compile(r"(?:command exited with code|exit code)\s*[:=]?\s*(-?\d+)", re.IGNORECASE)
+_RC_MARKER_RE = re.compile(r"__rc=(-?\d+)")
+_PIPEFAIL_PREFIX_RE = re.compile(r"^\s*set\s+-o\s+pipefail\s*;\s*", re.IGNORECASE)
+_RC_SUFFIX_RE = re.compile(r"""\s*;\s*echo\s+['"]?__rc=\$\?['"]?\s*$""")
 
 
 def _exit_code_from_output(output: str):
@@ -44,7 +47,16 @@ def _exit_code_from_output(output: str):
     markers decided failure instead. Use the LAST match: an inner tool may print
     its own "exit code 1" while the outer wrapper exited 0.
     """
-    matches = _EXIT_CODE_TEXT_RE.findall(str(output or ""))
+    text = str(output or "")
+    # Prefer explicit `__rc=N` emitted by CommandSanitizer pipefail wrapper
+    # so a passing wrapped pipeline (`__rc=0`) is never logged as exit 1.
+    rc_matches = _RC_MARKER_RE.findall(text)
+    if rc_matches:
+        try:
+            return int(rc_matches[-1])
+        except (TypeError, ValueError):
+            pass
+    matches = _EXIT_CODE_TEXT_RE.findall(text)
     if not matches:
         return None
     try:
@@ -121,14 +133,19 @@ def _failure_summary(cmd: str, exit_code, output: str) -> str:
     """
     from tokensafe.mistakes import one_line
 
-    lines = [ln for ln in str(cmd or "").strip().splitlines() if ln.strip()]
+    cleaned_cmd = _RC_SUFFIX_RE.sub("", _PIPEFAIL_PREFIX_RE.sub("", str(cmd or "").strip())).strip()
+    lines = [ln for ln in cleaned_cmd.splitlines() if ln.strip()]
     if len(lines) > 1:
         label = "multi-line script"
     else:
         flat = " ".join(lines[0].split()) if lines else ""
+        # Shorten noisy `cd /abs/path/to/repo && <cmd>` to `<repo> && <cmd>`
+        # so the failure hint names the command instead of path fragments.
+        m_cd = re.match(r"""^cd\s+(?:['"])?([^;&'"]+)(?:['"])?\s*&&\s*(.+)$""", flat)
+        if m_cd:
+            repo_name = os.path.basename(m_cd.group(1).rstrip("/\\")) or m_cd.group(1)
+            flat = f"{repo_name} && {m_cd.group(2)}"
         if len(flat) > 70:
-            # Keep the tail: two commands that differ only by their final
-            # arguments must not collapse into one dead-end row.
             label = f"{flat[:44]}…{flat[-23:]}"
         else:
             label = one_line(flat, 70)
@@ -233,7 +250,24 @@ def main():
                         break
                 if tracked_path:
                     from tokensafe.file_state import FileState
-                    FileState.record_seen(tracked_path)
+                    _read_ranges = None
+                    if not call_failed and track_tool in ("read_file", "view_file", "Read"):
+                        try:
+                            _s_raw = args.get("StartLine") if args.get("StartLine") is not None else args.get("offset")
+                            _e_raw = args.get("EndLine")
+                            if _e_raw is None and args.get("limit") is not None:
+                                _s0 = int(_s_raw) if _s_raw is not None else 1
+                                _e_raw = _s0 + int(args.get("limit")) - 1
+                            if _s_raw is not None and _e_raw is not None:
+                                _read_ranges = [(int(_s_raw), int(_e_raw))]
+                            elif _s_raw is None and _e_raw is None and os.path.isfile(tracked_path):
+                                with open(tracked_path, "r", encoding="utf-8", errors="replace") as _rf:
+                                    _nlines = sum(1 for _ in _rf)
+                                if _nlines > 0:
+                                    _read_ranges = [(1, _nlines)]
+                        except Exception:
+                            _read_ranges = None
+                    FileState.record_seen(tracked_path, ranges=_read_ranges)
 
             # A delegated task returned: fold the child's own rollout into a digest
             # for the next turn instead of letting the orchestrator re-read its
@@ -282,9 +316,12 @@ def main():
                         from tokensafe.mistakes import MistakesLedger
                         hook_cwd = _payload_root(payload)
                         summary = _failure_summary(cmd, exit_code, output_str)
+                        _is_sub = bool(payload.get("parentConversationId") or payload.get("isSubagent"))
+                        if _is_sub and not summary.startswith("[subagent]"):
+                            summary = f"[subagent] {summary}"
                         MistakesLedger.record_failure(
                             summary=summary,
-                            source="command_failure",
+                            source="subagent_command_failure" if _is_sub else "command_failure",
                             # The summary is what gets injected; the command itself
                             # would otherwise be lost for a heredoc.
                             details=f"$ {cmd[:300]}\n{output_str[:300]}",

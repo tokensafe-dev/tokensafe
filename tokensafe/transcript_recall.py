@@ -538,8 +538,12 @@ _TS_NOISE_BLOCK_RE = re.compile(
     re.DOTALL,
 )
 _TS_NOISE_LINE_RE = re.compile(
-    r"(?://|#)\s*\[TOCP [^\]]+\]|⚡\s*\*\*TokenSafe\*\*:.*$",
+    r"(?://|#)\s*\[TOCP [^\]]+\]|⚡\s*\*\*TokenSafe\*\*:.*$"
+    r"|^Created At:[^\n]*$|^Completed At:[^\n]*$|^Showing lines \d+-\d+ of \d+\s*$",
     re.MULTILINE,
+)
+_RAW_TOOL_OUTPUT_RE = re.compile(
+    r"^\s*(?:Created At:|Completed At:|Showing lines \d+-\d+ of \d+|Command exited with code \d+)"
 )
 
 def _strip_tokensafe_noise(text: str) -> str:
@@ -808,7 +812,14 @@ def match_for_prompt(
     if not turns:
         return None
 
-    ranked = rank_turns(query, turns, limit=max(1, limit * 2))
+    # Skip turns whose body is purely raw tool-output metadata mislabeled as assistant.
+    clean_turns = [
+        t for t in turns
+        if not (_RAW_TOOL_OUTPUT_RE.match(t.text or "") and (t.role or "") == "assistant")
+    ]
+    if not clean_turns:
+        return None
+    ranked = rank_turns(query, clean_turns, limit=max(1, limit * 2))
     hits = [(score, turn) for score, turn in ranked if score >= min_score][:limit]
     if not hits:
         return None

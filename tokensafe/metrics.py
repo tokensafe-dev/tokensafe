@@ -2993,12 +2993,13 @@ class MetricsTracker:
             parts = [f"+{turn_saved:,} measured"]
             if turn_saved_estimated > 0:
                 parts.append(f"+{turn_saved_estimated:,} est")
+            savings_str = " ".join(parts)
             if turn_folded > 0:
                 # Output was shortened by fold markers the model may restore:
                 # say so, so the count is visible instead of silently lost.
                 expanded = f"{turn_expanded} expanded" if turn_expanded else "none expanded"
-                parts.append(f"{turn_folded} folded, {expanded}")
-            turn_label = " ".join(parts) + f" | {steps} steps"
+                savings_str += f" | {turn_folded} folded, {expanded}"
+            turn_label = f"{savings_str} | {steps} steps"
         if session_known:
             _total = session_measured + session_estimated
             if _total > 0:

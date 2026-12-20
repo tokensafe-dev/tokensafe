@@ -164,8 +164,11 @@ class ScopedSearch:
             return True
         if re.search(r"\\[dwsbDWSB]", query):
             return True
+        if query.startswith("^") and len(query) > 1 and not query.startswith("^ "):
+            return True
+        if re.search(r"[^\s\\]\$$", query) and not query.startswith("$"):
+            return True
         return False
-
     @classmethod
     def _looks_like_path_query(cls, query: str) -> bool:
         """True when the query names a file path rather than file content.
