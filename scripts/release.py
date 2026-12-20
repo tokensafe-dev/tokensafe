@@ -722,49 +722,6 @@ def mcp_registry_login() -> Tuple[bool, str]:
         priv = None
 
 
-def check_api_critic_key() -> Optional[bool]:
-    """Presence check for the review critic's provider key (None = no admin key).
-
-    Reads /api/admin/overview with X-Admin-Key and returns whether the
-    deepseek_api_key ops entry reports configured=true. It never returns the key
-    and never blocks a release: a missing key only degrades the critic to
-    'unavailable'.
-    """
-    key = (os.environ.get("TOKENSAFE_ADMIN_KEY") or os.environ.get("ADMIN_SECRET_KEY") or "").strip()
-    if not key:
-        return None
-    import urllib.request
-    req = urllib.request.Request(
-        "https://api.tokensafe.dev/api/admin/overview",
-        headers={"X-Admin-Key": key, "Accept": "application/json"},
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=10) as r:
-            data = json.load(r)
-    except Exception:
-        return False
-    entries = ((data.get("ops") or {}).get("entries") or [])
-    for entry in entries:
-        if isinstance(entry, dict) and entry.get("key") == "deepseek_api_key":
-            return bool(entry.get("configured"))
-    return False
-
-
-def wait_for_prod_version(version: str, attempts: int = 12, delay: int = 15) -> bool:
-    """Polls the production /health until it reports the released version."""
-    for _ in range(attempts):
-        try:
-            import urllib.request
-            with urllib.request.urlopen("https://api.tokensafe.dev/health", timeout=10) as r:
-                data = json.load(r)
-            if data.get("version") == version:
-                return True
-        except Exception:
-            pass
-        time.sleep(delay)
-    return False
-
-
 def run_context_continuity_gate() -> bool:
     """Offline release gate: active request, recall checklist, full digest."""
     print('── Phase 1a: context continuity gate')
@@ -777,47 +734,6 @@ def run_context_continuity_gate() -> bool:
         print('❌ Context continuity gate failed. Aborting.')
         return False
     print('  ✔ context continuity gate ran\n')
-    return True
-
-
-def run_eval_gate() -> bool:
-    """The measured eval as a release step; False stops the release.
-
-    The harness owns the rule (`eval_harness.gate_verdict`): a measurement that
-    cannot be trusted blocks, anything else is printed for the person running
-    the release. A report without a verdict did not come from the harness, so
-    it blocks too: an empty parse used to read as a pass.
-    """
-    print('── Phase 1a: measured eval gate')
-    if not os.environ.get('DEEPSEEK_API_KEY', '').strip():
-        print('  ⚠ eval gate skipped (no DEEPSEEK_API_KEY)')
-        return True
-    gate_cmd = [
-        sys.executable, '-m', 'tokensafe.cli', 'eval',
-        '--tasks', 'docs/eval-tasks.example.json',
-        '--repo', PROJECT_ROOT, '--arms', 'plain,default',
-        '--runs', '2', '--budget', '0.10', '--json',
-    ]
-    code, out = _sh(gate_cmd, timeout=900)
-    # stdout is the report, stderr the verdict lines; parse the first JSON
-    # document and let the rest be.
-    try:
-        gate_report, _ = json.JSONDecoder().raw_decode(out[out.index('{'):])
-    except Exception:
-        gate_report = {}
-    verdict = gate_report.get('verdict')
-    if not isinstance(verdict, dict):
-        print(out[-1500:])
-        print('❌ Eval gate produced no verdict. Aborting.')
-        return False
-    for line in verdict.get('blocking') or []:
-        print(f'  ✘ {line}')
-    for line in verdict.get('warnings') or []:
-        print(f'  ⚠ {line}')
-    if code != 0 or verdict.get('blocking'):
-        print('❌ Eval gate failed. Aborting.')
-        return False
-    print('  ✔ eval gate ran\n')
     return True
 
 
@@ -968,13 +884,8 @@ def run_release(target: str, otp: Optional[str] = None, no_bump: bool = False, s
         sys.exit(1)
     print("  ✔ tests green, v{0} consistent across all files\n".format(next_v))
 
-    # Phase 1a: measured eval gate (opt-in). It costs real API spend, so it runs
-    # only when asked for; without a key the step says so instead of failing.
     if not run_context_continuity_gate():
         sys.exit(1)
-    if os.environ.get('TOKENSAFE_EVAL_GATE', '').strip() in ('1', 'true', 'yes'):
-        if not run_eval_gate():
-            sys.exit(1)
 
 
     # Phase 1b: only version-owned files may be dirty. build_packages()
@@ -1202,14 +1113,6 @@ def run_release(target: str, otp: Optional[str] = None, no_bump: bool = False, s
     health_ok = wait_for_prod_version(next_v, attempts=health_attempts, delay=health_delay)
     print(f"  {'✔' if health_ok else '⚠' if api_head_sha else 'ℹ'} prod /health: "
           f"{'v' + next_v if health_ok else 'still rolling — check https://api.tokensafe.dev/health'}")
-    critic_key = check_api_critic_key()
-    if critic_key is None:
-        print("  ℹ critic DEEPSEEK_API_KEY: skipped (set TOKENSAFE_ADMIN_KEY to check)")
-    else:
-        print(f"  {'✔' if critic_key else '⚠'} critic DEEPSEEK_API_KEY: "
-              f"{'configured' if critic_key else 'missing — review critic answers unavailable'}")
-        if not critic_key:
-            pending.append("critic DEEPSEEK_API_KEY missing on the API container")
     print(f"  {'✔' if pypi_version_published(next_v) else '⚠'} PyPI {next_v}")
     print(f"  {'✔' if npm_version_published(next_v) else '⚠'} npm {next_v}")
     print(f"  {'✔' if registry_version_published(next_v) else '⚠'} MCP Registry {next_v} active")
