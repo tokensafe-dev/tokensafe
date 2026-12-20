@@ -1,19 +1,16 @@
 #!/usr/bin/env python3
 """
-Internal TokenSafe Release Management Utility.
-NOT exposed in public CLI or user distribution packages.
+TokenSafe Release Management Utility.
 
 Capabilities:
-1. bump: Atomically increments version across all config files, source constants, and tests.
-2. clean: Recursively purges build artifacts, *.pyc caches, and stale distribution tarballs.
-3. build: Performs pre-publish clean, builds sdist & wheel, validates twine check, and tests npm packaging.
+1. bump: Atomically increments version across package manifests and source constants.
+2. clean: Purges build artifacts, *.pyc caches, and stale distribution tarballs.
+3. build: Cleans, builds sdist & wheel, checks twine, and tests npm packaging.
 4. current: Prints the current canonical project version.
 5. verify: Checks every version location carries the canonical version.
-6. release: Full pipeline — preflight, bump, tests, build, git tag, GitHub release,
-   PyPI (CI OIDC job), npm (the tag workflow owns it, org NPM_TOKEN;
-   TOKENSAFE_NPM_PUBLISH=1 for a local publish), MCP Registry (auto DNS re-login),
-   public repo sync and rollout verification. Idempotent: re-running resumes past
-   completed phases.
+6. release: Preflight, bump, tests, build, git tag & push (the tag workflow in
+   .github/workflows/release.yml handles npm, GitHub Release, PyPI, MCP Registry,
+   and downstream dispatch), plus local rollout verification. Idempotent.
 """
 
 import sys
@@ -42,8 +39,6 @@ VERSION_FILES = [
     ".claude-plugin/plugin.json", ".claude-plugin/marketplace.json",
     "tokensafe/version_checker.py", "tokensafe/mcp_server.py",
     "tokensafe/telemetry_sync.py", "server.json",
-    "tokensafe/cloud/config.py", "tokensafe/cloud/services.py",
-    "tokensafe/cloud/stripe.py", "tests/test_cloud_backend.py",
 ]
 
 
@@ -250,25 +245,6 @@ def bump_version(target: str) -> str:
         rf'\g<1>"{new_version}"'
     )
 
-    # 5. tokensafe/cloud/ package (optional post-split home of the backend version constants)
-    replace_in_file(
-        "tokensafe/cloud/config.py",
-        r'(HARDCODED_VERSION\s*=\s*)"[^"]+"',
-        rf'\g<1>"{new_version}"',
-        optional=True,
-    )
-    replace_in_file(
-        "tokensafe/cloud/services.py",
-        r'TokenSafe-Backend/[0-9]+\.[0-9]+\.[0-9]+',
-        f'TokenSafe-Backend/{new_version}',
-        optional=True,
-    )
-    replace_in_file(
-        "tokensafe/cloud/stripe.py",
-        r'TokenSafe-Backend/[0-9]+\.[0-9]+\.[0-9]+',
-        f'TokenSafe-Backend/{new_version}',
-        optional=True,
-    )
 
     # tokensafe/mcp_server.py has no version literal: SERVER_INFO in
     # tokensafe/mcp/_shared.py derives it from CURRENT_VERSION above.
@@ -280,19 +256,7 @@ def bump_version(target: str) -> str:
         f'TokenSafe-Sync/{new_version}'
     )
 
-    # 8. tests/test_cloud_backend.py (optional post-split)
-    replace_in_file(
-        "tests/test_cloud_backend.py",
-        re.escape(f'client_version="{old_version}"'),
-        f'client_version="{new_version}"',
-        optional=True,
-    )
-    replace_in_file(
-        "tests/test_cloud_backend.py",
-        re.escape(f'seats_after[0]["client_version"], "{old_version}"'),
-        f'seats_after[0]["client_version"], "{new_version}"',
-        optional=True,
-    )
+
 
     # 9. server.json (Official MCP Registry manifest)
     server_json_path = os.path.join(PROJECT_ROOT, "server.json")
@@ -374,12 +338,7 @@ def verify_package_completeness(root: Optional[str] = None) -> Tuple[bool, List[
 
 def verify_version_consistency(expected: Optional[str] = None) -> Tuple[bool, List[str]]:
     """Checks that every file the bumper touches actually carries `expected`
-    (defaults to package.json version). Returns (ok, problems).
-
-    Server-side files (tokensafe/cloud/*, cloud tests) are OPTIONAL: they live in
-    the private tokensafe-cloud repository, and this orchestrator runs from
-    the public client checkout. Missing optional files are skipped
-    silently; a missing required file is drift."""
+    (defaults to package.json version). Returns (ok, problems)."""
     version = expected or get_current_version()
     problems: List[str] = []
     optional_files = {
@@ -387,10 +346,6 @@ def verify_version_consistency(expected: Optional[str] = None) -> Tuple[bool, Li
         "kimi.plugin.json",
         ".claude-plugin/plugin.json",
         ".claude-plugin/marketplace.json",
-        "tokensafe/cloud/config.py",
-        "tokensafe/cloud/services.py",
-        "tokensafe/cloud/stripe.py",
-        "tests/test_cloud_backend.py",
     }
 
     def check(path: str, snippet: str, label: str):
@@ -411,9 +366,6 @@ def verify_version_consistency(expected: Optional[str] = None) -> Tuple[bool, Li
     check(".claude-plugin/plugin.json", f'"version": "{version}"', "claude plugin version")
     check(".claude-plugin/marketplace.json", f'"version": "{version}"', "claude marketplace version")
     check("tokensafe/version_checker.py", f'CURRENT_VERSION = "{version}"', "client version")
-    check("tokensafe/cloud/config.py", f'HARDCODED_VERSION = "{version}"', "backend version")
-    check("tokensafe/cloud/services.py", "HARDCODED_VERSION", "services UA constant")
-    check("tokensafe/cloud/stripe.py", "HARDCODED_VERSION", "stripe UA constant")
     check("tokensafe/mcp/_shared.py", 'getattr(tokensafe, "__version__"', "mcp server version")
     # A version literal in the MCP handshake files is drift waiting to happen:
     # the literal in _shared.py stayed at 5.16.10 for two releases while the
@@ -430,7 +382,6 @@ def verify_version_consistency(expected: Optional[str] = None) -> Tuple[bool, Li
                 "derive it from tokensafe.__version__ instead"
             )
     check("tokensafe/telemetry_sync.py", f"TokenSafe-Sync/{version}", "sync UA")
-    check("tests/test_cloud_backend.py", "LATEST_VERSION", "tests client_version constant")
 
     try:
         with open(os.path.join(PROJECT_ROOT, "server.json"), "r", encoding="utf-8") as f:
@@ -577,56 +528,6 @@ def update_api_repo_version(api_root: str, next_v: str) -> None:
         rf'\g<1>"{next_v}"',
         root_dir=api_root,
     )
-
-
-def update_cloud_repo_version(cloud_root: str, next_v: str) -> None:
-    """Legacy helper: updates all version pins & manifests inside tokensafe-cloud to `next_v`."""
-    replace_in_file(
-        "src/cloud/config.py",
-        r'(HARDCODED_VERSION\s*=\s*)"[^"]+"',
-        rf'\g<1>"{next_v}"',
-        root_dir=cloud_root,
-        optional=True,
-    )
-    _client_upper = int(next_v.split(".")[0]) + 1
-    replace_in_file(
-        "Dockerfile.cloud",
-        r'tokensafe>=[0-9]+\.[0-9]+\.[0-9]+,<\d+',
-        f"tokensafe>={next_v},<{_client_upper}",
-        root_dir=cloud_root,
-        optional=True,
-    )
-    replace_in_file(
-        ".github/workflows/test.yml",
-        r'tokensafe>=[0-9]+\.[0-9]+\.[0-9]+,<\d+',
-        f"tokensafe>={next_v},<{_client_upper}",
-        root_dir=cloud_root,
-        optional=True,
-    )
-    replace_in_file("package.json", r'("version"\s*:\s*)"[^"]+"', rf'\g<1>"{next_v}"', root_dir=cloud_root, optional=True)
-    replace_in_file("plugin.json", r'("version"\s*:\s*)"[^"]+"', rf'\g<1>"{next_v}"', root_dir=cloud_root, optional=True)
-    replace_in_file(".codex-plugin/plugin.json", r'("version"\s*:\s*)"[^"]+"', rf'\g<1>"{next_v}"', root_dir=cloud_root, optional=True)
-    replace_in_file("kimi.plugin.json", r'("version"\s*:\s*)"[^"]+"', rf'\g<1>"{next_v}"', root_dir=cloud_root, optional=True)
-    replace_in_file("pyproject.toml", r'(version\s*=\s*)"[^"]+"', rf'\g<1>"{next_v}"', root_dir=cloud_root, optional=True)
-    replace_in_file("src/version_checker.py", r'(CURRENT_VERSION\s*=\s*)"[^"]+"', rf'\g<1>"{next_v}"', root_dir=cloud_root, optional=True)
-    replace_in_file("src/mcp_server.py", r'("name"\s*:\s*"tokensafe-mcp",\s*"version"\s*:\s*)"[^"]+"', rf'\g<1>"{next_v}"', root_dir=cloud_root, optional=True)
-    replace_in_file("src/telemetry_sync.py", r'TokenSafe-Sync/[0-9]+\.[0-9]+\.[0-9]+', f'TokenSafe-Sync/{next_v}', root_dir=cloud_root, optional=True)
-
-    server_json_path = os.path.join(cloud_root, "server.json")
-    if os.path.exists(server_json_path):
-        with open(server_json_path, "r", encoding="utf-8") as f:
-            server_data = json.load(f)
-        changed = server_data.get("version") != next_v
-        server_data["version"] = next_v
-        for pkg in server_data.get("packages", []):
-            if isinstance(pkg, dict) and "version" in pkg:
-                if pkg["version"] != next_v:
-                    changed = True
-                pkg["version"] = next_v
-        if changed:
-            with open(server_json_path, "w", encoding="utf-8") as f:
-                json.dump(server_data, f, indent=2)
-                f.write("\n")
 
 
 def sync_and_push_api_repo(api_root: str, next_v: str) -> Tuple[bool, str, Optional[str]]:
@@ -796,7 +697,7 @@ def site_server_card_version() -> str:
 def mcp_registry_login() -> Tuple[bool, str]:
     """Re-authenticates with the MCP Registry via the DNS method.
     The Ed25519 private key never leaves this process unprinted."""
-    key_path = os.path.expanduser("~/.ssh/mcp_tokensafe.pem")
+    key_path = os.path.expanduser(os.environ.get("MCP_REGISTRY_KEY_PATH", "~/.ssh/mcp_tokensafe.pem"))
     if not os.path.exists(key_path):
         return False, f"private key not found at {key_path}"
     try:
@@ -1037,12 +938,12 @@ def run_release(target: str, otp: Optional[str] = None, no_bump: bool = False, s
     if api_root:
         a_branch = _sh(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=api_root)[1].strip()
         if a_branch != "main":
-            print(f"❌ Sibling tokensafe-api must be on main (currently {a_branch}). Pass --skip-cloud to bypass.")
+            print(f"❌ Sibling tokensafe-api must be on main (currently {a_branch}). Pass --skip-api to bypass.")
             sys.exit(1)
         a_status = _sh(["git", "status", "--porcelain"], cwd=api_root)[1].strip()
         a_blocking = [l for l in a_status.splitlines() if l.strip() and not _is_bytecode_cache(l)]
         if a_blocking:
-            print("❌ Sibling tokensafe-api has uncommitted changes (commit/stash or pass --skip-cloud):")
+            print("❌ Sibling tokensafe-api has uncommitted changes (commit/stash or pass --skip-api):")
             for l in a_blocking[:10]:
                 print(f"   {l}")
             sys.exit(1)
@@ -1268,7 +1169,6 @@ def run_release(target: str, otp: Optional[str] = None, no_bump: bool = False, s
 
     # Phase 8: tokensafe-api sync & auto-deploy ------------------------------
     api_head_sha: Optional[str] = None
-    cloud_head_sha: Optional[str] = None
     if api_root:
         print("── Phase 8: tokensafe-api sync & deploy")
         ok_a, msg_a, api_head_sha = sync_and_push_api_repo(api_root, next_v)
@@ -1352,11 +1252,6 @@ def run_release(target: str, otp: Optional[str] = None, no_bump: bool = False, s
     if concl in ("failure", "cancelled"):
         pending.append("public repo CI failed — inspect gh run logs (tokensafe-dev/tokensafe)")
 
-    if cloud_head_sha:
-        cloud_ci_ok, cloud_concl = _watch_ci("tokensafe-dev/tokensafe-cloud", cloud_head_sha, "Tests & Lint")
-        print(f"  {'✔' if cloud_ci_ok else '⚠'} cloud repo CI ({cloud_head_sha[:7]}): {cloud_concl}")
-        if cloud_concl in ("failure", "cancelled"):
-            pending.append("cloud repo CI failed — inspect gh run logs (tokensafe-dev/tokensafe-cloud)")
 
     print("\n════════════════════════════════════════")
     if pending:
@@ -1369,7 +1264,7 @@ def run_release(target: str, otp: Optional[str] = None, no_bump: bool = False, s
 
 
 def parse_release_args(args: List[str]) -> Tuple[str, Optional[str], bool, bool]:
-    """Parses `release` subcommand args: `[target] [--otp=CODE|--otp CODE] [--no-bump|--resume] [--skip-cloud]`."""
+    """Parses `release` subcommand args: `[target] [--otp=CODE|--otp CODE] [--no-bump|--resume] [--skip-api]`."""
     otp: Optional[str] = None
     no_bump = False
     skip_cloud = False
@@ -1384,7 +1279,7 @@ def parse_release_args(args: List[str]) -> Tuple[str, Optional[str], bool, bool]
             otp = args[i].strip() or None
         elif arg in ("--no-bump", "--resume"):
             no_bump = True
-        elif arg == "--skip-cloud":
+        elif arg in ("--skip-api", "--skip-cloud"):
             skip_cloud = True
         elif not arg.startswith("-"):
             positional.append(arg)
@@ -1403,7 +1298,7 @@ def main():
         print("  python3 scripts/release.py bump [patch|minor|major|X.Y.Z]")
         print("  python3 scripts/release.py build")
         print("  python3 scripts/release.py verify [X.Y.Z]        # version consistency across files")
-        print("  python3 scripts/release.py release [patch|minor|major|X.Y.Z] [--otp=CODE] [--no-bump|--resume] [--skip-cloud]")
+        print("  python3 scripts/release.py release [patch|minor|major|X.Y.Z] [--otp=CODE] [--no-bump|--resume] [--skip-api]")
         sys.exit(0)
 
     cmd = sys.argv[1].lower().strip()
