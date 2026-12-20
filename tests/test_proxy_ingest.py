@@ -178,7 +178,7 @@ class TestIngestEndpoint(unittest.TestCase):
 
         handler = TokenSafeProxyHandler.__new__(TokenSafeProxyHandler)
         handler.path = "/v1/messages"
-        handler.headers = {"Content-Length": str(len(anthropic_body)), "x-api-key": "sk-ant-test"}
+        handler.headers = {"Host": "127.0.0.1:8765", "Content-Length": str(len(anthropic_body)), "x-api-key": "sk-ant-test"}
         handler.rfile = io.BytesIO(anthropic_body)
         handler.wfile = io.BytesIO()
         handler.send_response = MagicMock()
@@ -250,7 +250,7 @@ class TestIngestEndpoint(unittest.TestCase):
 
         handler = TokenSafeProxyHandler.__new__(TokenSafeProxyHandler)
         handler.path = "/v1/messages"
-        handler.headers = {"Content-Length": str(len(anthropic_body)), "x-api-key": "sk-ant-test"}
+        handler.headers = {"Host": "127.0.0.1:8765", "Content-Length": str(len(anthropic_body)), "x-api-key": "sk-ant-test"}
         handler.rfile = io.BytesIO(anthropic_body)
         handler.wfile = io.BytesIO()
         handler.send_response = MagicMock()
@@ -276,7 +276,7 @@ class TestIngestEndpoint(unittest.TestCase):
         def _make_handler(body_bytes):
             h = TokenSafeProxyHandler.__new__(TokenSafeProxyHandler)
             h.path = "/v1/messages"
-            h.headers = {"Content-Length": str(len(body_bytes)), "x-api-key": "sk-ant-test"}
+            h.headers = {"Host": "127.0.0.1:8765", "Content-Length": str(len(body_bytes)), "x-api-key": "sk-ant-test"}
             h.rfile = io.BytesIO(body_bytes)
             h.wfile = io.BytesIO()
             h.send_response = MagicMock()
