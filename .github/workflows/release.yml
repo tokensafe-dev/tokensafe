@@ -203,3 +203,129 @@ jobs:
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
         with:
           skip-existing: true
+
+  mcp-registry:
+    # Publishes server.json to the official MCP Registry after both npm and PyPI
+    # serve the release tarball (the registry rejects versions not yet live there).
+    # Requires repo secret MCP_REGISTRY_PRIVATE_KEY (Ed25519 PEM or raw hex from
+    # ~/.ssh/mcp_tokensafe.pem). Skips with a warning until the secret is added.
+    if: startsWith(github.ref, 'refs/tags/v') && inputs.publish_ref == ''
+    needs: [release, pypi]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+
+      - name: Check MCP Registry secret & current status
+        id: check
+        env:
+          MCP_REGISTRY_PRIVATE_KEY: ${{ secrets.MCP_REGISTRY_PRIVATE_KEY }}
+        run: |
+          VERSION=$(python3 -c "import json; print(json.load(open('package.json'))['version'])")
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          STATUS=$(curl -sf "https://registry.modelcontextprotocol.io/v0.1/servers/dev.tokensafe%2Ftokensafe/versions/${VERSION}" \
+            | python3 -c "import json,sys; d=json.load(sys.stdin); print(d.get('_meta',{}).get('io.modelcontextprotocol.registry/official',{}).get('status',''))" 2>/dev/null || echo "")
+          if [ "$STATUS" = "active" ]; then
+            echo "MCP Registry already has dev.tokensafe/tokensafe@${VERSION} active."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ -z "${MCP_REGISTRY_PRIVATE_KEY}" ]; then
+            echo "::warning::MCP_REGISTRY_PRIVATE_KEY secret is not configured — skipping MCP Registry publish for ${VERSION}."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+
+      - name: Install mcp-publisher v1.8.9
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          curl -fsSL -o /tmp/mcp-publisher.tar.gz \
+            "https://github.com/modelcontextprotocol/registry/releases/download/v1.8.9/mcp-publisher_linux_amd64.tar.gz"
+          echo "4d527ca8f1ced0394c962dc925c2a4a4addef441cbefd62501c875e9481823a8  /tmp/mcp-publisher.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/mcp-publisher.tar.gz -C /tmp mcp-publisher
+          install -m 0755 /tmp/mcp-publisher /usr/local/bin/mcp-publisher
+          rm -f /tmp/mcp-publisher /tmp/mcp-publisher.tar.gz
+
+      - name: Login & publish server.json to MCP Registry
+        if: steps.check.outputs.skip != 'true'
+        env:
+          MCP_REGISTRY_PRIVATE_KEY: ${{ secrets.MCP_REGISTRY_PRIVATE_KEY }}
+        run: |
+          python3 -m pip install -q cryptography
+          HEX_KEY=$(python3 - <<'PY'
+          import os, sys
+          raw = os.environ["MCP_REGISTRY_PRIVATE_KEY"].strip()
+          if raw.startswith("-----BEGIN"):
+              from cryptography.hazmat.primitives.serialization import load_pem_private_key
+              key = load_pem_private_key(raw.encode("utf-8"), password=None)
+              sys.stdout.write(key.private_bytes_raw().hex())
+          else:
+              sys.stdout.write(raw)
+          PY
+          )
+          echo "::add-mask::${HEX_KEY}"
+          mcp-publisher login dns --domain tokensafe.dev --private-key "${HEX_KEY}"
+          unset HEX_KEY
+          mcp-publisher publish server.json
+
+      - name: Verify version is active in MCP Registry
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          VERSION="${{ steps.check.outputs.version }}"
+          for i in $(seq 1 12); do
+            STATUS=$(curl -sf "https://registry.modelcontextprotocol.io/v0.1/servers/dev.tokensafe%2Ftokensafe/versions/${VERSION}" \
+              | python3 -c "import json,sys; d=json.load(sys.stdin); print(d.get('_meta',{}).get('io.modelcontextprotocol.registry/official',{}).get('status',''))" 2>/dev/null || echo "")
+            if [ "$STATUS" = "active" ]; then
+              echo "MCP Registry dev.tokensafe/tokensafe@${VERSION} is active."
+              exit 0
+            fi
+            echo "attempt ${i}/12: status='${STATUS}'"
+            sleep 5
+          done
+          echo "::error::MCP Registry did not report ${VERSION} as active."
+          exit 1
+
+  sync-site:
+    # Triggers tokensafe-site to sync public/.well-known/mcp/server-card.json
+    # and deploy to Bunny CDN. Requires repo secret SITE_DISPATCH_TOKEN
+    # (fine-grained PAT with Contents + Metadata read/write or Actions on tokensafe-site).
+    if: startsWith(github.ref, 'refs/tags/v') && inputs.publish_ref == ''
+    needs: [release, pypi]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Dispatch tokensafe-release to tokensafe-site
+        env:
+          SITE_DISPATCH_TOKEN: ${{ secrets.SITE_DISPATCH_TOKEN }}
+        run: |
+          VERSION=$(python3 -c "import json; print(json.load(open('package.json'))['version'])")
+          if [ -z "${SITE_DISPATCH_TOKEN}" ]; then
+            echo "::warning::SITE_DISPATCH_TOKEN secret is not configured — skipping tokensafe-site dispatch for ${VERSION}."
+            exit 0
+          fi
+          curl -fsSL -X POST \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${SITE_DISPATCH_TOKEN}" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            https://api.github.com/repos/tokensafe-dev/tokensafe-site/dispatches \
+            -d "{\"event_type\":\"tokensafe-release\",\"client_payload\":{\"version\":\"${VERSION}\"}}"
+          echo "Dispatched tokensafe-release (${VERSION}) to tokensafe-dev/tokensafe-site."
+

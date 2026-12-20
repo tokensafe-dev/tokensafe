@@ -27,6 +27,12 @@ slices bulky tool calls (such as full-file reads), guards secrets and unsafe com
 - `hooks/`: Lifecycle hook implementations (`PreInvocation`, `PreToolUse`, `PostToolUse`).
 - `bin/tokensafe`: Standalone executable CLI for developers.
 
+## Release Checklist
+Prefer `python3 scripts/release.py release <patch|minor|major>` (or pushing a `v*` tag with CI secrets configured). A release is complete only when all channels match the tag:
+1. GitHub Actions `Release` & `Windows` workflows green (npm `latest`, PyPI, GitHub Release asset).
+2. Official MCP Registry (`dev.tokensafe/tokensafe`) reports `status: "active"` for the new version.
+3. Site MCP server card (`https://tokensafe.dev/.well-known/mcp/server-card.json`) serves the new version (synced and deployed from `tokensafe-site`).
+
 ## Testing & Quality
 Run unit tests with:
 ```bash

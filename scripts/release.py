@@ -735,6 +735,52 @@ def windows_installer_published(version: str) -> bool:
     return any(a.get("name") == f"TokenSafe-Setup-{version}.exe" for a in assets)
 
 
+def sync_site_server_card(version: str) -> Tuple[bool, str]:
+    """Syncs tokensafe-site's MCP server-card.json & agent/openapi.json version
+    and commits/pushes only those two files (leaving unrelated WIP untouched)."""
+    site_root = os.path.join(os.path.dirname(PROJECT_ROOT), "tokensafe-site")
+    if not os.path.isdir(site_root):
+        return False, "tokensafe-site checkout not found"
+    targets = [
+        ("public/.well-known/mcp/server-card.json", ("version",)),
+        ("agent/openapi.json", ("info", "version")),
+    ]
+    updated = []
+    for rel, keys in targets:
+        fp = os.path.join(site_root, rel)
+        if not os.path.isfile(fp):
+            continue
+        with open(fp, "r", encoding="utf-8") as fh:
+            text = fh.read()
+        data = json.loads(text)
+        old = data[keys[0]] if len(keys) == 1 else data[keys[0]][keys[1]]
+        if old == version:
+            continue
+        needle = f'"version": "{old}"'
+        if text.count(needle) != 1:
+            return False, f"ambiguous version match in {rel}"
+        text = text.replace(needle, f'"version": "{version}"', 1)
+        with open(fp, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        updated.append(rel)
+    if not updated:
+        return True, f"already at {version}"
+    code, out = _sh(["git", "-C", site_root, "add", *updated], timeout=30)
+    if code != 0:
+        return False, f"git add failed: {out.strip()[:120]}"
+    code, out = _sh(
+        ["git", "-C", site_root, "commit", "-m",
+         f"chore(release): sync MCP server card and openapi snapshot to {version}"],
+        timeout=30,
+    )
+    if code != 0:
+        return False, f"git commit failed: {out.strip()[:120]}"
+    code, out = _sh(["git", "-C", site_root, "push", "origin", "main"], timeout=60)
+    if code != 0:
+        return False, f"git push failed: {out.strip()[:120]}"
+    return True, f"synced {', '.join(updated)} to {version} and pushed"
+
+
 def site_server_card_version() -> str:
     path = os.path.join(
         os.path.dirname(PROJECT_ROOT), "tokensafe-site", "public",
@@ -1241,6 +1287,14 @@ def run_release(target: str, otp: Optional[str] = None, no_bump: bool = False, s
         else:
             print(f"  ⚠ tokensafe-api sync failed: {msg_a}")
             pending.append("tokensafe-api sync & push")
+
+    # Phase 8b: tokensafe-site MCP server card & openapi snapshot -----------
+    if site_server_card_version() and site_server_card_version() != next_v:
+        print("── Phase 8b: tokensafe-site server card sync")
+        ok_s, msg_s = sync_site_server_card(next_v)
+        print(f"  {'✔' if ok_s else '⚠'} tokensafe-site: {msg_s}")
+        if not ok_s:
+            pending.append(f"tokensafe-site sync failed ({msg_s})")
 
     # Phase 9: rollout verification --------------------------------------------------
     print("── Phase 9: rollout verification")
