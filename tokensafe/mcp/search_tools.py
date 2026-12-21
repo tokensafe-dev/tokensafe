@@ -465,6 +465,8 @@ def handle_scoped_search(name: str, args: dict, tracker: Any, quota: dict, is_qu
     max_res = fget("_safe_int", _safe_int)(args.get("max_results"), 25, lo=1, hi=100)
     c_sens = bool(args.get("case_sensitive", False))
     raw_regex = args.get("use_regex")
+    if raw_regex is None and isinstance(args.get("regex"), bool):
+        raw_regex = args.get("regex")
     mode_arg = str(args.get("mode") or "").strip().lower() or None
     kind_arg = str(args.get("kind")).strip() if args.get("kind") not in (None, "") else None
     _raw_boost = args.get("graph_boost")
@@ -583,7 +585,9 @@ def handle_scoped_search(name: str, args: dict, tracker: Any, quota: dict, is_qu
         return {"content": [{"type": "text", "text": banner + degraded_header + md_text}]}
 
     res_tokens = fget("count_tokens", count_tokens)(md_text)
-    est_orig = res_tokens if not res.get("total_matches") else max(1500, res_tokens * 8)
+    # Conservative estimate instead of unbounded `res_tokens * 8` (a single
+    # multi-match result previously credited 30k-40k est tokens).
+    est_orig = res_tokens if not res.get("total_matches") else min(max(res_tokens, res_tokens * 2), res_tokens + 2500)
     tracker.record_event(
         session_id=fget("_mcp_session_id", _mcp_session_id)(),
         event_type="SCOPED_SEARCH",
@@ -610,7 +614,7 @@ def handle_batch_search(name: str, args: dict, tracker: Any, quota: dict, is_quo
             q_spec: Dict[str, Any] = {
                 "pattern": args.get("query") or args.get("pattern") or args.get("regex"),
             }
-            if args.get("regex") and not (args.get("query") or args.get("pattern")):
+            if args.get("regex") and not isinstance(args.get("regex"), bool) and not (args.get("query") or args.get("pattern")):
                 q_spec.setdefault("type", "regex")
             if args.get("type") is not None:
                 q_spec["type"] = args.get("type")
@@ -622,6 +626,8 @@ def handle_batch_search(name: str, args: dict, tracker: Any, quota: dict, is_quo
                     continue
                 if args.get(key) is not None:
                     q_spec[key] = args.get(key)
+            if "use_regex" not in q_spec and isinstance(args.get("regex"), bool):
+                q_spec["use_regex"] = args.get("regex")
             if q_spec.get("use_regex") is not None:
                 q_spec["type"] = "regex" if q_spec.pop("use_regex") else "text"
             queries = [q_spec]
@@ -801,7 +807,8 @@ def handle_batch_search(name: str, args: dict, tracker: Any, quota: dict, is_quo
             )
             return {"content": [{"type": "text", "text": banner + degraded_header + summary_md}]}
         res_tokens = fget("count_tokens", count_tokens)(summary_md)
-        est_orig = max(1500, res_tokens * 8)
+        q_cap = min(8000, max(1500, len(safe_queries) * 800))
+        est_orig = min(max(res_tokens, res_tokens * 2), res_tokens + q_cap)
         tracker.record_event(
             session_id=fget("_mcp_session_id", _mcp_session_id)(),
             event_type="SCOPED_SEARCH",

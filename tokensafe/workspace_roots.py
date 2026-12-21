@@ -208,7 +208,19 @@ def _nearest_existing_suggestion(raw: str, tried: List[str], roots: List[str]) -
         picks: List[str] = []
         if os.path.isdir(parent):
             try:
-                picks = difflib.get_close_matches(name, os.listdir(parent), n=2, cutoff=0.6)
+                raw_picks = difflib.get_close_matches(name, os.listdir(parent), n=4, cutoff=0.6)
+                # Require stem similarity too so shared extensions like `.py`
+                # never make `schemas.py` suggest `_shared.py`.
+                name_stem, name_ext = os.path.splitext(name.lower())
+                picks = []
+                for p in raw_picks:
+                    p_stem, p_ext = os.path.splitext(p.lower())
+                    if name_ext and p_ext == name_ext:
+                        if difflib.SequenceMatcher(None, name_stem, p_stem).ratio() < 0.65:
+                            continue
+                    picks.append(p)
+                    if len(picks) >= 2:
+                        break
             except OSError:
                 picks = []
             for pick in picks:

@@ -60,6 +60,56 @@ def _first_error_line(node) -> int:
     return 0
 
 
+_COMMON_TYPING_NAMES = frozenset({
+    "Optional", "List", "Dict", "Tuple", "Set", "FrozenSet",
+    "Any", "Callable", "Sequence", "Iterable", "Mapping", "Union",
+})
+
+
+def _check_missing_python_typing_imports(tree: ast.AST) -> str:
+    """Detect unmistakable missing typing imports in runtime annotations."""
+    body = list(getattr(tree, "body", []) or [])
+    for node in body:
+        if (
+            isinstance(node, ast.ImportFrom)
+            and node.module == "__future__"
+            and any(a.name == "annotations" for a in node.names)
+        ):
+            return ""
+    defined = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for a in node.names:
+                defined.add((a.asname or a.name).split(".")[0])
+        elif isinstance(node, ast.ImportFrom):
+            for a in node.names:
+                if a.name == "*":
+                    return ""
+                defined.add(a.asname or a.name)
+        elif isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            defined.add(node.name)
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            defined.add(node.id)
+    missing = set()
+    for node in ast.walk(tree):
+        ann = None
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            ann = [node.returns] + [a.annotation for a in node.args.args + node.args.posonlyargs + node.args.kwonlyargs]
+        elif isinstance(node, ast.AnnAssign):
+            ann = [node.annotation]
+        if not ann:
+            continue
+        for expr in ann:
+            if expr is None:
+                continue
+            for sub in ast.walk(expr):
+                if isinstance(sub, ast.Name) and sub.id in _COMMON_TYPING_NAMES and sub.id not in defined:
+                    missing.add(sub.id)
+    if not missing:
+        return ""
+    return f"possible missing typing import(s): {', '.join(sorted(missing))}"
+
+
 def check_syntax(abs_path: str, content: str) -> Dict[str, str]:
     """
     Pre-flight syntax validation for a direct workspace edit.
@@ -72,8 +122,14 @@ def check_syntax(abs_path: str, content: str) -> Dict[str, str]:
 
     if strategy == "python-ast":
         try:
-            ast.parse(content)
-            return {"status": "passed", "tool": "python-ast"}
+            tree = ast.parse(content)
+            # Non-blocking hint for obvious missing typing imports (e.g. Optional
+            # used in a runtime annotation without `from __future__ import annotations`).
+            _typing_warn = _check_missing_python_typing_imports(tree)
+            res = {"status": "passed", "tool": "python-ast"}
+            if _typing_warn:
+                res["warning"] = _typing_warn
+            return res
         except SyntaxError as e:
             return {"status": "failed", "tool": "python-ast", "error": f"line {e.lineno}: {e.msg}"}
         except Exception as e:

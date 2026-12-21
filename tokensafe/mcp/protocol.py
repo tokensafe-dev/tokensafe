@@ -1392,6 +1392,9 @@ def _call_conversation(call: Any) -> str:
 _FOOTER_PIGGYBACK_TOOLS_SKIP = ("session_context", "expand_ref")
 
 
+_DRIFT_NOTIFIED_SESSIONS: set = set()
+
+
 def _footer_piggyback_enabled() -> bool:
     return os.environ.get("TOKENSAFE_FOOTER_PIGGYBACK", "1").strip().lower() not in ("0", "false", "no", "off")
 
@@ -1431,7 +1434,40 @@ def _attach_turn_footer(shaped: Any, tool_name: str, conversation_id: str) -> An
     if not footer:
         return shaped
     last = texts[-1]
-    last["text"] = str(last.get("text") or "") + "\n\n" + footer
+    extra_lines = [footer]
+    if os.environ.get("TOKENSAFE_BUDGET_IN_MCP", "1").strip().lower() not in ("0", "false", "no", "off"):
+        try:
+            from tokensafe.budget_warn import budget_warning
+            from tokensafe.transcript_recall import _load_state
+            _tp = ""
+            _state = _load_state()
+            _entry = _state.get(conversation_id) if isinstance(_state, dict) else None
+            if isinstance(_entry, dict):
+                _tp = str(_entry.get("path") or "")
+            if _tp:
+                _bw = budget_warning(
+                    tracker,
+                    conversation_id,
+                    transcript_path=_tp,
+                    agent=str((_entry or {}).get("agent") or "auto"),
+                )
+                if _bw.get("text"):
+                    extra_lines.append(str(_bw["text"]))
+        except Exception:
+            pass
+    if conversation_id not in _DRIFT_NOTIFIED_SESSIONS:
+        try:
+            from tokensafe.install_drift import notice as _install_drift_notice
+            from tokensafe.mcp_status import serving_version as _serving_version
+            from tokensafe.version_checker import CURRENT_VERSION as _current_version
+            _ws_drift = fget("_workspace_root", _workspace_root)() or ""
+            _drift = _install_drift_notice(_serving_version() or _current_version, _ws_drift)
+            if _drift:
+                _DRIFT_NOTIFIED_SESSIONS.add(conversation_id)
+                extra_lines.append(f"⚠ **TokenSafe drift:** {_drift}")
+        except Exception:
+            pass
+    last["text"] = str(last.get("text") or "") + "\n\n" + "\n".join(extra_lines)
     return shaped
 
 
@@ -1554,10 +1590,28 @@ def _anti_stuck_mark(tool_name: str, tool_args: Any, result: Any) -> Any:
     fget("_record_anti_stuck_event", _record_anti_stuck_event)(tool_name, repeat)
     try:
         args = tool_args if isinstance(tool_args, dict) else {}
-        target = next((str(args[k]) for k in ("path", "file_path", "command") if args.get(k)), tool_name)
+        low_err = error_text.lower()
+        is_parse_drop = (
+            "received null" in low_err
+            or "is not a valid dictionary" in low_err
+            or "arguments arrived empty" in low_err
+            or "arrived as null" in low_err
+        )
+        # Do not blame the target file for a host/JSON serialization drop: the
+        # file itself was valid and should not carry a dead-end warning later.
+        target = (
+            tool_name
+            if is_parse_drop
+            else next((str(args[k]) for k in ("path", "file_path", "command") if args.get(k)), tool_name)
+        )
+        summary = (
+            f"{tool_name} failed {repeat}x in a row with malformed/null payload"
+            if is_parse_drop
+            else f"{tool_name} failed {repeat}x in a row with the same arguments"
+        )
         from tokensafe.mistakes import MistakesLedger
         MistakesLedger.record_failure(
-            summary=f"{tool_name} failed {repeat}x in a row with the same arguments",
+            summary=summary,
             file_path=target,
             source="mcp_repeat",
             details=error_text[:500],

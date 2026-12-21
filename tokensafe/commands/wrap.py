@@ -197,6 +197,26 @@ def _run_wrapped_command(
     """
     started = time.monotonic()
     limit = _wrap_timeout() if timeout is None else max(0.0, float(timeout))
+    import threading as _threading
+    _hb_stop = _threading.Event()
+
+    def _heartbeat() -> None:
+        interval = 60.0
+        while not _hb_stop.wait(interval):
+            try:
+                elapsed_s = int(time.monotonic() - started)
+                short_cmd = " ".join(str(sub_cmd).split())
+                if len(short_cmd) > 80:
+                    short_cmd = short_cmd[:77] + "..."
+                sys.stderr.write(f"[tokensafe wrap] still running ({elapsed_s}s elapsed): {short_cmd}\n")
+                sys.stderr.flush()
+            except Exception:
+                return
+
+    _hb_thread = None
+    if not emit_json:
+        _hb_thread = _threading.Thread(target=_heartbeat, daemon=True)
+        _hb_thread.start()
     try:
         from tokensafe.proc_run import run_cancellable
 
@@ -210,6 +230,8 @@ def _run_wrapped_command(
         else:
             print(f"Error running command: {e}")
         return 1
+    finally:
+        _hb_stop.set()
     elapsed = time.monotonic() - started
     rc = proc.returncode
     if rc is None:

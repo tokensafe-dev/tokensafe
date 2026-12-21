@@ -249,6 +249,46 @@ def _fold_text_for_guard(
         if kept:
             return head_line + "\n" + "\n".join(kept) + "\n" + note + footer
 
+    # Batch search report: preserve the header, EVERY `### Q<n>` heading, its
+    # first 1-2 matches, and coverage line instead of head+tail cutting out
+    # entire middle queries (Q3-Q8).
+    if clean_text.startswith("## TokenSafe Batch Search Report"):
+        batch_lines = clean_text.splitlines()
+        out_sections: List[str] = [batch_lines[0]]
+        cur_sec: List[str] = []
+        sections: List[List[str]] = []
+        for ln in batch_lines[1:]:
+            if ln.startswith("### Q"):
+                if cur_sec:
+                    sections.append(cur_sec)
+                cur_sec = [ln]
+            elif cur_sec:
+                cur_sec.append(ln)
+        if cur_sec:
+            sections.append(cur_sec)
+        if sections:
+            for max_hits in (3, 2, 1, 0):
+                trial: List[str] = [batch_lines[0]]
+                omitted_total = 0
+                for sec in sections:
+                    trial.append("")
+                    trial.append(sec[0])
+                    hit_lines = [l for l in sec[1:] if l.startswith(("- ", "  - "))]
+                    meta_lines = [l for l in sec[1:] if l.startswith(("_coverage:", "_capped:", "_auto-retried", "*(", "* "))]
+                    kept_hits = hit_lines[:max_hits]
+                    trial.extend(kept_hits)
+                    dropped = len(hit_lines) - len(kept_hits)
+                    if dropped > 0:
+                        omitted_total += dropped
+                        trial.append(f"  … (+{dropped} more matches folded)")
+                    if max_hits >= 1 and meta_lines:
+                        trial.append(meta_lines[-1])
+                if omitted_total == 0:
+                    return clean_text
+                candidate = "\n".join(trial) + footer
+                if fget("_wire_bytes", _wire_bytes)(candidate) <= limit_bytes:
+                    return candidate
+
     lines = clean_text.splitlines()
     if len(lines) > 35:
         try:

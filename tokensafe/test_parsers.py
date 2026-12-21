@@ -264,23 +264,31 @@ class TestOutputParser:
             status_clean = f" ({status})" if status else ""
             return f"✓ {ran} — all tests passed{status_clean}", True
 
-        # Extract failure blocks
+        # Extract failure blocks — never drop failure titles silently.
         _, marker = stash_block(raw, source="unittest")
+        max_full_blocks = 30
         failures = []
+        extra_titles = []
         cur_block = []
         in_block = False
         for ln in lines:
+            if ln.strip() == "{}":
+                continue
             if ln.startswith("FAIL: ") or ln.startswith("ERROR: "):
                 if cur_block:
-                    failures.append("\n".join(cur_block[:8]))
+                    if len(failures) < max_full_blocks:
+                        failures.append("\n".join(cur_block[:8]))
+                    else:
+                        extra_titles.append(cur_block[0])
                     cur_block = []
                 in_block = True
             if in_block:
                 cur_block.append(ln)
-                if len(failures) >= 5:
-                    break
-        if cur_block and len(failures) < 5:
-            failures.append("\n".join(cur_block[:8]))
+        if cur_block:
+            if len(failures) < max_full_blocks:
+                failures.append("\n".join(cur_block[:8]))
+            else:
+                extra_titles.append(cur_block[0])
 
         out = [
             f"✗ {ran} — {status}",
@@ -288,6 +296,8 @@ class TestOutputParser:
         ]
         for fb in failures:
             out.append(f"  {fb}")
+        for title in extra_titles:
+            out.append(f"  {title}")
         out.append(marker)
         return "\n".join(out), True
 

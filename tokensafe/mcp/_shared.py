@@ -1338,7 +1338,9 @@ def _invalidate_read_windows(path: str, ranges: List[Tuple[int, int]]) -> None:
             fget("_LAST_READ_WINDOWS", _LAST_READ_WINDOWS).pop(key, None)
 
 
-def _slice_coverage(path: str, start: Any, end: Any) -> Tuple[List[Tuple[int, int]], int]:
+def _slice_coverage(
+    path: str, start: Any, end: Any, include_global: bool = True
+) -> Tuple[List[Tuple[int, int]], int]:
     """Merged already-delivered ranges intersecting [start, end], and the size."""
     try:
         first, last = int(start), int(end)
@@ -1362,12 +1364,13 @@ def _slice_coverage(path: str, start: Any, end: Any) -> Tuple[List[Tuple[int, in
         # answer "already delivered" for a file whose content changed.
         return [], last - first + 1
     all_windows = list(windows)
-    try:
-        from tokensafe.file_state import FileState as _FS
-        for ws_lo, ws_hi in _FS.seen_ranges(real):
-            all_windows.append((ws_lo, ws_hi))
-    except Exception as _ts_exc:
-        _ts_record_swallowed('mcp._shared', _ts_exc)
+    if include_global:
+        try:
+            from tokensafe.file_state import FileState as _FS
+            for ws_lo, ws_hi in _FS.seen_ranges(real):
+                all_windows.append((ws_lo, ws_hi))
+        except Exception as _ts_exc:
+            _ts_record_swallowed('mcp._shared', _ts_exc)
     covered: List[Tuple[int, int]] = []
     for window_start, window_end in all_windows:
         lo, hi = max(first, window_start), min(last, window_end)
@@ -1391,7 +1394,9 @@ def _slice_dedup_response(path: str, start: Any, end: Any) -> Optional[str]:
     ranges and returns only the gaps; an exact duplicate is a pure pointer.
     `force_full=true` bypasses this, so recovering from compaction stays possible.
     """
-    covered, requested = fget("_slice_coverage", _slice_coverage)(path, start, end)
+    # Read deduplication must only reuse slices delivered to THIS conversation,
+    # never global FileState ranges recorded by another session.
+    covered, requested = fget("_slice_coverage", _slice_coverage)(path, start, end, include_global=False)
     if not covered or not requested:
         return None
     covered_lines = sum(hi - lo + 1 for lo, hi in covered)

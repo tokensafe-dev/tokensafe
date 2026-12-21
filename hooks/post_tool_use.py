@@ -149,11 +149,13 @@ def _failure_summary(cmd: str, exit_code, output: str) -> str:
             label = f"{flat[:44]}…{flat[-23:]}"
         else:
             label = one_line(flat, 70)
+    _LS_ROW_RE = re.compile(r"^[d\-lcbps][rwx\-]{9}[@+.]?\s+\d+\s+")
     out_lines = [ln for ln in str(output or "").strip().splitlines() if ln.strip()]
-    # Prefer a diagnostic line over a trailing separator like "---BUNNY/LOCAL PROCS---".
-    err_lines = [ln for ln in out_lines if _ERROR_LINE_RE.search(ln) and not ln.strip().startswith("---")]
-    non_banner = [ln for ln in out_lines if not re.match(r"^[-=]{3,}.*[-=]{3,}$", ln.strip())]
-    picked = err_lines[-1] if err_lines else (non_banner[-1] if non_banner else (out_lines[-1] if out_lines else ""))
+    # Prefer a diagnostic line over a trailing separator like "---BUNNY/LOCAL PROCS---"
+    # or raw directory listings (`ls -la` rows).
+    err_lines = [ln for ln in out_lines if _ERROR_LINE_RE.search(ln) and not ln.strip().startswith("---") and not _LS_ROW_RE.match(ln.strip())]
+    non_banner = [ln for ln in out_lines if not re.match(r"^[-=]{3,}.*[-=]{3,}$", ln.strip()) and not _LS_ROW_RE.match(ln.strip())]
+    picked = err_lines[-1] if err_lines else (non_banner[-1] if non_banner else "")
     reason = one_line(picked, 70) if picked else ""
     summary = f"Command failed (exit {exit_code if exit_code is not None else 'err'}): {label}"
     if reason and reason.lower() not in label.lower():

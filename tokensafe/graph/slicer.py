@@ -1008,9 +1008,22 @@ class _GraphSlicerMixin:
             edge[5:] for edge in self.rev_edges.get(f"file:{raw}", set())
             if isinstance(edge, str) and edge.startswith("file:")
         })
+        _TEST_BOILERPLATE = frozenset({
+            "setUp", "tearDown", "setUpClass", "tearDownClass", "setUpModule", "tearDownModule",
+            "rows", "main", "run", "call", "get", "set", "helper", "read", "write",
+        })
+        _base = os.path.basename(raw)
+        _parts = raw.split("/")[:-1]
+        _is_test = (
+            _base.startswith("test_")
+            or _base.endswith(("_test.py", ".test.ts", ".test.tsx", ".test.js", ".spec.ts", ".spec.js"))
+            or any(p in ("tests", "test", "__tests__", "spec", "specs") for p in _parts)
+        )
         callers = set()
         for symbol_key in self.file_symbols.get(raw, []):
             name = str(symbol_key).split("::")[-1].split(".")[-1]
+            if _is_test and name in _TEST_BOILERPLATE:
+                continue
             for caller in self.rev_edges.get(f"call:{name}", set()):
                 if isinstance(caller, str) and "::" in caller:
                     callers.add(caller.split("::")[0])

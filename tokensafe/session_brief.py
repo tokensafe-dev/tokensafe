@@ -535,7 +535,20 @@ def _container_brief(
     deadline: float,
 ) -> str:
     """Routing brief for a folder of repos: one verdict line per child root."""
-    shown = children[:MAX_CONTAINER_CHILDREN]
+    if len(children) > MAX_CONTAINER_CHILDREN:
+        def _recent_activity(repo_dir: str) -> float:
+            best = 0.0
+            for rel in (os.path.join(".git", "index"), os.path.join(".git", "HEAD"), "."):
+                try:
+                    best = max(best, os.path.getmtime(os.path.join(repo_dir, rel)))
+                except OSError:
+                    continue
+            return best
+
+        ranked = sorted(children, key=lambda c: (-_recent_activity(c), os.path.basename(c).lower()))
+        shown = sorted(ranked[:MAX_CONTAINER_CHILDREN], key=lambda c: (os.path.basename(c).lower(), c))
+    else:
+        shown = children[:MAX_CONTAINER_CHILDREN]
     base = os.path.abspath(container)
     entries: List[tuple] = [(0, "[TokenSafe OUMV routing brief]")]
     entries.append((

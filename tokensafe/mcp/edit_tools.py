@@ -28,6 +28,27 @@ _VERIFY_NOISE_RE = re.compile(
 )
 
 _RECENT_EDIT_FILE: Dict[Tuple[str, str], Tuple[float, str]] = {}
+_BATCH_EDIT_CREDITED: Dict[Tuple[str, str], int] = {}
+_BATCH_EDIT_CREDITED_MAX = 1024
+
+
+def _cap_batch_edit_orig(session_id: str, abs_path: str, file_tokens: int, edit_tokens: int) -> int:
+    """Cap per-(session, file) estimated savings for repeated edits to one file."""
+    proposed = max(0, int(file_tokens or 0) - int(edit_tokens or 0))
+    if proposed <= 0 or not abs_path:
+        return int(edit_tokens or 0)
+    sid = str(session_id or "")
+    try:
+        key = (sid, os.path.realpath(abs_path))
+    except OSError:
+        key = (sid, os.path.abspath(abs_path))
+    already = _BATCH_EDIT_CREDITED.get(key, 0)
+    credit = max(0, proposed - already)
+    if proposed > already:
+        if len(_BATCH_EDIT_CREDITED) >= _BATCH_EDIT_CREDITED_MAX:
+            _BATCH_EDIT_CREDITED.clear()
+        _BATCH_EDIT_CREDITED[key] = proposed
+    return int(edit_tokens or 0) + credit
 
 
 def _compact_verify_output(out_txt: str, limit: int = 1800) -> Tuple[str, bool]:
@@ -350,6 +371,29 @@ def handle_apply_edits(name: str, args: dict, tracker: Any, quota: dict, is_quot
                 edits[0]["path"] = alias_vals[0]
         if isinstance(edits, list):
             for index, edit in enumerate(edits):
+                if edit is None:
+                    try:
+                        fget("_get_safe_tracker", _get_safe_tracker)().record_event(
+                            session_id=fget("_mcp_session_id", _mcp_session_id)(),
+                            event_type="PARSE_DROP",
+                            original_tokens=0,
+                            optimized_tokens=0,
+                            details={"tool": "apply_edits", "index": index, "reason": "null_edit_entry"},
+                        )
+                    except Exception as _ts_exc:
+                        _ts_record_swallowed('mcp.edit_tools', _ts_exc)
+                    suggested_root = _suggested_root_for(args, fget("_workspace_root", _workspace_root)())
+                    return fget("_input_error", _input_error)(
+                        "apply_edits",
+                        f"edits[{index}] arrived as null: the host dropped or could not parse this edit entry, so no file was touched",
+                        fix=("retry with ONE small file via edit_file(path=..., hunks=[{target, replacement}]) "
+                             "with short target/replacement (no raw-newline string)"),
+                        example={
+                            "root": suggested_root,
+                            "path": _example_path_from(args),
+                            "edits": [{"path": _example_path_from(args), "hunks": [{"target": ["old"], "replacement": ["new"]}]}],
+                        },
+                    )
                 if not (isinstance(edit, dict) and str(edit.get("path") or "").strip()):
                     try:
                         fget("_get_safe_tracker", _get_safe_tracker)().record_event(
@@ -703,6 +747,8 @@ def handle_apply_edits(name: str, args: dict, tracker: Any, quota: dict, is_quot
                         f"  ↳ syntax: {_syntax.get('status')} "
                         f"({_syntax.get('tool') or 'none'})"
                     )
+                    if _syntax.get("warning"):
+                        lines.append(f"  ↳ syntax warning: {_syntax['warning']}")
         for note in scope_notes:
             lines.append(f"  ↳ {note}")
         for warning in res.get("warnings") or []:
@@ -1013,9 +1059,16 @@ def handle_apply_edits(name: str, args: dict, tracker: Any, quota: dict, is_quot
                             impact_line += f" — e.g. {', '.join(sorted(set(examples))[:3])}"
                         target_file = str(code_applied[0].get("path") or "").strip()
                         if target_file:
+                            active_ws = fget("_workspace_root", _workspace_root)() or ""
+                            ws_arg = ""
+                            try:
+                                if cwd and (not active_ws or os.path.realpath(cwd) != os.path.realpath(active_ws)):
+                                    ws_arg = f", workspace_dir='{cwd}'"
+                            except Exception:
+                                ws_arg = ""
                             impact_line += (
                                 f"; full list: oumv(action='understand', query='impact', "
-                                f"target='{target_file}')"
+                                f"target='{target_file}'{ws_arg})"
                             )
                         lines.insert(0, impact_line)
                         impact_backed = True
@@ -1043,9 +1096,8 @@ def handle_apply_edits(name: str, args: dict, tracker: Any, quota: dict, is_quot
         if multiline_fields:
             lines.append(
                 f"\n↳ hint: {multiline_fields} hunk field(s) carried raw multi-line strings; "
-                "send target/replacement as arrays of lines, or omit target and use "
-                "start_line+end_line for large blocks — a raw newline inside a JSON string "
-                "can make the whole call unparseable before TokenSafe sees it."
+                "prefer arrays of lines (with target or start_line+end_line; keep each hunk small) "
+                "— a raw newline inside a JSON string can make the whole call unparseable before TokenSafe sees it."
             )
             try:
                 tracker.record_event(
@@ -1089,19 +1141,43 @@ def handle_apply_edits(name: str, args: dict, tracker: Any, quota: dict, is_quot
                 _hunk_text(e.get("create")) for e in (edits or []) if isinstance(e, dict)
             )
             edit_tokens = fget("count_tokens", count_tokens)(payload_text)
+            _cur_sid = fget("_mcp_session_id", _mcp_session_id)()
+            # Auto-resolve prior repeat-edit failures for files that just applied cleanly.
+            if not dry_run:
+                try:
+                    from tokensafe.mistakes import MistakesLedger
+                    for _af in applied_files:
+                        _rel_af = str(_af.get("path") or "")
+                        if _rel_af:
+                            MistakesLedger.resolve_file_failures(_rel_af, source_prefix="mcp_repeat", project_root=cwd)
+                except Exception as _ts_exc:
+                    _ts_record_swallowed('mcp.edit_tools', _ts_exc)
+            # Cap per-(session, file) estimated savings so repeated edits to the
+            # same file do not re-credit its whole size on every call.
             total_file_tokens = 0
+            per_file_alloc: List[Tuple[str, int]] = []
             for _af in applied_files:
                 _rel_af = str(_af.get("path") or "")
                 if not _rel_af or _af.get("is_create"):
                     continue
                 _abs_af = _rel_af if os.path.isabs(_rel_af) else os.path.join(cwd, _rel_af)
                 try:
-                    total_file_tokens += max(0, os.path.getsize(_abs_af) // 4)
+                    _ft = max(0, os.path.getsize(_abs_af) // 4)
+                    total_file_tokens += _ft
+                    per_file_alloc.append((_abs_af, _ft))
                 except OSError:
                     continue
-            orig_est = max(edit_tokens, total_file_tokens)
+            if len(per_file_alloc) == 1:
+                orig_est = _cap_batch_edit_orig(_cur_sid, per_file_alloc[0][0], per_file_alloc[0][1], edit_tokens)
+            elif per_file_alloc and total_file_tokens > 0:
+                orig_est = edit_tokens
+                for _abs_af, _ft in per_file_alloc:
+                    _share = int(round(edit_tokens * (_ft / total_file_tokens)))
+                    orig_est += max(0, _cap_batch_edit_orig(_cur_sid, _abs_af, _ft, _share) - _share)
+            else:
+                orig_est = edit_tokens
             tracker.record_event(
-                session_id=fget("_mcp_session_id", _mcp_session_id)(),
+                session_id=_cur_sid,
                 event_type="BATCH_EDIT",
                 original_tokens=orig_est,
                 optimized_tokens=edit_tokens,

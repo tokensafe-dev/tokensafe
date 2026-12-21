@@ -275,6 +275,55 @@ class MistakesLedger:
                 _ts_record_swallowed('mistakes', _ts_exc)
         return 0
 
+    @classmethod
+    def resolve_file_failures(
+        cls,
+        file_path: str,
+        source_prefix: str = "mcp_repeat",
+        project_root: Optional[str] = None,
+    ) -> int:
+        """Mark prior repeat failures for `file_path` resolved after a clean edit."""
+        base = os.path.basename(str(file_path or "").strip())
+        if not base:
+            return 0
+        ledger_path = _find_project_mistakes_file(project_root, create=False)
+        if not os.path.isfile(ledger_path):
+            return 0
+        changed = 0
+        kept: List[str] = []
+        try:
+            with open(ledger_path, "r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    if not line.strip():
+                        continue
+                    try:
+                        entry = json.loads(line)
+                    except Exception:
+                        kept.append(line if line.endswith("\n") else line + "\n")
+                        continue
+                    if (
+                        isinstance(entry, dict)
+                        and entry.get("active", True)
+                        and str(entry.get("source") or "").startswith(source_prefix)
+                        and os.path.basename(str(entry.get("file") or "")) == base
+                    ):
+                        entry["active"] = False
+                        entry["status"] = "resolved"
+                        changed += 1
+                        kept.append(json.dumps(entry, ensure_ascii=False) + "\n")
+                    else:
+                        kept.append(line if line.endswith("\n") else line + "\n")
+            if changed:
+                tmp_path = f"{ledger_path}.tmp.{os.getpid()}"
+                with open(tmp_path, "w", encoding="utf-8") as fh:
+                    fh.writelines(kept)
+                os.replace(tmp_path, ledger_path)
+                _READ_CACHE.clear()
+        except Exception as _ts_exc:
+            _ts_record_swallowed('mistakes', _ts_exc)
+            return 0
+        return changed
+
     #: Rows written before the empty-target filter and the loop-counter move are
     #: dead weight: a summary cut at "… with target:" names neither the command
     #: nor the target, and the guard already refuses to inject it. They stay in

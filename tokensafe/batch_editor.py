@@ -1501,6 +1501,14 @@ def _execute_batch_edits_impl(
             "failed_files": []
         }
 
+    verify_off = isinstance(verify, str) and verify.strip().lower() in (
+        "off", "none", "skip", "false", "0",
+    )
+    if verify is True:
+        verify = "auto"
+    elif verify is False or verify_off:
+        verify = None
+
     verified_argv: Optional[List[str]] = None
     verify_cwd = real_base
     auto_verify_note = ""
@@ -1831,8 +1839,9 @@ def _execute_batch_edits_impl(
                     msg = (
                         f"Hunk #{hunk_idx+1} is not a valid dictionary "
                         "(received null — host/JSON parse drop or malformed hunk). "
-                        "Send {target, replacement} or {start_line, end_line, replacement} "
-                        "with replacement as an array of lines."
+                        "Next: resend this file with ONE hunk at a time using "
+                        "{target: 'exact line(s)', replacement: ['new line(s)']} "
+                        "and keep each hunk small."
                     )
                 else:
                     msg = f"Hunk #{hunk_idx+1} is not a valid dictionary (got {type(hunk).__name__})."

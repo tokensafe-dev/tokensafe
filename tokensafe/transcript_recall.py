@@ -548,8 +548,17 @@ _RAW_TOOL_OUTPUT_RE = re.compile(
     r"^\s*(?:Created At:|Completed At:|Showing lines \d+-\d+ of \d+|Command exited with code \d+)"
 )
 
+_WRAPPER_BLOCK_RE = re.compile(
+    r"<(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>.*?</(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>",
+    re.DOTALL | re.IGNORECASE,
+)
+_WRAPPER_TAG_RE = re.compile(r"</?(?:USER_REQUEST|ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|CONTEXT_SUMMARY)>", re.IGNORECASE)
+
+
 def _strip_tokensafe_noise(text: str) -> str:
     cleaned = _TS_NOISE_BLOCK_RE.sub(" ", text or "")
+    cleaned = _WRAPPER_BLOCK_RE.sub(" ", cleaned)
+    cleaned = _WRAPPER_TAG_RE.sub(" ", cleaned)
     cleaned = _TS_NOISE_LINE_RE.sub(" ", cleaned)
     return cleaned
 
