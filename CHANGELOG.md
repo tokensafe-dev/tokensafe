@@ -1,5 +1,11 @@
 # Changelog
 
+## 5.21.2 — 2026-12-21
+
+### Fixed
+
+- **Host conversation `ContextVar` leak in `handle_tool_call()` (`tokensafe/mcp/protocol.py`, `tests/test_delivered_pointer.py`)**: `_HOST_CONVERSATION` and `_HOST_BINDING_REASON` are now reset via their contextvar tokens in a `finally:` block so a prior tool call cannot leak conversation binding into subsequent calls or tests on the same thread; isolated `_HOST_CONVERSATION`, `_DELIVERED_SESSION_CACHE`, and `_delivered_dirty` in `test_delivered_pointer.py` (CI hygiene shuffle `seed=20261204` green: 4448/4448).
+
 ## 5.21.1 — 2026-12-21
 
 ### Fixed
