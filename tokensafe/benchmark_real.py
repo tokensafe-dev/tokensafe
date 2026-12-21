@@ -690,24 +690,50 @@ class RealRepoBenchmark:
 
     # -- scenario 8: API surface map ----------------------------------------
     def measure_api_surface(self, root: str) -> Dict[str, Any]:
+        """Apples-to-apples API surface benchmark (v9).
+
+        Compares the generated API surface map against reading the EXACT same
+        set of source files that appear under `### \`<rel_path>\`` headers in
+        that map. This avoids both mismatches of v3-v8:
+          - comparing a whole-repo surface against only 5 hub files (unfairly
+            penalizing compact repos like gin/httpie), and
+          - crediting omitted files beyond `_SURFACE_BODY_BUDGET` as saved.
+        The legacy 5-hub-file token count is kept in `hub_only_baseline_tokens`
+        for continuity with earlier tables.
+        """
         hub_files = self._hub_files(root, limit=5)
         if len(hub_files) < 2:
             return {"status": "skipped", "reason": "fewer than 2 hub files"}
-        baseline = 0
+        hub_baseline = 0
         for f in hub_files:
             with open(os.path.join(root, f), "r", encoding="utf-8", errors="replace") as fh:
-                baseline += count_tokens(fh.read())
+                hub_baseline += count_tokens(fh.read())
         from tokensafe.graph_engine import GraphEngine
         graph = GraphEngine.get_instance(root)
         surface_text = graph.generate_api_surface()
         if not surface_text:
             return {"status": "skipped", "reason": "empty API surface"}
+        included_files = [
+            rel for rel in re.findall(r"^### `([^`]+)`$", surface_text, re.MULTILINE)
+            if os.path.isfile(os.path.join(root, rel))
+        ]
+        if not included_files:
+            return {"status": "skipped", "reason": "no included source files in API surface"}
+        baseline = 0
+        for rel in included_files:
+            with open(os.path.join(root, rel), "r", encoding="utf-8", errors="replace") as fh:
+                baseline += count_tokens(fh.read())
         optimized = count_tokens(surface_text)
         gates = {
             "hub_files_listed": all(os.path.basename(f) in surface_text for f in hub_files),
             "smaller_than_crawl": optimized < baseline,
         }
-        return self._finish(baseline, optimized, gates, extra={"hub_files": hub_files})
+        return self._finish(baseline, optimized, gates, extra={
+            "hub_files": hub_files,
+            "included_files_count": len(included_files),
+            "hub_only_baseline_tokens": hub_baseline,
+            "baseline_scope": "exact_included_files",
+        })
 
     # -- scenario 9: KV-cache prefix locking ---------------------------------
     def measure_kv_cache(self, root: str) -> Dict[str, Any]:
