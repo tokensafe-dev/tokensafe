@@ -115,6 +115,7 @@ class VerificationEvidence:
     bundle_sha256: str = ""
     oumv_verdict: str = "skipped"  # skipped | passed | failed
     oumv_stack: str = ""
+    oumv_mode: str = "none"  # none | live | recorded | static | unavailable
     oumv_details: Dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
@@ -132,9 +133,10 @@ class VerificationEvidence:
         if self.bundle_verdict != "skipped" or self.bundle_sha256:
             payload["bundle_verdict"] = self.bundle_verdict
             payload["bundle_sha256"] = self.bundle_sha256
-        if self.oumv_verdict != "skipped" or self.oumv_details:
+        if self.oumv_verdict != "skipped" or self.oumv_details or self.oumv_mode != "none":
             payload["oumv_verdict"] = self.oumv_verdict
             payload["oumv_stack"] = self.oumv_stack
+            payload["oumv_mode"] = self.oumv_mode
             payload["oumv_details"] = self.oumv_details
         return payload
 
@@ -246,38 +248,154 @@ def _git_cat_file_batch(workspace: str, specs: List[Tuple[str, str]]) -> Dict[st
     return out
 
 
+def _parse_event_epoch(ts: Any) -> float:
+    """Best-effort UTC epoch parser for ISO timestamps stored in metrics.db."""
+    if not ts:
+        return 0.0
+    try:
+        from datetime import datetime, timezone
+        raw = str(ts).strip()
+        if raw.endswith("Z"):
+            raw = raw[:-1] + "+00:00"
+        dt = datetime.fromisoformat(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return float(dt.timestamp())
+    except Exception:
+        return 0.0
+
+
+def _collect_recorded_oumv_evidence(
+    workspace: str,
+    targets: List[str],
+    *,
+    max_age_sec: float = 24 * 3600.0,
+) -> Dict[str, Dict[str, Any]]:
+    """Return latest fresh ``OUMV_VERIFIED`` event per target relative path.
+
+    An event is ignored if the file on disk was modified after verification,
+    so stale passes from an earlier edit can never mask a new regression.
+    """
+    if not targets:
+        return {}
+    try:
+        from tokensafe.metrics import MetricsTracker
+        from tokensafe.timeutil import utc_cutoff_iso
+        tracker = MetricsTracker()
+        cutoff = utc_cutoff_iso(days=1)
+        with tracker._get_connection() as conn:
+            rows = conn.cursor().execute(
+                "SELECT timestamp, details FROM events "
+                "WHERE event_type = 'OUMV_VERIFIED' AND timestamp >= ? "
+                "ORDER BY timestamp DESC LIMIT 200",
+                (cutoff,),
+            ).fetchall()
+    except Exception:
+        return {}
+
+    now = time.time()
+    norm_targets = {t.replace("\\", "/").lstrip("./"): t for t in targets}
+    mtimes: Dict[str, float] = {}
+    for norm, orig in norm_targets.items():
+        abs_p = orig if os.path.isabs(orig) else os.path.join(workspace, orig)
+        try:
+            mtimes[norm] = os.path.getmtime(abs_p)
+        except OSError:
+            mtimes[norm] = 0.0
+
+    found: Dict[str, Dict[str, Any]] = {}
+    for row in rows:
+        try:
+            details = json.loads(row["details"] or "{}")
+        except Exception:
+            continue
+        if not isinstance(details, dict) or not details.get("live"):
+            continue
+        ev_ts = _parse_event_epoch(row["timestamp"])
+        if ev_ts <= 0 or (now - ev_ts) > max_age_sec:
+            continue
+        ev_target = str(details.get("target") or "").replace("\\", "/").lstrip("./")
+        ev_file = str(details.get("file") or "").replace("\\", "/").lstrip("./")
+        for norm, orig in norm_targets.items():
+            if orig in found:
+                continue
+            if ev_target == norm or ev_file == norm or ev_target.endswith("/" + norm) or norm.endswith("/" + os.path.basename(ev_target)):
+                # Reject stale verification if the file changed after the event.
+                if mtimes.get(norm, 0.0) and ev_ts + 1.0 < mtimes[norm]:
+                    continue
+                found[orig] = {
+                    "status": "PASSED" if details.get("passed") is True else "FAILED",
+                    "mode": "recorded",
+                    "target": ev_target or norm,
+                    "passed": bool(details.get("passed") is True),
+                    "timestamp": str(row["timestamp"]),
+                }
+    return found
+
+
 def _run_oumv_verification(
     workspace: str,
     assessment: RiskAssessment,
     evidence: VerificationEvidence,
+    findings: Optional[List[ReviewFinding]] = None,
+    *,
+    mode: str = "full",
 ) -> None:
-    """Offline OUMV static verify for changed files inside an OUMV-supported stack.
+    """Collect OUMV runtime (live -> recorded) and static verification evidence.
 
-    Evidence only: nothing is executed and no finding is emitted. ``UNKNOWN``
-    (target not in the static graph) is not proof of a regression, and real
-    static failures (syntax, missing workspace) already block via the checks above.
+    * ``mode='full'`` (explicit ``oumv_verify: true``): live attach -> recorded
+      ``OUMV_VERIFIED`` events -> offline static verify fallback.
+    * ``mode='auto'`` (default in ``evaluate_review``): live attach (only when a
+      runtime is already listening — never spawns) + fresh recorded events;
+      records ``unavailable`` instead of running extra crawls on cold repos.
+    * Real live/recorded failures emit a ``blocker`` ``ReviewFinding`` with
+      ``category='runtime'``, escalating Gatekeeper to human review (``tier_2``).
+    * Offline static failures and ``UNKNOWN`` remain evidence-only.
     """
     try:
         from tokensafe.oumv_gateway import OUMVGateway
         from tokensafe.retrofit import is_path_in_supported_oumv_scope
     except Exception:
         return
-    verify_static = getattr(OUMVGateway, "_static_verify", None)
-    if verify_static is None:
-        return
+    try:
+        from tokensafe import oumv_policy, oumv_router
+    except Exception:
+        oumv_policy = None  # type: ignore[assignment]
+        oumv_router = None  # type: ignore[assignment]
 
     targets: List[str] = []
+    target_meta: Dict[str, Dict[str, Any]] = {}
     providers: List[str] = []
+    behavioral_targets: List[str] = []
     for cf in assessment.files:
         if cf.ignored_asset or cf.is_doc:
             continue
-        try:
-            pkg = is_path_in_supported_oumv_scope(workspace, cf.path, use_cache=True)
-        except Exception:
-            pkg = None
-        if not isinstance(pkg, dict):
+        pkg: Optional[Dict[str, Any]] = None
+        route = "live_eligible"
+        if oumv_router is not None:
+            try:
+                abs_p = cf.path if os.path.isabs(cf.path) else os.path.join(workspace, cf.path)
+                verdict = oumv_router.classify_edit(workspace, abs_p, hunks=getattr(cf, "hunks", None), use_cache=True)
+                route = str(verdict.get("route") or "skip")
+                pkg = verdict.get("pkg") if isinstance(verdict.get("pkg"), dict) else None
+                # Preserve unit tests that patch is_path_in_supported_oumv_scope directly.
+                if pkg is None and route == "skip" and verdict.get("reason") == "unsupported-stack":
+                    pkg = is_path_in_supported_oumv_scope(workspace, cf.path, use_cache=True)
+                    if isinstance(pkg, dict):
+                        route = "live_eligible"
+            except Exception:
+                pkg = None
+        else:
+            try:
+                pkg = is_path_in_supported_oumv_scope(workspace, cf.path, use_cache=True)
+            except Exception:
+                pkg = None
+        if not isinstance(pkg, dict) or route == "skip":
             continue
         targets.append(cf.path)
+        target_meta[cf.path] = {"pkg": pkg, "route": route}
+        if route == "live_eligible":
+            behavioral_targets.append(cf.path)
         provider = str(pkg.get("provider") or pkg.get("role") or "").strip()
         if provider and provider not in providers:
             providers.append(provider)
@@ -286,36 +404,163 @@ def _run_oumv_verification(
 
     evidence.oumv_stack = ",".join(providers)
     details: Dict[str, Any] = {}
+    live_ran = 0
+    recorded_used = 0
+    static_ran = 0
     passed = 0
     failed = 0
-    for rel in targets[:10]:
+    runtime_failed = 0
+
+    # 1. Attach to already-running live OUMV runtimes (never spawns during review/CI).
+    live_ports: List[int] = []
+    try:
+        if hasattr(OUMVGateway, "get_live_ports"):
+            live_ports = list(OUMVGateway.get_live_ports(workspace) or [])
+    except Exception:
+        live_ports = []
+    can_live_verify = bool(live_ports) and (oumv_policy is None or not oumv_policy.is_read_only())
+    if can_live_verify and behavioral_targets:
+        route_map: Dict[str, str] = {}
         try:
-            res = verify_static(rel, "invoke", {}, workspace, None) or {}
-        except Exception as exc:
-            details[rel] = {"status": "ERROR", "reason": str(exc)[:160]}
-            continue
-        status = str(res.get("status") or "UNKNOWN").upper()
-        checks = res.get("checks") if isinstance(res.get("checks"), dict) else {}
-        surface = checks.get("staticSurface") if isinstance(checks.get("staticSurface"), dict) else {}
-        entry: Dict[str, Any] = {"status": status, "mode": res.get("mode")}
-        if surface:
-            entry["staticSurface"] = surface
-        syntax = checks.get("syntax") if isinstance(checks.get("syntax"), dict) else {}
-        if syntax:
-            entry["syntax"] = syntax.get("status")
-        details[rel] = entry
-        if status == "FAILED":
-            failed += 1
-        elif status == "STATIC_PASSED":
-            passed += 1
+            from tokensafe.graph_engine import GraphEngine
+            warm = GraphEngine.get_cached(workspace)
+            if warm is not None:
+                from tokensafe.review_router import _find_routes_for_files
+                for r in _find_routes_for_files(workspace, warm, behavioral_targets[:5]):
+                    r_file = str(r.get("file") or "")
+                    if r_file and r_file not in route_map and r.get("route"):
+                        route_map[r_file] = f"{r.get('verb') or 'GET'} {r.get('route')}".strip()
+        except Exception:
+            route_map = {}
+        for rel in behavioral_targets[:5]:
+            meta = target_meta.get(rel) or {}
+            role = str((meta.get("pkg") or {}).get("role") or "auto")
+            v_target = route_map.get(rel) or rel
+            try:
+                res = OUMVGateway.verify(target=v_target, runtime=role, workspace_dir=workspace) or {}
+            except Exception as exc:
+                details[rel] = {"status": "ERROR", "mode": "live", "target": v_target, "reason": str(exc)[:160]}
+                continue
+            if not isinstance(res, dict) or res.get("mode") == "OFFLINE_STATIC_VERIFY":
+                continue
+            live_ran += 1
+            ok = res.get("passed") is not False and not res.get("error") and str(res.get("status") or "").lower() not in ("failed", "unsupported")
+            entry: Dict[str, Any] = {
+                "status": "PASSED" if ok else "FAILED",
+                "mode": "live",
+                "target": v_target,
+                "passed": bool(ok),
+            }
+            if res.get("statusCode") is not None:
+                entry["statusCode"] = res["statusCode"]
+            if res.get("rolledBack") or res.get("rollbackStatus"):
+                entry["rolledBack"] = bool(res.get("rolledBack") or res.get("rollbackStatus"))
+            if isinstance(res.get("dbDiff"), dict):
+                entry["dbDiff"] = res["dbDiff"]
+            if isinstance(res.get("surfaceDiff"), dict):
+                entry["surfaceDiff"] = res["surfaceDiff"]
+            if isinstance(res.get("browserTelemetry"), dict):
+                entry["browserTelemetry"] = res["browserTelemetry"]
+            details[rel] = entry
+            if ok:
+                passed += 1
+            else:
+                failed += 1
+                runtime_failed += 1
+                if findings is not None:
+                    msg_detail = f"HTTP {res['statusCode']}" if res.get("statusCode") is not None else str(res.get("error") or res.get("status") or "runtime assertion failed")[:160]
+                    findings.append(
+                        ReviewFinding(
+                            file=rel,
+                            symbol=v_target,
+                            line=1,
+                            severity="blocker",
+                            category="runtime",
+                            message=f"Live OUMV runtime verify failed for {v_target} ({msg_detail}).",
+                            fix_hint="Inspect runtime failure with oumv(action='understand', query='causality') and re-verify before merging.",
+                        )
+                    )
+    elif live_ports and oumv_policy is not None and oumv_policy.is_read_only():
+        evidence.details.append("OUMV live verify skipped: read-only tier (Solo+ required for runtime verification).")
+
+    # 2. Reuse fresh recorded OUMV_VERIFIED events for remaining behavioral targets.
+    remaining_behavioral = [rel for rel in behavioral_targets if rel not in details]
+    if remaining_behavioral:
+        recorded = _collect_recorded_oumv_evidence(workspace, remaining_behavioral)
+        for rel, entry in recorded.items():
+            details[rel] = entry
+            recorded_used += 1
+            if entry.get("passed"):
+                passed += 1
+            else:
+                failed += 1
+                runtime_failed += 1
+                if findings is not None:
+                    findings.append(
+                        ReviewFinding(
+                            file=rel,
+                            symbol=str(entry.get("target") or rel),
+                            line=1,
+                            severity="blocker",
+                            category="runtime",
+                            message=f"Recorded live OUMV verify failed for {entry.get('target') or rel}.",
+                            fix_hint="Fix the failing runtime behavior and re-run verification.",
+                        )
+                    )
+
+    # 3. Offline static verify fallback (explicit mode='full' only; evidence-only).
+    verify_static = getattr(OUMVGateway, "_static_verify", None)
+    if mode == "full" and verify_static is not None:
+        for rel in targets[:10]:
+            if rel in details:
+                continue
+            try:
+                res = verify_static(rel, "invoke", {}, workspace, None) or {}
+            except Exception as exc:
+                details[rel] = {"status": "ERROR", "reason": str(exc)[:160]}
+                continue
+            static_ran += 1
+            status = str(res.get("status") or "UNKNOWN").upper()
+            checks = res.get("checks") if isinstance(res.get("checks"), dict) else {}
+            surface = checks.get("staticSurface") if isinstance(checks.get("staticSurface"), dict) else {}
+            entry = {"status": status, "mode": res.get("mode")}
+            if surface:
+                entry["staticSurface"] = surface
+            syntax = checks.get("syntax") if isinstance(checks.get("syntax"), dict) else {}
+            if syntax:
+                entry["syntax"] = syntax.get("status")
+            details[rel] = entry
+            if status == "FAILED":
+                failed += 1
+            elif status == "STATIC_PASSED":
+                passed += 1
+
     evidence.oumv_details = details
+    if live_ran:
+        evidence.oumv_mode = "live"
+    elif recorded_used:
+        evidence.oumv_mode = "recorded"
+    elif static_ran:
+        evidence.oumv_mode = "static"
+    elif behavioral_targets:
+        evidence.oumv_mode = "unavailable"
+
     if failed:
         evidence.oumv_verdict = "failed"
-        evidence.details.append(
-            f"OUMV static verify: {failed} of {len(details)} changed file(s) failed static checks"
-        )
+        if runtime_failed:
+            evidence.details.append(
+                f"OUMV runtime verify: {runtime_failed} of {live_ran + recorded_used} behavioral target(s) failed"
+            )
+        else:
+            evidence.details.append(
+                f"OUMV static verify: {failed} of {len(details)} changed file(s) failed static checks"
+            )
     elif passed:
         evidence.oumv_verdict = "passed"
+        if live_ran or recorded_used:
+            evidence.details.append(
+                f"OUMV runtime verify ({evidence.oumv_mode}): {passed} target(s) passed"
+            )
 
 
 def run_deterministic_gate(
@@ -422,7 +667,8 @@ def run_deterministic_gate(
         evidence.syntax_check = "skipped"
 
     if oumv_verify:
-        _run_oumv_verification(ws, assessment, evidence)
+        _mode = "auto" if str(oumv_verify).lower() == "auto" else "full"
+        _run_oumv_verification(ws, assessment, evidence, findings=findings, mode=_mode)
 
     if test_cmd:
         evidence.tests_source = "local"
@@ -475,6 +721,7 @@ def build_critic_bundle(
     assessment: RiskAssessment,
     *,
     max_tokens: int = 4000,
+    evidence: Optional[VerificationEvidence] = None,
 ) -> Dict[str, Any]:
     """Assemble a token-minimal semantic critic payload (DiffSlicer + oumv_brief)."""
     ws = os.path.abspath(workspace or ".")
@@ -483,6 +730,11 @@ def build_critic_bundle(
         f"god_nodes={len(assessment.god_nodes_hit)} routes={len(assessment.routes_affected)} "
         f"blast_radius_files={len(assessment.blast_radius_files)}",
     ]
+    if evidence is not None and (evidence.oumv_mode != "none" or evidence.oumv_verdict != "skipped"):
+        sections.append(
+            f"OUMV_RUNTIME_EVIDENCE: mode={evidence.oumv_mode} verdict={evidence.oumv_verdict} "
+            f"stack={evidence.oumv_stack or 'n/a'} targets={len(evidence.oumv_details)}"
+        )
     if assessment.reasons:
         sections.append("REASONS: " + " | ".join(assessment.reasons[:4]))
 
@@ -969,6 +1221,12 @@ def _populate_evidence_unknowns(
         _add("ci", f"CI checks are {evidence.ci_checks}; merge checks not confirmed.", "ci_checks")
     if evidence.syntax_check == "skipped":
         _add("syntax", "No supported source file checked by syntax_guard.", "static_parse")
+    if evidence.oumv_mode in ("unavailable", "static") and evidence.oumv_stack:
+        _add(
+            "runtime_evidence",
+            f"Behavioral change has no live OUMV runtime verification (mode={evidence.oumv_mode}, stack={evidence.oumv_stack}); risk relies on static checks/tests.",
+            "oumv_verify",
+        )
     if critic_status in ("disabled", "skipped", "skipped_no_license", "unavailable", "cloud_unparsed"):
         _add("semantic_review", f"Semantic critic was {critic_status}; logic invariants rely on deterministic rules/human review.", "human_or_critic")
 
@@ -1068,12 +1326,19 @@ def evaluate_review(
         dropped_repo_test_cmd = True
     else:
         effective_test_cmd = configured_test_cmd
+    raw_oumv_verify = cfg.get("oumv_verify")
+    if raw_oumv_verify is None:
+        eff_oumv_verify: Any = "auto"
+    elif isinstance(raw_oumv_verify, str) and raw_oumv_verify.strip().lower() == "auto":
+        eff_oumv_verify = "auto"
+    else:
+        eff_oumv_verify = bool(raw_oumv_verify)
     evidence, findings = run_deterministic_gate(
         ws,
         assessment,
         test_cmd=effective_test_cmd,
         test_timeout=float(cfg.get("test_timeout_seconds") or 120),
-        oumv_verify=bool(cfg.get("oumv_verify", False)),
+        oumv_verify=eff_oumv_verify,
     )
     if dropped_repo_test_cmd:
         evidence.details.append(
@@ -1163,6 +1428,7 @@ def evaluate_review(
             ws,
             assessment,
             max_tokens=int(critic_cfg.get("max_bundle_tokens") or 4000),
+            evidence=evidence,
         )
 
     critic_status = "disabled"
