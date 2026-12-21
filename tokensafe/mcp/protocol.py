@@ -371,8 +371,10 @@ def handle_tool_call(name: str, args: dict) -> dict:
         )
     except Exception:
         _bound_conv, _bound_exact, _bound_reason = "", False, "resolver_error"
-    fget("_HOST_CONVERSATION", _HOST_CONVERSATION).set((_bound_conv, _bound_exact))
-    fget("_HOST_BINDING_REASON", _HOST_BINDING_REASON).set(_bound_reason)
+    _conv_var = fget("_HOST_CONVERSATION", _HOST_CONVERSATION)
+    _reason_var = fget("_HOST_BINDING_REASON", _HOST_BINDING_REASON)
+    _conv_token = _conv_var.set((_bound_conv, _bound_exact))
+    _reason_token = _reason_var.set(_bound_reason)
     try:
         from tokensafe import call_context as _call_ctx_mod
         _call_ctx = _call_ctx_mod.current()
@@ -492,6 +494,15 @@ def handle_tool_call(name: str, args: dict) -> dict:
         return result
     except Exception as e:
         return fget("_fallback_error", _fallback_error)(name, f"{type(e).__name__}: {str(e)}")
+    finally:
+        try:
+            _conv_var.reset(_conv_token)
+        except Exception:
+            pass
+        try:
+            _reason_var.reset(_reason_token)
+        except Exception:
+            pass
 
 
 def _prepare_dispatch(name: str, args: dict):

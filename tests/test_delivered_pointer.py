@@ -27,14 +27,18 @@ class TestDeliveredPointerPersistence(unittest.TestCase):
         self.session = patch.object(mcp, "_mcp_session_id", return_value="mcp:zcode")
         self.session.start()
         self.addCleanup(self.session.stop)
+        self._conv_token = mcp._HOST_CONVERSATION.set(("", False))
+        self.addCleanup(mcp._HOST_CONVERSATION.reset, self._conv_token)
         self._reset_state()
 
     def _reset_state(self):
         # A process exit flushes pending deliveries (atexit).
         mcp._flush_delivered_snapshot()
         mcp._IN_PROCESS_DELIVERED.clear()
+        mcp._DELIVERED_SESSION_CACHE.clear()
         mcp._DELIVERED_SESSION = ""
         mcp._EPOCH_GEN = 0
+        mcp._delivered_dirty = False
         mcp._delivered_last_write = 0.0
         mcp._delivered_timer = None
 
