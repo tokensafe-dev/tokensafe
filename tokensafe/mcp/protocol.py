@@ -1501,7 +1501,7 @@ def _slim_default_tool_schemas() -> None:
     top-level tool description, parameter name, type, and enum intact.
     """
     for tool in fget("TOOLS", TOOLS):
-        if tool.get("name") == "apply_edits":
+        if tool.get("name") in ("apply_edits", "rename_symbol"):
             continue
         schema = tool.get("inputSchema")
         if isinstance(schema, dict):
