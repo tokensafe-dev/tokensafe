@@ -152,8 +152,8 @@ class EnvironmentAuditor:
             ("Project .mcp.json", os.path.join(os.getcwd(), ".mcp.json")),
         ]
         try:
-            from tokensafe.mcp_config_manager import MCPConfigManager
-            candidates += [(name, path) for name, path in MCPConfigManager.CONFIG_CANDIDATES]
+            from tokensafe.mcp_config_manager import CONFIG_CANDIDATES
+            candidates += [(name, path) for name, path in CONFIG_CANDIDATES]
         except Exception as _ts_exc:
             _ts_record_swallowed('environment_auditor', _ts_exc)
 
@@ -1882,6 +1882,10 @@ class EnvironmentAuditor:
         candidates.append(os.path.join(home, ".gemini", "config", "config.json"))
 
         def _scan(obj: Any, key_path: str, path: str) -> None:
+            # Host command-permission allowlists record past CLI invocations,
+            # not stored credentials; skip them so doctor doesn't cry wolf.
+            if key_path == "userSettings.globalPermissionGrants" or key_path.startswith("userSettings.globalPermissionGrants."):
+                return
             if isinstance(obj, dict):
                 for k, v in obj.items():
                     nxt = f"{key_path}.{k}" if key_path else str(k)

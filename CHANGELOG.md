@@ -1,5 +1,16 @@
 # Changelog
 
+## 5.21.1 — 2026-12-21
+
+### Fixed
+
+- **Healthy MCP servers no longer flagged as unregistered (`tokensafe/mcp_status.py`)**: `stale_servers()` skipped `seen.add(pid)` for current-version servers, causing `_scan_processes()` to re-report every healthy running server as `reason="unregistered"` in `tokensafe doctor`.
+- **Environment auditor `CONFIG_CANDIDATES` import & allowlist false positives (`tokensafe/environment_auditor.py`)**: imported module-level `CONFIG_CANDIDATES` instead of nonexistent `MCPConfigManager.CONFIG_CANDIDATES` (clearing swallowed `AttributeError`s on every `doctor` run) and skipped `userSettings.globalPermissionGrants` command allowlists in the config secret scanner while continuing to flag real credential entries.
+- **Flat string-catalog discovery (`tokensafe/i18n_catalog.py`)**: `resolve_messages_dir()`, `list_locales()`, and `load_locale()` now recognize flat `<locale>.json` / `<locale>.ts` files directly under `locales/` (e.g. `src/i18n/locales/en.json`), with strict locale-stem matching and realpath containment.
+- **Inline script and heredoc guard false positives (`tokensafe/guard.py`)**: `_check_raw_code_search()` now strips heredocs and skips inline-script/print stages (`python -c`, `node -e`, `echo`, etc.) for its hidden-search check while keeping `xargs grep`, `bash -c "... grep ..."`, and `find -exec grep` blocked.
+- **Windows POSIX env prefixes in `tokensafe wrap` (`tokensafe/commands/wrap.py`)**: extracts leading `KEY=VAL ...` assignments (e.g. `CI=true bun test ...`) into the child `env` dict on Windows so `cmd.exe` executes the command instead of failing.
+- **Symlinked/junctioned agent homes in `session_context(action='compact')` (`tokensafe/mcp/context_tools.py`)**: allows realpaths of known agent config directories (`~/.zcode`, `~/.gemini`, `~/.claude`, `~/.codex`, `~/.cursor`, `~/.kimi-code`, `~/.codeium`) when validating `transcript_path`.
+
 ## 5.17.7 — 2026-12-19
 
 ### Fixed

@@ -180,6 +180,25 @@ def _emit_wrapped(text: str, note: str) -> None:
         print(text)
 
 
+_LEADING_ENV_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(\"[^\"]*\"|'[^']*'|[^\s]+)\s+(?=\S)")
+
+
+def _split_leading_env_assignments(cmd: str) -> Tuple[Dict[str, str], str]:
+    """Extracts leading POSIX `KEY=VAL ...` assignments for cmd.exe on Windows."""
+    env_vars: Dict[str, str] = {}
+    rest = (cmd or "").lstrip()
+    while True:
+        match = _LEADING_ENV_RE.match(rest)
+        if not match:
+            break
+        val = match.group(2)
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+            val = val[1:-1]
+        env_vars[match.group(1)] = val
+        rest = rest[match.end():]
+    return env_vars, rest
+
+
 def _run_wrapped_command(
     sub_cmd: str, emit_json: bool = False, profile: str = "", timeout: Optional[float] = None
 ) -> int:
@@ -220,8 +239,16 @@ def _run_wrapped_command(
     try:
         from tokensafe.proc_run import run_cancellable
 
+        run_cmd = sub_cmd
+        run_env = None
+        if os.name == "nt":
+            extra_env, stripped_cmd = _split_leading_env_assignments(sub_cmd)
+            if extra_env and stripped_cmd:
+                run_env = dict(os.environ)
+                run_env.update(extra_env)
+                run_cmd = stripped_cmd
         proc = run_cancellable(
-            sub_cmd, shell=True, timeout=limit, pipe_grace=_wrap_pipe_grace()
+            run_cmd, shell=True, timeout=limit, env=run_env, pipe_grace=_wrap_pipe_grace()
         )
         raw = (proc.stdout or "") + (proc.stderr or "")
     except Exception as e:

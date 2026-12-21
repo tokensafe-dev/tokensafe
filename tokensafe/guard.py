@@ -976,17 +976,32 @@ class TokenSafeGuard:
         Quote-aware splitting catches piped bypasses (rg foo src/ | head) while
         allowing safe process pipe filters (ps aux | grep node, cat server.log | grep app).
         """
-        # Wrapper bypasses: the payload hides the search one level down.
-        lowered = cmd.lower()
-        hidden_search = (
-            re.search(r"\bxargs\s+(?:grep|egrep|rg|ripgrep|ag|ack)\b", lowered)
-            or re.search(r"\b(?:sh|bash|zsh)\s+-c\b[^|;]*\b(?:grep|egrep|rg|ripgrep|ag|ack)\b", lowered)
-            or re.search(r"-exec\s+(?:grep|egrep|rg|ripgrep|ag|ack)\b", lowered)
-        )
-        if hidden_search:
-            return cls._raw_search_blocked(cmd)
-
-        pairs = CommandSanitizer.split_stages(cmd)
+        # Strip heredocs before scanning so data payloads don't look like shells,
+        # and skip inline-script/print stages (python -c, node -e, echo) whose
+        # quoted text may merely mention `xargs grep` or `bash -c ... grep`.
+        cleaned_cmd = _strip_heredocs(cmd)
+        pairs = CommandSanitizer.split_stages(cleaned_cmd)
+        _INLINE_DATA_CMDS = frozenset({
+            "python", "python3", "py", "node", "bun", "deno", "ruby", "perl", "echo", "printf",
+        })
+        for _op, _stage in pairs:
+            _tok, _tok_args = cls._stage_cmd_tokens(_stage)
+            if _tok in _INLINE_DATA_CMDS:
+                continue
+            _lower_stage = _stage.lower()
+            if (
+                re.search(r"\bxargs\s+(?:grep|egrep|rg|ripgrep|ag|ack)\b", _lower_stage)
+                or (
+                    _tok in ("sh", "bash", "zsh")
+                    and "-c" in _tok_args[:2]
+                    and re.search(r"\b(?:grep|egrep|rg|ripgrep|ag|ack)\b", _lower_stage)
+                )
+                or (
+                    _tok == "find"
+                    and re.search(r"-exec\s+(?:grep|egrep|rg|ripgrep|ag|ack)\b", _lower_stage)
+                )
+            ):
+                return cls._raw_search_blocked(cmd)
         # Group pipeline chains separated by && / || / ; / \n
         pipelines: List[List[str]] = []
         for op, stage in pairs:

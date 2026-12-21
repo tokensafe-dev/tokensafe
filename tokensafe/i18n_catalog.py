@@ -122,15 +122,32 @@ def resolve_messages_dir(root: str) -> Optional[str]:
     return None
 
 
+_FLAT_LOCALE_STEM_RE = re.compile(r"^[a-z]{2,3}(?:[-_][A-Za-z0-9]{2,8})?$")
+
+
+def _flat_locale_stem(filename: str) -> Optional[str]:
+    """Returns the locale stem for flat catalogs like `en.json` or `pt-BR.ts`."""
+    lower = filename.lower()
+    if not lower.endswith(CATALOG_EXTS):
+        return None
+    stem, _ext = os.path.splitext(filename)
+    if _FLAT_LOCALE_STEM_RE.fullmatch(stem):
+        return stem
+    return None
+
+
 def _looks_like_catalog_dir(path: str) -> bool:
     if not os.path.isdir(path):
         return False
     try:
         with os.scandir(path) as entries:
-            subdirs = [d for d in entries if d.is_dir()]
+            items = list(entries)
     except OSError:
         return False
-    for sub in subdirs:
+    for entry in items:
+        if entry.is_file() and _flat_locale_stem(entry.name) is not None:
+            return True
+    for sub in (d for d in items if d.is_dir()):
         try:
             with os.scandir(sub.path) as files:
                 for f in files:
@@ -142,13 +159,21 @@ def _looks_like_catalog_dir(path: str) -> bool:
 
 
 def list_locales(messages_dir: str) -> List[str]:
+    found = set()
     try:
-        return sorted(
-            d.name for d in os.scandir(messages_dir)
-            if d.is_dir() and not d.name.startswith(".")
-        )
+        with os.scandir(messages_dir) as entries:
+            for entry in entries:
+                if entry.name.startswith("."):
+                    continue
+                if entry.is_dir():
+                    found.add(entry.name)
+                elif entry.is_file():
+                    stem = _flat_locale_stem(entry.name)
+                    if stem is not None:
+                        found.add(stem)
     except OSError:
         return []
+    return sorted(found)
 
 
 _LOCALE_CACHE: "OrderedDict[Tuple[str, str, Tuple], LocaleCatalog]" = OrderedDict()
@@ -177,17 +202,29 @@ def load_locale(messages_dir: str, locale: str) -> LocaleCatalog:
     messages_dir = os.path.abspath(messages_dir)
     locale = _safe_locale(locale)
     locale_dir = os.path.join(messages_dir, locale)
-    real_locale_dir = os.path.realpath(locale_dir)
-    try:
-        names = sorted(
-            (d for d in os.scandir(locale_dir)
-             if d.is_file() and d.name.lower().endswith(CATALOG_EXTS)
-             # A symlinked catalog would otherwise read/write outside the tree.
-             and os.path.dirname(os.path.realpath(d.path)) == real_locale_dir),
-            key=lambda d: d.name,
-        )
-    except OSError:
-        names = []
+    if os.path.isdir(locale_dir):
+        real_locale_dir = os.path.realpath(locale_dir)
+        try:
+            names = sorted(
+                (d for d in os.scandir(locale_dir)
+                 if d.is_file() and d.name.lower().endswith(CATALOG_EXTS)
+                 # A symlinked catalog would otherwise read/write outside the tree.
+                 and os.path.dirname(os.path.realpath(d.path)) == real_locale_dir),
+                key=lambda d: d.name,
+            )
+        except OSError:
+            names = []
+    else:
+        real_messages_dir = os.path.realpath(messages_dir)
+        try:
+            names = sorted(
+                (d for d in os.scandir(messages_dir)
+                 if d.is_file() and _flat_locale_stem(d.name) == locale
+                 and os.path.dirname(os.path.realpath(d.path)) == real_messages_dir),
+                key=lambda d: d.name,
+            )
+        except OSError:
+            names = []
     signature = []
     for dirent in names:
         try:

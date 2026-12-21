@@ -327,11 +327,12 @@ def stale_servers(current_version: str, expected_root: str,
             root = os.path.normcase(os.path.realpath(raw_root)) if raw_root else ""
         except Exception:
             root = os.path.normcase(os.path.abspath(raw_root))
+        if pid > 0:
+            seen.add(pid)
         if version and version == str(current_version) and (not expected or root == expected):
             continue
         record["reason"] = "version" if version and version != str(current_version) else "path"
         stale.append(record)
-        seen.add(pid)
     # Servers started before this release have no record: discover them by
     # command line only when they are clearly TokenSafe MCP processes.
     if not include_unregistered:

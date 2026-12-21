@@ -538,6 +538,12 @@ def handle_compact_conversation(name: str, args: dict, tracker: Any, quota: dict
         "/tmp",
         fget("os", os).path.realpath(_ts_home()),
     ]
+    # Include realpaths of known agent config homes so symlinked/junctioned
+    # directories (e.g. ~/.zcode -> D:\.zcode on Windows) stay allowed.
+    for _agent_dir in ("~/.zcode", "~/.gemini", "~/.claude", "~/.codex", "~/.cursor", "~/.kimi-code", "~/.codeium"):
+        _expanded = fget("os", os).path.expanduser(_agent_dir)
+        if fget("os", os).path.exists(_expanded):
+            _allowed_roots.append(fget("os", os).path.realpath(_expanded))
     _ws_r = fget("_workspace_root", _workspace_root)()
     if _ws_r:
         _allowed_roots.append(fget("os", os).path.realpath(_ws_r))
