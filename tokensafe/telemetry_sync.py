@@ -10,7 +10,6 @@ Features:
 - Idempotent tracking of synced event IDs to prevent duplicate counting.
 - Lifetime aggregate preservation for pruned historical events.
 """
-from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import os
 import sys
@@ -32,6 +31,7 @@ from typing import Dict, Any, List, Optional, Tuple
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 from tokensafe.license_manager import LicenseManager
 from tokensafe.metrics import resolve_measurement
