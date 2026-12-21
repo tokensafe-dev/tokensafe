@@ -1023,9 +1023,12 @@ class ScopedSearch:
                 break
 
             # Prune ignored directories in-place (allow safe dot-config dirs like .github/.claude)
+            _in_claude = os.path.basename(dirpath) == ".claude"
             dirnames[:] = [
                 d for d in sorted(dirnames)
-                if d not in IGNORED_DIRS and (not d.startswith(".") or d in ALLOWED_DOT_DIRS)
+                if d not in IGNORED_DIRS
+                and (not d.startswith(".") or d in ALLOWED_DOT_DIRS)
+                and not (_in_claude and d == "worktrees")
             ]
 
             manifest_priority = {"package.json", "pyproject.toml", "cargo.toml", "go.mod"}
@@ -1448,9 +1451,12 @@ class ScopedSearch:
         for dirpath, dirnames, filenames in os.walk(root_dir):
             if time.monotonic() - start > budget_s:
                 return None, False
+            _in_claude = os.path.basename(dirpath) == ".claude"
             dirnames[:] = [
                 d for d in sorted(dirnames)
-                if d not in IGNORED_DIRS and (not d.startswith(".") or d in allowed_dot)
+                if d not in IGNORED_DIRS
+                and (not d.startswith(".") or d in allowed_dot)
+                and not (_in_claude and d == "worktrees")
             ]
             for fname in filenames:
                 if time.monotonic() - start > budget_s:

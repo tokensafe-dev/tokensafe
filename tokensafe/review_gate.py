@@ -263,21 +263,38 @@ def _parse_event_epoch(ts: Any) -> float:
         return float(dt.timestamp())
     except Exception:
         return 0.0
-
-
 def _collect_recorded_oumv_evidence(
     workspace: str,
     targets: List[str],
     *,
     max_age_sec: float = 24 * 3600.0,
 ) -> Dict[str, Dict[str, Any]]:
-    """Return latest fresh ``OUMV_VERIFIED`` event per target relative path.
+    """Return latest fresh live verification record per target relative path.
 
-    An event is ignored if the file on disk was modified after verification,
-    so stale passes from an earlier edit can never mask a new regression.
+    Checks the Unified Verification Ledger first (scoped by canonical repo_root,
+    exact relative path, and content SHA-256). Falls back to ``OUMV_VERIFIED``
+    rows in ``metrics.db`` filtered by repo_root (when present) and strict
+    normalized path matching — NEVER basename-only matching, so two files named
+    ``index.ts`` or ``server.py`` can never contaminate each other.
     """
     if not targets:
         return {}
+
+    found: Dict[str, Dict[str, Any]] = {}
+    try:
+        from tokensafe.verify_ledger import lookup_latest
+        found.update(lookup_latest(workspace, targets, max_age_sec=max_age_sec, require_live=True))
+    except Exception as exc:
+        try:
+            from tokensafe.error_telemetry import record_swallowed
+            record_swallowed("review_gate.verify_ledger", exc)
+        except Exception:
+            pass
+
+    remaining = [t for t in targets if t not in found]
+    if not remaining:
+        return found
+
     try:
         from tokensafe.metrics import MetricsTracker
         from tokensafe.timeutil import utc_cutoff_iso
@@ -287,14 +304,20 @@ def _collect_recorded_oumv_evidence(
             rows = conn.cursor().execute(
                 "SELECT timestamp, details FROM events "
                 "WHERE event_type = 'OUMV_VERIFIED' AND timestamp >= ? "
-                "ORDER BY timestamp DESC LIMIT 200",
+                "ORDER BY timestamp DESC LIMIT 500",
                 (cutoff,),
             ).fetchall()
-    except Exception:
-        return {}
+    except Exception as exc:
+        try:
+            from tokensafe.error_telemetry import record_swallowed
+            record_swallowed("review_gate.recorded_events", exc)
+        except Exception:
+            pass
+        return found
 
     now = time.time()
-    norm_targets = {t.replace("\\", "/").lstrip("./"): t for t in targets}
+    ws_real = os.path.realpath(os.path.abspath(workspace or "."))
+    norm_targets = {t.replace("\\", "/").lstrip("./"): t for t in remaining}
     mtimes: Dict[str, float] = {}
     for norm, orig in norm_targets.items():
         abs_p = orig if os.path.isabs(orig) else os.path.join(workspace, orig)
@@ -303,13 +326,17 @@ def _collect_recorded_oumv_evidence(
         except OSError:
             mtimes[norm] = 0.0
 
-    found: Dict[str, Dict[str, Any]] = {}
     for row in rows:
+        if len(found) == len(targets):
+            break
         try:
             details = json.loads(row["details"] or "{}")
         except Exception:
             continue
         if not isinstance(details, dict) or not details.get("live"):
+            continue
+        ev_root = str(details.get("repo_root") or "").strip()
+        if ev_root and os.path.realpath(os.path.abspath(ev_root)) != ws_real:
             continue
         ev_ts = _parse_event_epoch(row["timestamp"])
         if ev_ts <= 0 or (now - ev_ts) > max_age_sec:
@@ -319,17 +346,25 @@ def _collect_recorded_oumv_evidence(
         for norm, orig in norm_targets.items():
             if orig in found:
                 continue
-            if ev_target == norm or ev_file == norm or ev_target.endswith("/" + norm) or norm.endswith("/" + os.path.basename(ev_target)):
-                # Reject stale verification if the file changed after the event.
-                if mtimes.get(norm, 0.0) and ev_ts + 1.0 < mtimes[norm]:
-                    continue
-                found[orig] = {
-                    "status": "PASSED" if details.get("passed") is True else "FAILED",
-                    "mode": "recorded",
-                    "target": ev_target or norm,
-                    "passed": bool(details.get("passed") is True),
-                    "timestamp": str(row["timestamp"]),
-                }
+            # Strict path matching only: exact match or full relative-path suffix
+            # (never basename-only, which collided across index.ts / server.py).
+            matched = bool(
+                (ev_file and (ev_file == norm or ev_file.endswith("/" + norm)))
+                or (ev_target and (ev_target == norm or ev_target.endswith("/" + norm)))
+            )
+            if not matched:
+                continue
+            # Reject stale verification if the file changed after the event.
+            if mtimes.get(norm, 0.0) and ev_ts + 1.0 < mtimes[norm]:
+                continue
+            found[orig] = {
+                "status": "PASSED" if details.get("passed") is True else "FAILED",
+                "mode": "recorded",
+                "target": ev_target or ev_file or norm,
+                "passed": bool(details.get("passed") is True),
+                "timestamp": str(row["timestamp"]),
+                "source": "metrics_events",
+            }
     return found
 
 
@@ -1222,11 +1257,17 @@ def _populate_evidence_unknowns(
     if evidence.syntax_check == "skipped":
         _add("syntax", "No supported source file checked by syntax_guard.", "static_parse")
     if evidence.oumv_mode in ("unavailable", "static") and evidence.oumv_stack:
-        _add(
-            "runtime_evidence",
-            f"Behavioral change has no live OUMV runtime verification (mode={evidence.oumv_mode}, stack={evidence.oumv_stack}); risk relies on static checks/tests.",
-            "oumv_verify",
+        suggested: List[str] = []
+        for rel in list(evidence.oumv_details.keys())[:2]:
+            suggested.append(f"oumv(action='verify', target='{rel}')")
+        if not suggested:
+            suggested.append("tokensafe dev")
+        reason = (
+            f"Behavioral change has no live OUMV runtime verification "
+            f"(mode={evidence.oumv_mode}, stack={evidence.oumv_stack}); "
+            f"risk relies on static checks/tests. Try: {', '.join(suggested)}"
         )
+        _add("runtime_evidence", reason, "oumv_verify")
     if critic_status in ("disabled", "skipped", "skipped_no_license", "unavailable", "cloud_unparsed"):
         _add("semantic_review", f"Semantic critic was {critic_status}; logic invariants rely on deterministic rules/human review.", "human_or_critic")
 

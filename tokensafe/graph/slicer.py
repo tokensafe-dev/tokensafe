@@ -596,20 +596,27 @@ class _GraphSlicerMixin:
                 sections.append((rel_path, sym_lines))
 
         # God-node files first (highest architectural value), then the rest.
+        # God-node files first (highest architectural value), then the rest.
+        # Adaptive budget: never let the API surface map exceed the source it summarizes.
+        effective_budget = self._SURFACE_BODY_BUDGET
+        total_source_bytes = sum(
+            sz for _, sz in getattr(self, "file_stats", {}).values() if isinstance(sz, int) and sz > 0
+        )
+        if total_source_bytes > 0:
+            effective_budget = max(1_500, min(effective_budget, int(total_source_bytes * 0.55)))
         ordered = ([s for s in sections if s[0] in god_files]
                    + [s for s in sections if s[0] not in god_files])
         omitted_files = 0
         used = 0
         for rel_path, sym_lines in ordered:
             block = len(rel_path) + sum(len(l) for l in sym_lines)
-            if used + block > self._SURFACE_BODY_BUDGET:
+            if used + block > effective_budget:
                 omitted_files += 1
                 continue
             used += block
             lines.append(f"### `{rel_path}`")
             lines.extend(sym_lines)
             lines.append("")
-
         if omitted_files:
             lines.append(f"*+ {omitted_files} more source files omitted (API surface budget)*")
 

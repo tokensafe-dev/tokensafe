@@ -1,0 +1,214 @@
+"""Regression & feature tests for the 2026-12-21 stability & integration fixes."""
+
+import json
+import os
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from tokensafe import error_telemetry, verify_ledger
+from tokensafe.build_parsers import BuildOutputParser
+from tokensafe.graph.indexer import CodeGraph
+from tokensafe.graph.parsers import CodeSymbol
+from tokensafe.metrics import MetricsTracker
+from tokensafe.review_gate import (
+    RiskAssessment,
+    VerificationEvidence,
+    _collect_recorded_oumv_evidence,
+    _populate_evidence_unknowns,
+)
+from tokensafe.scoped_search import ScopedSearch
+
+
+class TestBuildParserFalsePositives(unittest.TestCase):
+    def test_inline_python_with_next_and_build_not_destroyed(self):
+        raw = "oumv                   1234 lines\ntokensafe-backend      5678 lines\n"
+        cmd = "python3 -c 'dirs = [\".next\", \"build\"]; print(\"ok\")'"
+        out, was_build = BuildOutputParser.compact(raw, exit_code=0, cmd=cmd)
+        self.assertFalse(was_build)
+        self.assertEqual(out, raw)
+
+    def test_inline_python_with_vite_not_destroyed(self):
+        raw = "found 3 configs\n"
+        cmd = "python3 -c 'print(\"vite\")'"
+        out, was_build = BuildOutputParser.compact(raw, exit_code=0, cmd=cmd)
+        self.assertFalse(was_build)
+        self.assertEqual(out, raw)
+
+    def test_next_build_without_markers_passes_through(self):
+        raw = "custom script output with no next markers\n"
+        out, was_build = BuildOutputParser.compact(raw, exit_code=0, cmd="next build")
+        self.assertFalse(was_build)
+        self.assertEqual(out, raw)
+
+    def test_next_build_empty_meta_has_no_dangling_paren(self):
+        raw = "▲ Next.js 15.0.0\n ✓ Compiled successfully\n"
+        out, was_build = BuildOutputParser.compact(raw, exit_code=0, cmd="next build")
+        self.assertTrue(was_build)
+        self.assertEqual(out.splitlines()[0], "✓ Next.js build succeeded")
+
+
+class TestVerifyLedgerAndReviewIsolation(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.ledger_dir = os.path.join(self.tmp.name, "ledger")
+        self.repo_a = os.path.join(self.tmp.name, "repo_a")
+        self.repo_b = os.path.join(self.tmp.name, "repo_b")
+        for rel in ("src/a/index.ts", "src/b/index.ts"):
+            full = os.path.join(self.repo_a, rel)
+            os.makedirs(os.path.dirname(full), exist_ok=True)
+            with open(full, "w", encoding="utf-8") as fh:
+                fh.write(f"// {rel}\nexport const v = 1;\n")
+        os.makedirs(os.path.join(self.repo_b, "src/a"), exist_ok=True)
+        with open(os.path.join(self.repo_b, "src/a/index.ts"), "w", encoding="utf-8") as fh:
+            fh.write("// repo_b\nexport const v = 1;\n")
+        self._env = patch.dict(os.environ, {"TOKENSAFE_VERIFY_LEDGER_DIR": self.ledger_dir})
+        self._env.start()
+
+    def tearDown(self):
+        self._env.stop()
+        self.tmp.cleanup()
+
+    def test_no_basename_collision_and_sha_invalidation(self):
+        verify_ledger.record_verification(
+            self.repo_a,
+            rel_path="src/a/index.ts",
+            target="src/a/index.ts",
+            passed=True,
+            live=True,
+            role="frontend",
+        )
+        # Same basename in another directory must NOT match.
+        hits = verify_ledger.lookup_latest(self.repo_a, ["src/a/index.ts", "src/b/index.ts"])
+        self.assertIn("src/a/index.ts", hits)
+        self.assertNotIn("src/b/index.ts", hits)
+
+        # Editing the file invalidates the verdict immediately via SHA-256.
+        with open(os.path.join(self.repo_a, "src/a/index.ts"), "w", encoding="utf-8") as fh:
+            fh.write("// changed\nexport const v = 2;\n")
+        hits_after = verify_ledger.lookup_latest(self.repo_a, ["src/a/index.ts"])
+        self.assertEqual(hits_after, {})
+
+    def test_cross_repo_isolation_and_review_gate_integration(self):
+        verify_ledger.record_verification(
+            self.repo_a,
+            rel_path="src/a/index.ts",
+            target="src/a/index.ts",
+            passed=False,
+            live=True,
+            role="frontend",
+        )
+        self.assertEqual(verify_ledger.lookup_latest(self.repo_b, ["src/a/index.ts"]), {})
+        hits_a = _collect_recorded_oumv_evidence(self.repo_a, ["src/a/index.ts", "src/b/index.ts"])
+        self.assertIn("src/a/index.ts", hits_a)
+        self.assertFalse(hits_a["src/a/index.ts"]["passed"])
+        self.assertNotIn("src/b/index.ts", hits_a)
+
+    def test_metrics_fallback_skips_other_repo_and_basename_only(self):
+        db_dir = os.path.join(self.tmp.name, "data")
+        os.makedirs(db_dir, exist_ok=True)
+        with patch.dict(os.environ, {"TOKENSAFE_DATA_DIR": db_dir}):
+            tracker = MetricsTracker()
+            tracker.record_event(
+                "s1",
+                "OUMV_VERIFIED",
+                0,
+                0,
+                details={
+                    "repo_root": self.repo_b,
+                    "file": "src/a/index.ts",
+                    "target": "src/a/index.ts",
+                    "passed": True,
+                    "live": True,
+                },
+            )
+            tracker.record_event(
+                "s2",
+                "OUMV_VERIFIED",
+                0,
+                0,
+                details={
+                    "repo_root": self.repo_a,
+                    "file": "src/other/index.ts",
+                    "target": "src/other/index.ts",
+                    "passed": True,
+                    "live": True,
+                },
+            )
+            hits = _collect_recorded_oumv_evidence(self.repo_a, ["src/a/index.ts"])
+            self.assertEqual(hits, {})
+
+    def test_unknowns_include_suggested_verify_command(self):
+        ev = VerificationEvidence(
+            oumv_mode="unavailable",
+            oumv_stack="frontend",
+            oumv_details={"src/App.tsx": {"status": "UNKNOWN"}},
+        )
+        _populate_evidence_unknowns(ev, critic_status="disabled")
+        rt = [u for u in ev.unknowns if u.get("area") == "runtime_evidence"]
+        self.assertEqual(len(rt), 1)
+        self.assertIn("oumv(action='verify', target='src/App.tsx')", rt[0]["reason"])
+
+
+class TestErrorTelemetry(unittest.TestCase):
+    def setUp(self):
+        error_telemetry.reset()
+
+    def tearDown(self):
+        error_telemetry.reset()
+
+    def test_records_and_summarizes_counts(self):
+        error_telemetry.record_swallowed("dev_supervisor.live_ports", RuntimeError("boom"))
+        error_telemetry.record_swallowed("dev_supervisor.live_ports", OSError("gone"))
+        error_telemetry.record_swallowed("review_gate", ValueError("bad"))
+        summary = error_telemetry.get_summary(include_disk=False)
+        self.assertEqual(summary["total"], 3)
+        self.assertEqual(summary["counts"]["dev_supervisor.live_ports"], 2)
+        self.assertEqual(summary["counts"]["review_gate"], 1)
+        self.assertEqual(len(summary["recent"]), 3)
+
+
+class TestWorktreesIgnoredAndAdaptiveApiSurface(unittest.TestCase):
+    def test_claude_worktrees_and_dot_worktrees_skipped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for rel, body in (
+                (".claude/CLAUDE.md", "UNIQUE_CLAUDE_RULE_MARKER\n"),
+                (".claude/worktrees/w1/dup.py", "UNIQUE_WORKTREE_MARKER\n"),
+                (".worktrees/w2/dup.py", "UNIQUE_WORKTREE_MARKER\n"),
+                ("src/main.py", "UNIQUE_SRC_MARKER\n"),
+            ):
+                p = os.path.join(tmp, rel)
+                os.makedirs(os.path.dirname(p), exist_ok=True)
+                with open(p, "w", encoding="utf-8") as fh:
+                    fh.write(body)
+            res = ScopedSearch.search("UNIQUE_WORKTREE_MARKER", project_path=tmp, scope="all")
+            self.assertEqual(res.get("matches", []), [])
+            res_rule = ScopedSearch.search("UNIQUE_CLAUDE_RULE_MARKER", project_path=tmp, scope="all")
+            self.assertEqual(len(res_rule.get("matches", [])), 1)
+
+    def test_api_surface_adaptive_budget(self):
+        g = CodeGraph(root_dir=".", use_disk_cache=False)
+        for i in range(40):
+            path = f"src/m{i}.py"
+            g.file_stats[path] = (1.0, 200)  # total = 8,000 bytes -> budget = 4,400 chars
+            for j in range(5):
+                k = f"{path}::fn_{i}_{j}"
+                g.symbols[k] = CodeSymbol(f"fn_{i}_{j}", "function", path, 1, 2, signature=f"def fn_{i}_{j}(a, b, c) -> int:")
+                g.file_symbols.setdefault(path, []).append(k)
+        out = g.generate_api_surface()
+        self.assertIn("more source files omitted (API surface budget)", out)
+        self.assertLess(len(out), 8_000)
+
+
+class TestProtocolSchemaSlimming(unittest.TestCase):
+    def test_default_tools_slimmed_without_losing_contracts(self):
+        from tokensafe.mcp import protocol
+        total_chars = len(json.dumps(protocol.TOOLS))
+        self.assertEqual(len(protocol.TOOLS), 12)
+        self.assertLess(total_chars, 14_200)
+        apply_edits = next(t for t in protocol.TOOLS if t["name"] == "apply_edits")
+        self.assertIn("Dense code", apply_edits["description"])
+
+
+if __name__ == "__main__":
+    unittest.main()

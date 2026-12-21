@@ -2713,6 +2713,37 @@ class OUMVGateway:
             # dominate the reply.
             if res.get("browserTelemetry") is not None:
                 res["browserTelemetry"] = cls._normalize_browser_telemetry(res.get("browserTelemetry"))
+            # Persist live verification verdicts to the Unified Verification Ledger
+            # so Review Gatekeeper and subsequent runs can reuse them by SHA-256.
+            try:
+                from tokensafe.verify_ledger import record_verification
+                ws_rec = workspace_dir or get_active_workspace() or safe_getcwd()
+                if ws_rec and res.get("mode") != "OFFLINE_STATIC_VERIFY":
+                    ok_rec = (
+                        res.get("passed") is not False
+                        and not res.get("error")
+                        and str(res.get("status") or "").lower() not in ("failed", "unsupported", "error")
+                    )
+                    rel_rec = target if (target and os.path.isfile(os.path.join(ws_rec, target))) else ""
+                    record_verification(
+                        ws_rec,
+                        rel_path=rel_rec,
+                        target=target,
+                        passed=bool(ok_rec),
+                        live=True,
+                        mode="live",
+                        role=str(runtime or "auto"),
+                        source="oumv_gateway",
+                        status="PASSED" if ok_rec else "FAILED",
+                        status_code=res.get("statusCode") if isinstance(res.get("statusCode"), int) else None,
+                        rolled_back=bool(res.get("rolledBack") or res.get("rollbackStatus")),
+                    )
+            except Exception as _exc:
+                try:
+                    from tokensafe.error_telemetry import record_swallowed
+                    record_swallowed("oumv_gateway.verify_ledger", _exc)
+                except Exception:
+                    pass
         return res
 
     @classmethod

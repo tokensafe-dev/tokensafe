@@ -1491,11 +1491,24 @@ def _tighten_run_helper_schema() -> None:
         # workspace_dir; an agent that reuses that spelling here had it dropped
         # and the helper resolved against the server cwd instead (2026-12-16).
         props["project_path"] = {"type": "string", "description": "Alias of root"}
-        props["workspace_dir"] = {"type": "string", "description": "Alias of root"}
-
-
 _tighten_run_helper_schema()
 
+
+def _slim_default_tool_schemas() -> None:
+    """Drop redundant nested property prose from default TOOLS to cut per-turn schema tax.
+
+    Keeps `apply_edits` verbatim (preserves scoping/density rules) and leaves every
+    top-level tool description, parameter name, type, and enum intact.
+    """
+    for tool in fget("TOOLS", TOOLS):
+        if tool.get("name") == "apply_edits":
+            continue
+        schema = tool.get("inputSchema")
+        if isinstance(schema, dict):
+            tool["inputSchema"] = _compress_schema(schema)
+
+
+_slim_default_tool_schemas()
 _TOOL_TITLES = {
     "smart_read_file": "Read file skeleton",
     "smart_bundle": "Read several symbols",

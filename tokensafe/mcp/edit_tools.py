@@ -1051,6 +1051,28 @@ def handle_apply_edits(name: str, args: dict, tracker: Any, quota: dict, is_quot
                                     suffix = f" ({', '.join(extra_bits)})" if extra_bits else ""
                                     lines.append(f"\nOUMV Verify (live · {v_target}): {mark}{suffix}")
                                     oumv_verified_live = True
+                                    _first_rel = first.get("rel_path") or ""
+                                    try:
+                                        from tokensafe.verify_ledger import record_verification
+                                        record_verification(
+                                            rt_root,
+                                            rel_path=_first_rel,
+                                            target=v_target,
+                                            passed=bool(ok),
+                                            live=True,
+                                            mode="live",
+                                            role=str(rt_role),
+                                            source="apply_edits",
+                                            status="PASSED" if ok else "FAILED",
+                                            status_code=vr.get("statusCode") if isinstance(vr.get("statusCode"), int) else None,
+                                            rolled_back=bool(vr.get("rolledBack") or vr.get("rollbackStatus")),
+                                        )
+                                    except Exception as _exc:
+                                        try:
+                                            from tokensafe.error_telemetry import record_swallowed
+                                            record_swallowed("edit_tools.verify_ledger", _exc)
+                                        except Exception:
+                                            pass
                                     try:
                                         tracker.record_event(
                                             session_id=fget("_mcp_session_id", _mcp_session_id)(),
@@ -1058,21 +1080,31 @@ def handle_apply_edits(name: str, args: dict, tracker: Any, quota: dict, is_quot
                                             original_tokens=0,
                                             optimized_tokens=0,
                                             details={
+                                                "repo_root": os.path.realpath(os.path.abspath(rt_root)),
+                                                "file": _first_rel[:200],
                                                 "target": v_target[:160],
                                                 "passed": bool(ok),
                                                 "live": True,
                                                 "role": rt_role,
                                             },
                                         )
-                                    except Exception:
-                                        pass
+                                    except Exception as _exc:
+                                        try:
+                                            from tokensafe.error_telemetry import record_swallowed
+                                            record_swallowed("edit_tools.record_verified", _exc)
+                                        except Exception:
+                                            pass
                     elif rt_state.get("state") == "starting":
                         lines.append(
                             f"  ↳ OUMV Verify: ⏳ live runtime starting in background; "
                             f"run oumv(action='verify', target='{first.get('rel_path') or ''}') once ready"
                         )
-            except Exception:
-                pass
+            except Exception as _exc:
+                try:
+                    from tokensafe.error_telemetry import record_swallowed
+                    record_swallowed("edit_tools.auto_live_verify", _exc)
+                except Exception:
+                    pass
         try:
             if res.get("edits_applied") and applied_files:
                 warm = fget("GraphEngine", GraphEngine).get_cached(cwd)

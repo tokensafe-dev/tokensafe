@@ -124,9 +124,13 @@ def _live_ports(project: str) -> List[int]:
     try:
         from tokensafe.oumv_gateway import OUMVGateway
         return list(OUMVGateway.get_live_ports(project) or [])
-    except Exception:
+    except Exception as exc:
+        try:
+            from tokensafe.error_telemetry import record_swallowed
+            record_swallowed("dev_supervisor.live_ports", exc)
+        except Exception:
+            pass
         return []
-
 
 def status(project: str) -> Dict[str, Any]:
     project = os.path.realpath(os.path.abspath(project))
@@ -323,9 +327,12 @@ def touch(project: str) -> None:
         if state.get("pid"):
             state = dict(state, lastUsedAt=time.time())
             _discovery().set_dev_state(project, state)
-    except Exception:
-        pass
-
+    except Exception as exc:
+        try:
+            from tokensafe.error_telemetry import record_swallowed
+            record_swallowed("dev_supervisor.touch", exc)
+        except Exception:
+            pass
 
 def reap_idle(project: str) -> bool:
     """Stop an auto-started dev server that exceeded the idle TTL. Manual servers stay."""

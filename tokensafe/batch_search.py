@@ -633,9 +633,12 @@ def _iter_search_files(
     for root, dirs, files in os.walk(search_root):
         if budget is not None and budget.expired():
             return
+        _in_claude = os.path.basename(root) == ".claude"
         dirs[:] = [
             d for d in dirs
-            if d not in IGNORED_DIRS and (not d.startswith(".") or d in ALLOWED_DOT_DIRS)
+            if d not in IGNORED_DIRS
+            and (not d.startswith(".") or d in ALLOWED_DOT_DIRS)
+            and not (_in_claude and d == "worktrees")
         ]
         for f in files:
             if budget is not None and budget.expired():

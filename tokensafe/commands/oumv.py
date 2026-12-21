@@ -247,6 +247,14 @@ def handle_oumv(command: str, args: List[str], cli: Any) -> None:
             print(f"  Deep Checks Passed:               {'✔ yes' if doc.get('checks_passed') else '✗ no'}")
             for iss in doc.get("issues") or []:
                 print(f"    ! {iss}")
+        try:
+            from tokensafe.error_telemetry import get_summary
+            err_sum = get_summary(include_disk=True, limit=5)
+            if err_sum.get("total"):
+                top_err = ", ".join(f"{k}={v}" for k, v in list(err_sum["counts"].items())[:4])
+                print(f"  Swallowed Errors:                  ⚠ {err_sum['total']} ({top_err})")
+        except Exception:
+            pass
         print()
         if deep and not doc.get("checks_passed", True):
             sys.exit(1)

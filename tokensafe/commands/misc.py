@@ -503,7 +503,15 @@ def handle_doctor(command: str, args: List[str], cli: Any) -> None:
                 res = CompetitorAuditor.cleanup(c["id"])
                 print(f"  \033[32m✔ Cleaned {c['name']}: {', '.join(res.get('removed', []))}\033[0m")
 
-
+    try:
+        from tokensafe.error_telemetry import get_summary
+        err_sum = get_summary(include_disk=True, limit=5)
+        if err_sum.get("total"):
+            print(f"\n\033[1m\033[33m⚡ SWALLOWED SUBSYSTEM ERRORS ({err_sum['total']}) ⚡\033[0m")
+            for sub, count in list(err_sum["counts"].items())[:6]:
+                print(f"  • {sub}: {count}")
+    except Exception:
+        pass
 def handle_web(command: str, args: List[str], cli: Any) -> None:
     sys, os, re, json, shutil, shlex, subprocess, time = (
         cli.sys, cli.os, cli.re, cli.json, cli.shutil, cli.shlex, cli.subprocess, cli.time

@@ -8,7 +8,7 @@ DEFAULT_IGNORED_DIRS = frozenset({
     ".mypy_cache", ".gemini", ".system_generated", "data", "tokensafe.egg-info",
     "Library", "Applications", "Pictures", "Movies", "Music", "Downloads",
     ".cache", ".npm", ".bun", ".rustup", ".cargo", ".local", ".output", ".vite",
-    "target", "tokensafe-out",
+    "target", "tokensafe-out", ".worktrees",
 })
 
 IGNORED_EXTS = frozenset({
