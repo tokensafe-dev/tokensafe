@@ -19,7 +19,7 @@ BACKEND_WIRE_VERSION = "1.11.0"
 # npm release of `tokensafe-backend-node` that ships the same adapters. The
 # package has its own semver line (`node/package.json`), so it is pinned
 # separately from the Go tag; `tokensafe inject` installs exactly this version.
-BACKEND_NPM_VERSION = "0.17.10"
+BACKEND_NPM_VERSION = "0.17.11"
 
 # NuGet release of `TokenSafe.Oumv.AspNetCore`. It has its own semver line too
 # (`dotnet/src/TokenSafe.Oumv/TokenSafe.Oumv.csproj`), so tying it to the Go tag
