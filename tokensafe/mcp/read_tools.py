@@ -1301,6 +1301,15 @@ def handle_smart_read_file(name: str, args: dict, tracker: Any, quota: dict, is_
 
 
 def _handle_smart_read_file_core(name: str, args: dict, tracker: Any, quota: dict, is_quota_exceeded: bool) -> dict:
+    _bad_edit_keys = [k for k in ("hunks", "edits") if k in args]
+    if _bad_edit_keys:
+        _target_tool = "apply_edits" if "edits" in _bad_edit_keys else "edit_file"
+        return fget("_input_error", _input_error)(
+            "smart_read_file",
+            f"unexpected edit parameter(s) {', '.join(repr(k) for k in _bad_edit_keys)} passed to smart_read_file",
+            fix=f"use tokensafe:{_target_tool} for edits, or omit {', '.join(_bad_edit_keys)} to read the file",
+            example={"path": str(args.get("path") or "src/app.py")},
+        )
     path = args.get("path") or args.get("file_path") or args.get("file") or ""
     symbol = args.get("symbol") or args.get("sym") or args.get("target") or ""
     inc_deps, eff_dep_mode = fget("_resolve_dep_mode", _resolve_dep_mode)(args)

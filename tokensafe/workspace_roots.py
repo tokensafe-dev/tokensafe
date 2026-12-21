@@ -392,7 +392,11 @@ def resolve_input_path(
     return None, _meta(None, None, raw_s, False), _not_found_error(raw_s, tried, known)
 
 
-_REPO_MARKERS = (".git", "pyproject.toml", "package.json", "go.mod", "Cargo.toml")
+_REPO_MARKERS = (
+    ".git", "pyproject.toml", "package.json", "go.mod", "Cargo.toml",
+    "project.godot", "Makefile", "makefile", "composer.json", "pom.xml",
+    "build.gradle", "build.gradle.kts", "CMakeLists.txt",
+)
 
 
 def _nearest_git_root(path: str) -> Optional[str]:
@@ -475,7 +479,7 @@ def rebase_edits(
 
     if not base:
         real_cwd = os.path.realpath(os.getcwd())
-        if all(_within(real_cwd, p) for p in absolutes):
+        if not is_plugin_or_system_dir(real_cwd) and all(_within(real_cwd, p) for p in absolutes):
             base = real_cwd
 
     if not base:

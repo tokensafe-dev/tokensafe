@@ -6,6 +6,7 @@ from typing import (
     Any,
     Dict,
     List,
+    Optional,
     Tuple,
 )
 
@@ -24,6 +25,8 @@ _VERIFY_FAIL_RE = re.compile(
 _VERIFY_NOISE_RE = re.compile(
     r"(?:Using local SQLite database at |\[Mailer\] No email credentials configured)",
 )
+
+_RECENT_EDIT_FILE: Dict[Tuple[str, str], Tuple[float, str]] = {}
 
 
 def _compact_verify_output(out_txt: str, limit: int = 1800) -> Tuple[str, bool]:
@@ -245,6 +248,34 @@ def _example_path_from(args: Any) -> str:
     return "src/app.py"
 
 
+def _suggested_root_for(args: Any, default_ws: Optional[str] = None) -> str:
+    """Infer the repo root from absolute paths in `args` before falling back to `default_ws`."""
+    try:
+        from tokensafe.workspace_roots import _discover_repo_root
+        abs_paths: List[str] = []
+        if isinstance(args, dict):
+            for key in ("path", "file_path", "file", "filename", "target_file"):
+                val = args.get(key)
+                if isinstance(val, str) and val.strip() and os.path.isabs(val.strip()):
+                    abs_paths.append(val.strip())
+            edits = args.get("edits")
+            if isinstance(edits, list):
+                for edit in edits:
+                    if isinstance(edit, dict):
+                        val = edit.get("path")
+                        if isinstance(val, str) and val.strip() and os.path.isabs(val.strip()):
+                            abs_paths.append(val.strip())
+        if abs_paths:
+            discovered = _discover_repo_root(abs_paths)
+            if discovered:
+                return discovered
+    except Exception:
+        pass
+    if isinstance(args, dict) and (args.get("root") or args.get("cwd")):
+        return str(args.get("root") or args.get("cwd"))
+    return default_ws or "/abs/repo"
+
+
 def handle_apply_edits(name: str, args: dict, tracker: Any, quota: dict, is_quota_exceeded: bool) -> dict:
     try:
         from tokensafe.batch_editor import execute_batch_edits
@@ -329,7 +360,7 @@ def handle_apply_edits(name: str, args: dict, tracker: Any, quota: dict, is_quot
                         )
                     except Exception:
                         pass
-                    suggested_root = args.get("root") or args.get("cwd") or fget("_workspace_root", _workspace_root)() or "/abs/repo"
+                    suggested_root = _suggested_root_for(args, fget("_workspace_root", _workspace_root)())
                     return fget("_input_error", _input_error)(
                         "apply_edits",
                         f"edits[{index}].path is required (or pass a top-level path)",
@@ -366,7 +397,7 @@ def handle_apply_edits(name: str, args: dict, tracker: Any, quota: dict, is_quot
                 "apply_edits",
                 f"{', '.join(misplaced)} must be a top-level parameter of apply_edits, not a field inside an edit object",
                 fix="move verify/strict_verify/best_effort/dry_run/cwd/root/verify_timeout_sec to the top level next to `edits`",
-                example={"root": args.get("root") or args.get("cwd") or fget("_workspace_root", _workspace_root)() or "/abs/repo",
+                example={"root": _suggested_root_for(args, fget("_workspace_root", _workspace_root)()),
                          "verify": "off",
                          "edits": [{"path": _example_path_from(args), "hunks": [{"target": "old", "replacement": ["new"]}]}]},
             )
@@ -434,7 +465,7 @@ def handle_apply_edits(name: str, args: dict, tracker: Any, quota: dict, is_quot
                 "apply_edits",
                 abs_err,
                 fix="pass `root`/`cwd` pointing to one repository root with repo-relative paths inside it",
-                example={"root": active_ws or "/abs/repo", "edits": [{"path": _example_path_from(args), "hunks": [{"target": "old", "replacement": ["new"]}]}]},
+                example={"root": _suggested_root_for(args, active_ws), "edits": [{"path": _example_path_from(args), "hunks": [{"target": "old", "replacement": ["new"]}]}]},
             )
         if abs_base:
             cwd = abs_base
@@ -1039,22 +1070,39 @@ def handle_apply_edits(name: str, args: dict, tracker: Any, quota: dict, is_quot
                 pass
         out_msg = {"content": [{"type": "text", "text": "\n".join(lines)}]}
         if applied_files:
-            # Dashboards must see batch edits: without this the batch editor is
-            # invisible in metrics while every single-file edit is counted.
+            # Flatten line-array hunks properly (str(list) counted Python repr
+            # punctuation) and bound the estimated whole-file rewrite baseline
+            # by the actual file sizes on disk instead of `edit_tokens * 8`.
+            def _hunk_text(val: Any) -> str:
+                if val is None:
+                    return ""
+                if isinstance(val, list):
+                    return "\n".join(str(x) for x in val)
+                return str(val)
+
             payload_text = "".join(
-                str(h.get("target") or "") + str(h.get("replacement") or "")
+                _hunk_text(h.get("target")) + _hunk_text(h.get("replacement"))
                 for e in (edits or []) if isinstance(e, dict)
                 for h in (e.get("hunks") or []) if isinstance(h, dict)
             ) + "".join(
-                str(e.get("create") or "") for e in (edits or []) if isinstance(e, dict)
+                _hunk_text(e.get("create")) for e in (edits or []) if isinstance(e, dict)
             )
             edit_tokens = fget("count_tokens", count_tokens)(payload_text)
-            # Same convention as SCOPED_SEARCH: serial per-file round-trips cost
-            # roughly an order of magnitude more than the consolidated payload.
+            total_file_tokens = 0
+            for _af in applied_files:
+                _rel_af = str(_af.get("path") or "")
+                if not _rel_af or _af.get("is_create"):
+                    continue
+                _abs_af = _rel_af if os.path.isabs(_rel_af) else os.path.join(cwd, _rel_af)
+                try:
+                    total_file_tokens += max(0, os.path.getsize(_abs_af) // 4)
+                except OSError:
+                    continue
+            orig_est = max(edit_tokens, total_file_tokens)
             tracker.record_event(
                 session_id=fget("_mcp_session_id", _mcp_session_id)(),
                 event_type="BATCH_EDIT",
-                original_tokens=edit_tokens * 8,
+                original_tokens=orig_est,
                 optimized_tokens=edit_tokens,
                 details={
                     "files": len(applied_files),
@@ -1107,10 +1155,31 @@ def handle_edit_file_variants(name: str, args: dict, tracker: Any, quota: dict, 
         # project directory (see _structural_edit_target).
         synthetic = {k: v for k, v in args.items() if k not in ("hunks", "path")}
         synthetic["edits"] = [{"path": file_path, "hunks": hunks_in}]
-        # No blanket bypass: a range the caller never read still needs the
-        # explicit flag, exactly as apply_edits requires. Injecting it here
-        # made the guard unenforceable through edit_file.
-        return get_dispatch_fn()("apply_edits", synthetic)
+        result = get_dispatch_fn()("apply_edits", synthetic)
+        # Hint to batch when multiple single-file edit_file calls target
+        # different files in the same session/root within a short burst window.
+        try:
+            if isinstance(result, dict) and not result.get("isError"):
+                import time as _time
+                _sid = fget("_mcp_session_id", _mcp_session_id)() or ""
+                _root_key = os.path.realpath(str(args.get("root") or args.get("cwd") or fget("_workspace_root", _workspace_root)() or ""))
+                _key = (_sid, _root_key)
+                _now = _time.monotonic()
+                _prev = _RECENT_EDIT_FILE.get(_key)
+                _RECENT_EDIT_FILE[_key] = (_now, file_path)
+                if len(_RECENT_EDIT_FILE) > 128:
+                    _RECENT_EDIT_FILE.clear()
+                    _RECENT_EDIT_FILE[_key] = (_now, file_path)
+                if _prev and (_now - _prev[0]) <= 20.0 and _prev[1] != file_path:
+                    _content = result.get("content")
+                    if isinstance(_content, list) and _content and isinstance(_content[0], dict):
+                        _hint = "\n  ↳ hint: multiple single-file edit_file calls detected; batch them into one apply_edits(edits=[...]) call."
+                        _txt = str(_content[0].get("text") or "")
+                        if "batch them into one apply_edits" not in _txt:
+                            _content[0]["text"] = _txt + _hint
+        except Exception:
+            pass
+        return result
 
     cwd, rel_path, abs_path, err_resp = fget("_structural_edit_target", _structural_edit_target)(name, args)
     if err_resp:

@@ -79,8 +79,9 @@ class MetricsHonestyTest(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         row = rows[0]
         self.assertEqual(row["measurement"], "estimated")
-        # The old floor forced 1500; the recorded baseline is exactly 8x the payload.
-        self.assertEqual(row["original_tokens"], row["optimized_tokens"] * 8)
+        # Estimated baseline is bounded by actual file size on disk, never 8x payload.
+        file_tokens = max(0, os.path.getsize(os.path.join(self.tmp, "a.txt")) // 4)
+        self.assertEqual(row["original_tokens"], max(row["optimized_tokens"], file_tokens))
         self.assertLess(row["original_tokens"], 1500)
         # Estimated savings never enter the measured quota ledger.
         self.assertEqual(self.measured_quota(), 0)

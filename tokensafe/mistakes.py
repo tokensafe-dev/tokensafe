@@ -558,9 +558,15 @@ class MistakesLedger:
             head_budget = limit - len(sep) - len(reason_fit)
             if head_budget >= 20:
                 if len(head) > head_budget:
-                    keep_l = max(12, head_budget - 14)
-                    keep_r = max(0, head_budget - keep_l - 1)
-                    head_fit = f"{head[:keep_l].rstrip()}…{head[-keep_r:].lstrip()}" if keep_r else f"{head[:head_budget - 1].rstrip()}…"
+                    # Prefer keeping the command/verb prefix intact (readable tail ellipsis)
+                    # instead of chopping a short path/flag into `random…quit-after 60`.
+                    keep_l = max(16, head_budget - 1)
+                    if head_budget >= 68:
+                        keep_l = max(28, int(head_budget * 0.65))
+                        keep_r = max(0, head_budget - keep_l - 1)
+                        head_fit = f"{head[:keep_l].rstrip()}…{head[-keep_r:].lstrip()}" if keep_r >= 14 else f"{head[:head_budget - 1].rstrip()}…"
+                    else:
+                        head_fit = f"{head[:keep_l].rstrip()}…"
                 else:
                     head_fit = head
                 return f"{head_fit}{sep}{reason_fit}"

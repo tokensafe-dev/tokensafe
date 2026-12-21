@@ -503,14 +503,15 @@ def _handle(payload: dict) -> dict:
         last_input = str(payload.get("lastUserInput") or payload.get("prompt") or "").strip()
         if invocation_num >= 2 and not last_input:
             if not recent_events.get("NOTIFICATION_TURN"):
+                _notif_text = (
+                    "⏳ **Notification turn:** no new user message in this invocation — a task "
+                    "notification woke you. Reply in at most two lines, call no tools, and do not "
+                    "re-read files. Batch the remaining notifications."
+                )
                 inject_steps.append({
                     "systemMessage": {
-                        "systemMessage": "",
-                        "render_info": {"markdown": (
-                            "⏳ **Notification turn:** no new user message in this invocation — a task "
-                            "notification woke you. Reply in at most two lines, call no tools, and do not "
-                            "re-read files. Batch the remaining notifications."
-                        )},
+                        "systemMessage": _notif_text,
+                        "render_info": {"markdown": _notif_text},
                     }
                 })
                 tracker.record_event(

@@ -512,6 +512,7 @@ _PROJECT_MARKERS = (
     "package.json", "pyproject.toml", "setup.py", "setup.cfg", "pytest.ini", "tox.ini",
     "noxfile.py", "conftest.py", "go.mod", "Cargo.toml", "composer.json", "pom.xml",
     "build.gradle", "build.gradle.kts", "Makefile", "makefile", "uv.lock", "poetry.lock",
+    "project.godot",
 )
 
 
@@ -733,6 +734,16 @@ def resolve(workspace: str, kind: str = TEST, files: Optional[Sequence[str]] = N
     dotnet = _dotnet_command(ws, kind)
     if dotnet:
         return dotnet
+
+    if kind == TEST and os.path.isfile(os.path.join(ws, "project.godot")):
+        godot_bin = shutil.which("godot") or shutil.which("godot4")
+        if not godot_bin:
+            return ResolvedCommand(None, "project", "project.godot exists, but 'godot' is not on PATH")
+        return ResolvedCommand(
+            [os.path.basename(godot_bin), "--headless", "--path", ".", "--quit"],
+            "project",
+            "project.godot",
+        )
 
     note = f"no declared test command found; set commands.{kind} in .tokensafe/oumv.json"
     if kind == TEST:

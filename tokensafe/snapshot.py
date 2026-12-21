@@ -213,6 +213,9 @@ def _get_layout_summary(workspace_dir: str, max_depth: int = 2) -> Optional[str]
     # Sort priority directories first
     top_dirs.sort(key=lambda d: (0 if d in PRIORITY_DIRS else (2 if d in COLLAPSE_DIRS else 1), d.lower()))
 
+    if not top_dirs and not top_files:
+        return ""
+
     lines = ["Layout (2 levels):"]
     for d in top_dirs[:8]:
         d_path = os.path.join(workspace_dir, d)

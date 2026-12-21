@@ -345,6 +345,19 @@ def validate_verify_command(
             "VERIFY_COMMAND_BLOCKED",
         )
 
+    if exe in ("godot", "godot4"):
+        has_headless = "--headless" in args_rest
+        has_quit = "--quit" in args_rest
+        forbidden_godot = ("--script", "-s", "--eval", "--python", "--editor", "-e")
+        has_forbidden = any(a in forbidden_godot or a.startswith("--script=") for a in args_rest)
+        if has_headless and has_quit and not has_forbidden:
+            return argv, None, None
+        return (
+            None,
+            "'godot' verify command only allows headless '--headless ... --quit' without script execution flags.",
+            "VERIFY_COMMAND_BLOCKED",
+        )
+
     if exe in ("mvn", "mvnw"):
         rest = [a for a in args_rest if a not in ("-q", "-B", "--batch-mode", "--quiet")]
         if rest and rest[0] in _VERIFY_MAVEN_TASKS:
@@ -1813,7 +1826,16 @@ def _execute_batch_edits_impl(
 
         for hunk_idx, hunk in enumerate(hunks):
             if not isinstance(hunk, dict):
-                failed_files.append({"path": rel_path, "error": f"Hunk #{hunk_idx+1} is not a valid dictionary."})
+                if hunk is None:
+                    msg = (
+                        f"Hunk #{hunk_idx+1} is not a valid dictionary "
+                        "(received null — host/JSON parse drop or malformed hunk). "
+                        "Send {target, replacement} or {start_line, end_line, replacement} "
+                        "with replacement as an array of lines."
+                    )
+                else:
+                    msg = f"Hunk #{hunk_idx+1} is not a valid dictionary (got {type(hunk).__name__})."
+                failed_files.append({"path": rel_path, "error": msg})
                 file_failed = True
                 break
 

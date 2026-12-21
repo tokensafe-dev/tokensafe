@@ -84,21 +84,31 @@ def budget_warning(tracker: Any, session_id: str, *, model: str = "",
     if prev_band == band:
         if not (band == "critical" and cur_pct >= 150.0 and int(cur_pct // 50) > int(prev_pct // 50)):
             return {}
+    escalated = band == "critical" and cur_pct >= 150.0
     if host_agent == "antigravity" and not _proxy_active():
-        action = (
-            "Context is large; consider running /compact (or session_context(action='compact')) "
-            "or delegating independent subtasks to a subagent before continuing."
-        )
+        if escalated:
+            action = (
+                "URGENT: context exceeded 150% of the fold budget. Stop growing this window — "
+                "run /compact (or session_context(action='compact')) NOW or delegate the next "
+                "subtask to a subagent before editing more files."
+            )
+        else:
+            action = (
+                "Context is large; consider running /compact (or session_context(action='compact')) "
+                "or delegating independent subtasks to a subagent before continuing."
+            )
     elif transcript_path:
-        action = (f"Call tokensafe:session_context(action='compact', "
+        prefix = "URGENT: " if escalated else ""
+        action = (f"{prefix}Call tokensafe:session_context(action='compact', "
                   f"transcript_path='{transcript_path}') now to fold past turns before continuing.")
     else:
         action = str(budget.get("recommendation") or "")
     used = budget.get("used_tokens") or budget.get("used_estimated") or 0
     limit = budget.get("effective_limit_tokens") or budget.get("window_tokens") or 0
     window = int(budget.get("window_tokens") or 0)
+    lead = "🚨 **Context Budget (URGENT):**" if escalated else "🧠 **Context Budget:**"
     text = (
-        f"🧠 **Context Budget:** ~{budget_pct}% of the fold budget measured "
+        f"{lead} ~{budget_pct}% of the fold budget measured "
         f"({int(used):,}/{int(limit):,} tokens; window {window:,}). {action}"
     )
     try:
