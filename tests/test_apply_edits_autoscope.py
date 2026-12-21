@@ -122,7 +122,7 @@ class ApplyEditsAutoScopeTest(unittest.TestCase):
         hunks = apply_edits["inputSchema"]["properties"]["edits"]["items"]["properties"]["hunks"]
         self.assertIn("start_line/end_line", hunks["description"])
         self.assertIn("auto-scopes", hunks["description"])
-        self.assertIn("slice header", hunks["items"]["properties"]["start_line"]["description"])
+        self.assertIn("slice header", hunks["description"])
 
 
 if __name__ == "__main__":

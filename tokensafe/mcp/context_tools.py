@@ -316,7 +316,104 @@ _HELPER_ACTIONS = {
     "dict": "dict_catalog",
     "bundle-probe": "bundle_probe",
     "review": "review_gatekeeper",
+    "help": "tool_help",
 }
+
+
+def handle_tool_help(name: str, args: dict, tracker: Any, quota: dict, is_quota_exceeded: bool) -> dict:
+    """On-demand schema lookup from FULL_TOOLS (zero-config progressive disclosure)."""
+    from tokensafe.mcp.schemas import FULL_TOOLS
+
+    raw_query = str(args.get("query") or args.get("command") or args.get("text") or "").strip().lower()
+    topic_aliases = {
+        "pdf": "smart_read_file",
+        "image": "smart_read_file",
+        "images": "smart_read_file",
+        "diff_since": "smart_read_file",
+        "search": "scoped_search",
+        "grep": "scoped_search",
+        "edit": "apply_edits",
+        "rename": "apply_edits",
+        "delete": "apply_edits",
+        "move": "apply_edits",
+        "dry_run": "apply_edits",
+        "overwrite": "apply_edits",
+        "review": "review_gatekeeper",
+        "dict": "dict_catalog",
+        "i18n": "dict_catalog",
+        "guard": "guard_inspect",
+        "sanitize": "sanitize_command",
+        "web": "read_web_page",
+        "diff": "slice_diff",
+        "deps": "query_dependency",
+        "expand": "expand_ref",
+        "compress": "compress_prompt",
+        "bundle-probe": "bundle_probe",
+    }
+    by_name = {t["name"]: t for t in FULL_TOOLS if isinstance(t, dict) and t.get("name")}
+    if not raw_query:
+        summary = {
+            "core_tools": [
+                "smart_read_file (code, AST, .d.ts, PDF, image, diff_since)",
+                "scoped_search (text/regex/glob/symbol/git + batch queries[] + include='skeleton')",
+                "apply_edits (hunks, create/overwrite, dry_run, op=delete|move|rename, inline verify)",
+                "repo_map (view=graph|api|tree|importers)",
+                "session_context (budget, compact, prune, mistakes, metrics, turn, remember, recall, forget, recall_transcript)",
+                "oumv (status, observe, brief, understand, verify, mutate, graph, index, preview, build, cancel)",
+                "run_helper (guard, review, web, compute, sanitize, diff, expand, deps, compress, dict, image, bundle-probe, help)",
+            ],
+            "all_full_tools": sorted(by_name),
+            "usage": "Call run_helper(action='help', query='<tool_or_topic>') for full parameters.",
+        }
+        return {"content": [{"type": "text", "text": json.dumps(summary, ensure_ascii=False)}]}
+    target_name = topic_aliases.get(raw_query, raw_query)
+    tool = by_name.get(target_name)
+    if tool is None:
+        # Also allow substring lookup across FULL_TOOLS names.
+        matches = [n for n in sorted(by_name) if raw_query in n.lower()]
+        if len(matches) == 1:
+            tool = by_name[matches[0]]
+        else:
+            return {"content": [{"type": "text", "text": json.dumps({
+                "error": f"No tool matched {raw_query!r}",
+                "matches": matches[:12],
+                "available": sorted(by_name),
+            }, ensure_ascii=False)}]}
+    payload = {
+        "name": tool.get("name"),
+        "description": tool.get("description"),
+        "inputSchema": tool.get("inputSchema"),
+    }
+    if tool.get("name") == "smart_read_file":
+        payload["extra_params"] = {
+            "endpoint": "'METHOD /path' (read route handler directly)",
+            "targets": "[{path, symbol?}] (batch 2-8 reads)",
+            "package_name": "read third-party .d.ts / dependency declaration",
+            "if_modified_since": "version/mtime -> unchanged stub",
+            "diff_since": "version/mtime -> changed hunks only",
+            "include_image": "boolean — attach rendered preview for image or PDF page",
+            "page": "1-based PDF page integer",
+            "pages": "PDF page range string, e.g. '1-3'",
+            "region": "crop 'x,y,w,h' for image/PDF preview",
+            "max_edge": "preview max edge px (256-1024)",
+            "root": "workspace root for relative paths",
+        }
+    elif tool.get("name") == "apply_edits":
+        payload["structural_ops"] = {
+            "op=delete": "edits=[{path, op:'delete', start, end}]",
+            "op=move": "edits=[{path, op:'move', from, to, dest}]",
+            "op=rename": "edits=[{path, op:'rename', old, new}] (identifiers [A-Za-z_$][\\w$]*)",
+        }
+        payload["extra_params"] = {
+            "dry_run": "boolean — validate hunks, touch nothing",
+            "overwrite": "boolean (per edit) — allow create to overwrite existing file",
+            "strict_verify": "boolean — roll back files when inline verify fails",
+            "verify_timeout_sec": "integer — override inline verify timeout",
+            "allow_unread_range": "boolean — allow target-less ranges not yet read",
+            "replacement_file": "string (per hunk) — UTF-8 file holding replacement (cap 256 KB)",
+            "best_effort": "boolean — apply valid files even if another fails",
+        }
+    return {"content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}]}
 
 
 def handle_compress_prompt(name: str, args: dict, tracker: Any, quota: dict, is_quota_exceeded: bool) -> dict:

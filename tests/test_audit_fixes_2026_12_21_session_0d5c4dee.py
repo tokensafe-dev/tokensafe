@@ -192,9 +192,13 @@ class Session0d5c4deeAuditFixesTest(unittest.TestCase):
         self.assertNotIn("warning", clean)
 
     def test_edit_file_schema_items_and_flags_synced(self):
-        for label, table in (("FULL", schemas.FULL_TOOLS), ("SLIM", schemas.TOOLS)):
-            tool = next(t for t in table if t["name"] == "edit_file")
-            props = tool["inputSchema"]["properties"]["hunks"]["items"]["properties"]
+        # Default TOOLS consolidates edit_file into apply_edits (edit_file stays in FULL_TOOLS).
+        full_tool = next(t for t in schemas.FULL_TOOLS if t["name"] == "edit_file")
+        slim_tool = next(t for t in schemas.TOOLS if t["name"] == "apply_edits")
+        for label, props in (
+            ("FULL", full_tool["inputSchema"]["properties"]["hunks"]["items"]["properties"]),
+            ("SLIM", slim_tool["inputSchema"]["properties"]["edits"]["items"]["properties"]["hunks"]["items"]["properties"]),
+        ):
             self.assertEqual(props["target"]["items"], {"type": "string"}, label)
             self.assertEqual(props["replacement"]["items"], {"type": "string"}, label)
             self.assertIn("replace_all", props, label)

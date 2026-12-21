@@ -37,12 +37,13 @@ class _TempRepoTest(unittest.TestCase):
 
 class ScopedSearchRegexAliasTest(_TempRepoTest):
     def test_both_profiles_declare_the_regex_alias(self):
-        for tools in (TOOLS, FULL_TOOLS):
-            schema = next(t for t in tools if t["name"] == "scoped_search")["inputSchema"]
-            self.assertIn("regex", schema["properties"])
-            if tools is FULL_TOOLS:
-                self.assertIn("pattern", schema["properties"])
-                self.assertIn("file_path", schema["properties"])
+        # Scenario C keeps canonical `mode='regex'` in default TOOLS and alias `regex` in FULL_TOOLS.
+        default_schema = next(t for t in TOOLS if t["name"] == "scoped_search")["inputSchema"]
+        self.assertIn("regex", default_schema["properties"]["mode"]["enum"])
+        full_schema = next(t for t in FULL_TOOLS if t["name"] == "scoped_search")["inputSchema"]
+        self.assertIn("regex", full_schema["properties"])
+        self.assertIn("pattern", full_schema["properties"])
+        self.assertIn("file_path", full_schema["properties"])
 
     def test_regex_key_is_a_regex_query(self):
         res = handle_tool_call("scoped_search", {

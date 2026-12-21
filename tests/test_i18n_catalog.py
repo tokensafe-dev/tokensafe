@@ -464,10 +464,12 @@ class TestCoverageAndSurfaces(CatalogRepoMixin, unittest.TestCase):
         self.assertNotIn("show <locale> <path>", text)
 
     def test_mcp_dict_action_advertises_root_in_its_schema(self):
-        from tokensafe.mcp_server import TOOLS
+        from tokensafe.mcp_server import FULL_TOOLS, TOOLS
         tool = next(t for t in TOOLS if t["name"] == "run_helper")
         self.assertIn("root", tool["inputSchema"]["properties"])
-        self.assertIn("cwd", tool["inputSchema"]["properties"])
+        # Alias `cwd` stays advertised in FULL_TOOLS and accepted by the handler.
+        full_tool = next(t for t in FULL_TOOLS if t["name"] == "run_helper")
+        self.assertIn("cwd", full_tool["inputSchema"]["properties"])
 
     def test_mcp_dict_action_accepts_root(self):
         from tokensafe.mcp_server import handle_tool_call

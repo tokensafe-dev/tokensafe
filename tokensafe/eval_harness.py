@@ -295,8 +295,27 @@ def _text_of(result: Any) -> str:
     return str(result or "")
 
 
+def _workspace_fingerprint(workspace: str) -> str:
+    """Cheap fingerprint of workspace source/test files to reuse fresh inline verify verdicts."""
+    items: List[str] = []
+    for base, dirs, files in os.walk(workspace):
+        dirs[:] = sorted(d for d in dirs if not d.startswith((".", "__pycache__", "node_modules")))
+        for fname in sorted(files):
+            if fname == ANSWER_FILE or fname.endswith(".pyc"):
+                continue
+            full = os.path.join(base, fname)
+            try:
+                st = os.stat(full)
+                rel = os.path.relpath(full, workspace)
+                items.append(f"{rel}:{st.st_size}:{st.st_mtime_ns}")
+            except OSError:
+                continue
+    return "|".join(items)
+
+
 def _profile_tools(root: str, workspace: str, profile: str, test_cmd: str = "",
-                   skeletons: bool = False, firewall: Any = None):
+                   skeletons: bool = False, firewall: Any = None,
+                   verify_meter: Optional[Dict[str, float]] = None):
     # The real MCP surface for a profile, dispatched through handle_tool_call, so
     # the schema share the report prints is the product's, not a harness stub.
     from tokensafe.mcp.protocol import _lean_tool
@@ -310,6 +329,8 @@ def _profile_tools(root: str, workspace: str, profile: str, test_cmd: str = "",
     ]
     registry: Dict[str, Callable[..., Any]] = {}
 
+    last_green_verify: Dict[str, Any] = {"fp": "", "text": ""}
+
     def _dispatch(name: str):
         def call(**kwargs):
             args = dict(kwargs)
@@ -322,7 +343,11 @@ def _profile_tools(root: str, workspace: str, profile: str, test_cmd: str = "",
                 # The `default+skel` arm: what the surface costs when every search
                 # also delivers the top hits' skeletons.
                 args.setdefault("include", "skeleton")
-            return _text_of(handle_tool_call(name, args))
+            out = _text_of(handle_tool_call(name, args))
+            if name == "apply_edits" and "Inline Verify (" in out and "✔ PASS" in out:
+                last_green_verify["fp"] = _workspace_fingerprint(workspace)
+                last_green_verify["text"] = out[out.index("Inline Verify ("):].strip()
+            return out
 
         return wrap_tool_with_firewall(name, call, firewall) if firewall is not None else call
 
@@ -335,6 +360,11 @@ def _profile_tools(root: str, workspace: str, profile: str, test_cmd: str = "",
         return {"ok": True}
 
     def run_tests(**_ignored: Any) -> str:
+        cur_fp = _workspace_fingerprint(workspace)
+        if last_green_verify["fp"] and cur_fp == last_green_verify["fp"]:
+            if verify_meter is not None:
+                verify_meter["reused"] = verify_meter.get("reused", 0) + 1
+            return "exit code: 0 (reused from fresh apply_edits inline verify — files unchanged)"
         return _tests_as_text(_run_tests(workspace, test_cmd))
 
     registry["write_answer"] = write_answer
@@ -686,6 +716,7 @@ def _run_task_in(client: Any, task: Dict[str, Any], arm: str, root: str, max_ste
                 f"arm {arm!r}: no rule text named {rule_name or '(unnamed)'!r}; "
                 f"known rules: {known}")
         rule_text = str(mapping[rule_name] or "")
+    verify_meter: Dict[str, float] = {"ran_s": 0.0, "ran": 0, "reused": 0}
     if base == "plain":
         registry = _plain_tools(project_root, workspace, test_cmd, firewall=firewall)
         tools = [_TOOL_PLAIN_READ, _TOOL_PLAIN_GREP, _TOOL_WRITE]
@@ -695,7 +726,8 @@ def _run_task_in(client: Any, task: Dict[str, Any], arm: str, root: str, max_ste
         profile = "lean" if base == "lean" else "default"
         profile_schemas, registry = _profile_tools(
             project_root, workspace, profile, test_cmd,
-            skeletons=bool(mods["skel"]), firewall=firewall)
+            skeletons=bool(mods["skel"]), firewall=firewall,
+            verify_meter=verify_meter)
         tools = _as_function_tools(profile_schemas) + [_TOOL_WRITE]
         if editable:
             tools += [_TOOL_RUN_TESTS]
@@ -721,7 +753,6 @@ def _run_task_in(client: Any, task: Dict[str, Any], arm: str, root: str, max_ste
     system_prompt = f"{SYSTEM_PROMPT}\n\n{rule_text}" if rule_text else SYSTEM_PROMPT
     sink: Dict[str, str] = {"last": ""}
     spy = _ChatSpy(client, sink)
-    verify_meter: Dict[str, float] = {"ran_s": 0.0, "ran": 0, "reused": 0}
     started = time.perf_counter()
     try:
         with _VerifyMeter(verify_meter):

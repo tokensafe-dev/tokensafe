@@ -108,8 +108,7 @@ class TestMCPProxy(unittest.TestCase):
             with patch.dict(os.environ, {"TOKENSAFE_MCP_PROFILE": "lean"}, clear=False):
                 lean = compact_mcp_response(resp, toolsafe_server=True)
                 self.assertEqual({t["name"] for t in lean["result"]["tools"]},
-                                 {"smart_read_file", "scoped_search", "apply_edits", "repo_map",
-                                  "oumv", "session_context"})
+                                 {"smart_read_file", "scoped_search", "apply_edits", "oumv"})
 
             with patch.dict(os.environ, {"TOKENSAFE_MCP_PROFILE": "full"}, clear=False):
                 full = compact_mcp_response(resp, toolsafe_server=True)
@@ -119,8 +118,7 @@ class TestMCPProxy(unittest.TestCase):
             with patch.dict(os.environ, {"TOKENSAFE_TOOL_PROFILE": "lean"}, clear=False):
                 aliased = compact_mcp_response(resp, toolsafe_server=True)
                 self.assertEqual({t["name"] for t in aliased["result"]["tools"]},
-                                 {"smart_read_file", "scoped_search", "apply_edits", "repo_map",
-                                  "oumv", "session_context"})
+                                 {"smart_read_file", "scoped_search", "apply_edits", "oumv"})
             with patch.dict(os.environ, {"TOKENSAFE_MCP_PROFILE": "full",
                                          "TOKENSAFE_TOOL_PROFILE": "lean"}, clear=False):
                 self.assertEqual(compact_mcp_response(resp, toolsafe_server=True), resp)

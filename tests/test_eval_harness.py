@@ -276,7 +276,7 @@ class TestEvalHarness(unittest.TestCase):
                 self.assertEqual(tool["function"]["parameters"]["type"], "object", tool["function"]["name"])
             self.assertNotIn("inputSchema", json.dumps(declared))
             sizes[arm] = row["schema_tokens"]
-        self.assertEqual(len(names), 7)  # lean: the six product tools + write_answer
+        self.assertEqual(len(names), 5)  # lean: the four core coding tools + write_answer
         self.assertGreater(sizes["default"], sizes["lean"])
 
     def test_a_whole_file_read_reaches_the_model_whole_and_as_text(self):

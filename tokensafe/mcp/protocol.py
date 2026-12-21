@@ -235,6 +235,7 @@ from tokensafe.mcp.context_tools import (
     handle_read_web_page,
     handle_sanitize_command,
     handle_slice_diff,
+    handle_tool_help,
 )
 from tokensafe.mcp.edit_tools import (
     _autoscope_edits,
@@ -341,9 +342,15 @@ def _label_and_annotate_tools() -> None:
 
 _label_and_annotate_tools()
 
+import copy as _copy
 for _tool in TOOLS:
     if not any(existing.get("name") == _tool["name"] for existing in FULL_TOOLS):
-        FULL_TOOLS.append(_tool)
+        _clone = _copy.deepcopy(_tool)
+        if _clone.get("name") == "run_helper":
+            _props = _clone["inputSchema"]["properties"]
+            _props.setdefault("cwd", {"type": "string", "description": "Alias of root"})
+            _props.setdefault("project_path", {"type": "string", "description": "Alias of root"})
+        FULL_TOOLS.append(_clone)
 
 def handle_tool_call(name: str, args: dict) -> dict:
     name = fget("_canonical_tool_name", _canonical_tool_name)(name)
@@ -789,6 +796,8 @@ _TOOL_DISPATCH_TABLE = {
     "get_mistakes": handle_get_mistakes,
     "review_gatekeeper": handle_review_gatekeeper,
     "review": handle_review_gatekeeper,
+    "tool_help": handle_tool_help,
+    "help": handle_tool_help,
 }
 
 

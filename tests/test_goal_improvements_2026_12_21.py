@@ -204,10 +204,35 @@ class TestProtocolSchemaSlimming(unittest.TestCase):
     def test_default_tools_slimmed_without_losing_contracts(self):
         from tokensafe.mcp import protocol
         total_chars = len(json.dumps(protocol.TOOLS))
-        self.assertEqual(len(protocol.TOOLS), 12)
-        self.assertLess(total_chars, 14_200)
+        self.assertEqual(len(protocol.TOOLS), 7)
+        self.assertLess(total_chars, 7_000)
         apply_edits = next(t for t in protocol.TOOLS if t["name"] == "apply_edits")
         self.assertIn("Dense code", apply_edits["description"])
+        self.assertIn("op=delete|move|rename", apply_edits["description"])
+        # Legacy tool aliases stay callable via dispatcher.
+        for alias in ("edit_file", "delete_range", "move_range", "rename_symbol", "review_gatekeeper"):
+            self.assertIn(alias, protocol._TOOL_DISPATCH_TABLE)
+
+    def test_run_helper_help_discloses_full_schemas(self):
+        from tokensafe.mcp import protocol
+        # Index mode returns compact summary + all FULL_TOOLS names.
+        res = protocol.handle_tool_call("run_helper", {"action": "help"})
+        self.assertFalse(res.get("isError"), res)
+        idx = json.loads(res["content"][0]["text"])
+        self.assertIn("apply_edits", idx["all_full_tools"])
+        self.assertIn("review_gatekeeper", idx["all_full_tools"])
+        # Topic alias 'pdf' resolves to smart_read_file full schema with page/include_image.
+        pdf_res = protocol.handle_tool_call("run_helper", {"action": "help", "query": "pdf"})
+        pdf_data = json.loads(pdf_res["content"][0]["text"])
+        self.assertEqual(pdf_data["name"], "smart_read_file")
+        self.assertIn("include_image", pdf_data["extra_params"])
+        # Topic 'apply_edits' includes structural_ops & hidden dry_run/overwrite.
+        ae_res = protocol.handle_tool_call("run_helper", {"action": "help", "query": "apply_edits"})
+        ae_data = json.loads(ae_res["content"][0]["text"])
+        self.assertIn("op=rename", ae_data["structural_ops"])
+        # smart_read_file advertises PDF/image capability in default TOOLS.
+        srf = next(t for t in protocol.TOOLS if t["name"] == "smart_read_file")
+        self.assertIn("PDF/image", srf["description"])
 
 
 class TestPhaseBImprovements(unittest.TestCase):

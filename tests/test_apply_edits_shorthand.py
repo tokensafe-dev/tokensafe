@@ -107,7 +107,6 @@ class ApplyEditsShorthandTest(unittest.TestCase):
         tool = next(tool for tool in TOOLS if tool["name"] == "apply_edits")
         props = tool["inputSchema"]["properties"]
         self.assertIn("path", props)
-        self.assertIn("shorthand", props["path"]["description"])
         self.assertIn("edits=[{path, hunks:[{target, replacement}]}]", tool["description"])
         # The host must accept an edit object without `path` (the shorthand fills it);
         # a truly missing path is rejected by the handler with a named error.

@@ -36,17 +36,18 @@ class TestApplyEditsSchema(unittest.TestCase):
             self.assertIn("match_whitespace", hunk["properties"])
 
     def test_both_profiles_show_the_array_and_range_examples(self):
-        for tools in (mcp.TOOLS, mcp.FULL_TOOLS):
-            examples = self._tool(tools)["inputSchema"].get("examples") or []
-            hunks = [h for example in examples for edit in example["edits"] for h in edit["hunks"]]
-            self.assertTrue(
-                any(isinstance(h.get("target"), list) and isinstance(h.get("replacement"), list) for h in hunks),
-                "an array-of-lines example must be advertised",
-            )
-            self.assertTrue(
-                any("target" not in h and "start_line" in h and "end_line" in h for h in hunks),
-                "a target-less range example must be advertised",
-            )
+        # Scenario C omits `examples` from default TOOLS to cut per-turn schema tax;
+        # FULL_TOOLS keeps the full worked examples.
+        examples = self._tool(mcp.FULL_TOOLS)["inputSchema"].get("examples") or []
+        hunks = [h for example in examples for edit in example["edits"] for h in edit["hunks"]]
+        self.assertTrue(
+            any(isinstance(h.get("target"), list) and isinstance(h.get("replacement"), list) for h in hunks),
+            "an array-of-lines example must be advertised",
+        )
+        self.assertTrue(
+            any("target" not in h and "start_line" in h and "end_line" in h for h in hunks),
+            "a target-less range example must be advertised",
+        )
 
 
 class TestMultilineHint(unittest.TestCase):

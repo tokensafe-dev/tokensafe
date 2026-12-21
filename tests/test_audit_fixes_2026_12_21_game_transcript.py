@@ -135,9 +135,13 @@ class GameTranscriptAuditFixesTest(unittest.TestCase):
         self.assertNotIn("smart_read_file", note)
 
     def test_edit_file_schema_allows_string_and_array_for_full_and_slim(self):
-        for label, table in (("FULL", protocol.FULL_TOOLS), ("SLIM", protocol.TOOLS)):
-            tool = next(t for t in table if t["name"] == "edit_file")
-            props = tool["inputSchema"]["properties"]["hunks"]["items"]["properties"]
+        # Default TOOLS consolidates edit_file into apply_edits (edit_file stays in FULL_TOOLS).
+        full_tool = next(t for t in protocol.FULL_TOOLS if t["name"] == "edit_file")
+        slim_tool = next(t for t in protocol.TOOLS if t["name"] == "apply_edits")
+        for label, props in (
+            ("FULL", full_tool["inputSchema"]["properties"]["hunks"]["items"]["properties"]),
+            ("SLIM", slim_tool["inputSchema"]["properties"]["edits"]["items"]["properties"]["hunks"]["items"]["properties"]),
+        ):
             self.assertEqual(props["target"]["type"], ["string", "array"], label)
             self.assertEqual(props["replacement"]["type"], ["string", "array"], label)
 

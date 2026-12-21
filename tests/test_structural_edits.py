@@ -81,14 +81,19 @@ class PlannersTest(unittest.TestCase):
         the [A-Za-z_$] rule lived only in the rejection text.
         """
         from tokensafe.mcp_server import FULL_TOOLS, TOOLS
-        for tools in (TOOLS, FULL_TOOLS):
-            tool = next(item for item in tools if item["name"] == "rename_symbol")
-            props = tool["inputSchema"]["properties"]
-            for field in ("old", "new"):
-                self.assertIn("[A-Za-z_$]", props[field]["description"], field)
-            self.assertIn("apply_edits", tool["description"])
-            self.assertIn("ersion strings", tool["description"])
-            self.assertEqual(sorted(props), ["cwd", "dry_run", "new", "old", "path", "root", "verify"])
+        # Default TOOLS folds rename into apply_edits (op='rename'); keep the [A-Za-z_$] rule on both.
+        apply_tool = next(item for item in TOOLS if item["name"] == "apply_edits")
+        item_props = apply_tool["inputSchema"]["properties"]["edits"]["items"]["properties"]
+        for field in ("old", "new"):
+            self.assertIn("[A-Za-z_$]", item_props[field]["description"], field)
+        self.assertIn("op=delete|move|rename", apply_tool["description"])
+        tool = next(item for item in FULL_TOOLS if item["name"] == "rename_symbol")
+        props = tool["inputSchema"]["properties"]
+        for field in ("old", "new"):
+            self.assertIn("[A-Za-z_$]", props[field]["description"], field)
+        self.assertIn("apply_edits", tool["description"])
+        self.assertIn("ersion strings", tool["description"])
+        self.assertEqual(sorted(props), ["cwd", "dry_run", "new", "old", "path", "root", "verify"])
         # And the rejection still explains the same rule.
         self.assertIn("[A-Za-z_$][A-Za-z0-9_$]*", plan_rename_symbol("x\n", "5.15.0", "5.14.1")[1])
 
@@ -272,17 +277,58 @@ class RejectPolicyTest(unittest.TestCase):
     def test_schemas_are_advertised_in_both_profiles(self):
         compact = {tool["name"]: tool for tool in m.TOOLS}
         full = {tool["name"]: tool for tool in m.FULL_TOOLS}
+        # Default profile consolidates structural edits into apply_edits (op=delete|move|rename);
+        # FULL_TOOLS keeps the standalone tool schemas for compatibility.
+        self.assertIn("apply_edits", compact)
+        self.assertTrue(compact["apply_edits"]["annotations"]["destructiveHint"])
+        self.assertTrue(compact["apply_edits"].get("title"))
+        op_enum = compact["apply_edits"]["inputSchema"]["properties"]["edits"]["items"]["properties"]["op"]["enum"]
+        self.assertEqual(op_enum, ["delete", "move", "rename"])
         for name in ("edit_file", "delete_range", "move_range", "rename_symbol"):
-            self.assertIn(name, compact)
+            self.assertNotIn(name, compact)
             self.assertIn(name, full)
-        self.assertTrue(compact["delete_range"]["annotations"]["destructiveHint"])
-        self.assertTrue(compact["move_range"]["annotations"]["destructiveHint"])
-        # A rename rewrites identifiers in place: destructiveHint=false would claim
-        # additive-only, which the spec does not allow for an overwrite.
-        self.assertTrue(compact["rename_symbol"]["annotations"]["destructiveHint"])
+        self.assertTrue(full["delete_range"]["annotations"]["destructiveHint"])
+        self.assertTrue(full["move_range"]["annotations"]["destructiveHint"])
+        self.assertTrue(full["rename_symbol"]["annotations"]["destructiveHint"])
         for name in ("apply_edits", "edit_file", "rename_symbol", "delete_range", "move_range"):
             # Top-level title is the spec field (annotations.title is deprecated).
-            self.assertTrue(compact[name].get("title"), name)
+            self.assertTrue(full[name].get("title"), name)
+
+    def test_apply_edits_structural_ops_delete_move_rename(self):
+        self._write("alpha\nbeta\ngamma\nfoo = 1\nfoobar = 2\n")
+        # Rename identifier via apply_edits op='rename' (respects word boundaries).
+        res = m.handle_tool_call("apply_edits", {
+            "root": self.tmp.name, "verify": "off", "allow_unread_range": True,
+            "edits": [{"path": "notes.md", "op": "rename", "old": "foo", "new": "baz"}],
+        })
+        self.assertFalse(res.get("isError"), res)
+        self.assertEqual(self._read(), "alpha\nbeta\ngamma\nbaz = 1\nfoobar = 2\n")
+        # Non-identifier rename fails fast with replace_all hint.
+        bad = m.handle_tool_call("apply_edits", {
+            "root": self.tmp.name, "verify": "off",
+            "edits": [{"path": "notes.md", "op": "rename", "old": "5.15.0", "new": "5.14.1"}],
+        })
+        self.assertTrue(bad.get("isError"))
+        self.assertIn("replace_all", bad["content"][0]["text"])
+        # Combining op with hunks is rejected.
+        combo = m.handle_tool_call("apply_edits", {
+            "root": self.tmp.name, "verify": "off",
+            "edits": [{"path": "notes.md", "op": "delete", "start": 1, "end": 1, "hunks": [{"target": ["x"], "replacement": ["y"]}]}],
+        })
+        self.assertTrue(combo.get("isError"))
+        # Delete and move via op.
+        res = m.handle_tool_call("apply_edits", {
+            "root": self.tmp.name, "verify": "off", "allow_unread_range": True,
+            "edits": [{"path": "notes.md", "op": "move", "from": 3, "to": 3, "dest": 1}],
+        })
+        self.assertFalse(res.get("isError"), res)
+        self.assertEqual(self._read(), "gamma\nalpha\nbeta\nbaz = 1\nfoobar = 2\n")
+        res = m.handle_tool_call("apply_edits", {
+            "root": self.tmp.name, "verify": "off", "allow_unread_range": True,
+            "edits": [{"path": "notes.md", "op": "delete", "start": 1, "end": 2}],
+        })
+        self.assertFalse(res.get("isError"), res)
+        self.assertEqual(self._read(), "beta\nbaz = 1\nfoobar = 2\n")
 
     def test_bare_edit_file_stays_a_host_native_name(self):
         # The host's own `edit_file` must not be counted as a TokenSafe MCP call.

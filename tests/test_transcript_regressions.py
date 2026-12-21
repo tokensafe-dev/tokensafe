@@ -134,11 +134,14 @@ class TranscriptRegressionsTest(_ServerCase):
         self.assertIn("replacement_file", hunk["properties"])
         self.assertIn("match_whitespace", hunk["properties"])
         self.assertIn("root", tools["run_helper"]["inputSchema"]["properties"])
-        search_props = tools["scoped_search"]["inputSchema"]["properties"]
-        self.assertIn("pattern", search_props)
-        self.assertIn("file_path", search_props)
-        batch_props = search_props["queries"]["items"]["properties"]
-        self.assertIn("pattern", batch_props)
+        # Scenario C omits alias keys (pattern/file_path) from default TOOLS; FULL_TOOLS keeps them.
+        from tokensafe.mcp_server import FULL_TOOLS
+        full_tools = {t["name"]: t for t in FULL_TOOLS}
+        full_search_props = full_tools["scoped_search"]["inputSchema"]["properties"]
+        self.assertIn("pattern", full_search_props)
+        self.assertIn("file_path", full_search_props)
+        full_batch_props = full_search_props["queries"]["items"]["properties"]
+        self.assertIn("pattern", full_batch_props)
 
     def test_guards_follow_the_new_policy(self):
         # `cd site && git add -A` from a folder of repositories: the neighbour's

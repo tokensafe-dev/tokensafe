@@ -144,7 +144,7 @@ class TestScopedSearch(unittest.TestCase):
             # `subfolder` is NOT an enum value: the matcher has no such branch and
             # would return zero hits; a subdirectory is `path`.
             self.assertNotIn("subfolder", props["scope"]["enum"])
-            for name in ("file_type", "glob"):
+            for name in (("glob",) if tools is TOOLS else ("file_type", "glob")):
                 self.assertIn(name, props)
                 self.assertEqual(props[name]["type"], "string")
 

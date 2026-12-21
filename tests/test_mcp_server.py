@@ -101,7 +101,7 @@ class TestMCPServer(unittest.TestCase):
         lean = [t for t in TOOLS if t["name"] in _LEAN_TOOL_NAMES]
         self.assertEqual(
             sorted(t["name"] for t in lean),
-            ["apply_edits", "oumv", "repo_map", "scoped_search", "session_context", "smart_read_file"],
+            ["apply_edits", "oumv", "scoped_search", "smart_read_file"],
         )
         self.assertLess(len(lean), len(TOOLS))
 
@@ -129,15 +129,19 @@ class TestMCPServer(unittest.TestCase):
         tool_names = [t["name"] for t in TOOLS]
         expected_tools = [
             "smart_read_file", "scoped_search", "apply_edits",
-            "repo_map", "session_context", "oumv", "review_gatekeeper", "run_helper",
-            "edit_file", "delete_range", "move_range", "rename_symbol",
+            "repo_map", "session_context", "oumv", "run_helper",
         ]
-        self.assertEqual(len(tool_names), 12)
+        self.assertEqual(len(tool_names), 7)
         for t in expected_tools:
             self.assertIn(t, tool_names)
             matching = [s for s in TOOLS if s["name"] == t][0]
             self.assertTrue(len(matching["description"]) > 10)
             self.assertEqual(matching["inputSchema"]["type"], "object")
+        # Legacy tool names remain callable via dispatcher aliases even though omitted from TOOLS.
+        from tokensafe.mcp import protocol
+        for alias in ("edit_file", "delete_range", "move_range", "rename_symbol", "review_gatekeeper", "review"):
+            self.assertNotIn(alias, tool_names)
+            self.assertIn(alias, protocol._TOOL_DISPATCH_TABLE)
 
     def test_full_profile_is_a_superset_of_the_default_one(self):
         """A host that reconnects with TOKENSAFE_MCP_PROFILE=full must not lose a
