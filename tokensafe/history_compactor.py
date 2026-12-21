@@ -914,5 +914,70 @@ class HistoryCompactor:
             "folded_tokens": folded_tokens,
             "orientation_digest": digest_dict,
         }
-
         return consolidated_text, orig_tokens, folded_tokens, stats
+
+    @staticmethod
+    def fold_failed_tool_chains(
+        messages: List[Dict[str, Any]],
+        *,
+        keep_tail: int = 4,
+    ) -> Tuple[List[Dict[str, Any]], int]:
+        """Collapse runs of consecutive failed tool-result messages before Epoch Rollover.
+
+        Preserves the most recent ``keep_tail`` messages verbatim so active
+        debugging stays intact; replaces older back-to-back failure outputs
+        (>=2 consecutive error results) with one compact dead-end digest.
+        Returns ``(new_messages, collapsed_count)``.
+        """
+        if not messages or len(messages) <= keep_tail + 2:
+            return messages, 0
+
+        _ERR_HINTS = (
+            "traceback (most recent call last)",
+            "command exited with code 1",
+            "command exited with code 2",
+            "syntaxerror:",
+            "importerror:",
+            "modulenotfounderror:",
+            "typeerror:",
+            "assertionerror:",
+            "encountered error in tool execution",
+            '"iserror": true',
+        )
+
+        def _is_failed_tool_msg(msg: Dict[str, Any]) -> bool:
+            role = str(msg.get("role") or "").lower()
+            if role not in ("tool", "function"):
+                return False
+            raw = msg.get("content")
+            if isinstance(raw, list):
+                text = " ".join(str(b.get("text") or "") for b in raw if isinstance(b, dict))
+            else:
+                text = str(raw or "")
+            low = text.lower()
+            return bool(msg.get("is_error")) or any(h in low for h in _ERR_HINTS)
+
+        cutoff = len(messages) - max(0, keep_tail)
+        out: List[Dict[str, Any]] = []
+        collapsed = 0
+        i = 0
+        while i < cutoff:
+            if not _is_failed_tool_msg(messages[i]):
+                out.append(messages[i])
+                i += 1
+                continue
+            j = i
+            while j < cutoff and _is_failed_tool_msg(messages[j]):
+                j += 1
+            run_len = j - i
+            if run_len >= 2:
+                out.append({
+                    "role": messages[i].get("role") or "tool",
+                    "content": f"[TokenSafe: collapsed {run_len} consecutive failed tool results prior to active tail]",
+                })
+                collapsed += run_len
+            else:
+                out.append(messages[i])
+            i = j
+        out.extend(messages[cutoff:])
+        return out, collapsed

@@ -210,5 +210,67 @@ class TestProtocolSchemaSlimming(unittest.TestCase):
         self.assertIn("Dense code", apply_edits["description"])
 
 
+class TestPhaseBImprovements(unittest.TestCase):
+    def test_oumv_gateway_reuses_fresh_sha_verdict(self):
+        from tokensafe.oumv_gateway import OUMVGateway
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger_dir = os.path.join(tmp, "ledger")
+            repo = os.path.join(tmp, "repo")
+            os.makedirs(repo, exist_ok=True)
+            f = os.path.join(repo, "app.py")
+            with open(f, "w", encoding="utf-8") as fh:
+                fh.write("def handler(): return 1\n")
+            with patch.dict(os.environ, {"TOKENSAFE_VERIFY_LEDGER_DIR": ledger_dir}):
+                verify_ledger.record_verification(
+                    repo, rel_path="app.py", target="app.py",
+                    passed=True, live=True, role="backend", status_code=200,
+                )
+                with patch.object(OUMVGateway, "_resolve_client_url", side_effect=AssertionError("should reuse")):
+                    res = OUMVGateway.verify("app.py", workspace_dir=repo)
+                self.assertTrue(res["passed"])
+                self.assertTrue(res["reused"])
+                self.assertEqual(res["mode"], "CACHED_LIVE_VERIFY")
+                # Editing the file invalidates reuse immediately.
+                with open(f, "w", encoding="utf-8") as fh:
+                    fh.write("def handler(): return 2\n")
+                with patch.object(OUMVGateway, "_resolve_client_url", side_effect=RuntimeError("offline")), \
+                     patch("tokensafe.dev_supervisor.ensure_live_runtime", return_value={"state": "offline"}):
+                    res2 = OUMVGateway.verify("app.py", workspace_dir=repo)
+                self.assertNotEqual(res2.get("mode"), "CACHED_LIVE_VERIFY")
+
+    def test_dev_supervisor_boot_cooldown(self):
+        import time as _time
+        from tokensafe import dev_supervisor
+        with tempfile.TemporaryDirectory() as tmp:
+            rp = os.path.realpath(tmp)
+            dev_supervisor._FAILED_BOOTS[rp] = _time.time()
+            try:
+                with patch.object(dev_supervisor, "_live_ports", return_value=[]), \
+                     patch("tokensafe.oumv_router.auto_live_mode", return_value="auto"):
+                    st = dev_supervisor.ensure_live_runtime(tmp)
+                self.assertEqual(st["state"], "offline")
+                self.assertEqual(st["reason"], "boot_cooldown")
+            finally:
+                dev_supervisor._FAILED_BOOTS.pop(rp, None)
+
+    def test_history_compactor_folds_failed_tool_chains(self):
+        from tokensafe.history_compactor import HistoryCompactor
+        msgs = [
+            {"role": "user", "content": "fix bug"},
+            {"role": "tool", "content": "Command exited with code 1\nTraceback (most recent call last): a"},
+            {"role": "tool", "content": "SyntaxError: bad line"},
+            {"role": "tool", "content": "ImportError: missing mod"},
+            {"role": "assistant", "content": "trying fix"},
+            {"role": "tool", "content": "ok 1"},
+            {"role": "tool", "content": "ok 2"},
+            {"role": "assistant", "content": "done"},
+            {"role": "user", "content": "thanks"},
+        ]
+        folded, count = HistoryCompactor.fold_failed_tool_chains(msgs, keep_tail=4)
+        self.assertEqual(count, 3)
+        self.assertLess(len(folded), len(msgs))
+        self.assertIn("collapsed 3 consecutive failed tool results", folded[1]["content"])
+
+
 if __name__ == "__main__":
     unittest.main()

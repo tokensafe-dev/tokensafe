@@ -591,10 +591,12 @@ class _VerifyMeter:
         self.stats = stats
 
     def __enter__(self):
-        from tokensafe import verify_cache
+        from tokensafe import verify_cache, verify_ledger
 
         self._module = verify_cache
+        self._ledger = verify_ledger
         self._note, self._lookup = verify_cache.note_command, verify_cache.lookup
+        self._ledger_lookup = verify_ledger.lookup_cached_verdict
         stats = self.stats
 
         def note(base, argv, duration):
@@ -608,11 +610,19 @@ class _VerifyMeter:
                 stats["reused"] += 1
             return hit
 
+        def ledger_lookup(*args, **kwargs):
+            hit = self._ledger_lookup(*args, **kwargs)
+            if hit and hit.get("passed") is True:
+                stats["reused"] += 1
+            return hit
+
         verify_cache.note_command, verify_cache.lookup = note, lookup
+        verify_ledger.lookup_cached_verdict = ledger_lookup
         return self
 
     def __exit__(self, *exc):
         self._module.note_command, self._module.lookup = self._note, self._lookup
+        self._ledger.lookup_cached_verdict = self._ledger_lookup
         return False
 
 

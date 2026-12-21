@@ -23,8 +23,8 @@ from typing import Any, Dict, List, Optional
 _URL = re.compile(r"https?://(?:localhost|127\.0\.0\.1|\[::1\]):(\d+)")
 _SPAWN_LOCK = threading.Lock()
 DEFAULT_AUTO_IDLE_SEC = 25 * 60
-
-
+_BOOT_COOLDOWN_SEC = 30.0
+_FAILED_BOOTS: Dict[str, float] = {}
 def _discovery():
     from tokensafe.panel import discovery
     return discovery
@@ -397,11 +397,16 @@ def ensure_live_runtime(
 
     ports = _live_ports(project)
     if ports:
+        _FAILED_BOOTS.pop(project, None)
         touch(project)
         return {"state": "live", "ports": ports, "origin": "existing"}
 
     if eff_mode != "auto":
         return {"state": "offline", "reason": f"auto_live={eff_mode}"}
+
+    last_fail = _FAILED_BOOTS.get(project, 0.0)
+    if last_fail and (time.time() - last_fail) < _BOOT_COOLDOWN_SEC:
+        return {"state": "offline", "reason": "boot_cooldown"}
 
     with _SPAWN_LOCK:
         ports = _live_ports(project)
@@ -432,7 +437,11 @@ def ensure_live_runtime(
             if wait_sec > 0 and started.get("running"):
                 waited = wait_live(project, timeout=wait_sec)
                 if waited.get("live"):
+                    _FAILED_BOOTS.pop(project, None)
                     return {"state": "live", "ports": waited.get("live_ports", []), "origin": "auto"}
+                _FAILED_BOOTS[project] = time.time()
+            elif not started.get("running"):
+                _FAILED_BOOTS[project] = time.time()
             return {
                 "state": "starting" if started.get("running") else "offline",
                 "pid": started.get("pid", 0),

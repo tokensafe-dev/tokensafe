@@ -184,7 +184,8 @@ class TestTranscriptAuditFixes(unittest.TestCase):
             "effective_limit_tokens": 200000,
             "window_tokens": 1000000,
         }
-        with patch("tokensafe.agent.context.estimate_budget", return_value=fake_budget):
+        with patch("tokensafe.agent.context.estimate_budget", return_value=fake_budget), \
+             patch("tokensafe.budget_warn._proxy_active", return_value=False):
             out = budget_warn.budget_warning(tracker, "conv-1", agent="antigravity")
         self.assertTrue(out.get("text"))
         self.assertIn("205.0%", out["text"])

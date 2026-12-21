@@ -2639,6 +2639,40 @@ class OUMVGateway:
                 notice = cls._unsupported_backend_notice(workspace_dir, runtime)
                 if notice:
                     return {"status": "unsupported", **notice}
+        # Reuse a fresh, byte-identical live verdict from the Unified Verification
+        # Ledger when the caller did not request a forced re-run or sandbox probe.
+        _force_verify = isinstance(payload, dict) and bool(payload.get("force"))
+        if not _force_verify and not sandbox and action == "invoke":
+            try:
+                from tokensafe.verify_ledger import lookup_cached_verdict
+                _ws_cache = workspace_dir or get_active_workspace() or safe_getcwd()
+                if _ws_cache and target and os.path.isfile(os.path.join(_ws_cache, target)):
+                    _cached = lookup_cached_verdict(
+                        _ws_cache, target, max_age_sec=3600.0, require_live=True,
+                    )
+                    if _cached and _cached.get("passed") is True:
+                        _res_cached: Dict[str, Any] = {
+                            "status": "PASSED",
+                            "passed": True,
+                            "reused": True,
+                            "mode": "CACHED_LIVE_VERIFY",
+                            "source": "verify_ledger",
+                            "target": target,
+                            "timestamp": _cached.get("timestamp", ""),
+                            "scope": {
+                                "checked": ["verify_ledger sha256 match (live verdict reused)"],
+                                "notExecuted": ["re-dispatch skipped (file bytes unchanged)"],
+                            },
+                        }
+                        if _cached.get("statusCode") is not None:
+                            _res_cached["statusCode"] = _cached["statusCode"]
+                        return _res_cached
+            except Exception as _exc:
+                try:
+                    from tokensafe.error_telemetry import record_swallowed
+                    record_swallowed("oumv_gateway.verify_reuse", _exc)
+                except Exception:
+                    pass
         try:
             url = cls._resolve_client_url(runtime=runtime, target=target, workspace_dir=workspace_dir)
         except RuntimeError:
