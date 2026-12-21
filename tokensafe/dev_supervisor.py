@@ -7,6 +7,7 @@ surfaces see one running server.
 """
 
 from __future__ import annotations
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import json
 import os
@@ -128,8 +129,8 @@ def _live_ports(project: str) -> List[int]:
         try:
             from tokensafe.error_telemetry import record_swallowed
             record_swallowed("dev_supervisor.live_ports", exc)
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('dev_supervisor', _ts_exc)
         return []
 
 def status(project: str) -> Dict[str, Any]:
@@ -331,8 +332,8 @@ def touch(project: str) -> None:
         try:
             from tokensafe.error_telemetry import record_swallowed
             record_swallowed("dev_supervisor.touch", exc)
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('dev_supervisor', _ts_exc)
 
 def reap_idle(project: str) -> bool:
     """Stop an auto-started dev server that exceeded the idle TTL. Manual servers stay."""

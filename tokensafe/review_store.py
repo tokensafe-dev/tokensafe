@@ -13,6 +13,7 @@ repository code.
 """
 
 from __future__ import annotations
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import contextlib
 import hashlib
@@ -98,8 +99,8 @@ class ReviewStore:
                 try:
                     import fcntl
                     fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-                except Exception:
-                    pass
+                except Exception as _ts_exc:
+                    _ts_record_swallowed('review_store', _ts_exc)
                 yield
             finally:
                 self._lock_depth = 0

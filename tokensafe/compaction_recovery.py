@@ -23,6 +23,7 @@ Full turns stay in the transcript and are expandable with
 """
 
 from __future__ import annotations
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import hashlib
 import json
@@ -81,8 +82,8 @@ def mark_pending(
             "pending_since_ms": int(time.time() * 1000),
         }
         write_text_atomic(_marker_path(session_id), json.dumps(payload) + "\n")
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('compaction_recovery', _ts_exc)
 
 
 def read_pending(session_id: str) -> Optional[Dict[str, Any]]:
@@ -137,8 +138,8 @@ def sweep_stale(now: Optional[float] = None) -> int:
             age = current - (int(payload.get("pending_since_ms") or 0) / 1000.0)
             if age <= MARKER_TTL_SECONDS:
                 continue
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('compaction_recovery', _ts_exc)
         try:
             os.unlink(path)
             removed += 1
@@ -205,7 +206,8 @@ def _latest_checkpoint_step(transcript_path: str) -> Optional[int]:
                 continue
             try:
                 rec = json.loads(raw)
-            except Exception:
+            except Exception as _ts_exc:
+                _ts_record_swallowed('compaction_recovery', _ts_exc)
                 continue
             if not isinstance(rec, dict):
                 continue
@@ -275,7 +277,8 @@ def _orientation(records: Sequence[Dict[str, Any]]) -> Dict[str, str]:
                 continue
             try:
                 calls = _extract_step_tool_calls(rec)
-            except Exception:
+            except Exception as _ts_exc:
+                _ts_record_swallowed('compaction_recovery', _ts_exc)
                 continue
             for name, args in calls:
                 if name in _READ_TOOLS:
@@ -340,7 +343,8 @@ def _project_root(records: Sequence[Dict[str, Any]], cwd: str = "") -> str:
     for candidate in candidates:
         try:
             root = os.path.realpath(os.path.abspath(candidate))
-        except Exception:
+        except Exception as _ts_exc:
+            _ts_record_swallowed('compaction_recovery', _ts_exc)
             continue
         if os.path.isdir(root):
             return root
@@ -604,8 +608,8 @@ def consume_digest(
             prev_step = (last_details or {}).get("boundary_step")
             if prev_step is not None and int(prev_step) >= int(cp_step):
                 return None
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('compaction_recovery', _ts_exc)
     if not path:
         return None
     root = str(cwd or (marker or {}).get("cwd") or "")
@@ -644,6 +648,6 @@ def consume_digest(
             optimized_tokens=0,
             details=details,
         )
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('compaction_recovery', _ts_exc)
     return digest

@@ -1,4 +1,5 @@
 """Team banner cache, team memory guard, audit logging, config caching, and route rules."""
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import hashlib
 import json
@@ -467,8 +468,8 @@ def _record_proxy_audit(
                 os.write(fd, line.encode("utf-8"))
             finally:
                 os.close(fd)
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('proxy_pkg.redaction', _ts_exc)
 
 
 def _key_fingerprint(api_key: str) -> str:
@@ -605,8 +606,8 @@ def _shared_metrics_tracker() -> Any:
     # or emptied; keep that for the reused one (a stat-only no-op otherwise).
     try:
         tracker._init_db()
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('proxy_pkg.redaction', _ts_exc)
     return tracker
 
 
@@ -619,8 +620,8 @@ def _load_proxy_routes() -> Dict[str, Any]:
         data = _load_json_file_cached(os.path.join(fget("resolve_data_dir", resolve_data_dir)(), "proxy_routes.json"))
         if isinstance(data, dict):
             return {str(k): v for k, v in data.items() if isinstance(v, dict)}
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('proxy_pkg.redaction', _ts_exc)
     return {}
 
 

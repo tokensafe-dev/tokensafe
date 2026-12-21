@@ -5,6 +5,7 @@ the system prompt on every API turn. Provides one-click enable/disable toggles.
 Also audits always-on rule files against the Antigravity limits (rules.md):
 24 KB per file after @[label](path) expansion, 20,000-token shared budget.
 """
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import os
 import re
@@ -153,8 +154,8 @@ class EnvironmentAuditor:
         try:
             from tokensafe.mcp_config_manager import MCPConfigManager
             candidates += [(name, path) for name, path in MCPConfigManager.CONFIG_CANDIDATES]
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('environment_auditor', _ts_exc)
 
         files: List[Dict[str, str]] = []
         seen = set()
@@ -219,7 +220,8 @@ class EnvironmentAuditor:
                 if first and not os.path.isfile(first):
                     continue
                 return True
-            except Exception:
+            except Exception as _ts_exc:
+                _ts_record_swallowed('environment_auditor', _ts_exc)
                 continue
         return False
 
@@ -335,8 +337,8 @@ class EnvironmentAuditor:
                 for name, state in plugins_state.items():
                     if isinstance(state, dict) and state.get("enabled") is False:
                         disabled.add(name)
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('environment_auditor', _ts_exc)
         plugins_dir = cls.get_plugins_dir()
         if os.path.isdir(plugins_dir):
             for entry in os.listdir(plugins_dir):
@@ -346,8 +348,8 @@ class EnvironmentAuditor:
                         with open(manifest, "r", encoding="utf-8") as f:
                             if json.load(f).get("disabled") is True:
                                 disabled.add(entry)
-                    except Exception:
-                        pass
+                    except Exception as _ts_exc:
+                        _ts_record_swallowed('environment_auditor', _ts_exc)
         return disabled
 
     @classmethod
@@ -429,7 +431,8 @@ class EnvironmentAuditor:
                             configured[s_name] = s_cfg
                             # Antigravity namespaces plugin MCP servers as <plugin_name>_<server_name>
                             configured[f"{entry}_{s_name}"] = s_cfg
-                except Exception:
+                except Exception as _ts_exc:
+                    _ts_record_swallowed('environment_auditor', _ts_exc)
                     continue
         return configured
 
@@ -784,8 +787,8 @@ class EnvironmentAuditor:
                                 "description": (f"Duplicate table in {os.path.basename(p)} "
                                                 "([model_providers.tokensafe] or [mcp_servers.tokensafe] declared twice)")
                             })
-                except Exception:
-                    pass
+                except Exception as _ts_exc:
+                    _ts_record_swallowed('environment_auditor', _ts_exc)
         # Surface when TokenSafe itself is in disabledMcpServers in an active host config
         _disabled_tokensafe_paths = []
         for p in cls.get_config_paths():
@@ -795,8 +798,8 @@ class EnvironmentAuditor:
                 _act, _dis = cls.read_host_servers(p)
                 if "tokensafe" in _dis and "tokensafe" not in _act:
                     _disabled_tokensafe_paths.append(p)
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('environment_auditor', _ts_exc)
         if _disabled_tokensafe_paths:
             for dp in _disabled_tokensafe_paths:
                 config_issues.append({
@@ -890,8 +893,8 @@ class EnvironmentAuditor:
                 "all_ok": ok_cnt == tot_cnt and tot_cnt > 0,
                 "missing": missing,
             }
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('environment_auditor', _ts_exc)
 
         return {
             "servers": servers,
@@ -960,8 +963,8 @@ class EnvironmentAuditor:
                         "tokens": toks,
                         "content": content
                     })
-                except Exception:
-                    pass
+                except Exception as _ts_exc:
+                    _ts_record_swallowed('environment_auditor', _ts_exc)
 
         ghost_files = []
         ghost_tokens = 0
@@ -1014,8 +1017,8 @@ class EnvironmentAuditor:
                             "tokens": cfg_tokens,
                             "description": f"Heavy config file ({cfg_tokens:,} tokens) loaded repeatedly"
                         })
-                except Exception:
-                    pass
+                except Exception as _ts_exc:
+                    _ts_record_swallowed('environment_auditor', _ts_exc)
 
         return {
             "ghost_tokens_per_turn": ghost_tokens,
@@ -1343,8 +1346,8 @@ class EnvironmentAuditor:
                             "path": mcp_cfg,
                             "description": f"Antigravity tokensafe plugin mcp_config.json uses '{cmd or 'empty'}' or missing script on Windows",
                         })
-                except Exception:
-                    pass
+                except Exception as _ts_exc:
+                    _ts_record_swallowed('environment_auditor', _ts_exc)
             hooks_cfg = os.path.join(plugin_dir, "hooks.json")
             if os.path.isfile(hooks_cfg):
                 try:
@@ -1382,8 +1385,8 @@ class EnvironmentAuditor:
                             "path": hooks_cfg,
                             "description": "Antigravity tokensafe plugin hooks.json uses bare python3 or relative hook paths on Windows",
                         })
-                except Exception:
-                    pass
+                except Exception as _ts_exc:
+                    _ts_record_swallowed('environment_auditor', _ts_exc)
 
         # POSIX default: the plugin ships hooks/skills only. A plugin-declared
         # MCP server is mounted by Antigravity as `<plugin>_<server>` =
@@ -1449,8 +1452,8 @@ class EnvironmentAuditor:
         try:
             if os.path.islink(link):
                 return os.path.realpath(link)
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('environment_auditor', _ts_exc)
         return ""
 
     @staticmethod
@@ -1632,17 +1635,17 @@ class EnvironmentAuditor:
                                 "repair repoints the host link"
                             ),
                         })
-                except Exception:
-                    pass
-        except Exception:
-            pass
+                except Exception as _ts_exc:
+                    _ts_record_swallowed('environment_auditor', _ts_exc)
+        except Exception as _ts_exc:
+            _ts_record_swallowed('environment_auditor', _ts_exc)
         try:
             from tokensafe.wiring_state import read_wiring_state
             state = read_wiring_state()
             for key, message in (state.get("failures") or {}).items():
                 issues.append({"type": "BROKEN_WIRING", "path": str(key), "description": str(message)})
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('environment_auditor', _ts_exc)
         if os.name == "nt":
             try:
                 from tokensafe import install_hygiene
@@ -1692,8 +1695,8 @@ class EnvironmentAuditor:
                             "(ignoreversion), so delete it; the updater downloads to %TEMP%"
                         ),
                     })
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('environment_auditor', _ts_exc)
         try:
             home = os.path.expanduser("~")
             zcode_cfg = os.path.join(home, ".zcode", "cli", "config.json")
@@ -1711,8 +1714,8 @@ class EnvironmentAuditor:
                             "the plugin mcp_config.json; disable the plugin manifest and restart ZCode"
                         ),
                     })
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('environment_auditor', _ts_exc)
         return issues
 
     @classmethod
@@ -1972,8 +1975,8 @@ class EnvironmentAuditor:
                         fixed.append(f"Repaired TOML syntax/orphans in {p} (backup: {p}.backup)")
                     except Exception as e2:
                         skipped.append(f"Could not auto-repair {p} ({e2}); manual edit needed")
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('environment_auditor', _ts_exc)
 
         # 2. Clean stale legacy tokensafe_tokensafe-mcp schema dir when tokensafe_tokensafe exists
         schemas_dir = cls.get_mcp_schemas_dir()
@@ -2040,8 +2043,8 @@ class EnvironmentAuditor:
                         "Antigravity plugin declares the MCP server while the user-level entry "
                         "is missing or disabled; left the plugin manifest in place"
                     )
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('environment_auditor', _ts_exc)
 
         # 2b2. Remove renamed legacy skills left in the Antigravity plugin copy
         try:
@@ -2061,8 +2064,8 @@ class EnvironmentAuditor:
                     )
                 except Exception as exc:
                     skipped.append(f"Could not remove legacy skill {legacy_dir}: {exc}")
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('environment_auditor', _ts_exc)
 
         # 2c. ZCode must not declare the same server twice (user-level + plugin).
         zcode_plugin = os.path.join(os.path.expanduser("~"), ".zcode", "cli", "plugins", "tokensafe", "mcp_config.json")
@@ -2086,8 +2089,8 @@ class EnvironmentAuditor:
             dup_res = mcp_duplicates.fix_duplicates(cls.duplicate_mcp_servers(), dry_run=dry_run)
             fixed.extend(dup_res["fixed"])
             skipped.extend(dup_res["skipped"])
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('environment_auditor', _ts_exc)
 
         # 3. Consolidate cross-IDE ghost rule duplicates & strip large dead HTML comment blocks
         ghost_fix = cls.fix_ghost_rules(root)
@@ -2101,8 +2104,8 @@ class EnvironmentAuditor:
                 res = CompetitorAuditor.cleanup(c["id"])
                 if res.get("removed"):
                     fixed.append(f"Cleaned conflicting {c['name']}: {', '.join(res['removed'])}")
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('environment_auditor', _ts_exc)
 
         return {
             "fixed": fixed,
@@ -2154,8 +2157,8 @@ class EnvironmentAuditor:
                                         break
                             else:
                                 desc = raw_desc[:90]
-                    except Exception:
-                        pass
+                    except Exception as _ts_exc:
+                        _ts_record_swallowed('environment_auditor', _ts_exc)
                     skills.append({
                         "name": clean_name,
                         "dir_name": folder_name[:-9] if folder_name.endswith(".disabled") else folder_name,

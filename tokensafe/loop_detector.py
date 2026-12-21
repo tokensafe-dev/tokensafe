@@ -2,6 +2,7 @@
 Anti-Stuck Loop Detector: Identifies repeated identical tool executions
 and triggers confirmation to prevent infinite token drain loops.
 """
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import os
 import json
@@ -86,8 +87,8 @@ class LoopDetector:
             with open(tmp_path, "w", encoding="utf-8") as f:
                 json.dump(state, f)
             os.replace(tmp_path, state_file)
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('loop_detector', _ts_exc)
 
     @classmethod
     def check_loop(cls, conversation_id: str, tool_name: str, args: Dict[str, Any]) -> Tuple[bool, int, str]:
@@ -150,8 +151,8 @@ class LoopDetector:
             try:
                 from tokensafe.mistakes import MistakesLedger
                 MistakesLedger.record_from_loop(tool_name, args, repeats)
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('loop_detector', _ts_exc)
             return True, repeats, msg
 
         return False, repeats, ""

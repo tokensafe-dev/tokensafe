@@ -19,6 +19,7 @@ Key capabilities:
 - Inline verify command execution (allowlisted runners, shell=False) with ANSI
   stripping and head/tail output folding.
 """
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import os
 import re
@@ -1774,8 +1775,8 @@ def _execute_batch_edits_impl(
                         elif len(unique) > 1:
                             names = ", ".join(f"'{r}'" for _root, r in unique[:5])
                             hint = f" candidates: {names}"
-                    except Exception:
-                        pass
+                    except Exception as _ts_exc:
+                        _ts_record_swallowed('batch_editor', _ts_exc)
                 if resolved is None:
                     failed_files.append({
                         "path": rel_path,
@@ -2264,8 +2265,8 @@ def _execute_batch_edits_impl(
                 GraphEngine.invalidate_paths(cwd or ".", changed_paths)
             else:
                 GraphEngine.invalidate(cwd or ".")
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('batch_editor', _ts_exc)
     if not dry_run:
         # The bytes are on disk; an EOF drain may stop waiting for this call now.
         mark_write_phase_done()
@@ -2409,8 +2410,8 @@ def _execute_batch_edits_impl(
                             f"this verify takes ~{f'{_slow:.2f}'.rstrip('0').rstrip('.')} s; the verdict is reused while files stay unchanged",
                         ) if part
                     )
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('batch_editor', _ts_exc)
             missing = _verify_runner_missing(verified_argv, proc.returncode, raw_out)
             if proc.returncode == 5 and (_is_pytest_argv(verified_argv) or _is_unittest_argv(verified_argv)):
                 result["verify"]["passed"] = None

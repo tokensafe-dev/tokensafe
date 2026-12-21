@@ -18,6 +18,7 @@ Deliberate choices:
 """
 
 from __future__ import annotations
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import json
 import os
@@ -109,9 +110,8 @@ class AgentLoop:
             return
         try:
             self.event_sink({"type": event_type, **payload})
-        except Exception:
-            # A broken UI must never break the agent turn.
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('agent.loop', _ts_exc)
 
     def _ensure_provider(self) -> Provider:
         if self.provider is None:

@@ -9,6 +9,7 @@ Any agent or developer can immediately restore the exact original bytes via:
 - MCP tool: run_helper(action="expand", hash="a1b2c3d4")
 - CLI: tokensafe expand-ref a1b2c3d4
 """
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import os
 import re
@@ -79,8 +80,8 @@ def stash_block(content: str, source: str = "tool") -> Tuple[str, str]:
                 if isinstance(existing, dict) and existing.get("sha256") and existing["sha256"] != full_sha:
                     hash_key = full_sha[:16]
                     path = os.path.join(stash_dir, f"{hash_key}.json")
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('stash', _ts_exc)
 
         if not os.path.exists(path):
             payload = {
@@ -140,8 +141,8 @@ def retrieve_block(hash_or_marker: str) -> Optional[str]:
                 data = json.load(f)
             if isinstance(data, dict) and "content" in data:
                 return data["content"]
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('stash', _ts_exc)
 
     # Fallback to tool_ledger (legacy 16-char ledger files)
     try:
@@ -153,8 +154,8 @@ def retrieve_block(hash_or_marker: str) -> Optional[str]:
                         data = json.load(f)
                     if isinstance(data, dict) and "content" in data:
                         return data["content"]
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('stash', _ts_exc)
 
     return None
 
@@ -270,7 +271,7 @@ def cleanup_old_stashes(
                     total_size -= size
                 except OSError:
                     pass
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('stash', _ts_exc)
 
     return pruned

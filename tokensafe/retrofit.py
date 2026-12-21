@@ -3,6 +3,7 @@ TokenSafe OUMV Retrofit Engine.
 Enables existing frontend and backend projects to adopt the OUMV protocol
 incrementally without migrating frameworks or restructuring codebases.
 """
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import glob
 import os
@@ -196,8 +197,8 @@ def _detect_package_json_entry(pkg_json_path: str, rel_dir: str = ".") -> Tuple[
 
         if isinstance(pkg_data.get("workspaces"), (list, dict)):
             managers.append("workspaces")
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('retrofit', _ts_exc)
     return fe_out, be_out, managers
 
 
@@ -374,8 +375,8 @@ def detect_project_stack(workspace_dir: str) -> Dict[str, Any]:
                 elif "github.com/labstack/echo" in content:
                     framework, supported, status = "echo", False, "planned"
                     note = "no Echo adapter yet"
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('retrofit', _ts_exc)
             go_entry = {
                 "framework": framework,
                 "provider": "go",
@@ -455,8 +456,8 @@ def detect_project_stack(workspace_dir: str) -> Dict[str, Any]:
                         "oumvSupported": supported,
                         "status": py_entry["status"],
                     })
-                except Exception:
-                    pass
+                except Exception as _ts_exc:
+                    _ts_record_swallowed('retrofit', _ts_exc)
                 break
 
         # Spring (JDK-only sidecar) and PHP (Laravel/Symfony sidecar) detection.
@@ -468,7 +469,8 @@ def detect_project_stack(workspace_dir: str) -> Dict[str, Any]:
             try:
                 with open(java_path, "r", encoding="utf-8", errors="replace") as f:
                     java_content = f.read().lower()
-            except Exception:
+            except Exception as _ts_exc:
+                _ts_record_swallowed('retrofit', _ts_exc)
                 continue
             if "spring-boot" in java_content or "org.springframework" in java_content:
                 _add_detected(os.path.relpath(java_path, workspace_dir))
@@ -502,7 +504,8 @@ def detect_project_stack(workspace_dir: str) -> Dict[str, Any]:
             try:
                 with open(csproj, "r", encoding="utf-8", errors="replace") as f:
                     csproj_content = f.read()
-            except Exception:
+            except Exception as _ts_exc:
+                _ts_record_swallowed('retrofit', _ts_exc)
                 continue
             if "Microsoft.NET.Sdk.Web" not in csproj_content and "Microsoft.AspNetCore.App" not in csproj_content:
                 continue
@@ -651,16 +654,16 @@ def generate_config(
                 commands[kind] = resolved.argv
         if commands:
             config["commands"] = commands
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('retrofit', _ts_exc)
 
     if os.path.isfile(target_file) and not force:
         try:
             with open(target_file, "r", encoding="utf-8") as f:
                 existing = json.load(f)
             return existing, target_file, False
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('retrofit', _ts_exc)
 
     # An unknown stack must not get a manifest claiming two profiles it does
     # not have: `.tokensafe/oumv.json` is a fact about detected adapters.
@@ -677,8 +680,8 @@ def generate_config(
         try:
             from tokensafe.paths import ensure_local_git_exclude
             ensure_local_git_exclude(workspace_dir)
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('retrofit', _ts_exc)
 
     return config, target_file, True
 
@@ -1127,8 +1130,8 @@ def _npm_presence(workspace_dir: str, pkg_dir: str, package: str, install_hint: 
                     "evidence": f"{_rel_to(workspace_dir, manifest)} declares {package} in {field} "
                                 f"(node_modules/{package} not found yet: run the package manager's install)",
                 }
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('retrofit', _ts_exc)
     return {"installed": False, "evidence": f"node_modules/{package} missing (run: {install_hint})"}
 
 
@@ -1195,7 +1198,8 @@ def _python_declared(workspace_dir: str, pkg_dir: str) -> Optional[str]:
             else:
                 with open(path, "r", encoding="utf-8", errors="replace") as fh:
                     specs = fh.read().splitlines()
-        except Exception:
+        except Exception as _ts_exc:
+            _ts_record_swallowed('retrofit', _ts_exc)
             continue
         if any(_is_python_adapter_requirement(spec) for spec in specs):
             return f"{_rel_to(workspace_dir, path)} declares {_PYTHON_ADAPTER_DIST}"
@@ -1304,8 +1308,8 @@ def _go_presence(workspace_dir: str, pkg_dir: str) -> Dict[str, Any]:
                 with open(path, encoding="utf-8", errors="replace") as fh:
                     if "tokensafe-backend/go" in fh.read():
                         return {"installed": True, "evidence": f"{_rel_to(ws, path)} requires tokensafe-backend/go"}
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('retrofit', _ts_exc)
     return {"installed": False, "evidence": "tokensafe-backend/go not in go.mod (run: go get github.com/tokensafe-dev/tokensafe-backend/go@vX.Y.Z)"}
 
 
@@ -1340,7 +1344,8 @@ def _dotnet_presence(workspace_dir: str, pkg_dir: str) -> Dict[str, Any]:
             with open(csproj, "r", encoding="utf-8", errors="replace") as fh:
                 if pattern.search(fh.read()):
                     return {"installed": True, "evidence": f"{_rel_to(workspace_dir, csproj)} references TokenSafe.Oumv"}
-        except Exception:
+        except Exception as _ts_exc:
+            _ts_record_swallowed('retrofit', _ts_exc)
             continue
     return {
         "installed": False,
@@ -1496,8 +1501,8 @@ def _probe_origin_guard(url: str) -> str:
                 if isinstance(parsed, dict) and isinstance(parsed.get("error"), dict):
                     if parsed["error"].get("code") in (-32007, -32003):
                         return "pass"
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('retrofit', _ts_exc)
             return "fail"
     except urllib.error.HTTPError as exc:
         return "pass" if exc.code in (401, 403) else "error"
@@ -1516,8 +1521,8 @@ def run_doctor(workspace_dir: str, deep_check: bool = False) -> Dict[str, Any]:
         try:
             with open(conf_path, "r", encoding="utf-8") as f:
                 config_data = json.load(f)
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('retrofit', _ts_exc)
 
     runtimes = _runtime_liveness(workspace_dir)
 
@@ -1568,8 +1573,8 @@ def run_doctor(workspace_dir: str, deep_check: bool = False) -> Dict[str, Any]:
             if denial:
                 policy_denials[action] = denial
                 permissions[action] = False
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('retrofit', _ts_exc)
     config_enabled = bool((config_data.get("oumv") or {}).get("enabled", True))
     observe_ok = bool(permissions.get("observe", True)) and "observe" not in policy_denials
     supported_items = [item for item in readiness.values() if item["supported"]]
@@ -1646,8 +1651,8 @@ def run_doctor(workspace_dir: str, deep_check: bool = False) -> Dict[str, Any]:
                         if rep and os.path.realpath(os.path.abspath(rep)) != ws_real:
                             deep["workspace_mismatch"] = True
                             issues.append(f"{kind} workspaceRoot mismatch: expected {ws_real}, got {rep}")
-                except Exception:
-                    pass
+                except Exception as _ts_exc:
+                    _ts_record_swallowed('retrofit', _ts_exc)
                 og = _probe_origin_guard(url)
                 deep["origin_guard"][kind] = og
                 if og == "fail":
@@ -1663,8 +1668,8 @@ def run_doctor(workspace_dir: str, deep_check: bool = False) -> Dict[str, Any]:
                 "active": bool(status.get("active")),
                 "write_allowed": tier in ("solo", "pro", "team", "enterprise", "unlimited"),
             }
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('retrofit', _ts_exc)
         deep["license"] = lic_info
         if blocking:
             issues.extend(blocking)
@@ -1781,8 +1786,8 @@ def _resolve_tokensafe_ui_cli_uncached(workspace_dir: str) -> Optional[Tuple[Lis
             cli_js = os.path.join(res.stdout.strip(), "tokensafe-ui", "bin", "cli.js")
             if os.path.isfile(cli_js):
                 return (["node", cli_js], "npm global root")
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('retrofit', _ts_exc)
     return None
 
 

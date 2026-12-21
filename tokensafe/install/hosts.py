@@ -1,4 +1,5 @@
 """Host detection and installation inspection mixin."""
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import hashlib
 import json
@@ -191,7 +192,8 @@ class _HostsMixin:
                             d = fget("json", json).load(f)
                         if isinstance(d, dict) and "tokensafe" in (d.get("mcpServers") or {}):
                             return True
-                    except Exception:
+                    except Exception as _ts_exc:
+                        _ts_record_swallowed('install.hosts', _ts_exc)
                         continue
             return False
         if key == "codex":

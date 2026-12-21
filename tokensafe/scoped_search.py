@@ -3,6 +3,7 @@ TokenSafe Scoped Search Engine.
 High-efficiency, token-bounded symbol and text search across codebases.
 Replaces uncontrolled grep/find commands with bounded, clean, token-efficient results.
 """
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 import os
 import re
 import stat
@@ -987,8 +988,8 @@ class ScopedSearch:
                             coverage_source="fts_trigram",
                         ),
                     }
-            except Exception:
-                pass  # Seamless fallback to disk scan
+            except Exception as _ts_exc:
+                _ts_record_swallowed('scoped_search', _ts_exc)  # Seamless fallback to disk scan
 
         # Identifiers were answered from the AST symbol index before the text
         # corpus; prose that found no declaration continues to the disk walk.
@@ -1104,7 +1105,8 @@ class ScopedSearch:
                                 if len(matches) >= max_results:
                                     stopped_reason = "max_results"
                                     break
-                except Exception:
+                except Exception as _ts_exc:
+                    _ts_record_swallowed('scoped_search', _ts_exc)
                     continue
 
                 if stopped_reason == "time_budget" or len(matches) >= max_results:

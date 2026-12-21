@@ -7,6 +7,7 @@ dependencies: stdlib server, plain HTML/CSS/JS assets shipped in the wheel.
 """
 
 from __future__ import annotations
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import ipaddress
 import json
@@ -175,8 +176,8 @@ def _open_browser(url: str) -> None:
         try:
             import webbrowser
             webbrowser.open(url)
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('panel.__init__', _ts_exc)
 
 
 def run(port: int = 7788, host: str = "127.0.0.1", open_browser: bool = True,
@@ -229,8 +230,8 @@ def run(port: int = 7788, host: str = "127.0.0.1", open_browser: bool = True,
             from . import data
             data.overview()
             data.projects_list()
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('panel.__init__', _ts_exc)
 
     import threading
     threading.Thread(target=_warm, name="panel-warm", daemon=True).start()

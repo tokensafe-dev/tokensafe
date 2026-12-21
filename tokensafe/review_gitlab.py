@@ -12,6 +12,7 @@ Design constraints (deliberate):
 """
 
 from __future__ import annotations
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import base64
 import hashlib
@@ -656,8 +657,8 @@ def handle_pipeline_event(payload: Dict[str, Any], token: Optional[str] = None) 
         _store_for(repo_full).record_pr_event(
             iid, "pipeline", {"status": status, "sha": str(attrs.get("sha") or ""), "id": attrs.get("id")}
         )
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('review_gitlab', _ts_exc)
     return {"processed": True, "repo": repo_full, "mr": iid, "status": status}
 
 

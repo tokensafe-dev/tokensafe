@@ -11,6 +11,7 @@ the fold is idempotent via an in-content marker (KV-cache stable re-runs).
 Cache-aware ROI gate: when the prefix is warm-cached, refuses to mutate
 history if ``suffix_tokens * (M_in - M_cache) >= expected_savings``.
 """
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import os
 from typing import Any, Dict, List, Optional, Tuple
@@ -143,7 +144,7 @@ def fold_aged_thinking(
                 details={"folded": stats["folded"]},
                 measurement="measured",
             )
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('thinking_fold', _ts_exc)
 
     return messages, stats

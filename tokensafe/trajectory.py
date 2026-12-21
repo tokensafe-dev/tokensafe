@@ -6,6 +6,7 @@ self-contained single-file HTML timeline/comparison viewer (zero external assets
 """
 
 from __future__ import annotations
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import datetime
 import hashlib
@@ -349,8 +350,8 @@ def record_trajectory(
             default_db = os.path.join(resolve_data_dir(), "metrics.db")
             if os.path.isfile(default_db):
                 metrics_db_path = default_db
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('trajectory', _ts_exc)
 
     m_res = _load_metrics_steps(metrics_db_path, session_id)
     sources["metrics_db"] = m_res["status"]

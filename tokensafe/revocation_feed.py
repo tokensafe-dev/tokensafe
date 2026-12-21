@@ -11,6 +11,7 @@ a feed with a bad signature is ignored entirely.
 """
 
 from __future__ import annotations
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import base64
 import hashlib
@@ -147,8 +148,8 @@ def _refresh_in_background() -> None:
         global _refreshing
         try:
             refresh()
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('revocation_feed', _ts_exc)
         finally:
             with _refresh_lock:
                 _refreshing = False

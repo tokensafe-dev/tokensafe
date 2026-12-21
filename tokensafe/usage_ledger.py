@@ -11,6 +11,7 @@ from the file name.
 """
 
 from __future__ import annotations
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import json
 import math
@@ -450,8 +451,8 @@ def update_from_transcript(
                         agent=agent,
                         reason="context_drop",
                     )
-                except Exception:
-                    pass
+                except Exception as _ts_exc:
+                    _ts_record_swallowed('usage_ledger', _ts_exc)
             totals["last_context_tokens"] = context
             totals["peak_context_tokens"] = max(totals["peak_context_tokens"], context)
         if miss:

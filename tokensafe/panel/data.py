@@ -8,6 +8,7 @@ counterfactual (estimated/legacy) mass reported separately.
 """
 
 from __future__ import annotations
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import os
 import threading
@@ -312,8 +313,8 @@ def _spend_model(tracker: Any) -> str:
             model = str(row.get("model") or "").strip()
             if model:
                 return model
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('panel.data', _ts_exc)
     return "claude-sonnet"
 
 
@@ -335,8 +336,8 @@ def _live_schema_map() -> Dict[str, Any]:
                     "by_server": by_server,
                     "source": str(snapshot.get("tool_schema_source") or "live_request"),
                 }
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('panel.data', _ts_exc)
         return {"by_server": {}, "source": ""}
 
     return _cached("mcp_live_schema", 30.0, build)

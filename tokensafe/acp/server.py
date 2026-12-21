@@ -22,6 +22,7 @@ commands and secret reads are refused).
 """
 
 from __future__ import annotations
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import json
 import os
@@ -174,8 +175,8 @@ class AcpServer:
             try:
                 self._writer.write(payload + "\n")
                 self._writer.flush()
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('acp.server', _ts_exc)
 
     def _respond(self, request_id: Any, result: Dict[str, Any]) -> None:
         self._write({"jsonrpc": "2.0", "id": request_id, "result": result})
@@ -195,7 +196,8 @@ class AcpServer:
                 continue
             try:
                 message = json.loads(line)
-            except Exception:
+            except Exception as _ts_exc:
+                _ts_record_swallowed('acp.server', _ts_exc)
                 continue
             if isinstance(message, dict):
                 self.handle(message)

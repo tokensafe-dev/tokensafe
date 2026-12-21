@@ -11,6 +11,7 @@ and never raising into a request.
 """
 
 from __future__ import annotations
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import sys
 import threading
@@ -55,8 +56,8 @@ def proxy_log(message: str, context: Optional[Dict[str, Any]] = None) -> None:
         with _PROXY_LOG_LOCK:
             stream.write(line)
             stream.flush()
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('proxy_pkg.logs', _ts_exc)
 
 
 def enable_line_buffered_stdout() -> None:
@@ -70,8 +71,8 @@ def enable_line_buffered_stdout() -> None:
         return
     try:
         stream.reconfigure(line_buffering=True)
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('proxy_pkg.logs', _ts_exc)
 
 
 def scrub_log_should_emit(session_id: str, secret_types: List[str]) -> bool:

@@ -7,6 +7,7 @@ failure instead; callers decide whether to continue unlocked or skip.
 """
 
 from __future__ import annotations
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import time
 from typing import IO
@@ -56,5 +57,5 @@ def unlock_file(handle: IO, kind: str) -> None:
             import msvcrt
             handle.seek(0)
             msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('bounded_flock', _ts_exc)

@@ -10,6 +10,7 @@ Detects competing or stale token-optimization tools installed on the host:
 Identifies orphan hook scripts, MCP server entries, and stale rules files.
 Allows safe cleanup so coding agents run without conflicting middleware.
 """
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import os
 import shutil
@@ -108,8 +109,8 @@ class CompetitorAuditor:
                             for mk in mcp_keys:
                                 if mk in servers:
                                     traces.append({"kind": "mcp_entry", "config": cfg_path, "key": mk})
-                        except Exception:
-                            pass
+                        except Exception as _ts_exc:
+                            _ts_record_swallowed('competitors', _ts_exc)
 
             # 5. Shared rules file references (@RTK.md in ~/.claude/CLAUDE.md)
             markers = spec.get("rule_markers", [])
@@ -121,8 +122,8 @@ class CompetitorAuditor:
                     for m in markers:
                         if m in txt:
                             traces.append({"kind": "rule_reference", "file": claude_md, "marker": m})
-                except Exception:
-                    pass
+                except Exception as _ts_exc:
+                    _ts_record_swallowed('competitors', _ts_exc)
 
             if traces:
                 detected.append({
@@ -149,8 +150,8 @@ class CompetitorAuditor:
                 try:
                     os.remove(h_path)
                     removed.append(h_path)
-                except Exception:
-                    pass
+                except Exception as _ts_exc:
+                    _ts_record_swallowed('competitors', _ts_exc)
 
         # Remove rule files
         for r_path in spec.get("rules", []):
@@ -158,8 +159,8 @@ class CompetitorAuditor:
                 try:
                     os.remove(r_path)
                     removed.append(r_path)
-                except Exception:
-                    pass
+                except Exception as _ts_exc:
+                    _ts_record_swallowed('competitors', _ts_exc)
 
         # Clean markers from ~/.claude/CLAUDE.md
         markers = spec.get("rule_markers", [])
@@ -173,7 +174,7 @@ class CompetitorAuditor:
                     with open(claude_md, "w", encoding="utf-8") as f:
                         f.writelines(new_lines)
                     removed.append(f"{claude_md} (cleaned marker references)")
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('competitors', _ts_exc)
 
         return {"success": True, "removed": removed}

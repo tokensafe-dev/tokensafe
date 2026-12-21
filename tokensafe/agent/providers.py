@@ -13,6 +13,7 @@ with canned SSE fixtures.
 """
 
 from __future__ import annotations
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import json
 import os
@@ -177,8 +178,8 @@ class Provider:
             detail = ""
             try:
                 detail = exc.read().decode("utf-8", "replace")[:600]
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('agent.providers', _ts_exc)
             raise ProviderError(f"{self.config.name} HTTP {exc.code}: {detail or exc.reason}") from exc
         except urllib.error.URLError as exc:
             raise ProviderError(f"{self.config.name} connection failed: {exc.reason}") from exc
@@ -261,7 +262,8 @@ class OpenAICompatibleProvider(Provider):
                 continue
             try:
                 chunk = json.loads(data)
-            except Exception:
+            except Exception as _ts_exc:
+                _ts_record_swallowed('agent.providers', _ts_exc)
                 continue
             if chunk.get("usage"):
                 yield StreamEvent("usage", usage=chunk["usage"])
@@ -352,7 +354,8 @@ class AnthropicProvider(Provider):
                 continue
             try:
                 event = json.loads(data)
-            except Exception:
+            except Exception as _ts_exc:
+                _ts_record_swallowed('agent.providers', _ts_exc)
                 continue
             kind = event.get("type")
             if kind == "content_block_start":

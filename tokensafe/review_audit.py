@@ -6,6 +6,7 @@ spooled: a failed POST never blocks a review or a push.
 """
 
 from __future__ import annotations
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import json
 import os
@@ -79,8 +80,8 @@ def _file_lock(path: str):
             try:
                 import fcntl
                 fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('review_audit', _ts_exc)
             yield
         finally:
             try:

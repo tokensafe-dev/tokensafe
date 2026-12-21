@@ -11,6 +11,7 @@ Truthfulness rules: a failed git call is reported as "unknown" (never
 "clean"), non-existent paths are never invented, gitignored entries are
 filtered out, and a truncated snapshot is explicitly marked as truncated.
 """
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import os
 import re
@@ -60,8 +61,8 @@ def _is_system_or_home_root(p: str) -> bool:
         parent = os.path.dirname(resolved)
         if parent == root and os.path.basename(resolved).lower() in ("users", "home", "var", "usr", "etc"):
             return True
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('snapshot', _ts_exc)
     return False
 
 
@@ -256,8 +257,8 @@ def _get_scripts_summary(workspace_dir: str) -> Optional[str]:
                 for k in ("test", "build", "typecheck", "lint", "dev", "start"):
                     if k in pkg_scripts:
                         scripts.append(f"{k} (`{pkg_scripts[k][:35]}`)")
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('snapshot', _ts_exc)
 
     # Makefile
     make_path = os.path.join(workspace_dir, "Makefile")
@@ -271,8 +272,8 @@ def _get_scripts_summary(workspace_dir: str) -> Optional[str]:
                         targets.append(m.group(1))
             if targets:
                 scripts.extend(targets[:6])
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('snapshot', _ts_exc)
 
     # Python pyproject.toml
     pyproject_path = os.path.join(workspace_dir, "pyproject.toml")
@@ -286,8 +287,8 @@ def _get_scripts_summary(workspace_dir: str) -> Optional[str]:
                 scripts.append("lint (`ruff check`)")
             if "mypy" in text:
                 scripts.append("typecheck (`mypy`)")
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('snapshot', _ts_exc)
 
     return f"Scripts: {', '.join(scripts)}" if scripts else None
 

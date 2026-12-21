@@ -3,6 +3,7 @@ Predictive Dependency Prefetcher: Analyzes code imports in real time
 and attaches minimal signatures of imported symbols to file read responses.
 Eliminates downstream tool calls (read_file) and speeds up agent resolution.
 """
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import os
 import re
@@ -137,8 +138,8 @@ class DependencyPrefetcher:
 
                     if dep_path and os.path.exists(dep_path):
                         results.append({"path": dep_path, "symbols": symbols})
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('dependency_prefetcher', _ts_exc)
 
         return results
 
@@ -205,8 +206,8 @@ class DependencyPrefetcher:
                                 # Function signature
                                 args_list = [a.arg for a in node.args.args]
                                 extracted.append(f"def {node.name}({', '.join(args_list)})")
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('dependency_prefetcher', _ts_exc)
         else:
             # TS/JS interface/class/type/function extraction (brace-depth safe)
             for sym in symbols:

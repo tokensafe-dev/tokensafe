@@ -10,6 +10,7 @@ switching accounts cannot reuse another team's switches.
 """
 
 from __future__ import annotations
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import hashlib
 import json
@@ -251,8 +252,8 @@ class TeamCloudPolicy:
 
                 TeamCache.clear_local_state()
                 team_outbox.drop_all()
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('team_cloud', _ts_exc)
 
     @classmethod
     def clear(cls) -> None:

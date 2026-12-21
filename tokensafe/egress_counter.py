@@ -10,6 +10,7 @@ must never break the network path it observes.
 Storage: <data_dir>/egress.json — {"YYYY-MM-DD": {"telemetry": M}}
 (only the trailing 14 days are kept to bound the file size).
 """
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 import datetime
 import json
 import os
@@ -56,8 +57,8 @@ def increment(kind: str) -> None:
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(data, f)
             os.replace(tmp, path)
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('egress_counter', _ts_exc)
 
 
 def today_counts() -> Dict[str, int]:

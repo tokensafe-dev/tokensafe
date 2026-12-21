@@ -12,6 +12,7 @@ seeds the *content* layer only. It never marks those bytes as delivered, and a
 pointer is therefore not offered — the model is told to skip the read, not told
 it already has the text.
 """
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import json
 import os
@@ -79,7 +80,8 @@ def _iter_jsonl(path: str):
                     continue
                 try:
                     yield json.loads(line)
-                except Exception:
+                except Exception as _ts_exc:
+                    _ts_record_swallowed('delegation', _ts_exc)
                     continue
     except OSError:
         return
@@ -187,8 +189,8 @@ def remember(session_id: str, digest: Dict[str, Any]) -> None:
         return
     try:
         _write_atomic(digest_path(session_id), json.dumps(digest, ensure_ascii=False))
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('delegation', _ts_exc)
 
 
 def take(session_id: str) -> Optional[Dict[str, Any]]:
@@ -201,8 +203,8 @@ def take(session_id: str) -> Optional[Dict[str, Any]]:
         return None
     try:
         os.unlink(path)
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('delegation', _ts_exc)
     if not isinstance(data, dict):
         return None
     return data

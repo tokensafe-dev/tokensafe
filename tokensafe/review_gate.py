@@ -16,6 +16,7 @@ hosted-only (TokenSafe Cloud Team/Enterprise):
 """
 
 from __future__ import annotations
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import hashlib
 import json
@@ -288,8 +289,8 @@ def _collect_recorded_oumv_evidence(
         try:
             from tokensafe.error_telemetry import record_swallowed
             record_swallowed("review_gate.verify_ledger", exc)
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('review_gate', _ts_exc)
 
     remaining = [t for t in targets if t not in found]
     if not remaining:
@@ -311,8 +312,8 @@ def _collect_recorded_oumv_evidence(
         try:
             from tokensafe.error_telemetry import record_swallowed
             record_swallowed("review_gate.recorded_events", exc)
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('review_gate', _ts_exc)
         return found
 
     now = time.time()
@@ -331,7 +332,8 @@ def _collect_recorded_oumv_evidence(
             break
         try:
             details = json.loads(row["details"] or "{}")
-        except Exception:
+        except Exception as _ts_exc:
+            _ts_record_swallowed('review_gate', _ts_exc)
             continue
         if not isinstance(details, dict) or not details.get("live"):
             continue
@@ -798,7 +800,8 @@ def build_critic_bundle(
                     ensure_ascii=False,
                 )
             )
-        except Exception:
+        except Exception as _ts_exc:
+            _ts_record_swallowed('review_gate', _ts_exc)
             continue
 
     if brief_blocks:
@@ -1031,8 +1034,8 @@ def _store_critic_cache(key: str, status: str, findings: List[ReviewFinding]) ->
                 ordered = sorted(data.items(), key=lambda kv: float((kv[1] or {}).get("ts") or 0), reverse=True)
                 data = dict(ordered[:_CRITIC_CACHE_MAX_ENTRIES])
             write_text_atomic(path, json.dumps(data, ensure_ascii=False, separators=(",", ":")))
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('review_gate', _ts_exc)
 
 
 def run_semantic_critic(
@@ -1089,8 +1092,8 @@ def run_semantic_critic(
                 if parsed_ok and cache_key:
                     _store_critic_cache(cache_key, status, findings)
                 return status, findings
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('review_gate', _ts_exc)
 
     return "unavailable", []
 
@@ -1225,10 +1228,10 @@ def _persist_decision(
 
             enqueue_cloud(store, chained, cfg)
             enqueue_sink(store, chained, cfg)
-        except Exception:
-            pass
-    except Exception:
-        pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('review_gate', _ts_exc)
+    except Exception as _ts_exc:
+        _ts_record_swallowed('review_gate', _ts_exc)
 
 
 def _populate_evidence_unknowns(

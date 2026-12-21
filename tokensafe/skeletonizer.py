@@ -3,6 +3,7 @@ Zero-LLM AST Skeletonizer: Folds implementation bodies into lightweight signatur
 for Python, TypeScript, JavaScript, Go, and C-like languages.
 Includes mtime-based incremental caching for 0.05ms retrieval of unchanged files.
 """
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import os
 import re
@@ -1066,8 +1067,8 @@ class Skeletonizer:
                             and meta.get("code") == cls._code_version()):
                         # Cache hit! Return immediately in 0.05ms
                         return skeleton_path, meta.get("orig_tokens", 0), meta.get("skel_tokens", 0)
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('skeletonizer', _ts_exc)
 
         # 2. Cache miss: Read and parse
         try:

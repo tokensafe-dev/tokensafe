@@ -9,6 +9,7 @@ the proxy run the payload through this best-effort repairer first.
 Standard library only. Every stage is tried strictly: a repaired candidate is
 accepted only when `json.loads` really accepts it — no fabricated output.
 """
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import json
 import re
@@ -28,8 +29,8 @@ def parse_tool_arguments(raw: Any) -> Optional[dict]:
     try:
         val = json.loads(s)
         return val if isinstance(val, dict) else None
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('json_repair', _ts_exc)
     repaired = repair_json(s)
     if repaired is None:
         return None
@@ -123,7 +124,8 @@ def repair_json(s: str) -> Optional[str]:
         try:
             json.loads(cand)
             return cand
-        except Exception:
+        except Exception as _ts_exc:
+            _ts_record_swallowed('json_repair', _ts_exc)
             continue
 
     # Truncation fallback (TRUE last resort — every closer-appending and
@@ -143,7 +145,8 @@ def repair_json(s: str) -> Optional[str]:
             try:
                 json.loads(cand)
                 return cand
-            except Exception:
+            except Exception as _ts_exc:
+                _ts_record_swallowed('json_repair', _ts_exc)
                 continue
     return None
 

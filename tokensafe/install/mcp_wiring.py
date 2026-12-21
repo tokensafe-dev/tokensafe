@@ -1,4 +1,5 @@
 """MCP config, plugin manifest, and proxy wiring mixin."""
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import hashlib
 import json
@@ -155,8 +156,8 @@ class _McpWiringMixin:
             backup.setdefault("claude_code", {})["ANTHROPIC_BASE_URL"] = previous
             with open(backup_path, "w", encoding="utf-8") as f:
                 fget("json", json).dump(backup, f)
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('install.mcp_wiring', _ts_exc)
         env[cls.PROXY_ENV_KEY] = cls.PROXY_BASE_URL
         data["env"] = env
         cls._atomic_write_json(config_file, data)
@@ -389,8 +390,8 @@ class _McpWiringMixin:
         except Exception as e:
             try:
                 fget("sys", sys).stderr.write(f"[TokenSafe] WARN: proxy route registration failed ({label}): {e}\n")
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('install.mcp_wiring', _ts_exc)
             return False
 
     @classmethod
@@ -1296,14 +1297,14 @@ WantedBy=default.target
                 try:
                     fget("subprocess", subprocess).run(["schtasks", "/Run", "/TN", cls._TASK_NAME],
                                    capture_output=True, text=True, timeout=30)
-                except Exception:
-                    pass
+                except Exception as _ts_exc:
+                    _ts_record_swallowed('install.mcp_wiring', _ts_exc)
             return True, f"Task Scheduler logon task installed ({vbs_path})"
         # Degraded: at least run it now. It survives this session, not a logoff.
         try:
             fget("subprocess", subprocess).run([wscript, vbs_path], capture_output=True, text=True, timeout=20)
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('install.mcp_wiring', _ts_exc)
         return False, (
             f"schtasks refused the logon task ({create_err or 'no output'}); "
             "the proxy was started now but nothing keeps it alive after a logoff"
@@ -1320,15 +1321,15 @@ WantedBy=default.target
                                  capture_output=True, text=True, timeout=20)
             if res.returncode == 0:
                 removed.append("logon task")
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('install.mcp_wiring', _ts_exc)
         for path in (vbs_path, cmd_path):
             try:
                 if fget("os", os).path.exists(path):
                     fget("os", os).remove(path)
                     removed.append(fget("os", os).path.basename(path))
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('install.mcp_wiring', _ts_exc)
         return True, ("removed " + ", ".join(removed)) if removed else "no daemon installed"
 
     @classmethod
@@ -1414,8 +1415,8 @@ WantedBy=default.target
                 with open(settings_path, "r", encoding="utf-8") as f:
                     env = (fget("json", json).load(f) or {}).get("env") or {}
                     env_present = env.get(cls.PROXY_ENV_KEY)
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('install.mcp_wiring', _ts_exc)
         heartbeat_age = None
         try:
             from tokensafe.paths import resolve_data_dir
@@ -1423,8 +1424,8 @@ WantedBy=default.target
             if fget("os", os).path.exists(marker):
                 with open(marker, "r", encoding="utf-8") as f:
                     heartbeat_age = int(fget("time", time).time()) - int(f.read().strip() or 0)
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('install.mcp_wiring', _ts_exc)
         # The daemon rewrites `.proxy_active` on every model request, so that
         # stamp is the real last-traffic time. proxy.log only gets a line when
         # the proxy CHANGES something (a fold, a quarantine, an image shrink):
@@ -1438,8 +1439,8 @@ WantedBy=default.target
                 log_path = fget("os", os).path.join(resolve_data_dir(), "proxy.log")
                 if fget("os", os).path.exists(log_path):
                     traffic_age = int(fget("time", time).time() - fget("os", os).path.getmtime(log_path))
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('install.mcp_wiring', _ts_exc)
         return {
             "health": cls.proxy_health(),
             "opted_out": cls.proxy_opted_out(),
@@ -1548,8 +1549,8 @@ WantedBy=default.target
                 print(f"    {DIM}Rollback: tokensafe proxy off{RESET}")
             else:
                 print(f"  {YELLOW}⚠{RESET} TokenSafe proxy did not answer — run {BOLD}tokensafe proxy on{RESET} to retry.")
-        except Exception:
-            pass  # fail-open: a proxy problem never breaks install/update
+        except Exception as _ts_exc:
+            _ts_record_swallowed('install.mcp_wiring', _ts_exc)  # fail-open: a proxy problem never breaks install/update
 
     @classmethod
     def install_mcp_config(cls, agent_key: str) -> Tuple[bool, str]:
@@ -1574,8 +1575,8 @@ WantedBy=default.target
                         fget("_remove_dir_link", _remove_dir_link)(legacy)
                     elif fget("os", os).path.isdir(legacy) and cls._legacy_plugin_owned(legacy):
                         cls._remove_path_safely(legacy)
-                except Exception:
-                    pass
+                except Exception as _ts_exc:
+                    _ts_record_swallowed('install.mcp_wiring', _ts_exc)
             # One registration only. A plugin named `tokensafe` that also declares
             # an MCP server named `tokensafe` is mounted by Antigravity as
             # `tokensafe_tokensafe` (`mcp_tokensafe_tokensafe_*` tools) — and next
@@ -1977,8 +1978,8 @@ WantedBy=default.target
                         content = cls._clean_codex_orphans(content)
                         content = cls._CODEX_SECTION_RE.sub("", content)
                         cls._atomic_write_text(config_file, content.strip() + "\n" if content.strip() else "")
-                except Exception:
-                    pass
+                except Exception as _ts_exc:
+                    _ts_record_swallowed('install.mcp_wiring', _ts_exc)
 
             if "skills_path" in info:
                 cls._remove_skills(info["skills_path"])
@@ -2118,7 +2119,8 @@ WantedBy=default.target
                     with open(config_path, "w", encoding="utf-8") as f:
                         fget("json", json).dump(data, f, indent=2)
                     removed = True
-            except Exception:
+            except Exception as _ts_exc:
+                _ts_record_swallowed('install.mcp_wiring', _ts_exc)
                 continue
         return removed
 
@@ -2172,7 +2174,8 @@ WantedBy=default.target
             try:
                 with open(cfg_path, "r", encoding="utf-8") as handle:
                     peek = fget("json", json).load(handle)
-            except Exception:
+            except Exception as _ts_exc:
+                _ts_record_swallowed('install.mcp_wiring', _ts_exc)
                 continue
             if isinstance(peek, dict):
                 disabled = peek.get("disabledMcpServers")
@@ -2321,7 +2324,8 @@ WantedBy=default.target
                     _kimi_changed, kimi_ready = _rewrite_mcp_servers(manifest)
                 _fix_commands(manifest)
                 cls._write_file_safely(path, fget("json", json).dumps(manifest, indent=2) + "\n")
-            except Exception:
+            except Exception as _ts_exc:
+                _ts_record_swallowed('install.mcp_wiring', _ts_exc)
                 continue
         return rewrote_mcp or kimi_ready
 
@@ -2532,6 +2536,7 @@ WantedBy=default.target
                         "action": "upgraded" if already_installed else "installed",
                         "npm": npm_bin,
                     }
-            except Exception:
+            except Exception as _ts_exc:
+                _ts_record_swallowed('install.mcp_wiring', _ts_exc)
                 continue
         return {"ok": False, "action": "skipped"}

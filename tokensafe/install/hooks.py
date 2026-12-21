@@ -1,4 +1,5 @@
 """Hook configuration, skill symlink, and rule injection mixin."""
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import hashlib
 import json
@@ -453,8 +454,8 @@ class _HooksMixin:
                 try:
                     fget("os", os).remove(config_file)
                     return True, "Removed hooks from ~/.kimi-code/config.toml (file removed)"
-                except Exception:
-                    pass
+                except Exception as _ts_exc:
+                    _ts_record_swallowed('install.hooks', _ts_exc)
 
             if not removed:
                 return True, "No TokenSafe hooks in config.toml"
@@ -638,14 +639,14 @@ class _HooksMixin:
                     fget("os", os).unlink(target_path)
                 else:
                     fget("shutil", shutil).rmtree(fget("_win_long", _win_long)(target_path))
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('install.hooks', _ts_exc)
         if allow_symlink:
             try:
                 fget("os", os).symlink(source_path, target_path)
                 return True
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('install.hooks', _ts_exc)
         try:
             fget("shutil", shutil).copytree(
                 fget("_win_long", _win_long)(source_path), fget("_win_long", _win_long)(target_path),
@@ -755,8 +756,8 @@ class _HooksMixin:
             try:
                 fget("os", os).remove(file_path)
                 return True
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('install.hooks', _ts_exc)
 
         try:
             with open(file_path, "w", encoding="utf-8") as f:

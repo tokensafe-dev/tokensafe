@@ -1,4 +1,5 @@
 """Scoped search, batch search, repo map, and dependency query handlers."""
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import atexit
 from collections import OrderedDict
@@ -225,7 +226,8 @@ def _search_skeleton_block(matches, base_dir, budget_bytes, top_n):
         abs_path = rel if fget("os", os).path.isabs(rel) else fget("os", os).path.join(base_dir, rel)
         try:
             text, _orig_t, _skel_t, _source = fget("_default_read_text", _default_read_text)(abs_path)
-        except Exception:
+        except Exception as _ts_exc:
+            _ts_record_swallowed('mcp.search_tools', _ts_exc)
             continue
         if not text:
             continue
@@ -256,7 +258,8 @@ def _warm_delivered_from_search(warmed) -> None:
                 abs_path, "", "signature", AgentFirewall._file_content_hash(abs_path)
             )
             AgentFirewall.record_cache(session_id=session_id, file_path=abs_path, content=text)
-        except Exception:
+        except Exception as _ts_exc:
+            _ts_record_swallowed('mcp.search_tools', _ts_exc)
             continue
 
 
@@ -918,8 +921,8 @@ def handle_get_architecture_graph(name: str, args: dict, tracker: Any, quota: di
     )
     try:
         fget("TeamCache", TeamCache).put("arch_index", fp, fget("json", json).dumps(payload, ensure_ascii=False, default=str))
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('mcp.search_tools', _ts_exc)
     return {"content": [{"type": "text", "text": fget("json", json).dumps(payload, indent=2, ensure_ascii=False)}]}
 
 
@@ -971,8 +974,8 @@ def handle_get_api_surface(name: str, args: dict, tracker: Any, quota: dict, is_
     )
     try:
         fget("TeamCache", TeamCache).put("arch_index", fp, surface_md[:200000])
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('mcp.search_tools', _ts_exc)
     return {"content": [{"type": "text", "text": surface_md}]}
 
 
@@ -1082,8 +1085,8 @@ def handle_list_dir(name: str, args: dict, tracker: Any, quota: dict, is_quota_e
                 optimized_tokens=0,
                 details={"view": "tree"},
             )
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('mcp.search_tools', _ts_exc)
     tree_tokens = fget("count_tokens", count_tokens)(tree_output)
     # Estimate equivalent tokens from multiple verbose ls -la calls (at least ~800 tokens)
     est_orig_tokens = tree_tokens * 6  # counterfactual multiplier, labelled estimated; no constant floor

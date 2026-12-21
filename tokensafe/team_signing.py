@@ -11,6 +11,7 @@ register the key; the server keeps accepting legacy unsigned entries.
 """
 
 from __future__ import annotations
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import base64
 import hashlib
@@ -170,8 +171,8 @@ def _register(cloud_url: str, lic_key: str, identity: Dict[str, Any]) -> bool:
         # once per process instead of retrying the same dead key forever.
         if exc.code == 400:
             _rotation_blocked.add(cache_key)
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('team_signing', _ts_exc)
     return False
 
 

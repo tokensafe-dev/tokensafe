@@ -11,6 +11,7 @@ critical-path patterns to classify changes into:
 """
 
 from __future__ import annotations
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import hashlib
 import os
@@ -763,8 +764,8 @@ def _find_routes_for_files(workspace: str, graph: Any, rel_paths: Sequence[str])
                         "line": h.line,
                         "handler": h.handler,
                     })
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('review_router', _ts_exc)
     return routes
 
 

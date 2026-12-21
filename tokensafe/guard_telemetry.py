@@ -8,6 +8,7 @@ doctor` prints the ratio.
 
 Fail-open on every path: telemetry must never block a tool call.
 """
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import json
 import os
@@ -68,8 +69,8 @@ def record_scan(agent: str, decision: str = "allow", check: str = "") -> None:
                         lock_fh.seek(0)
                         msvcrt.locking(lock_fh.fileno(), msvcrt.LK_LOCK, 1)
                         _locked_win = True
-                except Exception:
-                    pass
+                except Exception as _ts_exc:
+                    _ts_record_swallowed('guard_telemetry', _ts_exc)
                 state = _read(path)
                 agents = state.get("agents")
                 if not isinstance(agents, dict):
@@ -104,8 +105,8 @@ def record_scan(agent: str, decision: str = "allow", check: str = "") -> None:
                         msvcrt.locking(lock_fh.fileno(), msvcrt.LK_UNLCK, 1)
                     except Exception:
                         pass
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('guard_telemetry', _ts_exc)
 
 
 def snapshot() -> Dict[str, Any]:

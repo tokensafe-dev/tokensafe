@@ -1,6 +1,7 @@
 """Auto-modularized CLI command handlers for ``tokensafe.cli``."""
 
 from __future__ import annotations
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 from typing import Any, List
 
@@ -40,8 +41,8 @@ def handle_guard(command: str, args: List[str], cli: Any) -> None:
                 res = TokenSafeGuard.inspect_file_write(target_path, content)
                 if res.blocked:
                     violations.append((os.path.basename(target_path), res.check_name, res.reason))
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('commands.misc', _ts_exc)
         else:
             for root, dirs, files in os.walk(target_path):
                 dirs[:] = [d for d in dirs if d not in (".git", "node_modules", "dist", "build", ".next", ".venv", "venv", "__pycache__")]
@@ -56,8 +57,8 @@ def handle_guard(command: str, args: List[str], cli: Any) -> None:
                             if res.blocked:
                                 rel_p = os.path.relpath(full_p, target_path)
                                 violations.append((rel_p, res.check_name, res.reason))
-                        except Exception:
-                            pass
+                        except Exception as _ts_exc:
+                            _ts_record_swallowed('commands.misc', _ts_exc)
         if not violations:
             print(f"  \033[32m✔ All {files_scanned} files passed TokenSafe Guard audit cleanly! Zero secret fallbacks or SQLi.\033[0m\n")
         else:
@@ -387,8 +388,8 @@ def handle_doctor(command: str, args: List[str], cli: Any) -> None:
                 print(f"  \033[32m✔\033[0m {prefix} .tokensafe/ ignore rules in {path}")
             for msg in gi_fix.get("skipped", []):
                 print(f"  \033[33m⚠\033[0m {msg}")
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('commands.misc', _ts_exc)
         print()
     print(EnvironmentAuditor.format_cli_report())
     # Guard coverage: scanned vs blocked, so "nothing to block" is distinguishable
@@ -398,8 +399,8 @@ def handle_doctor(command: str, args: List[str], cli: Any) -> None:
         print("\n\033[1m\033[36m\U0001f6e1\ufe0f GUARD SCANS \U0001f6e1\ufe0f\033[0m")
         print("  " + _guard_scan_line())
         print()
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('commands.misc', _ts_exc)
     # MCP registration: which tool prefix the host actually exposes, and how
     # many calls the server answered with `unknown tool` in the last 7 days.
     try:
@@ -410,8 +411,8 @@ def handle_doctor(command: str, args: List[str], cli: Any) -> None:
             from tokensafe.metrics import MetricsTracker as _MT
             from tokensafe.timeutil import utc_cutoff_iso as _cutoff
             _unknown = _MT().count_all_events("UNKNOWN_TOOL", _cutoff(days=7))
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('commands.misc', _ts_exc)
         print("\n\033[1m\033[36m\U0001f50c MCP REGISTRATION \U0001f50c\033[0m")
         print(f"  Antigravity tool prefix: {_prefixes}")
         print(f"  unknown tool calls (7d): {_unknown}")
@@ -422,8 +423,8 @@ def handle_doctor(command: str, args: List[str], cli: Any) -> None:
         if _unknown:
             print("  \033[33m\u26a0\033[0m The host advertised a tool name the server does not know \u2014 check the prefix above")
         print()
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('commands.misc', _ts_exc)
     # Duplicate MCP registrations for one host: hygiene, not token savings.
     try:
         from tokensafe import mcp_duplicates as _mcp_dups
@@ -431,8 +432,8 @@ def handle_doctor(command: str, args: List[str], cli: Any) -> None:
         print("\n\033[1m\033[36m\U0001f9f9 DUPLICATE MCP SERVERS \U0001f9f9\033[0m")
         print(_mcp_dups.format_duplicates(_dups))
         print()
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('commands.misc', _ts_exc)
     # Project .gitignore audit: warn when review.json/team.json are masked
     # by a blanket .tokensafe/ rule or when local artifacts are exposed.
     try:
@@ -463,8 +464,8 @@ def handle_doctor(command: str, args: List[str], cli: Any) -> None:
                 elif a.startswith("--url="):
                     probe_url = a.split("=", 1)[1]
             print(format_report(run_prod_doctor(os.getcwd(), url=probe_url)))
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('commands.misc', _ts_exc)
 
     # Honest per-host feature matrix: what is enforced vs merely available.
     try:
@@ -485,8 +486,8 @@ def handle_doctor(command: str, args: List[str], cli: Any) -> None:
                     flags.append(label)
             print(f"  {row['host']:<15} {' · '.join(flags) if flags else 'MCP/rules only'}")
         print()
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('commands.misc', _ts_exc)
 
     conflicts = CompetitorAuditor.audit()
     if conflicts:
@@ -510,8 +511,8 @@ def handle_doctor(command: str, args: List[str], cli: Any) -> None:
             print(f"\n\033[1m\033[33m⚡ SWALLOWED SUBSYSTEM ERRORS ({err_sum['total']}) ⚡\033[0m")
             for sub, count in list(err_sum["counts"].items())[:6]:
                 print(f"  • {sub}: {count}")
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('commands.misc', _ts_exc)
 def handle_web(command: str, args: List[str], cli: Any) -> None:
     sys, os, re, json, shutil, shlex, subprocess, time = (
         cli.sys, cli.os, cli.re, cli.json, cli.shutil, cli.shlex, cli.subprocess, cli.time

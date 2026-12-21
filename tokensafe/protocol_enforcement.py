@@ -10,6 +10,7 @@ Mode precedence: ``TOKENSAFE_MCP_ENFORCEMENT`` env > ``data/config.json``
 ``mcp_enforcement`` > ``advise``. Every entry point is fail-open: a broken
 config or metrics DB must never block the host.
 """
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import json
 import os
@@ -267,8 +268,8 @@ def _record(tracker: Optional[Any], session_id: str, event_type: str,
             details=details or {},
             measurement="estimated",
         )
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('protocol_enforcement', _ts_exc)
 
 
 def _allow() -> Dict[str, Any]:
@@ -302,10 +303,10 @@ def mark_mcp_server_alive(workspace: str = "") -> None:
             try:
                 with open(path, "w", encoding="utf-8") as f:
                     f.write(str(time.time()))
-            except Exception:
-                pass
-    except Exception:
-        pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('protocol_enforcement', _ts_exc)
+    except Exception as _ts_exc:
+        _ts_record_swallowed('protocol_enforcement', _ts_exc)
 
 
 def mcp_alive_since(timestamp: float, workspace: str = "") -> bool:
@@ -314,8 +315,8 @@ def mcp_alive_since(timestamp: float, workspace: str = "") -> bool:
         for path in _alive_markers(workspace):
             if os.path.isfile(path) and os.path.getmtime(path) >= float(timestamp or 0):
                 return True
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('protocol_enforcement', _ts_exc)
     return False
 
 
@@ -359,8 +360,8 @@ def _count_denials(tracker: Optional[Any], session_id: str) -> int:
         counter = getattr(tr, "count_events_by_action", None)
         if callable(counter):
             return int(counter(session_id, _EVENT_BYPASS, "deny") or 0)
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('protocol_enforcement', _ts_exc)
     return _count(tr, session_id, _EVENT_BYPASS)
 
 
@@ -378,8 +379,8 @@ def _should_degrade(tracker: Optional[Any], session_id: str, kind: str,
     try:
         if tr is not None and tr.get_last_event(session_id, _EVENT_DEGRADED):
             return True
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('protocol_enforcement', _ts_exc)
     if denials < _options()["max_denials_before_degrade"]:
         return False
     _record(tr, session_id, _EVENT_DEGRADED, details={"kind": kind, "denials": denials})
@@ -1392,8 +1393,8 @@ def _gc_session_markers(max_age_sec: float = 3 * 86400) -> None:
                 pass
         for log_name in ("mcp.log", "proxy.log"):
             _rotate_log_if_large(os.path.join(ddir, log_name))
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('protocol_enforcement', _ts_exc)
 
 
 def note_session_start(session_id: str, workspace: str = "",
@@ -1415,8 +1416,8 @@ def note_session_start(session_id: str, workspace: str = "",
                 "mode": enforcement_mode(),
             }),
         )
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('protocol_enforcement', _ts_exc)
 
 
 def session_start_epoch(session_id: str, tracker: Optional[Any] = None) -> float:
@@ -1449,8 +1450,8 @@ def write_audit_note(workspace: str, summary: Dict[str, Any]) -> None:
     try:
         from tokensafe.atomic_io import write_text_atomic
         write_text_atomic(_audit_note_path(workspace), json.dumps(summary, ensure_ascii=False))
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('protocol_enforcement', _ts_exc)
 
 
 def consume_audit_note(workspace: str) -> str:

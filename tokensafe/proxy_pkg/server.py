@@ -1,4 +1,5 @@
 """HTTP proxy daemon, bind/origin security, request handler, and entrypoint."""
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ipaddress
@@ -324,8 +325,8 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
         try:
             ctx = getattr(self, "_log_ctx", None)
             proxy_log(message, ctx if isinstance(ctx, dict) else None)
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('proxy_pkg.server', _ts_exc)
 
     def _set_log_ctx(self, **fields: Any) -> None:
         """Record session/model/provider/upstream for later log lines."""
@@ -647,8 +648,8 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
         except Exception as e:
             try:
                 sys.stderr.write(_debug_payload_line("translate fail", payload, preview_chars=800))
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('proxy_pkg.server', _ts_exc)
             self._send_json_error(400, f"Failed to translate Anthropic payload: {e}")
             return False
         self._client_shape = "anthropic"
@@ -682,8 +683,8 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
         except Exception as e:
             try:
                 sys.stderr.write(_debug_payload_line("responses translate fail", payload, preview_chars=800))
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('proxy_pkg.server', _ts_exc)
             self._send_json_error(400, f"Failed to translate Responses payload: {e}")
             return False
         self._client_shape = "responses"
@@ -792,8 +793,8 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
             marker = fget("os", os).path.join(fget("resolve_data_dir", resolve_data_dir)(), ".proxy_active")
             with open(marker, "w", encoding="utf-8") as f:
                 f.write(str(int(__import__("time").time())))
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('proxy_pkg.server', _ts_exc)
         fget("_rotate_proxy_log_if_needed", _rotate_proxy_log_if_needed)()
 
     def _read_request_body(self) -> bytes:
@@ -1033,8 +1034,8 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                             details={"where": wg.get("blocked_where"),
                                      "reason": (wg.get("reason") or "")[:200]},
                         )
-                    except Exception:
-                        pass
+                    except Exception as _ts_exc:
+                        _ts_record_swallowed('proxy_pkg.server', _ts_exc)
                     self._log(f"Wire guard blocked request ({wg.get('blocked_where')}).")
                     self._send_json_error(400, wg.get("reason") or "Blocked by TokenSafe Wire Guard")
                     return
@@ -1049,11 +1050,11 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                             details={"quarantined": wg["quarantined"],
                                      "findings": (wg.get("findings") or [])[:5]},
                         )
-                    except Exception:
-                        pass
+                    except Exception as _ts_exc:
+                        _ts_record_swallowed('proxy_pkg.server', _ts_exc)
                     self._log(f"Wire guard quarantined {wg['quarantined']} tool result(s).")
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('proxy_pkg.server', _ts_exc)
 
         # 1.4 Proxy image shrink: a screenshot is resent every turn, so an
         #     oversized image is rewritten once here — same picture, fewer
@@ -1080,10 +1081,10 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                                      "omitted": omitted,
                                      "blocks": img_stats["details"]},
                         )
-                    except Exception:
-                        pass
-            except Exception:
-                pass
+                    except Exception as _ts_exc:
+                        _ts_record_swallowed('proxy_pkg.server', _ts_exc)
+            except Exception as _ts_exc:
+                _ts_record_swallowed('proxy_pkg.server', _ts_exc)
 
         # 1.5 Tool Result Ledger: fold aged, oversized tool results into compact
         #     anchors + local archive (idempotent via marker; cache-aware ROI gate).
@@ -1103,8 +1104,8 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                         f"Tool Result Ledger: folded {ledger_stats['folded']} result(s), "
                         f"~{ledger_stats['saved_tokens']} input tokens lighter."
                     )
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('proxy_pkg.server', _ts_exc)
 
         # 1.52 User image Ledger: an attachment from turn 1 is re-sent on every
         #      later request. Outside the recent window it becomes a deterministic
@@ -1126,8 +1127,8 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                         f"User image Ledger: folded {img_fold_stats['folded']} image(s), "
                         f"~{img_fold_stats['saved_tokens']} input tokens lighter."
                     )
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('proxy_pkg.server', _ts_exc)
 
         # 1.55 String Catalog Policy: a tool result that is an i18n catalog is
         #      replaced by a digest immediately, regardless of age. This is the
@@ -1142,8 +1143,8 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                         f"String catalogs: folded {catalog_stats['folded']} result(s), "
                         f"~{catalog_stats['saved_tokens']} input tokens lighter."
                     )
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('proxy_pkg.server', _ts_exc)
 
         # 1.56 OUMV read advisory: the result that just came back is a whole file
         #      in a stack OUMV can answer without re-reading it. Appended to the
@@ -1163,8 +1164,8 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                         f"OUMV advisory: {oumv_nudge_stats.get('provider')}/"
                         f"{oumv_nudge_stats.get('framework')} read result annotated."
                     )
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('proxy_pkg.server', _ts_exc)
 
         # 1.6 Aged Thinking Fold (enabled by default; opt-out TOKENSAFE_FOLD_THINKING=0):
         #     collapse extended-thinking payloads of aged assistant turns into
@@ -1184,8 +1185,8 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                         f"Aged thinking folded: {think_stats['folded']} turn(s), "
                         f"~{think_stats['saved_tokens']} input tokens lighter."
                     )
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('proxy_pkg.server', _ts_exc)
 
         # 2. Ingress Optimization: REPLACE the last message with its TOCP form
         #    ONLY when the latest message is an actual user prompt (never mutate an
@@ -1238,8 +1239,8 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                             )
                             from tokensafe.telemetry_sync import TelemetrySync
                             TelemetrySync.sync_background(throttle_seconds=5.0)
-                        except Exception:
-                            pass
+                        except Exception as _ts_exc:
+                            _ts_record_swallowed('proxy_pkg.server', _ts_exc)
                     else:
                         # Compact only the user's own text; synthetic frames are
                         # reattached verbatim, never fed to the compactor.
@@ -1280,8 +1281,8 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                                 )
                                 from tokensafe.telemetry_sync import TelemetrySync
                                 TelemetrySync.sync_background(throttle_seconds=5.0)
-                            except Exception:
-                                pass
+                            except Exception as _ts_exc:
+                                _ts_record_swallowed('proxy_pkg.server', _ts_exc)
         # 3. Automatic Architecture Awareness & OUMV Capability Matrix (deterministic
         #    across turns for the active workspace so KV-cache prefixes stay identical).
         #    Two request shapes carry the system prompt differently: OpenAI puts it in
@@ -1343,8 +1344,8 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                     fget("prepend_system_context", prepend_system_context)(
                         payload, messages, _wanted, shape=getattr(self, "_client_shape", "") or ""
                     )
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('proxy_pkg.server', _ts_exc)
 
         # 4.5 Effort Clamp: reduce Z.ai/Anthropic default `max` effort on
         #     tool-continuation ("low") and routine ("medium") turns.
@@ -1394,8 +1395,8 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                                      "calls": budget["state"].get("calls"),
                                      "est_tokens": budget["state"].get("est_tokens")},
                         )
-                    except Exception:
-                        pass
+                    except Exception as _ts_exc:
+                        _ts_record_swallowed('proxy_pkg.server', _ts_exc)
                 elif budget["decision"] == "exhausted":
                     # One last attempt: a harder fold of the aged tail, then decide.
                     req_after = req_tokens
@@ -1434,13 +1435,13 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                                          "calls": budget["state"].get("calls"),
                                          "est_tokens": budget["state"].get("est_tokens")},
                             )
-                        except Exception:
-                            pass
+                        except Exception as _ts_exc:
+                            _ts_record_swallowed('proxy_pkg.server', _ts_exc)
                         self._log(f"Session budget stop ({budget['kind']}): {budget['reason']}")
                         self._send_json_error(429, session_budgets.stop_message(budget["kind"], budget["reason"]))
                         return
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('proxy_pkg.server', _ts_exc)
 
         # 5.5 Session-stable tool pruning (opt-in, TOKENSAFE_TOOL_PRUNING=1):
         #     relevance subset chosen once per pseudo-session and kept
@@ -1460,8 +1461,8 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                     payload["tools"] = pruned_tools
                     sent_tool_names = {n for n in (_tool_name(t) for t in pruned_tools) if n}
                     self._log(f"Tool pruning: {prune_meta.get('pool')} → {prune_meta.get('subset')} tools (session-stable).")
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('proxy_pkg.server', _ts_exc)
 
         # 6. Prompt Cache Prefix & Tool Normalization (multi-breakpoint + deterministic ordering)
         if not is_quota_exceeded:
@@ -1644,8 +1645,8 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                                                  "kinds": wire_buf.kinds[:5],
                                                  "reasons": wire_buf.reasons[:3]},
                                     )
-                            except Exception:
-                                pass
+                            except Exception as _ts_exc:
+                                _ts_record_swallowed('proxy_pkg.server', _ts_exc)
                     # Parse the trailing usage from every dialect: a passthrough
                     # stream (openai client -> openai upstream) carries its usage
                     # chunk too, and skipping it left cache telemetry blind on
@@ -1700,8 +1701,8 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                                     input_is_uncached=sse_uncached,
                                     session_id=proxy_session_id,
                                 )
-                    except Exception:
-                        pass
+                    except Exception as _ts_exc:
+                        _ts_record_swallowed('proxy_pkg.server', _ts_exc)
                     self._note_access(resp.status)
                 else:
                     resp_data = resp.read()
@@ -1712,8 +1713,8 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                                 _translate_anthropic_json_to_openai(raw_json, str(payload.get("model") or "")),
                                 ensure_ascii=False,
                             ).encode("utf-8")
-                        except Exception:
-                            pass
+                        except Exception as _ts_exc:
+                            _ts_record_swallowed('proxy_pkg.server', _ts_exc)
                     elif client_anthropic and provider != "anthropic":
                         try:
                             raw_json = json.loads(resp_data.decode("utf-8"))
@@ -1721,8 +1722,8 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                                 _translate_openai_json_to_anthropic(raw_json, str(payload.get("model") or "")),
                                 ensure_ascii=False,
                             ).encode("utf-8")
-                        except Exception:
-                            pass
+                        except Exception as _ts_exc:
+                            _ts_record_swallowed('proxy_pkg.server', _ts_exc)
                     if client_responses:
                         # The pipeline answered in chat shape (Anthropic upstreams
                         # were converted just above); rebuild it as a Responses object.
@@ -1734,8 +1735,8 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                                 ),
                                 ensure_ascii=False,
                             ).encode("utf-8")
-                        except Exception:
-                            pass
+                        except Exception as _ts_exc:
+                            _ts_record_swallowed('proxy_pkg.server', _ts_exc)
                     if wire_active:
                         try:
                             from tokensafe.wire_guard import screen_response
@@ -1756,10 +1757,10 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                                                  "kinds": wg_res.get("kinds") or [],
                                                  "reasons": (wg_res.get("reasons") or [])[:3]},
                                     )
-                                except Exception:
-                                    pass
-                        except Exception:
-                            pass
+                                except Exception as _ts_exc:
+                                    _ts_record_swallowed('proxy_pkg.server', _ts_exc)
+                        except Exception as _ts_exc:
+                            _ts_record_swallowed('proxy_pkg.server', _ts_exc)
                     self.send_header("Content-Length", str(len(resp_data)))
                     self.end_headers()
                     self.wfile.write(resp_data)
@@ -1813,17 +1814,17 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                                         optimized_tokens=0,
                                         details={"tool": miss, "subset_size": len(sent_tool_names)},
                                     )
-                                except Exception:
-                                    pass
-                    except Exception:
-                        pass
+                                except Exception as _ts_exc:
+                                    _ts_record_swallowed('proxy_pkg.server', _ts_exc)
+                    except Exception as _ts_exc:
+                        _ts_record_swallowed('proxy_pkg.server', _ts_exc)
 
                 # Broadcast live telemetry update to SSE dashboard subscribers
                 try:
                     summary = proxy_tracker.get_summary()
                     BROADCASTER.publish("stats_update", summary)
-                except Exception:
-                    pass
+                except Exception as _ts_exc:
+                    _ts_record_swallowed('proxy_pkg.server', _ts_exc)
         except urllib.error.HTTPError as e:
             with e:
                 err_body = e.read()
@@ -1838,8 +1839,8 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                 )
                 if e.code == 400:
                     self._log(_debug_payload_line("upstream-400", payload, preview_chars=1200).rstrip("\n"))
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('proxy_pkg.server', _ts_exc)
             if provider == "anthropic" and not client_anthropic:
                 err_body = _translate_anthropic_error_body(err_body)
             elif client_anthropic and provider != "anthropic":
@@ -1979,8 +1980,8 @@ def _warm_graph_background() -> None:
             ws_root = get_active_workspace()
             if ws_root:
                 fget("GraphEngine", GraphEngine).get_instance(ws_root).get_god_nodes(3)
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('proxy_pkg.server', _ts_exc)
     threading.Thread(target=_warm, daemon=True).start()
 
 

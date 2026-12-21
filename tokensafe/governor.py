@@ -6,6 +6,7 @@ model window (70%), capped by an absolute cost ceiling (`TOKENSAFE_CONTEXT_CEILI
 default 200k), at which point an atomic Epoch Rollover consolidates deep history
 into a Consolidated State Ledger.
 """
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import os
 import re
@@ -811,8 +812,8 @@ class ContextGovernor:
                     },
                     measurement="measured",
                 )
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('governor', _ts_exc)
 
         return governed_messages, {
             "throttled": saved > 0 or epoch_rollover,
@@ -949,8 +950,8 @@ class ContextBudget:
                         continue
                     bucket = cls.CATEGORY_MAP.get(ev_type, "other")
                     breakdown[bucket] += int(row["received"] or 0)
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('governor', _ts_exc)
 
         # Measured prompt size of the last request: the only figure that answers
         # "how full is the window". Cumulative event/history totals answer "how
@@ -1137,6 +1138,6 @@ class ContextBudget:
         try:
             from tokensafe.quality_score import ContextQualityScore
             res["quality_score"] = ContextQualityScore.calculate(budget=res)
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('governor', _ts_exc)
         return res

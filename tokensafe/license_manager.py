@@ -3,6 +3,7 @@ Cryptographically secure License Engine for TokenSafe.
 Supports offline-verifiable Ed25519 (TS2) licenses, 7-day trials, and quota checks.
 Compatible with Stripe webhook lifecycle and B2B on-premise proxy deployments.
 """
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import os
 import re
@@ -118,8 +119,8 @@ class LicenseManager:
                     content = f.read().strip().lower()
                 if re.fullmatch(r"[0-9a-f]{32}", content):
                     return content
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('license_manager', _ts_exc)
 
         hw_uuid = ""
         try:
@@ -153,8 +154,8 @@ class LicenseManager:
             mid_file = os.path.join(data_dir, ".machine_id")
             with open(mid_file, "w", encoding="utf-8") as f:
                 f.write(fp)
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('license_manager', _ts_exc)
 
         return fp
 
@@ -292,8 +293,8 @@ class LicenseManager:
             with open(tmp, "w", encoding="utf-8") as fh:
                 json.dump({"version": 1, "entries": trimmed}, fh)
             os.replace(tmp, path)
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('license_manager', _ts_exc)
 
     @classmethod
     def _drop_quota_cache(cls, slot: Optional[str] = None) -> None:
@@ -316,8 +317,8 @@ class LicenseManager:
             with open(tmp, "w", encoding="utf-8") as fh:
                 json.dump({"version": 1, "entries": entries}, fh)
             os.replace(tmp, path)
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('license_manager', _ts_exc)
 
     @classmethod
     def note_quota_activity(cls, delta_saved: int) -> None:
@@ -332,8 +333,8 @@ class LicenseManager:
             if int(delta_saved or 0) <= 0 or not cls._quota_cache_ttl():
                 return
             cls._drop_quota_cache(None)
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('license_manager', _ts_exc)
 
     @classmethod
     def _cached_monthly_saved(cls, tracker, max_tokens: int) -> int:
@@ -403,8 +404,8 @@ class LicenseManager:
                     if RevocationFeed.is_revoked(license_key):
                         cls._VALIDATION_CACHE.pop(cache_key, None)
                         return False, dict(cached[0]), "License has been revoked by the issuer"
-                except Exception:
-                    pass
+                except Exception as _ts_exc:
+                    _ts_record_swallowed('license_manager', _ts_exc)
                 return True, dict(cached[0]), "License is active and valid (cached)"
 
         parts = license_key.split(".")
@@ -439,8 +440,8 @@ class LicenseManager:
                                 break
                         except RuntimeError:
                             raise
-                        except Exception:
-                            pass
+                        except Exception as _ts_exc:
+                            _ts_record_swallowed('license_manager', _ts_exc)
             except RuntimeError as crypto_err:
                 return False, {}, str(crypto_err)
             if not verified:
@@ -479,8 +480,8 @@ class LicenseManager:
             RevocationFeed.maybe_refresh_async()
             if RevocationFeed.is_revoked(license_key):
                 return False, payload, "License has been revoked by the issuer"
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('license_manager', _ts_exc)
 
         # Cache the successful verification, bounded by both the TTL and the
         # license's own expiry so an expiring key is re-checked in time.
@@ -539,7 +540,8 @@ class LicenseManager:
                     continue
                 saved_at = int(data.get("saved_at") or 0)
                 mtime = os.path.getmtime(path)
-            except Exception:
+            except Exception as _ts_exc:
+                _ts_record_swallowed('license_manager', _ts_exc)
                 continue
 
             raw_rank = (saved_at, mtime)
@@ -606,8 +608,8 @@ class LicenseManager:
                         tok = json.load(f).get("device_token", "")
                     if tok:
                         return str(tok).strip()
-                except Exception:
-                    pass
+                except Exception as _ts_exc:
+                    _ts_record_swallowed('license_manager', _ts_exc)
         return ""
 
     @classmethod
@@ -713,8 +715,8 @@ class LicenseManager:
                     floor = int(raw_floor)
                     if floor > 0:
                         return floor
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('license_manager', _ts_exc)
         try:
             mirror_paths = []
             if tracker and hasattr(tracker, "_quota_mirror_path"):
@@ -723,8 +725,8 @@ class LicenseManager:
                     mp = tracker._quota_mirror_path()
                     if isinstance(mp, (str, PurePath)):
                         mirror_paths.append(str(mp))
-                except Exception:
-                    pass
+                except Exception as _ts_exc:
+                    _ts_record_swallowed('license_manager', _ts_exc)
             tracker_dir = cls._tracker_state_dir(tracker)
             base_dir = tracker_dir or os.environ.get("TOKENSAFE_DATA_DIR") or (
                 os.path.dirname(os.environ["TOKENSAFE_DB_PATH"]) if os.environ.get("TOKENSAFE_DB_PATH") else None
@@ -744,8 +746,8 @@ class LicenseManager:
                         floor = int(data.get("server_floor", 0) or 0)
                         if floor > 0:
                             return floor
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('license_manager', _ts_exc)
         return 0
 
     @classmethod
@@ -825,8 +827,8 @@ class LicenseManager:
                     with open(tmp_gf, "w", encoding="utf-8") as gf:
                         json.dump({"month": cur_month, "saved_tokens": local_saved}, gf)
                     os.replace(tmp_gf, gstate_file)
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('license_manager', _ts_exc)
 
         monthly_saved = max(local_saved, server_floor, guest_floor)
         exceeded = monthly_saved >= max_tokens
@@ -907,8 +909,8 @@ class LicenseManager:
                     ).fetchone()
                     turn_no = int(row["turns"]) if row else 1
                 return turn_no == 1 or (turn_no % n == 0)
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('license_manager', _ts_exc)
         with cls._VALIDATION_CACHE_LOCK:
             turn_no = cls._QUOTA_TURN_COUNTERS.get(sid, 0) + 1
             cls._QUOTA_TURN_COUNTERS[sid] = turn_no

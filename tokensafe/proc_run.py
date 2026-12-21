@@ -24,6 +24,7 @@ is still alive.
 """
 
 from __future__ import annotations
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import locale
 import os
@@ -115,25 +116,25 @@ def stop_group(proc: subprocess.Popen, grace: float = TERM_GRACE_SEC) -> None:
             try:
                 proc.terminate()
                 proc.wait(timeout=max(0.0, grace))
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('proc_run', _ts_exc)
             try:
                 proc.kill()
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('proc_run', _ts_exc)
     else:
         try:
             proc.send_signal(getattr(signal, "CTRL_BREAK_EVENT"))
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('proc_run', _ts_exc)
         try:
             proc.wait(timeout=max(0.0, grace))
         except subprocess.TimeoutExpired:
             pass
         try:
             proc.kill()
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('proc_run', _ts_exc)
 
 
 def _capture_file():
@@ -231,8 +232,8 @@ def run_cancellable(
             if handle is not None:
                 try:
                     handle.close()
-                except Exception:
-                    pass
+                except Exception as _ts_exc:
+                    _ts_record_swallowed('proc_run', _ts_exc)
         raise
 
     # Take the group id now: once the command is reaped, getpgid(pid) fails and

@@ -13,6 +13,7 @@ Decides — in code rather than asking the LLM — whether a file or edit should
 """
 
 from __future__ import annotations
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import json
 import os
@@ -90,8 +91,8 @@ def auto_live_mode(workspace_dir: Optional[str] = None) -> str:
                     val = str(raw or "").strip().lower()
                     if val in _VALID_AUTO_LIVE:
                         return val
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('oumv_router', _ts_exc)
     return "auto"
 
 

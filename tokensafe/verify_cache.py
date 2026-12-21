@@ -22,6 +22,7 @@ Off with ``TOKENSAFE_VERIFY_CACHE=0``; TTL 10 minutes.
 """
 
 from __future__ import annotations
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import hashlib
 import json
@@ -65,7 +66,8 @@ def tree_stamp(root: str) -> str:
             entry = stats[rel]
             try:
                 mtime, size = entry[0], entry[1]
-            except Exception:
+            except Exception as _ts_exc:
+                _ts_record_swallowed('verify_cache', _ts_exc)
                 continue
             digest.update(f"{rel}\x00{mtime}\x00{size}\n".encode("utf-8", errors="replace"))
         return digest.hexdigest()[:24]

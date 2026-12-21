@@ -3,6 +3,7 @@ TokenSafe Shared Team Cache Client.
 Provides cross-developer prompt distillation and AST skeleton caching for Team tier.
 Zero external runtime dependencies (standard library urllib + hashlib).
 """
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import os
 import json
@@ -333,12 +334,12 @@ class TeamCache:
                 for future in as_completed(futures, timeout=eff_timeout + 0.05):
                     try:
                         item, value = future.result(timeout=0)
-                    except Exception:
+                    except Exception as _ts_exc:
+                        _ts_record_swallowed('team_cache', _ts_exc)
                         continue
                     results[item] = value
-            except Exception:
-                # Deadline reached: whatever answered stays, the rest are misses.
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('team_cache', _ts_exc)
         return results
 
     @classmethod
@@ -603,8 +604,8 @@ class TeamCache:
             from tokensafe.team_policy import TeamPolicy
             if not TeamPolicy.is_sync_allowed(norm_type):
                 return
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('team_cache', _ts_exc)
 
         # Hard bounded payload (256 KiB of UTF-8, not 256k characters: the server
         # counts bytes and a non-ASCII value used to pass here and 413 there).
@@ -638,8 +639,8 @@ class TeamCache:
             if enqueue(payload):
                 ensure_flusher()
                 return
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('team_cache', _ts_exc)
 
         def _worker():
             payload = dict(payload)
@@ -651,8 +652,8 @@ class TeamCache:
                 from tokensafe.team_signing import TeamSigning
                 payload.update(TeamSigning.sign_entry(
                     cloud_url, lic_key, norm_type, h, safe_value, payload["tokens_saved"]))
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('team_cache', _ts_exc)
             endpoint = f"{cloud_url}/api/team/cache"
             req = urllib.request.Request(
                 endpoint,

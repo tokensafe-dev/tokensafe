@@ -9,6 +9,7 @@ Merges three independent evidence sources into one resource graph:
 Every node and edge carries EvidenceMetadata (spec §6.2). Missing runtime evidence
 is reported explicitly instead of being inferred.
 """
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import re
 import time
@@ -112,8 +113,8 @@ def build_unified_graph(
                                 "method": ep.get("method"),
                                 "evidence": _runtime_evidence("live-backend-runtime"),
                             }
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('cross_stack', _ts_exc)
 
     # 5. Live frontend surface: mounted components / actions
     if fe and rpc_call:
@@ -139,8 +140,8 @@ def build_unified_graph(
                         "type": "frontend.component",
                         "evidence": _runtime_evidence("live-frontend-runtime"),
                     })
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('cross_stack', _ts_exc)
 
     provenance_summary = {
         "staticNodes": sum(1 for n in nodes.values() if n["evidence"]["provenance"] == "static"),

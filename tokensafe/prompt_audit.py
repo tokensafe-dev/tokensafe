@@ -12,6 +12,7 @@ content leaves the machine.
 """
 
 from __future__ import annotations
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import os
 import re
@@ -187,8 +188,8 @@ def discover(workspace: str = "") -> List[str]:
     try:
         from tokensafe.installer import AgentInstaller
         paths.extend(AgentInstaller._rule_targets())
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('prompt_audit', _ts_exc)
     root = workspace or os.getcwd()
     for rel in PROJECT_RULE_FILES:
         candidate = os.path.join(root, rel)

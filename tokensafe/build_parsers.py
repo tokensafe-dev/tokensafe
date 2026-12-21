@@ -18,6 +18,7 @@ Specialized compactor for:
 5. Generic build:
    - Bounded head + tail folding with reversible stash anchors.
 """
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import os
 import re
@@ -182,8 +183,8 @@ class BuildOutputParser:
                 compacted_tsc, was_tsc = CompilerErrorCompactor.compact_tsc(result or cleaned)
                 if was_tsc:
                     return compacted_tsc, True
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('build_parsers', _ts_exc)
         return result or cleaned.strip(), True
 
     @classmethod

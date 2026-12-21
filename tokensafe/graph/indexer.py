@@ -1,6 +1,7 @@
 """Core CodeGraph scan/index coordinator and multi-project GraphEngine manager."""
 
 from __future__ import annotations
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import ast
 import hashlib
@@ -498,8 +499,8 @@ class GraphEngine:
             try:
                 work._resolve_local_imports()
                 work._link_api_routes()
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('graph.indexer', _ts_exc)
             work.last_scanned = time.time()
             if work._dirty_edge_sources is not None:
                 work._dirty_edge_sources |= _changed_edge_sources(graph.edges, work.edges)
@@ -541,8 +542,8 @@ class GraphEngine:
         def _run() -> None:
             try:
                 cls.get_instance(root_abs)
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('graph.indexer', _ts_exc)
             finally:
                 with cls._instances_lock:
                     cls._warming.discard(root_abs)

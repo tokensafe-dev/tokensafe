@@ -1,6 +1,7 @@
 """Auto-modularized CLI command handlers for ``tokensafe.cli``."""
 
 from __future__ import annotations
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 from typing import Any, List
 
@@ -238,8 +239,8 @@ def _run_wrapped_command(
         from tokensafe.secret_redactor import SecretRedactor
         _redacted = SecretRedactor.redact_text(raw)
         raw = _redacted[0] if isinstance(_redacted, tuple) else _redacted
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('commands.wrap', _ts_exc)
 
     # Blender profile: fold Fra:/Time: progress, keep Traceback, and flag a
     # Python exception even when Blender exits 0 (its CLI does that often).
@@ -257,8 +258,8 @@ def _run_wrapped_command(
                 ):
                     rc = 1
                 return rc
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('commands.wrap', _ts_exc)
 
     compacted, was_test = TestOutputParser.compact(raw)
     if was_test:
@@ -277,8 +278,8 @@ def _run_wrapped_command(
         if was_docker:
             _emit_wrapped(compacted_docker, note)
             return rc
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('commands.wrap', _ts_exc)
 
     # Structured NDJSON / JSON log reducer
     try:
@@ -288,8 +289,8 @@ def _run_wrapped_command(
             if was_logs:
                 _emit_wrapped(compacted_logs, note)
                 return rc
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('commands.wrap', _ts_exc)
 
     lines = raw.splitlines()
     if len(lines) > 40:

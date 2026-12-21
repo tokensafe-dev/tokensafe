@@ -10,6 +10,7 @@ observe Tier 0/1/2 classifications and time saved before turning on ``enforce``.
 """
 
 from __future__ import annotations
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import copy
 import ipaddress
@@ -866,8 +867,8 @@ def record_review_run(
             )
         if str(source).startswith("hook_"):
             _emit("REVIEW_AGENT_LOOPBACK", {**entry, "agent": str(source)[5:]})
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('review_policy', _ts_exc)
 
     return entry
 

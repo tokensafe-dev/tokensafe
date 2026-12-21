@@ -14,6 +14,7 @@ Two rules keep it cheap:
 """
 
 from __future__ import annotations
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import os
 import threading
@@ -218,6 +219,6 @@ def append_read_advisory(
                     "live": bool(live_ports),
                 },
             )
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('proxy_oumv_nudge', _ts_exc)
     return messages, stats

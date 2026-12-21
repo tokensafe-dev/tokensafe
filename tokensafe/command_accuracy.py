@@ -10,6 +10,7 @@ Measures the concrete failure modes surfaced in CLI/panel sessions:
 """
 
 from __future__ import annotations
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import json
 import os
@@ -235,7 +236,8 @@ def analyze_rollout(path: str) -> Dict[str, Any]:
                     continue
                 try:
                     step = json.loads(line)
-                except Exception:
+                except Exception as _ts_exc:
+                    _ts_record_swallowed('command_accuracy', _ts_exc)
                     continue
                 if not isinstance(step, dict):
                     continue

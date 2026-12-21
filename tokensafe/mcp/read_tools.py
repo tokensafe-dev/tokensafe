@@ -1,4 +1,5 @@
 """Smart file reading, bundle slicing, endpoint resolution, and image peek handlers."""
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import atexit
 from collections import OrderedDict
@@ -251,7 +252,8 @@ def _dependency_fingerprint(abs_path: str, repo_root: str) -> str:
                 parts.append(
                     f"{fget('os', os).path.basename(resolved)}:{fget('AgentFirewall', AgentFirewall)._file_content_hash(resolved)[:8]}"
                 )
-            except Exception:
+            except Exception as _ts_exc:
+                _ts_record_swallowed('mcp.read_tools', _ts_exc)
                 continue
     if not parts:
         return ""
@@ -297,8 +299,8 @@ def _team_skeleton_lookup(path: str, symbol: str, dep_mode: str = "signature") -
         def _fetch():
             try:
                 box["value"] = fget("TeamCache", TeamCache).get("SKELETON", cache_key, timeout=0.45, lic_key=lic_key)
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('mcp.read_tools', _ts_exc)
 
         t = fget("threading", threading).Thread(target=_fetch, daemon=True)
         t.start()
@@ -344,8 +346,8 @@ def _team_skeleton_prewarm(
             return
         cache_key = fget("_team_cache_key", _team_cache_key)(path, symbol, dep_mode=dep_mode)
         fget("TeamCache", TeamCache).put("SKELETON", cache_key, signature_only, tokens_saved=tokens_saved)
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('mcp.read_tools', _ts_exc)
 
 
 _SYMBOL_MISS_MAX_LINES = 200
@@ -636,8 +638,8 @@ def _render_endpoint_slice(
         # even when the MCP workspace points somewhere else.
         try:
             root = fget("GraphEngine", GraphEngine).find_project_root(prefer_path)
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('mcp.read_tools', _ts_exc)
     graph = None
     files: Optional[List[str]] = None
     try:
@@ -749,8 +751,8 @@ def _render_endpoint_slice(
                 optimized_tokens=fget("count_tokens", count_tokens)(delivered),
                 details={"endpoint": label, "hits": len(hits), "scanned": scanned},
             )
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('mcp.read_tools', _ts_exc)
     return delivered
 
 
@@ -807,8 +809,8 @@ def _render_image_peek(path: str, args: dict, tracker=None) -> dict:
                             optimized_tokens=0,
                             details={"file": base, "sha256": digest[:16]},
                         )
-                except Exception:
-                    pass
+                except Exception as _ts_exc:
+                    _ts_record_swallowed('mcp.read_tools', _ts_exc)
                 return {"content": [{"type": "text", "text": f"// [TokenSafe: image {base} already delivered this session — pass force_full=true to re-read.]"}]}
 
     from tokensafe.image_downscale import ImageDownscaler
@@ -896,8 +898,8 @@ def _render_image_peek(path: str, args: dict, tracker=None) -> dict:
                                     optimized_tokens=0,
                                     details={"file": base, "changed_tiles": 0, "unchanged_pct": 100.0},
                                 )
-                        except Exception:
-                            pass
+                        except Exception as _ts_exc:
+                            _ts_record_swallowed('mcp.read_tools', _ts_exc)
                     elif verdict.get("usable") and verdict.get("bbox"):
                         box = verdict["bbox"]
                         cropped = optimize_bytes(blob, max_edge=max(width, height), mime=mime, region=box)
@@ -988,8 +990,8 @@ def _image_payload(
                 optimized_tokens=optimized_tokens,
                 details=details or {},
             )
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('mcp.read_tools', _ts_exc)
     return payload
 
 
@@ -1047,8 +1049,8 @@ def _render_pdf_page_peek(path: str, args: dict, tracker=None) -> dict:
                             optimized_tokens=0,
                             details={"file": base, "page": page, "sha256": digest[:16]},
                         )
-                except Exception:
-                    pass
+                except Exception as _ts_exc:
+                    _ts_record_swallowed('mcp.read_tools', _ts_exc)
                 return {"content": [{"type": "text", "text": (
                     f"// [TokenSafe: PDF page {page} of {base} already delivered this session — "
                     "pass force_full=true to re-read.]")}]}
@@ -1146,8 +1148,8 @@ def _read_pdf_text(path: str, args: dict, tracker=None) -> dict:
                 details={"file": base, "pages": page_range, "backend": result.get("backend"),
                          "truncated": bool(result.get("truncated"))},
             )
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('mcp.read_tools', _ts_exc)
     return {"content": [{"type": "text", "text": delivered}]}
 
 
@@ -1295,8 +1297,8 @@ def handle_smart_read_file(name: str, args: dict, tracker: Any, quota: dict, is_
     if hint:
         try:
             result["content"][0]["text"] = str(result["content"][0].get("text") or "") + hint
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('mcp.read_tools', _ts_exc)
     return result
 
 
@@ -1613,8 +1615,8 @@ def _handle_smart_read_file_core(name: str, args: dict, tracker: Any, quota: dic
                     details={"file": fget("os", os).path.basename(path), "saved": orig_t - opt_t}
                 )
                 return {"content": [{"type": "text", "text": reduced_lock}]}
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('mcp.read_tools', _ts_exc)
 
     # Tabular and database dump files (CSV, TSV, SQL, HAR):
     # Extract schema, data types, and sample rows instead of dumping 10k rows into context.
@@ -1644,8 +1646,8 @@ def _handle_smart_read_file_core(name: str, args: dict, tracker: Any, quota: dic
                     details={"file": fget("os", os).path.basename(path), "saved": orig_t - opt_t}
                 )
                 return {"content": [{"type": "text", "text": reduced_tab}]}
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('mcp.read_tools', _ts_exc)
 
     # String catalogs (i18n messages): 100% payload, AST folding cannot help.
     # A digest + reversible anchor replaces the whole file — unless the caller
@@ -1683,8 +1685,8 @@ def _handle_smart_read_file_core(name: str, args: dict, tracker: Any, quota: dic
                     details={"file": fget("os", os).path.basename(path), "saved": orig_t - opt_t}
                 )
                 return {"content": [{"type": "text", "text": reduced_cat}]}
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('mcp.read_tools', _ts_exc)
 
     # Kubernetes manifests (.yaml / .yml with multiple resources):
     if path.lower().endswith((".yaml", ".yml")) and start_line is None and end_line is None and not force_full:
@@ -1704,8 +1706,8 @@ def _handle_smart_read_file_core(name: str, args: dict, tracker: Any, quota: dic
                     details={"file": fget("os", os).path.basename(path), "saved": orig_t - opt_t}
                 )
                 return {"content": [{"type": "text", "text": reduced_k8s}]}
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('mcp.read_tools', _ts_exc)
 
     # Structured NDJSON / JSON log files (.ndjson, .log, .jsonl):
     if path.lower().endswith((".ndjson", ".log", ".jsonl")) and start_line is None and end_line is None and not force_full:
@@ -1726,8 +1728,8 @@ def _handle_smart_read_file_core(name: str, args: dict, tracker: Any, quota: dic
                         details={"file": fget("os", os).path.basename(path), "saved": orig_t - opt_t}
                     )
                     return {"content": [{"type": "text", "text": reduced_log}]}
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('mcp.read_tools', _ts_exc)
 
     # Game-engine assets (.tscn/.tres/.unity/.prefab/.meta): declarative trees
     # with no AST to fold — a structural digest beats a full 4k-line dump, and a
@@ -1844,8 +1846,8 @@ def _handle_smart_read_file_core(name: str, args: dict, tracker: Any, quota: dic
             try:
                 from tokensafe import dev_supervisor
                 dev_supervisor.ensure_live_runtime(oumv_ws, wait_sec=0.0, pkg=verdict.get("pkg"))
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('mcp.read_tools', _ts_exc)
         warm = fget("_oumv_graph_warm", _oumv_graph_warm)(oumv_ws) if supported else False
         if supported and read_mode == "static" and not warm:
             try:
@@ -2088,8 +2090,8 @@ def _handle_smart_read_file_core(name: str, args: dict, tracker: Any, quota: dic
                     prefetch_block, _ = fget("DependencyPrefetcher", DependencyPrefetcher).prefetch_for_session(path, session_id=fget("_mcp_session_id", _mcp_session_id)())
                 fget("_remember_symbol_window", _remember_symbol_window)(path, symbol)
                 return {"content": [{"type": "text", "text": (prefetch_block or "") + header + graph_skel}]}
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('mcp.read_tools', _ts_exc)
 
         overwrite, metrics = fget("ToolSlicer", ToolSlicer).optimize_read_file({"Path": path}, context_hint=symbol)
         if overwrite:
@@ -2165,8 +2167,8 @@ def _handle_smart_read_file_core(name: str, args: dict, tracker: Any, quota: dic
                     try:
                         range_hash = _stash_continuation_tail(
                             _rlines, 1, cut, "read_continuation")
-                    except Exception:
-                        pass
+                    except Exception as _ts_exc:
+                        _ts_record_swallowed('mcp.read_tools', _ts_exc)
                     _pf, page_text, cut = fget("_page_range_slice", _page_range_slice)(
                         "", fget("os", os).path.basename(path), 1, raw_content, range_hash
                     )
@@ -2191,8 +2193,8 @@ def _handle_smart_read_file_core(name: str, args: dict, tracker: Any, quota: dic
                              "counterfactual": "same_range", "paged": bool(cut)}
                 )
                 return {"content": [{"type": "text", "text": delivered}]}
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('mcp.read_tools', _ts_exc)
     return {"content": [{"type": "text", "text": content}]}
 
 
@@ -2373,8 +2375,8 @@ def handle_smart_bundle(name: str, args: dict, tracker: Any, quota: dict, is_quo
                                     if line not in seen_dep_lines:
                                         seen_dep_lines.add(line)
                                         dep_lines.append(line)
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('mcp.read_tools', _ts_exc)
 
     # Shared imports: lines present in 2+ files are emitted once
     from collections import Counter

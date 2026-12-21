@@ -1,4 +1,5 @@
 """Session context, prompt compression, compute, dict, web, and diagnostic helpers."""
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import atexit
 from collections import OrderedDict
@@ -164,8 +165,8 @@ def _project_memory_action(action: str, args: dict) -> dict:
                 )
             if shared:
                 payload["shared"] = shared.get("id")
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('mcp.context_tools', _ts_exc)
     elif action == "recall":
         payload = memory.recall(str(args.get("query") or ""), limit=int(args.get("limit") or 10))
         payload["ok"] = True
@@ -288,8 +289,8 @@ def _run_compute_action(args: dict) -> dict:
                 "elapsed_ms": int(result.get("elapsed_ms") or 0),
             },
         )
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('mcp.context_tools', _ts_exc)
     return {"content": [{"type": "text", "text": fget("json", json).dumps(result, indent=2, ensure_ascii=False)}]}
 
 
@@ -417,8 +418,8 @@ def handle_context_budget(name: str, args: dict, tracker: Any, quota: dict, is_q
         serving = _serving_version() or _current_version
         budget_root = str(args.get("root") or args.get("project_path") or "") or fget("_workspace_root", _workspace_root)()
         budget["install_notice"] = _install_drift_notice(serving, budget_root)
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('mcp.context_tools', _ts_exc)
     return {"content": [{"type": "text", "text": fget("json", json).dumps(budget, indent=2, ensure_ascii=False)}]}
 
 
@@ -573,8 +574,8 @@ def handle_dict_catalog(name: str, args: dict, tracker: Any, quota: dict, is_quo
                     details={"locale": locale, "command": sub},
                     measurement="estimated",
                 )
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('mcp.context_tools', _ts_exc)
     if flags.get("json"):
         return {"content": [{"type": "text", "text": fget("json", json).dumps(payload, indent=2, ensure_ascii=False)}]}
     return {"content": [{"type": "text", "text": text}]}
@@ -715,8 +716,8 @@ def handle_guard_inspect(name: str, args: dict, tracker: Any, quota: dict, is_qu
                             "reason": advisory[1],
                             "warning_only": True
                         })
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('mcp.context_tools', _ts_exc)
 
     if code is not None:
         w_res = fget("TokenSafeGuard", TokenSafeGuard).inspect_file_write(file_path, code)
@@ -873,8 +874,8 @@ def handle_get_turn_savings(name: str, args: dict, tracker: Any, quota: dict, is
                 turn["footer"] = turn["footer"].replace(
                     " | Lifetime", f" | {label} | Lifetime", 1
                 )
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('mcp.context_tools', _ts_exc)
     # Zero-value marker for the Stop audit: this turn did call the footer
     # tool. Excluded from the turn aggregation (see get_turn_summary), so
     # it cannot change the numbers the footer just returned.
@@ -889,8 +890,8 @@ def handle_get_turn_savings(name: str, args: dict, tracker: Any, quota: dict, is
                 measurement="estimated",
                 conversation_id=turn_conv,
             )
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('mcp.context_tools', _ts_exc)
     return {"content": [{"type": "text", "text": fget("json", json).dumps(turn, indent=2, ensure_ascii=False)}]}
 
 

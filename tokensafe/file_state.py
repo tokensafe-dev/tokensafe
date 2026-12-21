@@ -18,6 +18,7 @@ Design rules:
   tracking (PostToolUse hashing) stays harmless and keeps running.
 - State lives in <data_dir>/file_state.json, atomic writes, LRU-capped.
 """
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import os
 import json
@@ -102,8 +103,8 @@ def _save_state(state: Dict[str, Any]) -> None:
                     os.unlink(tmp)
             except OSError:
                 pass
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('file_state', _ts_exc)
 
 
 def _prune_state(state: Dict[str, Any]) -> Dict[str, Any]:
@@ -131,8 +132,8 @@ def path_keys(path: str) -> List[str]:
     candidates = [str(path)]
     try:
         candidates.append(os.path.realpath(os.path.abspath(os.path.expanduser(str(path)))))
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('file_state', _ts_exc)
     for candidate in candidates:
         key = state_key(candidate)
         if key and key not in keys:
@@ -161,8 +162,8 @@ def record_seen(path: str, ranges: Optional[List[Any]] = None) -> bool:
                 for key in keys:
                     state.pop(key, None)
                 _save_state(state)
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('file_state', _ts_exc)
         return False
     except Exception:
         return False

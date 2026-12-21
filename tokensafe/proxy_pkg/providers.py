@@ -1,4 +1,5 @@
 """Provider payload, header, and error translators for OpenAI, Anthropic, and Responses APIs."""
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import http.client
 import json
@@ -292,8 +293,8 @@ def _translate_anthropic_error_body(err_bytes: bytes) -> bytes:
         if isinstance(data, dict) and isinstance(data.get("error"), dict) and data.get("type") == "error":
             inner = data["error"]
             return json.dumps({"error": {"message": inner.get("message", "Upstream error"), "type": inner.get("type", "api_error"), "code": None}}).encode("utf-8")
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('proxy_pkg.providers', _ts_exc)
     return err_bytes
 
 
@@ -311,8 +312,8 @@ def _translate_openai_error_body_to_anthropic(err_bytes: bytes) -> bytes:
                 "type": "error",
                 "error": {"type": str(inner.get("type") or "api_error"), "message": str(inner.get("message") or "Upstream error")},
             }).encode("utf-8")
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('proxy_pkg.providers', _ts_exc)
     return err_bytes
 
 
@@ -468,8 +469,8 @@ def _open_upstream_with_retry(
             try:
                 if on_retry is not None:
                     on_retry(attempt, exc)
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('proxy_pkg.providers', _ts_exc)
             if wait_s > 0:
                 do_sleep(wait_s * attempt)
 

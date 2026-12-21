@@ -2,6 +2,7 @@
 History Compactor: Summarizes older multi-turn tool interactions in Antigravity transcripts
 into a dense Consolidated State Ledger (CSL), eliminating the quadratic context explosion.
 """
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import copy
 import os
@@ -778,8 +779,8 @@ class HistoryCompactor:
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(state, f, ensure_ascii=False)
             os.replace(tmp, path)
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('history_compactor', _ts_exc)
 
     @classmethod
     def _transcript_state(cls, transcript_path: str, persist: bool = False) -> Optional[Dict[str, Any]]:

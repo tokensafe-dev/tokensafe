@@ -1,6 +1,7 @@
 """Auto-modularized CLI command handlers for ``tokensafe.cli``."""
 
 from __future__ import annotations
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 from typing import Any, List
 
@@ -54,8 +55,8 @@ def handle_status(command: str, args: List[str], cli: Any) -> None:
             try:
                 with open(cfg, "r", encoding="utf-8", errors="replace") as f:
                     hit = "tokensafe" in f.read().lower()
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('commands.stats', _ts_exc)
         if hit:
             active_agents.append(key)
     if active_agents:
@@ -69,8 +70,8 @@ def handle_status(command: str, args: List[str], cli: Any) -> None:
         color = "\033[32m" if q_score["grade"] in ("S", "A") else ("\033[33m" if q_score["grade"] == "B" else "\033[31m")
         tax_str = f"~{q_score['static_tax_tokens']:,} tok/turn" if q_score['static_tax_tokens'] else "0 tok/turn"
         print(f"  Context:   {color}\033[1mGrade {q_score['grade']} ({q_score['label']})\033[0m — {q_score['headroom_pct']:.0f}% headroom (static tax: {tax_str})")
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('commands.stats', _ts_exc)
     # The value moment: recent measured savings
     weekly = tracker.get_weekly_saved()
     _est_w = int(weekly.get("saved_tokens_estimated", 0) or 0)
@@ -107,8 +108,8 @@ def handle_status(command: str, args: List[str], cli: Any) -> None:
         from tokensafe.egress_counter import today_counts
         _eg = today_counts()
         print(f"  Egress:    today — {_eg['telemetry']} telemetry outbound requests")
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('commands.stats', _ts_exc)
     # Cloud heartbeat (non-blocking; keeps the machine visible server-side)
     try:
         TelemetrySync.sync_background()
@@ -132,8 +133,8 @@ def handle_status(command: str, args: List[str], cli: Any) -> None:
             print(f"  Cloud:     \033[33m⚠ {reason}\033[0m")
         else:
             print("  Cloud:     \033[32m✔ telemetry up to date\033[0m")
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('commands.stats', _ts_exc)
     # Distillation cache visibility (get_stats existed but was never surfaced anywhere)
     try:
         from tokensafe.distiller_cache import DistillationCache
@@ -141,8 +142,8 @@ def handle_status(command: str, args: List[str], cli: Any) -> None:
         lookups = cstats["hits"] + cstats["misses"]
         if lookups:
             print(f"  Cache:     \033[32m{cstats['hit_ratio_pct']}% distillation cache hit ratio\033[0m ({cstats['hits']:,}/{lookups:,} lookups · {cstats['persistent_entries']:,} entries on disk)")
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('commands.stats', _ts_exc)
     print()
 
 
@@ -797,8 +798,8 @@ def handle_stats(command: str, args: List[str], cli: Any) -> None:
     try:
         from tokensafe.telemetry_sync import TelemetrySync
         TelemetrySync.sync_background()
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('commands.stats', _ts_exc)
     print(dashboard.render_terminal())
     try:
         cost = tracker.get_cost_summary()

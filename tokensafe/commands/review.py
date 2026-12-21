@@ -1,6 +1,7 @@
 """Auto-modularized CLI command handlers for ``tokensafe.cli``."""
 
 from __future__ import annotations
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 from typing import Any, List
 
@@ -75,8 +76,8 @@ def handle_review(command: str, args: List[str], cli: Any) -> None:
             blocked = [item for item in gi.get("blocked_committable") or [] if item.get("path") == ".tokensafe/review.json"]
             if blocked:
                 print(format_tokensafe_gitignore_warning({**gi, "blocked_committable": blocked, "exposed_local": []}))
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('commands.review', _ts_exc)
         print()
         return
 

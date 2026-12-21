@@ -1,4 +1,5 @@
 """Apply-edits, structural line edits, and rename handlers."""
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import os
 import re
@@ -269,8 +270,8 @@ def _suggested_root_for(args: Any, default_ws: Optional[str] = None) -> str:
             discovered = _discover_repo_root(abs_paths)
             if discovered:
                 return discovered
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('mcp.edit_tools', _ts_exc)
     if isinstance(args, dict) and (args.get("root") or args.get("cwd")):
         return str(args.get("root") or args.get("cwd"))
     return default_ws or "/abs/repo"
@@ -293,8 +294,8 @@ def handle_apply_edits(name: str, args: dict, tracker: Any, quota: dict, is_quot
                         optimized_tokens=0,
                         details={"tool": "apply_edits"},
                     )
-                except Exception:
-                    pass
+                except Exception as _ts_exc:
+                    _ts_record_swallowed('mcp.edit_tools', _ts_exc)
                 return fget("_input_error", _input_error)(
                     "apply_edits",
                     "arguments arrived empty: the host could not parse the payload, so no file was touched",
@@ -358,8 +359,8 @@ def handle_apply_edits(name: str, args: dict, tracker: Any, quota: dict, is_quot
                             optimized_tokens=0,
                             details={"tool": "apply_edits", "index": index},
                         )
-                    except Exception:
-                        pass
+                    except Exception as _ts_exc:
+                        _ts_record_swallowed('mcp.edit_tools', _ts_exc)
                     suggested_root = _suggested_root_for(args, fget("_workspace_root", _workspace_root)())
                     return fget("_input_error", _input_error)(
                         "apply_edits",
@@ -450,8 +451,8 @@ def handle_apply_edits(name: str, args: dict, tracker: Any, quota: dict, is_quot
         try:
             _outer_budget = fget("_tool_timeout", _tool_timeout)("apply_edits", args)
             verify_timeout = min(verify_timeout, max(3, int(_outer_budget - 4.0)))
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('mcp.edit_tools', _ts_exc)
         strict_verify = bool(args.get("strict_verify", False))
         raw_cwd = args.get("root") or args.get("cwd")
         active_ws = fget("_workspace_root", _workspace_root)()
@@ -576,8 +577,8 @@ def handle_apply_edits(name: str, args: dict, tracker: Any, quota: dict, is_quot
                     try:
                         from tokensafe.file_state import FileState
                         FileState.record_seen(_abs_path)
-                    except Exception:
-                        pass
+                    except Exception as _ts_exc:
+                        _ts_record_swallowed('mcp.edit_tools', _ts_exc)
                     # The diff baseline must describe the bytes the client will
                     # diff against next, i.e. the post-edit file. Storing it only
                     # on read made `diff_since=ver=<post>` compare with the
@@ -596,8 +597,8 @@ def handle_apply_edits(name: str, args: dict, tracker: Any, quota: dict, is_quot
                                 sha256=str(_info.get("version") or ""),
                                 tracker=fget("_get_safe_tracker", _get_safe_tracker)(),
                             )
-                    except Exception:
-                        pass
+                    except Exception as _ts_exc:
+                        _ts_record_swallowed('mcp.edit_tools', _ts_exc)
         if res.get("blocked"):
             tracker.record_event(
                 session_id=fget("_mcp_session_id", _mcp_session_id)(),
@@ -791,8 +792,8 @@ def handle_apply_edits(name: str, args: dict, tracker: Any, quota: dict, is_quot
                         optimized_tokens=0,
                         details={'seconds': v.get('slow_seconds')},
                     )
-                except Exception:
-                    pass
+                except Exception as _ts_exc:
+                    _ts_record_swallowed('mcp.edit_tools', _ts_exc)
             if verify_implicit:
                 lines.append("  ↳ verify ran by default (verify='auto'); pass verify='off' to skip it")
             if v.get("output"):
@@ -931,8 +932,8 @@ def handle_apply_edits(name: str, args: dict, tracker: Any, quota: dict, is_quot
                                             try:
                                                 from tokensafe.error_telemetry import record_swallowed
                                                 record_swallowed("edit_tools.verify_ledger", _exc)
-                                            except Exception:
-                                                pass
+                                            except Exception as _ts_exc:
+                                                _ts_record_swallowed('mcp.edit_tools', _ts_exc)
                                         try:
                                             tracker.record_event(
                                                 session_id=fget("_mcp_session_id", _mcp_session_id)(),
@@ -952,8 +953,8 @@ def handle_apply_edits(name: str, args: dict, tracker: Any, quota: dict, is_quot
                                             try:
                                                 from tokensafe.error_telemetry import record_swallowed
                                                 record_swallowed("edit_tools.record_verified", _exc)
-                                            except Exception:
-                                                pass
+                                            except Exception as _ts_exc:
+                                                _ts_record_swallowed('mcp.edit_tools', _ts_exc)
                     elif rt_state.get("state") == "starting":
                         lines.append(
                             f"  ↳ OUMV Verify: ⏳ live runtime starting in background; "
@@ -963,8 +964,8 @@ def handle_apply_edits(name: str, args: dict, tracker: Any, quota: dict, is_quot
                 try:
                     from tokensafe.error_telemetry import record_swallowed
                     record_swallowed("edit_tools.auto_live_verify", _exc)
-                except Exception:
-                    pass
+                except Exception as _ts_exc:
+                    _ts_record_swallowed('mcp.edit_tools', _ts_exc)
         try:
             if res.get("edits_applied") and applied_files:
                 warm = fget("GraphEngine", GraphEngine).get_cached(cwd)
@@ -973,8 +974,8 @@ def handle_apply_edits(name: str, args: dict, tracker: Any, quota: dict, is_quot
                     # never block this response on a cold crawl.
                     try:
                         fget("GraphEngine", GraphEngine).warm_async(cwd)
-                    except Exception:
-                        pass
+                    except Exception as _ts_exc:
+                        _ts_record_swallowed('mcp.edit_tools', _ts_exc)
                 if warm is not None:
                     code_applied = [
                         item for item in applied_files[:5]
@@ -1032,8 +1033,8 @@ def handle_apply_edits(name: str, args: dict, tracker: Any, quota: dict, is_quot
                                 "oumv_supported": oumv_supported,
                             },
                         )
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('mcp.edit_tools', _ts_exc)
 
         # In-band teach: a payload that arrived as a multi-line JSON string
         # parsed this time, but the next one may not. The host rejects an
@@ -1054,8 +1055,8 @@ def handle_apply_edits(name: str, args: dict, tracker: Any, quota: dict, is_quot
                     optimized_tokens=0,
                     details={"fields": multiline_fields},
                 )
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('mcp.edit_tools', _ts_exc)
 
         if string_replacements:
             try:
@@ -1066,8 +1067,8 @@ def handle_apply_edits(name: str, args: dict, tracker: Any, quota: dict, is_quot
                     optimized_tokens=0,
                     details={'hunks': string_replacements},
                 )
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('mcp.edit_tools', _ts_exc)
         out_msg = {"content": [{"type": "text", "text": "\n".join(lines)}]}
         if applied_files:
             # Flatten line-array hunks properly (str(list) counted Python repr
@@ -1177,8 +1178,8 @@ def handle_edit_file_variants(name: str, args: dict, tracker: Any, quota: dict, 
                         _txt = str(_content[0].get("text") or "")
                         if "batch them into one apply_edits" not in _txt:
                             _content[0]["text"] = _txt + _hint
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('mcp.edit_tools', _ts_exc)
         return result
 
     cwd, rel_path, abs_path, err_resp = fget("_structural_edit_target", _structural_edit_target)(name, args)

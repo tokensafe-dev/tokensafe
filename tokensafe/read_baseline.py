@@ -7,6 +7,7 @@ diff base. This table keeps the last plain read's raw text per session.
 """
 
 from __future__ import annotations
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import os
 import time
@@ -169,8 +170,8 @@ def _prune_session(conn, session_id: str) -> None:
             """,
             (session_id, session_id, MAX_ROWS_PER_SESSION),
         )
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('read_baseline', _ts_exc)
 
 
 def _prune_total(conn) -> None:
@@ -192,5 +193,5 @@ def _prune_total(conn) -> None:
                 (oldest[0], oldest[1]),
             )
             total -= int(oldest[2] or 0)
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('read_baseline', _ts_exc)

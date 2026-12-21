@@ -16,6 +16,7 @@ All shapes are normalized to Claude-compatible entries
 """
 
 from __future__ import annotations
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import json
 import os
@@ -81,7 +82,8 @@ def read_jsonl_records(path: str) -> List[Dict[str, Any]]:
                     continue
                 try:
                     entry = json.loads(line)
-                except Exception:
+                except Exception as _ts_exc:
+                    _ts_record_swallowed('subagent_sources', _ts_exc)
                     continue
                 if isinstance(entry, dict):
                     records.append(entry)

@@ -10,6 +10,7 @@ Architecture:
 - Deep re-export following (export * from './...') up to 2 hops
 - Local First (L1 memory, L2 SQLite type_cache.db with WAL) + L3 Team Sync (3RD_PARTY_DTS)
 """
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import os
 import re
@@ -62,8 +63,8 @@ class TypeSlicer:
                     "SELECT type_key FROM type_cache ORDER BY cached_at ASC LIMIT ?"
                     ");", (excess,)
                 )
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('type_slicer', _ts_exc)
 
     @classmethod
     def _get_db_path(cls) -> str:
@@ -96,13 +97,13 @@ class TypeSlicer:
                 """)
                 try:
                     conn.execute("ALTER TABLE type_cache ADD COLUMN dts_bytes INTEGER DEFAULT 0;")
-                except Exception:
-                    pass
+                except Exception as _ts_exc:
+                    _ts_record_swallowed('type_slicer', _ts_exc)
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_type_pkg ON type_cache(package_name);")
                 conn.commit()
                 cls._db_init_done = db_path
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('type_slicer', _ts_exc)
             finally:
                 if conn:
                     try:
@@ -165,8 +166,8 @@ class TypeSlicer:
                                 if isinstance(sub, dict) and isinstance(sub.get("default"), dict) and sub["default"].get("types"):
                                     types_rel = sub["default"].get("types")
                                     break
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('type_slicer', _ts_exc)
 
         if types_rel:
             resolved = os.path.realpath(os.path.join(pkg_dir, types_rel))
@@ -325,8 +326,8 @@ class TypeSlicer:
                 try:
                     with open(pkg_json, "r", encoding="utf-8") as f:
                         version = json.load(f).get("version", "unknown")
-                except Exception:
-                    pass
+                except Exception as _ts_exc:
+                    _ts_record_swallowed('type_slicer', _ts_exc)
 
         type_key = f"{pkg_name}@{version}::{sym}::{cls._SLICER_VERSION}"
 
@@ -370,8 +371,8 @@ class TypeSlicer:
                     "source": "L2_sqlite",
                     "_dts_bytes": dts_b
                 }
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('type_slicer', _ts_exc)
         finally:
             if l2_conn:
                 try:
@@ -392,8 +393,8 @@ class TypeSlicer:
                         if isinstance(p_val, dict) and "code" in p_val:
                             code_block = str(p_val["code"])
                             dts_bytes = int(p_val.get("dts_bytes", 0) or 0)
-                    except Exception:
-                        pass
+                    except Exception as _ts_exc:
+                        _ts_record_swallowed('type_slicer', _ts_exc)
 
                 cls._mem_put(type_key, code_block, dts_bytes=dts_bytes, max_items=100)
                 # Backfill L2
@@ -406,8 +407,8 @@ class TypeSlicer:
                     """, (type_key, pkg_name, version, sym, code_block, dts_bytes, int(time.time())))
                     cls._maybe_evict(back_conn)
                     back_conn.commit()
-                except Exception:
-                    pass
+                except Exception as _ts_exc:
+                    _ts_record_swallowed('type_slicer', _ts_exc)
                 finally:
                     if back_conn:
                         try:
@@ -423,8 +424,8 @@ class TypeSlicer:
                     "source": "L3_team_cache",
                     "_dts_bytes": dts_bytes
                 }
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('type_slicer', _ts_exc)
 
         # 4. Parse from disk
         if not pkg_dir:
@@ -468,8 +469,8 @@ class TypeSlicer:
             """, (type_key, pkg_name, version, sym, code_block, dts_bytes, int(time.time())))
             cls._maybe_evict(save_conn)
             save_conn.commit()
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('type_slicer', _ts_exc)
         finally:
             if save_conn:
                 try:
@@ -482,8 +483,8 @@ class TypeSlicer:
             payload = json.dumps({"code": code_block, "dts_bytes": dts_bytes}, ensure_ascii=False)
             tokens_saved = max(30, (dts_bytes // 4) if dts_bytes else len(code_block) // 4)
             TeamCache.put("3RD_PARTY_DTS", type_key, payload, tokens_saved=tokens_saved)
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('type_slicer', _ts_exc)
 
         return {
             "found": True,

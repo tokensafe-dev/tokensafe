@@ -6,6 +6,7 @@ since been modified by subsequent edits or re-read in subsequent steps.
 Replaces obsolete intermediate payloads with a 1-line reversible tombstone
 pointing to TokenSafe's local stash, recovering 30-50% context window mass.
 """
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import os
 import json
@@ -283,8 +284,8 @@ class SupersededPruner:
                     if line:
                         try:
                             steps.append(json.loads(line))
-                        except Exception:
-                            pass
+                        except Exception as _ts_exc:
+                            _ts_record_swallowed('superseded', _ts_exc)
         except Exception as e:
             return {"success": False, "error": str(e)}
 
@@ -350,6 +351,6 @@ class SupersededPruner:
             try:
                 with open(f"{transcript_path}.tokensafe.bak", "wb") as f:
                     f.write(raw_backup)
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('superseded', _ts_exc)
         return res

@@ -8,6 +8,7 @@ native FTS5 module with the trigram tokenizer.
 - Built-in BM25 relevance ranking.
 - Incremental indexing: checks file mtime & size to only re-index modified files.
 """
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import os
 import sqlite3
@@ -106,8 +107,8 @@ class CodeFTSIndex:
                     _ensure_line_spans(con)
             finally:
                 con.close()
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('fts_index', _ts_exc)
 
     def index_files(self, max_files: int = 5000, max_file_size_bytes: int = 512 * 1024) -> Dict[str, Any]:
         """
@@ -165,7 +166,8 @@ class CodeFTSIndex:
                     try:
                         with open(full_path, "r", encoding="utf-8", errors="replace") as fp:
                             lines = fp.splitlines() if hasattr(fp, "splitlines") else fp.read().splitlines()
-                    except Exception:
+                    except Exception as _ts_exc:
+                        _ts_record_swallowed('fts_index', _ts_exc)
                         continue
 
                     # Remove previous lines for this file
@@ -411,5 +413,5 @@ class CodeFTSIndex:
                     con.execute("DELETE FROM code_line_spans")
                 except sqlite3.OperationalError:
                     pass  # spans table never created: nothing to clear
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('fts_index', _ts_exc)

@@ -8,6 +8,7 @@ Persistent layer: entries are additionally keyed by the FILE'S CONTENT HASH
 (sha256), so a cache hit survives (a) session restarts and (b) `git checkout`
 mtime resets — content is the only truth. A hash mismatch (real edit) invalidates.
 """
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import os
 import time
@@ -161,8 +162,8 @@ class AgentFirewall:
                         SELECT id FROM subagent_file_cache ORDER BY created_at DESC LIMIT ?
                     );
                 """, (cls._PRUNE_KEEP,))
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('agent_firewall', _ts_exc)
 
     @classmethod
     def check_cache(
@@ -250,8 +251,8 @@ class AgentFirewall:
             try:
                 with tracker._get_connection() as conn:
                     conn.execute("UPDATE subagent_file_cache SET hit_count = hit_count + 1 WHERE id = ?;", (cache_id,))
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('agent_firewall', _ts_exc)
 
             short_hash = current_hash[:8] if current_hash else "cached"
             use_pointer = bool(allow_pointer and hit_scope == "session" and tokens > 60)
@@ -304,8 +305,8 @@ class AgentFirewall:
                         "pointer": use_pointer,
                     }
                 )
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('agent_firewall', _ts_exc)
 
             return True, payload, saved
 

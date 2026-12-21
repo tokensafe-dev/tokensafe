@@ -1,4 +1,5 @@
 """OUMV live runtime inspection, mutation, and verification handlers."""
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import json
 from typing import Any
@@ -60,8 +61,8 @@ def handle_oumv_action(name: str, args: dict, tracker: Any, quota: dict, is_quot
                                      request_id=fget("_oumv_request_id", _oumv_request_id)(args))
             try:
                 fget("_observe_seed_read_cache", _observe_seed_read_cache)(res, lvl, tgt, raw_path, ws)
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('mcp.oumv_tools', _ts_exc)
             return {"content": [{"type": "text", "text": fget("json", json).dumps(res, indent=2, ensure_ascii=False)}]}
         except Exception as e:
             return fget("_fallback_error", _fallback_error)("oumv_observe", f"failed to observe OUMV runtime: {e}")

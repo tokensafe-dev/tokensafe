@@ -9,6 +9,7 @@ Synergizes directly with:
 2. Git Rollback Tracking: Detects git reverts/checkouts and logs the abandoned direction.
 3. Anti-Stuck Prompt Guard: Injects a compact (<80 tokens) warning into context before execution.
 """
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import os
 import re
@@ -59,8 +60,8 @@ def _find_project_mistakes_file(project_root: Optional[str] = None, create: bool
             os.makedirs(proj_dir, exist_ok=True)
             ensure_tokensafe_gitignore(project_root)
             return ledger
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('mistakes', _ts_exc)
     # Fallback to global data dir
     global_dir = resolve_data_dir()
     if "unittest" in sys.modules or "pytest" in sys.modules:
@@ -116,8 +117,8 @@ class MistakesLedger:
             try:
                 import fcntl
                 fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('mistakes', _ts_exc)
 
             entries = cls.list_mistakes(project_root=project_root, active_only=False)
 
@@ -170,8 +171,8 @@ class MistakesLedger:
             }
             payload = json.dumps(ttl_payload)
             TeamCache.put("TEAM_MISTAKE", h, payload, tokens_saved=120)
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('mistakes', _ts_exc)
 
         return entry
 
@@ -250,8 +251,8 @@ class MistakesLedger:
                             item = json.loads(line)
                             if isinstance(item, dict):
                                 cached.append(item)
-                        except Exception:
-                            pass
+                        except Exception as _ts_exc:
+                            _ts_record_swallowed('mistakes', _ts_exc)
             except Exception:
                 return []
             _READ_CACHE.clear()
@@ -270,8 +271,8 @@ class MistakesLedger:
                 os.remove(ledger_path)
                 _READ_CACHE.clear()
                 return len(entries)
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('mistakes', _ts_exc)
         return 0
 
     #: Rows written before the empty-target filter and the loop-counter move are
@@ -381,8 +382,8 @@ class MistakesLedger:
                 return cached
             if root == os.path.abspath(os.getcwd()):
                 return TeamCache._repo_scope()
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('mistakes', _ts_exc)
         root = os.path.abspath(project_root or os.getcwd())
         return hashlib.sha256(root.encode("utf-8", "ignore")).hexdigest()[:16]
 
@@ -414,8 +415,8 @@ class MistakesLedger:
                 accepted, _reason = TeamPolicy.mistake_trust(entry, project_root)
                 if not accepted:
                     continue
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('mistakes', _ts_exc)
             filtered.append(entry)
         return filtered
 
@@ -622,7 +623,8 @@ class MistakesLedger:
                             top = rel.split(os.sep, 1)[0]
                             if top in subrepos:
                                 best_ts, best_sub = ts, top
-                    except Exception:
+                    except Exception as _ts_exc:
+                        _ts_record_swallowed('mistakes', _ts_exc)
                         continue
             return best_sub
         except Exception:

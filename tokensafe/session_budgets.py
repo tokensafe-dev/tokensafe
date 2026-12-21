@@ -11,6 +11,7 @@ Defaults are 0 = accounting only (no behaviour change until a budget is set):
   TOKENSAFE_SESSION_CALL_BUDGET    / config session_call_budget
   TOKENSAFE_SUBAGENT_TOKEN_BUDGET  / config subagent_token_budget
 """
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import json
 import os
@@ -118,8 +119,8 @@ def record_usage(session_id: str, tokens: int = 0, calls: int = 1) -> Dict[str, 
         state[sid] = row
         try:
             write_text_atomic(path, json.dumps(state), fsync=False)
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('session_budgets', _ts_exc)
         return dict(row)
     finally:
         if lock_handle is not None:
@@ -190,8 +191,8 @@ def _mark_warned(session_id: str) -> None:
             state[str(session_id or "")] = row
             try:
                 write_text_atomic(path, json.dumps(state), fsync=False)
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('session_budgets', _ts_exc)
     finally:
         if lock_handle is not None:
             unlock_file(lock_handle, lock_kind)

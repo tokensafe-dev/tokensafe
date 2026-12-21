@@ -3,6 +3,7 @@ TokenSafe Version Checker & Passive Nudge Engine.
 Maintains a 24h cached version status to provide zero-latency terminal banners,
 soft update recommendations, and critical forced update notifications.
 """
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import os
 import sys
@@ -442,8 +443,8 @@ class VersionChecker:
                                         allow_swap = False
                                 if allow_swap:
                                     LicenseManager.save_license(reissued)
-                        except Exception:
-                            pass
+                        except Exception as _ts_exc:
+                            _ts_record_swallowed('version_checker', _ts_exc)
                     # Preserve last OS notification timestamps across cache refreshes
                     if cached and cls._cache_matches_version(cached, current_version):
                         for k in ("last_os_notify_version", "last_os_notify_at"):
@@ -452,8 +453,8 @@ class VersionChecker:
                     data.pop("ttl", None)  # authoritative server answer: full 24h cache
                     cls.save_cache(data)
                     return data
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('version_checker', _ts_exc)
 
         # Network failure: record the failed check (state/source above) with the
         # previous verdict preserved — never return or cache a fresh "up to date".
@@ -604,13 +605,13 @@ class VersionChecker:
                             try:
                                 subprocess.Popen(term)
                                 break
-                            except Exception:
-                                pass
+                            except Exception as _ts_exc:
+                                _ts_record_swallowed('version_checker', _ts_exc)
 
                 threading.Thread(target=_zenity_wait, daemon=True).start()
                 return True
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('version_checker', _ts_exc)
 
             try:
                 subprocess.Popen([
@@ -853,8 +854,8 @@ class VersionChecker:
                 start_new_session=(os.name != "nt"),
                 creationflags=flags
             )
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('version_checker', _ts_exc)
 
 
 if __name__ == "__main__":
@@ -873,5 +874,5 @@ if __name__ == "__main__":
                 timeout=10.0,
                 force_fetch=True,
             )
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('version_checker', _ts_exc)

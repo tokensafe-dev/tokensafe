@@ -7,6 +7,7 @@ from 10,000+ lines of integrity hashes and URLs down to a compact dependency bil
 - Dependency count summary
 - Reversible hash anchor pointing to the full raw file in TokenSafe stash.
 """
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import os
 import json
@@ -45,8 +46,8 @@ class LockfileReducer:
             return None
         try:
             return json.loads(text)
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('format_parsers.lockfiles', _ts_exc)
         try:
             # Strip whole-line comments // ... without corrupting base64 hashes inside strings
             no_comments = re.sub(r'^\s*//.*$', '', text, flags=re.MULTILINE)
@@ -282,8 +283,8 @@ class LockfileReducer:
                     "SELECT entry_key FROM lockfile_cache ORDER BY cached_at ASC LIMIT ?"
                     ");", (excess,)
                 )
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('format_parsers.lockfiles', _ts_exc)
 
     @classmethod
     def _init_db(cls):
@@ -304,8 +305,8 @@ class LockfileReducer:
             """)
             conn.execute("CREATE INDEX IF NOT EXISTS idx_lockfile_hash ON lockfile_cache(lockfile_hash);")
             conn.commit()
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('format_parsers.lockfiles', _ts_exc)
         finally:
             if conn:
                 try:
@@ -349,8 +350,8 @@ class LockfileReducer:
                     res["source"] = "L2_cache"
                     res["_lockfile_bytes"] = _lockfile_bytes
                     return res
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('format_parsers.lockfiles', _ts_exc)
         finally:
             if conn:
                 try:
@@ -377,8 +378,8 @@ class LockfileReducer:
                         """, (entry_key, lockfile_hash, package_name.strip().lower(), team_val, int(time.time())))
                         cls._maybe_evict(back_conn)
                         back_conn.commit()
-                    except Exception:
-                        pass
+                    except Exception as _ts_exc:
+                        _ts_record_swallowed('format_parsers.lockfiles', _ts_exc)
                     finally:
                         if back_conn:
                             try:
@@ -386,8 +387,8 @@ class LockfileReducer:
                             except Exception:
                                 pass
                     return res
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('format_parsers.lockfiles', _ts_exc)
 
         # 3. Parse lockfile
         res = cls._parse_dependency(fname, content, package_name)
@@ -407,8 +408,8 @@ class LockfileReducer:
                 """, (entry_key, lockfile_hash, package_name.strip().lower(), raw_json, int(time.time())))
                 cls._maybe_evict(save_conn)
                 save_conn.commit()
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('format_parsers.lockfiles', _ts_exc)
             finally:
                 if save_conn:
                     try:
@@ -423,8 +424,8 @@ class LockfileReducer:
                 team_payload.pop("lockfile_path", None)
                 team_payload.pop("_lockfile_bytes", None)
                 TeamCache.put("LOCKFILE_INDEX", entry_key, json.dumps(team_payload, ensure_ascii=False), tokens_saved=250)
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('format_parsers.lockfiles', _ts_exc)
 
         res["source"] = "parsed_live"
         return res
@@ -482,8 +483,8 @@ class LockfileReducer:
                                 "peerDependencies": {},
                                 "dev": norm_pkg in dev_deps,
                             }
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('format_parsers.lockfiles', _ts_exc)
 
         elif "package-lock" in fname:
             try:
@@ -526,8 +527,8 @@ class LockfileReducer:
                         "dependencies": d.get("requires", {}) if isinstance(d, dict) else {},
                         "dev": d.get("dev", False) if isinstance(d, dict) else False,
                     }
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('format_parsers.lockfiles', _ts_exc)
 
         elif "cargo.lock" in fname or "poetry.lock" in fname:
             # Parse TOML [[package]] sections resiliently (supports optional checksum & TOML dependency arrays)

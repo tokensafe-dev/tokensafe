@@ -7,6 +7,7 @@ Fetches web pages (documentation, API references, articles) and strips clutter:
 - Protects against SSRF / local address probing
 - Stashes full raw HTML in TokenSafe reversible stash if content is large.
 """
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import os
 import re
@@ -396,8 +397,8 @@ class WebReader:
                     conn.execute("CREATE INDEX IF NOT EXISTS idx_web_cache_fetched ON web_cache(fetched_at);")
                     conn.commit()
                 cls._db_init_done = db_path
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('web_reader', _ts_exc)
 
     @classmethod
     def clear_memory_cache(cls):
@@ -415,8 +416,8 @@ class WebReader:
                         SELECT url_hash FROM web_cache ORDER BY fetched_at ASC LIMIT 100
                     );
                 """)
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('web_reader', _ts_exc)
 
     @classmethod
     def get_cached(
@@ -463,8 +464,8 @@ class WebReader:
                                 cls._mem_cache.popitem(last=False)
                         cls.last_tier = "L2"
                         return md, "L2"
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('web_reader', _ts_exc)
 
         # 3. Check L3 Team Sync (Only if request carried no custom auth/cookie headers or userinfo)
         has_auth = cls.has_auth_or_userinfo(url, custom_headers=custom_headers)
@@ -476,8 +477,8 @@ class WebReader:
                     cls.set_cached(url, team_val, sync_team=False)
                     cls.last_tier = "L3"
                     return team_val, "L3"
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('web_reader', _ts_exc)
 
         cls.last_tier = "live"
         return None, "miss"
@@ -517,8 +518,8 @@ class WebReader:
                 """, (url_hash, clean_url, markdown, now, size_bytes))
                 cls._maybe_evict_l2(conn)
                 conn.commit()
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('web_reader', _ts_exc)
 
         # 3. Broadcast to L3 Team Sync
         has_auth = cls.has_auth_or_userinfo(url, custom_headers=custom_headers)
@@ -527,8 +528,8 @@ class WebReader:
                 from tokensafe.team_cache import TeamCache
                 est_saved = max(50, len(markdown) // 4)
                 TeamCache.put("WEB_DOCS", clean_url, markdown, tokens_saved=est_saved)
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('web_reader', _ts_exc)
 
     _CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
     _NAT64_NET = ipaddress.ip_network("64:ff9b::/96")
@@ -955,8 +956,8 @@ class WebReader:
             body = b""
             try:
                 body = e.read(max_bytes)
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('web_reader', _ts_exc)
             return int(getattr(e, "code", 0) or 0), body, {}, f"HTTP Error {getattr(e, 'code', '')}"
         except Exception as e:
             return None, b"", {}, f"Fetch error: {e}"

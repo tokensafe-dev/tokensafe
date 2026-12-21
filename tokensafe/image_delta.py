@@ -9,6 +9,7 @@ compared tile-by-tile (64 px grid); when at least
 ``TOKENSAFE_DELTA_MIN_UNCHANGED`` (default 0.8) of the tiles are identical the
 caller receives only the bounding box of the changed tiles.
 """
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import hashlib
 import json
@@ -106,8 +107,8 @@ def _locked_update(key: str, row: Optional[Dict[str, Any]]) -> None:
             state[str(key or "")] = row
         try:
             write_text_atomic(path, json.dumps(state), fsync=False)
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('image_delta', _ts_exc)
     finally:
         if lock_handle is not None:
             unlock_file(lock_handle, lock_kind)

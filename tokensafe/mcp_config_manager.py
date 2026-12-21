@@ -11,6 +11,7 @@ Codex CLI stores its servers in `~/.codex/config.toml`, so it goes through
 and keeps the original definition in a `# tokensafe:orig {json}` comment inside
 the table. Hand-written comments, ordering and other tables stay byte-identical.
 """
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import os
 import sys
@@ -102,7 +103,8 @@ class MCPConfigManager:
                             continue
                         entry["config_path"] = path
                         results.append(entry)
-                except Exception:
+                except Exception as _ts_exc:
+                    _ts_record_swallowed('mcp_config_manager', _ts_exc)
                     continue
                 continue
 

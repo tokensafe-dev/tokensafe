@@ -7,6 +7,7 @@ manual merge. `build_brief` composes the same primitives into one payload:
 skeleton, exports, public props, mutable module state and every call site.
 """
 from __future__ import annotations
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import json
 import os
@@ -436,8 +437,8 @@ def _detect_static_unknowns(
                 "reason": "Async/background task markers present; execution timing and side effects are unknown statically.",
                 "requires": "live_runtime",
             })
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('oumv_brief', _ts_exc)
     return unknowns
 
 

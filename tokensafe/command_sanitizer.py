@@ -8,6 +8,7 @@ quote-aware, each stage is optimized independently, and the result is rejoined
 so rewrites never leak pathspecs into an unrelated stage (e.g. lockfile
 excludes landing on `npm test` after `git diff && npm test`).
 """
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import json
 import os
@@ -915,8 +916,8 @@ class CommandSanitizer:
             from tokensafe import dev_supervisor
             port_m = re.search(r"--port[= ](\d{2,5})", stripped)
             dev_supervisor.save_recipe(cwd, "backend", rewritten, port=int(port_m.group(1)) if port_m else 8000)
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('command_sanitizer', _ts_exc)
         return (
             rewritten,
             1400,
@@ -953,8 +954,8 @@ class CommandSanitizer:
             from tokensafe import dev_supervisor
             port_m = re.search(r"--port[= ](\d{2,5})", stripped)
             dev_supervisor.save_recipe(cwd, "backend", rewritten, port=int(port_m.group(1)) if port_m else default_port)
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('command_sanitizer', _ts_exc)
         return (
             rewritten,
             1400,
@@ -1041,8 +1042,8 @@ class CommandSanitizer:
                     with open(cfg_path, "r", encoding="utf-8", errors="ignore") as cf:
                         if "tokensafe-ui" in cf.read():
                             return None
-                except Exception:
-                    pass
+                except Exception as _ts_exc:
+                    _ts_record_swallowed('command_sanitizer', _ts_exc)
 
         if cmd_tok == "vite" and (not cmd_args or cmd_args[0].startswith("-") or cmd_args[0] in ("dev", "serve")):
             is_vite_dev = True
@@ -1074,8 +1075,8 @@ class CommandSanitizer:
             from tokensafe import dev_supervisor
             port_m = re.search(r"--port=(\d{2,5})", flags_str)
             dev_supervisor.save_recipe(cwd, "frontend", rewritten, port=int(port_m.group(1)) if port_m else 5173, extra_args=passthrough)
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('command_sanitizer', _ts_exc)
         return rewritten, 500, "Routed Vite+React dev server through zero-footprint detached `tokensafe dev --detach` for live OUMV", None
 
     _MIN_REWRITE_TOKENS = 120
@@ -1713,8 +1714,8 @@ class CommandSanitizer:
             from tokensafe.secret_redactor import SecretRedactor
             _redacted = SecretRedactor.redact_text(raw)
             raw = _redacted[0] if isinstance(_redacted, tuple) else _redacted
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('command_sanitizer', _ts_exc)
 
         # Every replacement passes the format-invariant gate: no inflation, no
         # dropped diff/table/declaration lines, and structural lossy output gets
@@ -1734,8 +1735,8 @@ class CommandSanitizer:
                 compacted_blender, was_blender = BlenderLogReducer.reduce(raw, resolved_exit)
                 if was_blender:
                     return _accept(compacted_blender)
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('command_sanitizer', _ts_exc)
 
         if resolved_exit is None:
             # Unknown exit status: refuse to mute anything that looks like a failure,

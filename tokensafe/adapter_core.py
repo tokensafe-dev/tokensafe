@@ -11,6 +11,7 @@ Design rules (see METRICS.md):
   (Cursor additionally blocks on invalid JSON, so adapters return valid
   allow-JSON from the exception handler.)
 """
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import os
 import sys
@@ -274,8 +275,8 @@ def compact_for_injection(prompt: str, agent: str, session_id: str, transcript_p
                 "tier": "INGRESS",
             })
             return staged["context_text"], meta
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('adapter_core', _ts_exc)
     try:
         from tokensafe.compactor import PromptCompactor
         from tokensafe.tokenizer import count_tokens
@@ -298,8 +299,8 @@ def compact_for_injection(prompt: str, agent: str, session_id: str, transcript_p
                              "hint_tokens": hint_tokens, "counterfactual_saved": counterfactual,
                              "model": resolve_event_model(transcript_path, session_id)},
                 )
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('adapter_core', _ts_exc)
         meta.update({"compacted": True, "hint": True, "hint_tokens": hint_tokens,
                     "counterfactual_saved": counterfactual, "saved_tokens": 0,
                     "reduction_pct": compaction.get("reduction_pct", 0)})
@@ -367,8 +368,8 @@ def guard_command(command: str, agent: str, session_id: str = "", cwd: str = "",
     try:
         from tokensafe.guard_telemetry import record_scan
         record_scan(agent, decision=screened["decision"], check=screened.get("kind") or "")
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('adapter_core', _ts_exc)
     if screened["decision"] != "allow":
         est = max(50, len(cmd) // 4)  # floor: the blocked output size is unknowable
         tracker = _get_tracker()
@@ -384,8 +385,8 @@ def guard_command(command: str, agent: str, session_id: str = "", cwd: str = "",
                              "model": resolve_event_model(transcript_path, session_id)},
                     measurement="estimated",
                 )
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('adapter_core', _ts_exc)
         result.update({"decision": screened["decision"], "reason": screened["reason"],
                        "saved_tokens": est})
         return result
@@ -484,8 +485,8 @@ def guard_pre_pr_command(command: str, agent: str, session_id: str = "", cwd: st
                             "agent": agent,
                         },
                     )
-                except Exception:
-                    pass
+                except Exception as _ts_exc:
+                    _ts_record_swallowed('adapter_core', _ts_exc)
                 return {
                     "decision": "allow",
                     "reason": (
@@ -550,8 +551,8 @@ def _junk_read_counterfactual(file_path: str, cwd: str = "") -> Tuple[int, str]:
             path = os.path.join(cwd, path)
         if os.path.isfile(path):
             return min(_JUNK_READ_CAP_TOKENS, os.path.getsize(path) // 4), "file_size_bytes/4"
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('adapter_core', _ts_exc)
     return _JUNK_READ_FALLBACK_TOKENS, "constant_floor"
 
 
@@ -599,8 +600,8 @@ def _save_read_dedupe_state(state: Dict[str, Any]) -> None:
                     os.unlink(tmp)
             except OSError:
                 pass
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('adapter_core', _ts_exc)
 
 def _normalize_read_range(tool_input: Optional[Dict[str, Any]], offset: Any = None, limit: Any = None) -> Tuple[str, Optional[int], Optional[int], str]:
     ti = tool_input if isinstance(tool_input, dict) else {}
@@ -767,8 +768,8 @@ def record_native_read(
             ti_eff["limit"] = limit
         sess = session_id or f"hook_{agent}"
         record_read_seen(real_path, agent=agent, session_id=sess, cwd=cwd, tool_input=ti_eff)
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('adapter_core', _ts_exc)
 
 def guard_read(
     file_path: str,
@@ -808,8 +809,8 @@ def guard_read(
                                  "model": resolve_event_model(transcript_path, session_id)},
                         measurement="estimated",
                     )
-                except Exception:
-                    pass
+                except Exception as _ts_exc:
+                    _ts_record_swallowed('adapter_core', _ts_exc)
             size_hint = f"~{est / 1000:.1f}k tokens" if est >= 1000 else f"~{est} tokens"
             result.update({
                 "decision": "deny",
@@ -851,8 +852,8 @@ def guard_read(
                                     },
                                     measurement="estimated",
                                 )
-                            except Exception:
-                                pass
+                            except Exception as _ts_exc:
+                                _ts_record_swallowed('adapter_core', _ts_exc)
                         result.update({
                             "decision": "deny",
                             "reason": (
@@ -870,8 +871,8 @@ def guard_read(
                             file_path, agent, session_id, cwd=cwd, tool_input=tool_input,
                             offset=offset, limit=limit,
                         )
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('adapter_core', _ts_exc)
     return result
 
 
@@ -926,8 +927,8 @@ def guard_file_content(file_path: str, content: str, agent: str = "", session_id
                              "reason": guard_res.reason,
                              "model": resolve_event_model(transcript_path, session_id)},
                 )
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('adapter_core', _ts_exc)
         result.update({
             "decision": "deny",
             "reason": f"🛡️ TokenSafe Guard: {guard_res.reason}",
@@ -992,8 +993,8 @@ def guard_write(file_path: str, content: str, append: bool = False, agent: str =
                         "model": resolve_event_model(transcript_path, session_id),
                     },
                 )
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('adapter_core', _ts_exc)
         return {"decision": decision, "reason": reason, "saved_tokens": 0}
 
     if mode != "enforce":
@@ -1162,8 +1163,8 @@ def guard_edit_rewrite(
                         "model": resolve_event_model(transcript_path, session_id),
                     },
                 )
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('adapter_core', _ts_exc)
         return {"decision": decision, "reason": reason, "saved_tokens": 0}
 
     if mode != "enforce":
@@ -1284,8 +1285,8 @@ def _gc_oumv_markers(data_dir: str) -> None:
                     os.unlink(marker_path)
             except OSError:
                 pass
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('adapter_core', _ts_exc)
 
 
 def get_oumv_read_edit_advisory(workspace_dir: str, file_path: str, session_id: str = "") -> Optional[str]:
@@ -1363,7 +1364,8 @@ def _transcript_already_smart_read(transcript_path: str, file_path: str, cwd: st
                 continue
             try:
                 entry = json.loads(line)
-            except Exception:
+            except Exception as _ts_exc:
+                _ts_record_swallowed('adapter_core', _ts_exc)
                 continue
             msg = entry.get("message") if isinstance(entry, dict) else None
             content = (msg.get("content") if isinstance(msg, dict) else None) or (
@@ -1456,8 +1458,8 @@ def _clear_repeat_advisory(session_id: str) -> None:
             state.pop(session_id, None)
             with open(path, "w", encoding="utf-8") as fh:
                 json.dump(state, fh)
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('adapter_core', _ts_exc)
 
 
 def _large_read_advisory(file_path: str, tool_input: Dict[str, Any]) -> Optional[str]:
@@ -1526,8 +1528,8 @@ def _evaluate_cc_pre_tool_use_impl(payload: Dict[str, Any], agent: str) -> Dict[
             try:
                 from tokensafe.mistakes import MistakesLedger
                 MistakesLedger.record_from_loop(tool, tool_input, repeat_count, project_root=cwd or os.getcwd())
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('adapter_core', _ts_exc)
             tracker = _get_tracker()
             if tracker:
                 try:
@@ -1538,11 +1540,11 @@ def _evaluate_cc_pre_tool_use_impl(payload: Dict[str, Any], agent: str) -> Dict[
                         optimized_tokens=100,
                         details={"agent": agent, "tool": tool, "repeats": repeat_count},
                     )
-                except Exception:
-                    pass
+                except Exception as _ts_exc:
+                    _ts_record_swallowed('adapter_core', _ts_exc)
             return _cc_decision("ask", loop_msg)
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('adapter_core', _ts_exc)
 
     if canon == "search":
         # Native grep/glob/glob-search: strict mode redirects to scoped_search.
@@ -1561,8 +1563,8 @@ def _evaluate_cc_pre_tool_use_impl(payload: Dict[str, Any], agent: str) -> Dict[
             is_blocked, m_reason = MistakesLedger.should_force_ask(command, action_type="command", project_root=cwd or os.getcwd())
             if is_blocked:
                 return _cc_decision("ask", f"[TokenSafe Anti-Stuck Guard] {m_reason}")
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('adapter_core', _ts_exc)
         shell = shell_read_verdict(command, cwd=cwd, workspace=cwd, session_id=session_id,
                                    tracker=_get_tracker())
         if shell["decision"] == "deny":
@@ -1581,10 +1583,10 @@ def _evaluate_cc_pre_tool_use_impl(payload: Dict[str, Any], agent: str) -> Dict[
                             optimized_tokens=0,
                             details={"agent": agent, **shape},
                         )
-                    except Exception:
-                        pass
-        except Exception:
-            pass
+                    except Exception as _ts_exc:
+                        _ts_record_swallowed('adapter_core', _ts_exc)
+        except Exception as _ts_exc:
+            _ts_record_swallowed('adapter_core', _ts_exc)
         try:
             from tokensafe.command_sanitizer import CommandSanitizer
             fixed_cmd, rep_reason, rep_class = CommandSanitizer.classify_repair(command, cwd=cwd)
@@ -1607,8 +1609,8 @@ def _evaluate_cc_pre_tool_use_impl(payload: Dict[str, Any], agent: str) -> Dict[
                                      "reason": rep_reason,
                                      "applied": "auto" if auto else "ask"},
                         )
-                    except Exception:
-                        pass
+                    except Exception as _ts_exc:
+                        _ts_record_swallowed('adapter_core', _ts_exc)
                 if auto:
                     # Classes 1-3 are deterministic rewrites of the same
                     # command (pipefail, pkill quoting, timeout), so substitute
@@ -1624,8 +1626,8 @@ def _evaluate_cc_pre_tool_use_impl(payload: Dict[str, Any], agent: str) -> Dict[
                     "deny",
                     f"[TokenSafe Command Repair] {rep_reason}. Retry with: {fixed_cmd}",
                 )
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('adapter_core', _ts_exc)
         return {}
 
     if canon == "write":
@@ -1640,8 +1642,8 @@ def _evaluate_cc_pre_tool_use_impl(payload: Dict[str, Any], agent: str) -> Dict[
             is_blocked, m_reason = MistakesLedger.should_force_ask(file_path, action_type="edit_file", project_root=cwd or os.getcwd())
             if is_blocked:
                 return _cc_decision("ask", f"[TokenSafe Anti-Stuck Guard] {m_reason}")
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('adapter_core', _ts_exc)
         native = native_write_verdict(tool, tool_input, workspace=cwd, session_id=session_id)
         if native["decision"] == "deny":
             return _cc_decision("deny", native["reason"])
@@ -1660,8 +1662,8 @@ def _evaluate_cc_pre_tool_use_impl(payload: Dict[str, Any], agent: str) -> Dict[
             is_blocked, m_reason = MistakesLedger.should_force_ask(file_path, action_type="edit_file", project_root=cwd or os.getcwd())
             if is_blocked:
                 return _cc_decision("ask", f"[TokenSafe Anti-Stuck Guard] {m_reason}")
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('adapter_core', _ts_exc)
         native = native_edit_verdict(tool, tool_input, workspace=cwd, session_id=session_id)
         if native["decision"] == "deny":
             return _cc_decision("deny", native["reason"])
@@ -1681,16 +1683,16 @@ def _evaluate_cc_pre_tool_use_impl(payload: Dict[str, Any], agent: str) -> Dict[
                                 details={"agent": agent, "target_file": os.path.basename(file_path), "age_s": stale.get("age_s", 0)},
                                 measurement="estimated",
                             )
-                        except Exception:
-                            pass
+                        except Exception as _ts_exc:
+                            _ts_record_swallowed('adapter_core', _ts_exc)
                     return _cc_decision(
                         "ask",
                         f"[TokenSafe] {os.path.basename(file_path)} changed on disk since it was last read "
                         f"(external edit: build/linter/another session?). Your edit may target outdated content. "
                         f"Approve if you have verified the current file state.",
                     )
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('adapter_core', _ts_exc)
         rewrite = guard_edit_rewrite(file_path, tool_input, agent, session_id, transcript_path=tp)
         if rewrite["decision"] == "ask":
             return _cc_decision("ask", rewrite["reason"])
@@ -1759,8 +1761,8 @@ def _evaluate_cc_pre_tool_use_impl(payload: Dict[str, Any], agent: str) -> Dict[
                 _tr = _get_tracker()
                 if _tr is not None:
                     protocol_reminder(_tr, session_id)
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('adapter_core', _ts_exc)
         # Advisory only: no permissionDecision, so the user's normal Read
         # permission flow still runs. Returning "allow" here auto-approved
         # any large read (even outside the project) just because a hint fired,
@@ -1885,8 +1887,8 @@ def record_turn_start(tracker, session_id: str, root: str = "", agent: str = "",
             optimized_tokens=0,
             details=payload,
         )
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('adapter_core', _ts_exc)
 
 
 def record_turn_end(tracker, session_id: str, agent: str = "", **details) -> None:
@@ -1910,5 +1912,5 @@ def record_turn_end(tracker, session_id: str, agent: str = "", **details) -> Non
             optimized_tokens=0,
             details=payload,
         )
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('adapter_core', _ts_exc)

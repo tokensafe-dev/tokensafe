@@ -1,6 +1,7 @@
 """API route extraction, cross-stack endpoint linking, and local import resolution."""
 
 from __future__ import annotations
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import glob
 import os
@@ -435,8 +436,8 @@ class _GraphRoutesMixin:
                                     "symbol": ep_sym,
                                 },
                             })
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('graph.routes', _ts_exc)
 
 
     def _resolve_local_imports(self) -> None:

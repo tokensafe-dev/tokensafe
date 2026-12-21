@@ -7,6 +7,7 @@ rlimits + repo path jail), not a security boundary against a determined escape.
 """
 
 from __future__ import annotations
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import ast
 import contextlib
@@ -202,8 +203,8 @@ def _limits(timeout_s: int):
             resource.setrlimit(resource.RLIMIT_AS, (512 * 1024 * 1024, 512 * 1024 * 1024))
             resource.setrlimit(resource.RLIMIT_FSIZE, (1024 * 1024, 1024 * 1024))
             resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('repo_compute', _ts_exc)
 
     return _apply
 
@@ -320,8 +321,8 @@ def _run_impl(
                     proc.kill()
                 else:
                     os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('repo_compute', _ts_exc)
             try:
                 stdout, stderr = proc.communicate(timeout=2)
             except Exception:

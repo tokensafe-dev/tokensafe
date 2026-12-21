@@ -19,6 +19,7 @@ thread. Everything the hook owes its host -- the JSON response on stdout --
 is flushed first. Measured over 600 stress runs: 7 crashes with a normal exit,
 0 with ``_exit``.
 """
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import os
 import sys
@@ -28,10 +29,10 @@ def exit_hook(code: int = 0) -> None:
     """Flush stdout/stderr and leave without atexit or OpenSSL teardown."""
     try:
         sys.stdout.flush()
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('hook_exit', _ts_exc)
     try:
         sys.stderr.flush()
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('hook_exit', _ts_exc)
     os._exit(code)

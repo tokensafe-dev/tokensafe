@@ -1,6 +1,7 @@
 """Auto-modularized CLI command handlers for ``tokensafe.cli``."""
 
 from __future__ import annotations
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 from typing import Any, List
 
@@ -552,8 +553,8 @@ def handle_consent(command: str, args: List[str], cli: Any) -> None:
                         from tokensafe import team_outbox
                         TeamCache.clear_local_state()
                         team_outbox.drop_all()
-                    except Exception:
-                        pass
+                    except Exception as _ts_exc:
+                        _ts_record_swallowed('commands.proxy', _ts_exc)
                 print(f"\033[32m✔ Consent revoked: {feature}\033[0m")
         except ValueError as exc:
             print(f"\033[31mError: {exc}\033[0m")
@@ -644,8 +645,8 @@ def handle_login(command: str, args: List[str], cli: Any) -> None:
     try:
         webbrowser.open(verif_url)
         print("  \033[2m(Opened verification page in your default browser)\033[0m")
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('commands.proxy', _ts_exc)
 
     print("  Waiting for authorization in browser (Ctrl+C to abort)...", end="", flush=True)
 
@@ -671,7 +672,8 @@ def handle_login(command: str, args: List[str], cli: Any) -> None:
                 )
                 with urllib.request.urlopen(poll_req, timeout=4.0) as resp:
                     poll_data = json.loads(resp.read().decode("utf-8") or "{}")
-            except Exception:
+            except Exception as _ts_exc:
+                _ts_record_swallowed('commands.proxy', _ts_exc)
                 continue
 
             status = poll_data.get("status")
@@ -720,8 +722,8 @@ def handle_login(command: str, args: List[str], cli: Any) -> None:
             if notice:
                 print(f"  \033[36mℹ\033[0m {notice}")
                 print("    Opt out: tokensafe team-cloud opt-out\n")
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('commands.proxy', _ts_exc)
 
         # Sync local token metrics
         try:
@@ -731,8 +733,8 @@ def handle_login(command: str, args: List[str], cli: Any) -> None:
             sync_res = TelemetrySync.sync(license_key=lic_key, timeout=15.0)
             if sync_res.get("success") and sync_res.get("synced_events", 0) > 0:
                 print(f"  \033[36m✔ Synced {sync_res['synced_events']:,} optimization events to your cloud dashboard.\033[0m\n")
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('commands.proxy', _ts_exc)
     else:
         print(f"\n\033[31m✖ Failed to save license: {msg}\033[0m\n")
         sys.exit(1)
@@ -804,14 +806,14 @@ def handle_logout(command: str, args: List[str], cli: Any) -> None:
         from tokensafe import team_outbox
         TeamCloudPolicy.clear()
         team_outbox.drop_all()
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('commands.proxy', _ts_exc)
     for p in LicenseManager._candidate_license_files():
         try:
             if os.path.exists(p):
                 os.remove(p)
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('commands.proxy', _ts_exc)
 
     if unlink_error:
         print("\n\033[33m⚠ Logged out locally, but the server did not free this device slot.\033[0m")
@@ -854,8 +856,8 @@ def handle_activate(command: str, args: List[str], cli: Any) -> None:
         try:
             from tokensafe.version_checker import VersionChecker
             VersionChecker.check_version(license_key=key, force_fetch=True)
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('commands.proxy', _ts_exc)
         # Automatically sync existing local token metrics to newly activated license
         try:
             from tokensafe.telemetry_sync import TelemetrySync
@@ -863,8 +865,8 @@ def handle_activate(command: str, args: List[str], cli: Any) -> None:
             sync_res = TelemetrySync.sync(license_key=key, timeout=15.0)
             if sync_res.get("success") and sync_res.get("synced_events", 0) > 0:
                 print(f"  \033[36m✔ Synced {sync_res['synced_events']:,} past optimization events to cloud dashboard.\033[0m")
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('commands.proxy', _ts_exc)
         print()
     else:
         print(f"\n\033[31m\033[1m✖ {msg}\033[0m\n")

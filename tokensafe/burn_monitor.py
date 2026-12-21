@@ -9,6 +9,7 @@ Provides:
 3. Fast tail-reading Live Burn Monitor across ZCode, Claude Code, Antigravity,
    Codex, Cursor, and Kimi transcripts/logs (works with or without the proxy).
 """
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import datetime
 import glob
@@ -317,7 +318,8 @@ def _scan_zcode_tail(home: str, session_id: str = "", explicit_path: str = "",
             elif not (session_id and best_path and session_id in os.path.basename(best_path)) and mt > best_mtime:
                 best_mtime = mt
                 best_path = fp
-        except Exception:
+        except Exception as _ts_exc:
+            _ts_record_swallowed('burn_monitor', _ts_exc)
             continue
 
     if not best_path or (now - best_mtime > 3600 and not explicit_path):
@@ -343,7 +345,8 @@ def _scan_zcode_tail(home: str, session_id: str = "", explicit_path: str = "",
     for ln in lines[-20:]:
         try:
             obj = json.loads(ln)
-        except Exception:
+        except Exception as _ts_exc:
+            _ts_record_swallowed('burn_monitor', _ts_exc)
             continue
         turns += 1
         ts = _parse_iso(obj.get("startedAt") or obj.get("created_at") or obj.get("timestamp"))
@@ -400,7 +403,8 @@ def _scan_zcode_tail(home: str, session_id: str = "", explicit_path: str = "",
                 continue
             try:
                 obj = json.loads(ln)
-            except Exception:
+            except Exception as _ts_exc:
+                _ts_record_swallowed('burn_monitor', _ts_exc)
                 continue
             req_body = (obj.get("request") or {}).get("body") or {}
             tools = req_body.get("tools") if isinstance(req_body, dict) else None
@@ -473,7 +477,8 @@ def _scan_claude_or_kimi_tail(transcript_path: str, agent: str) -> Optional[Dict
     for ln in lines[-30:]:
         try:
             obj = json.loads(ln)
-        except Exception:
+        except Exception as _ts_exc:
+            _ts_record_swallowed('burn_monitor', _ts_exc)
             continue
         ts = _parse_iso(obj.get("timestamp") or obj.get("created_at"))
         if ts is not None:
@@ -533,7 +538,8 @@ def _scan_generic_transcript_tail(transcript_path: str, agent: str) -> Optional[
         total_chars += len(ln)
         try:
             step = json.loads(ln)
-        except Exception:
+        except Exception as _ts_exc:
+            _ts_record_swallowed('burn_monitor', _ts_exc)
             continue
         ts = _parse_iso(step.get("created_at") or step.get("timestamp"))
         if ts is not None:
@@ -696,8 +702,8 @@ def _output_budget_for(agent: str) -> int:
             value = data.get("default")
         if value is not None and int(value) > 0:
             return int(value)
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('burn_monitor', _ts_exc)
     return 2000
 
 
@@ -1105,6 +1111,6 @@ def get_burn_warnings(
             os.makedirs(os.path.dirname(state_path), exist_ok=True)
             with open(state_path, "w", encoding="utf-8") as f:
                 json.dump(state, f)
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('burn_monitor', _ts_exc)
     return None if unchanged else banner

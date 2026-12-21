@@ -17,6 +17,7 @@ Supported query types:
 uncompilable regex, and an unknown `file_type` are reported as per-query
 errors instead of silent zero-hit results.
 """
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import base64
 import json
@@ -313,8 +314,8 @@ def _parse_rg_json(
             try:
                 if not ScopedSearch.is_match_file(f_path, f_path, str(scope).lower()):
                     continue
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('batch_search', _ts_exc)
         matches.append({"file": f_path, "line": l_num, "content": text.strip()[:180]})
     return matches
 
@@ -491,8 +492,8 @@ def _run_rg_text_group(
         killed["deadline"] = True
         try:
             proc.kill()
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('batch_search', _ts_exc)
 
     timer = threading.Timer(timeout, _on_deadline)
     timer.daemon = True
@@ -524,8 +525,8 @@ def _run_rg_text_group(
                 try:
                     if not ScopedSearch.is_match_file(f_path, f_path, str(scope).lower()):
                         continue
-                except Exception:
-                    pass
+                except Exception as _ts_exc:
+                    _ts_record_swallowed('batch_search', _ts_exc)
             hay = text if case_sensitive else text.lower()
             subs = _rg_submatch_texts(data)
             if not case_sensitive:
@@ -539,13 +540,13 @@ def _run_rg_text_group(
     except Exception:
         try:
             proc.kill()
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('batch_search', _ts_exc)
         timer.cancel()
         try:
             err_file.close()
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('batch_search', _ts_exc)
         return None
     finally:
         if killed["done"]:

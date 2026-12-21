@@ -7,6 +7,7 @@ so a later `ingress_show` returns exact source text rather than a summary.
 """
 
 from __future__ import annotations
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import os
 import re
@@ -250,8 +251,8 @@ def stage(prompt: str, agent: str = "", session_id: str = "",
                 "redacted": redacted != prompt,
             },
         )
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('ingress_staging', _ts_exc)
     return {
         "hash": hash8,
         "sections": sections,
@@ -367,8 +368,8 @@ def show(
             optimized_tokens=total_tokens,
             details={"hash": str(hash_or_ref), "section": section, "query": bool(query), "truncated": truncated},
         )
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('ingress_staging', _ts_exc)
     return payload
 
 
@@ -392,14 +393,15 @@ def stats() -> Dict[str, Any]:
             raw = row["details"] if isinstance(row, dict) else row[1]
             try:
                 details = json.loads(raw or "{}")
-            except Exception:
+            except Exception as _ts_exc:
+                _ts_record_swallowed('ingress_staging', _ts_exc)
                 continue
             hash8 = str(details.get("hash") or "")
             if not hash8:
                 continue
             (staged if event_type == "INGRESS_STAGE" else fetched).add(hash8)
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('ingress_staging', _ts_exc)
     return {
         "staged": len(staged),
         "fetched": len(fetched),

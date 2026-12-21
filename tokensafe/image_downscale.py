@@ -10,6 +10,7 @@ Engines:
 2. macOS sips - zero-dependency built-in OS tool
 3. ImageMagick (convert/magick) - headless Linux fallback
 """
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import os
 import shutil
@@ -44,8 +45,8 @@ def register_optional_decoders() -> None:
     try:
         import pillow_heif  # type: ignore
         pillow_heif.register_heif_opener()
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('image_downscale', _ts_exc)
 
 
 def pillow_can_decode_ext(ext: str) -> bool:
@@ -131,8 +132,8 @@ def _read_dimensions_sips(path: str) -> Optional[Tuple[int, int]]:
                     h = int(line.split(":")[-1].strip())
             if w > 0 and h > 0:
                 return (w, h)
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('image_downscale', _ts_exc)
     return None
 
 
@@ -152,8 +153,8 @@ def _read_dimensions_imagemagick(path: str) -> Optional[Tuple[int, int]]:
                 w, h = int(parts[0]), int(parts[1])
                 if w > 0 and h > 0:
                     return (w, h)
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('image_downscale', _ts_exc)
     return None
 
 

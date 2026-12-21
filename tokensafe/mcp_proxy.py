@@ -9,6 +9,7 @@ folds the payload, saves the raw original into TokenSafe Reversible Stash, and
 attaches a hash anchor:
     [TokenSafe folded: #a1b2c3d4 — call run_helper(action="expand", hash="a1b2c3d4") to restore raw content]
 """
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import sys
 import os
@@ -68,8 +69,8 @@ def fold_tool_text(text: str, tool_name: str = "mcp_tool") -> Tuple[str, bool]:
         from tokensafe.secret_redactor import SecretRedactor
         _redacted = SecretRedactor.redact_text(text)
         text = _redacted[0] if isinstance(_redacted, tuple) else _redacted
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('mcp_proxy', _ts_exc)
     from tokensafe.format_parsers.ansi import strip_ansi
     text = strip_ansi(text)
     raw_bytes = len(text.encode("utf-8"))
@@ -86,8 +87,8 @@ def fold_tool_text(text: str, tool_name: str = "mcp_tool") -> Tuple[str, bool]:
             digest, was_reduced = StringCatalogReducer.reduce(text, "catalog.ts")
             if was_reduced:
                 return digest, True
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('mcp_proxy', _ts_exc)
 
     try:
         from tokensafe.format_parsers.blender import BlenderLogReducer
@@ -95,8 +96,8 @@ def fold_tool_text(text: str, tool_name: str = "mcp_tool") -> Tuple[str, bool]:
             compacted_blender, was_blender = BlenderLogReducer.reduce(text, 0)
             if was_blender:
                 return compacted_blender, True
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('mcp_proxy', _ts_exc)
 
     hash8, marker = stash_block(text, source=f"mcp:{tool_name}")
     from tokensafe.output_fold import fold_lines
@@ -239,13 +240,13 @@ def run_proxy(target_cmd: List[str]):
                     break
                 try:
                     _remember_call(json.loads(line))
-                except Exception:
-                    pass
+                except Exception as _ts_exc:
+                    _ts_record_swallowed('mcp_proxy', _ts_exc)
                 if proc.stdin and not proc.stdin.closed:
                     proc.stdin.write(line.encode("utf-8"))
                     proc.stdin.flush()
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('mcp_proxy', _ts_exc)
         finally:
             if proc.stdin and not proc.stdin.closed:
                 try:
@@ -279,8 +280,8 @@ def run_proxy(target_cmd: List[str]):
 
             sys.stdout.write(out_line)
             sys.stdout.flush()
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('mcp_proxy', _ts_exc)
     finally:
         proc.wait()
         sys.exit(proc.returncode or 0)

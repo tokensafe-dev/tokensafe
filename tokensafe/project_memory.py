@@ -12,6 +12,7 @@ cannot leak into a public repository through a commit.
 """
 
 from __future__ import annotations
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import hashlib
 import json
@@ -413,8 +414,8 @@ class ProjectMemory:
                          "reasons": verdict.get("reasons", [])},
                         root=self.root,
                     )
-                except Exception:
-                    pass
+                except Exception as _ts_exc:
+                    _ts_record_swallowed('project_memory', _ts_exc)
                 return {
                     "id": (queued or {}).get("id", ""),
                     "kind": kind,

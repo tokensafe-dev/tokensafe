@@ -1,4 +1,5 @@
 """Repair, self-heal, interactive install/uninstall, and self-update orchestrator."""
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import hashlib
 import json
@@ -169,8 +170,8 @@ class _RepairMixin:
             if need_maint:
                 try:
                     ContextIndex.maintain_all()
-                except Exception:
-                    pass
+                except Exception as _ts_exc:
+                    _ts_record_swallowed('install.repair', _ts_exc)
             if not cls.self_heal_needed(version):
                 return {"action": "up-to-date"}
             state = cls._read_wiring_state()
@@ -337,8 +338,8 @@ class _RepairMixin:
             if notice:
                 print(f"  {CYAN}ℹ{RESET} {notice}")
                 print(f"    {DIM}Opt out: tokensafe team-cloud opt-out{RESET}")
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('install.repair', _ts_exc)
 
     @classmethod
     def install_project(
@@ -378,8 +379,8 @@ class _RepairMixin:
                 else:
                     cls._inject_global_rule(rf, project_rule)
                 created.append(fget("os", os).path.relpath(rf, project_dir))
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('install.repair', _ts_exc)
 
         # Also inject project-local .cursor/mcp.json
         cursor_mcp = fget("os", os).path.join(project_dir, ".cursor", "mcp.json")
@@ -412,8 +413,8 @@ class _RepairMixin:
                     data["mcpServers"].pop("tokensafe-mcp", None)
                     cls._atomic_write_json(cursor_mcp, data)
                     created.append(".cursor/mcp.json")
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('install.repair', _ts_exc)
 
         if agents_plugin_path:
             cls._write_agents_plugins_config(project_dir, agents_plugin_path)
@@ -423,8 +424,8 @@ class _RepairMixin:
             from tokensafe.paths import ensure_tokensafe_gitignore
             if ensure_tokensafe_gitignore(project_dir):
                 created.append(".gitignore (.tokensafe/ registered)")
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('install.repair', _ts_exc)
 
         return {
             "success": True,
@@ -639,8 +640,8 @@ class _RepairMixin:
             try:
                 if cls._remove_global_rule(rf):
                     cleaned.append(fget("os", os).path.relpath(rf, project_dir))
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('install.repair', _ts_exc)
 
         # Remove .cursor/rules/tokensafe.mdc if present
         cursor_mdc = fget("os", os).path.join(project_dir, ".cursor", "rules", "tokensafe.mdc")
@@ -666,8 +667,8 @@ class _RepairMixin:
                         else:
                             cls._atomic_write_json(cursor_mcp, data)
                         cleaned.append(".cursor/mcp.json")
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('install.repair', _ts_exc)
 
         # Clean .agents/plugins.json
         agents_plugins = fget("os", os).path.join(project_dir, ".agents", "plugins.json")
@@ -686,8 +687,8 @@ class _RepairMixin:
                         else:
                             cls._write_file_safely(agents_plugins, fget("json", json).dumps(data, indent=2))
                         cleaned.append(".agents/plugins.json")
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('install.repair', _ts_exc)
 
         # Clean .gitignore
         root_gitignore = fget("os", os).path.join(project_dir, ".gitignore")
@@ -704,8 +705,8 @@ class _RepairMixin:
                     with open(root_gitignore, "w", encoding="utf-8") as f:
                         f.writelines(new_lines)
                     cleaned.append(".gitignore")
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('install.repair', _ts_exc)
 
         return {
             "success": True,
@@ -746,8 +747,8 @@ class _RepairMixin:
                 if fget("os", os).path.isdir(ts_home):
                     fget("shutil", shutil).rmtree(ts_home, ignore_errors=True)
                 purged = True
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('install.repair', _ts_exc)
 
         return {
             "agents": results,
@@ -831,8 +832,8 @@ class _RepairMixin:
                 if fget("os", os).path.isdir(ts_home):
                     fget("shutil", shutil).rmtree(ts_home, ignore_errors=True)
                 print("  \033[32m✔\033[0m Local data directory purged (~/.tokensafe)")
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('install.repair', _ts_exc)
 
         print(f"\n\033[32m\033[1m✅ TokenSafe uninstalled from {uninstalled_count} agent(s)!\033[0m")
         print("   To completely remove the CLI, run:\n     npm uninstall -g @tokensafe/cli   (or pip uninstall tokensafe)\n")
@@ -853,8 +854,8 @@ class _RepairMixin:
             fget("os", os).makedirs(data_dir, exist_ok=True)
             with open(fget("os", os).path.join(data_dir, ".mcp_reload"), "w", encoding="utf-8") as f:
                 f.write(str(fget("time", time).time()))
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('install.repair', _ts_exc)
 
         if not kill_running:
             return 0
@@ -885,8 +886,8 @@ class _RepairMixin:
                     continue
                 if mcp_status.terminate(pid):
                     restarted += 1
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('install.repair', _ts_exc)
         try:
             res = fget("subprocess", subprocess).run(
                 ["ps", "-ax", "-o", "pid=,command="],
@@ -1237,8 +1238,8 @@ class _RepairMixin:
                         up_res = fget("subprocess", subprocess).run([npm_bin, "install", "-g", f"{pkg}@latest"], env=npm_env, capture_output=True, text=True, timeout=120)
                         if up_res.returncode == 0:
                             print(f"    {GREEN}✔{RESET} {pkg} upgraded successfully.")
-                except Exception:
-                    pass
+                except Exception as _ts_exc:
+                    _ts_record_swallowed('install.repair', _ts_exc)
 
         # The Python backend runtime is installed per project from git
         # (`tokensafe-backend-python @ git+…`), not as a global pip distribution —
@@ -1258,8 +1259,8 @@ class _RepairMixin:
                             print(f"    {CYAN}→{RESET} Updating local tokensafe-ui in {pdir} ({pm} update tokensafe-ui)...")
                             fget("subprocess", subprocess).run([pm, "update", "tokensafe-ui"], cwd=pdir, capture_output=True, text=True, timeout=60)
                             print(f"    {GREEN}✔{RESET} Local tokensafe-ui updated.")
-                except Exception:
-                    pass
+                except Exception as _ts_exc:
+                    _ts_record_swallowed('install.repair', _ts_exc)
 
         # Per-project Python backend installs come from git; nothing global to update.
 
@@ -1318,15 +1319,15 @@ class _RepairMixin:
             cache_file = fget("os", os).path.join(resolve_data_dir(), "version_cache.json")
             if fget("os", os).path.exists(cache_file):
                 fget("os", os).remove(cache_file)
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('install.repair', _ts_exc)
         try:
             tokensafe_bin = fresh_bin or fget("shutil", shutil).which("tokensafe")
             sync_cmd = [tokensafe_bin, "version", "--check"] if tokensafe_bin else [fget("sys", sys).executable, fget("os", os).path.join(fget("PROJECT_ROOT", PROJECT_ROOT), "tokensafe", "cli.py"), "version", "--check"]
             sync_env = cls._npm_subprocess_env(tokensafe_bin) if tokensafe_bin else None
             fget("subprocess", subprocess).run(sync_cmd, env=sync_env, capture_output=True, text=True, timeout=5)
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('install.repair', _ts_exc)
 
         # 6. Restart running TokenSafe MCP servers by default: an upgrade that
         #    leaves the old process serving the old footer is exactly the bug

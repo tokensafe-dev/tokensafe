@@ -13,6 +13,7 @@ Refusals are deliberate:
   while `tokensafe` claimed the app was wired, so the inject reports the install
   command instead of writing a builder it cannot resolve.
 """
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import json
 import os
@@ -62,8 +63,8 @@ def _ensure_tokensafe_gitignored(app_root: str) -> None:
         from tokensafe.paths import ensure_tokensafe_gitignore
 
         ensure_tokensafe_gitignore(app_root)
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('angular_cli', _ts_exc)
 
 
 def package_installed(app_root: str) -> bool:

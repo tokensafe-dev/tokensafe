@@ -12,6 +12,7 @@ CI uses ``scripts/bench_hook_budget.py`` with a committed ratchet baseline.
 """
 
 from __future__ import annotations
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import json
 import os
@@ -374,8 +375,8 @@ def load_budgets(path: Optional[str] = None) -> Dict[str, int]:
                 for key, value in custom.items():
                     if isinstance(value, (int, float)):
                         budgets[str(key)] = int(value)
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('hook_budget', _ts_exc)
     return budgets
 
 

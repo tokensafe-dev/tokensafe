@@ -7,6 +7,7 @@ canonical ``bin`` to the front of the user PATH (removing exact duplicates,
 never other tools' directories) and can uninstall the redundant npm/pip/git
 copies when the caller explicitly asks for it.
 """
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import json
 import os
@@ -215,8 +216,8 @@ def _broadcast_environment_change() -> None:
             hwnd_broadcast, wm_settingchange, 0, "Environment",
             smto_abortifhung, 5000, ctypes.byref(result),
         )
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('install_hygiene', _ts_exc)
 
 
 def _read_user_path() -> Optional[str]:

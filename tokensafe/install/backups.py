@@ -1,4 +1,5 @@
 """Config backup, atomic write, and wiring state mixin."""
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import hashlib
 import json
@@ -140,7 +141,8 @@ class _BackupsMixin:
             try:
                 if cls._is_agent_configured(key, info):
                     return True
-            except Exception:
+            except Exception as _ts_exc:
+                _ts_record_swallowed('install.backups', _ts_exc)
                 continue
         return False
 
@@ -309,8 +311,8 @@ class _BackupsMixin:
                     backup = {}
             backup.setdefault(section, {})[key] = value
             cls._atomic_write_json(backup_path, backup)
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('install.backups', _ts_exc)
 
     @staticmethod
     def _remove_path_safely(target_path: Optional[str]) -> bool:

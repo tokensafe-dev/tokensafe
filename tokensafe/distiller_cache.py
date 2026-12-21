@@ -3,6 +3,7 @@ Distillation Cache: Two-tier (In-Memory LRU + SQLite) cache for semantic prompt 
 Prevents duplicate LLM provider API roundtrips (DeepSeek / Gemini / OpenAI).
 Zero external runtime dependencies.
 """
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import os
 import re
@@ -210,8 +211,8 @@ class DistillationCache:
                         cls._memory_cache.popitem(last=False)
 
                 return distilled_text
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('distiller_cache', _ts_exc)
         finally:
             if conn:
                 try:
@@ -263,8 +264,8 @@ class DistillationCache:
                         with cls._lock:
                             cls._hits += 1
                         return instantiated
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('distiller_cache', _ts_exc)
             finally:
                 if conn:
                     try:
@@ -323,8 +324,8 @@ class DistillationCache:
                     with cls._lock:
                         cls._hits += 1
                     return instantiated
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('distiller_cache', _ts_exc)
 
         with cls._lock:
             cls._misses += 1
@@ -436,8 +437,8 @@ class DistillationCache:
                         provider = excluded.provider
                 """, (tmpl_hash, tmpl_prompt[:500], tmpl_sexpr, provider, now_iso))
             conn.commit()
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('distiller_cache', _ts_exc)
         finally:
             if conn:
                 try:
@@ -455,8 +456,8 @@ class DistillationCache:
                 TeamCache.put("PROMPT", prompt_text, clean_distilled, tokens_saved=45)
                 if tmpl_hash and tmpl_sexpr:
                     TeamCache.put("PROMPT_TMPL", tmpl_prompt, tmpl_sexpr, tokens_saved=45)
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('distiller_cache', _ts_exc)
 
     @classmethod
     def clear(cls) -> None:
@@ -475,8 +476,8 @@ class DistillationCache:
             conn.execute("DELETE FROM distillation_cache;")
             conn.execute("DELETE FROM distillation_templates;")
             conn.commit()
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('distiller_cache', _ts_exc)
         finally:
             if conn:
                 try:
@@ -503,8 +504,8 @@ class DistillationCache:
             row = cursor.fetchone()
             if row:
                 total_db_entries = row[0]
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('distiller_cache', _ts_exc)
         finally:
             if conn:
                 try:

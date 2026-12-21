@@ -5,6 +5,7 @@ and a machine hash. No prompts, no file paths, no content. Batches flush at
 most every TOKENSAFE_LIVE_FLUSH_SECONDS (default 5s) from a daemon thread; a
 license-less (Community) install never transmits.
 """
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import hashlib
 import json
@@ -198,8 +199,8 @@ class LiveRelay:
             with self._lock:
                 remaining = list(self._ring)
             _rewrite_spool(remaining)
-        except Exception:
-            pass  # live telemetry is best-effort and must never block the proxy
+        except Exception as _ts_exc:
+            _ts_record_swallowed('live_relay', _ts_exc)  # live telemetry is best-effort and must never block the proxy
         finally:
             with self._lock:
                 self._flushing = False

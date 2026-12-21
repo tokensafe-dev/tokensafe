@@ -12,6 +12,7 @@ depends on the console at all.
 """
 
 from __future__ import annotations
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import json
 import sys
@@ -26,8 +27,8 @@ def ensure_utf8_stdio() -> None:
             continue
         try:
             stream.reconfigure(encoding="utf-8", errors="replace")
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('stdio_io', _ts_exc)
 
 
 def read_stdin_text() -> str:

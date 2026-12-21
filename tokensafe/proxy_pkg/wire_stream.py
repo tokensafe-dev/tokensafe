@@ -10,6 +10,7 @@ block with the same index.
 
 Events that carry no tool call pass through untouched and immediately.
 """
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import json
 from typing import Any, Dict, List, Optional
@@ -159,8 +160,8 @@ class WireSSEBuffer:
                 try:
                     payload["choices"][0]["finish_reason"] = "stop"
                     return emitted + _sse_event(payload)
-                except Exception:
-                    pass
+                except Exception as _ts_exc:
+                    _ts_record_swallowed('proxy_pkg.wire_stream', _ts_exc)
             return emitted + raw
         return raw
 

@@ -12,6 +12,7 @@ Degrades to the old direct-thread path when the outbox cannot be opened
 """
 
 from __future__ import annotations
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import json
 import os
@@ -149,8 +150,8 @@ def _settle(acks: List[int], retry: List[Tuple[int, int]], drop: List[Tuple[int,
                 )
             if drop:
                 conn.executemany("DELETE FROM outbox WHERE id = ?;", [(i,) for i, _ in drop])
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('team_outbox', _ts_exc)
     finally:
         conn.close()
 
@@ -170,8 +171,8 @@ def _signed_payloads(entries: List[Tuple[int, int, Dict[str, Any]]], cloud_url: 
         try:
             body.update(TeamSigning.sign_entry(
                 cloud_url, lic_key, body["type"], body["hash"], body["value"], body["tokens_saved"]))
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('team_outbox', _ts_exc)
         payloads.append(body)
     return payloads
 
@@ -351,10 +352,10 @@ def _run_flusher() -> None:
             return
         try:
             flush()
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('team_outbox', _ts_exc)
         try:
             from tokensafe.team_cache import TeamCache
             TeamCache.report_metrics()
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('team_outbox', _ts_exc)

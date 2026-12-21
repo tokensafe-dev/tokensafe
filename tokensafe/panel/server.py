@@ -7,6 +7,7 @@ built at startup, so there is no path joining and no traversal surface.
 """
 
 from __future__ import annotations
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import hmac
 import json
@@ -52,8 +53,8 @@ def _find_port_owner_pid(port: int) -> Optional[int]:
             pid = _pid_of(state)
             if pid > 0:
                 return pid
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('panel.server', _ts_exc)
     if os.name != "posix":
         return None
     try:

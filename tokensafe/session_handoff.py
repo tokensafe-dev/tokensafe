@@ -9,6 +9,7 @@ Nothing is ever written inside the workspace repository.
 """
 
 from __future__ import annotations
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import json
 import os
@@ -132,7 +133,8 @@ def _collect_edited_files(records: Sequence[Dict[str, Any]], root: str) -> List[
             continue
         try:
             calls = _extract_step_tool_calls(rec)
-        except Exception:
+        except Exception as _ts_exc:
+            _ts_record_swallowed('session_handoff', _ts_exc)
             continue
         for name, args in calls:
             if name not in _EDIT_TOOLS:
@@ -384,8 +386,8 @@ def extract_and_save(
         # The agent's own reading is queued for confirmation, never auto-stored.
         for item in [d for d in decisions if _memory_worthy(d["text"])][:1]:
             mem.add_pending(item["text"], files=file_list, reason="assistant")
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('session_handoff', _ts_exc)
 
     kept = [h for h in data["handoffs"] if str(h.get("session_id") or "") != sid]
     kept.insert(0, handoff)

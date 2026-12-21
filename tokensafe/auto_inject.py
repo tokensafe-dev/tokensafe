@@ -29,6 +29,7 @@ monorepo is wired app by app and one ``--revert`` undoes all of them.
 """
 
 from __future__ import annotations
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import glob
 import hashlib
@@ -871,8 +872,8 @@ def _find_node_entrypoint(workspace: str) -> Optional[str]:
         main = pkg.get("main")
         if isinstance(main, str) and main:
             candidates.append(main)
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('auto_inject', _ts_exc)
     candidates += [
         "src/index.js", "src/server.js", "src/app.js", "index.js", "server.js", "app.js",
         # Bun/Elysia projects are TypeScript: `bun --watch src/index.ts` is the default script.
@@ -1639,16 +1640,16 @@ def detect_orm(workspace: str) -> Dict[str, Any]:
                 data = json.load(handle)
             for key in ("dependencies", "devDependencies"):
                 deps.update({str(k): str(v) for k, v in (data.get(key) or {}).items()})
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('auto_inject', _ts_exc)
     for name in ("pyproject.toml", "requirements.txt", "go.mod"):
         candidate = os.path.join(workspace, name)
         if os.path.isfile(candidate):
             try:
                 with open(candidate, "r", encoding="utf-8") as handle:
                     sources.append(handle.read().lower())
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('auto_inject', _ts_exc)
     python_text = " ".join(sources)
 
     if "@prisma/client" in deps or "prisma" in deps:
@@ -3164,7 +3165,8 @@ def revert(workspace: str) -> Dict[str, Any]:
         try:
             with open(path, "r", encoding="utf-8") as handle:
                 manifest = json.load(handle)
-        except Exception:
+        except Exception as _ts_exc:
+            _ts_record_swallowed('auto_inject', _ts_exc)
             continue
         manifest["_manifest"] = path
         kind = manifest.get("kind") or os.path.basename(path).split("--")[0][:-5]

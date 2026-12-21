@@ -16,6 +16,7 @@ slice (the requested entry + 1-hop references) when one is:
 Standard library only. `target` semantics follow the `symbol` argument of
 smart_read_file so agents use one familiar entry point.
 """
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import json
 import os
@@ -86,8 +87,8 @@ class SchemaSlicer:
                     "SELECT cache_key FROM schema_cache ORDER BY cached_at ASC LIMIT ?"
                     ");", (excess,)
                 )
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('schema_slicer', _ts_exc)
 
     @classmethod
     def _get_db_path(cls) -> str:
@@ -119,8 +120,8 @@ class SchemaSlicer:
                 """)
                 conn.commit()
                 cls._db_init_done = db_path
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('schema_slicer', _ts_exc)
             finally:
                 if conn:
                     try:
@@ -153,8 +154,8 @@ class SchemaSlicer:
                         pf_hash = hashlib.sha256(pf_bytes).hexdigest()
                         hasher.update(f"{os.path.basename(pf)}:{pf_hash}".encode("utf-8"))
                     return hasher.hexdigest()[:16]
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('schema_slicer', _ts_exc)
 
         # Single file hash or OpenAPI $ref
         try:
@@ -174,8 +175,8 @@ class SchemaSlicer:
                                     cand_bytes = cf.read()
                                 cand_hash = hashlib.sha256(cand_bytes).hexdigest()
                                 hasher.update(f"{ref_rel}:{cand_hash}".encode("utf-8"))
-                            except Exception:
-                                pass
+                            except Exception as _ts_exc:
+                                _ts_record_swallowed('schema_slicer', _ts_exc)
                     return hasher.hexdigest()[:16]
             return h
         except Exception:
@@ -281,8 +282,8 @@ class SchemaSlicer:
                 info_dict["source"] = "L2_sqlite"
                 cls._mem_put(cache_key, (text_cached, info_dict), max_items=80)
                 return text_cached, info_dict
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('schema_slicer', _ts_exc)
         finally:
             if l2_conn:
                 try:
@@ -310,8 +311,8 @@ class SchemaSlicer:
                     """, (cache_key, kind, fp, norm_target, text_cached, json.dumps(info_dict), int(time.time())))
                     cls._maybe_evict(back_conn)
                     back_conn.commit()
-                except Exception:
-                    pass
+                except Exception as _ts_exc:
+                    _ts_record_swallowed('schema_slicer', _ts_exc)
                 finally:
                     if back_conn:
                         try:
@@ -319,8 +320,8 @@ class SchemaSlicer:
                         except Exception:
                             pass
                 return text_cached, info_dict
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('schema_slicer', _ts_exc)
 
         # 5. Compute fresh slice
         raw_text = ""
@@ -361,8 +362,8 @@ class SchemaSlicer:
             """, (cache_key, kind, fp, norm_target, sliced, json.dumps(info), int(time.time())))
             cls._maybe_evict(save_conn)
             save_conn.commit()
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('schema_slicer', _ts_exc)
         finally:
             if save_conn:
                 try:
@@ -374,8 +375,8 @@ class SchemaSlicer:
             from tokensafe.team_cache import TeamCache
             payload = json.dumps({"sliced": sliced, "info": info}, ensure_ascii=False)
             TeamCache.put("SCHEMA_CONTRACTS", cache_key, payload, tokens_saved=max(40, count_tokens(raw_text) - count_tokens(sliced)))
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('schema_slicer', _ts_exc)
 
         return sliced, info
 

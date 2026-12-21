@@ -12,6 +12,7 @@ Supports:
 - Inter-turn elapsed time analysis (>60s cache-drop warning).
 - Before vs. After A/B task comparison (--compare before.jsonl after.jsonl).
 """
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import os
 import glob
@@ -86,8 +87,8 @@ def discover_transcript_paths(
         for fp in glob.glob(pattern, recursive=recursive):
             try:
                 candidates.append((ag_label, fp, os.path.getmtime(fp)))
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('transcript_analyzer', _ts_exc)
 
     # 1. Google Antigravity transcripts (compact and full; full has untruncated fields)
     if ag in ("auto", "antigravity", "gemini"):
@@ -358,7 +359,8 @@ def analyze_transcript(file_path: str, agent_type: str = "antigravity") -> Dict[
                 total_lines += 1
                 try:
                     step = json.loads(line)
-                except Exception:
+                except Exception as _ts_exc:
+                    _ts_record_swallowed('transcript_analyzer', _ts_exc)
                     continue
                 if not isinstance(step, dict):
                     continue

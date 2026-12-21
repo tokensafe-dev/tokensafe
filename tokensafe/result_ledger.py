@@ -21,6 +21,7 @@ assistant.tool_calls) — the only shape the proxy ingests on
 /v1/chat/completions. Runs BEFORE ContextGovernor so the governor sees the
 already-lightened mass.
 """
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import hashlib
 import json
@@ -135,8 +136,8 @@ def _compact_read_result(text: str, path: str) -> Optional[str]:
             compacted_l, was_l = LockfileReducer.reduce(text, path)
             if was_l:
                 return compacted_l
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('result_ledger', _ts_exc)
 
     try:
         from tokensafe.format_parsers.i18n_strings import StringCatalogReducer
@@ -144,8 +145,8 @@ def _compact_read_result(text: str, path: str) -> Optional[str]:
             compacted_c, was_c = StringCatalogReducer.reduce(text, path)
             if was_c:
                 return compacted_c
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('result_ledger', _ts_exc)
 
     ext = os.path.splitext(path or "")[1].lower() or None
     candidates: List[str] = []
@@ -160,8 +161,8 @@ def _compact_read_result(text: str, path: str) -> Optional[str]:
                     + skel
                     + f"\n[... {len(lines)} lines total; full source archived]"
                 )
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('result_ledger', _ts_exc)
     folded = _head_tail(text)
     if folded != text:
         candidates.append(folded)
@@ -252,8 +253,8 @@ def fold_catalog_results(
                 details={"folded": stats["folded"]},
                 measurement="measured",
             )
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('result_ledger', _ts_exc)
     return messages, stats
 
 
@@ -264,37 +265,37 @@ def _compact_command_result(text: str) -> Optional[str]:
         compacted, was_test = TestOutputParser.compact(text)
         if was_test:
             return compacted
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('result_ledger', _ts_exc)
     try:
         from tokensafe.build_parsers import BuildOutputParser
         compacted_b, was_b = BuildOutputParser.compact(text)
         if was_b:
             return compacted_b
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('result_ledger', _ts_exc)
     try:
         from tokensafe.format_parsers.docker_k8s import ContainerAndK8sReducer
         compacted_d, was_d = ContainerAndK8sReducer.reduce_docker_build(text)
         if was_d:
             return compacted_d
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('result_ledger', _ts_exc)
     try:
         from tokensafe.format_parsers.json_log import JSONLogReducer
         if JSONLogReducer.is_ndjson_log(text):
             compacted_j, was_j = JSONLogReducer.reduce(text)
             if was_j:
                 return compacted_j
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('result_ledger', _ts_exc)
     try:
         from tokensafe.command_sanitizer import CommandSanitizer
         compacted = CommandSanitizer.compact_test_output(text, 0)
         if compacted is not text and len(compacted) < len(text) * 0.6:
             return compacted + "\n[... full output archived]"
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('result_ledger', _ts_exc)
     folded = _head_tail(text)
     return folded if folded != text else None
 
@@ -611,8 +612,8 @@ def fold_tool_results(
                 details={"folded": stats["folded"], "media_folded": stats["media_folded"]},
                 measurement="measured",
             )
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('result_ledger', _ts_exc)
 
     return messages, stats
 
@@ -817,7 +818,7 @@ def fold_user_images(
                 details={"folded": 0, "user_images_folded": stats["folded"]},
                 measurement="measured",
             )
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('result_ledger', _ts_exc)
 
     return messages, stats

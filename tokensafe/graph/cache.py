@@ -1,6 +1,7 @@
 """Persistent SQLite cache, fork/adopt concurrency, and snapshot state for CodeGraph."""
 
 from __future__ import annotations
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import copy
 import hashlib
@@ -121,8 +122,8 @@ class _GraphCacheMixin:
             from tokensafe.treesitter_backend import TreeSitterBackend
             if TreeSitterBackend.is_available():
                 return "treesitter"
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('graph.cache', _ts_exc)
         return "stdlib"
 
     def _cache_path(self) -> str:
@@ -157,8 +158,8 @@ class _GraphCacheMixin:
             try:
                 if os.path.exists(legacy_graph_db_path(self.root_dir)):
                     ContextIndex(self.root_dir)
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('graph.cache', _ts_exc)
         if os.path.exists(path):
             try:
                 con = sqlite3.connect(path, timeout=5.0)
@@ -241,8 +242,8 @@ class _GraphCacheMixin:
                             link_obj = json.loads(row[0])
                             if isinstance(link_obj, dict):
                                 self.api_links.append(link_obj)
-                    except Exception:
-                        pass
+                    except Exception as _ts_exc:
+                        _ts_record_swallowed('graph.cache', _ts_exc)
 
                     self.last_scanned = float(meta.get("last_scanned", 0.0))
                     # Memory now mirrors the persisted edges row for row.
@@ -326,9 +327,8 @@ class _GraphCacheMixin:
             else:
                 index.sync_text(dirty, deleted)
             ContextIndex.prune(keep_path=index.db_path)
-        except Exception:
-            # The index is a cache: a failed write must never break the scan.
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('graph.cache', _ts_exc)
 
     def add_edge(self, source: str, target: str):
         if not source or not target or source == target:

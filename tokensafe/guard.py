@@ -11,6 +11,7 @@ Protects local workspaces and repository integrity by intercepting dangerous ope
 8. Package Typosquatting & Hallucination Early Warning
 9. In-Place Stream Editing & Blind Line Deletion Prevention (sed -i, perl -i, awk -i inplace)
 """
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import os
 import re
@@ -1247,8 +1248,8 @@ class TokenSafeGuard:
                                 if candidate and _is_sensitive_name(os.path.basename(candidate)):
                                     return candidate
                         return None
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('guard', _ts_exc)
 
         # 2. Fallback: bounded manual walk with cached .gitignore patterns
         ignore_patterns = cls._load_gitignore_patterns(target_dir)
@@ -1280,8 +1281,8 @@ class TokenSafeGuard:
                     line = raw_line.strip()
                     if line and not line.startswith("#") and not line.startswith("!"):
                         patterns.append(line.lstrip("/"))
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('guard', _ts_exc)
         return patterns
 
     @staticmethod

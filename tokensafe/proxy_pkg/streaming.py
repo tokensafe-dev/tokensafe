@@ -1,4 +1,5 @@
 """SSE event broadcasting and OpenAI/Anthropic/Responses streaming translators."""
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import json
 import os
@@ -39,8 +40,8 @@ class EventBroadcaster:
         try:
             from tokensafe.live_relay import LIVE_RELAY
             LIVE_RELAY.record(event_type, data if isinstance(data, dict) else {})
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('proxy_pkg.streaming', _ts_exc)
         payload = f"event: {event_type}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
         with self._lock:
             dead = []
@@ -178,7 +179,8 @@ class _OpenAISSEToAnthropicTranslator:
                 continue
             try:
                 data = json.loads(body.decode("utf-8"))
-            except Exception:
+            except Exception as _ts_exc:
+                _ts_record_swallowed('proxy_pkg.streaming', _ts_exc)
                 continue
             if isinstance(data, dict):
                 out += self._handle_chunk(data)
@@ -241,8 +243,8 @@ class _AnthropicSSETranslator:
             os.replace(tmp, state_path)
             self._model_state_ts = now
             self._model_state_model = model
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('proxy_pkg.streaming', _ts_exc)
 
     def _handle_event(self, event: str, data: Dict[str, Any]) -> bytes:
         out = b""
@@ -295,7 +297,8 @@ class _AnthropicSSETranslator:
             elif line.startswith(b"data:"):
                 try:
                     data = json.loads(line[5:].strip().decode("utf-8"))
-                except Exception:
+                except Exception as _ts_exc:
+                    _ts_record_swallowed('proxy_pkg.streaming', _ts_exc)
                     continue
                 if isinstance(data, dict):
                     out += self._handle_event(getattr(self, "_pending_event", ""), data)
@@ -465,7 +468,8 @@ class _OpenAISSEToResponsesTranslator:
                     continue
                 try:
                     chunk = json.loads(raw.decode("utf-8"))
-                except Exception:
+                except Exception as _ts_exc:
+                    _ts_record_swallowed('proxy_pkg.streaming', _ts_exc)
                     continue
                 if isinstance(chunk, dict):
                     out += self._chunk(chunk)

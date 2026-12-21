@@ -5,6 +5,7 @@ dispatch, so ``tokensafe doctor`` can prove that the process a host is talking
 to is the engine that is installed, and ``tokensafe repair --restart-mcp`` can
 stop the exact stale processes instead of guessing.
 """
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import json
 import os
@@ -79,8 +80,8 @@ def _process_created_at(pid: int) -> Optional[float]:
             raw = result.stdout.strip()
             if raw.isdigit():
                 return time.time() - float(int(raw))
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('mcp_status', _ts_exc)
     return None
 
 

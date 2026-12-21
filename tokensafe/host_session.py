@@ -15,6 +15,7 @@ another window's numbers.
 """
 
 from __future__ import annotations
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import glob
 import hashlib
@@ -50,8 +51,8 @@ def _data_dir() -> str:
         path = os.path.join(os.path.expanduser("~"), ".tokensafe", "data")
     try:
         os.makedirs(path, exist_ok=True)
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('host_session', _ts_exc)
     return path
 
 
@@ -101,8 +102,8 @@ def normalize_mcp_call(tool: str, args: Any) -> Any:
             parsed = json.loads(inner_args)
             if isinstance(parsed, dict):
                 inner_args = parsed
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('host_session', _ts_exc)
     if not isinstance(inner_args, dict):
         inner_args = {}
     return inner_name, inner_args
@@ -122,8 +123,8 @@ def _write_marker(path: str, payload: Dict[str, Any]) -> None:
         with open(tmp, "w", encoding="utf-8") as handle:
             json.dump(payload, handle, ensure_ascii=False)
         os.replace(tmp, path)
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('host_session', _ts_exc)
 
 
 def _read_marker(path: str) -> Optional[Dict[str, Any]]:

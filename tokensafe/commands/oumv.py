@@ -1,6 +1,7 @@
 """Auto-modularized CLI command handlers for ``tokensafe.cli``."""
 
 from __future__ import annotations
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 from typing import Any, List
 
@@ -253,8 +254,8 @@ def handle_oumv(command: str, args: List[str], cli: Any) -> None:
             if err_sum.get("total"):
                 top_err = ", ".join(f"{k}={v}" for k, v in list(err_sum["counts"].items())[:4])
                 print(f"  Swallowed Errors:                  ⚠ {err_sum['total']} ({top_err})")
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('commands.oumv', _ts_exc)
         print()
         if deep and not doc.get("checks_passed", True):
             sys.exit(1)
@@ -437,8 +438,8 @@ def handle_dev(command: str, args: List[str], cli: Any) -> None:
                 details={"workspace": dev_root_arg, "live": bool(result.get("live")),
                          "frontend": result.get("url") or "", "pid": result.get("pid")},
             )
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('commands.oumv', _ts_exc)
         return
     cmd, source = resolve_zero_footprint_vite_command(
         target_dir, port=port_val, host=host_val, open_browser=open_browser

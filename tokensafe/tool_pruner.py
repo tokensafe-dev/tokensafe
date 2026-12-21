@@ -21,6 +21,7 @@ the whole session, so the tools[] KV-cache prefix never churns mid-session:
 State: data/proxy_tool_subsets.json {key: {tools: [names], ts}} with TTL
 pruning. Stateless for requests of an already-keyed session.
 """
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import hashlib
 import json
@@ -125,8 +126,8 @@ def _save_state(state: Dict[str, Any]) -> None:
         path = _state_path()
         os.makedirs(os.path.dirname(path), exist_ok=True)
         write_atomic(path, json.dumps(state, ensure_ascii=False))
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('tool_pruner', _ts_exc)
 
 
 def _prune_state(state: Dict[str, Any]) -> Dict[str, Any]:
@@ -247,8 +248,8 @@ def apply_subset(
                 details={"pool": len(tools), "subset": len(pruned), "cached": meta.get("cached", False)},
                 measurement="measured",
             )
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('tool_pruner', _ts_exc)
     return pruned, meta
 
 

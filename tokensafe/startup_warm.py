@@ -14,6 +14,7 @@ suite (``TOKENSAFE_TESTS=1``).
 """
 
 from __future__ import annotations
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import json
 import os
@@ -67,8 +68,8 @@ def _write_marker(root: str, result: Dict[str, object]) -> None:
         with open(tmp, "w", encoding="utf-8") as handle:
             json.dump({"ts": time.time(), "result": result}, handle)
         os.replace(tmp, path)
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('startup_warm', _ts_exc)
 
 
 def _child_env() -> Dict[str, str]:

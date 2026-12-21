@@ -1,4 +1,5 @@
 """Governor clamping, stream usage options, and cache telemetry for the proxy."""
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import os
 import re
@@ -219,6 +220,6 @@ def _record_cache_obs(tracker, provider: str, mutation_kinds: List[str],
             details=details,
             measurement="measured",
         )
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('proxy_pkg.governor', _ts_exc)
 

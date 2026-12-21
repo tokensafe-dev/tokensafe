@@ -3,6 +3,7 @@ Zero-dependency, high-accuracy BPE/LLM Token Estimator.
 Optimized for Gemini, Claude, and OpenAI tokenization patterns.
 Supports English, Cyrillic, CJK, and code-heavy payloads.
 """
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import hashlib
 import re
@@ -90,8 +91,8 @@ class TokenCounter:
         if enc is not None:
             try:
                 return len(enc.encode(text, disallowed_special=()))
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('tokenizer', _ts_exc)
 
         # High-precision heuristic BPE emulation
         return cls._estimate_tokens(text)

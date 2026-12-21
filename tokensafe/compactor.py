@@ -4,6 +4,7 @@ German, French, Portuguese, Italian, Chinese, Japanese, Russian) into ultra-dens
 Token-Optimized Communication Protocol (TOCP) S-Expressions.
 Supports 3-Tier Routing: Pass-through -> Multilingual Regex Compactor -> Universal Distiller.
 """
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import os
 import json
@@ -500,8 +501,8 @@ class PromptCompactor:
                     conf = json.load(f)
                     if "llm_distill_min_tokens" in conf:
                         return int(conf["llm_distill_min_tokens"])
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('compactor', _ts_exc)
         return cls.DEFAULT_MIN_DISTILL_TOKENS
 
     _SYMBOL_STOPWORDS = {
@@ -910,8 +911,8 @@ class PromptCompactor:
                 hint_expr = compact_expr
             if not has_fenced_code:
                 DistillationCache.learn_local(raw_text, hint_expr)
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('compactor', _ts_exc)
 
         # A hint must be a real S-expression and worth at least one line:
         # otherwise hooks inject nothing (no hidden token growth).

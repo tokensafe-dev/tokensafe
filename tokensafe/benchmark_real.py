@@ -16,6 +16,7 @@ Methodology (pre-registered in tokensafe/bench_scenarios.json — committed BEFO
 Scenarios: symbol-read | test-output (SWE-bench-style injected regression on
 real code) | multi-turn with repeat reads. Nothing else is claimed.
 """
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 import ast
 import json
 import os
@@ -425,8 +426,8 @@ class RealRepoBenchmark:
                         if "asyncio" in f.read():
                             asyncio_hint = True
                             break
-                except Exception:
-                    pass
+                except Exception as _ts_exc:
+                    _ts_record_swallowed('benchmark_real', _ts_exc)
         if asyncio_hint:
             probe = subprocess.run([py, "-c", "import pytest_asyncio"],
                                    capture_output=True, timeout=30)

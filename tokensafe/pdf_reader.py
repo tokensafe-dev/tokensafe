@@ -11,6 +11,7 @@ its zero-required-deps install:
 A machine with none of them gets a one-line hint to ``pip install pymupdf``,
 never an ImportError traceback.
 """
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import os
 import re
@@ -92,8 +93,8 @@ def _import_pymupdf():
     try:
         import pymupdf  # type: ignore
         return pymupdf
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('pdf_reader', _ts_exc)
     try:
         import warnings
 
@@ -154,8 +155,8 @@ def page_count(path: str) -> Optional[int]:
     if doc is not None:
         try:
             return int(doc.page_count)
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('pdf_reader', _ts_exc)
         finally:
             try:
                 doc.close()
@@ -165,8 +166,8 @@ def page_count(path: str) -> Optional[int]:
     if pypdf is not None:
         try:
             return len(pypdf.PdfReader(path).pages)
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('pdf_reader', _ts_exc)
     try:
         with open(path, "rb") as handle:
             blob = handle.read(8 * 1024 * 1024)

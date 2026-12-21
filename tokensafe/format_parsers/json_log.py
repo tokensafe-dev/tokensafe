@@ -6,6 +6,7 @@ Filters high-volume JSON log streams (Winston, Bunyan, Zap, Logstash, Docker JSO
 - Drops noisy repetitive DEBUG/INFO lines while preserving all ERROR and WARN events
 - Stashes raw log stream into TokenSafe reversible stash with a hash anchor.
 """
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import json
 from typing import Tuple, Dict, Any, List
@@ -28,8 +29,8 @@ class JSONLogReducer:
                     obj = json.loads(ln)
                     if isinstance(obj, dict) and any(k in obj for k in ("level", "msg", "message", "timestamp", "time")):
                         valid_json += 1
-                except Exception:
-                    pass
+                except Exception as _ts_exc:
+                    _ts_record_swallowed('format_parsers.json_log', _ts_exc)
         return valid_json >= 2
 
     @classmethod
@@ -60,8 +61,8 @@ class JSONLogReducer:
                     counts["DEBUG"] += 1
                 else:
                     counts["OTHER"] += 1
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('format_parsers.json_log', _ts_exc)
 
         total_parsed = sum(counts.values())
         if total_parsed < 10:

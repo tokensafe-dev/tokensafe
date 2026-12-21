@@ -15,6 +15,7 @@ realpath, first 16 hex chars), the same id the gateway uses.
 """
 
 from __future__ import annotations
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import glob
 import json
@@ -151,8 +152,8 @@ def _auto_candidates() -> Dict[str, str]:
             from tokensafe.paths import is_plugin_or_system_dir, is_transient_dir
             if is_transient_dir(clean) or is_plugin_or_system_dir(clean):
                 return
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('panel.discovery', _ts_exc)
         found[clean] = source
 
     home = tokensafe_home()

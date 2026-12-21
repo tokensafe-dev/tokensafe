@@ -1,6 +1,7 @@
 """Auto-modularized CLI command handlers for ``tokensafe.cli``."""
 
 from __future__ import annotations
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 from typing import Any, List
 
@@ -378,8 +379,8 @@ def handle_check_update(command: str, args: List[str], cli: Any) -> None:
             free_limit = LicenseManager.tier_monthly_limit("free")
             pct = min(100.0, (saved / limit) * 100) if limit > 0 else 0.0
             print(f"  \033[2mQuota:\033[0m           \033[33mGuest Mode\033[0m ({saved:,} / {limit:,} tokens used, {pct:.1f}%) • Run '\033[36mtokensafe login\033[0m' for {free_limit // 1000}k/mo.")
-    except Exception:
-        pass
+    except Exception as _ts_exc:
+        _ts_record_swallowed('commands.install', _ts_exc)
     banner = VersionChecker.get_banner()
     if banner:
         print(banner)

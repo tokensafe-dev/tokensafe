@@ -5,6 +5,7 @@ Paid tiers use the TokenSafe Cloud Distiller out of the box (zero API keys, lice
 Self-hosted/Enterprise optionally supports BYOK: DeepSeek, OpenAI ChatGPT, and Google Gemini.
 Implemented with pure standard-library urllib (zero dependencies, strict timeout).
 """
+from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import os
 import json
@@ -51,8 +52,8 @@ class UniversalDistiller:
             os.makedirs(os.path.dirname(path), exist_ok=True)
             with open(path, "w", encoding="utf-8") as f:
                 json.dump({"last_failure_ts": time.time()}, f)
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('distiller', _ts_exc)
 
     @classmethod
     def _clear_failure(cls):
@@ -60,8 +61,8 @@ class UniversalDistiller:
             path = cls._failure_state_path()
             if os.path.exists(path):
                 os.remove(path)
-        except Exception:
-            pass
+        except Exception as _ts_exc:
+            _ts_record_swallowed('distiller', _ts_exc)
 
     @classmethod
     def _read_config(cls) -> Dict[str, Any]:
@@ -144,8 +145,8 @@ Rules:
                     loaded_cfg = json.load(f)
                 if isinstance(loaded_cfg, dict):
                     config_file_data = loaded_cfg
-            except Exception:
-                pass
+            except Exception as _ts_exc:
+                _ts_record_swallowed('distiller', _ts_exc)
 
         available = {}
         preferred = config_file_data.get("preferred_provider")
@@ -216,8 +217,8 @@ Rules:
                 try:
                     with open(config_path, "r", encoding="utf-8") as f:
                         pref = json.load(f).get("preferred_provider")
-                except Exception:
-                    pass
+                except Exception as _ts_exc:
+                    _ts_record_swallowed('distiller', _ts_exc)
 
         order = []
         if pref and pref in providers:
@@ -242,7 +243,8 @@ Rules:
                         DistillationCache.set(raw_text, clean, provider=p_key)
                         cls._clear_failure()
                         return clean
-            except Exception:
+            except Exception as _ts_exc:
+                _ts_record_swallowed('distiller', _ts_exc)
                 continue
 
         # All providers failed: trip the cooldown breaker
