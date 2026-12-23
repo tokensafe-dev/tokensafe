@@ -1,5 +1,13 @@
 # Changelog
 
+## 5.22.1 — 2026-12-23
+
+### Changed
+
+- **Cross-repo dependency & pin sync**:
+  - Updated backend release pin to `v0.24.1` (`tokensafe-backend-node@0.18.1`, Go `go@v0.24.1`), which in turn aligns on `tokensafe-oumv@^1.21.0`.
+  - Updated `docs/OUMV.md` references to `tokensafe-backend-node@0.18.1`.
+
 ## 5.22.0 — 2026-12-23
 
 ### Added
