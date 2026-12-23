@@ -399,6 +399,60 @@ class MistakesLedger:
         return anchor
 
     @staticmethod
+    def _is_inline_script_command(text: str) -> bool:
+        low = str(text or "").lower()
+        return any(tok in low for tok in ("python -c", "python3 -c", "node -e", "bash -c", "multi-line script"))
+
+    @staticmethod
+    def _command_family(cmd: str) -> str:
+        raw = str(cmd or "").strip()
+        if not raw:
+            return ""
+        # Strip leading cd ... && chains and leading KEY=VAL env prefixes
+        parts = [p.strip() for p in raw.split("&&")]
+        tokens: List[str] = []
+        for seg in parts:
+            seg_toks = seg.split()
+            while seg_toks and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=.*", seg_toks[0]):
+                seg_toks.pop(0)
+            if not seg_toks or seg_toks[0] in ("cd", "export", "echo", "cat", "pwd", "true", "false"):
+                continue
+            tokens = seg_toks
+            break
+        if not tokens:
+            return ""
+        head = os.path.basename(tokens[0]).lower()
+        if head in ("ls", "cd", "echo", "cat", "pwd", "true", "false", "export", "sleep"):
+            return ""
+        if head in ("python", "python3", "node", "bash", "sh") and len(tokens) > 1 and tokens[1] in ("-c", "-e"):
+            return ""
+        if head in ("npm", "pnpm", "yarn", "bun", "git", "gh", "go", "dotnet", "cargo") and len(tokens) > 1:
+            if head == "npm" and tokens[1] == "run" and len(tokens) > 2:
+                return f"npm run {tokens[2].lower()}"
+            return f"{head} {tokens[1].lower()}"
+        return head
+
+    @staticmethod
+    def _git_changed_files_between(old_head: str, cur_head: str, project_root: Optional[str]) -> set:
+        if not old_head or not cur_head or old_head == cur_head or not project_root:
+            return set()
+        if not (re.fullmatch(r"[0-9a-f]{7,40}", old_head) and re.fullmatch(r"[0-9a-f]{7,40}", cur_head)):
+            return set()
+        try:
+            proc = subprocess.run(
+                ["git", "-C", project_root, "diff", "--name-only", old_head, cur_head],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=2.0,
+            )
+            if proc.returncode != 0:
+                return set()
+            return {ln.strip().replace("\\", "/") for ln in proc.stdout.splitlines() if ln.strip()}
+        except Exception:
+            return set()
+
+    @staticmethod
     def _command_key(cmd: str) -> str:
         collapsed = " ".join(str(cmd or "").strip().split())
         # Normalize leading env assignments only? Keep core command exact enough.
@@ -586,15 +640,23 @@ class MistakesLedger:
                             first_line = details.splitlines()[0][2:]
                             entry_cmd = cls._command_key(first_line)
                     matched = bool(entry_cmd and (entry_cmd == cmd_key or cmd_key.startswith(entry_cmd[:60]) and len(entry_cmd) >= 12))
+                    cmd_fam = cls._command_family(command)
+                    entry_fam = cls._command_family(entry_cmd) if entry_cmd else ""
+                    family_matched = (
+                        not matched
+                        and not entry.get("rel_path")
+                        and bool(cmd_fam)
+                        and cmd_fam == entry_fam
+                    )
                     if (
                         isinstance(entry, dict)
                         and entry.get("active", True)
                         and src in ("command_failure", "subagent_command_failure")
-                        and matched
+                        and (matched or family_matched)
                     ):
                         entry["active"] = False
                         entry["status"] = "resolved"
-                        entry["resolved_reason"] = "command_succeeded"
+                        entry["resolved_reason"] = "command_succeeded" if matched else "command_family_succeeded"
                         entry["resolved_at"] = time.time()
                         changed += 1
                         kept.append(json.dumps(entry, ensure_ascii=False) + "\n")
@@ -631,42 +693,57 @@ class MistakesLedger:
         kept: List[str] = []
         try:
             with open(ledger_path, "r", encoding="utf-8", errors="replace") as fh:
-                for line in fh:
-                    if not line.strip():
-                        continue
+                raw_lines = [ln for ln in fh if ln.strip()]
+            diff_cache: Dict[str, set] = {}
+            if cur_head:
+                for ln in raw_lines:
                     try:
-                        entry = json.loads(line)
+                        e_scan = json.loads(ln)
                     except Exception:
-                        kept.append(line if line.endswith("\n") else line + "\n")
                         continue
-                    if isinstance(entry, dict) and entry.get("active", True):
-                        rel = str(entry.get("rel_path") or "")
-                        old_sha = str(entry.get("content_sha256") or "")
-                        old_sym = str(entry.get("symbol") or "")
-                        old_sym_sha = str(entry.get("symbol_sha256") or "")
-                        old_head = str(entry.get("git_head") or "")
-                        stale_reason = ""
-                        if rel and (old_sha or old_sym_sha or old_head):
-                            abs_path = os.path.join(project_root, rel) if not os.path.isabs(rel) else rel
-                            if not os.path.isfile(abs_path):
-                                stale_reason = "file_deleted"
-                            elif old_sym and old_sym_sha:
-                                if cls._symbol_sha256(abs_path, old_sym) != old_sym_sha:
-                                    stale_reason = "symbol_changed"
-                            elif old_sha and cls._file_sha256(abs_path) != old_sha:
-                                stale_reason = "code_changed"
-                            elif old_head and cur_head and cls._git_file_changed_since(old_head, cur_head, rel, project_root):
-                                stale_reason = "git_commit_changed"
-                        if stale_reason:
-                            entry["active"] = False
-                            entry["status"] = "resolved"
-                            entry["resolved_reason"] = stale_reason
-                            entry["resolved_at"] = now
-                            changed += 1
-                            resolved_entries.append(entry)
-                            kept.append(json.dumps(entry, ensure_ascii=False) + "\n")
-                            continue
+                    if isinstance(e_scan, dict) and e_scan.get("active", True) and e_scan.get("rel_path"):
+                        oh = str(e_scan.get("git_head") or "")
+                        if oh and oh != cur_head and oh not in diff_cache:
+                            diff_cache[oh] = cls._git_changed_files_between(oh, cur_head, project_root)
+            for line in raw_lines:
+                try:
+                    entry = json.loads(line)
+                except Exception:
                     kept.append(line if line.endswith("\n") else line + "\n")
+                    continue
+                if isinstance(entry, dict) and entry.get("active", True):
+                    rel = str(entry.get("rel_path") or "")
+                    old_sha = str(entry.get("content_sha256") or "")
+                    old_sym = str(entry.get("symbol") or "")
+                    old_sym_sha = str(entry.get("symbol_sha256") or "")
+                    old_head = str(entry.get("git_head") or "")
+                    stale_reason = ""
+                    if rel and (old_sha or old_sym_sha or old_head):
+                        abs_path = os.path.join(project_root, rel) if not os.path.isabs(rel) else rel
+                        rel_norm = rel.replace("\\", "/").lstrip("./")
+                        if not os.path.isfile(abs_path):
+                            stale_reason = "file_deleted"
+                        elif old_head and cur_head and old_head != cur_head and rel_norm in diff_cache.get(old_head, set()):
+                            stale_reason = "superseded_by_commit"
+                        elif old_sym and old_sym_sha:
+                            if cls._symbol_sha256(abs_path, old_sym) != old_sym_sha:
+                                stale_reason = "symbol_changed"
+                        elif old_sha and cls._file_sha256(abs_path) != old_sha:
+                            stale_reason = "code_changed"
+                        elif old_head and cur_head and cls._git_file_changed_since(old_head, cur_head, rel, project_root):
+                            stale_reason = "git_commit_changed"
+                    if stale_reason:
+                        entry["active"] = False
+                        entry["status"] = "resolved"
+                        entry["resolved_reason"] = stale_reason
+                        if stale_reason == "superseded_by_commit" and cur_head:
+                            entry["resolved_commit"] = cur_head
+                        entry["resolved_at"] = now
+                        changed += 1
+                        resolved_entries.append(entry)
+                        kept.append(json.dumps(entry, ensure_ascii=False) + "\n")
+                        continue
+                kept.append(line if line.endswith("\n") else line + "\n")
             if changed and cls._write_ledger_atomic(ledger_path, kept):
                 for e in resolved_entries:
                     cls.broadcast_resolution(e, project_root=project_root, reason=str(e.get("resolved_reason") or "code_changed"))
@@ -929,6 +1006,8 @@ class MistakesLedger:
     #: as this task's prior context and is simply wrong. Override with
     #: TOKENSAFE_MISTAKE_TTL_HOURS (0 disables the age filter).
     GUARD_MAX_AGE_HOURS = 72.0
+    COMMAND_FAILURE_TTL_HOURS = 2.0
+    INLINE_SCRIPT_TTL_MINUTES = 30.0
     GUARD_LINE_CHARS = 96
     GUARD_MAX_CHARS = 420
 
@@ -1076,6 +1155,22 @@ class MistakesLedger:
         subrepos = cls._monorepo_subrepos(project_root)
         active_sub = cls._detect_active_subrepo(project_root, subrepos, session_id) if (project_root and subrepos) else None
 
+        def _command_ttl_cutoff() -> float:
+            raw = os.environ.get("TOKENSAFE_COMMAND_MISTAKE_TTL_HOURS")
+            if raw not in (None, ""):
+                try:
+                    hrs = float(raw)
+                except (TypeError, ValueError):
+                    hrs = cls.COMMAND_FAILURE_TTL_HOURS
+                return now - max(0.0, hrs) * 3600.0 if hrs > 0 else 0.0
+            global_raw = os.environ.get("TOKENSAFE_MISTAKE_TTL_HOURS")
+            if global_raw not in (None, ""):
+                return cutoff
+            return now - cls.COMMAND_FAILURE_TTL_HOURS * 3600.0
+
+        cmd_cutoff = _command_ttl_cutoff() if cutoff else 0.0
+        inline_cutoff = (now - cls.INLINE_SCRIPT_TTL_MINUTES * 60.0) if cutoff else 0.0
+
         def _fresh(entry: Dict[str, Any]) -> bool:
             if not cutoff:
                 return True
@@ -1083,7 +1178,20 @@ class MistakesLedger:
                 ts = float(entry.get("timestamp") or 0)
             except (TypeError, ValueError):
                 return True
-            return ts == 0 or ts >= cutoff
+            if ts == 0:
+                return True
+            src = str(entry.get("source") or "")
+            is_unanchored_cmd = (
+                src in ("command_failure", "subagent_command_failure")
+                and not entry.get("rel_path")
+                and not entry.get("file")
+            )
+            if is_unanchored_cmd:
+                summary_txt = str(entry.get("summary") or "") + " " + str(entry.get("details") or "")
+                if cls._is_inline_script_command(summary_txt):
+                    return ts >= inline_cutoff
+                return (not cmd_cutoff) or ts >= cmd_cutoff
+            return ts >= cutoff
 
         lines = ["[TokenSafe Anti-Stuck Guard: Prior Dead-Ends to Avoid]:"]
         seen = set()

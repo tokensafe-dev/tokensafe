@@ -212,3 +212,48 @@ def validate_verify_response_contract(
         "schema": label,
         "errors": errs[:20],
     }
+
+
+def _find_standalone_json_schema(workspace_dir: Optional[str], path: str) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]], str]:
+    """Fallback: discover schemas/*.json or contracts/*.json matching the route leaf."""
+    if not workspace_dir or not os.path.isdir(workspace_dir):
+        return None, None, ""
+    leaf = _normalize_route(path).strip("/").split("/")[-1].lower()
+    if not leaf or leaf == "*":
+        return None, None, ""
+    for sub in ("schemas", "contracts"):
+        sdir = os.path.join(workspace_dir, sub)
+        if not os.path.isdir(sdir):
+            continue
+        for fname in sorted(os.listdir(sdir)):
+            low = fname.lower()
+            if not low.endswith(".json"):
+                continue
+            stem = low[:-5]
+            if stem == leaf or stem == leaf.rstrip("s") or stem.startswith(leaf.rstrip("s") + "-"):
+                fpath = os.path.join(sdir, fname)
+                try:
+                    doc = json.loads(open(fpath, "r", encoding="utf-8").read())
+                except Exception:
+                    continue
+                if isinstance(doc, dict) and ("properties" in doc or "required" in doc or "type" in doc):
+                    return doc, doc, os.path.relpath(fpath, workspace_dir)
+    return None, None, ""
+
+
+def find_route_response_schema(
+    workspace_dir: Optional[str],
+    target: str,
+    status_code: Optional[int],
+    explicit_schema: Optional[Dict[str, Any]] = None,
+) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]], str]:
+    if isinstance(explicit_schema, dict):
+        return explicit_schema, explicit_schema, "explicit:contractSchema"
+    parts = (target or "").strip().split(None, 1)
+    method = parts[0] if len(parts) == 2 and parts[0].isupper() else "GET"
+    path = parts[1] if len(parts) == 2 and parts[0].isupper() else target
+    sc = status_code if isinstance(status_code, int) else 200
+    schema, root, label = find_openapi_response_schema(workspace_dir, method, path, sc)
+    if schema is not None:
+        return schema, root, label
+    return _find_standalone_json_schema(workspace_dir, path)

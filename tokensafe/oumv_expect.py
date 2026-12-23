@@ -178,3 +178,35 @@ def evaluate_expect(
                 })
 
     return ("failed", mismatches) if mismatches else ("passed", [])
+
+
+def synthesize_default_expect(
+    status_code: Optional[int] = None,
+    contract_schema: Optional[Dict[str, Any]] = None,
+    root_doc: Optional[Dict[str, Any]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Synthesizes baseline structural assertions from a route's response contract."""
+    if not isinstance(contract_schema, dict):
+        return None
+    schema = contract_schema
+    if "$ref" in schema and isinstance(root_doc, dict):
+        ref = str(schema["$ref"])
+        if ref.startswith("#/"):
+            cur: Any = root_doc
+            for part in ref[2:].split("/"):
+                part = part.replace("~1", "/").replace("~0", "~")
+                cur = cur.get(part) if isinstance(cur, dict) else None
+            if isinstance(cur, dict):
+                schema = cur
+    req = schema.get("required")
+    preds: List[Dict[str, Any]] = []
+    if isinstance(req, list):
+        for key in req[:20]:
+            if isinstance(key, str) and key:
+                preds.append({"path": key, "op": "exists", "value": True})
+    if not preds:
+        return None
+    out: Dict[str, Any] = {"predicates": preds}
+    if isinstance(status_code, int) and status_code < 400:
+        out["statusCode"] = status_code
+    return out

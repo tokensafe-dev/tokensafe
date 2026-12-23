@@ -102,6 +102,30 @@ def estimate_vision_tokens(width: int, height: int) -> int:
     return 85 + (total_tiles * 170)
 
 
+def _normalize_image_mode(img):
+    """Normalize high-bit signed/float pixel modes to 8-bit without PIL.ImageMath.
+
+    Guards against crafted mode-I TIFFs (e.g. INT32_MIN values; see
+    CVE-2026-137940 / GHSA-rr9w-vmjp-9cg9). Never imports PIL.ImageMath.
+    """
+    if img.mode in ("I", "I;16", "I;16L", "I;16B", "F"):
+        try:
+            extrema = img.getextrema()
+            if isinstance(extrema, tuple) and len(extrema) == 2:
+                lo, hi = float(extrema[0]), float(extrema[1])
+            else:
+                lo, hi = 0.0, 255.0
+            if hi > lo:
+                scale = 255.0 / (hi - lo)
+                img = img.point(lambda p, _lo=lo, _s=scale: max(0, min(255, int((float(p) - _lo) * _s))))
+            else:
+                img = img.point(lambda _p: 0)
+            return img.convert("L")
+        except Exception:
+            return img.convert("RGB")
+    return img
+
+
 def _get_cache_dir() -> str:
     cache_dir = os.path.join(resolve_data_dir(), "cache", "images")
     os.makedirs(cache_dir, exist_ok=True)
@@ -293,6 +317,7 @@ class ImageDownscaler:
             with Image.open(image_path) as img:
                 if region_box:
                     img = img.crop(region_box)
+                img = _normalize_image_mode(img)
                 resample_filter = getattr(Image.Resampling, "LANCZOS", Image.LANCZOS if hasattr(Image, "LANCZOS") else 1)
                 resized = img.resize((new_w, new_h), resample=resample_filter)
                 opaque_large_png = (

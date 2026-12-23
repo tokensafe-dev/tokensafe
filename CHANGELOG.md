@@ -1,5 +1,26 @@
 # Changelog
 
+## 5.22.2 — 2026-12-23
+
+### Added
+
+- **Auto-quality `oumv/verify` & distributed chains (`tokensafe/oumv_expect.py`, `tokensafe/oumv_contract.py`, `tokensafe/oumv_gateway.py`)**:
+  - Auto-synthesizes baseline `expect` predicates from OpenAPI or standalone JSON Schema (`schemas/*.json`, `contracts/*.json`) when the caller omits `expect`.
+  - Default `golden="auto"` captures the initial passing baseline and surfaces structural drift on subsequent runs (`goldenDrift`, failing when `golden="compare"` or `strictGolden=true`).
+  - Auto-escalates ambiguous/sandbox failures to `verify_control_ab` (read-only direct HTTP for `GET`/`HEAD`, `rollback` -> `ephemeral` control for mutating routes) with `faultOrigin` and `agentGuardrail`.
+  - Added `OUMVGateway.verify_chain(...)` (and `payload["chain"]`) propagating `X-OUMV-Sandbox-Session` and W3C `traceparent` across services.
+- **Mistakes Ledger v2 (`tokensafe/mistakes.py`)**:
+  - Shorter anti-noise TTLs for unanchored `command_failure` (2h) and inline scripts (30m) while preserving explicit `TOKENSAFE_MISTAKE_TTL_HOURS` overrides and 72h retention for file-anchored entries.
+  - Sibling command-family auto-resolution (`command_family_succeeded`) and batched `git diff --name-only <old_head> <cur_head>` invalidation (`superseded_by_commit`).
+- **OUMV safety & readiness audit (`tokensafe/oumv_audit.py`, `tokensafe/commands/oumv.py`)**:
+  - Added `tokensafe oumv audit [--workspace-dir <dir>] [--json] [--no-live] [--fail-on-high]` covering nested transactions, async escape hatches, outbound HTTP/broker risk detection, route classification, and a synthetic PII redaction self-test.
+
+### Security & Changed
+
+- **Pillow `CVE-2026-137940` boundary hardening (`tokensafe/image_downscale.py`, `tests/test_security_pillow.py`, `.github/workflows/test.yml`)**:
+  - Added safe mode normalization for `I`/`I;16`/`I;16L`/`I;16B`/`F` images without `PIL.ImageMath`, AST guard test ensuring `PIL.ImageMath` stays unreachable, and documented scoped `pip-audit --ignore-vuln CVE-2026-137940` until Pillow `>13.0.0` ships.
+- **Cross-repo backend release pin**: bumped to `v0.24.2` (`tokensafe-backend-node@0.18.2`, `TokenSafe.Oumv.AspNetCore@0.9.10`, Go `go@v0.24.2`, `tokensafe-oumv@^1.21.1`).
+
 ## 5.22.1 — 2026-12-23
 
 ### Changed

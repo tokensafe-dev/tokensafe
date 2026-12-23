@@ -311,7 +311,10 @@ jobs:
           pip install -r requirements.txt pip-audit ruff vulture zizmor import-linter semgrep
 
       - name: Dependency audit (pip-audit)
-        run: pip-audit -r requirements.txt
+        # CVE-2026-137940 (GHSA-rr9w-vmjp-9cg9): Pillow 13.0.0 PIL.ImageMath DIV_I/MOD_I
+        # SIGFPE has no upstream fix release on PyPI yet. TokenSafe never imports
+        # PIL.ImageMath (enforced by tests/test_security_pillow.py). Remove once Pillow >13.0.0 ships.
+        run: pip-audit -r requirements.txt --ignore-vuln CVE-2026-137940
 
       - name: Workflow security audit (zizmor)
         run: zizmor --config .github/zizmor.yml .github/workflows

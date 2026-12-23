@@ -2563,10 +2563,24 @@ class OUMVGateway:
         # policy applies. The static subset above executes nothing.
         cls._enforce_write_policy(workspace_dir, "verify")
         _payload_dict = payload if isinstance(payload, dict) else {}
+        if isinstance(_payload_dict.get("chain"), list) and _payload_dict.get("chain"):
+            return cls.verify_chain(
+                steps=_payload_dict["chain"],
+                workspace_dir=workspace_dir,
+                sandbox=sandbox,
+                side_effects=_payload_dict.get("sideEffects"),
+            )
         _expect_arg = _payload_dict.get("expect")
-        _golden_mode = _payload_dict.get("golden")
+        _golden_mode = _payload_dict.get("golden", "auto")
+        _strict_golden = bool(_payload_dict.get("strictGolden"))
         _contract_schema = _payload_dict.get("contractSchema")
         _bypass_sandbox = bool(_payload_dict.get("bypassSandbox"))
+        _side_effects = _payload_dict.get("sideEffects")
+        _sandbox_session = _payload_dict.get("sandboxSession")
+        _traceparent = _payload_dict.get("traceparent")
+        _auto_control_ab = _payload_dict.get("autoControlAb", True)
+        _internal_ab = bool(_payload_dict.get("_internalAb"))
+        _direct_url_override = _payload_dict.get("directUrl")
         params = {
             "target": target,
             "action": action,
@@ -2578,6 +2592,12 @@ class OUMVGateway:
             params["contractSchema"] = _contract_schema
         if _bypass_sandbox:
             params["bypassSandbox"] = True
+        if isinstance(_side_effects, dict):
+            params["sideEffects"] = _side_effects
+        if _sandbox_session:
+            params["sandboxSession"] = str(_sandbox_session)
+        if _traceparent:
+            params["traceparent"] = str(_traceparent)
         # §4.5/§18 (revision v1.18): `verify.sandbox` is only meaningful when the
         # runtime advertises sandboxRollback. Sending it to an older runtime used
         # to execute the probe unsandboxed; refuse before the call.
@@ -2707,20 +2727,100 @@ class OUMVGateway:
                             res["status"] = "failed"
                 except Exception as _ts_exc:
                     res.setdefault("adapterWarnings", []).append(f"contract validation warning: {_ts_exc}")
-            # TS-INT-12: Golden snapshot capture or structural regression diff
-            if _golden_mode in ("capture", "compare"):
+            # Auto-expect synthesized from route contract when caller did not supply expect
+            if _expect_arg is None and _expect_arg is not False and res.get("assertionStatus") in (None, "not_checked") and _parsed_body is not None:
+                try:
+                    from tokensafe.oumv_contract import find_route_response_schema
+                    from tokensafe.oumv_expect import evaluate_expect, synthesize_default_expect
+                    _ws_c = workspace_dir or get_active_workspace() or safe_getcwd()
+                    _rs, _rroot, _ = find_route_response_schema(_ws_c, target, _sc, explicit_schema=_contract_schema if isinstance(_contract_schema, dict) else None)
+                    _auto_exp = synthesize_default_expect(status_code=_sc if isinstance(_sc, int) else None, contract_schema=_rs, root_doc=_rroot)
+                    if _auto_exp:
+                        a_status, mismatches = evaluate_expect(_auto_exp, status_code=_sc if isinstance(_sc, int) else None, body=_parsed_body, state=res.get("diff") if isinstance(res.get("diff"), dict) else None)
+                        res["assertionStatus"] = a_status
+                        res["autoExpect"] = True
+                        if "auto-expect from route contract" not in checked:
+                            checked.append("auto-expect from route contract")
+                        if mismatches:
+                            res["assertionMismatches"] = mismatches
+                            res["status"] = "failed"
+                except Exception as _ts_exc:
+                    res.setdefault("adapterWarnings", []).append(f"auto-expect warning: {_ts_exc}")
+            # Record contract validation in scope.checked when it ran
+            if isinstance(res.get("contractValidation"), dict) and res["contractValidation"].get("status") in ("passed", "failed"):
+                if "contract validation (auto)" not in checked:
+                    checked.append("contract validation (auto)")
+            # TS-INT-12 + v2 auto-golden capture/compare
+            if _golden_mode in ("capture", "compare", "auto"):
                 try:
                     from tokensafe.oumv_golden import capture_golden, compare_golden
                     _ws_g = workspace_dir or get_active_workspace() or safe_getcwd()
                     if _golden_mode == "capture":
                         res["golden"] = capture_golden(_ws_g, target, res)
-                    else:
+                    elif _golden_mode == "compare":
                         cmp_res = compare_golden(_ws_g, target, res)
                         res["golden"] = cmp_res
                         if cmp_res.get("baselineFound") and not cmp_res.get("matched"):
                             res["status"] = "failed"
+                    elif _golden_mode == "auto" and res.get("mode") != "OFFLINE_STATIC_VERIFY":
+                        cmp_res = compare_golden(_ws_g, target, res)
+                        if cmp_res.get("baselineFound"):
+                            cmp_res["autoGolden"] = True
+                            res["golden"] = cmp_res
+                            if "golden structural diff (auto)" not in checked:
+                                checked.append("golden structural diff (auto)")
+                            if not cmp_res.get("matched"):
+                                res["goldenDrift"] = True
+                                if _strict_golden:
+                                    res["status"] = "failed"
+                        elif (isinstance(_sc, int) and _sc < 400) and str(res.get("status") or "").lower() != "failed":
+                            cap = capture_golden(_ws_g, target, res)
+                            cap["autoCaptured"] = True
+                            res["golden"] = cap
                 except Exception as _ts_exc:
                     res.setdefault("adapterWarnings", []).append(f"golden snapshot warning: {_ts_exc}")
+            # v2 auto-escalation to verify_control_ab on ambiguous/sandbox failures
+            _failed_now = str(res.get("status") or "").lower() == "failed" or (isinstance(_sc, int) and _sc >= 500)
+            _ambiguous = (
+                res.get("faultOrigin") in (None, "unknown", "sandbox", "oumv_adapter")
+                or bool(res.get("adapterWarnings"))
+                or bool(sandbox)
+            )
+            if _auto_control_ab and not _internal_ab and _failed_now and _ambiguous:
+                try:
+                    parts = (target or "").strip().split(None, 1)
+                    meth = parts[0].upper() if len(parts) == 2 and parts[0].isupper() else "GET"
+                    if meth in ("GET", "HEAD") and _direct_url_override:
+                        ab = cls.verify_control_ab(target=target, direct_url=str(_direct_url_override), payload=payload, workspace_dir=workspace_dir, sandbox=sandbox, _oumv_res=res)
+                        res["controlAb"] = {k: v for k, v in ab.items() if k != "oumvResult"}
+                        if ab.get("faultOrigin"):
+                            res["faultOrigin"] = ab["faultOrigin"]
+                        if ab.get("agentGuardrail"):
+                            res["agentGuardrail"] = ab["agentGuardrail"]
+                    elif meth in ("POST", "PUT", "PATCH", "DELETE") and isinstance(sandbox, dict) and str(sandbox.get("mode") or "").lower() == "rollback":
+                        hs = cls._handshake(url) or {}
+                        vc = (hs.get("capabilities") or {}).get("verify") if isinstance(hs, dict) else {}
+                        if isinstance(vc, dict) and vc.get("sandboxEphemeral"):
+                            eph_payload = dict(_payload_dict)
+                            eph_payload["_internalAb"] = True
+                            eph_payload["autoControlAb"] = False
+                            eph_res = cls.verify(target=target, action=action, payload=eph_payload, runtime=runtime, workspace_dir=workspace_dir, sandbox={"mode": "ephemeral"})
+                            eph_ok = isinstance(eph_res, dict) and str(eph_res.get("status") or "").lower() == "passed"
+                            res["controlAb"] = {
+                                "target": target,
+                                "controlMode": "ephemeral",
+                                "rollbackStatus": res.get("status"),
+                                "ephemeralStatus": eph_res.get("status") if isinstance(eph_res, dict) else "error",
+                                "faultOrigin": "sandbox" if eph_ok else "application",
+                            }
+                            if eph_ok:
+                                res["faultOrigin"] = "sandbox"
+                                res["agentGuardrail"] = (
+                                    "Failure reproduced ONLY under rollback sandbox (ephemeral passed) — do NOT edit application business code; "
+                                    "verify with sandbox={mode:'ephemeral'} or native tests."
+                                )
+                except Exception as _ts_exc:
+                    res.setdefault("adapterWarnings", []).append(f"auto control-ab warning: {_ts_exc}")
         return res
 
     @classmethod
@@ -2731,9 +2831,16 @@ class OUMVGateway:
         payload: Optional[dict] = None,
         workspace_dir: Optional[str] = None,
         sandbox: Optional[dict] = None,
+        _oumv_res: Optional[dict] = None,
     ) -> Dict[str, Any]:
         """A/B control check comparing OUMV/sandbox verify vs direct HTTP request (TS-INT-22)."""
-        oumv_res = cls.verify(target=target, payload=payload, workspace_dir=workspace_dir, sandbox=sandbox)
+        if _oumv_res is not None:
+            oumv_res = _oumv_res
+        else:
+            p = dict(payload) if isinstance(payload, dict) else {}
+            p["_internalAb"] = True
+            p["autoControlAb"] = False
+            oumv_res = cls.verify(target=target, payload=p, workspace_dir=workspace_dir, sandbox=sandbox)
         parts = (target or "").strip().split(None, 1)
         method = parts[0].upper() if len(parts) == 2 and parts[0].isupper() else "GET"
         path = parts[1] if len(parts) == 2 and parts[0].isupper() else target
@@ -2767,6 +2874,84 @@ class OUMVGateway:
                 "Failure reproduced ONLY under OUMV adapter/sandbox — do NOT edit application business code; "
                 "verify with native tests or bypass sandbox."
             )
+        return out
+
+    @classmethod
+    def verify_chain(
+        cls,
+        steps: List[Dict[str, Any]],
+        workspace_dir: Optional[str] = None,
+        sandbox: Optional[dict] = None,
+        side_effects: Optional[dict] = None,
+    ) -> Dict[str, Any]:
+        """Distributed cross-service verify propagating X-OUMV-Sandbox-Session and traceparent."""
+        import uuid as _uuid
+        session_id = f"oumv-{_uuid.uuid4().hex[:16]}"
+        traceparent = f"00-{_uuid.uuid4().hex}-{_uuid.uuid4().hex[:16]}-01"
+        chain_results: List[Dict[str, Any]] = []
+        merged_diffs: List[Dict[str, Any]] = []
+        merged_se: List[Dict[str, Any]] = []
+        first_fault: Optional[str] = None
+        all_passed = True
+        for step in steps:
+            if not isinstance(step, dict):
+                continue
+            svc = str(step.get("service") or "").strip()
+            tgt = str(step.get("target") or "").strip()
+            if not tgt:
+                continue
+            step_payload = dict(step.get("payload") or {}) if isinstance(step.get("payload"), dict) else {}
+            step_payload["sandboxSession"] = session_id
+            step_payload["traceparent"] = traceparent
+            if isinstance(step.get("expect"), dict):
+                step_payload["expect"] = step["expect"]
+            se = step.get("sideEffects") if isinstance(step.get("sideEffects"), dict) else side_effects
+            if isinstance(se, dict):
+                step_payload["sideEffects"] = se
+            rt = f"service:{svc}" if svc else "auto"
+            sres = cls.verify(target=tgt, payload=step_payload, runtime=rt, workspace_dir=workspace_dir, sandbox=sandbox)
+            st = str(sres.get("status") or "failed").lower() if isinstance(sres, dict) else "failed"
+            if st != "passed":
+                all_passed = False
+            fo = sres.get("faultOrigin") if isinstance(sres, dict) else None
+            if fo and not first_fault:
+                first_fault = str(fo)
+            entry: Dict[str, Any] = {
+                "service": svc or "default",
+                "target": tgt,
+                "status": "passed" if st == "passed" else ("unsupported" if st == "unsupported" else "failed"),
+            }
+            if isinstance(sres, dict):
+                if isinstance(sres.get("statusCode"), int):
+                    entry["statusCode"] = sres["statusCode"]
+                if fo:
+                    entry["faultOrigin"] = fo
+                dbd = sres.get("dbDiff")
+                if isinstance(dbd, dict):
+                    entry["dbDiff"] = dbd
+                    for td in dbd.get("tableDiffs") or []:
+                        if isinstance(td, dict):
+                            prefixed = dict(td)
+                            prefixed["table"] = f"{svc}:{td.get('table')}" if svc else str(td.get("table") or "")
+                            merged_diffs.append(prefixed)
+                se_cap = sres.get("sideEffectsCaptured")
+                if isinstance(se_cap, list) and se_cap:
+                    entry["sideEffectsCaptured"] = se_cap
+                    merged_se.extend(se_cap)
+            chain_results.append(entry)
+        out: Dict[str, Any] = {
+            "status": "passed" if all_passed and chain_results else "failed",
+            "sandboxSession": session_id,
+            "traceparent": traceparent,
+            "distributedChain": chain_results,
+            "diff": {"chainSteps": len(chain_results)},
+        }
+        if merged_diffs:
+            out["dbDiff"] = {"rollback": bool(sandbox and sandbox.get("mode") == "rollback"), "tableDiffs": merged_diffs}
+        if merged_se:
+            out["sideEffectsCaptured"] = merged_se
+        if first_fault:
+            out["faultOrigin"] = first_fault
         return out
 
     @classmethod

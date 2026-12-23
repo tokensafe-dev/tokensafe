@@ -183,7 +183,20 @@ def handle_oumv(command: str, args: List[str], cli: Any) -> None:
         elif arg.startswith(("--workspace_dir=", "--workspace-dir=")):
             workspace_dir = arg.split("=", 1)[1]
     workspace = os.path.abspath(os.path.expanduser(workspace_dir)) if workspace_dir else os.getcwd()
-    if sub in ("doctor", "audit"):
+    if sub == "audit":
+        from tokensafe.oumv_audit import format_oumv_audit, run_oumv_audit
+        as_json = "--json" in args[2:]
+        live_probe = "--no-live" not in args[2:]
+        fail_on_high = "--fail-on-high" in args[2:]
+        report = run_oumv_audit(workspace, live_probe=live_probe, pii_check=True)
+        if as_json:
+            print(json.dumps(report, indent=2, ensure_ascii=False, default=str))
+        else:
+            print(format_oumv_audit(report))
+        if fail_on_high and (report.get("high_risk_count", 0) > 0 or not report.get("pii_redaction", {}).get("passed", True)):
+            sys.exit(1)
+        return
+    if sub == "doctor":
         from tokensafe.retrofit import run_doctor
         if "--prune" in args[2:]:
             from tokensafe.oumv_gateway import OUMVGateway
