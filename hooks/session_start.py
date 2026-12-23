@@ -204,6 +204,8 @@ def main():
     mistake_guard = None
     try:
         from tokensafe.mistakes import MistakesLedger
+        if workspace_root:
+            MistakesLedger.revalidate_against_code(project_root=workspace_root)
         mistake_guard = MistakesLedger.get_guard_prompt(project_root=workspace_root, session_id=conversation_id)
         if mistake_guard:
             system_sections.append(mistake_guard)

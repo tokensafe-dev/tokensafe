@@ -1,5 +1,27 @@
 # Changelog
 
+## 5.22.0 — 2026-12-23
+
+### Added
+
+- **Cross-service & multi-repo OUMV federation**:
+  - Multi-service registry in `OUMVGateway` (`register_service`, `list_services`, `get_service`, `runtime="service:<name>"`, `TOKENSAFE_SERVICES`, descriptor `services` block).
+  - Cross-repo workspace federation (`discover_federated_repos`, `build_federated_graph`, `query="federated"`) supporting `.tokensafe/federation.json` and multi-repo parent directories.
+  - Static backend-to-backend HTTP call extraction (Python/Go/Spring/Feign/C#/Node) with `.env` / `docker-compose` / k8s YAML base URL resolution (`tokensafe/graph/service_links.py`).
+  - Contract discovery for OpenAPI, Protobuf/gRPC, and GraphQL schemas plus async broker links (Kafka, RabbitMQ, NATS, SQS, Redis Pub/Sub, webhooks).
+  - Live L4 `fetch`/`xhr` edge confirmation and distributed `traceparent` correlation in `tokensafe/cross_stack.py`.
+- **Code-aware Mistakes Ledger invalidation**:
+  - Records code anchors (`rel_path`, `content_sha256`, `symbol`, `symbol_sha256`, `git_head`) and auto-revalidates stale mistakes on session start and guard generation.
+  - Resolves file-bound mistakes across all sources by normalized `rel_path` (including native edits via `PostToolUse` hook and `apply_edits`).
+  - Auto-resolves matching `command_failure` entries when the command exits with code `0`.
+  - Broadcasts signed `TEAM_MISTAKE` resolution tombstones and filters stale/resolved team entries locally.
+- **OUMV verification quality & control checks**:
+  - Declarative `expect` assertion evaluator (`tokensafe/oumv_expect.py`) separating `transportStatus` from `assertionStatus`.
+  - OpenAPI / JSON Schema response contract validator (`tokensafe/oumv_contract.py`).
+  - Golden snapshot capture and structural before/after diff (`tokensafe/oumv_golden.py`).
+  - Offline Prisma / SQL DDL schema constraint validator (`tokensafe/schema_constraints.py`) wired into `_static_verify`.
+  - A/B control verification (`OUMVGateway.verify_control_ab`) with explicit `faultOrigin` and `agentGuardrail`.
+
 ## 5.21.2 — 2026-12-21
 
 ### Fixed

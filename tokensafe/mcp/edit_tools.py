@@ -1255,7 +1255,7 @@ def handle_apply_edits(name: str, args: dict, tracker: Any, quota: dict, is_quot
                     for _af in applied_files:
                         _rel_af = str(_af.get("path") or "")
                         if _rel_af:
-                            MistakesLedger.resolve_file_failures(_rel_af, source_prefix="mcp_repeat", project_root=cwd)
+                            MistakesLedger.resolve_file_failures(_rel_af, source_prefix=None, project_root=cwd, reason="apply_edits")
                 except Exception as _ts_exc:
                     _ts_record_swallowed('mcp.edit_tools', _ts_exc)
             # Cap per-(session, file) estimated savings so repeated edits to the

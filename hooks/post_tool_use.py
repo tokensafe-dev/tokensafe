@@ -281,6 +281,21 @@ def main():
             except Exception:
                 pass
 
+            # Auto-resolve file-bound mistakes after a successful native edit/write
+            if tool_name in (
+                "Edit", "Write", "MultiEdit", "edit_file", "write_file",
+                "replace_file_content", "multi_replace_file_content", "write_to_file",
+            ):
+                _edited_path = args.get("Path") or args.get("path") or args.get("TargetFile") or args.get("file_path") or ""
+                if _edited_path:
+                    try:
+                        from tokensafe.mistakes import MistakesLedger
+                        MistakesLedger.resolve_file_failures(
+                            str(_edited_path), source_prefix=None, project_root=_payload_root(payload), reason="native_edit"
+                        )
+                    except Exception:
+                        pass
+
             # Anti-Stuck Failure Tracking: record command or test failure
             if tool_name in ("run_command", "Bash", "ExecuteCommand", "terminal"):
                 tool_res = (
@@ -327,21 +342,26 @@ def main():
                             # The summary is what gets injected; the command itself
                             # would otherwise be lost for a heredoc.
                             details=f"$ {cmd[:300]}\n{output_str[:300]}",
-                            project_root=hook_cwd
+                            project_root=hook_cwd,
+                            command=cmd,
                         )
                     except Exception:
                         pass
 
-                # Known-good commands: remember what actually passed here.
+                # Known-good commands: remember what actually passed here & close matching failures.
                 if cmd:
                     try:
                         from tokensafe.project_memory import ProjectMemory
                         hook_cwd = _payload_root(payload)
+                        eff_rc = int(exit_code) if exit_code is not None else (1 if is_failed else 0)
                         ProjectMemory(hook_cwd).record_command(
                             cmd,
                             cwd=hook_cwd,
-                            exit_code=int(exit_code) if exit_code is not None else (1 if is_failed else 0),
+                            exit_code=eff_rc,
                         )
+                        if eff_rc == 0 and not is_failed:
+                            from tokensafe.mistakes import MistakesLedger
+                            MistakesLedger.resolve_command_failures(cmd, project_root=hook_cwd)
                     except Exception:
                         pass
     except Exception:
