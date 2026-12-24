@@ -1,0 +1,21 @@
+{
+  "name": "tokensafe",
+  "version": "5.22.2",
+  "interface": {
+    "displayName": "TokenSafe"
+  },
+  "plugins": [
+    {
+      "name": "tokensafe",
+      "source": {
+        "source": "local",
+        "path": "./"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Engineering"
+    }
+  ]
+}

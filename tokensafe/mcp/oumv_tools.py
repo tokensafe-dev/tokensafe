@@ -8,6 +8,7 @@ from tokensafe.paths import safe_getcwd
 
 from tokensafe.mcp._shared import (
     _fallback_error,
+    _guidance_response,
     _observe_seed_read_cache,
     _oumv_await_warm,
     _oumv_cold_graph_response,
@@ -40,7 +41,11 @@ def handle_oumv_action(name: str, args: dict, tracker: Any, quota: dict, is_quot
             from tokensafe.oumv_gateway import OUMVGateway
             ws, ws_err = fget("_oumv_workspace_arg", _oumv_workspace_arg)(args, allow_path=True)
             if ws_err:
-                return fget("_fallback_error", _fallback_error)("oumv_status", ws_err)
+                return fget("_guidance_response", _guidance_response)(
+                    "oumv_status", ws_err,
+                    next_action="pass workspace_dir pointing to a supported repository, or use explore/scoped_search instead",
+                    code="OUMV_UNAVAILABLE",
+                )
             ws = ws or fget("_oumv_default_workspace", _oumv_default_workspace)() or fget("safe_getcwd", safe_getcwd)()
             res = OUMVGateway.status(workspace_dir=ws, verbose=bool(args.get("verbose")),
                                  mark_used=False)
@@ -56,7 +61,11 @@ def handle_oumv_action(name: str, args: dict, tracker: Any, quota: dict, is_quot
             raw_path = str(args.get("path") or "").strip() or None
             ws, ws_err = fget("_oumv_workspace_arg", _oumv_workspace_arg)(args)
             if ws_err:
-                return fget("_fallback_error", _fallback_error)("oumv_observe", ws_err)
+                return fget("_guidance_response", _guidance_response)(
+                    "oumv_observe", ws_err,
+                    next_action="pass workspace_dir pointing to an OUMV-supported repo, or use explore/smart_read_file statically",
+                    code="OUMV_UNAVAILABLE",
+                )
             res = OUMVGateway.observe(level=lvl, target=tgt, runtime=rt, workspace_dir=ws, path=raw_path,
                                      request_id=fget("_oumv_request_id", _oumv_request_id)(args))
             try:
@@ -74,7 +83,11 @@ def handle_oumv_action(name: str, args: dict, tracker: Any, quota: dict, is_quot
             raw_path = str(args.get("path") or "").strip() or None
             ws, ws_err = fget("_oumv_workspace_arg", _oumv_workspace_arg)(args)
             if ws_err:
-                return fget("_fallback_error", _fallback_error)("oumv_brief", ws_err)
+                return fget("_guidance_response", _guidance_response)(
+                    "oumv_brief", ws_err,
+                    next_action="pass workspace_dir for an OUMV-supported repo, or call explore(query=...) statically",
+                    code="OUMV_UNAVAILABLE",
+                )
             if ws and not fget("_oumv_graph_warm", _oumv_graph_warm)(ws) and not fget("_oumv_await_warm", _oumv_await_warm)(ws):
                 return fget("_oumv_cold_graph_response", _oumv_cold_graph_response)("brief", ws,
                                                  "the static graph for this workspace is still being built")
@@ -95,7 +108,11 @@ def handle_oumv_action(name: str, args: dict, tracker: Any, quota: dict, is_quot
             raw_path = str(args.get("path") or "").strip() or None
             ws, ws_err = fget("_oumv_workspace_arg", _oumv_workspace_arg)(args)
             if ws_err:
-                return fget("_fallback_error", _fallback_error)("oumv_understand", ws_err)
+                return fget("_guidance_response", _guidance_response)(
+                    "oumv_understand", ws_err,
+                    next_action="pass workspace_dir for an OUMV-supported repo, or call explore(query=...) for static call paths",
+                    code="OUMV_UNAVAILABLE",
+                )
             res = OUMVGateway.understand(query=qry, target=tgt, runtime=rt, workspace_dir=ws, path=raw_path,
                                         request_id=fget("_oumv_request_id", _oumv_request_id)(args))
             return {"content": [{"type": "text", "text": fget("json", json).dumps(res, indent=2, ensure_ascii=False)}]}
@@ -148,7 +165,11 @@ def handle_oumv_action(name: str, args: dict, tracker: Any, quota: dict, is_quot
             tgt = str(args.get("target") or "").strip() or None
             ws, ws_err = fget("_oumv_workspace_arg", _oumv_workspace_arg)(args)
             if ws_err:
-                return fget("_fallback_error", _fallback_error)("oumv_graph", ws_err)
+                return fget("_guidance_response", _guidance_response)(
+                    "oumv_graph", ws_err,
+                    next_action="pass workspace_dir for an OUMV-supported repo, or call repo_map(view='graph')",
+                    code="OUMV_UNAVAILABLE",
+                )
             res = OUMVGateway.graph(query=qry, target=tgt, workspace_dir=ws)
             return {"content": [{"type": "text", "text": fget("json", json).dumps(res, indent=2, ensure_ascii=False)}]}
         except Exception as e:
@@ -161,9 +182,18 @@ def handle_oumv_action(name: str, args: dict, tracker: Any, quota: dict, is_quot
             limit = args.get("limit") if isinstance(args.get("limit"), int) else 25
             ws, ws_err = fget("_oumv_workspace_arg", _oumv_workspace_arg)(args)
             if ws_err:
-                return fget("_fallback_error", _fallback_error)("oumv_index", ws_err)
+                return fget("_guidance_response", _guidance_response)(
+                    "oumv_index", ws_err,
+                    next_action="pass workspace_dir for an OUMV-supported repo, or call scoped_search(mode='symbol')",
+                    code="OUMV_UNAVAILABLE",
+                )
             if not q:
-                return fget("_fallback_error", _fallback_error)("oumv_index", "missing required 'query' (symbol name or substring)")
+                return fget("_guidance_response", _guidance_response)(
+                    "oumv_index", "missing required 'query' (symbol name or substring)",
+                    next_action="retry with query='<symbol_name>'",
+                    retry_example={"action": "index", "query": "handleRequest"},
+                    code="INVALID_QUERY",
+                )
             if ws and not fget("_oumv_graph_warm", _oumv_graph_warm)(ws) and not fget("_oumv_await_warm", _oumv_await_warm)(ws):
                 return fget("_oumv_cold_graph_response", _oumv_cold_graph_response)("index", ws,
                                                  "the symbol index for this workspace is still being built")

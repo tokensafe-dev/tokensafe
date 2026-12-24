@@ -554,9 +554,9 @@ def _container_brief(
     entries.append((
         1,
         f"- scope: {base} is a folder of {len(shown)}{'+' if len(children) > len(shown) else ''} repos, "
-        f"not a project; verdicts are per repo (<repo> = {base}/<name>). Pass workspace_dir='<repo>' "
-        "to oumv and project_path='<repo>' to repo_map/scoped_search; oumv(action='status', "
-        "workspace_dir='<repo>') when unsure.",
+        f"not a project; verdicts are per repo (<repo> = {base}/<name>). Pass root='<repo>' to explore, "
+        "workspace_dir='<repo>' to oumv, project_path='<repo>' to repo_map/scoped_search (or repo='<id>' "
+        "for remote team graphs); oumv(action='status', workspace_dir='<repo>') when unsure.",
     ))
     for child in shown:
         entries.append(_child_verdict(base, child, deadline))
@@ -615,9 +615,16 @@ def build_workspace_brief(
 
     # (rank, line) — lower rank is more important. Truncation drops the least
     # important lines first, so the backend verdict can never be cut away while
-    # string-catalog hints survive. Output order stays as inserted.
     entries: List[tuple] = [(0, "[TokenSafe OUMV routing brief]")]
-    if extra_lines:
+    entries.append((2, "- explore: call `explore(query=...)` first for architecture/flow questions (Read-equivalent line-numbered source + call paths)."))
+    try:
+        from tokensafe.worktree import detect_worktree_mismatch
+        from tokensafe.paths import safe_getcwd
+        _wt = detect_worktree_mismatch(safe_getcwd(), workspace)
+        if _wt is not None:
+            entries.append((1, "- " + _wt.notice))
+    except Exception as _ts_exc:
+        _ts_record_swallowed('session_brief', _ts_exc)
         entries.append((
             2,
             "- scope: per-root verdicts below; for any unlisted repo call "

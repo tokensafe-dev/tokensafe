@@ -421,10 +421,27 @@ class _GraphSlicerMixin:
         """
         if source_code is not None:
             code = source_code
-        else:
+        elif not target_symbol:
             try:
                 with open(full_path, "r", encoding="utf-8", errors="replace") as f:
                     code = f.read()
+            except OSError:
+                return ""
+        else:
+            try:
+                rel_check = os.path.relpath(os.path.abspath(full_path), self.root_dir).replace("\\", "/")
+            except ValueError:
+                rel_check = ""
+            ihash = (getattr(self, "file_hashes", None) or {}).get(rel_check, "") if rel_check else ""
+            try:
+                from tokensafe.source_provider import HybridSourceProvider
+                resolved = HybridSourceProvider(self.root_dir).resolve(rel_check or full_path, ihash, abs_path=full_path)
+                if resolved.text is None:
+                    return ""
+                code = resolved.text
+                if not resolved.ranges_trustworthy and resolved.from_disk:
+                    # Never mutate shared graph state from a reader; fall back to live AST parsing.
+                    fast_slice = False
             except OSError:
                 return ""
 
@@ -1412,6 +1429,41 @@ class _GraphSlicerMixin:
                     "via": self.symbols[caller_sym].name if caller_sym else None,
                 })
 
+        dynamic_boundaries: List[Dict[str, Any]] = []
+        missing_evidence = [
+            "Runtime-confirmed call order and dynamic dispatch are not included while dev-servers are offline.",
+        ]
+        if unresolved or not callees:
+            try:
+                from tokensafe.graph.dynamic_boundaries import scan_dynamic_dispatch
+                from tokensafe.source_provider import HybridSourceProvider
+                _prov = HybridSourceProvider(getattr(self, "root_dir", None))
+                for sk in sorted(start)[:4]:
+                    sym = self.symbols.get(sk)
+                    if not sym:
+                        continue
+                    _ih = (getattr(self, "file_hashes", None) or {}).get(sym.file_path, "")
+                    _res = _prov.resolve(sym.file_path, _ih)
+                    if not _res.text:
+                        continue
+                    _lines = _res.text.splitlines()
+                    _body = "\n".join(_lines[max(0, sym.line_start - 1):sym.line_end])
+                    for _bm in scan_dynamic_dispatch(_body, file_path=sym.file_path, start_line=max(1, sym.line_start), limit=4):
+                        dynamic_boundaries.append(_bm.to_dict())
+                        if len(dynamic_boundaries) >= 8:
+                            break
+                    if len(dynamic_boundaries) >= 8:
+                        break
+                if dynamic_boundaries:
+                    _first = dynamic_boundaries[0]
+                    missing_evidence.append(
+                        f"Static flow stops at dynamic dispatch in {_first['file']}:{_first['line']} "
+                        f"({_first['label']}). Attach live OUMV runtime "
+                        "(oumv action='understand', query='causality') to observe actual target."
+                    )
+            except Exception:
+                pass
+
         return {
             "target": t,
             "level": "L2",
@@ -1423,11 +1475,10 @@ class _GraphSlicerMixin:
             "callees": callees[:40],
             "clientCalls": routes[:20],
             "unresolvedCalls": sorted(unresolved)[:20],
+            "dynamicBoundaries": dynamic_boundaries,
             "truncated": truncated,
             "evidence": evidence,
-            "missingEvidence": [
-                "Runtime-confirmed call order and dynamic dispatch are not included while dev-servers are offline.",
-            ],
+            "missingEvidence": missing_evidence,
         }
 
 

@@ -174,9 +174,17 @@ class TeamCache:
             except OSError:
                 return ""
         remote = cls._normalize_remote(cls._git("config", "--get", "remote.origin.url", cwd=cwd))
-        branch = cls._git("symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD", cwd=cwd)
-        if branch.startswith("origin/"):
-            branch = branch[len("origin/"):]
+        branch = ""
+        try:
+            from tokensafe.worktree import is_linked_worktree
+            if is_linked_worktree(cwd or os.getcwd()):
+                branch = cls._git("rev-parse", "--abbrev-ref", "HEAD", cwd=cwd)
+        except Exception:
+            branch = ""
+        if not branch:
+            branch = cls._git("symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD", cwd=cwd)
+            if branch.startswith("origin/"):
+                branch = branch[len("origin/"):]
         if not branch:
             branch = cls._git("rev-parse", "--abbrev-ref", "HEAD", cwd=cwd)
         if remote:

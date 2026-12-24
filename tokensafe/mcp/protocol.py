@@ -119,6 +119,8 @@ from tokensafe.mcp._shared import (
     MCP_GRAPH_TIMEOUT,
     _GRAPH_TOOLS,
     _input_error,
+    _guidance_response,
+    _is_guidance_result,
     _apply_edit_miss_kind,
     _dict_error,
     _fallback_error,
@@ -289,8 +291,10 @@ from tokensafe.mcp.search_tools import (
     handle_get_architecture_graph,
     handle_get_import_neighborhood,
     handle_list_dir,
+    handle_list_team_repos,
     handle_query_dependency,
     handle_scoped_search,
+    handle_explore,
 )
 
 
@@ -299,6 +303,7 @@ from tokensafe.mcp.schemas import (
     TOOLS,
     _DESTRUCTIVE_TOOLS,
     _LEAN_TOOL_NAMES,
+    _ULTRA_LEAN_TOOL_NAMES,
     _TOOL_TITLES,
     _compress_schema,
     _lean_tool,
@@ -308,7 +313,7 @@ from tokensafe.mcp.schemas import (
 )
 
 def _tool_profile() -> str:
-    """`""` (default), `lean` or `full`. TOKENSAFE_TOOL_PROFILE is an alias."""
+    """`""` (default), `lean`, `ultra-lean`, or `full`. TOKENSAFE_TOOL_PROFILE is an alias."""
     return (
         fget("os", os).environ.get("TOKENSAFE_MCP_PROFILE") or fget("os", os).environ.get("TOKENSAFE_TOOL_PROFILE") or ""
     ).strip().lower()
@@ -386,7 +391,7 @@ def handle_tool_call(name: str, args: dict) -> dict:
         _ts_record_swallowed('mcp.protocol', _ts_exc)
     try:
         result = fget("_dispatch_tool_call", _dispatch_tool_call)(name, args)
-        if name == "smart_read_file" and isinstance(result, dict) and not result.get("isError") and not result.get("_oumv_delegated"):
+        if name == "smart_read_file" and isinstance(result, dict) and not result.get("isError") and not result.get("_oumv_delegated") and not _is_guidance_result(result):
             content_parts = result.get("content") or []
             text_out = "".join(p.get("text", "") for p in content_parts if isinstance(p, dict))
             path = args.get("path") or args.get("file_path") or args.get("file") or ""
@@ -585,8 +590,8 @@ def _prepare_dispatch(name: str, args: dict):
         if view not in fget("_REPO_MAP_ACTIONS", _REPO_MAP_ACTIONS):
             return fget("_input_error", _input_error)(
                 "repo_map",
-                f"unknown view '{view}' (expected graph|api|tree|importers)",
-                fix="pass view='graph'|'api'|'tree'|'importers'",
+                f"unknown view '{view}' (expected graph|api|tree|importers|repos)",
+                fix="pass view='graph'|'api'|'tree'|'importers'|'repos'",
                 example={"view": "graph", "project_path": args.get("project_path") or "."},
             )
         mapped = fget("_REPO_MAP_ACTIONS", _REPO_MAP_ACTIONS)[view]
@@ -776,6 +781,8 @@ def _prepare_dispatch(name: str, args: dict):
 
 _TOOL_DISPATCH_TABLE = {
     "smart_read_file": handle_smart_read_file,
+    "explore": handle_explore,
+    "list_team_repos": handle_list_team_repos,
     "smart_bundle": handle_smart_bundle,
     "slice_external_type": handle_slice_external_type,
     "get_import_neighborhood": handle_get_import_neighborhood,
@@ -2333,6 +2340,8 @@ def run_mcp_server():
                     profile = fget("_tool_profile", _tool_profile)()
                     if profile == "full":
                         advertised = fget("FULL_TOOLS", FULL_TOOLS)
+                    elif profile == "ultra-lean":
+                        advertised = [fget("_lean_tool", _lean_tool)(t) for t in fget("TOOLS", TOOLS) if t["name"] in fget("_ULTRA_LEAN_TOOL_NAMES", _ULTRA_LEAN_TOOL_NAMES)]
                     elif profile == "lean":
                         advertised = [fget("_lean_tool", _lean_tool)(t) for t in fget("TOOLS", TOOLS) if t["name"] in fget("_LEAN_TOOL_NAMES", _LEAN_TOOL_NAMES)]
                     else:

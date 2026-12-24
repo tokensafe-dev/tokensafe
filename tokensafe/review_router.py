@@ -92,6 +92,8 @@ class ChangedFile:
     centrality: int = 0
     importers_count: int = 0
     callers_count: int = 0
+    verified_callers_count: int = 0
+    heuristic_callers_count: int = 0
     importers_sample: List[str] = field(default_factory=list)
     callers_sample: List[str] = field(default_factory=list)
     text_refs: int = 0
@@ -115,6 +117,8 @@ class ChangedFile:
             "centrality": self.centrality,
             "importers_count": self.importers_count,
             "callers_count": self.callers_count,
+            "verified_callers_count": self.verified_callers_count,
+            "heuristic_callers_count": self.heuristic_callers_count,
             "importers_sample": self.importers_sample,
             "callers_sample": self.callers_sample,
             "text_refs": self.text_refs,
@@ -146,6 +150,7 @@ class RiskAssessment:
     sliced_diff_tokens: int
     file_operations: List[Dict[str, Any]] = field(default_factory=list)
     score_breakdown: Dict[str, int] = field(default_factory=dict)
+    graph_provenance: Dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -168,6 +173,7 @@ class RiskAssessment:
             "sliced_diff_tokens": self.sliced_diff_tokens,
             "file_operations": self.file_operations,
             "score_breakdown": self.score_breakdown,
+            "graph_provenance": self.graph_provenance,
         }
 
 
@@ -836,6 +842,7 @@ def assess_risk(
     hotspots: List[ChangedHunk] = []
     file_operations: List[Dict[str, Any]] = []
     structural: List[str] = []
+    verified_removed_notes: List[str] = []
     mechanical_summary = {"tests": 0, "docs": 0, "assets": 0, "leaf_hunks": 0}
     test_files_changed = False
     test_integrity: List[str] = []
@@ -903,6 +910,44 @@ def assess_risk(
             cf.endpoints_count = int(impact.get("endpoints") or 0)
             blast_radius_set.update(cf.importers_sample)
             blast_radius_set.update(cf.callers_sample)
+            prov_map = getattr(graph, "edge_provenance", None) or {}
+            scip_caller_files: Set[str] = set()
+            heur_caller_files: Set[str] = set()
+            for sym_key in graph.file_symbols.get(cf.path, ()):
+                for caller_key in graph.rev_edges.get(sym_key, ()):
+                    caller_sym = graph.symbols.get(caller_key)
+                    if caller_sym is None or caller_sym.file_path == cf.path:
+                        continue
+                    if prov_map.get((caller_key, sym_key)) == "scip":
+                        scip_caller_files.add(caller_sym.file_path)
+                    else:
+                        heur_caller_files.add(caller_sym.file_path)
+            cf.verified_callers_count = len(scip_caller_files)
+            cf.heuristic_callers_count = len(heur_caller_files - scip_caller_files)
+            blast_radius_set.update(scip_caller_files)
+            removed_names = _hunk_removed_symbols(cf)
+            if removed_names and prov_map:
+                sym_by_name = {
+                    graph.symbols[sk].name: sk
+                    for sk in graph.file_symbols.get(cf.path, ())
+                    if sk in graph.symbols
+                }
+                for rname in removed_names:
+                    if not _is_public_symbol(rname):
+                        continue
+                    rkey = sym_by_name.get(rname)
+                    if not rkey:
+                        continue
+                    v_callers = {
+                        graph.symbols[c].file_path
+                        for c in graph.rev_edges.get(rkey, ())
+                        if c in graph.symbols
+                        and graph.symbols[c].file_path != cf.path
+                        and prov_map.get((c, rkey)) == "scip"
+                    }
+                    if v_callers and "removed_public_symbol_with_verified_callers" not in structural:
+                        structural.append("removed_public_symbol_with_verified_callers")
+                        verified_removed_notes.append(f"{rname} ({len(v_callers)} verified caller file(s))")
 
             god_entry = god_map.get(cf.path)
             is_real_hub = bool(
@@ -988,6 +1033,20 @@ def assess_risk(
                     mechanical_summary["leaf_hunks"] += 1
 
         routes_affected = _find_routes_for_files(ws, graph, code_rel_paths)
+        scip_hashes = getattr(graph, "scip_doc_hashes", None) or {}
+        scip_covered = sum(1 for rp in code_rel_paths if scip_hashes.get(rp))
+        total_code = len(code_rel_paths)
+        if total_code > 0 and scip_covered == total_code:
+            prov_mode = "scip"
+        elif scip_covered > 0:
+            prov_mode = "hybrid"
+        else:
+            prov_mode = "heuristic"
+        graph_provenance = {
+            "mode": prov_mode,
+            "scip_covered_files": scip_covered,
+            "total_changed_files": total_code,
+        }
 
     # Compute deterministic risk score (0..100) + hard escalators
     score = 0
@@ -1038,6 +1097,12 @@ def assess_risk(
     for marker in structural:
         if marker not in escalated_by:
             escalated_by.append(marker)
+    if verified_removed_notes:
+        reasons.append(
+            "Removed public symbol(s) with SCIP-verified callers: "
+            + ", ".join(verified_removed_notes[:4])
+            + "."
+        )
 
     # Isolated production edit without high centrality still gets a small base score
     prod_code_files = [cf for cf in changed_files if not cf.ignored_asset and not cf.is_test and not cf.is_doc]
@@ -1132,4 +1197,5 @@ def assess_risk(
         sliced_diff_tokens=sliced_tokens,
         file_operations=file_operations,
         score_breakdown=score_breakdown,
+        graph_provenance=graph_provenance,
     )

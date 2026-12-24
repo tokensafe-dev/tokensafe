@@ -84,6 +84,7 @@ from tokensafe.mcp._shared import (
     _client_supports_pointers,
     _multi_repo_child_hint,
     _input_error,
+    _guidance_response,
     _fallback_error,
     _safe_int,
     _IMAGE_DELIVERED,

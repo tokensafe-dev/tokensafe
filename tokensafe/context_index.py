@@ -32,9 +32,9 @@ from tokensafe.repo_layout import DEFAULT_IGNORED_DIRS
 #: Bumped only when the physical layout below changes incompatibly.
 #: v2: ``code_line_spans`` maps each file to the rowid range of its
 #: ``code_lines`` rows, plus ``rel_path`` indexes on the per-file tables.
-#: ``_schema_ok`` requires the span table, so a v1 index runs
-#: ``_create_schema`` once and gets its spans derived from the existing rows.
-INDEX_SCHEMA_VERSION = 2
+#: v3: ``file_stats`` gains ``content_hash`` + ``scip_doc_hash``; ``edges``
+#: gains ``provenance`` ('heuristic' | 'scip').
+INDEX_SCHEMA_VERSION = 3
 
 #: Bumped when existing index databases need a one-time compaction pass.
 #: Each workspace index records the version it was maintained for; a newer
@@ -346,7 +346,15 @@ class ContextIndex:
                 "SELECT name FROM sqlite_master WHERE type='table' "
                 "AND name IN ('symbols', 'file_meta', 'code_lines', 'code_line_spans')"
             ).fetchall()
-            return bool(row) and len(tables) == 4
+            if not (bool(row) and len(tables) == 4):
+                return False
+            fs_cols = {c[1] for c in con.execute("PRAGMA table_info(file_stats)").fetchall()}
+            ed_cols = {c[1] for c in con.execute("PRAGMA table_info(edges)").fetchall()}
+            return (
+                "content_hash" in fs_cols
+                and "scip_doc_hash" in fs_cols
+                and "provenance" in ed_cols
+            )
         except sqlite3.Error:
             return False
         finally:
@@ -378,12 +386,27 @@ class ContextIndex:
         try:
             with con:
                 con.execute("CREATE TABLE IF NOT EXISTS graph_meta (key TEXT PRIMARY KEY, val TEXT)")
-                con.execute("CREATE TABLE IF NOT EXISTS file_stats (rel_path TEXT PRIMARY KEY, mtime REAL, size INTEGER)")
+                con.execute(
+                    "CREATE TABLE IF NOT EXISTS file_stats "
+                    "(rel_path TEXT PRIMARY KEY, mtime REAL, size INTEGER, "
+                    "content_hash TEXT NOT NULL DEFAULT '', scip_doc_hash TEXT NOT NULL DEFAULT '')"
+                )
                 con.execute("CREATE TABLE IF NOT EXISTS symbols (sym_key TEXT PRIMARY KEY, rel_path TEXT, name TEXT, kind TEXT, line_start INTEGER, line_end INTEGER, signature TEXT)")
                 con.execute("CREATE TABLE IF NOT EXISTS file_symbols (rel_path TEXT, sym_key TEXT, idx INTEGER, PRIMARY KEY (rel_path, sym_key))")
                 con.execute("CREATE TABLE IF NOT EXISTS file_imports (rel_path TEXT, imported TEXT, PRIMARY KEY (rel_path, imported))")
                 con.execute("CREATE TABLE IF NOT EXISTS glob_imports (rel_path TEXT, pattern TEXT, PRIMARY KEY (rel_path, pattern))")
-                con.execute("CREATE TABLE IF NOT EXISTS edges (source TEXT, target TEXT, PRIMARY KEY (source, target))")
+                con.execute(
+                    "CREATE TABLE IF NOT EXISTS edges "
+                    "(source TEXT, target TEXT, provenance TEXT NOT NULL DEFAULT 'heuristic', PRIMARY KEY (source, target))"
+                )
+                fs_cols = {c[1] for c in con.execute("PRAGMA table_info(file_stats)").fetchall()}
+                if "content_hash" not in fs_cols:
+                    con.execute("ALTER TABLE file_stats ADD COLUMN content_hash TEXT NOT NULL DEFAULT ''")
+                if "scip_doc_hash" not in fs_cols:
+                    con.execute("ALTER TABLE file_stats ADD COLUMN scip_doc_hash TEXT NOT NULL DEFAULT ''")
+                ed_cols = {c[1] for c in con.execute("PRAGMA table_info(edges)").fetchall()}
+                if "provenance" not in ed_cols:
+                    con.execute("ALTER TABLE edges ADD COLUMN provenance TEXT NOT NULL DEFAULT 'heuristic'")
                 con.execute("CREATE TABLE IF NOT EXISTS api_endpoints (rel_path TEXT, route TEXT, sym_key TEXT, method TEXT)")
                 con.execute("CREATE TABLE IF NOT EXISTS api_calls (rel_path TEXT, route TEXT, sym_key TEXT, method TEXT)")
                 con.execute("CREATE TABLE IF NOT EXISTS file_mounts (rel_path TEXT, prefix TEXT, ident TEXT, module TEXT)")
@@ -521,9 +544,12 @@ class ContextIndex:
         stat = graph.file_stats.get(rel_path)
         if stat is None:
             return
+        content_hash = str((getattr(graph, "file_hashes", None) or {}).get(rel_path, "") or "")
+        scip_hash = str((getattr(graph, "scip_doc_hashes", None) or {}).get(rel_path, "") or "")
         cur.execute(
-            "INSERT OR REPLACE INTO file_stats (rel_path, mtime, size) VALUES (?, ?, ?)",
-            (rel_path, float(stat[0]), int(stat[1])),
+            "INSERT OR REPLACE INTO file_stats (rel_path, mtime, size, content_hash, scip_doc_hash) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (rel_path, float(stat[0]), int(stat[1]), content_hash, scip_hash),
         )
         sym_keys = graph.file_symbols.get(rel_path, [])
         for idx, sym_key in enumerate(sym_keys):
@@ -600,21 +626,25 @@ class ContextIndex:
                         self._delete_file_rows(cur, rel_path)
                     for rel_path in changed_set - deleted_set:
                         self._insert_file_rows(cur, graph, rel_path)
+                prov_map = getattr(graph, "edge_provenance", None) or {}
                 if edge_set is None:
                     cur.execute("DELETE FROM edges")
                     cur.executemany(
-                        "INSERT OR IGNORE INTO edges (source, target) VALUES (?, ?)",
-                        [(src, tgt) for src, tgts in graph.edges.items() for tgt in tgts],
+                        "INSERT OR IGNORE INTO edges (source, target, provenance) VALUES (?, ?, ?)",
+                        [
+                            (src, tgt, prov_map.get((src, tgt), "heuristic"))
+                            for src, tgts in graph.edges.items()
+                            for tgt in tgts
+                        ],
                     )
                 elif edge_set:
-                    # (source, target) primary key: a per-source delete is an index range.
                     cur.executemany(
                         "DELETE FROM edges WHERE source = ?", [(src,) for src in edge_set]
                     )
                     cur.executemany(
-                        "INSERT OR IGNORE INTO edges (source, target) VALUES (?, ?)",
+                        "INSERT OR IGNORE INTO edges (source, target, provenance) VALUES (?, ?, ?)",
                         [
-                            (src, tgt)
+                            (src, tgt, prov_map.get((src, tgt), "heuristic"))
                             for src in edge_set
                             for tgt in graph.edges.get(src, ())
                         ],

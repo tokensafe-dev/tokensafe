@@ -961,6 +961,48 @@ _GRAPH_TOOLS = {
 }
 
 
+def _guidance_response(
+    tool_name: str,
+    reason: str,
+    *,
+    next_action: str,
+    retry_example: Optional[Dict[str, Any]] = None,
+    code: str = "RECOVERABLE",
+) -> dict:
+    """Success-shaped guidance for expected/recoverable states (prevents LLM tool abandonment).
+
+    Reserve ``isError: True`` for security refusals, write conflicts (OCC), and
+    genuine unhandled malfunctions.
+    """
+    clean_reason = (reason or "condition prevented this call").strip()
+    clean_next = (next_action or "use an alternative parameter or built-in tool for this step").strip()
+    lines = [f"ℹ {tool_name} [{code}]: {clean_reason}", f"Next: {clean_next}"]
+    if retry_example is not None:
+        lines.append(f"Example: {fget('json', json).dumps(retry_example, ensure_ascii=False)}")
+    try:
+        fget("_get_safe_tracker", _get_safe_tracker)().record_event(
+            session_id=fget("_mcp_session_id", _mcp_session_id)(),
+            event_type="TOOL_GUIDANCE",
+            original_tokens=0,
+            optimized_tokens=0,
+            details={"tool": tool_name, "code": code, "recoverable": True},
+        )
+    except Exception as _ts_exc:
+        _ts_record_swallowed('mcp._shared', _ts_exc)
+    return {"isError": False, "content": [{"type": "text", "text": "\n".join(lines)}]}
+
+
+def _is_guidance_result(result: Any) -> bool:
+    """True when ``result`` is a recoverable guidance message rather than file content."""
+    if not isinstance(result, dict):
+        return False
+    parts = result.get("content") or []
+    if not parts or not isinstance(parts[0], dict):
+        return False
+    txt = str(parts[0].get("text") or "")
+    return txt.startswith("ℹ ")
+
+
 def _input_error(
     tool_name: str,
     reason: str,

@@ -15,7 +15,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 from tokensafe.call_context import check_cancelled
 from tokensafe.context_index import ContextIndex
 from tokensafe.paths import resolve_data_dir
-from tokensafe.repo_layout import DEFAULT_IGNORED_DIRS
+from tokensafe.repo_layout import DEFAULT_FIXTURE_DIRS, DEFAULT_IGNORED_DIRS, load_graph_excludes
 
 from tokensafe.graph.cache import (
     CodeSymbol,
@@ -68,6 +68,9 @@ class CodeGraph(_GraphCacheMixin, _GraphParsersMixin, _GraphRoutesMixin, _GraphS
         self.rev_edges: Dict[str, Set[str]] = {}           # callee/imported -> set(callers/importers)
         self.file_mtimes: Dict[str, float] = {}            # file_rel_path -> mtime
         self.file_stats: Dict[str, Tuple[float, int]] = {} # file_rel_path -> (mtime, size)
+        self.file_hashes: Dict[str, str] = {}              # file_rel_path -> sha256 hex
+        self.scip_doc_hashes: Dict[str, str] = {}          # file_rel_path -> scip doc sha256
+        self.edge_provenance: Dict[Tuple[str, str], str] = {}  # (src, tgt) -> 'scip' (default 'heuristic')
         self.file_imports: Dict[str, Set[str]] = {}        # file_rel_path -> raw imported modules
         self.glob_imports: Dict[str, Set[str]] = {}        # file_rel_path -> import.meta.glob patterns
         self.file_endpoints: Dict[str, List[Tuple[str, Optional[str], Optional[str]]]] = {}  # rel_path -> [(norm_route, sym_key, http_method)]
@@ -100,6 +103,8 @@ class CodeGraph(_GraphCacheMixin, _GraphParsersMixin, _GraphRoutesMixin, _GraphS
         self._purge_file(rel_path)
         self.file_stats.pop(rel_path, None)
         self.file_mtimes.pop(rel_path, None)
+        self.file_hashes.pop(rel_path, None)
+        self.scip_doc_hashes.pop(rel_path, None)
         self._deleted_files.add(rel_path)
 
     def _is_unchanged_unwalked_file(self, rel_path: str) -> bool:
@@ -131,15 +136,20 @@ class CodeGraph(_GraphCacheMixin, _GraphParsersMixin, _GraphRoutesMixin, _GraphS
         # Marker-less fallback roots (temp dir, ~, /) are indexed one level deep only.
         import tokensafe.graph_engine as _ge_facade
         shallow = _ge_facade._is_unbounded_root(self.root_dir)
+        extra_excl_dirs, extra_excl_globs, include_fixtures = load_graph_excludes(self.root_dir)
+        skip_fixture_dirs = set() if include_fixtures else {d.lower() for d in DEFAULT_FIXTURE_DIRS}
+        skip_fixture_dirs |= extra_excl_dirs
+        import fnmatch as _fnmatch
         for dirpath, dirnames, filenames in os.walk(self.root_dir):
-            # A cancelled/timed-out tool call stops the crawl here (no-op outside
-            # a tools/call); nothing has been published yet.
             check_cancelled()
             if shallow:
                 dirnames[:] = []
             dirnames[:] = [
                 d for d in dirnames
-                if d not in IGNORED_DIRS and d not in _SNAPSHOT_DIRS and not d.startswith(".")
+                if d not in IGNORED_DIRS
+                and d not in _SNAPSHOT_DIRS
+                and not d.startswith(".")
+                and d.lower() not in skip_fixture_dirs
             ]
             for filename in filenames:
                 _, ext = os.path.splitext(filename)
@@ -147,6 +157,10 @@ class CodeGraph(_GraphCacheMixin, _GraphParsersMixin, _GraphRoutesMixin, _GraphS
                     continue
                 full_path = os.path.join(dirpath, filename)
                 rel_path = os.path.relpath(full_path, self.root_dir).replace("\\", "/")
+                if extra_excl_globs and any(_fnmatch.fnmatch(rel_path, pat) for pat in extra_excl_globs):
+                    if rel_path in self.file_symbols or rel_path in known:
+                        to_drop.append(rel_path)
+                    continue
                 if _is_generated_asset(rel_path, filename):
                     if rel_path in self.file_symbols or rel_path in known:
                         to_drop.append(rel_path)
@@ -230,6 +244,11 @@ class CodeGraph(_GraphCacheMixin, _GraphParsersMixin, _GraphRoutesMixin, _GraphS
             work._index_file(full_path, rel_path)
             work.file_stats[rel_path] = sig
             work.file_mtimes[rel_path] = sig[0]
+            try:
+                with open(full_path, "rb") as _hf:
+                    work.file_hashes[rel_path] = hashlib.sha256(_hf.read()).hexdigest()
+            except OSError:
+                work.file_hashes.pop(rel_path, None)
             work._dirty_files.add(rel_path)
             reindexed += 1
         for del_path in stale:
@@ -291,6 +310,11 @@ class CodeGraph(_GraphCacheMixin, _GraphParsersMixin, _GraphRoutesMixin, _GraphS
                     work._index_file(full_path, rel_path)
                     work.file_stats[rel_path] = sig
                     work.file_mtimes[rel_path] = sig[0]
+                    try:
+                        with open(full_path, "rb") as _hf:
+                            work.file_hashes[rel_path] = hashlib.sha256(_hf.read()).hexdigest()
+                    except OSError:
+                        work.file_hashes.pop(rel_path, None)
                     work._dirty_files.add(rel_path)
                     if work._walked_files is not None:
                         work._walked_files.add(rel_path)
@@ -323,19 +347,22 @@ class CodeGraph(_GraphCacheMixin, _GraphParsersMixin, _GraphRoutesMixin, _GraphS
             for t in targets:
                 if t in self.rev_edges:
                     self.rev_edges[t].discard(k)
+                self.edge_provenance.pop((k, t), None)
             sources = self.rev_edges.pop(k, set())
             for s in sources:
                 if s in self.edges:
                     self.edges[s].discard(k)
+                self.edge_provenance.pop((s, k), None)
 
-        # File-level node
         file_node = f"file:{rel_path}"
         for t in self.edges.pop(file_node, set()):
             if t in self.rev_edges:
                 self.rev_edges[t].discard(file_node)
+            self.edge_provenance.pop((file_node, t), None)
         for s in self.rev_edges.pop(file_node, set()):
             if s in self.edges:
                 self.edges[s].discard(file_node)
+            self.edge_provenance.pop((s, file_node), None)
 
 
 
@@ -389,7 +416,12 @@ class GraphEngine:
 
         root = os.path.abspath(os.sep)
         while curr and curr != root:
+            git_marker = os.path.join(curr, ".git")
+            if os.path.isfile(git_marker) or os.path.isdir(git_marker):
+                return curr
             for marker in _PROJECT_MARKERS:
+                if marker == ".git":
+                    continue
                 if os.path.exists(os.path.join(curr, marker)):
                     return curr
             parent = os.path.dirname(curr)

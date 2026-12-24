@@ -713,6 +713,7 @@ FULL_TOOLS = [   {   'annotations': {'readOnlyHint': True},
 
 
 _LEAN_TOOL_NAMES = frozenset({"smart_read_file", "scoped_search", "apply_edits", "oumv"})
+_ULTRA_LEAN_TOOL_NAMES = frozenset({"explore", "apply_edits", "oumv", "session_context"})
 
 
 def _compress_schema(node: Any) -> Any:
@@ -735,6 +736,15 @@ def _lean_tool(tool: Dict[str, Any]) -> Dict[str, Any]:
 
 
 TOOLS = [
+ {'name': 'explore',
+  'annotations': {'readOnlyHint': True},
+  'description': 'One-shot source, call paths & blast radius.',
+  'inputSchema': {'type': 'object',
+                  'properties': {'query': {'type': 'string'},
+                                 'max_files': {'type': 'integer'},
+                                 'root': {'type': 'string'},
+                                 'repo': {'type': 'string'}},
+                  'required': ['query']}},
  {'name': 'smart_read_file',
   'annotations': {'readOnlyHint': True},
   'description': 'AST reader (+PDF/image; auto-routes code via OUMV brief; skip tiny files). endpoint="METHOD /path"; path+symbol; targets (2-8); package_name.',
@@ -795,9 +805,10 @@ TOOLS = [
   'annotations': {'readOnlyHint': True},
   'description': "Structure: view='graph' (God Nodes), 'api' (exports), 'tree' (dirs), or 'importers' (skip if path/symbol known).",
   'inputSchema': {'type': 'object',
-                  'properties': {'view': {'type': 'string', 'enum': ['graph', 'api', 'tree', 'importers']},
+                  'properties': {'view': {'type': 'string', 'enum': ['graph', 'api', 'tree', 'importers', 'repos']},
                                  'path': {'type': 'string'},
                                  'root': {'type': 'string'},
+                                 'repo': {'type': 'string'},
                                  'depth': {'type': 'integer', 'minimum': 1}}}},
  {'name': 'session_context',
   'annotations': {'readOnlyHint': False},
@@ -922,6 +933,7 @@ def _slim_default_tool_schemas() -> None:
 _slim_default_tool_schemas()
 _TOOL_TITLES = {
     "smart_read_file": "Read file skeleton",
+    "explore": "Explore codebase",
     "smart_bundle": "Read several symbols",
     "get_architecture_graph": "Architecture graph",
     "get_api_surface": "API surface",

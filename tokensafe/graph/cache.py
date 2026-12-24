@@ -67,6 +67,7 @@ class CodeSymbol:
 
 _GRAPH_STATE_FIELDS = (
     "symbols", "file_symbols", "edges", "rev_edges", "file_mtimes", "file_stats",
+    "file_hashes", "scip_doc_hashes", "edge_provenance",
     "file_imports", "glob_imports", "file_endpoints", "file_api_calls",
     "file_mounts", "api_links",
 )
@@ -144,6 +145,9 @@ class _GraphCacheMixin:
         self.rev_edges.clear()
         self.file_stats.clear()
         self.file_mtimes.clear()
+        self.file_hashes.clear()
+        self.scip_doc_hashes.clear()
+        self.edge_provenance.clear()
         self.file_imports.clear()
         self.glob_imports.clear()
         self.file_endpoints.clear()
@@ -189,10 +193,24 @@ class _GraphCacheMixin:
                     for row in cur.execute("SELECT rel_path, sym_key FROM file_symbols ORDER BY rel_path, idx").fetchall():
                         self.file_symbols.setdefault(row[0], []).append(row[1])
 
-                    self.file_stats = {
-                        row[0]: (float(row[1]), int(row[2]))
-                        for row in cur.execute("SELECT rel_path, mtime, size FROM file_stats").fetchall()
-                    }
+                    self.file_stats = {}
+                    self.file_hashes = {}
+                    self.scip_doc_hashes = {}
+                    try:
+                        fs_rows = cur.execute(
+                            "SELECT rel_path, mtime, size, content_hash, scip_doc_hash FROM file_stats"
+                        ).fetchall()
+                        for row in fs_rows:
+                            self.file_stats[row[0]] = (float(row[1]), int(row[2]))
+                            if row[3]:
+                                self.file_hashes[row[0]] = str(row[3])
+                            if row[4]:
+                                self.scip_doc_hashes[row[0]] = str(row[4])
+                    except sqlite3.OperationalError:
+                        self.file_stats = {
+                            row[0]: (float(row[1]), int(row[2]))
+                            for row in cur.execute("SELECT rel_path, mtime, size FROM file_stats").fetchall()
+                        }
                     self.file_mtimes = {k: v[0] for k, v in self.file_stats.items()}
 
                     self.file_imports = {}
@@ -208,10 +226,21 @@ class _GraphCacheMixin:
 
                     self.edges = {}
                     self.rev_edges = {}
-                    for row in cur.execute("SELECT source, target FROM edges").fetchall():
-                        s, t = row[0], row[1]
-                        self.edges.setdefault(s, set()).add(t)
-                        self.rev_edges.setdefault(t, set()).add(s)
+                    self.edge_provenance = {}
+                    try:
+                        ed_rows = cur.execute("SELECT source, target, provenance FROM edges").fetchall()
+                        for row in ed_rows:
+                            s, t = row[0], row[1]
+                            prov = str(row[2] or "heuristic")
+                            self.edges.setdefault(s, set()).add(t)
+                            self.rev_edges.setdefault(t, set()).add(s)
+                            if prov != "heuristic":
+                                self.edge_provenance[(s, t)] = prov
+                    except sqlite3.OperationalError:
+                        for row in cur.execute("SELECT source, target FROM edges").fetchall():
+                            s, t = row[0], row[1]
+                            self.edges.setdefault(s, set()).add(t)
+                            self.rev_edges.setdefault(t, set()).add(s)
 
                     self.file_endpoints = {}
                     try:
@@ -330,7 +359,7 @@ class _GraphCacheMixin:
         except Exception as _ts_exc:
             _ts_record_swallowed('graph.cache', _ts_exc)
 
-    def add_edge(self, source: str, target: str):
+    def add_edge(self, source: str, target: str, provenance: str = "heuristic"):
         if not source or not target or source == target:
             return
         if source not in self.edges:
@@ -340,12 +369,15 @@ class _GraphCacheMixin:
         if target not in self.rev_edges:
             self.rev_edges[target] = set()
         self.rev_edges[target].add(source)
+        if provenance and provenance != "heuristic":
+            self.edge_provenance[(source, target)] = provenance
 
     def _remove_edge(self, source: str, target: str):
         if source in self.edges:
             self.edges[source].discard(target)
         if target in self.rev_edges:
             self.rev_edges[target].discard(source)
+        self.edge_provenance.pop((source, target), None)
 
     # Containers that together form one graph version. A rescan builds the next
     # version in copies of these and swaps them in at once (see `scan`).
@@ -389,6 +421,9 @@ class _GraphCacheMixin:
         work.rev_edges = {k: set(v) for k, v in current.rev_edges.items()}
         work.file_mtimes = dict(current.file_mtimes)
         work.file_stats = dict(current.file_stats)
+        work.file_hashes = dict(current.file_hashes)
+        work.scip_doc_hashes = dict(current.scip_doc_hashes)
+        work.edge_provenance = dict(current.edge_provenance)
         work.file_imports = {k: set(v) for k, v in current.file_imports.items()}
         work.glob_imports = {k: set(v) for k, v in current.glob_imports.items()}
         work.file_endpoints = {k: list(v) for k, v in current.file_endpoints.items()}

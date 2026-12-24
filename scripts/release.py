@@ -35,7 +35,7 @@ if PROJECT_ROOT not in sys.path:
 # concurrent edit and must never be shipped in this release's artifacts.
 VERSION_FILES = [
     "package.json", "pyproject.toml", "plugin.json",
-    ".codex-plugin/plugin.json", "kimi.plugin.json",
+    ".codex-plugin/plugin.json", ".agents/plugins/marketplace.json", "kimi.plugin.json",
     ".claude-plugin/plugin.json", ".claude-plugin/marketplace.json",
     "tokensafe/version_checker.py", "tokensafe/mcp_server.py",
     "tokensafe/telemetry_sync.py", "server.json",
@@ -237,6 +237,12 @@ def bump_version(target: str) -> str:
         rf'\g<1>"{new_version}"',
         optional=True,
     )
+    replace_in_file(
+        ".agents/plugins/marketplace.json",
+        r'("version"\s*:\s*)"[^"]+"',
+        rf'\g<1>"{new_version}"',
+        optional=True,
+    )
 
     # 4. tokensafe/version_checker.py
     replace_in_file(
@@ -346,6 +352,7 @@ def verify_version_consistency(expected: Optional[str] = None) -> Tuple[bool, Li
         "kimi.plugin.json",
         ".claude-plugin/plugin.json",
         ".claude-plugin/marketplace.json",
+        ".agents/plugins/marketplace.json",
     }
 
     def check(path: str, snippet: str, label: str):
@@ -365,6 +372,7 @@ def verify_version_consistency(expected: Optional[str] = None) -> Tuple[bool, Li
     check("kimi.plugin.json", f'"version": "{version}"', "kimi plugin version")
     check(".claude-plugin/plugin.json", f'"version": "{version}"', "claude plugin version")
     check(".claude-plugin/marketplace.json", f'"version": "{version}"', "claude marketplace version")
+    check(".agents/plugins/marketplace.json", f'"version": "{version}"', "codex marketplace version")
     check("tokensafe/version_checker.py", f'CURRENT_VERSION = "{version}"', "client version")
     check("tokensafe/mcp/_shared.py", 'getattr(tokensafe, "__version__"', "mcp server version")
     # A version literal in the MCP handshake files is drift waiting to happen:

@@ -503,6 +503,46 @@ def handle_init(command: str, args: List[str], cli: Any) -> None:
     _run_config_command = cli._run_config_command
 
     from tokensafe.scaffold import ProjectScaffolder
+    if "--team-plugin" in args:
+        target_dir = os.path.abspath(_first_path_arg(args) or os.getcwd())
+        claude_dir = os.path.join(target_dir, ".claude")
+        os.makedirs(claude_dir, exist_ok=True)
+        settings_path = os.path.join(claude_dir, "settings.json")
+        settings: Dict[str, Any] = {}
+        if os.path.isfile(settings_path):
+            try:
+                with open(settings_path, "r", encoding="utf-8") as f:
+                    loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    settings = loaded
+            except (OSError, ValueError):
+                settings = {}
+        mkts = settings.setdefault("extraKnownMarketplaces", {})
+        mkts["tokensafe"] = {
+            "source": {"source": "github", "repo": "tokensafe-dev/tokensafe"}
+        }
+        perms = settings.setdefault("permissions", {})
+        allow = list(perms.get("allow") or [])
+        if "mcp__plugin_tokensafe_tokensafe__*" not in allow:
+            allow.append("mcp__plugin_tokensafe_tokensafe__*")
+        perms["allow"] = allow
+        with open(settings_path, "w", encoding="utf-8") as f:
+            json.dump(settings, f, indent=2, ensure_ascii=False)
+            f.write("\n")
+        from tokensafe.census import run_census, write_repo_graph_config
+        report = run_census(target_dir)
+        graph_cfg_path = write_repo_graph_config(target_dir, report)
+        if "--json" in args:
+            print(json.dumps({
+                "settings_path": settings_path,
+                "graph_config_path": graph_cfg_path,
+                "repo_id": report.repo_id,
+            }, indent=2))
+        else:
+            print("✔ Team plugin rollout configured:")
+            print(f"  - {settings_path}")
+            print(f"  - {graph_cfg_path}")
+        return
     template = "fullstack"
     force = False
 

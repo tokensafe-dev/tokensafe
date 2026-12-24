@@ -634,6 +634,29 @@ def handle_search(command: str, args: List[str], cli: Any) -> None:
         print()
 
 
+def handle_census(command: str, args: List[str], cli: Any) -> None:
+    """Read-only corpus census (code / test / fixture / generated) and SCIP advice."""
+    os, json, sys = cli.os, cli.json, cli.sys
+    target_dir = os.path.abspath(cli._first_path_arg(args) or os.getcwd())
+    if not os.path.isdir(target_dir):
+        print(f"✖ Directory not found: {target_dir}")
+        sys.exit(1)
+    from tokensafe.census import run_census, write_repo_graph_config
+    report = run_census(target_dir)
+    written = None
+    if "--write" in args:
+        written = write_repo_graph_config(target_dir, report)
+    if "--json" in args:
+        payload = report.to_dict()
+        if written:
+            payload["written"] = written
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        return
+    print(report.format_text())
+    if written:
+        print(f"\n✔ Wrote {written}")
+
+
 def handle_index(command: str, args: List[str], cli: Any) -> None:
     sys, os, re, json, shutil, shlex, subprocess, time = (
         cli.sys, cli.os, cli.re, cli.json, cli.shutil, cli.shlex, cli.subprocess, cli.time
@@ -650,23 +673,69 @@ def handle_index(command: str, args: List[str], cli: Any) -> None:
     _first_path_arg = cli._first_path_arg
     _run_config_command = cli._run_config_command
 
-    target_dir = os.path.abspath(_first_path_arg(args) or os.getcwd())
+    target_dir = ""
+    scip_paths: List[str] = []
+    i = 1
+    while i < len(args):
+        tok = args[i]
+        if tok == "--scip" and i + 1 < len(args):
+            scip_paths.append(args[i + 1])
+            i += 2
+            continue
+        if tok.startswith("--scip="):
+            scip_paths.append(tok.split("=", 1)[1])
+            i += 1
+            continue
+        if not tok.startswith("-") and not target_dir:
+            target_dir = tok
+        i += 1
+    target_dir = os.path.abspath(target_dir or os.getcwd())
     if not os.path.isdir(target_dir):
         print(f"\033[31m✖ Directory not found: {target_dir}\033[0m")
         sys.exit(1)
+    as_json = "--json" in args
+    force = "--force" in args
     from tokensafe.fts_index import CodeFTSIndex
     idx_engine = CodeFTSIndex(target_dir)
     if "--clear" in args or "--reset" in args:
         idx_engine.clear()
-        print(f"\033[32m✔ Cleared FTS index database for {target_dir}.\033[0m")
-    else:
-        stats = idx_engine.index_files()
-        print(f"\n\033[1m\033[36m⚡ SQLite FTS5 Full-Text Indexer ⚡\033[0m")
-        print(f"  Scanned files: {stats['scanned_files']}")
-        print(f"  Updated files: {stats['updated_files']}")
-        print(f"  Indexed lines: {stats['indexed_lines']:,}")
-        print(f"  Duration:      {stats['duration_ms']:.2f} ms")
-        print(f"  Index path:    {idx_engine.db_path}\n")
+        if as_json:
+            print(json.dumps({"cleared": True, "root": target_dir}))
+        else:
+            print(f"\033[32m✔ Cleared FTS index database for {target_dir}.\033[0m")
+        return
+    stats = idx_engine.index_files()
+    scip_summary = None
+    if scip_paths or "--graph" in args:
+        from tokensafe.graph_engine import CodeGraph
+        from tokensafe.graph.scip_overlay import apply_scip_overlay
+        g = CodeGraph(target_dir, use_disk_cache=True)
+        g.scan(force=force)
+        if scip_paths:
+            scip_summary = apply_scip_overlay(g, scip_paths)
+        else:
+            scip_summary = {
+                "scip_artifacts": 0,
+                "scip_files_covered": len(g.scip_doc_hashes),
+                "scip_defs": 0,
+                "scip_edges_added": 0,
+            }
+    if as_json:
+        out = dict(stats)
+        out["db_path"] = idx_engine.db_path
+        if scip_summary is not None:
+            out["scip"] = scip_summary
+        print(json.dumps(out, indent=2))
+        return
+    print(f"\n\033[1m\033[36m⚡ SQLite FTS5 Full-Text Indexer ⚡\033[0m")
+    print(f"  Scanned files: {stats['scanned_files']}")
+    print(f"  Updated files: {stats['updated_files']}")
+    print(f"  Indexed lines: {stats['indexed_lines']:,}")
+    print(f"  Duration:      {stats['duration_ms']:.2f} ms")
+    print(f"  Index path:    {idx_engine.db_path}")
+    if scip_summary is not None:
+        print(f"  SCIP files:    {scip_summary['scip_files_covered']} covered ({scip_summary['scip_edges_added']} verified edges)")
+    print("")
 
 
 def handle_graph(command: str, args: List[str], cli: Any) -> None:
@@ -684,6 +753,64 @@ def handle_graph(command: str, args: List[str], cli: Any) -> None:
     _describe_age = cli._describe_age
     _first_path_arg = cli._first_path_arg
     _run_config_command = cli._run_config_command
+
+    subcmd = args[1] if len(args) > 1 and not args[1].startswith("-") else ""
+    if subcmd in ("publish", "repos", "status"):
+        from tokensafe.team_graph import TeamGraphClient
+        as_json = "--json" in args
+        if subcmd == "repos":
+            try:
+                rows = TeamGraphClient.list_repos(force=True)
+            except Exception as exc:
+                print(f"✖ Team graph repos failed: {exc}")
+                sys.exit(1)
+            if as_json:
+                print(json.dumps({"repos": rows}, indent=2))
+                return
+            print(f"Team Graph repositories ({len(rows)}):")
+            for r in rows:
+                scip = " · scip" if r.get("scip_enabled") else ""
+                print(f"  - {r.get('repo_id')} · {str(r.get('head_sha') or '')[:8]}{scip}")
+            return
+        if subcmd == "publish":
+            repo_id = None
+            scip_paths: List[str] = []
+            target_dir = ""
+            idx = 2
+            while idx < len(args):
+                tok = args[idx]
+                if tok == "--repo-id" and idx + 1 < len(args):
+                    repo_id = args[idx + 1]
+                    idx += 2
+                    continue
+                if tok == "--scip" and idx + 1 < len(args):
+                    scip_paths.append(args[idx + 1])
+                    idx += 2
+                    continue
+                if not tok.startswith("-") and not target_dir:
+                    target_dir = tok
+                idx += 1
+            target_dir = os.path.abspath(target_dir or os.getcwd())
+            try:
+                res = TeamGraphClient.publish_repo(target_dir, repo_id=repo_id, scip_paths=scip_paths or None)
+            except Exception as exc:
+                print(f"✖ Team graph publish failed: {exc}")
+                sys.exit(1)
+            if as_json:
+                print(json.dumps(res, indent=2))
+            else:
+                info = res.get("repo") or {}
+                print(f"✔ Published {info.get('repo_id')} ({info.get('node_count')} symbols, {info.get('edge_count')} edges, backend={info.get('blob_backend')})")
+            return
+        try:
+            rows = TeamGraphClient.list_repos(force=True)
+        except Exception as exc:
+            payload = {"connected": False, "error": str(exc)}
+            print(json.dumps(payload, indent=2) if as_json else f"ℹ Team graph not connected: {exc}")
+            return
+        payload = {"connected": True, "repo_count": len(rows)}
+        print(json.dumps(payload, indent=2) if as_json else f"✔ Team graph connected ({len(rows)} repo(s))")
+        return
 
     from tokensafe.graph_engine import GraphEngine
     target_dir = _first_path_arg(args) or os.getcwd()

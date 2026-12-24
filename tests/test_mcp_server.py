@@ -128,10 +128,10 @@ class TestMCPServer(unittest.TestCase):
     def test_tools_list_has_all_schemas(self):
         tool_names = [t["name"] for t in TOOLS]
         expected_tools = [
-            "smart_read_file", "scoped_search", "apply_edits",
+            "explore", "smart_read_file", "scoped_search", "apply_edits",
             "repo_map", "session_context", "oumv", "run_helper",
         ]
-        self.assertEqual(len(tool_names), 7)
+        self.assertEqual(len(tool_names), 8)
         for t in expected_tools:
             self.assertIn(t, tool_names)
             matching = [s for s in TOOLS if s["name"] == t][0]
@@ -150,7 +150,7 @@ class TestMCPServer(unittest.TestCase):
         full_names = [tool["name"] for tool in FULL_TOOLS]
         self.assertIn("session_context", full_names)
         self.assertIn("oumv", full_names)
-        self.assertEqual(len(full_names), 37)
+        self.assertEqual(len(full_names), 38)
         self.assertEqual(len(set(full_names)), len(full_names))
         for tool in TOOLS:
             self.assertIn(tool["name"], full_names)
@@ -208,7 +208,7 @@ class TestMCPServer(unittest.TestCase):
             run_mcp_server()
         resp = json.loads(fake_out.getvalue().strip())
         listed = [tool["name"] for tool in resp["result"]["tools"]]
-        self.assertEqual(len(listed), 37)
+        self.assertEqual(len(listed), 38)
         self.assertIn("repo_map", listed)
         self.assertIn("run_helper", listed)
 

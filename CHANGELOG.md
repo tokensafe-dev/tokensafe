@@ -1,5 +1,28 @@
 # Changelog
 
+## 5.23.0 — 2026-12-24
+
+### Added
+
+- **One-shot `explore` MCP tool & `ultra-lean` profile (`tokensafe/graph/explore.py`, `tokensafe/mcp/schemas.py`, `tokensafe/mcp/search_tools.py`, `tokensafe/mcp_proxy.py`, `hooks.json`)**:
+  - Returns verbatim line-numbered source (registering delivered windows for immediate `apply_edits`), call paths, dynamic-dispatch boundaries, and blast radius in a single budget-capped call.
+  - Added experimental `TOKENSAFE_MCP_PROFILE=ultra-lean` (`explore`, `apply_edits`, `oumv`, `session_context`), keeping `default` (8 tools) and `lean` (4 tools) backwards-compatible.
+- **Anti-abandonment MCP guidance contract (`tokensafe/mcp/_shared.py`, `tokensafe/mcp/oumv_tools.py`, `tokensafe/mcp/protocol.py`)**:
+  - Added `_guidance_response` (`isError: false`) for recoverable/environmental states (unavailable OUMV, empty/unmatched `explore`, remote repo resolution), while keeping `isError: true` for security blocks, OCC conflicts, and missing file paths on `smart_read_file`.
+- **Git worktree borrowed-index guard (`tokensafe/worktree.py`, `tokensafe/graph/indexer.py`, `tokensafe/session_brief.py`, `tokensafe/team_cache.py`)**:
+  - Stops project root resolution at linked-worktree `.git` files, flags borrowed-index mismatches in session briefs, and scopes `TeamCache` branch keys to the active worktree.
+- **Corpus census & fixture exclusion (`tokensafe/census.py`, `tokensafe/repo_layout.py`, `tokensafe/commands/misc.py`)**:
+  - Added `tokensafe census [--write] [--json]` classifying `code`, `test` (kept), `fixture` (excluded by default), and `generated` files with per-language SCIP advice and optional `.tokensafe/graph.json`.
+- **`SourceProvider` freshness gate & `ContextIndex` v3 (`tokensafe/source_provider.py`, `tokensafe/context_index.py`, `tokensafe/graph/cache.py`, `tokensafe/graph/slicer.py`)**:
+  - Tracks SHA-256 `content_hash`, `scip_doc_hash`, and `edges.provenance` (`INDEX_SCHEMA_VERSION = 3`, `CACHE_SCHEMA_VERSION = 10`); falls back to read-only live AST parsing when a file drifted on disk without mutating shared graph snapshots.
+- **Query-time dynamic-dispatch boundary detection (`tokensafe/graph/dynamic_boundaries.py`, `tokensafe/graph/slicer.py`)**:
+  - Detects computed member calls, dynamic imports, `getattr`, reflection, and event-bus dispatch on comment/string-blanked text with exact line offsets and points to live OUMV causality.
+- **Zero-dependency proto3 SCIP overlay & Review Gatekeeper provenance (`tokensafe/graph/scip_overlay.py`, `tokensafe/review_router.py`, `tokensafe/commands/misc.py`)**:
+  - Added `tokensafe index --scip <file_or_dir>` with stdlib `WireReader` and innermost-symbol attribution (`provenance='scip'`).
+  - Exposed `verified_callers_count`, `heuristic_callers_count`, `RiskAssessment.graph_provenance`, and hard escalator `removed_public_symbol_with_verified_callers`.
+- **Team Shared Graph Registry client & plugin packaging (`tokensafe/team_graph.py`, `.agents/plugins/marketplace.json`, `scripts/release.py`, `tokensafe/commands/install.py`)**:
+  - Added `tokensafe graph publish|repos|status`, metadata-only snapshot publishing, ETag-cached `RepoRouter`, `repo=` routing in `explore` and `repo_map`, `repo_map(view='repos')`, Codex marketplace manifest, and `tokensafe init --team-plugin`.
+
 ## 5.22.2 — 2026-12-23
 
 ### Added
