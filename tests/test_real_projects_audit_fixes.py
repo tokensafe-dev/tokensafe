@@ -293,6 +293,85 @@ class TestStackInjectCatalogGuardCensus(unittest.TestCase):
             self.assertIn("god_nodes", payload)
             self.assertIn("total_files", payload)
 
+    def test_extract_file_route_index_go_chi_and_elysia(self):
+        from tokensafe.graph.routes import extract_file_route_index, format_file_route_banner
+        go_src = (
+            'package server\n'
+            'func mount(mux chi.Router) {\n'
+            '    mux.Route("/stats", func(r chi.Router) {\n'
+            '        r.Post("/auth", authHandler)\n'
+            '        r.Get("/auth/me", meHandler)\n'
+            '    })\n'
+            '}\n'
+        )
+        rows = extract_file_route_index(go_src, "internal/server/stats.go")
+        self.assertEqual([(m, r) for _l, m, r in rows], [("POST", "/stats/auth"), ("GET", "/stats/auth/me")])
+        banner = format_file_route_banner(go_src, "internal/server/stats.go")
+        self.assertIn("POST /stats/auth", banner)
+
+        ts_src = (
+            'import { Elysia } from "elysia";\n'
+            'export const adminRoutes = new Elysia({ prefix: "/admin" })\n'
+            '  .get("/redis-info", () => ({}))\n'
+            '  .post("/redis-command", () => ({}));\n'
+        )
+        ts_rows = extract_file_route_index(ts_src, "src/routes/admin-migration.ts")
+        self.assertEqual([(m, r) for _l, m, r in ts_rows], [("GET", "/admin/redis-info"), ("POST", "/admin/redis-command")])
+
+    def test_explore_direct_path_includes_route_banner_on_folded_file(self):
+        from tokensafe.graph.explore import explore_codebase
+        with tempfile.TemporaryDirectory() as tmp:
+            rel = "internal/server/routes.go"
+            full = os.path.join(tmp, rel)
+            os.makedirs(os.path.dirname(full), exist_ok=True)
+            pad = "\n".join(f"func helper{i}() int {{ return {i} }}" for i in range(95))
+            with open(full, "w", encoding="utf-8") as fh:
+                fh.write('package server\nfunc mount(mux chi.Router) {\n  mux.Route("/v1", func(r chi.Router) {\n    r.Post("/login", loginHandler)\n  })\n}\n' + pad + "\n")
+            res = explore_codebase(tmp, path=rel)
+            self.assertTrue(res["found"])
+            self.assertIn("POST /v1/login", res["text"])
+
+    def test_eval_mem_injects_notes_and_skips_unsolved_in_clean_mode(self):
+        from tokensafe.eval_harness import run_matrix
+        from tokensafe.project_memory import ProjectMemory
+        class _SpyClient:
+            model = "fake-mem"
+            def __init__(self):
+                self.prompts = []
+            def chat(self, messages, tools=None, **kwargs):
+                self.prompts.append(messages[0]["content"])
+                if not any(m.get("role") == "tool" for m in messages):
+                    idx = len(self.prompts)
+                    ans = "alpha config answer_ok"
+                    return ({"role": "assistant", "tool_calls": [{"id": f"c{idx}", "type": "function", "function": {"name": "write_answer", "arguments": json.dumps({"content": ans})}}]}, {"prompt_tokens": 50, "completion_tokens": 10})
+                return ({"role": "assistant", "content": "done"}, {"prompt_tokens": 50, "completion_tokens": 10})
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "app.py"), "w", encoding="utf-8") as fh:
+                fh.write("X = 1\n")
+            tasks = [
+                {"id": "t1", "prompt": "Check alpha config", "oracle": [{"name": "ok", "regex": "answer_ok"}]},
+                {"id": "t2", "prompt": "Check alpha config again", "oracle": [{"name": "ok", "regex": "answer_ok"}]},
+            ]
+            client = _SpyClient()
+            report = run_matrix(tasks, ["default+mem"], tmp, client, runs=1, max_steps=3, budget_usd=1.0, sequential=True)
+            self.assertEqual(report["arms"]["default+mem"]["solved"], 2)
+            self.assertTrue(any("Reference notes [T/A]:" in p for p in client.prompts))
+            self.assertTrue(any("Task t1: solved" in p for p in client.prompts))
+            # Ensure unsolved note is skipped in clean mem mode while kept in mem_naive
+            seen = {}
+            orig_rem = ProjectMemory.remember
+            def _capture(self_mem, kind, text, **kw):
+                seen.setdefault(kw.get("source", ""), []).append(text)
+                return orig_rem(self_mem, kind, text, **kw)
+            class _FailClient:
+                model = "fake-fail"
+                def chat(self, messages, tools=None, **kwargs):
+                    return ({"role": "assistant", "content": "nope"}, {"prompt_tokens": 50, "completion_tokens": 5})
+            with patch.object(ProjectMemory, "remember", _capture):
+                run_matrix([{"id": "tf", "prompt": "Impossible", "oracle": [{"name": "x", "regex": "ZZZ"}]}], ["default+mem", "default+mem_naive"], tmp, _FailClient(), runs=1, max_steps=2, budget_usd=1.0, sequential=True)
+            self.assertEqual(seen.get("tool", []), [])
+            self.assertTrue(any("unsolved" in t for t in seen.get("auto_stop", [])))
+
 
 if __name__ == "__main__":
     unittest.main()

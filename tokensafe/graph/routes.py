@@ -242,6 +242,84 @@ def _enclosing_chi_prefix(spans: List[Tuple[int, int, str]], offset: int) -> str
     return prefix
 
 
+_ROUTE_INDEX_EXTS = (".go", ".ts", ".mts", ".cts", ".js", ".mjs", ".cjs", ".py", ".java", ".kt", ".cs", ".php", ".rb")
+
+
+def extract_file_route_index(content: str, rel_path: str, max_routes: int = 24) -> List[Tuple[int, str, str]]:
+    """Return sorted unique ``(line_no, method, full_route)`` entries for one source file.
+
+    Fast single-file extractor (no full-repo graph scan) used to keep route paths
+    and composed prefixes visible when a large route file is folded to an AST skeleton.
+    """
+    if not content or not rel_path:
+        return []
+    norm_rel = rel_path.replace("\\", "/")
+    lower_rel = norm_rel.lower()
+    if not lower_rel.endswith(_ROUTE_INDEX_EXTS):
+        return []
+    if _TEST_ROUTE_RE.search(norm_rel) or _SCRIPT_ROUTE_RE.search(norm_rel):
+        return []
+    is_next_api = bool(_NEXT_APP_ROUTE_RE.match(norm_rel) or _NEXT_PAGES_ROUTE_RE.match(norm_rel))
+    if lower_rel.endswith(_FE_COMPONENT_EXTS) or (
+        bool(_FE_COMPONENT_DIR_RE.search(norm_rel)) and not is_next_api and not lower_rel.endswith(".go")
+    ):
+        return []
+
+    class_prefix = ""
+    m_prefix = _CONTROLLER_PREFIX_RE.search(content)
+    if m_prefix:
+        class_prefix = m_prefix.group(1) or m_prefix.group(2) or ""
+
+    file_prefix = ""
+    for rx in _FRAMEWORK_PREFIX_PATTERNS:
+        m = rx.search(content)
+        if m:
+            file_prefix = (m.group(1) or "").strip()
+            break
+
+    chi_spans = _go_chi_prefix_map(content) if lower_rel.endswith(".go") else []
+    nl_offsets: Optional[List[int]] = None
+    seen: Set[Tuple[str, str]] = set()
+    rows: List[Tuple[int, str, str]] = []
+    for rx, default_method in _BACKEND_ROUTE_PATTERNS:
+        for match in rx.finditer(content):
+            route_raw = match.group(1)
+            if class_prefix and not route_raw.startswith(class_prefix):
+                full_route = class_prefix.rstrip("/") + "/" + route_raw.lstrip("/")
+            else:
+                full_route = route_raw
+            if file_prefix:
+                full_route = _join_route(file_prefix, full_route)
+            if chi_spans:
+                chi_prefix = _enclosing_chi_prefix(chi_spans, match.start())
+                if chi_prefix:
+                    full_route = _join_route(chi_prefix, full_route)
+            norm_route = _normalize_route_path(full_route)
+            if not norm_route or norm_route in ("/**", "/*/*"):
+                continue
+            method = (_match_http_method(match.group(0)) or default_method or "ANY").upper()
+            key = (method, norm_route)
+            if key in seen:
+                continue
+            seen.add(key)
+            if nl_offsets is None:
+                nl_offsets = _newline_offsets(content)
+            line_no = _line_at(nl_offsets, match.start())
+            rows.append((line_no, method, norm_route))
+    rows.sort(key=lambda item: (item[0], item[2], item[1]))
+    return rows[: max(1, int(max_routes or 24))]
+
+
+def format_file_route_banner(content: str, rel_path: str, max_routes: int = 24) -> str:
+    """Format a compact one-line route index comment for folded route files, or ``''``."""
+    entries = extract_file_route_index(content, rel_path, max_routes=max_routes)
+    if not entries:
+        return ""
+    comment = "#" if rel_path.lower().endswith((".py", ".rb")) else "//"
+    items = ", ".join(f"{method} {route} (L{line_no})" for line_no, method, route in entries)
+    return f"{comment} Routes in {rel_path}: {items}"
+
+
 
 def _changed_edge_sources(
     old: Dict[str, Set[str]], new: Dict[str, Set[str]]

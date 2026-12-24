@@ -905,6 +905,9 @@ class ProjectMemory:
         for entry in decisions:
             if self.is_stale(entry):
                 entry["stale"] = True
+        for entry in notes:
+            if self.is_stale(entry):
+                entry["stale"] = True
         return {
             "root": self.root,
             "path": self.path,

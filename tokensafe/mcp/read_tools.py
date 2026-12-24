@@ -1893,7 +1893,7 @@ def _handle_smart_read_file_core(name: str, args: dict, tracker: Any, quota: dic
         warm = fget("_oumv_graph_warm", _oumv_graph_warm)(oumv_ws) if supported else False
         if supported and read_mode == "static" and not warm and file_sz > 4096:
             try:
-                warm = bool(fget("_oumv_await_warm", _oumv_await_warm)(oumv_ws, 1.5))
+                warm = bool(fget("_oumv_await_warm", _oumv_await_warm)(oumv_ws, 0.05))
             except Exception:
                 warm = False
         may_delegate = supported and read_mode != "off" and (
@@ -2166,6 +2166,29 @@ def _handle_smart_read_file_core(name: str, args: dict, tracker: Any, quota: dic
             content, orig_t, skel_t, source = fget("_default_read_text", _default_read_text)(path)
     else:
         content, orig_t, skel_t, source = fget("_default_read_text", _default_read_text)(path)
+    if source == "skeleton" and content:
+        try:
+            _fsize = fget("os", os).path.getsize(path)
+            if _fsize <= 512 * 1024:
+                from tokensafe.graph.routes import format_file_route_banner
+                _ws = active_ws or ""
+                try:
+                    _rel = fget("os", os).path.relpath(path, _ws).replace("\\", "/") if _ws else fget("os", os).path.basename(path)
+                except ValueError:
+                    _rel = fget("os", os).path.basename(path)
+                if _rel.startswith(".."):
+                    _rel = fget("os", os).path.basename(path)
+                if _rel.lower().endswith((".go", ".ts", ".mts", ".cts", ".js", ".mjs", ".cjs", ".py", ".java", ".kt", ".cs", ".php", ".rb")):
+                    with open(path, "r", encoding="utf-8", errors="replace") as _rf:
+                        _route_banner = format_file_route_banner(_rf.read(), _rel)
+                    if _route_banner and _route_banner not in content:
+                        _lines_c = content.split("\n", 2)
+                        if len(_lines_c) >= 3 and _lines_c[0].startswith(("// [TOCP", "# [TOCP")):
+                            content = f"{_lines_c[0]}\n{_lines_c[1]}\n{_route_banner}\n{_lines_c[2]}"
+                        else:
+                            content = f"{_route_banner}\n{content}"
+        except Exception as _ts_exc:
+            _ts_record_swallowed('mcp.read_tools', _ts_exc)
     if source == "skeleton" and orig_t > skel_t:
         _sid = fget("_mcp_session_id", _mcp_session_id)()
         _capped_orig = _cap_file_measured_orig(_sid, path, orig_t, skel_t)

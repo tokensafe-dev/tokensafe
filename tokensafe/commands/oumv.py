@@ -488,6 +488,7 @@ def handle_eval(command: str, args: List[str], cli: Any) -> None:
     from tokensafe.eval_harness import (
         ARMS,
         is_valid_arm,
+        parse_arm,
         load_tasks,
         publish,
         render_markdown,
@@ -617,6 +618,8 @@ def handle_eval(command: str, args: List[str], cli: Any) -> None:
     budget = float(_flag("--budget", "0.5") or 0.5)
     model = _flag("--model") or os.environ.get("TOKENSAFE_EVAL_MODEL", "deepseek-chat")
     sequential = "--sequential" in args
+    if not sequential and any(parse_arm(arm)[1].get("mem") for arm in arms):
+        sequential = True
     if "--dry-run" in args:
         print(json.dumps({"tasks": [task["id"] for task in tasks], "arms": arms,
                           "repos": targets, "runs": runs, "max_steps": max_steps,

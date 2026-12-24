@@ -796,7 +796,11 @@ def _run_task_in(client: Any, task: Dict[str, Any], arm: str, root: str, max_ste
             zero_inject_flag = bool(recalled.get("zero_inject"))
             if not zero_inject_flag:
                 u_lines = [str(e.get("text") or "") for e in (recalled.get("decisions") or []) if isinstance(e, dict) and e.get("trust_ring") == "U"]
-                ta_lines = [str(e.get("text") or "") for e in (recalled.get("decisions") or []) if isinstance(e, dict) and e.get("trust_ring") != "U"]
+                ta_candidates = [e for e in (recalled.get("decisions") or []) if isinstance(e, dict) and e.get("trust_ring") != "U"]
+                ta_candidates.extend(e for e in (recalled.get("notes") or []) if isinstance(e, dict))
+                ta_lines = list(dict.fromkeys(str(e.get("text") or "").strip() for e in ta_candidates if str(e.get("text") or "").strip()))[:4]
+                if not u_lines and not ta_lines:
+                    zero_inject_flag = True
                 if u_lines:
                     mem_context_parts.append("Standing rules [U]:\n- " + "\n- ".join(u_lines))
                 if ta_lines:
@@ -888,14 +892,15 @@ def _run_task_in(client: Any, task: Dict[str, Any], arm: str, root: str, max_ste
         from tokensafe.project_memory import ProjectMemory
 
         mem_store = ProjectMemory(root)
-        outcome_text = f"Task {task['id']}: {'solved' if solved else 'unsolved'}. {' '.join(str(answer or '').split())[:160]}"
-        mem_store.remember(
-            "note",
-            outcome_text,
-            source="tool" if mem_mode == "mem" else "auto_stop",
-            author="tool" if mem_mode == "mem" else "agent",
-            topic=f"task:{task['id']}" if mem_mode == "mem" else "",
-        )
+        if mem_mode == "mem_naive" or solved:
+            outcome_text = f"Task {task['id']}: {'solved' if solved else 'unsolved'}. {' '.join(str(answer or '').split())[:160]}"
+            mem_store.remember(
+                "note",
+                outcome_text,
+                source="tool" if mem_mode == "mem" else "auto_stop",
+                author="tool" if mem_mode == "mem" else "agent",
+                topic=f"task:{task['id']}" if mem_mode == "mem" else "",
+            )
         if seeded_rules:
             active_texts = {
                 " ".join(str(e.get("text") or "").split()).lower()

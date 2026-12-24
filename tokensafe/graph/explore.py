@@ -396,11 +396,20 @@ def _explore_direct_path(
         else:
             out_parts.append(body[: max(200, budget_bytes - used - 80)] + "\n... (pass start_line/end_line)")
     else:
+        from tokensafe.graph.routes import format_file_route_banner
         from tokensafe.skeletonizer import Skeletonizer
         ext = os.path.splitext(rel)[1].lower()
+        route_banner = ""
+        if len(text) <= 512 * 1024:
+            try:
+                route_banner = format_file_route_banner(text, rel)
+            except Exception:
+                route_banner = ""
         skel = Skeletonizer.skeletonize_code(text, ext, collapse_imports=True)
         if len(skel.encode("utf-8")) > max(200, budget_bytes - used - 120):
             skel = skel[: max(200, budget_bytes - used - 120)] + "\n... (truncated; pass start_line/end_line)"
+        if route_banner:
+            out_parts.append(route_banner)
         out_parts.append(skel)
         out_parts.append(f"\n(skeleton; pass path='{rel}', start_line=..., end_line=... for exact lines)")
 
