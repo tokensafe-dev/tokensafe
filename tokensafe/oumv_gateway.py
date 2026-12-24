@@ -453,12 +453,14 @@ class OUMVGateway:
 
     @classmethod
     def _child_runtime_files(cls, workspace_dir: str) -> List[str]:
-        """Descriptors for a nested app inside a monorepo project root."""
+        """Descriptors for nested apps inside a monorepo or multi-repo container root."""
         try:
-            from tokensafe.paths import is_project_root
+            from tokensafe.paths import is_plugin_or_system_dir, is_project_root
             root = os.path.realpath(os.path.abspath(workspace_dir))
-            if not is_project_root(root):
+            home = os.path.realpath(os.path.expanduser("~"))
+            if os.path.dirname(root) == root or root == home or is_plugin_or_system_dir(root):
                 return []
+            root_is_project = is_project_root(root)
             runtimes = os.path.dirname(cls.global_runtime_file(root))
             if not os.path.isdir(runtimes):
                 return []
@@ -471,8 +473,15 @@ class OUMVGateway:
                     with open(path, "r", encoding="utf-8") as handle:
                         data = json.load(handle)
                     recorded = cls._descriptor_workspace_root(data if isinstance(data, dict) else {})
+                    if not recorded:
+                        continue
                     recorded_real = os.path.realpath(os.path.abspath(recorded))
-                    if recorded_real != root and os.path.commonpath([root, recorded_real]) == root:
+                    if recorded_real == root:
+                        continue
+                    if root_is_project:
+                        if os.path.commonpath([root, recorded_real]) == root:
+                            out.append(path)
+                    elif os.path.dirname(recorded_real) == root and is_project_root(recorded_real):
                         out.append(path)
                 except Exception as _ts_exc:
                     _ts_record_swallowed('oumv_gateway', _ts_exc)
@@ -1405,13 +1414,25 @@ class OUMVGateway:
         now = time.time()
         ports: List[int] = []
         allow_remote = _remote_runtimes_allowed()
-        for lp in (
-            cls.global_runtime_file(ws),
-            os.path.join(ws, ".tokensafe", "runtime.json"),
-            os.path.join(ws, ".oumv", "runtime.json"),
-        ):
-            if not os.path.isfile(lp) or not cls._descriptor_path_is_trusted(lp, ws):
+        candidates: List[Tuple[str, str]] = [
+            (cls.global_runtime_file(ws), ws),
+            (os.path.join(ws, ".tokensafe", "runtime.json"), ws),
+            (os.path.join(ws, ".oumv", "runtime.json"), ws),
+        ]
+        for child in cls._child_runtime_files(ws):
+            try:
+                with open(child, "r", encoding="utf-8") as cf:
+                    cdata = json.load(cf)
+                croot = cls._descriptor_workspace_root(cdata if isinstance(cdata, dict) else {})
+                if croot:
+                    candidates.append((child, croot))
+            except Exception as _ts_exc:
+                _ts_record_swallowed('oumv_gateway', _ts_exc)
+        seen_paths: set = set()
+        for lp, trust_root in candidates:
+            if lp in seen_paths or not os.path.isfile(lp) or not cls._descriptor_path_is_trusted(lp, trust_root):
                 continue
+            seen_paths.add(lp)
             try:
                 if (now - os.path.getmtime(lp)) > cls._DESCRIPTOR_MAX_AGE_SEC:
                     continue

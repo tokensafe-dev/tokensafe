@@ -1,5 +1,17 @@
 # Changelog
 
+## 5.23.2 — 2026-12-24
+
+### Fixed & Added
+
+- **Multi-repo / container live OUMV runtime discovery (`tokensafe/oumv_gateway.py`)**:
+  - `_child_runtime_files` now discovers direct child `project_root` descriptors inside multi-repo container workspaces (without scanning `$HOME`, filesystem roots, or deeper nesting).
+  - `get_live_ports` now checks trusted child descriptors alongside the root descriptor, fixing `wait_live` and `_oumv_live` when `tokensafe dev` serves a nested frontend package.
+- **Reusable live `tokensafe dev` OUMV benchmark (`tokensafe/bench/live_dev.py`, `tests/test_live_dev_bench.py`)**:
+  - Adds `LiveDevSession` (with safe ownership handling and optional headless Chrome attach), deterministic mechanics probes (`status`, `observe L0/L1`, `understand causality/impact`, `verify`), and live agent A/B eval reporting.
+- **Lint fix (`vulture_whitelist.py`)**:
+  - Added `outcome_problems` to `_KEEP` so `Security & Architecture Checks` passes cleanly.
+
 ## 5.23.1 — 2026-12-24
 
 ### Fixed & Improved

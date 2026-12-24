@@ -69,6 +69,7 @@ _KEEP = (
     normalize_route,
     is_vision_mime,
     load_graph_excludes,
+    outcome_problems,
     outcome_record,
     primary_client_root,
     read_payload,
