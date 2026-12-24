@@ -103,6 +103,7 @@ Together the three are more useful than as isolated tools: they share the reposi
 | **Secret and unsafe-edit guard** | Deterministic checks that block `.env` reads, credential fallbacks, TLS-verification bypasses, SQL string interpolation and destructive commands before they reach the model or disk. | `guard_inspect`, PreToolUse hooks, `tokensafe guard` |
 | **Reversible folding** | Every prose/block fold carries an 8-character hash anchor; exact original bytes are recovered without re-running the tool. | `expand_ref`, `tokensafe expand-ref` |
 | **Web, image and out-of-context compute** | Converts HTML to Markdown, downsizes oversized images before vision, and runs bounded Python over repository files without putting inputs into context. | `read_web_page`, `optimize_image`, `run_helper` |
+| **Code-aware Mistakes Ledger** | Records dead-ends with file/symbol hashes and commit anchors; auto-resolves on code edits, batched `git diff` changes, sibling command success, and signed `TEAM_MISTAKE` tombstones, with anti-noise TTL decay for unanchored CLI errors. | `session_context(action='mistakes')`, hooks |
 | **Local proxy layer** | For agents whose model traffic reaches a local base URL: folds aged tool results in flight, normalizes prompt-cache prefixes, governs epoch rollover, prunes cold tools, routes models. | `tokensafe proxy` |
 
 Deep mechanics (language matrix, cache tiers, governor, edit pipeline) are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/PROXY.md](docs/PROXY.md).
@@ -114,9 +115,9 @@ Sextant is the OUMV runtime shipped with TokenSafe. **OUMV** is the protocol —
 | OUMV step | What the agent can do |
 |---|---|
 | **Observe** | Read the running app progressively: L0 pulse, L1 surface, L2 detail, L3 handler/source, L4 traces, plus a static offline fallback when no dev server is running. |
-| **Understand** | Trace runtime causality, state dependencies, callers and backend route mappings before editing. |
+| **Understand** | Trace runtime causality, state dependencies, callers, backend route mappings and cross-service/federated links (`TOKENSAFE_SERVICES`, `.tokensafe/federation.json`, OpenAPI/Protobuf/GraphQL and async brokers) before editing. |
 | **Mutate** | Apply guarded source edits with mandatory OCC `expectedVersion`, workspace path jail, syntax pre-flight and a backup of previous bytes — or edit files without a runtime. |
-| **Verify** | Run transactional checks and state assertions against the live application (routes respond, DOM/state matches) instead of trusting the diff. |
+| **Verify** | Run `rollback` or disposable `ephemeral` DB sandbox checks, auto-contract / `autoExpect` / `autoGolden` drift checks, outbound HTTP/broker side-effect guards (`fail_closed` / `record_stub`), auto A/B escalation (`verify_control_ab` with `faultOrigin`), distributed `verify_chain`, and `tokensafe oumv audit`. |
 
 **Supported stacks** — 18 certified adapters, with per-framework readiness statuses:
 

@@ -46,6 +46,7 @@ tokensafe inject --revert     # undo every patch and restore pre-existing files/
 tokensafe dev                 # zero-footprint Vite bridge for the frontend
 tokensafe run-backend uvicorn app:app --reload   # FastAPI with the autoload hook
 tokensafe oumv doctor         # readiness + blocking reasons
+tokensafe oumv audit          # safety & readiness report: escape hatches, outbound risks, PII redaction self-test
 tokensafe create shop --template react-fastapi   # greenfield, already wired
 ```
 
@@ -114,3 +115,13 @@ Conformance reports per adapter: `tokensafe-backend/certification/*.json` (backe
 including `transports/` and `browser/`) and `agent-dom/certification/*.json` (the four
 frontend browser runs). Every manifest claim is cross-checked against a PASSED case in
 the adapter's own report by `agent-oumv/scripts/check_adapter_capabilities.mjs`.
+
+## Live verification quality, side-effect guards, and audit
+
+During live `oumv/verify`, TokenSafe adds quality and isolation checks automatically:
+
+- **DB sandboxes**: `sandbox: { mode: "rollback" }` for single-transaction checks (`DEFERRABLE` checks, `PRAGMA foreign_keys`, PII-free `constraintViolation`, redacted `tableDiffs`) and `sandbox: { mode: "ephemeral" }` for multi-transaction flows that need real commits inside a disposable database or schema clone.
+- **Auto-contract, `autoExpect`, and `autoGolden`**: when OpenAPI or standalone JSON Schema contracts (`schemas/*.json`, `contracts/*.json`) exist, baseline assertions run automatically. Passing runs capture a redacted golden baseline and subsequent runs report structural drift (`goldenDrift`; failing on explicit `golden="compare"` or `strictGolden=true`).
+- **Auto A/B control escalation (`verify_control_ab`)**: on ambiguous or sandbox-only failures, `GET`/`HEAD` routes can be checked against `directUrl` and mutating routes on `rollback` can be re-checked under `ephemeral`, surfacing `faultOrigin` and `agentGuardrail`.
+- **Outbound side-effect guards & distributed chains**: pass `sideEffects: { mode: "fail_closed" | "record_stub" | "allow", allowHosts }` to block or stub external HTTP/broker calls while propagating `X-OUMV-Sandbox-Session` and W3C `traceparent`. `OUMVGateway.verify_chain(...)` (or `payload["chain"]`) aggregates results across services.
+- **Safety & readiness audit**: `tokensafe oumv audit [--workspace-dir <dir>] [--json] [--no-live] [--fail-on-high]` scans for nested transactions (`REQUIRES_NEW`, `createQueryRunner`), async escape hatches (`@Async`, `BackgroundTasks`, `go func`), and unguarded HTTP/broker clients, classifies routes, and runs a synthetic PII redaction self-test.
