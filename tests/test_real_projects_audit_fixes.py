@@ -372,6 +372,40 @@ class TestStackInjectCatalogGuardCensus(unittest.TestCase):
             self.assertEqual(seen.get("tool", []), [])
             self.assertTrue(any("unsolved" in t for t in seen.get("auto_stop", [])))
 
+    def test_benchmark_real_compiles_without_syntax_warning(self):
+        import subprocess, sys
+        root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+        proc = subprocess.run(
+            [sys.executable, "-W", "error::SyntaxWarning", "-m", "py_compile", os.path.join(root, "tokensafe", "benchmark_real.py")],
+            capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_bench_oumv_json_mode_emits_pure_json_on_stdout(self):
+        import io, contextlib
+        from unittest.mock import patch
+        from tokensafe.commands import oumv as oumv_cmd
+        fake_report = {"target": "go", "tasks": [], "results": []}
+        fake_cli = MagicMock()
+        fake_cli.sys = __import__("sys")
+        fake_cli.os = os
+        fake_cli.re = __import__("re")
+        fake_cli.json = json
+        fake_cli.shutil = __import__("shutil")
+        fake_cli.shlex = __import__("shlex")
+        fake_cli.subprocess = __import__("subprocess")
+        fake_cli.time = __import__("time")
+        out_buf = io.StringIO()
+        err_buf = io.StringIO()
+        with patch("tokensafe.bench.runner.run_matrix", return_value=fake_report), \
+             patch("tokensafe.bench.runner.write_artifacts", return_value={"markdown": "/tmp/a.md", "json": "/tmp/a.json"}), \
+             contextlib.redirect_stdout(out_buf), \
+             contextlib.redirect_stderr(err_buf):
+            oumv_cmd.handle_bench_oumv("bench-oumv", ["--target", "go", "--json"], fake_cli)
+        parsed = json.loads(out_buf.getvalue())
+        self.assertEqual(parsed, fake_report)
+        self.assertIn("artifacts:", err_buf.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

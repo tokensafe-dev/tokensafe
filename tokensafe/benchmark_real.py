@@ -690,7 +690,7 @@ class RealRepoBenchmark:
 
     # -- scenario 8: API surface map ----------------------------------------
     def measure_api_surface(self, root: str) -> Dict[str, Any]:
-        """Apples-to-apples API surface benchmark (v9).
+        r"""Apples-to-apples API surface benchmark (v9).
 
         Compares the generated API surface map against reading the EXACT same
         set of source files that appear under `### \`<rel_path>\`` headers in

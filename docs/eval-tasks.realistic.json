@@ -7,7 +7,7 @@
       "oracle": [
         {"name": "constant", "regex": "_LEAN_TOOL_NAMES"},
         {"name": "helper", "regex": "_lean_tool|_compress_schema"},
-        {"name": "file", "regex": "protocol\\.py"}
+        {"name": "file", "regex": "schemas\\.py|protocol\\.py"}
       ]
     },
     {

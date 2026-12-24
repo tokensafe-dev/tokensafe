@@ -741,18 +741,21 @@ def handle_bench_oumv(command: str, args: List[str], cli: Any) -> None:
         print("  no provider call was made\n")
         return
 
+    as_json = "--json" in args
     print(f"\n⚡ OUMV bench ({target}): tasks={task_ids} runs={runs} model={model} budget=${budget}"
-          + (f" sandbox_files={files}" if files and target == "go" else "") + "\n")
+          + (f" sandbox_files={files}" if files and target == "go" else "") + "\n",
+          file=(sys.stderr if as_json else sys.stdout))
     if target == "react":
         report = run_react_matrix(task_ids, arms, runs=runs, model=model, max_steps=max_steps, budget_usd=budget)
     else:
         report = run_matrix(task_ids, arms, runs=runs, model=model, max_steps=max_steps, budget_usd=budget,
                             files=files)
     paths = write_artifacts(report)
-    if "--json" in args:
+    if as_json:
         import json as _json
         print(_json.dumps(report, indent=2, ensure_ascii=False))
     else:
         print(render_markdown(report))
-    print(f"artifacts: {paths['markdown']}\n           {paths['json']}\n")
+    print(f"artifacts: {paths['markdown']}\n           {paths['json']}\n",
+          file=(sys.stderr if as_json else sys.stdout))
 
