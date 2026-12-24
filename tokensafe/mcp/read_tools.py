@@ -165,6 +165,40 @@ _SENSITIVE_SYSTEM_DIRS = (
 )
 
 
+def is_sensitive_credential_basename(filename: str) -> bool:
+    """True for credential files (.env, *.env, keys, npmrc, secrets.*), excluding templates."""
+    base = os.path.basename(str(filename or "").replace("\\", "/")).lower()
+    if not base:
+        return False
+    if (
+        base.endswith((".example", ".sample", ".template"))
+        or ".example." in base
+        or ".sample." in base
+        or ".template." in base
+    ):
+        return False
+    if base in _SENSITIVE_READ_BASENAMES:
+        return True
+    if base == ".env" or base.startswith(".env.") or base.endswith(".env"):
+        return True
+    if base.startswith(("id_rsa", "id_ed25519", "id_ecdsa", "id_dsa")):
+        return True
+    if base.endswith((".pem", ".key", ".p12", ".pfx", ".jks", ".keystore")):
+        return True
+    return False
+
+
+def blocked_sensitive_credential_file(path: str) -> Optional[str]:
+    """Return a refusal message when `path` names a sensitive credential file, else None."""
+    try:
+        real = fget("os", os).path.realpath(fget("os", os).path.abspath(path))
+    except OSError:
+        real = fget("os", os).path.abspath(path)
+    if is_sensitive_credential_basename(real) or is_sensitive_credential_basename(path):
+        return f"refusing to access sensitive credential file '{fget('os', os).path.basename(real)}'"
+    return None
+
+
 def _blocked_sensitive_read_path(path: str, *, allowed_roots: Optional[List[str]] = None) -> Optional[str]:
     """Block sensitive system/credential paths and optional out-of-workspace reads."""
     if fget("is_plugin_or_system_dir", is_plugin_or_system_dir)(path):
@@ -173,12 +207,7 @@ def _blocked_sensitive_read_path(path: str, *, allowed_roots: Optional[List[str]
         real = fget("os", os).path.realpath(fget("os", os).path.abspath(path))
     except OSError:
         real = fget("os", os).path.abspath(path)
-    base = fget("os", os).path.basename(real).lower()
-    if (
-        base in fget("_SENSITIVE_READ_BASENAMES", _SENSITIVE_READ_BASENAMES)
-        or (base.startswith(".env.") and not base.endswith((".example", ".sample", ".template")))
-        or base.endswith((".pem", ".key", ".p12", ".pfx"))
-    ):
+    if is_sensitive_credential_basename(real):
         return f"refusing to read sensitive credential file '{fget('os', os).path.basename(real)}'"
     if fget("os", os).name == "nt":
         low = real.replace("/", "\\").lower()

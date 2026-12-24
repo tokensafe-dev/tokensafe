@@ -632,6 +632,24 @@ def run_deterministic_gate(
         if cf.ignored_asset:
             continue
 
+        # Flag staged/added sensitive credential files even if their contents do not match a key regex.
+        if str(getattr(cf, "status", "") or "").upper() != "D":
+            from tokensafe.mcp.read_tools import is_sensitive_credential_basename
+            if is_sensitive_credential_basename(cf.path):
+                evidence.secret_scan = "failed"
+                first_line_s = cf.hunks[0].added_lines[0][0] if (cf.hunks and cf.hunks[0].added_lines) else 1
+                findings.append(
+                    ReviewFinding(
+                        file=cf.path,
+                        symbol=os.path.basename(cf.path),
+                        line=first_line_s,
+                        severity="blocker",
+                        category="secret",
+                        message=f"Sensitive credential file '{cf.path}' must not be committed.",
+                        fix_hint="Remove the credential file from git and add it to .gitignore.",
+                    )
+                )
+
         added_chunks = [txt for hunk in cf.hunks for _, txt in hunk.added_lines]
         added_text = "\n".join(added_chunks)
         first_line = cf.hunks[0].added_lines[0][0] if (cf.hunks and cf.hunks[0].added_lines) else 1

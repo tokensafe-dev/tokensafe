@@ -1625,6 +1625,16 @@ def _execute_batch_edits_impl(
             })
             continue
 
+        # Sensitive credential files (.env, *.env, .npmrc, credentials.json, private keys)
+        # are never the agent's to modify either.
+        from tokensafe.mcp.read_tools import is_sensitive_credential_basename
+        if is_sensitive_credential_basename(real_target) or is_sensitive_credential_basename(rel_path):
+            failed_files.append({
+                "path": rel_path,
+                "error": f"Refusing to edit sensitive credential file '{os.path.basename(real_target)}'.",
+            })
+            continue
+
         # File creation vs hunk modification
         create_content = item.get("create")
         overwrite = bool(item.get("overwrite"))

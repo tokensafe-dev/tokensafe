@@ -609,12 +609,23 @@ def _rg_group_key(query_dict: Any, cwd: str) -> Optional[Tuple[Any, ...]]:
         int(query_dict.get("max_results") or DEFAULT_QUERY_RESULTS)
     except (TypeError, ValueError):
         return None
+    raw_scope = str(query_dict.get("scope") or "all")
+    q_scope = raw_scope.lower()
+    if (
+        (not path_filter or str(path_filter) in ("", "."))
+        and q_scope not in ("", "all", "code", "config", "ext", "subfolder")
+        and "*" not in q_scope and "?" not in q_scope and not q_scope.startswith(".")
+        and f".{q_scope}" not in CODE_EXTENSIONS
+        and os.path.isdir(os.path.normpath(os.path.join(cwd, raw_scope)))
+    ):
+        path_filter = raw_scope
+        q_scope = "all"
     return (
         str(path_filter or ""),
         bool(query_dict.get("case_sensitive")),
         str(query_dict.get("file_type") or ""),
         str(query_dict.get("glob") or ""),
-        str(query_dict.get("scope") or "all").lower(),
+        q_scope,
     )
 
 
@@ -929,6 +940,16 @@ def _execute_single_query(
     file_type = query_dict.get("file_type")
     glob_filter = query_dict.get("glob")
     scope = str(query_dict.get("scope") or "all").lower()
+    # UX safeguard: callers occasionally pass a subdirectory name in `scope` (e.g. scope="src").
+    if (
+        (not path_filter or str(path_filter) in ("", "."))
+        and scope not in ("", "all", "code", "config", "ext", "subfolder")
+        and "*" not in scope and "?" not in scope and not scope.startswith(".")
+        and f".{scope}" not in CODE_EXTENSIONS
+        and os.path.isdir(os.path.normpath(os.path.join(cwd, str(query_dict.get("scope") or ""))))
+    ):
+        path_filter = str(query_dict.get("scope"))
+        scope = "all"
 
     if not pattern and q_type != "git":
         return {"type": q_type, "pattern": pattern, "error": "Empty pattern.", "matches": [], "count": 0}

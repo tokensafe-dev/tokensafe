@@ -122,7 +122,8 @@ def check_syntax(abs_path: str, content: str) -> Dict[str, str]:
 
     if strategy == "python-ast":
         try:
-            tree = ast.parse(content)
+            py_src = content[1:] if content.startswith("\ufeff") else content
+            tree = ast.parse(py_src)
             # Non-blocking hint for obvious missing typing imports (e.g. Optional
             # used in a runtime annotation without `from __future__ import annotations`).
             _typing_warn = _check_missing_python_typing_imports(tree)

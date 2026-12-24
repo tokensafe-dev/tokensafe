@@ -212,6 +212,8 @@ def _run_git(workspace: str, args: Sequence[str], timeout: float = 10.0) -> Tupl
             ["git", "-C", workspace, *args],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout,
             check=False,
         )

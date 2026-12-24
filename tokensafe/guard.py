@@ -775,24 +775,83 @@ class TokenSafeGuard:
                 ("gcloud", "application_default_credentials.json"),
             ):
                 return True
-            if base == ".env" or base.startswith(".env."):
+            if base == ".env" or base.startswith(".env.") or base.endswith(".env"):
                 return True
-            if base.endswith((".pem", ".key", ".p12", ".pfx", ".keystore")):
+            if base.endswith((".pem", ".key", ".p12", ".pfx", ".jks", ".keystore")):
                 return True
-            if base.startswith(("id_rsa", "id_ed25519", "id_ecdsa")):
+            if base.startswith(("id_rsa", "id_ed25519", "id_ecdsa", "id_dsa")):
                 return True
             if base == ".git-credentials" or (base.endswith((".json", ".yaml", ".yml", ".toml", ".txt")) and ("credential" in base or "secret" in base)):
                 return True
             return False
 
+        _SECRET_READ_CMDS = {
+            "cat", "less", "more", "head", "tail", "bat", "vi", "vim", "nvim", "nano", "open",
+            "base64", "cp", "mv", "awk", "gawk", "mawk", "sed", "grep", "egrep", "fgrep", "rg",
+            "strings", "xxd", "od", "hexdump", "nl", "tac", "rev", "cut", "sort", "uniq", "tr",
+            "tee", "scp", "rsync", "tar", "zip", "gzip", "dd", "install", "ln",
+        }
+        _INLINE_INTERP_CMDS = {"python", "python3", "node", "ruby", "perl", "php", "sh", "bash", "zsh"}
+        _INLINE_SECRET_FILE_RE = re.compile(
+            r"""(?:^|[\s'"=(,/\\])((?:\.env(?:\.[A-Za-z0-9_-]+)?|[A-Za-z0-9_-]+\.env|\.npmrc|\.pypirc|\.netrc|\.pgpass|\.git-credentials|id_rsa|id_ed25519|id_ecdsa|id_dsa|credentials\.json|secrets\.(?:json|ya?ml|toml)))(?:$|[\s'")\]};,])""",
+            re.IGNORECASE,
+        )
         for stage in stages:
+            # Catch bare `env` / `env | grep SECRET` / `env > out` BEFORE _stage_cmd_tokens strips `env`.
+            raw_stage_toks = stage.strip().split()
+            if raw_stage_toks and os.path.basename(raw_stage_toks[0].strip("'\"")) == "env":
+                rest = [t for t in raw_stage_toks[1:] if t]
+                has_exec = any(not t.startswith("-") and "=" not in t for t in rest)
+                if not has_exec:
+                    return GuardResult(
+                        blocked=True,
+                        check_name="SECRET_FILE_READ",
+                        reason=(
+                            f"Environment dump blocked: '{cmd}'. Printing environment variables can expose "
+                            "live secrets into the model context. Pass a command to `env` or reference a non-secret variable."
+                        ),
+                    )
             cmd_tok, cmd_args = cls._stage_cmd_tokens(stage)
-            if cmd_tok not in {"cat", "less", "more", "head", "tail", "bat", "vi", "vim", "nvim", "nano", "open"}:
+            if cmd_tok == "printenv":
+                non_flags = [a for a in cmd_args if not a.startswith("-")]
+                is_piped_or_redir = len(stages) > 1 or ">" in stage
+                if not non_flags or is_piped_or_redir or any(k in a.upper() for a in non_flags for k in ("SECRET", "TOKEN", "KEY", "PASS", "AUTH")):
+                    return GuardResult(
+                        blocked=True,
+                        check_name="SECRET_FILE_READ",
+                        reason=(
+                            f"Environment dump blocked: '{cmd}'. Printing environment variables can expose "
+                            "live secrets into the model context. Reference only the specific non-secret variable you need."
+                        ),
+                    )
                 continue
-            secret_hit = next(
-                (a for a in cmd_args if not a.startswith("-") and _is_secret_file_read(a)),
-                None,
-            )
+            if cmd_tok in _INLINE_INTERP_CMDS and ("-c" in cmd_args or "-e" in cmd_args):
+                for idx, tok in enumerate(cmd_args[:-1]):
+                    if tok in ("-c", "-e"):
+                        inline_code = cmd_args[idx + 1]
+                        for m_sec in _INLINE_SECRET_FILE_RE.finditer(inline_code):
+                            cand = m_sec.group(1)
+                            if _is_secret_file_read(cand):
+                                return GuardResult(
+                                    blocked=True,
+                                    check_name="SECRET_FILE_READ",
+                                    reason=(
+                                        f"Secret file read disallowed: '{cmd}'. Inline script references credential file "
+                                        f"('{cand}'), which pulls live secrets into the model context."
+                                    ),
+                                )
+            if cmd_tok not in _SECRET_READ_CMDS:
+                continue
+            # Do not treat text inside a heredoc body (`cat <<EOF ... EOF`) as a file operand.
+            scan_args = cls._stage_cmd_tokens(stage.split("<<", 1)[0])[1] if "<<" in stage else cmd_args
+            secret_hit = None
+            for a in scan_args:
+                cand = a[3:] if a.startswith("if=") else a.lstrip("<")
+                if cand.startswith("-") or not cand:
+                    continue
+                if _is_secret_file_read(cand):
+                    secret_hit = cand
+                    break
             if secret_hit:
                 return GuardResult(
                     blocked=True,
