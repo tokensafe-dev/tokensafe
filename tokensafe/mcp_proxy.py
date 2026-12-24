@@ -39,9 +39,6 @@ DEFAULT_PROFILE_TOOLS = frozenset({
 LEAN_PROFILE_TOOLS = frozenset({
     "smart_read_file", "scoped_search", "apply_edits", "oumv",
 })
-ULTRA_LEAN_PROFILE_TOOLS = frozenset({
-    "explore", "apply_edits", "oumv", "session_context",
-})
 
 
 def _looks_like_tokensafe(cmd: List[str]) -> bool:
@@ -51,9 +48,7 @@ def _looks_like_tokensafe(cmd: List[str]) -> bool:
 
 
 def _filter_tools_list(tools: List[Any], profile: str) -> List[Any]:
-    if profile == "ultra-lean":
-        keep = ULTRA_LEAN_PROFILE_TOOLS
-    elif profile == "lean":
+    if profile in ("lean", "ultra-lean"):
         keep = LEAN_PROFILE_TOOLS
     else:
         keep = DEFAULT_PROFILE_TOOLS

@@ -322,11 +322,10 @@ def _profile_tools(root: str, workspace: str, profile: str, test_cmd: str = "",
     from tokensafe.mcp_server import TOOLS, _LEAN_TOOL_NAMES, handle_tool_call
     from tokensafe.oracle_firewall import wrap_tool_with_firewall
 
-    schemas = [
-        _lean_tool(item) if profile == "lean" else item
-        for item in TOOLS
-        if profile != "lean" or item["name"] in _LEAN_TOOL_NAMES
-    ]
+    if profile == "lean":
+        schemas = [_lean_tool(item) for item in TOOLS if item["name"] in _LEAN_TOOL_NAMES]
+    else:
+        schemas = list(TOOLS)
     registry: Dict[str, Callable[..., Any]] = {}
 
     last_green_verify: Dict[str, Any] = {"fp": "", "text": ""}
@@ -1222,9 +1221,38 @@ def _in_scratch_data_dir(run: Callable[[], Any]) -> Any:
     saved = os.environ.get("TOKENSAFE_DATA_DIR")
     scratch = tempfile.mkdtemp(prefix="ts_eval_state_")
     os.environ["TOKENSAFE_DATA_DIR"] = scratch
+    saved_mcp = None
+    try:
+        from tokensafe.mcp import _shared as _mcp_shared, read_tools as _mcp_read_tools
+        saved_mcp = (
+            _mcp_read_tools._OUMV_READ_HINT_SHOWN,
+            _mcp_shared._OUMV_USED_SESSIONS,
+            _mcp_shared._IN_PROCESS_DELIVERED,
+            _mcp_shared._LAST_READ_WINDOWS,
+            set(_mcp_read_tools._OUMV_READ_HINT_SHOWN),
+            set(_mcp_shared._OUMV_USED_SESSIONS),
+            dict(_mcp_shared._IN_PROCESS_DELIVERED),
+            dict(_mcp_shared._LAST_READ_WINDOWS),
+        )
+        _mcp_read_tools._OUMV_READ_HINT_SHOWN.clear()
+        _mcp_shared._OUMV_USED_SESSIONS.clear()
+        _mcp_shared._IN_PROCESS_DELIVERED.clear()
+        _mcp_shared._LAST_READ_WINDOWS.clear()
+    except Exception:
+        saved_mcp = None
     try:
         return run()
     finally:
+        if saved_mcp is not None:
+            (shown_ref, used_ref, deliv_ref, win_ref, shown_bk, used_bk, deliv_bk, win_bk) = saved_mcp
+            shown_ref.clear()
+            shown_ref.update(shown_bk)
+            used_ref.clear()
+            used_ref.update(used_bk)
+            deliv_ref.clear()
+            deliv_ref.update(deliv_bk)
+            win_ref.clear()
+            win_ref.update(win_bk)
         if saved is None:
             os.environ.pop("TOKENSAFE_DATA_DIR", None)
         else:

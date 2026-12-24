@@ -713,7 +713,6 @@ FULL_TOOLS = [   {   'annotations': {'readOnlyHint': True},
 
 
 _LEAN_TOOL_NAMES = frozenset({"smart_read_file", "scoped_search", "apply_edits", "oumv"})
-_ULTRA_LEAN_TOOL_NAMES = frozenset({"explore", "apply_edits", "oumv", "session_context"})
 
 
 def _compress_schema(node: Any) -> Any:
@@ -738,16 +737,19 @@ def _lean_tool(tool: Dict[str, Any]) -> Dict[str, Any]:
 TOOLS = [
  {'name': 'explore',
   'annotations': {'readOnlyHint': True},
-  'description': 'One-shot source, call paths & blast radius.',
+  'description': 'Search/read code, constants & configs.',
   'inputSchema': {'type': 'object',
                   'properties': {'query': {'type': 'string'},
+                                 'path': {'type': 'string'},
+                                 'start_line': {'type': 'integer'},
+                                 'end_line': {'type': 'integer'},
                                  'max_files': {'type': 'integer'},
                                  'root': {'type': 'string'},
                                  'repo': {'type': 'string'}},
-                  'required': ['query']}},
+                  'anyOf': [{'required': ['query']}, {'required': ['path']}]}},
  {'name': 'smart_read_file',
   'annotations': {'readOnlyHint': True},
-  'description': 'AST reader (+PDF/image; auto-routes code via OUMV brief; skip tiny files). endpoint="METHOD /path"; path+symbol; targets (2-8); package_name.',
+  'description': 'AST reader (+PDF/image, OUMV brief). endpoint, path+symbol, targets (2-8), package_name.',
   'inputSchema': {'type': 'object',
                   'properties': {'endpoint': {'type': 'string'},
                                  'path': {'type': 'string'},
@@ -803,7 +805,7 @@ TOOLS = [
                   'required': ['edits']}},
  {'name': 'repo_map',
   'annotations': {'readOnlyHint': True},
-  'description': "Structure: view='graph' (God Nodes), 'api' (exports), 'tree' (dirs), or 'importers' (skip if path/symbol known).",
+  'description': "Map: view='graph'|'api'|'tree'|'importers'|'repos'.",
   'inputSchema': {'type': 'object',
                   'properties': {'view': {'type': 'string', 'enum': ['graph', 'api', 'tree', 'importers', 'repos']},
                                  'path': {'type': 'string'},
@@ -823,7 +825,7 @@ TOOLS = [
                                  'root': {'type': 'string'}}}},
  {'name': 'oumv',
   'annotations': {'readOnlyHint': False},
-  'description': 'Live runtime protocol (React/Vue/Solid/Angular/Next, Go, Python, Node, ASP.NET, Spring, PHP). observe, understand (why_state/causality/impact), verify, OCC mutate (expectedVersion=). Reads offline; writes Solo+.',
+  'description': 'OUMV (static + live): brief, impact, observe, understand, verify, OCC mutate (expectedVersion=). Reads offline; writes Solo+.',
   'inputSchema': {'type': 'object',
                   'properties': {'action': {'type': 'string', 'enum': ['status', 'observe', 'brief', 'understand', 'verify', 'mutate', 'graph', 'index', 'preview', 'build', 'cancel']},
                                  'query': {'type': 'string'},

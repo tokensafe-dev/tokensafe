@@ -205,6 +205,16 @@ class TestOumvRouterAndAutoLive(unittest.TestCase):
         self.assertEqual(adoption["oumv_skipped_non_code_edits"], 1)
         self.assertEqual(adoption["oumv_backed_edits"], 1)
 
+    def test_vite_auto_launchable_supports_monorepo_nested_frontend(self):
+        mono = os.path.join(self.tmp, "mono")
+        web = os.path.join(mono, "web")
+        os.makedirs(web, exist_ok=True)
+        with open(os.path.join(web, "package.json"), "w", encoding="utf-8") as fh:
+            fh.write('{"name": "web", "dependencies": {"react": "^18.0.0"}, "devDependencies": {"vite": "^5.0.0"}}\n')
+        self.assertFalse(dev_supervisor._vite_auto_launchable(mono))
+        os.makedirs(os.path.join(web, "node_modules"), exist_ok=True)
+        self.assertTrue(dev_supervisor._vite_auto_launchable(mono))
+
 
 if __name__ == "__main__":
     unittest.main()

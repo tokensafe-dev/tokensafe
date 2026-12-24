@@ -1,5 +1,22 @@
 # Changelog
 
+## 5.23.1 — 2026-12-24
+
+### Fixed & Improved
+
+- **Hybrid `explore` tool (`tokensafe/graph/explore.py`, `tokensafe/mcp/schemas.py`, `tokensafe/mcp/search_tools.py`)**:
+  - Added FTS5/text windows for module-level constants, dicts, configs, and non-code files plus direct `path`/`start_line`/`end_line` reading with sensitive-file blocking (`.env`).
+  - Tightened default budget to `3_600` bytes (`_SYMBOL_LINE_CAP = 30`, `_FTS_WINDOW_PAD = 4`, `max_files = 3`) and deduplicated FTS windows already covered by AST symbol bodies.
+- **OUMV discovery hints (`tokensafe/mcp/search_tools.py`, `tokensafe/mcp/schemas.py`)**:
+  - Added shared once-per-session `_oumv_paths_hint` to `explore` and `scoped_search` (single + batch) for OUMV-supported stacks with zero output on unsupported repos.
+  - Clarified `oumv` schema description to highlight both static and live modes (`OUMV (static + live): brief, impact, observe, understand, verify, ...`).
+- **Consolidated MCP profiles (`tokensafe/mcp/schemas.py`, `tokensafe/mcp/protocol.py`, `tokensafe/mcp_proxy.py`, `tokensafe/eval_harness.py`)**:
+  - Merged `ultra-lean` into `lean` after live A/B evals across `tokensafe` and `paidz`; `TOKENSAFE_MCP_PROFILE=ultra-lean` remains a backwards-compatible alias to `lean`.
+- **Monorepo Vite auto-live fix (`tokensafe/dev_supervisor.py`)**:
+  - `_vite_auto_launchable` now checks `<frontend_root>/node_modules` in addition to `<project>/node_modules`, enabling safe auto-start in monorepos such as nested `frontend/` packages.
+- **Eval harness isolation (`tokensafe/eval_harness.py`)**:
+  - Snapshot/clear/restore in-memory MCP session caches (`_OUMV_READ_HINT_SHOWN`, `_OUMV_USED_SESSIONS`, `_IN_PROCESS_DELIVERED`, `_LAST_READ_WINDOWS`) per `(arm, task, run)` for clean A/B comparisons.
+
 ## 5.23.0 — 2026-12-24
 
 ### Added

@@ -303,7 +303,6 @@ from tokensafe.mcp.schemas import (
     TOOLS,
     _DESTRUCTIVE_TOOLS,
     _LEAN_TOOL_NAMES,
-    _ULTRA_LEAN_TOOL_NAMES,
     _TOOL_TITLES,
     _compress_schema,
     _lean_tool,
@@ -313,10 +312,11 @@ from tokensafe.mcp.schemas import (
 )
 
 def _tool_profile() -> str:
-    """`""` (default), `lean`, `ultra-lean`, or `full`. TOKENSAFE_TOOL_PROFILE is an alias."""
-    return (
+    """`""` (default), `lean`, or `full`. TOKENSAFE_TOOL_PROFILE is an alias (`ultra-lean` maps to `lean`)."""
+    raw = (
         fget("os", os).environ.get("TOKENSAFE_MCP_PROFILE") or fget("os", os).environ.get("TOKENSAFE_TOOL_PROFILE") or ""
     ).strip().lower()
+    return "lean" if raw == "ultra-lean" else raw
 
 
 
@@ -2340,8 +2340,6 @@ def run_mcp_server():
                     profile = fget("_tool_profile", _tool_profile)()
                     if profile == "full":
                         advertised = fget("FULL_TOOLS", FULL_TOOLS)
-                    elif profile == "ultra-lean":
-                        advertised = [fget("_lean_tool", _lean_tool)(t) for t in fget("TOOLS", TOOLS) if t["name"] in fget("_ULTRA_LEAN_TOOL_NAMES", _ULTRA_LEAN_TOOL_NAMES)]
                     elif profile == "lean":
                         advertised = [fget("_lean_tool", _lean_tool)(t) for t in fget("TOOLS", TOOLS) if t["name"] in fget("_LEAN_TOOL_NAMES", _LEAN_TOOL_NAMES)]
                     else:

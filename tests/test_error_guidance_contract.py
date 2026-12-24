@@ -59,11 +59,24 @@ class TestErrorGuidanceContract(unittest.TestCase):
             res = protocol.handle_tool_call("smart_read_file", {"path": env_path, "root": tmp})
             self.assertTrue(res.get("isError"), res)
 
-    def test_ultra_lean_profile_exposes_four_tools(self):
+    def test_ultra_lean_profile_aliases_to_lean(self):
+        from tokensafe import mcp_proxy
+        saved = os.environ.get("TOKENSAFE_MCP_PROFILE")
+        os.environ["TOKENSAFE_MCP_PROFILE"] = "ultra-lean"
+        try:
+            self.assertEqual(protocol._tool_profile(), "lean")
+        finally:
+            if saved is None:
+                os.environ.pop("TOKENSAFE_MCP_PROFILE", None)
+            else:
+                os.environ["TOKENSAFE_MCP_PROFILE"] = saved
         self.assertEqual(
-            sorted(protocol._ULTRA_LEAN_TOOL_NAMES),
-            ["apply_edits", "explore", "oumv", "session_context"],
+            sorted(protocol._LEAN_TOOL_NAMES),
+            ["apply_edits", "oumv", "scoped_search", "smart_read_file"],
         )
+        sample = [{"name": n} for n in ("explore", "smart_read_file", "scoped_search", "apply_edits", "oumv", "session_context")]
+        filtered = mcp_proxy._filter_tools_list(sample, "ultra-lean")
+        self.assertEqual(sorted(t["name"] for t in filtered), sorted(mcp_proxy.LEAN_PROFILE_TOOLS))
 
 
 if __name__ == "__main__":

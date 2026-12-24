@@ -243,7 +243,6 @@ from tokensafe.mcp.review_tools import (  # noqa: F401
 from tokensafe.mcp.protocol import (  # noqa: F401
     FULL_TOOLS,
     _LEAN_TOOL_NAMES,
-    _ULTRA_LEAN_TOOL_NAMES,
     _tool_profile,
     TOOLS,
     _tighten_apply_edits_schema,

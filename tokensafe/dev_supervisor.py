@@ -349,15 +349,20 @@ def reap_idle(project: str) -> bool:
 
 
 def _vite_auto_launchable(project: str, pkg: Optional[Dict[str, Any]] = None) -> bool:
-    if not os.path.isdir(os.path.join(project, "node_modules")):
-        return False
     if pkg and pkg.get("role") == "frontend" and pkg.get("vite") and pkg.get("oumvSupported"):
-        return True
+        pkg_rel = str(pkg.get("path") or ".").strip()
+        pkg_dir = project if pkg_rel in ("", ".") else os.path.join(project, pkg_rel)
+        if os.path.isdir(os.path.join(pkg_dir, "node_modules")) or os.path.isdir(os.path.join(project, "node_modules")):
+            return True
     try:
         from tokensafe.retrofit import detect_project_stack_cached
         stack = detect_project_stack_cached(project)
         fe = stack.get("frontend") or {}
-        return bool(fe.get("vite") and fe.get("oumv_supported"))
+        if not (fe.get("vite") and fe.get("oumv_supported")):
+            return False
+        fe_rel = str(fe.get("root") or ".").strip()
+        fe_dir = project if fe_rel in ("", ".") else os.path.join(project, fe_rel)
+        return os.path.isdir(os.path.join(fe_dir, "node_modules")) or os.path.isdir(os.path.join(project, "node_modules"))
     except Exception:
         return False
 
