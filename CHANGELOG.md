@@ -19,7 +19,7 @@
 
 - **Pillow `CVE-2026-137940` boundary hardening (`tokensafe/image_downscale.py`, `tests/test_security_pillow.py`, `.github/workflows/test.yml`)**:
   - Added safe mode normalization for `I`/`I;16`/`I;16L`/`I;16B`/`F` images without `PIL.ImageMath`, AST guard test ensuring `PIL.ImageMath` stays unreachable, and documented scoped `pip-audit --ignore-vuln CVE-2026-137940` until Pillow `>13.0.0` ships.
-- **Cross-repo backend release pin**: bumped to `v0.24.2` (`tokensafe-backend-node@0.18.2`, `TokenSafe.Oumv.AspNetCore@0.9.10`, Go `go@v0.24.2`, `tokensafe-oumv@^1.21.1`).
+- **Cross-repo backend release pin**: bumped to `v0.24.3` (`tokensafe-backend-node@0.18.2`, `TokenSafe.Oumv.AspNetCore@0.9.10`, Go `go@v0.24.3`, `tokensafe-oumv@^1.21.1`).
 
 ## 5.22.1 — 2026-12-23
 
