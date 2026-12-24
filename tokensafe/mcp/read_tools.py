@@ -1230,6 +1230,36 @@ def _missing_path_retry_example(path: Any, bases: List[Any], known: Optional[Lis
 
 
 _OUMV_READ_HINT_SHOWN: set = set()
+_RAW_SLICE_COUNTS: Dict[str, int] = {}
+_RAW_SLICE_HINT_SHOWN: set = set()
+_SYMBOL_USED_SESSIONS: set = set()
+
+
+def _raw_slice_symbol_hint(path: str, delivered: str) -> str:
+    """One-time nudge toward `symbol=` after repeated raw-line slices on code files."""
+    try:
+        session = str(fget("_mcp_session_id", _mcp_session_id)() or "")
+        if not session or session in _SYMBOL_USED_SESSIONS or session in _RAW_SLICE_HINT_SHOWN:
+            return ""
+        from tokensafe.repo_layout import CODE_EXTS
+        ext = fget("os", os).path.splitext(path or "")[1].lower()
+        if ext not in CODE_EXTS:
+            return ""
+        count = _RAW_SLICE_COUNTS.get(session, 0) + 1
+        _RAW_SLICE_COUNTS[session] = count
+        if count < 4:
+            return ""
+        base = fget("os", os).path.basename(path)
+        tip = (
+            f"\n\n_💡 Tip: smart_read_file(path='{base}', symbol='<name>') returns a full "
+            "function/class with exact Lx-Ly bounds and AST compression instead of guessing line ranges._"
+        )
+        if fget("_wire_bytes", _wire_bytes)(delivered + tip) > fget("_RESPONSE_BUDGET_BYTES", _RESPONSE_BUDGET_BYTES):
+            return ""
+        _RAW_SLICE_HINT_SHOWN.add(session)
+        return tip
+    except Exception:
+        return ""
 
 
 def _oumv_read_hint(args: dict, result: dict) -> str:
@@ -1795,6 +1825,8 @@ def _handle_smart_read_file_core(name: str, args: dict, tracker: Any, quota: dic
 
     abs_path = fget("_read_cache_key", _read_cache_key)(path)
     sym_clean = (symbol or "").strip()
+    if sym_clean:
+        _SYMBOL_USED_SESSIONS.add(str(fget("_mcp_session_id", _mcp_session_id)() or ""))
     cache_sym = f"{sym_clean}@{eff_dep_mode}" if (sym_clean and eff_dep_mode != "signature") else sym_clean
 
     if start_line is None and end_line is None:
@@ -1964,6 +1996,9 @@ def _handle_smart_read_file_core(name: str, args: dict, tracker: Any, quota: dic
         # knew what it wanted and any agent does the same with offset/limit. Charging
         # the whole file as the counterfactual credited 257k tokens to a 30-line read
         # of a 29k-line file (measured in the lifetime aggregate) and hid regressions.
+        _sym_tip = _raw_slice_symbol_hint(path, delivered)
+        if _sym_tip:
+            delivered += _sym_tip
         delivered_tokens = fget("count_tokens", count_tokens)(delivered)
         tracker.record_event(
             session_id=fget("_mcp_session_id", _mcp_session_id)(),

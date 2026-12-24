@@ -46,10 +46,17 @@ def budget_warning(tracker: Any, session_id: str, *, model: str = "",
     hint = host_agent if host_agent in _KNOWN_AGENTS else "auto"
     try:
         from tokensafe.agent import context as kernel
+        eff_model = (model or "").strip()
+        if not eff_model and transcript_path:
+            try:
+                from tokensafe.adapter_core import resolve_event_model
+                eff_model = resolve_event_model(transcript_path, session_id) or ""
+            except Exception:
+                eff_model = ""
         budget = kernel.estimate_budget(
             tracker,
             session_id,
-            model=model,
+            model=eff_model,
             history_tokens=history_tokens,
             transcript_path=transcript_path,
             agent=hint,

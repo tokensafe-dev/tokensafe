@@ -220,6 +220,35 @@ def _ensure_delivered_loaded_locked() -> None:
         if len(parts) != 3 or not content_hash:
             continue
         fget("_IN_PROCESS_DELIVERED", _IN_PROCESS_DELIVERED)[(parts[0], parts[1], parts[2])] = (str(content_hash), fget("_EPOCH_GEN", _EPOCH_GEN))
+    saved_windows = data.get("read_windows") or {}
+    if isinstance(saved_windows, dict) and saved_windows:
+        from tokensafe.agent_firewall import AgentFirewall as _AF_win
+        with fget("_LAST_READ_WINDOWS_LOCK", _LAST_READ_WINDOWS_LOCK):
+            for real, info in saved_windows.items():
+                if not isinstance(info, dict) or not real:
+                    continue
+                saved_sha = str(info.get("sha") or "")
+                cur_sha = _AF_win._file_content_hash(real) if saved_sha else ""
+                if not saved_sha or not cur_sha or cur_sha != saved_sha:
+                    continue
+                norm: List[Tuple[int, int]] = []
+                for item in info.get("ranges") or []:
+                    try:
+                        lo, hi = int(item[0]), int(item[1])
+                        if lo >= 1 and hi >= lo:
+                            norm.append((lo, hi))
+                    except (TypeError, ValueError, IndexError):
+                        continue
+                if norm:
+                    wkey = f"{session_id}\x00{real}" if session_id else real
+                    fget("_LAST_READ_WINDOWS", _LAST_READ_WINDOWS)[wkey] = norm[-fget("_MAX_READ_WINDOWS", _MAX_READ_WINDOWS):]
+                    sig = fget("_file_signature", _file_signature)(real)
+                    if sig is not None:
+                        try:
+                            with open(real, "r", encoding="utf-8", errors="replace") as _wf:
+                                fget("_READ_SNAPSHOTS", _READ_SNAPSHOTS)[wkey] = (sig, _wf.read().splitlines())
+                        except OSError:
+                            pass
 
 
 def _save_delivered_snapshot() -> None:
@@ -236,7 +265,27 @@ def _save_delivered_snapshot() -> None:
             for (path, symbol, dep_mode), delivered in list(fget("_IN_PROCESS_DELIVERED", _IN_PROCESS_DELIVERED).items())[-fget("_DELIVERED_MAX_ENTRIES", _DELIVERED_MAX_ENTRIES):]:
                 if isinstance(delivered, tuple) and delivered and delivered[-1] == fget("_EPOCH_GEN", _EPOCH_GEN):
                     entries[fget("_delivered_key", _delivered_key)(path, symbol, dep_mode)] = delivered[0]
-            payload = fget("json", json).dumps({"epoch": fget("_EPOCH_GEN", _EPOCH_GEN), "entries": entries}, ensure_ascii=False)
+            read_windows: Dict[str, Any] = {}
+            prefix = f"{session_id}\x00"
+            from tokensafe.agent_firewall import AgentFirewall as _AF_win
+            with fget("_LAST_READ_WINDOWS_LOCK", _LAST_READ_WINDOWS_LOCK):
+                matching = [
+                    (wk, list(vals))
+                    for wk, vals in fget("_LAST_READ_WINDOWS", _LAST_READ_WINDOWS).items()
+                    if vals and wk.startswith(prefix)
+                ][-64:]
+            for wk, vals in matching:
+                real = fget("_window_realpath", _window_realpath)(wk)
+                sha = _AF_win._file_content_hash(real)
+                if sha:
+                    read_windows[real] = {
+                        "sha": sha,
+                        "ranges": [[int(lo), int(hi)] for lo, hi in vals[-fget("_MAX_READ_WINDOWS", _MAX_READ_WINDOWS):]],
+                    }
+            payload = fget("json", json).dumps(
+                {"epoch": fget("_EPOCH_GEN", _EPOCH_GEN), "entries": entries, "read_windows": read_windows},
+                ensure_ascii=False,
+            )
             from tokensafe.atomic_io import write_text_atomic
             write_text_atomic(fget("_delivered_snapshot_path", _delivered_snapshot_path)(session_id), payload)
         except Exception as _ts_exc:
@@ -1332,6 +1381,7 @@ def _remember_read_window(path: str, start: Any, end: Any) -> None:
         return
     if not path or first < 1 or last < first:
         return
+    fget("_ensure_delivered_loaded", _ensure_delivered_loaded)()
     try:
         key = fget("_window_key", _window_key)(path)
     except OSError:
@@ -1346,6 +1396,7 @@ def _remember_read_window(path: str, start: Any, end: Any) -> None:
             windows.remove(entry)
         windows.append(entry)
         del windows[:-fget("_MAX_READ_WINDOWS", _MAX_READ_WINDOWS)]
+    fget("_schedule_delivered_save", _schedule_delivered_save)()
 
 
 def _remember_rendered_windows(path: str, text: str) -> None:
@@ -1364,6 +1415,7 @@ def _invalidate_read_windows(path: str, ranges: List[Tuple[int, int]]) -> None:
     """
     if not ranges:
         return
+    fget("_ensure_delivered_loaded", _ensure_delivered_loaded)()
     try:
         key = fget("_window_key", _window_key)(path)
     except OSError:
@@ -1378,6 +1430,7 @@ def _invalidate_read_windows(path: str, ranges: List[Tuple[int, int]]) -> None:
             fget("_LAST_READ_WINDOWS", _LAST_READ_WINDOWS)[key] = kept
         else:
             fget("_LAST_READ_WINDOWS", _LAST_READ_WINDOWS).pop(key, None)
+    fget("_schedule_delivered_save", _schedule_delivered_save)()
 
 
 def _slice_coverage(
@@ -1390,6 +1443,7 @@ def _slice_coverage(
         return [], 0
     if first < 1 or last < first:
         return [], 0
+    fget("_ensure_delivered_loaded", _ensure_delivered_loaded)()
     try:
         key = fget("_window_key", _window_key)(path)
     except OSError:

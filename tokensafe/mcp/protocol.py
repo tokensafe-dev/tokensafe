@@ -1472,9 +1472,16 @@ def _attach_turn_footer(shaped: Any, tool_name: str, conversation_id: str) -> An
             if isinstance(_entry, dict):
                 _tp = str(_entry.get("path") or "")
             if _tp:
+                _model = ""
+                try:
+                    from tokensafe.adapter_core import resolve_event_model
+                    _model = resolve_event_model(_tp, conversation_id) or ""
+                except Exception:
+                    _model = ""
                 _bw = budget_warning(
                     tracker,
                     conversation_id,
+                    model=_model,
                     transcript_path=_tp,
                     agent=str((_entry or {}).get("agent") or "auto"),
                 )
