@@ -472,6 +472,9 @@ def handle_memory(command: str, args: List[str], cli: Any) -> None:
     root = os.getcwd()
     positional: list = []
     kind, why, files = "decision", "", []
+    supersedes, topic = "", ""
+    min_score = None
+    show_all = "--all" in args
     as_json = "--json" in args
     dry_run = "--dry-run" in args or not ("--yes" in args or "--force" in args)
     limit = 20
@@ -483,7 +486,7 @@ def handle_memory(command: str, args: List[str], cli: Any) -> None:
         key = arg
         if arg.startswith("--") and "=" in arg:
             key, value = arg.split("=", 1)
-        if key in ("--root", "--kind", "--why", "--files", "--limit", "--days") and not value and idx + 1 < len(args):
+        if key in ("--root", "--kind", "--why", "--files", "--limit", "--days", "--supersedes", "--topic", "--min-score") and not value and idx + 1 < len(args):
             value = args[idx + 1]
             idx += 1
         if key == "--root":
@@ -494,6 +497,15 @@ def handle_memory(command: str, args: List[str], cli: Any) -> None:
             why = value
         elif key == "--files":
             files = [part.strip() for part in value.split(",") if part.strip()]
+        elif key == "--supersedes":
+            supersedes = value.strip()
+        elif key == "--topic":
+            topic = value.strip()
+        elif key == "--min-score":
+            try:
+                min_score = float(value)
+            except ValueError:
+                pass
         elif key == "--limit":
             try:
                 limit = int(value)
@@ -518,16 +530,26 @@ def handle_memory(command: str, args: List[str], cli: Any) -> None:
             age = f"{seconds // 3600}h" if seconds >= 3600 else f"{seconds // 60}m"
         except (TypeError, ValueError):
             pass
+        from tokensafe.memory_guard import resolve_trust_ring
+        ring = str(entry.get("trust_ring") or "").strip().upper() or resolve_trust_ring(
+            str(entry.get("author") or ""), str(entry.get("source") or ""),
+        )
         who = "user" if entry.get("author") == "user" else str(entry.get("source") or "manual")
-        return f"  {str(entry.get('id')):<12} {who:<10} {age:<5} {' '.join(str(entry.get('text') or '').split())[:100]}"
+        topic_tag = f" #{entry['topic']}" if entry.get("topic") else ""
+        sup_tag = f" [superseded -> {entry.get('superseded_by')}]" if entry.get("status") == "superseded" else ""
+        return f"  {str(entry.get('id')):<12} [{ring}] {who:<10} {age:<5} {' '.join(str(entry.get('text') or '').split())[:100]}{topic_tag}{sup_tag}"
 
     if action == "add":
         text = " ".join(positional).strip()
         if not text:
-            print("usage: tokensafe memory add \"<text>\" [--why \"reason\"] [--files a,b] [--kind decision]")
+            print("usage: tokensafe memory add \"<text>\" [--why \"reason\"] [--files a,b] [--kind decision] [--supersedes <id>] [--topic <name>]")
             sys.exit(2)
-        entry = memory.remember(kind, text, files=files, source="manual", author="user", why=why)
-        print(f"stored {entry.get('id')} ({entry.get('kind')}, author=user): {' '.join(str(entry.get('text') or '').split())[:120]}")
+        entry = memory.remember(
+            kind, text, files=files, source="manual", author="user", why=why,
+            supersedes=supersedes, topic=topic,
+        )
+        sup_note = f", supersedes={entry['supersedes']}" if entry.get("supersedes") else ""
+        print(f"stored {entry.get('id')} ({entry.get('kind')}, [{entry.get('trust_ring', 'U')}], author=user{sup_note}): {' '.join(str(entry.get('text') or '').split())[:120]}")
         return
     if action == "confirm":
         if not positional:
@@ -587,9 +609,11 @@ def handle_memory(command: str, args: List[str], cli: Any) -> None:
         print(f"memory stats ({report['days']}d): {totals['constraints']} user constraint(s) · "
               f"{totals['agent_decisions']} agent decision(s) · {totals['pending']} pending")
         print(f"  confirmed {totals['confirmed']} / dropped {totals['dropped']} → acceptance {accept} · "
-              f"repeats {totals['repeats']} · noise hidden {totals['noise_hidden']}")
+              f"repeats {totals['repeats']} · superseded {totals.get('superseded', 0)} · "
+              f"trust_blocked {totals.get('trust_blocked', 0)} · noise hidden {totals['noise_hidden']}")
         print(f"  projects with memory: {report['projects']} · this project: "
-              f"{current['constraints']} constraint(s), {current['pending']} pending")
+              f"{current['constraints']} constraint(s), {current['pending']} pending, "
+              f"{current.get('superseded', 0)} superseded, {current.get('trust_blocked', 0)} trust_blocked")
         print("  targets before sync: acceptance >= 50%, repeats < 10% of constraints")
         return
     if action == "pending":
@@ -605,14 +629,19 @@ def handle_memory(command: str, args: List[str], cli: Any) -> None:
             print(_row(entry))
             print(f"               tokensafe memory confirm {entry.get('id')}  |  tokensafe memory drop {entry.get('id')}")
         return
+    list_query = " ".join(positional).strip()
+    recalled = memory.recall(list_query, limit=limit, min_score=min_score, include_superseded=show_all)
     if as_json:
-        print(json.dumps(memory.recall("", limit=limit), indent=2, ensure_ascii=False))
+        print(json.dumps(recalled, indent=2, ensure_ascii=False))
         return
-    decisions = memory.visible_entries("decisions")[:limit]
+    if list_query and recalled.get("zero_inject"):
+        print(f"zero-inject: no memory matched '{list_query}' (score {recalled.get('gate_score')} < {recalled.get('gate_threshold')})")
+        return
+    decisions = (recalled.get("decisions") or []) if list_query else memory.visible_entries("decisions", include_superseded=show_all)[:limit]
     if not decisions:
         hidden = len(memory.load()["decisions"])
         if hidden:
-            print(f"no stored decisions ({hidden} hidden as noise; run tokensafe memory prune --noise)")
+            print(f"no stored decisions ({hidden} hidden as noise/superseded; run tokensafe memory list --all or prune --noise)")
         else:
             print("no stored decisions")
         return

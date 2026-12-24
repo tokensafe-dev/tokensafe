@@ -498,9 +498,11 @@ def handle_eval(command: str, args: List[str], cli: Any) -> None:
         return (
             "\n  tokensafe eval --tasks FILE [--repo DIR]... [--repos a,b]"
             "\n  tokensafe eval --tasks FILE [--repo DIR]... [--repos a,b]"
-            "\n              [--arms plain,default,lean,default+skel] [--runs N] [--max-steps N]"
+            "\n              [--arms plain,default,lean,default+skel] [--runs N] [--max-steps N] [--sequential]"
             "\n              [--budget USD] [--model M] [--rule FILE]... [--publish [--publish-dir DIR]]"
             "\n              [--json] [--dry-run]"
+            "\n"
+            "\n  Memory arms: default+nomem,default+mem_naive,default+mem,default+full_ctx --sequential"
             "\n"
             "\n  FILE is JSON: {\"tasks\": [{\"id\", \"prompt\", \"oracle\": [{\"name\", \"regex\"}]}]}."
             "\n  The agent writes one fact per line to ANSWER.md; the oracle checks those lines."
@@ -607,17 +609,19 @@ def handle_eval(command: str, args: List[str], cli: Any) -> None:
     unknown = [part for part in dict.fromkeys(arms) if not is_valid_arm(part)]
     if unknown or not arms:
         print(f"\n  eval: unknown arm(s) {', '.join(unknown)}; arms are "
-              f"{', '.join(ARMS)}, plus +skel / +rule[@NAME] modifiers\n")
+              f"{', '.join(ARMS)}, plus +skel / +rule[@NAME] / +nomem|mem|mem_naive|full_ctx modifiers\n")
         sys.exit(1)
     arms = list(dict.fromkeys(arms))
     runs = max(1, int(_flag("--runs", "1") or 1))
     max_steps = max(1, int(_flag("--max-steps", "12") or 12))
     budget = float(_flag("--budget", "0.5") or 0.5)
     model = _flag("--model") or os.environ.get("TOKENSAFE_EVAL_MODEL", "deepseek-chat")
+    sequential = "--sequential" in args
     if "--dry-run" in args:
         print(json.dumps({"tasks": [task["id"] for task in tasks], "arms": arms,
                           "repos": targets, "runs": runs, "max_steps": max_steps,
-                          "model": model, "rules": sorted(set(rules) | {"shipped"})},
+                          "model": model, "sequential": sequential,
+                          "rules": sorted(set(rules) | {"shipped"})},
                           indent=2))
         return
     from tokensafe.bench.driver import DeepSeekClient
@@ -633,7 +637,7 @@ def handle_eval(command: str, args: List[str], cli: Any) -> None:
             max_steps=max_steps, budget_usd=budget, repos=targets,
             rules=rules or None, study_dir=study_dir,
             private_paths=private_paths or None,
-            weights=weights, include_ci=include_ci,
+            weights=weights, include_ci=include_ci, sequential=sequential,
         )
     except StudyConfigError as exc:
         print(f"\n  eval: {exc}\n")

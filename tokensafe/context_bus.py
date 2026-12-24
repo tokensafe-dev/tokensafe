@@ -40,15 +40,13 @@ _KINDS = ("decision", "note", "preference", "change", "verify")
 
 
 def _project_key(root: str) -> str:
-    import hashlib
+    from tokensafe.project_memory import project_key
 
-    return hashlib.sha256(os.path.realpath(os.path.abspath(root or ".")).encode("utf-8")).hexdigest()[:16]
+    return project_key(root)
 
 
 def bus_path(root: str) -> str:
     return os.path.join(resolve_data_dir(), "projects", _project_key(root), BUS_FILENAME)
-
-
 def _redact(text: str) -> str:
     try:
         from tokensafe.secret_redactor import SecretRedactor

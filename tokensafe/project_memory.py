@@ -22,12 +22,15 @@ import time
 import uuid
 from typing import Any, Dict, List, Optional
 
-from tokensafe.atomic_io import write_text_atomic
-from tokensafe.paths import resolve_data_dir
+from typing import Any, Dict, List, Optional, Sequence
 
-MEMORY_SCHEMA_VERSION = 2
+from tokensafe.atomic_io import write_text_atomic
+from tokensafe.paths import resolve_data_dir, resolve_git_common_dir
+
+MEMORY_SCHEMA_VERSION = 3
 MAX_DECISIONS = 100
 MAX_AUTO_DECISIONS = 30
+MAX_SUPERSEDED = 50
 MAX_NOTES = 100
 MAX_COMMANDS = 50
 MAX_TEXT_CHARS = 2000
@@ -36,10 +39,9 @@ MAX_PENDING = 5
 PENDING_TTL_DAYS = 7
 
 _KINDS = ("decision", "note", "preference")
-_SOURCES = ("manual", "auto_stop")
-_AUTHORS = ("user", "agent")
-_STAT_KEYS = ("constraints", "confirmed", "dropped", "repeats")
-
+_SOURCES = ("manual", "auto_stop", "tool", "subagent", "ci", "runtime")
+_AUTHORS = ("user", "agent", "tool")
+_STAT_KEYS = ("constraints", "confirmed", "dropped", "repeats", "superseded", "trust_blocked", "zero_injects")
 # Shapes the keyword extractor used to store: marketing prose, browser
 # accessibility snapshots, step metadata, and the agent's own sentences
 # about the memory tool. They are rejected on write and hidden on read.
@@ -59,15 +61,31 @@ _NOISE_TOKENS = (
 _META_PREFIXES = ("created at:", "completed at:", "step_index", "[{", "comments on ")
 MAX_NOISE_FREE_CHARS = 600
 
+def _legacy_project_key(root: str) -> str:
+    return hashlib.sha256(os.path.realpath(os.path.abspath(root or ".")).encode("utf-8")).hexdigest()[:16]
+
 
 def project_key(root: str) -> str:
-    return hashlib.sha256(os.path.realpath(os.path.abspath(root)).encode("utf-8")).hexdigest()[:16]
+    common = resolve_git_common_dir(root)
+    target = common if common else os.path.realpath(os.path.abspath(root or "."))
+    return hashlib.sha256(target.encode("utf-8")).hexdigest()[:16]
+
+
+def _legacy_memory_path(root: str) -> str:
+    return os.path.join(resolve_data_dir(), "projects", _legacy_project_key(root), "memory.json")
 
 
 def memory_path(root: str) -> str:
     return os.path.join(resolve_data_dir(), "projects", project_key(root), "memory.json")
 
 
+def _entry_trust_ring(entry: Dict[str, Any]) -> str:
+    from tokensafe.memory_guard import TRUST_RING_ORDER, resolve_trust_ring
+
+    existing = str(entry.get("trust_ring") or "").strip().upper()
+    if existing in TRUST_RING_ORDER:
+        return existing
+    return resolve_trust_ring(str(entry.get("author") or ""), str(entry.get("source") or ""))
 def _empty() -> Dict[str, Any]:
     return {
         "version": MEMORY_SCHEMA_VERSION,
@@ -320,13 +338,14 @@ def _stats_from_data(data: Dict[str, Any], days: int) -> Dict[str, Any]:
         "dropped": dropped,
         "acceptance_pct": round(100.0 * confirmed / decided) if decided else None,
         "repeats": int(counters.get("repeats") or 0),
+        "superseded": int(counters.get("superseded") or 0),
+        "trust_blocked": int(counters.get("trust_blocked") or 0),
+        "zero_injects": int(counters.get("zero_injects") or 0),
         "noise_hidden": sum(
             1 for entry in data.get("decisions") or []
             if isinstance(entry, dict) and is_noise_text(entry.get("text", ""))
         ),
     }
-
-
 class ProjectMemory:
     """Read-modify-write memory for one workspace root."""
 
@@ -335,17 +354,10 @@ class ProjectMemory:
         self.path = memory_path(self.root)
 
     # ------------------------------------------------------------------ io
-    def load(self) -> Dict[str, Any]:
-        try:
-            with open(self.path, "r", encoding="utf-8") as handle:
-                data = json.load(handle)
-            if not isinstance(data, dict):
-                return _empty()
-        except (OSError, ValueError):
-            return _empty()
+    def _normalize_loaded(self, data: Dict[str, Any]) -> Dict[str, Any]:
         base = _empty()
         for key, value in data.items():
-            if key in base:
+            if key in base or key == "migrated_from":
                 base[key] = value
         for key in ("decisions", "notes", "commands", "pending"):
             if not isinstance(base[key], list):
@@ -354,8 +366,13 @@ class ProjectMemory:
             base["preferences"] = {}
         for bucket in ("decisions", "notes", "pending"):
             for entry in base[bucket]:
-                if isinstance(entry, dict) and entry.get("author") not in _AUTHORS:
+                if not isinstance(entry, dict):
+                    continue
+                if entry.get("author") not in _AUTHORS:
                     entry["author"] = "agent"
+                entry["trust_ring"] = _entry_trust_ring(entry)
+                if bucket in ("decisions", "notes") and not entry.get("status"):
+                    entry["status"] = "active"
         raw_stats = data.get("stats")
         stats = {key: 0 for key in _STAT_KEYS}
         if isinstance(raw_stats, dict):
@@ -367,7 +384,34 @@ class ProjectMemory:
         base["stats"] = stats
         return base
 
+    def load(self) -> Dict[str, Any]:
+        read_path = self.path
+        migrated_from = ""
+        if not os.path.isfile(read_path):
+            legacy = _legacy_memory_path(self.root)
+            if legacy != read_path and os.path.isfile(legacy):
+                read_path = legacy
+                migrated_from = _legacy_project_key(self.root)
+        try:
+            with open(read_path, "r", encoding="utf-8") as handle:
+                data = json.load(handle)
+            if not isinstance(data, dict):
+                return _empty()
+        except (OSError, ValueError):
+            return _empty()
+        base = self._normalize_loaded(data)
+        if migrated_from:
+            base["migrated_from"] = migrated_from
+            try:
+                self._save(base)
+            except OSError as _ts_exc:
+                _ts_record_swallowed('project_memory', _ts_exc)
+        return base
+
     def _save(self, data: Dict[str, Any]) -> None:
+        data["version"] = MEMORY_SCHEMA_VERSION
+        data["updated_at"] = time.time()
+        write_text_atomic(self.path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
         data["version"] = MEMORY_SCHEMA_VERSION
         data["updated_at"] = time.time()
         write_text_atomic(self.path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
@@ -382,7 +426,12 @@ class ProjectMemory:
         author: str = "agent",
         why: str = "",
         confirmed_from: str = "",
+        supersedes: str = "",
+        topic: str = "",
+        source_texts: Optional[Sequence[str]] = None,
     ) -> Dict[str, Any]:
+        from tokensafe.memory_guard import TRUST_RING_ORDER, can_mutate_ring, resolve_trust_ring
+
         kind = (kind or "decision").strip().lower()
         if kind not in _KINDS:
             kind = "note"
@@ -392,26 +441,29 @@ class ProjectMemory:
         who = (author or "agent").strip().lower()
         if who not in _AUTHORS:
             who = "agent"
+        actor_ring = resolve_trust_ring(who, src)
         cleaned = _redact(str(text or "").strip())[:MAX_TEXT_CHARS]
         if not cleaned:
             raise ValueError("memory text is empty")
         reason = _redact(str(why or "").strip())[:600]
-        # Memory poisoning: anything the user did not write and a human did
-        # not add by hand is screened before it becomes durable. A suspect
-        # entry is queued for confirmation and never auto-promoted; the
-        # verdict is echoed so the caller can say why.
+        norm_topic = " ".join(str(topic or "").strip().lower().split())[:64]
+        target_sup_id = str(supersedes or "").strip()
+        # Memory poisoning & literal provenance: anything the user did not write
+        # and a human did not add by hand, is screened before it becomes durable.
         if kind != "preference" and who != "user" and src != "manual":
             try:
                 from tokensafe import memory_guard as _memory_guard
-                verdict = _memory_guard.screen_entry(cleaned, source=src, author=who)
+                verdict = _memory_guard.screen_entry(
+                    cleaned, source=src, author=who, source_texts=source_texts,
+                )
             except Exception:
                 verdict = {"suspect": False, "reasons": []}
             if verdict.get("suspect"):
-                queued = self.add_pending(cleaned, files=files, reason="screened", source="auto_stop")
+                queued = self.add_pending(cleaned, files=files, reason="screened", source=src if src in _SOURCES else "auto_stop")
                 try:
                     _memory_guard.record_quarantined(
                         {"kind": kind, "text": cleaned, "source": src, "author": who,
-                         "reasons": verdict.get("reasons", [])},
+                         "trust_ring": actor_ring, "reasons": verdict.get("reasons", [])},
                         root=self.root,
                     )
                 except Exception as _ts_exc:
@@ -419,6 +471,7 @@ class ProjectMemory:
                 return {
                     "id": (queued or {}).get("id", ""),
                     "kind": kind,
+                    "trust_ring": actor_ring,
                     "quarantined": True,
                     "reasons": verdict.get("reasons", []),
                 }
@@ -430,50 +483,113 @@ class ProjectMemory:
             value = (value_part or cleaned).strip()[:200]
             data["preferences"][key or "note"] = value
             self._save(data)
-            return {"id": f"pref:{key}", "kind": "preference", "key": key, "value": value}
+            return {"id": f"pref:{key}", "kind": "preference", "key": key, "value": value, "trust_ring": actor_ring}
 
         bucket = "decisions" if kind == "decision" else "notes"
         normalized = " ".join(cleaned.split()).lower()
         normalized_files = _normalize_files(self.root, files)
+
+        # Identify explicit SUPERSEDE or same-topic replacement targets among active entries.
+        sup_targets: List[Dict[str, Any]] = []
+        if target_sup_id:
+            sup_targets = [
+                e for e in data[bucket]
+                if isinstance(e, dict)
+                and str(e.get("id") or "") == target_sup_id
+                and e.get("status", "active") != "superseded"
+            ]
+        elif norm_topic:
+            sup_targets = [
+                e for e in data[bucket]
+                if isinstance(e, dict)
+                and str(e.get("topic") or "").strip().lower() == norm_topic
+                and e.get("status", "active") != "superseded"
+            ]
+
+        # Trust Ring write invariant: lower rings (T/A) can never overwrite/supersede U (or A -> T).
+        for target in sup_targets:
+            target_ring = _entry_trust_ring(target)
+            if not can_mutate_ring(actor_ring, target_ring):
+                data["stats"]["trust_blocked"] = int(data["stats"].get("trust_blocked") or 0) + 1
+                self._save(data)
+                queued = self.add_pending(cleaned, files=files, reason="trust_ring_blocked", source=src)
+                return {
+                    "id": (queued or {}).get("id", ""),
+                    "kind": kind,
+                    "blocked_by_trust_ring": True,
+                    "actor_ring": actor_ring,
+                    "target_ring": target_ring,
+                    "target_id": str(target.get("id") or ""),
+                    "quarantined": False,
+                }
+
+        # Exact-text dedup only against active entries; never downgrade trust_ring.
         for entry in data[bucket]:
+            if not isinstance(entry, dict) or entry.get("status", "active") == "superseded":
+                continue
             if " ".join(str(entry.get("text", "")).split()).lower() == normalized:
+                existing_ring = _entry_trust_ring(entry)
                 entry["ts"] = now
-                if src == "manual" or not entry.get("source"):
+                if TRUST_RING_ORDER.get(actor_ring, 1) > TRUST_RING_ORDER.get(existing_ring, 1):
+                    entry["trust_ring"] = actor_ring
+                    entry["author"] = who
                     entry["source"] = src
-                if who == "user":
-                    entry["author"] = "user"
+                else:
+                    entry["trust_ring"] = existing_ring
                 if normalized_files and not entry.get("files"):
                     entry["files"] = normalized_files
                 if reason and not entry.get("why"):
                     entry["why"] = reason
+                if norm_topic and not entry.get("topic"):
+                    entry["topic"] = norm_topic
                 if who == "user" and kind == "decision":
                     data["stats"]["repeats"] += 1
                 self._save(data)
                 return entry
+
+        new_id = uuid.uuid4().hex[:12]
         entry: Dict[str, Any] = {
-            "id": uuid.uuid4().hex[:12],
+            "id": new_id,
             "kind": kind,
             "source": src,
             "author": who,
+            "trust_ring": actor_ring,
+            "status": "active",
             "text": cleaned,
             "files": normalized_files,
             "ts": now,
         }
         if reason:
             entry["why"] = reason
+        if norm_topic:
+            entry["topic"] = norm_topic
         if confirmed_from:
             entry["confirmed_from"] = str(confirmed_from)[:16]
+        if sup_targets:
+            entry["supersedes"] = str(sup_targets[0].get("id") or "")
+            for target in sup_targets:
+                target["status"] = "superseded"
+                target["superseded_by"] = new_id
+                target["superseded_at"] = now
+                data["stats"]["superseded"] = int(data["stats"].get("superseded") or 0) + 1
         if who == "user" and kind == "decision":
             data["stats"]["constraints"] += 1
         data[bucket].insert(0, entry)
         if kind == "decision":
-            manual_entries = [e for e in data[bucket] if e.get("source", "manual") != "auto_stop"][:MAX_DECISIONS]
-            auto_entries = [e for e in data[bucket] if e.get("source", "manual") == "auto_stop"][:MAX_AUTO_DECISIONS]
-            combined = manual_entries + auto_entries
+            active = [e for e in data[bucket] if e.get("status", "active") != "superseded"]
+            superseded = [e for e in data[bucket] if e.get("status", "active") == "superseded"]
+            manual_entries = [e for e in active if e.get("source", "manual") != "auto_stop"][:MAX_DECISIONS]
+            auto_entries = [e for e in active if e.get("source", "manual") == "auto_stop"][:MAX_AUTO_DECISIONS]
+            superseded.sort(key=lambda e: float(e.get("superseded_at") or e.get("ts") or 0.0), reverse=True)
+            combined = manual_entries + auto_entries + superseded[:MAX_SUPERSEDED]
             combined.sort(key=lambda e: float(e.get("ts") or 0.0), reverse=True)
             data[bucket] = combined
         else:
-            del data[bucket][MAX_NOTES:]
+            active_notes = [e for e in data[bucket] if e.get("status", "active") != "superseded"][:MAX_NOTES]
+            sup_notes = [e for e in data[bucket] if e.get("status", "active") == "superseded"][:MAX_SUPERSEDED]
+            data[bucket] = active_notes + sup_notes
+        self._save(data)
+        return entry
         self._save(data)
         return entry
 
@@ -555,11 +671,15 @@ class ProjectMemory:
         self._save(data)
         return True
 
-    def visible_entries(self, bucket: str = "decisions") -> List[Dict[str, Any]]:
-        """Stored rows minus fragments/metadata written by older extractors."""
+    def visible_entries(self, bucket: str = "decisions", *, include_superseded: bool = False) -> List[Dict[str, Any]]:
+        """Stored rows minus noise fragments (and superseded rows unless requested)."""
         data = self.load()
-        return [e for e in data.get(bucket) or [] if not is_noise_text(e.get("text", ""))]
-
+        return [
+            e for e in data.get(bucket) or []
+            if isinstance(e, dict)
+            and not is_noise_text(e.get("text", ""))
+            and (include_superseded or e.get("status", "active") != "superseded")
+        ]
     def stats(self, days: int = 30) -> Dict[str, Any]:
         """Corpus and acceptance numbers for this project (read-only)."""
         return _stats_from_data(self.load(), days)
@@ -646,46 +766,157 @@ class ProjectMemory:
                 continue
         return False
 
-    def recall(self, query: str = "", limit: int = 10) -> Dict[str, Any]:
+    def recall(
+        self,
+        query: str = "",
+        limit: int = 10,
+        *,
+        min_score: Optional[float] = None,
+        include_superseded: bool = False,
+    ) -> Dict[str, Any]:
+        from tokensafe.memory_guard import TRUST_RING_ORDER
+        from tokensafe.memory_ranker import (
+            apply_anti_crowding,
+            bm25f_score,
+            diversify_greedy,
+            get_memory_min_score,
+            tokenize_query,
+        )
+
         data = self.load()
         limit = max(1, min(int(limit or 10), 50))
-        tokens = [token for token in str(query or "").lower().split() if token]
+        threshold = get_memory_min_score(min_score)
+        q_text = str(query or "").strip()
 
-        def _score(entry: Dict[str, Any]) -> tuple:
-            user_rank = 1 if entry.get("author") == "user" else 0
-            manual_rank = 1 if entry.get("source", "manual") != "auto_stop" else 0
-            fresh_rank = 0 if self.is_stale(entry) else 1
-            if not tokens:
-                return (user_rank, manual_rank, fresh_rank, float(entry.get("ts") or 0.0))
-            haystack = (str(entry.get("text", "")) + " " + " ".join(entry.get("files") or [])).lower()
-            hits = sum(1 for token in tokens if token in haystack)
-            return (hits, user_rank, manual_rank, fresh_rank, float(entry.get("ts") or 0.0))
+        def _candidates(bucket: str) -> List[Dict[str, Any]]:
+            rows = []
+            for entry in data.get(bucket) or []:
+                if not isinstance(entry, dict):
+                    continue
+                if is_noise_text(entry.get("text", "")):
+                    continue
+                if not include_superseded and entry.get("status", "active") == "superseded":
+                    continue
+                row = dict(entry)
+                row["trust_ring"] = _entry_trust_ring(row)
+                row["status"] = str(row.get("status") or "active")
+                rows.append(row)
+            return rows
 
-        decisions = sorted(
-            [e for e in data["decisions"] if not is_noise_text(e.get("text", ""))],
-            key=_score,
-            reverse=True,
-        )
-        notes = sorted(
-            [e for e in data["notes"] if not is_noise_text(e.get("text", ""))],
-            key=_score,
-            reverse=True,
-        )
-        if tokens:
-            decisions = [entry for entry in decisions if _score(entry)[0] > 0]
-            notes = [entry for entry in notes if _score(entry)[0] > 0]
-        for entry in decisions[:limit]:
+        decisions_pool = _candidates("decisions")
+        notes_pool = _candidates("notes")
+
+        def _ring_key(entry: Dict[str, Any]) -> str:
+            return _entry_trust_ring(entry)
+
+        def _group_key(entry: Dict[str, Any]) -> str:
+            topic = str(entry.get("topic") or "").strip().lower()
+            if topic:
+                return f"topic:{topic}"
+            files = entry.get("files") or []
+            if files:
+                return f"file:{str(files[0]).strip().lower()}"
+            return ""
+
+        def _doc_fields(entry: Dict[str, Any]) -> Dict[str, Any]:
+            return {
+                "topic": entry.get("topic") or "",
+                "files": entry.get("files") or [],
+                "text": entry.get("text") or "",
+                "why": entry.get("why") or "",
+            }
+
+        def _doc_tokens(entry: Dict[str, Any]) -> set:
+            return set(tokenize_query(
+                f"{entry.get('topic', '')} {entry.get('text', '')} {' '.join(entry.get('files') or [])}"
+            ))
+
+        zero_inject = False
+        gate_score: Optional[float] = None
+
+        if not q_text:
+            def _unqueried_key(entry: Dict[str, Any]) -> tuple:
+                ring_rank = TRUST_RING_ORDER.get(_entry_trust_ring(entry), 1)
+                manual_rank = 1 if entry.get("source", "manual") != "auto_stop" else 0
+                fresh_rank = 0 if self.is_stale(entry) else 1
+                return (ring_rank, manual_rank, fresh_rank, float(entry.get("ts") or 0.0))
+
+            decisions = apply_anti_crowding(
+                sorted(decisions_pool, key=_unqueried_key, reverse=True),
+                limit=limit,
+                ring_fn=_ring_key,
+            )
+            notes = apply_anti_crowding(
+                sorted(notes_pool, key=_unqueried_key, reverse=True),
+                limit=limit,
+                ring_fn=_ring_key,
+            )
+        else:
+            q_tokens = tokenize_query(q_text)
+            if not q_tokens:
+                decisions = []
+                notes = []
+                zero_inject = True
+                gate_score = 0.0
+            else:
+                combined_pool = [("decision", e) for e in decisions_pool] + [("note", e) for e in notes_pool]
+                raw_scores = bm25f_score(q_tokens, [_doc_fields(e) for _, e in combined_pool])
+                scored_decisions: List[tuple] = []
+                scored_notes: List[tuple] = []
+                max_score = 0.0
+                for (bucket_kind, entry), base_score in zip(combined_pool, raw_scores):
+                    if base_score <= 0.0:
+                        continue
+                    ring = _entry_trust_ring(entry)
+                    ring_boost = 1.15 if ring == "U" else (1.0 if ring == "T" else 0.90)
+                    fresh_boost = 0.80 if self.is_stale(entry) else 1.0
+                    final_score = base_score * ring_boost * fresh_boost
+                    if final_score > max_score:
+                        max_score = final_score
+                    if bucket_kind == "decision":
+                        scored_decisions.append((final_score, entry))
+                    else:
+                        scored_notes.append((final_score, entry))
+                gate_score = round(max_score, 4)
+                if max_score < threshold:
+                    decisions = []
+                    notes = []
+                    zero_inject = True
+                else:
+                    div_dec = diversify_greedy(
+                        scored_decisions,
+                        limit=max(limit * 2, limit),
+                        group_fn=_group_key,
+                        tokens_fn=_doc_tokens,
+                    )
+                    div_notes = diversify_greedy(
+                        scored_notes,
+                        limit=max(limit * 2, limit),
+                        group_fn=_group_key,
+                        tokens_fn=_doc_tokens,
+                    )
+                    decisions = apply_anti_crowding(
+                        [e for _, e in div_dec], limit=limit, ring_fn=_ring_key,
+                    )
+                    notes = apply_anti_crowding(
+                        [e for _, e in div_notes], limit=limit, ring_fn=_ring_key,
+                    )
+
+        for entry in decisions:
             if self.is_stale(entry):
                 entry["stale"] = True
         return {
             "root": self.root,
             "path": self.path,
             "query": query,
-            "decisions": decisions[:limit],
-            "notes": notes[:limit],
+            "decisions": decisions,
+            "notes": notes,
             "pending": self.pending(),
             "preferences": data["preferences"],
             "commands": data["commands"][:limit],
+            "zero_inject": zero_inject,
+            "gate_score": gate_score,
+            "gate_threshold": threshold,
             "preferred": {
                 kind: self.preferred_command(kind, data=data)
                 for kind in ("test", "build", "lint", "dev")
@@ -715,9 +946,21 @@ class ProjectMemory:
         }
 
     def summary(self, max_chars: int = 300) -> str:
+        from tokensafe.memory_guard import TRUST_RING_ORDER
+
         data = self.load()
-        decisions = [e for e in data["decisions"] if not is_noise_text(e.get("text", ""))]
-        notes = [e for e in data["notes"] if not is_noise_text(e.get("text", ""))]
+        decisions = [
+            e for e in data["decisions"]
+            if isinstance(e, dict)
+            and not is_noise_text(e.get("text", ""))
+            and e.get("status", "active") != "superseded"
+        ]
+        notes = [
+            e for e in data["notes"]
+            if isinstance(e, dict)
+            and not is_noise_text(e.get("text", ""))
+            and e.get("status", "active") != "superseded"
+        ]
         pending = self.pending()
         if not decisions and not notes and not data["preferences"] and not data["commands"] and not pending:
             return ""
@@ -736,7 +979,7 @@ class ProjectMemory:
             ordered = sorted(
                 decisions,
                 key=lambda e: (
-                    1 if e.get("author") == "user" else 0,
+                    TRUST_RING_ORDER.get(_entry_trust_ring(e), 1),
                     1 if e.get("source", "manual") != "auto_stop" else 0,
                     float(e.get("ts") or 0.0),
                 ),
@@ -772,7 +1015,7 @@ def all_projects_stats(days: int = 30) -> Dict[str, Any]:
         if not isinstance(data, dict):
             continue
         projects[name] = _stats_from_data(data, days)
-    keys = ("constraints", "agent_decisions", "pending", "confirmed", "dropped", "repeats", "noise_hidden")
+    keys = ("constraints", "agent_decisions", "pending", "confirmed", "dropped", "repeats", "superseded", "trust_blocked", "zero_injects", "noise_hidden")
     totals = {key: sum(int(row.get(key) or 0) for row in projects.values()) for key in keys}
     decided = totals["confirmed"] + totals["dropped"]
     totals["acceptance_pct"] = round(100.0 * totals["confirmed"] / decided) if decided else None

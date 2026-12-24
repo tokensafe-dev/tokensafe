@@ -58,8 +58,129 @@ _TRIGGER_RE = re.compile(
 _TAIL_TOKEN_RE = re.compile(r"\S+$")
 
 # Sources that can carry text the user never wrote.
-_TAINTED_AUTHORS = ("agent",)
-_TAINTED_SOURCES = ("auto_stop", "tool", "subagent", "model")
+_TAINTED_AUTHORS = ("agent", "tool")
+_TAINTED_SOURCES = ("auto_stop", "tool", "subagent", "model", "ci", "runtime")
+
+TRUST_RING_ORDER: Dict[str, int] = {"U": 3, "T": 2, "A": 1}
+
+_PORT_COLON_RE = re.compile(r"(?<![A-Za-z0-9]):(\d{2,5})\b")
+_PORT_WORD_RE = re.compile(r"\bport\s+(\d{2,5})\b", re.IGNORECASE)
+_PATH_SLASH_RE = re.compile(r"\b[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+\b")
+_FILE_EXT_RE = re.compile(
+    r"\b[A-Za-z0-9_.-]+\.(?:py|ts|tsx|js|jsx|go|rs|java|json|ya?ml|toml|md|sql|sh|env|css|html)\b",
+    re.IGNORECASE,
+)
+_ERR_CODE_RE = re.compile(r"\b(?:E[A-Z]{3,}|HTTP\s*[45]\d\d)\b|(?<![A-Za-z0-9])-32\d{3}\b")
+_SEMVER_RE = re.compile(r"\bv?\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?\b")
+_YEAR_RE = re.compile(r"\b(19\d\d|20\d\d|2100)\b")
+_NUMBER_RE = re.compile(r"\b\d{2,}\b")
+
+
+def resolve_trust_ring(author: str = "", source: str = "") -> str:
+    """Map author/source to MemKernel-style Trust Ring: ``U > T > A``."""
+    who = str(author or "").strip().lower()
+    src = str(source or "").strip().lower()
+    if who == "user" or src == "manual":
+        return "U"
+    if who == "tool" or src in ("tool", "subagent", "ci", "runtime"):
+        return "T"
+    return "A"
+
+
+def can_mutate_ring(actor_ring: str, target_ring: str) -> bool:
+    """True when ``actor_ring`` has authority to overwrite/supersede ``target_ring``."""
+    return TRUST_RING_ORDER.get(str(actor_ring or "A"), 1) >= TRUST_RING_ORDER.get(str(target_ring or "U"), 3)
+
+
+def extract_hard_literals(text: str) -> Dict[str, set]:
+    """Extract exact identifiers that must stay grounded across compaction/extraction."""
+    body = str(text or "")
+    ports = set()
+    for m in _PORT_COLON_RE.finditer(body):
+        val = int(m.group(1))
+        if 1 <= val <= 65535:
+            ports.add(m.group(1))
+    for m in _PORT_WORD_RE.finditer(body):
+        val = int(m.group(1))
+        if 1 <= val <= 65535:
+            ports.add(m.group(1))
+    paths = {m.group(0) for m in _PATH_SLASH_RE.finditer(body)}
+    paths |= {m.group(0) for m in _FILE_EXT_RE.finditer(body)}
+    # Skip pure ratios/URL schemes mistakenly matched as slash paths.
+    paths = {p for p in paths if not p.startswith("//") and any(ch.isalpha() for ch in p)}
+    error_codes = {m.group(0) for m in _ERR_CODE_RE.finditer(body)}
+    semver = {m.group(0) for m in _SEMVER_RE.finditer(body)}
+    years = {int(m.group(1)) for m in _YEAR_RE.finditer(body)}
+    excluded_digits = set(ports) | {str(y) for y in years}
+    for sv in semver:
+        excluded_digits.update(re.findall(r"\d+", sv))
+    for ec in error_codes:
+        excluded_digits.update(re.findall(r"\d+", ec))
+    numbers = {m.group(0) for m in _NUMBER_RE.finditer(body) if m.group(0) not in excluded_digits}
+    return {
+        "ports": ports,
+        "paths": paths,
+        "error_codes": error_codes,
+        "semver": semver,
+        "numbers": numbers,
+        "years": years,
+    }
+
+
+def verify_literal_provenance(
+    candidate_text: str,
+    source_texts: Sequence[str],
+    *,
+    allow_date_window_years: int = 5,
+) -> Dict[str, Any]:
+    """Check that hard literals in ``candidate_text`` appear in ``source_texts``.
+
+    Calendar years (1900..2100) are permitted within ``±allow_date_window_years``
+    of any anchor year present in ``source_texts`` (or the current UTC year when
+    no year appears in the source). Ports, paths, error codes, semver, and
+    multi-digit numbers must match literally.
+    """
+    source_blob = "\n".join(str(s or "") for s in source_texts or ())
+    source_lower = source_blob.lower()
+    lits = extract_hard_literals(candidate_text)
+    anchor_years = {int(m.group(1)) for m in _YEAR_RE.finditer(source_blob)}
+    if not anchor_years:
+        anchor_years = {time.gmtime().tm_year}
+    window = max(0, int(allow_date_window_years))
+
+    ungrounded: List[str] = []
+    checked = 0
+    for port in sorted(lits["ports"]):
+        checked += 1
+        if not re.search(rf"(?<!\d){re.escape(port)}(?!\d)", source_blob):
+            ungrounded.append(f"port:{port}")
+    for path in sorted(lits["paths"]):
+        checked += 1
+        low = path.lower()
+        base = os.path.basename(low)
+        if low not in source_lower and (not base or base not in source_lower):
+            ungrounded.append(f"path:{path}")
+    for code in sorted(lits["error_codes"]):
+        checked += 1
+        if code.lower() not in source_lower:
+            ungrounded.append(f"error:{code}")
+    for sv in sorted(lits["semver"]):
+        checked += 1
+        if sv.lower() not in source_lower and sv.lstrip("vV").lower() not in source_lower:
+            ungrounded.append(f"semver:{sv}")
+    for num in sorted(lits["numbers"]):
+        checked += 1
+        if not re.search(rf"(?<!\d){re.escape(num)}(?!\d)", source_blob):
+            ungrounded.append(f"num:{num}")
+    for yr in sorted(lits["years"]):
+        checked += 1
+        if not any(abs(yr - ay) <= window for ay in anchor_years):
+            ungrounded.append(f"year:{yr}")
+    return {
+        "ok": len(ungrounded) == 0,
+        "ungrounded": ungrounded,
+        "checked": checked,
+    }
 
 
 def _shannon(text: str) -> float:
@@ -104,13 +225,26 @@ def is_tainted(source: str = "", author: str = "") -> bool:
     return who in _TAINTED_AUTHORS or src in _TAINTED_SOURCES
 
 
-def screen_entry(text: str, source: str = "", author: str = "") -> Dict[str, Any]:
+def screen_entry(
+    text: str,
+    source: str = "",
+    author: str = "",
+    *,
+    source_texts: Optional[Sequence[str]] = None,
+) -> Dict[str, Any]:
     """Screen one memory entry; the returned reasons list is what a human sees."""
     body = str(text or "").strip()
     reasons: List[Dict[str, Any]] = []
+    ring = resolve_trust_ring(author, source)
 
     if not body:
-        return {"suspect": False, "score": 0, "reasons": [], "tainted": is_tainted(source, author)}
+        return {
+            "suspect": False,
+            "score": 0,
+            "reasons": [],
+            "tainted": is_tainted(source, author),
+            "trust_ring": ring,
+        }
 
     stage1 = _classify_stage1(body)
     for finding in stage1["findings"]:
@@ -143,12 +277,24 @@ def screen_entry(text: str, source: str = "", author: str = "") -> Dict[str, Any
             }
         )
 
+    if source_texts:
+        prov = verify_literal_provenance(body, source_texts)
+        if not prov.get("ok"):
+            reasons.append(
+                {
+                    "kind": "ungrounded_literal",
+                    "severity": "high",
+                    "evidence": ", ".join(prov.get("ungrounded")[:5]),
+                }
+            )
+
     score = sum({"low": 1, "medium": 2, "high": 3, "critical": 4}.get(r["severity"], 1) for r in reasons)
     return {
         "suspect": bool(reasons),
         "score": score,
         "reasons": reasons,
         "tainted": is_tainted(source, author),
+        "trust_ring": ring,
     }
 
 

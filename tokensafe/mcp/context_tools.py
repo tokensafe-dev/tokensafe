@@ -135,13 +135,20 @@ def _project_memory_action(action: str, args: dict) -> dict:
                 fix="pass non-empty `text` (e.g. a decision or preference note)",
                 example={"action": "remember", "kind": "decision", "text": "Use UTC timestamps"},
             )
+        mem_source = str(args.get("source") or "manual")
+        mem_author = str(args.get("author") or "agent")
+        mem_supersedes = str(args.get("supersedes") or "")
+        mem_topic = str(args.get("topic") or "")
         try:
             entry = memory.remember(
                 str(args.get("kind") or "decision"),
                 text,
                 files=args.get("files") if isinstance(args.get("files"), list) else None,
-                author=str(args.get("author") or "agent"),
+                source=mem_source,
+                author=mem_author,
                 why=str(args.get("why") or ""),
+                supersedes=mem_supersedes,
+                topic=mem_topic,
             )
         except ValueError as exc:
             return fget("_input_error", _input_error)(
@@ -150,6 +157,20 @@ def _project_memory_action(action: str, args: dict) -> dict:
                 fix="use kind='decision'|'note'|'preference' (preferences require 'key=value')",
                 example={"action": "remember", "kind": "decision", "text": text},
             )
+        if isinstance(entry, dict) and entry.get("blocked_by_trust_ring"):
+            pid = str(entry.get("id") or "")
+            payload = {
+                "ok": False,
+                "action": "remember",
+                "blocked_by_trust_ring": True,
+                "entry": entry,
+                "stored_at": memory.path,
+                "recovery_hint": (
+                    f"Rule [{entry.get('target_ring')}] cannot be overwritten by [{entry.get('actor_ring')}]; "
+                    f"queued as pending {pid}. Ask the user to run: tokensafe memory confirm {pid}"
+                ),
+            }
+            return {"content": [{"type": "text", "text": fget("json", json).dumps(payload, indent=2, ensure_ascii=False)}]}
         payload = {"ok": True, "action": "remember", "entry": entry, "stored_at": memory.path}
         try:
             if isinstance(entry, dict) and entry.get("quarantined"):
@@ -159,7 +180,7 @@ def _project_memory_action(action: str, args: dict) -> dict:
                     root,
                     text,
                     kind=str(args.get("kind") or "decision"),
-                    author=str(args.get("author") or "agent"),
+                    author=mem_author,
                     session_id=str(fget("_mcp_session_id", _mcp_session_id)() or ""),
                     files=args.get("files") if isinstance(args.get("files"), list) else None,
                 )
@@ -168,7 +189,19 @@ def _project_memory_action(action: str, args: dict) -> dict:
         except Exception as _ts_exc:
             _ts_record_swallowed('mcp.context_tools', _ts_exc)
     elif action == "recall":
-        payload = memory.recall(str(args.get("query") or ""), limit=int(args.get("limit") or 10))
+        min_score_arg = args.get("min_score")
+        min_score_val = None
+        if min_score_arg is not None:
+            try:
+                min_score_val = float(min_score_arg)
+            except (TypeError, ValueError):
+                min_score_val = None
+        payload = memory.recall(
+            str(args.get("query") or ""),
+            limit=int(args.get("limit") or 10),
+            min_score=min_score_val,
+            include_superseded=bool(args.get("include_superseded", False)),
+        )
         payload["ok"] = True
         try:
             shared_hits = context_bus.recent(
@@ -180,6 +213,21 @@ def _project_memory_action(action: str, args: dict) -> dict:
             payload["shared"] = shared_hits
         except Exception:
             payload["shared"] = []
+        try:
+            from tokensafe.metrics import MetricsTracker
+            MetricsTracker().record_event(
+                session_id=str(fget("_mcp_session_id", _mcp_session_id)() or "mcp_session"),
+                event_type="MEMORY_RECALL",
+                original_tokens=0,
+                optimized_tokens=0,
+                details={
+                    "zero_inject": bool(payload.get("zero_inject")),
+                    "gate_score": payload.get("gate_score"),
+                    "hits": len(payload.get("decisions") or []),
+                },
+            )
+        except Exception:
+            pass
     else:
         payload = {"ok": memory.forget(str(args.get("id") or "")), "path": memory.path}
     return {"content": [{"type": "text", "text": fget("json", json).dumps(payload, indent=2, ensure_ascii=False)}]}

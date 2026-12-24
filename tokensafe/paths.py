@@ -448,6 +448,52 @@ def _resolve_git_dir(project_root: str) -> Optional[str]:
     return git_dir if os.path.isdir(git_dir) else None
 
 
+def resolve_git_common_dir(project_root: str, max_levels: int = 8) -> Optional[str]:
+    """Return the canonical shared ``.git`` dir for linked git worktrees.
+
+    Pure filesystem lookup (zero subprocesses): walks upward looking for ``.git``.
+    When ``.git`` is a file pointing to a worktree gitdir containing ``commondir``,
+    resolves that common dir so every linked worktree shares one repository key.
+    """
+    cur = os.path.realpath(os.path.abspath(project_root or "."))
+    for _ in range(max(1, int(max_levels))):
+        git_entry = os.path.join(cur, ".git")
+        if os.path.isdir(git_entry):
+            return os.path.realpath(git_entry)
+        if os.path.isfile(git_entry):
+            try:
+                with open(git_entry, "r", encoding="utf-8") as f:
+                    pointer = f.read().strip()
+                if pointer.startswith("gitdir:"):
+                    raw_target = pointer.split(":", 1)[1].strip()
+                    git_dir = (
+                        os.path.realpath(raw_target)
+                        if os.path.isabs(raw_target)
+                        else os.path.realpath(os.path.join(cur, raw_target))
+                    )
+                    commondir_file = os.path.join(git_dir, "commondir")
+                    if os.path.isfile(commondir_file):
+                        with open(commondir_file, "r", encoding="utf-8") as cf:
+                            common_raw = cf.readline().strip()
+                        if common_raw:
+                            common_dir = (
+                                os.path.realpath(common_raw)
+                                if os.path.isabs(common_raw)
+                                else os.path.realpath(os.path.join(git_dir, common_raw))
+                            )
+                            if os.path.isdir(common_dir):
+                                return common_dir
+                    return git_dir if os.path.isdir(git_dir) else None
+            except OSError:
+                return None
+            return None
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    return None
+
+
 def _parse_check_ignore_line(line: str) -> Optional[Dict[str, Any]]:
     """Parse one line from ``git check-ignore -v --no-index``."""
     if "\t" not in line:

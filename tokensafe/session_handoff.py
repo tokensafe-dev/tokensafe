@@ -19,7 +19,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from tokensafe.atomic_io import write_text_atomic
 from tokensafe.paths import resolve_data_dir
-from tokensafe.project_memory import ProjectMemory, _redact, project_key
+from tokensafe.project_memory import ProjectMemory, _legacy_project_key, _redact, project_key
 
 HANDOFF_SCHEMA_VERSION = 1
 MAX_HANDOFFS = 15
@@ -362,8 +362,13 @@ def extract_and_save(
     }
 
     try:
+        from tokensafe.memory_guard import verify_literal_provenance
+
         mem = ProjectMemory(root)
         file_list = [str(item.get("path") or "") for item in files_edited[:5] if item.get("path")]
+        source_texts = [t.text for t in turns if getattr(t, "text", "")] + [
+            t.tool_text for t in turns if getattr(t, "tool_text", "")
+        ]
         # A user constraint is a real "why": verbatim, one per session. A
         # growing transcript re-runs this extraction on every Stop, so a
         # constraint already promoted for this session is skipped — otherwise
@@ -379,12 +384,16 @@ def extract_and_save(
                 files=file_list,
                 source="auto_stop",
                 author="user",
+                source_texts=source_texts,
             )
             prior_promoted.append(item["text"])
             promoted_norms.add(norm)
         handoff["promoted_constraints"] = prior_promoted
-        # The agent's own reading is queued for confirmation, never auto-stored.
+        # The agent's own reading is queued for confirmation, never auto-stored,
+        # and must keep hard literals grounded in the session source texts.
         for item in [d for d in decisions if _memory_worthy(d["text"])][:1]:
+            if source_texts and not verify_literal_provenance(item["text"], source_texts).get("ok"):
+                continue
             mem.add_pending(item["text"], files=file_list, reason="assistant")
     except Exception as _ts_exc:
         _ts_record_swallowed('session_handoff', _ts_exc)
@@ -429,7 +438,10 @@ def is_handoff_stale(
 def latest_handoff(root: str, exclude_session: str = "") -> Optional[Dict[str, Any]]:
     path = handoffs_path(root)
     if not os.path.isfile(path):
-        return None
+        legacy = os.path.join(resolve_data_dir(), "projects", _legacy_project_key(root), "handoffs.json")
+        if legacy == path or not os.path.isfile(legacy):
+            return None
+        path = legacy
     data = _load(path)
     for item in data["handoffs"]:
         if not isinstance(item, dict):
@@ -438,7 +450,6 @@ def latest_handoff(root: str, exclude_session: str = "") -> Optional[Dict[str, A
             continue
         return item
     return None
-
 
 def _format_age(ts: float, now: Optional[float] = None) -> str:
     if not ts:
@@ -553,27 +564,31 @@ def resume_card(
         focus = " ".join(str(handoff.get("next_focus") or "").split())
         if focus and not todos:
             lines.append(f"Next focus: {focus[:90]}")
-    directives: List[str] = []
+    from tokensafe.memory_guard import resolve_trust_ring
+
+    u_directives: List[str] = []
+    ref_notes: List[str] = []
     for entry in recalled.get("decisions") or []:
         if not isinstance(entry, dict) or entry.get("stale"):
             continue
-        if entry.get("author") != "user":
+        if entry.get("status", "active") == "superseded":
             continue
         text = " ".join(str(entry.get("text") or "").split())
-        if text and text not in directives:
-            directives.append(text[:110])
-        if len(directives) >= 2:
-            break
-    if not directives:
-        for entry in recalled.get("decisions") or []:
-            if isinstance(entry, dict) and not entry.get("stale"):
-                text = " ".join(str(entry.get("text") or "").split())
-                if text:
-                    directives.append(text[:110])
-                if len(directives) >= 2:
-                    break
-    if directives:
-        lines.append("Standing decisions: " + "; ".join(directives))
+        if not text:
+            continue
+        ring = str(entry.get("trust_ring") or "").strip().upper() or resolve_trust_ring(
+            str(entry.get("author") or ""), str(entry.get("source") or ""),
+        )
+        if ring == "U":
+            if text not in u_directives and len(u_directives) < 2:
+                u_directives.append(text[:110])
+        else:
+            if text not in ref_notes and len(ref_notes) < 2:
+                ref_notes.append(text[:110])
+    if u_directives:
+        lines.append("Standing decisions: " + "; ".join(u_directives))
+    if ref_notes:
+        lines.append("Reference notes [T/A]: " + "; ".join(ref_notes))
     prefs = recalled.get("preferences") if isinstance(recalled.get("preferences"), dict) else {}
     if prefs:
         lines.append("Preferences: " + ", ".join(f"{k}={v}" for k, v in list(prefs.items())[:2])[:120])

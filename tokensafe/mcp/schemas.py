@@ -820,6 +820,7 @@ TOOLS = [
                                  'kind': {'type': 'string', 'enum': ['decision', 'note', 'preference']},
                                  'text': {'type': 'string'},
                                  'id': {'type': 'string'},
+                                 'supersedes': {'type': 'string'},
                                  'query': {'type': 'string'},
                                  'limit': {'type': 'integer'},
                                  'root': {'type': 'string'}}}},

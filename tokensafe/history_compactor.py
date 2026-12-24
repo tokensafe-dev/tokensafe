@@ -905,6 +905,23 @@ class HistoryCompactor:
         consolidated_text = "\n".join(ledger_lines)
         folded_tokens = count_tokens(consolidated_text)
 
+        provenance_warnings: List[str] = []
+        if digest_text:
+            try:
+                from tokensafe.memory_guard import verify_literal_provenance
+
+                src_texts = (
+                    list(key_turns)
+                    + list(executed_commands)
+                    + sorted(read_files)
+                    + sorted(edited_files)
+                    + [str(state.get("goal_full") or ""), str(state.get("goal") or "")]
+                )
+                prov = verify_literal_provenance(digest_text, src_texts)
+                provenance_warnings = list(prov.get("ungrounded") or [])
+            except Exception:
+                provenance_warnings = []
+
         saved_tokens = max(0, orig_tokens - folded_tokens)
         stats = {
             "read_files_count": len(read_files),
@@ -914,9 +931,9 @@ class HistoryCompactor:
             "orig_tokens": orig_tokens,
             "folded_tokens": folded_tokens,
             "orientation_digest": digest_dict,
+            "provenance_warnings": provenance_warnings,
         }
         return consolidated_text, orig_tokens, folded_tokens, stats
-
     @staticmethod
     def fold_failed_tool_chains(
         messages: List[Dict[str, Any]],

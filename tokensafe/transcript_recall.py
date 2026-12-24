@@ -759,7 +759,7 @@ def _turn_is_older(ts: str, max_age_days: int = 14) -> bool:
         return False
 
 
-def match_for_prompt(
+def _match_for_prompt_with_score(
     query: str,
     cwd: str = "",
     session_id: str = "",
@@ -769,24 +769,20 @@ def match_for_prompt(
     min_score: float = 2.0,
     limit: int = 2,
     max_chars: int = 450,
-) -> Optional[str]:
-    """Return a compact prior-session pointer block for a first user prompt.
-
-    Enforces strict project scoping (never falls back to unrelated workspaces),
-    excludes the active session/transcript, and respects ``time_budget_ms``.
-    """
+) -> Tuple[Optional[str], float]:
+    """Internal match helper returning ``(rendered_block_or_none, top_score)``."""
     if len(tokenize(query)) < 3:
-        return None
+        return None, 0.0
     cwd_real = os.path.realpath(str(cwd or "")) if cwd else ""
     if not cwd_real or cwd_real == os.path.sep:
-        return None
+        return None, 0.0
 
     try:
         from tokensafe.transcript_analyzer import discover_transcript_paths
 
         entries = discover_transcript_paths(limit=max(MAX_FILES, max_files * 3))
     except Exception:
-        return None
+        return None, 0.0
 
     excl_real = os.path.realpath(exclude_transcript) if exclude_transcript else ""
     sid_clean = str(session_id or "").strip()
@@ -807,7 +803,7 @@ def match_for_prompt(
         if time.monotonic() > deadline:
             break
     if not candidate_paths:
-        return None
+        return None, 0.0
 
     turns: List[Turn] = []
     seen: set = set()
@@ -821,7 +817,7 @@ def match_for_prompt(
             seen.add(digest)
             turns.append(turn)
     if not turns:
-        return None
+        return None, 0.0
 
     # Skip turns whose body is purely raw tool-output metadata mislabeled as assistant.
     clean_turns = [
@@ -829,11 +825,26 @@ def match_for_prompt(
         if not (_RAW_TOOL_OUTPUT_RE.match(t.text or "") and (t.role or "") == "assistant")
     ]
     if not clean_turns:
-        return None
-    ranked = rank_turns(query, clean_turns, limit=max(1, limit * 2))
-    hits = [(score, turn) for score, turn in ranked if score >= min_score][:limit]
+        return None, 0.0
+    ranked = rank_turns(query, clean_turns, limit=max(1, limit * 3))
+    top_score = float(ranked[0][0]) if ranked else 0.0
+    above_gate = [(score, turn) for score, turn in ranked if score >= min_score]
+    if not above_gate:
+        return None, top_score
+    try:
+        from tokensafe.memory_ranker import diversify_greedy
+
+        hits = diversify_greedy(
+            above_gate,
+            limit=limit,
+            group_fn=lambda t: str(getattr(t, "session", "") or ""),
+            tokens_fn=lambda t: set(tokenize(f"{t.text} {t.tool_text}")),
+            max_per_group=2,
+        )
+    except Exception:
+        hits = above_gate[:limit]
     if not hits:
-        return None
+        return None, top_score
 
     lines: List[str] = ["[TokenSafe Prior Session Match]"]
     for _score, turn in hits:
@@ -851,7 +862,41 @@ def match_for_prompt(
                 lines.append(line[: budget - 1] + "…")
             break
         lines.append(line)
-    return "\n".join(lines) if len(lines) > 1 else None
+    rendered = "\n".join(lines) if len(lines) > 1 else None
+    return rendered, top_score
+
+
+def match_for_prompt(
+    query: str,
+    cwd: str = "",
+    session_id: str = "",
+    exclude_transcript: str = "",
+    max_files: int = 8,
+    time_budget_ms: int = 120,
+    min_score: float = 2.0,
+    limit: int = 2,
+    max_chars: int = 450,
+    _score_out: Optional[List[float]] = None,
+) -> Optional[str]:
+    """Return a compact prior-session pointer block for a first user prompt.
+
+    Enforces strict project scoping (never falls back to unrelated workspaces),
+    excludes the active session/transcript, and respects ``time_budget_ms``.
+    """
+    hit, top_score = _match_for_prompt_with_score(
+        query=query,
+        cwd=cwd,
+        session_id=session_id,
+        exclude_transcript=exclude_transcript,
+        max_files=max_files,
+        time_budget_ms=time_budget_ms,
+        min_score=min_score,
+        limit=limit,
+        max_chars=max_chars,
+    )
+    if _score_out is not None:
+        _score_out.append(top_score)
+    return hit
 
 
 def maybe_match_first_prompt(
@@ -876,19 +921,26 @@ def maybe_match_first_prompt(
             return None
     except Exception:
         return None
+    scores: List[float] = []
     hit = match_for_prompt(
         query=prompt,
         cwd=cwd,
         session_id=sid,
         exclude_transcript=transcript_path,
+        _score_out=scores,
     )
+    top_score = float(scores[0]) if scores else 0.0
     try:
         tracker.record_event(
             session_id=sid,
             event_type="PRIOR_CONTEXT_INJECTED",
             original_tokens=0,
             optimized_tokens=0,
-            details={"matched": bool(hit)},
+            details={
+                "matched": bool(hit),
+                "zero_inject": not bool(hit),
+                "top_score": round(top_score, 4),
+            },
         )
     except Exception as _ts_exc:
         _ts_record_swallowed('transcript_recall', _ts_exc)

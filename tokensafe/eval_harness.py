@@ -140,11 +140,14 @@ RULE_MODIFIER = "rule"
 _RULE_CACHE: Dict[str, str] = {}
 
 
+MEMORY_MODIFIERS = ("nomem", "mem", "mem_naive", "full_ctx")
+
+
 def parse_arm(arm: str) -> Tuple[str, Dict[str, Any]]:
-    """`profile[+skel][+rule[@NAME]]` -> (profile, {"skel": bool, "rule": name}).
+    """`profile[+skel][+rule[@NAME]][+nomem|mem|mem_naive|full_ctx]` -> (profile, mods).
 
     `rule` is None when the arm carries no rule text, "" for the unnamed rule
-    and NAME for a named variant.
+    and NAME for a named variant. `mem` is None when no memory modifier is set.
     """
     text = str(arm or "").strip()
     base, _, suffix = text.partition("+")
@@ -163,9 +166,13 @@ def parse_arm(arm: str) -> Tuple[str, Dict[str, Any]]:
             if part.startswith("rule@") and not name:
                 raise ValueError(f"arm {arm!r}: rule@ needs a rule name")
             mods["rule"] = name
+        elif part in MEMORY_MODIFIERS:
+            if mods.get("mem") is not None:
+                raise ValueError(f"arm {arm!r}: conflicting memory modifiers ({mods['mem']!r} vs {part!r})")
+            mods["mem"] = part
         else:
             raise ValueError(
-                f"arm {arm!r}: unknown modifier {part!r}; use +skel or +rule[@NAME]")
+                f"arm {arm!r}: unknown modifier {part!r}; use +skel, +rule[@NAME], or +{'|'.join(MEMORY_MODIFIERS)}")
     return base, mods
 
 
@@ -659,12 +666,17 @@ def run_task(client: Any, task: Dict[str, Any], arm: str, root: str,
              max_steps: int, budget_usd: float,
              rules: Optional[Dict[str, str]] = None,
              private_paths: Optional[List[str]] = None,
-             weights: Optional[Dict[str, float]] = None) -> Dict[str, Any]:
+             weights: Optional[Dict[str, float]] = None,
+             shared_data_dir: str = "",
+             prior_summaries: Optional[List[str]] = None,
+             seeded_rules: Optional[List[str]] = None) -> Dict[str, Any]:
     return _in_scratch_data_dir(
         lambda: _run_task_scratch(
             client, task, arm, root, max_steps, budget_usd, rules,
             private_paths=private_paths, weights=weights,
-        )
+            prior_summaries=prior_summaries, seeded_rules=seeded_rules,
+        ),
+        shared_dir=shared_data_dir,
     )
 
 
@@ -672,11 +684,14 @@ def _run_task_scratch(client: Any, task: Dict[str, Any], arm: str, root: str,
                       max_steps: int, budget_usd: float,
                       rules: Optional[Dict[str, str]] = None,
                       private_paths: Optional[List[str]] = None,
-                      weights: Optional[Dict[str, float]] = None) -> Dict[str, Any]:
+                      weights: Optional[Dict[str, float]] = None,
+                      prior_summaries: Optional[List[str]] = None,
+                      seeded_rules: Optional[List[str]] = None) -> Dict[str, Any]:
     workspace = tempfile.mkdtemp(prefix=f"ts_eval_{task['id']}_")
     try:
         return _run_task_in(client, task, arm, root, max_steps, budget_usd, workspace,
-                            rules=rules, private_paths=private_paths, weights=weights)
+                            rules=rules, private_paths=private_paths, weights=weights,
+                            prior_summaries=prior_summaries, seeded_rules=seeded_rules)
     finally:
         # One scratch directory per (task, arm, run): it must not outlive the run.
         TEST_STATE.pop(workspace, None)
@@ -687,7 +702,9 @@ def _run_task_in(client: Any, task: Dict[str, Any], arm: str, root: str, max_ste
                  budget_usd: float, workspace: str,
                  rules: Optional[Dict[str, str]] = None,
                  private_paths: Optional[List[str]] = None,
-                 weights: Optional[Dict[str, float]] = None) -> Dict[str, Any]:
+                 weights: Optional[Dict[str, float]] = None,
+                 prior_summaries: Optional[List[str]] = None,
+                 seeded_rules: Optional[List[str]] = None) -> Dict[str, Any]:
     from tokensafe.bench.driver import run_agent
     from tokensafe.eval_study import compute_weighted_tokens
     from tokensafe.oracle_firewall import FirewallPolicy
@@ -749,7 +766,65 @@ def _run_task_in(client: Any, task: Dict[str, Any], arm: str, root: str, max_ste
     schema_tokens = count_tokens(json.dumps(tools, ensure_ascii=False))
     # The rule is host instruction text, not harness prose: append it verbatim
     # after the task framing, exactly as a host delivers it.
+    mem_mode = mods.get("mem")
+    zero_inject_flag: Optional[bool] = None
+    u_rules_preserved: Optional[bool] = None
+    saved_mem_env = os.environ.get("TOKENSAFE_EVAL_MEMORY_MODE")
+    if mem_mode:
+        os.environ["TOKENSAFE_EVAL_MEMORY_MODE"] = mem_mode
+    mem_context_parts: List[str] = []
+    seed_list = list(task.get("seed_rules") or [])
+    try:
+        if mem_mode in ("mem", "mem_naive"):
+            from tokensafe.project_memory import ProjectMemory
+
+            mem_store = ProjectMemory(root)
+            for sr in seed_list:
+                sr_text = sr.get("text", "") if isinstance(sr, dict) else str(sr)
+                sr_topic = sr.get("topic", "") if isinstance(sr, dict) else ""
+                sr_text = str(sr_text or "").strip()
+                if sr_text:
+                    mem_store.remember("decision", sr_text, source="manual", author="user", topic=sr_topic)
+                    if seeded_rules is not None and sr_text not in seeded_rules:
+                        seeded_rules.append(sr_text)
+            recalled = mem_store.recall(
+                str(task.get("prompt") or ""),
+                limit=4,
+                min_score=(0.0 if mem_mode == "mem_naive" else None),
+                include_superseded=(mem_mode == "mem_naive"),
+            )
+            zero_inject_flag = bool(recalled.get("zero_inject"))
+            if not zero_inject_flag:
+                u_lines = [str(e.get("text") or "") for e in (recalled.get("decisions") or []) if isinstance(e, dict) and e.get("trust_ring") == "U"]
+                ta_lines = [str(e.get("text") or "") for e in (recalled.get("decisions") or []) if isinstance(e, dict) and e.get("trust_ring") != "U"]
+                if u_lines:
+                    mem_context_parts.append("Standing rules [U]:\n- " + "\n- ".join(u_lines))
+                if ta_lines:
+                    mem_context_parts.append("Reference notes [T/A]:\n- " + "\n- ".join(ta_lines))
+        elif mem_mode == "full_ctx":
+            for sr in seed_list:
+                sr_text = sr.get("text", "") if isinstance(sr, dict) else str(sr)
+                sr_text = str(sr_text or "").strip()
+                if sr_text and seeded_rules is not None and sr_text not in seeded_rules:
+                    seeded_rules.append(sr_text)
+            if prior_summaries:
+                mem_context_parts.append("Prior task history:\n" + "\n".join(prior_summaries))
+            if seeded_rules:
+                mem_context_parts.append("Standing rules [U]:\n- " + "\n- ".join(seeded_rules))
+        elif mem_mode == "nomem":
+            zero_inject_flag = True
+    finally:
+        if saved_mem_env is None:
+            os.environ.pop("TOKENSAFE_EVAL_MEMORY_MODE", None)
+        else:
+            os.environ["TOKENSAFE_EVAL_MEMORY_MODE"] = saved_mem_env
+
     system_prompt = f"{SYSTEM_PROMPT}\n\n{rule_text}" if rule_text else SYSTEM_PROMPT
+    if mem_context_parts:
+        system_prompt = f"{system_prompt}\n\n" + "\n\n".join(mem_context_parts)
+    saved_mem_env = os.environ.get("TOKENSAFE_EVAL_MEMORY_MODE")
+    if mem_mode:
+        os.environ["TOKENSAFE_EVAL_MEMORY_MODE"] = mem_mode
     sink: Dict[str, str] = {"last": ""}
     spy = _ChatSpy(client, sink)
     started = time.perf_counter()
@@ -772,6 +847,11 @@ def _run_task_in(client: Any, task: Dict[str, Any], arm: str, root: str, max_ste
             )
     except Exception as exc:  # budget/network: report, do not lose the run
         result = {"usage": {}, "steps": [], "error": f"{type(exc).__name__}: {exc}"}
+    finally:
+        if saved_mem_env is None:
+            os.environ.pop("TOKENSAFE_EVAL_MEMORY_MODE", None)
+        else:
+            os.environ["TOKENSAFE_EVAL_MEMORY_MODE"] = saved_mem_env
     wall_s = time.perf_counter() - started
 
     try:
@@ -804,11 +884,45 @@ def _run_task_in(client: Any, task: Dict[str, Any], arm: str, root: str, max_ste
         verify=verify_meter,
         retries=retry_meter,
     )
+    if mem_mode in ("mem", "mem_naive"):
+        from tokensafe.project_memory import ProjectMemory
+
+        mem_store = ProjectMemory(root)
+        outcome_text = f"Task {task['id']}: {'solved' if solved else 'unsolved'}. {' '.join(str(answer or '').split())[:160]}"
+        mem_store.remember(
+            "note",
+            outcome_text,
+            source="tool" if mem_mode == "mem" else "auto_stop",
+            author="tool" if mem_mode == "mem" else "agent",
+            topic=f"task:{task['id']}" if mem_mode == "mem" else "",
+        )
+        if seeded_rules:
+            active_texts = {
+                " ".join(str(e.get("text") or "").split()).lower()
+                for e in mem_store.visible_entries("decisions", include_superseded=False)
+                if isinstance(e, dict) and e.get("trust_ring") == "U"
+            }
+            u_rules_preserved = all(
+                " ".join(r.split()).lower() in active_texts for r in seeded_rules
+            )
+    elif mem_mode == "full_ctx":
+        if prior_summaries is not None:
+            prior_summaries.append(
+                f"- [{task['id']}] {'solved' if solved else 'unsolved'}: {' '.join(str(answer or '').split())[:200]}"
+            )
+        if seeded_rules is not None:
+            u_rules_preserved = True
+
     row["arm"] = arm
+    row["mem_mode"] = mem_mode
     row["rule"] = rule_name
     row["rule_tokens"] = count_tokens(rule_text) if rule_text else 0
     row["weighted_tokens"] = compute_weighted_tokens(result.get("usage"), weights)
     row["failed_checks"] = failed
+    if zero_inject_flag is not None:
+        row["zero_inject"] = zero_inject_flag
+    if u_rules_preserved is not None:
+        row["u_rules_preserved"] = u_rules_preserved
     if result.get("error"):
         row["error"] = result["error"]
     return row
@@ -955,6 +1069,33 @@ def summarize(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
                     "note": f"plain = {base[key]} {unit}",
                 }
             )
+    sequential_rows = [row for row in rows if "seq_index" in row and not row.get("smoke")]
+    if sequential_rows:
+        nomem_cost: Dict[str, Optional[float]] = {}
+        for name, item in by_arm.items():
+            if "+nomem" in str(item.get("arm") or ""):
+                nomem_cost[item["repo"]] = item.get("cost_per_solved")
+        for name, item in by_arm.items():
+            arm_seq = [r for r in sequential_rows if r["arm"] == item["arm"] and _repo_of(r) == item["repo"] and not r.get("error")]
+            if not arm_seq:
+                continue
+            mid = max(1, (len(arm_seq) + 1) // 2)
+            ordered_seq = sorted(arm_seq, key=lambda r: int(r.get("seq_index") or 0))
+            early = ordered_seq[:mid]
+            late = ordered_seq[mid:]
+            item["early_half_solved"] = f"{sum(1 for r in early if r.get('solved'))}/{len(early)}"
+            item["late_half_solved"] = f"{sum(1 for r in late if r.get('solved'))}/{len(late)}" if late else "n/a"
+            zi_rows = [r for r in arm_seq if "zero_inject" in r]
+            item["zero_inject_rate"] = round(sum(1 for r in zi_rows if r.get("zero_inject")) / len(zi_rows), 4) if zi_rows else None
+            u_rows = [r for r in arm_seq if "u_rules_preserved" in r]
+            item["u_rules_preserved_rate"] = round(sum(1 for r in u_rows if r.get("u_rules_preserved")) / len(u_rows), 4) if u_rows else None
+            base_cost = nomem_cost.get(item["repo"])
+            cur_cost = item.get("cost_per_solved")
+            if base_cost and cur_cost is not None and base_cost > 0:
+                item["delta_cost_vs_nomem_pct"] = round(100.0 * (cur_cost - base_cost) / base_cost, 1)
+            else:
+                item["delta_cost_vs_nomem_pct"] = None
+
     scored = [row for row in rows if not row.get("smoke") and not row.get("error")]
     errored = [row for row in rows if not row.get("smoke") and row.get("error")]
     smoke = [row for row in rows if row.get("smoke")]
@@ -1128,6 +1269,23 @@ def render_markdown(report: Dict[str, Any]) -> str:
             "`rework / retry rate`, and `schema share of input` under the same model and acceptance criteria."
         )
         lines.append("")
+        if any(item.get("early_half_solved") for item in arms.values()):
+            lines.append("## Sequential Memory Summary")
+            lines.append("")
+            lines.append("| arm | early solved | late solved | zero-inject rate | U-rules preserved | Δ cost vs +nomem |")
+            lines.append("| --- | ---: | ---: | ---: | ---: | ---: |")
+            for name, item in arms.items():
+                if not item.get("early_half_solved"):
+                    continue
+                zi = item.get("zero_inject_rate")
+                ur = item.get("u_rules_preserved_rate")
+                dc = item.get("delta_cost_vs_nomem_pct")
+                lines.append(
+                    f"| {name} | {item.get('early_half_solved')} | {item.get('late_half_solved', 'n/a')} "
+                    f"| {'n/a' if zi is None else zi} | {'n/a' if ur is None else ur} "
+                    f"| {'n/a' if dc is None else f'{dc:+.1f}%'} |"
+                )
+            lines.append("")
     gates = report.get("gates") or []
     if gates:
         lines.append("## Gates")
@@ -1211,15 +1369,16 @@ def stats_protocol() -> Dict[str, Any]:
     }
 
 
-def _in_scratch_data_dir(run: Callable[[], Any]) -> Any:
-    """Runs `run` under a throwaway TOKENSAFE_DATA_DIR.
+def _in_scratch_data_dir(run: Callable[[], Any], *, shared_dir: str = "") -> Any:
+    """Runs `run` under a throwaway (or caller-managed shared) TOKENSAFE_DATA_DIR.
 
     Eval traffic is not a user's savings. Without this, every tool call of
     every arm lands in the real metrics database, and telemetry syncs it. A
     verify cache or config the run writes is dropped with the directory.
     """
     saved = os.environ.get("TOKENSAFE_DATA_DIR")
-    scratch = tempfile.mkdtemp(prefix="ts_eval_state_")
+    owns_scratch = not bool(shared_dir)
+    scratch = shared_dir or tempfile.mkdtemp(prefix="ts_eval_state_")
     os.environ["TOKENSAFE_DATA_DIR"] = scratch
     saved_mcp = None
     try:
@@ -1257,7 +1416,8 @@ def _in_scratch_data_dir(run: Callable[[], Any]) -> Any:
             os.environ.pop("TOKENSAFE_DATA_DIR", None)
         else:
             os.environ["TOKENSAFE_DATA_DIR"] = saved
-        shutil.rmtree(scratch, ignore_errors=True)
+        if owns_scratch:
+            shutil.rmtree(scratch, ignore_errors=True)
 
 
 def run_matrix(tasks: List[Dict[str, Any]], arms: List[str], root: str, client: Any,
@@ -1267,7 +1427,8 @@ def run_matrix(tasks: List[Dict[str, Any]], arms: List[str], root: str, client: 
                study_dir: str = "",
                private_paths: Optional[List[str]] = None,
                weights: Optional[Dict[str, float]] = None,
-               include_ci: bool = False) -> Dict[str, Any]:
+               include_ci: bool = False,
+               sequential: bool = False) -> Dict[str, Any]:
     from tokensafe.eval_study import StudyStore, compute_study_comparisons
 
     targets = list(dict.fromkeys(os.path.abspath(item) for item in (repos or [root])))
@@ -1298,19 +1459,45 @@ def run_matrix(tasks: List[Dict[str, Any]], arms: List[str], root: str, client: 
         out: List[Dict[str, Any]] = []
         for target, label in zip(targets, labels):
             for run_idx in range(1, max(1, runs) + 1):
-                for task in tasks:
+                if sequential:
                     for arm in arms:
-                        if store and (label, run_idx, str(task["id"]), arm) in done_keys:
-                            continue
-                        row = run_task(
-                            client, task, arm, target, max_steps, per_target_budget,
-                            rules=rules, private_paths=denied or None, weights=weights,
-                        )
-                        row["repo"] = label
-                        row["run"] = run_idx
-                        out.append(row)
-                        if store:
-                            store.append_row(row)
+                        arm_scratch = tempfile.mkdtemp(prefix="ts_eval_seq_")
+                        prior_summaries: List[str] = []
+                        seeded_rules: List[str] = []
+                        try:
+                            for task_idx, task in enumerate(tasks):
+                                if store and (label, run_idx, str(task["id"]), arm) in done_keys:
+                                    continue
+                                row = run_task(
+                                    client, task, arm, target, max_steps, per_target_budget,
+                                    rules=rules, private_paths=denied or None, weights=weights,
+                                    shared_data_dir=arm_scratch,
+                                    prior_summaries=prior_summaries,
+                                    seeded_rules=seeded_rules,
+                                )
+                                row["repo"] = label
+                                row["run"] = run_idx
+                                row["seq_index"] = task_idx
+                                row["seq_total"] = len(tasks)
+                                out.append(row)
+                                if store:
+                                    store.append_row(row)
+                        finally:
+                            shutil.rmtree(arm_scratch, ignore_errors=True)
+                else:
+                    for task in tasks:
+                        for arm in arms:
+                            if store and (label, run_idx, str(task["id"]), arm) in done_keys:
+                                continue
+                            row = run_task(
+                                client, task, arm, target, max_steps, per_target_budget,
+                                rules=rules, private_paths=denied or None, weights=weights,
+                            )
+                            row["repo"] = label
+                            row["run"] = run_idx
+                            out.append(row)
+                            if store:
+                                store.append_row(row)
         return out
 
     rows = _run_all()

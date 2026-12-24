@@ -334,32 +334,54 @@ class ContextGovernor:
         for m in reversed(turns):
             if cls._is_real_user_message(m):
                 query = cls._extract_clean_user_text(m.get("content", ""))[:400]
-                break
         try:
+            from tokensafe.memory_guard import resolve_trust_ring
             from tokensafe.project_memory import ProjectMemory
 
             memory = ProjectMemory(root)
             recalled = memory.recall(query, limit=4)
             if not (recalled.get("decisions") or recalled.get("pending")):
-                # A topic-missed query must not hide pinned project memory.
-                recalled = memory.recall("", limit=4)
+                # On query miss / zero-inject, only fall back for U-ring pinned rules.
+                unqueried = memory.recall("", limit=4)
+                u_only = [
+                    e for e in (unqueried.get("decisions") or [])
+                    if isinstance(e, dict)
+                    and (str(e.get("trust_ring") or "").upper() or resolve_trust_ring(str(e.get("author") or ""), str(e.get("source") or ""))) == "U"
+                ]
+                recalled = dict(unqueried)
+                recalled["decisions"] = u_only
         except Exception:
             return {}
+        from tokensafe.memory_guard import resolve_trust_ring, verify_literal_provenance
+
         decisions: List[str] = []
+        ref_decisions: List[str] = []
         for entry in recalled.get("decisions") or []:
             if not isinstance(entry, dict) or entry.get("stale"):
                 continue
+            if entry.get("status", "active") == "superseded":
+                continue
             text = " ".join(str(entry.get("text") or "").split())
-            if text and text not in decisions:
-                decisions.append(text[:180])
-            if len(decisions) >= 2:
-                break
+            if not text:
+                continue
+            ring = str(entry.get("trust_ring") or "").strip().upper() or resolve_trust_ring(
+                str(entry.get("author") or ""), str(entry.get("source") or ""),
+            )
+            if ring == "U":
+                if text not in decisions and len(decisions) < 2:
+                    decisions.append(text[:180])
+            elif text not in ref_decisions and len(ref_decisions) < 2:
+                ref_decisions.append(text[:160])
+        middle_texts = [cls._extract_clean_user_text(m.get("content", "")) for m in turns if isinstance(m, dict)]
         failures: List[str] = []
         for item in recalled.get("pending") or []:
             text = item if isinstance(item, str) else (item.get("text") if isinstance(item, dict) else "")
             text = " ".join(str(text or "").split())
-            if text and text not in failures:
-                failures.append(text[:160])
+            if not text or text in failures:
+                continue
+            if middle_texts and not verify_literal_provenance(text, middle_texts).get("ok"):
+                continue
+            failures.append(text[:160])
             if len(failures) >= 2:
                 break
         preferred = recalled.get("preferred") if isinstance(recalled.get("preferred"), dict) else {}
@@ -367,12 +389,13 @@ class ContextGovernor:
         out: Dict[str, Any] = {"root": root}
         if decisions:
             out["decisions"] = decisions
+        if ref_decisions:
+            out["ref_decisions"] = ref_decisions
         if failures:
             out["open_failures"] = failures
         if run_cmd:
             out["run"] = run_cmd
         return out
-
     @classmethod
     def _epoch_summary(
         cls,
@@ -432,6 +455,8 @@ class ContextGovernor:
             lines.append("Files touched: " + ", ".join(touched[:12]))
         if recall_ctx.get("decisions"):
             lines.append("Pinned decisions: " + "; ".join(recall_ctx["decisions"]))
+        if recall_ctx.get("ref_decisions"):
+            lines.append("Reference context [T/A]: " + "; ".join(recall_ctx["ref_decisions"]))
         if recall_ctx.get("open_failures"):
             lines.append("Open items: " + "; ".join(recall_ctx["open_failures"]))
         if recall_ctx.get("run"):
