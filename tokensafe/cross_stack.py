@@ -341,13 +341,30 @@ def build_unified_graph(
         "edges": len(edges),
     }
 
+    # Deduplicate identical edges emitted from multiple call/publish lines in the same file.
+    deduped_edges: List[Dict[str, Any]] = []
+    seen_edges = set()
+    for edge in edges:
+        ekey = (
+            edge.get("source"),
+            edge.get("target"),
+            edge.get("relation"),
+            edge.get("channel") or edge.get("route") or "",
+            edge.get("method") or "",
+        )
+        if ekey in seen_edges:
+            continue
+        seen_edges.add(ekey)
+        deduped_edges.append(edge)
+    edges = deduped_edges
+
     return {
         "mode": "UNIFIED_CROSS_STACK_GRAPH",
         "workspace": ws,
         "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "nodes": list(nodes.values()),
         "edges": edges,
-        "provenanceSummary": provenance_summary,
+        "provenanceSummary": {**provenance_summary, "edges": len(edges)},
         "missingEvidence": missing_evidence,
         "runtimes": {
             "frontend": "live" if runtime_fe_ok else ("unreachable" if fe else "offline"),

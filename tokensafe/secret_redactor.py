@@ -419,8 +419,9 @@ class SecretRedactor:
             if not is_test:
                 return True, "Detected raw PEM private key block hardcoded in non-test source code"
 
-        # 1b. Secret-looking public env names: the prefix itself is the leak.
-        for m in cls._PUBLIC_ENV_PREFIX_RE.finditer(code_snippet):
+        # 1b. Secret-looking public env names: the prefix itself is the leak (skip prose docs).
+        is_doc = bool(file_path and file_path.lower().endswith((".md", ".mdx", ".txt", ".rst", ".adoc")))
+        for m in (() if is_doc else cls._PUBLIC_ENV_PREFIX_RE.finditer(code_snippet)):
             full_name = m.group(0)
             bare_name = m.group(1)
             if cls._PUBLIC_ENV_SAFE_RE.search(bare_name):

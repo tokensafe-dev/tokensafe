@@ -44,13 +44,25 @@ def handle_guard(command: str, args: List[str], cli: Any) -> None:
             except Exception as _ts_exc:
                 _ts_record_swallowed('commands.misc', _ts_exc)
         else:
+            _skip_dirs = {
+                ".git", "node_modules", "dist", "build", ".next", ".venv", "venv",
+                "__pycache__", ".bun-cache", ".worktrees", "backups", "live-backup",
+                "latest-backup", "database-backup", "graphify-out", ".tokensafe",
+                ".vite", ".zcode", "coverage", "vendor", ".cache", "out", "target",
+            }
             for root, dirs, files in os.walk(target_path):
-                dirs[:] = [d for d in dirs if d not in (".git", "node_modules", "dist", "build", ".next", ".venv", "venv", "__pycache__")]
+                in_claude = os.path.basename(root) == ".claude"
+                dirs[:] = [
+                    d for d in dirs
+                    if d not in _skip_dirs and not (in_claude and d == "worktrees")
+                ]
                 for f in files:
                     if f.endswith(code_exts):
-                        files_scanned += 1
                         full_p = os.path.join(root, f)
                         try:
+                            if os.path.getsize(full_p) > 512 * 1024:
+                                continue
+                            files_scanned += 1
                             with open(full_p, "r", encoding="utf-8", errors="replace") as fp:
                                 content = fp.read()
                             res = TokenSafeGuard.inspect_file_write(full_p, content)
@@ -66,6 +78,7 @@ def handle_guard(command: str, args: List[str], cli: Any) -> None:
             for rel_p, check, reason in violations:
                 print(f"    \033[31m• [{check}]\033[0m {rel_p}: {reason}")
             print()
+            sys.exit(2)
     elif sub == "explain" and len(args) > 2:
         # Machine-checkable dry run: exit 2 when the command would be
         # blocked, and suggest the sanitised form to run instead.
@@ -818,9 +831,17 @@ def handle_graph(command: str, args: List[str], cli: Any) -> None:
         print(f"\n\033[31m✖ Directory not found: {target_dir}\033[0m\n")
         sys.exit(1)
     graph = GraphEngine.get_instance(target_dir)
+    god_nodes = graph.get_god_nodes(top_n=7)
+    if "--json" in args:
+        print(json.dumps({
+            "root": os.path.abspath(target_dir),
+            "total_files": len(graph.file_symbols),
+            "total_symbols": len(graph.symbols),
+            "god_nodes": god_nodes,
+        }, indent=2, ensure_ascii=False))
+        return
     print(f"\n🔍 TokenSafe Graph Engine — Knowledge Graph & Centrality Analysis")
     print(f"   Indexed: {len(graph.file_symbols)} code files, {len(graph.symbols)} symbols\n")
-    god_nodes = graph.get_god_nodes(top_n=7)
     print("⚡ Architectural Hubs (God Nodes):")
     for idx, g in enumerate(god_nodes, 1):
         print(f"  {idx}. {g['file']}")

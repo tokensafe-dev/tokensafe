@@ -313,19 +313,40 @@ def _declaration_line(lines: List[str], sym: Any) -> str:
     return lines[start - 1]
 
 
+def _is_symbol_exported(ext: str, sym: Any, sig_line: str, lines: List[str]) -> bool:
+    name = sym.name or ""
+    if ext == ".go":
+        return bool(name and name[0].isupper())
+    if ext == ".py":
+        return bool(name and not name.startswith("_"))
+    if re.match(r"\s*export\b", sig_line) or re.match(r"\s*export\b", sym.signature or ""):
+        return True
+    # Check declaration start line and up to 2 preceding lines for multiline TS/JS exports.
+    start = max(1, sym.line_start or 1)
+    for idx in range(max(0, start - 3), min(len(lines), start)):
+        if re.match(rf"\s*export\b.*\b{re.escape(name)}\b", lines[idx]):
+            return True
+    return False
+
+
 def _file_symbols(graph: Any, rel: str, lines: List[str]) -> List[Dict[str, Any]]:
+    ext = os.path.splitext(rel)[1].lower()
     out: List[Dict[str, Any]] = []
     for key in graph.file_symbols.get(rel, []):
         sym = graph.symbols.get(key)
         if not sym:
             continue
         sig_line = _declaration_line(lines, sym)
+        # Prefer the real declaration line when AST signature points at a chained call like `.post(`.
+        signature = sym.signature
+        if signature and signature.lstrip().startswith(".") and sig_line.strip():
+            signature = sig_line.strip()
         out.append({
             "name": sym.name,
             "kind": sym.kind,
             "lines": [sym.line_start, sym.line_end],
-            "signature": sym.signature,
-            "exported": bool(re.match(r"\s*export\b", sig_line)),
+            "signature": signature,
+            "exported": _is_symbol_exported(ext, sym, sig_line, lines),
         })
     return out[:_MAX_ITEMS]
 
@@ -455,26 +476,37 @@ def _compact_brief(brief: Dict[str, Any]) -> Dict[str, Any]:
         items = brief.get(key)
         if isinstance(items, list) and len(items) > _COMPACT_CALL_SITES:
             brief[key] = items[:_COMPACT_CALL_SITES] + [{"_omitted": len(items) - _COMPACT_CALL_SITES}]
+    # Trim noisy textLevel hits first (max 5, 120-char snippet) so skeleton stays useful.
     call_sites = brief.get("callSites")
     if isinstance(call_sites, dict):
-        for key in ("graph", "textLevel"):
-            items = call_sites.get(key)
-            if isinstance(items, list) and len(items) > _COMPACT_CALL_SITES:
-                call_sites[key] = items[:_COMPACT_CALL_SITES] + [{"_omitted": len(items) - _COMPACT_CALL_SITES}]
+        tl = call_sites.get("textLevel")
+        if isinstance(tl, list):
+            trimmed_tl = []
+            for item in tl[:5]:
+                if isinstance(item, dict) and isinstance(item.get("text"), str) and len(item["text"]) > 120:
+                    trimmed_tl.append({**item, "text": item["text"][:120]})
+                else:
+                    trimmed_tl.append(item)
+            if len(tl) > 5:
+                trimmed_tl.append({"_omitted": len(tl) - 5})
+            call_sites["textLevel"] = trimmed_tl
+        gr = call_sites.get("graph")
+        if isinstance(gr, list) and len(gr) > _COMPACT_CALL_SITES:
+            call_sites["graph"] = gr[:_COMPACT_CALL_SITES] + [{"_omitted": len(gr) - _COMPACT_CALL_SITES}]
     skeleton = str(brief.get("skeleton") or "")
     if len(skeleton) > _COMPACT_SKELETON_CHARS:
         skeleton = skeleton[:_COMPACT_SKELETON_CHARS] + "\n// [brief: skeleton truncated; pass verbose=true for the full view]"
         brief["skeleton"] = skeleton
     suffix = "\n// [brief: skeleton truncated]"
     for _ in range(16):
-        raw_json = json.dumps(brief, ensure_ascii=False)
+        raw_json = json.dumps(brief, ensure_ascii=False, separators=(",", ":"))
         if len(raw_json) <= _COMPACT_BRIEF_BYTES:
             break
         current = str(brief.get("skeleton") or "")
-        if len(current) <= 1000:
+        if len(current) <= 2500:
             break
         over = len(raw_json) - _COMPACT_BRIEF_BYTES
-        keep = max(200, len(current) - max(over, 1000) - len(suffix))
+        keep = max(2500, len(current) - max(over, 500) - len(suffix))
         candidate = current[:keep] + suffix
         if len(candidate) >= len(current):
             break

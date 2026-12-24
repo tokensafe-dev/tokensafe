@@ -104,17 +104,19 @@ def resolve_messages_dir(root: str) -> Optional[str]:
     for cand in candidates:
         if _looks_like_catalog_dir(cand):
             return cand
-    # Bounded walk: depth 3, at most 200 directories.
+    # Bounded walk: depth 4, at most 400 directories, skipping vendor/cache trees.
+    _skip = {"node_modules", ".git", "dist", "build", ".bun-cache", ".claude", "backups", "graphify-out", ".tokensafe"}
     seen = 0
     for dirpath, dirnames, _files in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in _skip and not d.startswith(".git")]
         depth = dirpath[len(root):].count(os.sep)
-        if depth >= 3:
+        if depth >= 4:
             dirnames[:] = []
             continue
         for name in list(dirnames):
-            seen += 1
-            if seen > 200:
+            if seen > 400:
                 return None
+            seen += 1
             if name in CONFIG_NAMES:
                 cand = os.path.join(dirpath, name)
                 if _looks_like_catalog_dir(cand):
@@ -147,7 +149,7 @@ def _looks_like_catalog_dir(path: str) -> bool:
     for entry in items:
         if entry.is_file() and _flat_locale_stem(entry.name) is not None:
             return True
-    for sub in (d for d in items if d.is_dir()):
+    for sub in (d for d in items if d.is_dir() and _FLAT_LOCALE_STEM_RE.fullmatch(d.name)):
         try:
             with os.scandir(sub.path) as files:
                 for f in files:

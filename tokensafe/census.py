@@ -241,10 +241,18 @@ def run_census(
     dir_counts: Counter[str] = Counter()
     total = 0
 
+    _extra_ignored = {
+        ".bun-cache", ".worktrees", "graphify-out", ".vite", ".zcode",
+        "backups", "live-backup", "latest-backup", "database-backup",
+    }
     for dirpath, dirnames, filenames in os.walk(abs_root):
+        in_claude = os.path.basename(dirpath) == ".claude"
         dirnames[:] = [
             d for d in dirnames
-            if d not in DEFAULT_IGNORED_DIRS and not d.startswith(".git")
+            if d not in DEFAULT_IGNORED_DIRS
+            and d not in _extra_ignored
+            and not d.startswith(".git")
+            and not (in_claude and d == "worktrees")
         ]
         for fname in filenames:
             lang = language_for_path(fname)
@@ -262,6 +270,11 @@ def run_census(
                 top = rel.split("/", 1)[0] if "/" in rel else "."
                 dir_counts[top] += 1
 
+    for dname, dcount in dir_counts.items():
+        if dname in ("scratch", "backups") and dcount > 0:
+            exclude_counts[f"{dname}/**"] = dcount
+        elif dname == "scripts" and dcount > 200:
+            exclude_counts["scripts/**"] = dcount
     sorted_langs = [lang for lang, _ in lang_counts.most_common()]
     cfg = load_repo_graph_config(abs_root)
     repo_id = str(cfg.get("repo_id") or default_repo_id(abs_root))

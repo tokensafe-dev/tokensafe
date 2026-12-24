@@ -627,10 +627,11 @@ def _render_endpoint_slice(
     tracker: Any,
     max_lines: int = 160,
     fallback_on_miss: bool = False,
+    explicit_root: Optional[str] = None,
 ) -> Optional[str]:
     """Route → handler body in one response: path, line range, whole-file version."""
     verb, route = endpoint
-    root = fget("_workspace_root", _workspace_root)() or fget("safe_getcwd", safe_getcwd)()
+    root = explicit_root or fget("_workspace_root", _workspace_root)() or fget("safe_getcwd", safe_getcwd)()
     if not root:
         return None
     root = fget("os", os).path.abspath(root)
@@ -1403,8 +1404,13 @@ def _handle_smart_read_file_core(name: str, args: dict, tracker: Any, quota: dic
                 fget("_oumv_record_delegated", _oumv_record_delegated)(tracker, "observe", endpoint_target, 0, 0)
                 return {"content": [{"type": "text", "text":
                     f"// [TS: oumv observe L3 endpoint]\n{observed}"}], "_oumv_delegated": True}
+    explicit_root_early = (args.get("root") or args.get("project_path")
+                           or args.get("workspace_dir") or args.get("cwd"))
     if endpoint:
-        rendered = fget("_render_endpoint_slice", _render_endpoint_slice)(endpoint, path, tracker, fallback_on_miss=bool(path))
+        rendered = fget("_render_endpoint_slice", _render_endpoint_slice)(
+            endpoint, path, tracker, fallback_on_miss=bool(path),
+            explicit_root=str(explicit_root_early) if explicit_root_early else None,
+        )
         if rendered is not None:
             return {"content": [{"type": "text", "text": rendered}]}
 
@@ -1855,8 +1861,10 @@ def _handle_smart_read_file_core(name: str, args: dict, tracker: Any, quota: dic
             return {"isError": True, "content": [{"type": "text", "text": f"⚠️ {msg}"}]}
 
     # Deterministic OUMV-first routing on supported code files (skips CSS/docs/config/i18n).
-    # Resolves the enclosing repo root so containers of multiple repos delegate cleanly.
+    # Never replace an explicit symbol= request (caller wants the body, not a brief)
+    # and skip small files (<4 KB) where a direct read is faster and smaller than a brief.
     if (fget("_oumv_primary_mode", _oumv_primary_mode)() != "off" and not force_full
+            and not sym_clean
             and start_line is None and end_line is None
             and inc_deps and eff_dep_mode == "signature"
             and abs_path and fget("os", os).path.isfile(abs_path)
@@ -1874,15 +1882,16 @@ def _handle_smart_read_file_core(name: str, args: dict, tracker: Any, quota: dic
             # Back-compat fallback for tests patching `_oumv_supported_path` directly.
             if verdict.get("route") != "skip" or verdict.get("reason") == "unsupported-stack":
                 supported = fget("_oumv_supported_path", _oumv_supported_path)(oumv_ws, abs_path)
+        file_sz = fget("os", os).path.getsize(abs_path)
         live_bridge = fget("_oumv_live", _oumv_live)(oumv_ws) if supported else False
-        if supported and not live_bridge and verdict.get("route") == "live_eligible":
+        if supported and not live_bridge and verdict.get("route") == "live_eligible" and file_sz > 4096:
             try:
                 from tokensafe import dev_supervisor
                 dev_supervisor.ensure_live_runtime(oumv_ws, wait_sec=0.0, pkg=verdict.get("pkg"))
             except Exception as _ts_exc:
                 _ts_record_swallowed('mcp.read_tools', _ts_exc)
         warm = fget("_oumv_graph_warm", _oumv_graph_warm)(oumv_ws) if supported else False
-        if supported and read_mode == "static" and not warm:
+        if supported and read_mode == "static" and not warm and file_sz > 4096:
             try:
                 warm = bool(fget("_oumv_await_warm", _oumv_await_warm)(oumv_ws, 1.5))
             except Exception:

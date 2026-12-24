@@ -33,7 +33,7 @@ DEFAULT_FIXTURE_DIRS = frozenset({
 
 # v8: JS/TS dynamic imports & import.meta.glob; v9: Python submodule imports & decorator ranges;
 # v10: content_hash + scip_doc_hash on file_stats, provenance on edges.
-CACHE_SCHEMA_VERSION = 10
+CACHE_SCHEMA_VERSION = 11
 
 
 def load_graph_excludes(root: str):

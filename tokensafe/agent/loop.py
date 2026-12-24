@@ -41,6 +41,7 @@ Non-negotiable working rules:
 - Edit with apply_edits (exact string targets) and cite locations as path:line. Do not print whole files.
 - Run noisy commands (tests, builds) through run_helper(action="sanitize", command=...) so passing suites stay one line.
 - If a read returns a pointer to content you no longer have, re-read that symbol with force_full=true once; do not guess.
+- OUMV: call `oumv(action="status")` (no target) to inspect stack/live state; `oumv(action="brief", target="<file>")` REQUIRES a target. Use `smart_read_file(path=..., symbol=...)` when you need a function body.
 - Stop when the task is done and state what changed. Do not keep exploring to look thorough.
 """
 

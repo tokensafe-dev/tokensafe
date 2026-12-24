@@ -400,7 +400,19 @@ def _go_candidates(workspace: str) -> List[str]:
         dirs[:] = [d for d in dirs if d not in {"node_modules", ".git", "vendor", "testdata"}]
         if "main.go" in files and os.sep + "cmd" + os.sep in root + os.sep:
             candidates.append(os.path.join(root, "main.go"))
-    return [c for c in candidates if os.path.isfile(c)]
+    existing = [c for c in candidates if os.path.isfile(c)]
+    def _rank(p: str) -> tuple:
+        rel = os.path.relpath(p, workspace).replace("\\", "/").lower()
+        if rel == "main.go":
+            return (0, rel)
+        if "/api/" in rel or rel.startswith("cmd/api"):
+            return (1, rel)
+        if "/server/" in rel or rel.startswith("cmd/server"):
+            return (2, rel)
+        if "/worker" in rel or "/socket" in rel or "/backfill" in rel:
+            return (5, rel)
+        return (3, rel)
+    return sorted(existing, key=_rank)
 
 
 def find_go_entrypoint(workspace: str, framework: Optional[str] = None) -> Tuple[Optional[str], Optional[str]]:
@@ -457,8 +469,10 @@ def _go_anchor(source: str, framework: str) -> Optional[int]:
     return None
 
 
-def go_patch_state(workspace: str, root: str = ".") -> Dict[str, Any]:
-    path, framework = find_go_entrypoint(_app_root(workspace, root))
+def go_patch_state(workspace: str, root: str = ".", framework: Optional[str] = None) -> Dict[str, Any]:
+    fw_hint = framework if framework in ("gin", "chi") else None
+    path, detected_fw = find_go_entrypoint(_app_root(workspace, root), framework=fw_hint)
+    framework = detected_fw
     if not path:
         return {"patched": False, "entrypoint": None, "framework": None}
     with open(path, "r", encoding="utf-8") as f:
@@ -2875,10 +2889,12 @@ def plan(workspace: str) -> Dict[str, Any]:
                 "run": python_run_hint(workspace),
             })
         elif provider == "go":
-            state = go_patch_state(workspace, root)
-            if state.get("entrypoint") and (
-                framework == "net/http" or state.get("framework") in ("nethttp", "stdhttp")
-            ):
+            state = go_patch_state(workspace, root, framework=framework)
+            is_manual_nethttp = (
+                framework == "net/http"
+                or (framework not in ("chi", "gin", "echo", "fiber") and state.get("framework") in ("nethttp", "stdhttp"))
+            )
+            if is_manual_nethttp:
                 actions.append({
                     "kind": "go_manual_recipe",
                     "profile": "backend",

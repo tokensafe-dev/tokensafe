@@ -159,9 +159,12 @@ def _first_route_string(text: str) -> Optional[Tuple[str, int, int]]:
     handler parse.
     """
     for match in _STRING_LIT.finditer(text):
-        body = match.group("body")
+        body = match.group("body").strip()
         if body.startswith("/") and not body.startswith("//"):
             return body, match.start(), match.end()
+        go122 = re.match(r"^(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(/\S*)$", body)
+        if go122:
+            return go122.group(1), match.start(), match.end()
     return None
 
 
@@ -362,7 +365,10 @@ def find_registrations(
             continue
         scanned += 1
         if needle and needle not in text:
-            continue
+            tail_seg = [s for s in route.split("/") if s]
+            alt = ("/" + tail_seg[-1]) if tail_seg else ""
+            if not (rel.lower().endswith(".go") and alt and alt in text):
+                continue
         lines = text.splitlines()
         idx = 0
         while idx < len(lines):
@@ -376,6 +382,14 @@ def find_registrations(
                 idx += 1
                 continue
             hit_verb, hit_route, kind, handler, via, offset = parsed
+            if rel.lower().endswith(".go"):
+                from tokensafe.graph.routes import _go_chi_prefix_map, _enclosing_chi_prefix, _join_route
+                chi_spans = _go_chi_prefix_map(text)
+                if chi_spans:
+                    line_off = sum(len(l) + 1 for l in lines[:idx])
+                    chi_pref = _enclosing_chi_prefix(chi_spans, line_off)
+                    if chi_pref:
+                        hit_route = _join_route(chi_pref, hit_route)
             if match_all:
                 matched, exact = True, False
             else:

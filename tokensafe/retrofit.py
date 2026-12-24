@@ -585,6 +585,26 @@ def detect_project_stack(workspace_dir: str) -> Dict[str, Any]:
     for sub_dir in _iter_monorepo_package_dirs(workspace_dir):
         _scan_dir(sub_dir)
 
+    # Nested monorepo wrapper (e.g. workspace/monorepo/apps/*):
+    if not stack.get("frontend") and not stack.get("backend"):
+        try:
+            child_dirs = sorted(
+                os.path.join(workspace_dir, name)
+                for name in os.listdir(workspace_dir)
+                if not name.startswith(".")
+                and name not in ("node_modules", "dist", "build", "graphify-out", "backups")
+                and os.path.isdir(os.path.join(workspace_dir, name))
+            )
+        except OSError:
+            child_dirs = []
+        for child in child_dirs:
+            has_nested_layout = any(
+                os.path.isdir(os.path.join(child, d)) for d in ("apps", "packages", "services")
+            )
+            if has_nested_layout:
+                for sub_dir in _iter_monorepo_package_dirs(child):
+                    _scan_dir(sub_dir)
+
     return stack
 
 

@@ -879,6 +879,17 @@ def _resolve_project_root(args: dict) -> Tuple[Optional[str], Optional[str]]:
 
     # Check active workspace recorded by lifecycle hooks
     if active_ws and not fget("is_plugin_or_system_dir", is_plugin_or_system_dir)(active_ws) and fget("os", os).path.isdir(active_ws):
+        repo_children = fget("_multi_repo_children", _multi_repo_children)(active_ws)
+        if len(repo_children) == 1:
+            return fget("os", os).path.join(active_ws, repo_children[0]), None
+        if repo_children:
+            return None, (
+                f"Error: '{fget('os', os).path.basename(active_ws)}' is a folder of {len(repo_children)} "
+                f"repositories, not a project. Pass one of: "
+                + ", ".join(repo_children[:8])
+                + (" …" if len(repo_children) > 8 else "")
+                + f". Example: project_path='{fget('os', os).path.join(active_ws, repo_children[0])}'"
+            )
         return active_ws, None
 
     # Check environment variables

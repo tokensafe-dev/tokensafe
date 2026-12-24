@@ -39,6 +39,11 @@ def compact_detected_stack(stack: Dict[str, Any]) -> Dict[str, Any]:
         if key in stack
     }
     packages = stack.get("packages") or []
+    actionable_paths = {
+        str(r.get("path") or ".")
+        for r in packages
+        if isinstance(r, dict) and str(r.get("role") or "package") in _ACTIONABLE_ROLES
+    }
     rows: List[Dict[str, Any]] = []
     folded: Dict[str, Dict[str, Any]] = {}
     for row in packages:
@@ -47,6 +52,9 @@ def compact_detected_stack(stack: Dict[str, Any]) -> Dict[str, Any]:
         role = str(row.get("role") or "package")
         if role in _ACTIONABLE_ROLES:
             rows.append(_compact_row(row))
+            continue
+        # Dual-manifest dirs (e.g. go.mod + package.json) already appear in `packages`.
+        if str(row.get("path") or ".") in actionable_paths and not row.get("oumvSupported"):
             continue
         group = folded.setdefault(role, {"count": 0, "paths": [], "oumvSupported": False})
         group["count"] += 1

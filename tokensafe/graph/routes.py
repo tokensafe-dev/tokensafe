@@ -48,9 +48,11 @@ _BACKEND_ROUTE_PATTERNS = [
     # Java/Kotlin Spring: @GetMapping("/users"), @PostMapping(value = "/login"), @RequestMapping("/api")
     (re.compile(r'@(?:Get|Post|Put|Delete|Patch|Request)Mapping\(\s*(?:value\s*=\s*)?["\']([^"\']+)["\']', re.IGNORECASE), None),
     # Go Gin/Echo/Fiber: r.GET("/users", ...), router.POST('/login', ...)
-    (re.compile(r'\b(?:r|router|g|e|app)\.(?:GET|POST|PUT|DELETE|PATCH)\(\s*["\']([^"\']+)["\']'), None),
-    # Go net/http: http.HandleFunc("/users", ...)
-    (re.compile(r'http\.HandleFunc\(\s*["\']([^"\']+)["\']'), None),
+    (re.compile(r'\b(?:r|router|g|e|app|mux)\.(?:GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)\(\s*["\']([^"\']+)["\']'), None),
+    # Go chi: r.Get("/users", ...), mux.Post("/login", ...)
+    (re.compile(r'\b(?:r|router|g|e|app|mux|api|v1|sr)\.(?:Get|Post|Put|Delete|Patch|Head|Options)\(\s*["\'](/[^"\'?#]*)["\']'), None),
+    # Go 1.22+ net/http ServeMux: mux.HandleFunc("POST /api/auth", ...), mux.Handle("GET /api/player", ...)
+    (re.compile(r'\b(?:http|[A-Za-z_]\w*)\.(?:HandleFunc|Handle)\(\s*["\'](?:(?:GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)\s+)?(/[^"\'?#]*)["\']'), None),
     # C# ASP.NET Core: [HttpGet("/users")], [Route("api/users")]
     (re.compile(r'\[(?:Http(?:Get|Post|Put|Delete|Patch)|Route)\(\s*["\']([^"\']+)["\']'), None),
     # PHP Laravel: Route::get('/users', ...), Route::post('/login', ...)
@@ -132,6 +134,7 @@ def _join_route(prefix: str, route: str) -> str:
 _HTTP_METHOD_ANNOTATION_RE = re.compile(r'(?i)@(get|post|put|delete|patch)mapping\b')
 _HTTP_METHOD_BRACKET_RE = re.compile(r'(?i)\[\s*http(get|post|put|delete|patch)\b')
 _HTTP_METHOD_CALL_RE = re.compile(r'(?i)(?:\.|::)\s*(get|post|put|delete|patch|head|options)\s*\(')
+_GO122_METHOD_RE = re.compile(r'\(\s*["\'](GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)\s+/')
 
 
 def _match_http_method(matched_text: str) -> Optional[str]:
@@ -142,6 +145,9 @@ def _match_http_method(matched_text: str) -> Optional[str]:
     """
     if not matched_text:
         return None
+    m = _GO122_METHOD_RE.search(matched_text)
+    if m:
+        return m.group(1).upper()
     m = _HTTP_METHOD_ANNOTATION_RE.search(matched_text)
     if m:
         return m.group(1).upper()
@@ -183,9 +189,57 @@ def _normalize_route_path(p: str) -> str:
     _, ext = os.path.splitext(p)
     if ext.lower() in _STATIC_ASSET_EXTS:
         return ""
-    if p in ("/", "*", "/*"):
+    if p in ("/", "*", "/*", "/**", "/*/*"):
         return ""
     return p
+
+
+_TEST_ROUTE_RE = re.compile(r'(?:^|/)(?:tests?|__tests__|spec)(?:/|$)|(?:_test\.go|\.(?:test|spec)\.[a-z0-9]+)$', re.IGNORECASE)
+_SCRIPT_ROUTE_RE = re.compile(r'(?:^|/)scripts(?:/|$)', re.IGNORECASE)
+_FE_COMPONENT_EXTS = (".tsx", ".jsx", ".vue", ".svelte")
+_FE_COMPONENT_DIR_RE = re.compile(r'(?:^|/)(?:components|views|screens|hooks)(?:/|$)', re.IGNORECASE)
+_CHI_ROUTE_BLOCK_RE = re.compile(r'\b[A-Za-z_]\w*\.Route\(\s*["\'](/[^"\']*)["\']\s*,\s*func\s*\([^)]*\)\s*\{')
+
+
+def _go_chi_prefix_map(content: str) -> List[Tuple[int, int, str]]:
+    """Return (start_offset, end_offset, prefix) spans for Go chi `.Route("/p", func(...) { ... })` blocks."""
+    spans: List[Tuple[int, int, str]] = []
+    n = len(content)
+    for m in _CHI_ROUTE_BLOCK_RE.finditer(content):
+        prefix = m.group(1).strip()
+        brace_start = m.end() - 1
+        depth = 0
+        pos = brace_start
+        while pos < n:
+            ch = content[pos]
+            if ch in ('"', "'", '`'):
+                q = ch
+                pos += 1
+                while pos < n and content[pos] != q:
+                    pos += 2 if (q != '`' and content[pos] == '\\') else 1
+                pos += 1
+                continue
+            if ch == '/' and pos + 1 < n and content[pos + 1] == '/':
+                nl = content.find('\n', pos)
+                pos = n if nl < 0 else nl + 1
+                continue
+            if ch == '{':
+                depth += 1
+            elif ch == '}':
+                depth -= 1
+                if depth == 0:
+                    spans.append((brace_start, pos, prefix))
+                    break
+            pos += 1
+    return spans
+
+
+def _enclosing_chi_prefix(spans: List[Tuple[int, int, str]], offset: int) -> str:
+    prefix = ""
+    for start, end, seg in sorted(spans, key=lambda item: item[0]):
+        if start <= offset <= end:
+            prefix = _join_route(prefix, seg)
+    return prefix
 
 
 
@@ -210,6 +264,14 @@ class _GraphRoutesMixin:
         self.file_mounts[rel_path] = []
 
         norm_rel = rel_path.replace("\\", "/")
+        if _TEST_ROUTE_RE.search(norm_rel) or _SCRIPT_ROUTE_RE.search(norm_rel):
+            return
+        lower_rel = norm_rel.lower()
+        is_next_api = bool(_NEXT_APP_ROUTE_RE.match(norm_rel) or _NEXT_PAGES_ROUTE_RE.match(norm_rel))
+        skip_backend_patterns = (
+            lower_rel.endswith(_FE_COMPONENT_EXTS)
+            or (bool(_FE_COMPONENT_DIR_RE.search(norm_rel)) and not is_next_api and not lower_rel.endswith(".go"))
+        )
 
         class_prefix = ""
         m_prefix = _CONTROLLER_PREFIX_RE.search(content)
@@ -260,12 +322,13 @@ class _GraphRoutesMixin:
 
         # 2. Backend route definitions
         nl_offsets: Optional[List[int]] = None  # built on the first match
+        chi_spans = _go_chi_prefix_map(content) if lower_rel.endswith(".go") else []
         same_file_mounts: Dict[str, List[str]] = {}
         if not file_prefix:
             for (prefix, ident, module) in self.file_mounts[rel_path]:
                 if module == ".":
                     same_file_mounts.setdefault(ident, []).append(prefix)
-        for rx, _default_method in _BACKEND_ROUTE_PATTERNS:
+        for rx, _default_method in (() if skip_backend_patterns else _BACKEND_ROUTE_PATTERNS):
             for match in rx.finditer(content):
                 route_raw = match.group(1)
                 if class_prefix and not route_raw.startswith(class_prefix):
@@ -274,6 +337,10 @@ class _GraphRoutesMixin:
                     full_route = route_raw
                 if file_prefix:
                     full_route = _join_route(file_prefix, full_route)
+                if chi_spans:
+                    chi_prefix = _enclosing_chi_prefix(chi_spans, match.start())
+                    if chi_prefix:
+                        full_route = _join_route(chi_prefix, full_route)
                 # Same-file mount: app.use("/api", router) prefixes only the routes
                 # declared on `router`, so app.get("/health") in the same file keeps
                 # its own path. A mounted route is not addressable unprefixed, so

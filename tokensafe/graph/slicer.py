@@ -92,14 +92,20 @@ class _GraphSlicerMixin:
                         in_degree += 1
 
             raw_centrality = in_degree * 2 + out_degree
+            norm_p = rel_path.replace("\\", "/")
+            is_script_or_tool = bool(
+                norm_p.startswith(("scripts/", "tools/")) or "/scripts/" in norm_p or "/tools/" in norm_p
+            )
             if has_prod_files and _is_test_file(rel_path):
                 rank_score = raw_centrality * 0.1
             elif has_prod_files and _is_generated_file(rel_path):
                 rank_score = raw_centrality * 0.01
+            elif has_prod_files and is_script_or_tool:
+                rank_score = raw_centrality * 0.05
             elif has_prod_files and in_degree == 0:
                 rank_score = raw_centrality * 0.15
             else:
-                rank_score = float(in_degree * 3 + out_degree)
+                rank_score = float(in_degree * 4 + out_degree)
             scores[rel_path] = {
                 "file": rel_path,
                 "centrality": raw_centrality,
@@ -655,7 +661,12 @@ class _GraphSlicerMixin:
         if not god_nodes:
             return ""
         # In multi-file projects, Core Hubs must have incoming dependents (dependents > 0)
-        hubs = [g for g in god_nodes if g.get("dependents", 0) > 0]
+        # and are ordered by dependents descending so "(N deps)" matches the hub ranking.
+        hubs = sorted(
+            (g for g in god_nodes if g.get("dependents", 0) > 0),
+            key=lambda g: (g.get("dependents", 0), g.get("centrality", 0)),
+            reverse=True,
+        )
         nodes_to_show = hubs[:4] if hubs else god_nodes[:4]
         items = [f"{g['file']} ({g['dependents']} deps)" for g in nodes_to_show]
         return f"[TokenSafe Architecture Map | Core Hubs: {', '.join(items)}]"
@@ -944,15 +955,25 @@ class _GraphSlicerMixin:
         in the graph; an empty `directDependents` must not read as "no
         consumers". Every hit is labelled probable, never confirmed.
         """
+        _generic_stems = frozenset({
+            "index", "main", "mod", "init", "server", "store", "room", "api",
+            "health", "routes", "router", "app", "utils", "types", "config",
+            "client", "styles", "constants", "errors", "setup", "schema",
+            "helpers", "common", "base", "middleware", "lib", "core", "service",
+        })
         token = os.path.basename((name or "").replace("\\", "/")).rsplit(".", 1)[0]
         token = re.sub(r"[^A-Za-z0-9_$]", "", token)
+        norm_target = (target_file or "").replace("\\", "/")
+        skip_scripts = norm_target.startswith(("src/", "apps/", "internal/", "packages/", "cmd/"))
         indexed = [
             p
             for p in sorted(set(self.file_stats) | set(self.file_symbols))
-            if p != target_file and not _is_generated_asset(p, os.path.basename(p))
+            if p != target_file
+            and not _is_generated_asset(p, os.path.basename(p))
+            and not (skip_scripts and (p.replace("\\", "/").startswith("scripts/") or "/scripts/" in p.replace("\\", "/")))
         ]
         total = len(indexed)
-        if len(token) < 3 or not indexed:
+        if len(token) < 4 or token.lower() in _generic_stems or not indexed:
             return [], {"scanned_files": 0, "total_files": total, "partial": False}
         word_re = re.compile(rf"(?<![\w$]){re.escape(token)}(?![\w$])")
         jsx_re = re.compile(rf"<\s*{re.escape(token)}(?=[\s/>])")
@@ -982,6 +1003,9 @@ class _GraphSlicerMixin:
                 continue
             scanned += 1
             for line_no, line in enumerate(lines, 1):
+                stripped = line.lstrip()
+                if stripped.startswith(("//", "#", "*", "/*")):
+                    continue
                 if not word_re.search(line):
                     continue
                 if jsx_re.search(line):

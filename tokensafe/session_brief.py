@@ -331,10 +331,14 @@ def _activation(workspace: str, stack: Dict[str, Any]) -> List[str]:
         elif framework in ("fastapi", "starlette"):
             hints.append('activate backend: `pip install "tokensafe-backend-python @ git+https://github.com/tokensafe-dev/tokensafe-backend.git#subdirectory=python"` then run the server via `tokensafe run-backend ...`')
         elif item.get("provider") in ("node", "elysia", "bun"):
-            hints.append(
-                f"activate {profile}: `npm install -D tokensafe-backend-node@{BACKEND_NPM_VERSION}` "
-                "then `tokensafe inject` (reversible)"
-            )
+            pms = set((stack or {}).get("package_managers") or [])
+            if "bun" in pms or item.get("provider") in ("elysia", "bun"):
+                install_cmd = f"bun add -d tokensafe-backend-node@{BACKEND_NPM_VERSION}"
+            elif "pnpm" in pms:
+                install_cmd = f"pnpm add -D tokensafe-backend-node@{BACKEND_NPM_VERSION}"
+            else:
+                install_cmd = f"npm install -D tokensafe-backend-node@{BACKEND_NPM_VERSION}"
+            hints.append(f"activate {profile}: `{install_cmd}` then `tokensafe inject` (reversible)")
         elif item.get("provider") == "dotnet":
             hints.append("activate backend: `tokensafe inject` (adds the TokenSafe.Oumv.AspNetCore package and one reversible block)")
         elif item.get("provider") == "go":

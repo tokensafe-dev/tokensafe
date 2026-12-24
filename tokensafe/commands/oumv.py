@@ -248,7 +248,8 @@ def handle_oumv(command: str, args: List[str], cli: Any) -> None:
             state = "✔ ready" if item["ready"] else "○ not ready"
             live = " (live)" if item["live"] else (" (stale runtime)" if item.get("stale") else "")
             label = slot if item.get("profile", slot) == slot else f"{slot}->{item['profile']}"
-            print(f"  Adapter {label:<10}             {state}{live}: {item['provider']}/{item['framework']} — {item['evidence']}")
+            evidence = "zero-footprint dev bridge active" if (item["ready"] and item["live"] and "missing" in str(item.get("evidence") or "")) else item["evidence"]
+            print(f"  Adapter {label:<10}             {state}{live}: {item['provider']}/{item['framework']} — {evidence}")
         print(f"  Ready for agent:                  {'✔ yes' if doc.get('ready_for_agent') else '○ no'}")
         for reason in doc.get('blocking') or []:
             print(f"    - {reason}")
@@ -496,7 +497,6 @@ def handle_eval(command: str, args: List[str], cli: Any) -> None:
 
     def _eval_usage() -> str:
         return (
-            "\n  tokensafe eval --tasks FILE [--repo DIR]... [--repos a,b]"
             "\n  tokensafe eval --tasks FILE [--repo DIR]... [--repos a,b]"
             "\n              [--arms plain,default,lean,default+skel] [--runs N] [--max-steps N] [--sequential]"
             "\n              [--budget USD] [--model M] [--rule FILE]... [--publish [--publish-dir DIR]]"

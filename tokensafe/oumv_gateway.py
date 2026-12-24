@@ -1496,7 +1496,11 @@ class OUMVGateway:
 
         def _role_block(connected: Optional[Dict[str, Any]], stack: Dict[str, Any]) -> Dict[str, Any]:
             if connected:
-                block = dict(connected)
+                _secret_keys = ("sessionToken", "authToken", "session_token", "auth_token")
+                has_tok = any(connected.get(k) for k in _secret_keys)
+                block = {k: v for k, v in connected.items() if k not in _secret_keys}
+                if has_tok:
+                    block["authenticated"] = True
                 block["status"] = "LIVE"
                 block.setdefault("tip", "Live DevServer connected.")
                 return block
@@ -1986,6 +1990,26 @@ class OUMVGateway:
                 report["evidence"] = {"provenance": "static", "confidence": "confirmed", "sourceAdapter": "tokensafe-graph-engine"}
 
             return report
+
+        # Alias `why_state` -> `causality` for parity with OUMV protocol docs.
+        if query == "why_state":
+            return cls.understand(query="causality", target=target, runtime=runtime,
+                                  workspace_dir=workspace_dir, path=path, request_id=request_id)
+
+        # Static outgoing dependencies for a file/symbol (`dependencies` query).
+        if query == "dependencies":
+            rel = graph._as_repo_rel(target or path or "")
+            file_node = f"file:{rel}"
+            deps = sorted(t[5:] for t in graph.edges.get(file_node, set()) if isinstance(t, str) and t.startswith("file:"))
+            return {
+                "query": "dependencies",
+                "target": rel,
+                "mode": "STATIC_DEPENDENCIES",
+                "dependencies": deps[:50],
+                "total": len(deps),
+                "truncated": len(deps) > 50,
+                "evidence": {"provenance": "static", "confidence": "confirmed", "sourceAdapter": "tokensafe-graph-engine"},
+            }
 
         # Static L2 flow (offline contract): handler -> callees -> literal route.
         if query == "flow":
@@ -3224,8 +3248,34 @@ class OUMVGateway:
 
     # 6. Tool: oumv_graph — unified cross-stack intelligence graph (spec §11)
     @classmethod
-    def graph(cls, query: str = "overview", target: Optional[str] = None, workspace_dir: Optional[str] = None) -> Any:
+    def graph(
+        cls,
+        query: str = "overview",
+        target: Optional[str] = None,
+        workspace_dir: Optional[str] = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> Any:
         """Unified & federated graph over static + contract + runtime evidence."""
+        ws = workspace_dir or get_active_workspace()
+        q = (query or "overview").strip()
+
+        # Refuse unguarded full scans of multi-repo containers (prevents 30s timeouts).
+        if ws and q != "federated":
+            try:
+                from tokensafe.mcp._shared import _multi_repo_children
+                children = _multi_repo_children(ws)
+            except Exception:
+                children = []
+            if len(children) >= 2:
+                return {
+                    "mode": "UNIFIED_CROSS_STACK_GRAPH",
+                    "error": "MULTI_REPO_CONTAINER",
+                    "workspace": ws,
+                    "repos": children,
+                    "hint": "This directory is a folder of multiple repositories. Pass workspace_dir='<repo>' for one repo or query='federated'.",
+                }
+
         fe, be = cls.get_endpoints(workspace_dir=workspace_dir)
         svcs = cls.list_services(workspace_dir=workspace_dir)
         from tokensafe.cross_stack import (
@@ -3236,27 +3286,39 @@ class OUMVGateway:
             who_depends_on,
         )
 
-        ws = workspace_dir or get_active_workspace()
-
-        q = (query or "overview").strip()
         if q == "federated":
-            return build_federated_graph(workspace_dir=ws, services=svcs, rpc_call=cls._rpc_call)
-        if q == "who_depends_on":
+            g = build_federated_graph(workspace_dir=ws, services=svcs, rpc_call=cls._rpc_call)
+        elif q == "who_depends_on":
             full = build_unified_graph(workspace_dir=ws, fe=fe, be=be, services=svcs, rpc_call=cls._rpc_call)
             return who_depends_on(target or "", full)
-        if q == "impact":
+        elif q == "impact":
             full = build_unified_graph(workspace_dir=ws, fe=fe, be=be, services=svcs, rpc_call=cls._rpc_call)
             return impact_from_graph(target or "", full)
-
-        if ws and discover_federated_repos(ws):
+        elif ws and discover_federated_repos(ws):
             g = build_federated_graph(workspace_dir=ws, services=svcs, rpc_call=cls._rpc_call)
         else:
             g = build_unified_graph(workspace_dir=ws, fe=fe, be=be, services=svcs, rpc_call=cls._rpc_call)
+
         if target:
             t = target.lower()
-            g["nodes"] = [n for n in g["nodes"] if t in str(n).lower()][:50]
-            g["edges"] = [e for e in g["edges"] if t in (e["source"] + e["target"]).lower()][:50]
+            g["nodes"] = [n for n in g.get("nodes", []) if t in str(n).lower()]
+            g["edges"] = [e for e in g.get("edges", []) if t in (str(e.get("source", "")) + str(e.get("target", ""))).lower()]
             g["filteredBy"] = target
+
+        lim = max(1, min(int(limit or 50), 200))
+        off = max(0, int(offset or 0))
+        all_nodes = g.get("nodes") or []
+        all_edges = g.get("edges") or []
+        total_nodes = len(all_nodes)
+        total_edges = len(all_edges)
+        if total_nodes > lim or total_edges > lim or off > 0:
+            g["nodes"] = all_nodes[off:off + lim]
+            g["edges"] = all_edges[off:off + lim]
+            g["totalNodes"] = total_nodes
+            g["totalEdges"] = total_edges
+            g["truncated"] = (off + lim < total_nodes) or (off + lim < total_edges)
+            if g["truncated"]:
+                g["nextCursor"] = off + lim
         return g
 
     # 7. Tool: oumv index — repo-wide symbol search (spec §14, optional extension)
