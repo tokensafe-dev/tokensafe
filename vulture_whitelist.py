@@ -14,8 +14,10 @@ from tokensafe.read_baseline import store, was_read
 from tokensafe.repo_layout import (
     CACHE_SCHEMA_VERSION,
     CODE_EXTS,
+    DEFAULT_FIXTURE_DIRS,
     DEFAULT_IGNORED_DIRS,
     IGNORED_EXTS,
+    load_graph_excludes,
 )
 from tokensafe.review_contracts import (
     ACTOR_TYPES,
@@ -45,6 +47,7 @@ _KEEP = (
     ACTOR_TYPES,
     CACHE_SCHEMA_VERSION,
     CODE_EXTS,
+    DEFAULT_FIXTURE_DIRS,
     DEFAULT_IGNORED_DIRS,
     IGNORED_EXTS,
     UNIFIED_TOKENSAFE_RULE,
@@ -64,7 +67,8 @@ _KEEP = (
     is_vision_mime,
     mark_wiring_notice_seen,
     normalize_route,
-    outcome_problems,
+    is_vision_mime,
+    load_graph_excludes,
     outcome_record,
     primary_client_root,
     read_payload,
