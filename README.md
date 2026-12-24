@@ -276,20 +276,20 @@ Every TokenSafe savings event is labelled **`measured`** (the model received few
 
 ### Real-repository benchmark
 
-Fifteen popular repositories across 10+ languages, cloned at HEAD. Scenarios are pre-registered before measurement; every token is counted with a calibrated BPE tokenizer on real bytes; deterministic **zero-loss gates** disqualify any scenario whose output would drop the target symbol or fail to parse. Selected rows from a 197-scenario pass (195 passed their gates; 2 gate failures and skipped cases are published with reasons in the full table):
+Fifteen popular repositories across 10+ languages, cloned at HEAD. Scenarios are pre-registered before measurement; every token is counted with a calibrated BPE tokenizer on real bytes; deterministic **zero-loss gates** disqualify any scenario whose output would drop the target symbol or fail to parse. Selected rows from a 225-scenario pass (197 passed their gates, 0 gate failures, and 28 skipped cases are published with reasons in the full table):
 
 | Repo | Scenario | Baseline tokens | TokenSafe tokens | Reduction | Gate |
 |---|---|---:|---:|---:|:---|
-| lodash (JS) | Symbol read (AST skeleton) | 515,843 | **849** | **-99.8%** | PASS |
-| lodash (JS) | Architecture discovery | 538,481 | **175** | **-100.0%** | PASS |
-| fastapi (Py) | Architecture discovery | 139,037 | **171** | **-99.9%** | PASS |
+| lodash (JS) | Symbol read (AST skeleton) | 460,083 | **1,225** | **-99.7%** | PASS |
+| lodash (JS) | Architecture discovery | 480,739 | **162** | **-100.0%** | PASS |
+| fastapi (Py) | Architecture discovery | 110,033 | **166** | **-99.8%** | PASS |
 | fastapi (Py) | Junk-read guard (`uv.lock`) | 375,986 | **866** | **-99.8%** | PASS |
 | flask (Py) | Symbol read (AST skeleton) | 18,864 | **3,489** | **-81.5%** | PASS |
 | rich (Py) | Multi-turn + repeat reads | 80,036 | **11,618** | **-85.5%** | PASS |
 | flask (Py) | Secret guard (`cat .env` denied) | 153 | **82** | **-46.4%** | PASS |
-| flask (Py) | KV-cache 10-turn bill | 520,666 | 120,727 | -76.8% | PASS |
+| flask (Py) | KV-cache 10-turn bill | 518,238 | 120,484 | -76.8% | PASS |
 
-Aggregate: **~23.5M measured tokens saved** across the 197 gated scenarios. Clean test suites honestly score low (single digits %), and whole-repo API surfaces can score worse than a hub crawl — those rows say so. Reproduce with:
+Aggregate: **~18.2M measured tokens saved** (22.8M → 4.58M, -79.9%) across the 197 gate-passing scenarios (0 gate failures, 28 skipped). Already dense inputs honestly score low (median 2.3% for git diff churn and 1.2% for test output), and those rows are published as-is. Reproduce with:
 
 ```bash
 tokensafe bench --real                        # all 15 pre-registered repositories
