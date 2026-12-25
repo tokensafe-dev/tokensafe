@@ -652,7 +652,7 @@ def handle_scoped_search(name: str, args: dict, tracker: Any, quota: dict, is_qu
         if pack_text:
             md_text = pack_text
     elif (
-        include_mode == "inline"
+        include_mode in ("inline", "auto")
         and fget("os", os).environ.get("TOKENSAFE_INLINE_SEARCH", "1").strip().lower() not in ("0", "false", "no", "off")
         and res.get("matches")
     ):

@@ -364,6 +364,8 @@ COMMANDS: Tuple[Command, ...] = (
        _MT, "tokensafe mcp [list | disable NAME | enable NAME | wrap|unwrap [NAME|--all]]"),
     _c("mcp-proxy", "Run the MCP stdio proxy in front of a server command.",
        _MT, "tokensafe mcp-proxy -- <command...>", aliases=("mcp_proxy",)),
+    _c("gateway", "Multi-server MCP gateway (mcp_discover/mcp_call) with lazy spawn & compaction.",
+       _MT, "tokensafe gateway [serve | wrap <config> [--dry-run] | list | discover]"),
     _c("proxy", "Local LLM proxy: on/off/status or foreground port.",
        _MT, "tokensafe proxy [on | off | status | --port N | PORT]"),
     _c("redact", "Redact secrets from stdin (used by command rewrites and wrap).",

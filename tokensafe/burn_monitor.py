@@ -28,13 +28,23 @@ _MODEL_MULTIPLIERS: List[Tuple[str, Tuple[float, float, float]]] = [
     ("glm-5.3", (6.9, 1.7, 24.0)),
     ("glm-5.4", (4.6, 1.1, 16.0)),
     ("glm-5", (4.6, 1.1, 16.0)),
+    ("claude-opus", (5.0, 0.50, 25.0)),
+    ("claude-sonnet", (3.0, 0.30, 15.0)),
+    ("claude-haiku", (0.80, 0.08, 4.0)),
     ("claude", (1.25, 0.10, 5.0)),
+    ("deepseek-reasoner", (0.55, 0.14, 2.19)),
+    ("deepseek-chat", (0.27, 0.07, 1.10)),
     ("deepseek", (1.0, 0.10, 2.0)),
-    ("gpt-5", (1.0, 0.10, 4.0)),
+    ("gpt-5-mini", (0.25, 0.025, 2.0)),
+    ("gpt-5", (1.25, 0.125, 10.0)),
+    ("gpt-4.1-mini", (0.40, 0.10, 1.6)),
+    ("gpt-4.1", (2.0, 0.50, 8.0)),
     ("gpt-4", (1.0, 0.50, 4.0)),
     ("o1", (1.0, 0.50, 4.0)),
     ("o3", (1.0, 0.25, 4.0)),
     ("o4", (1.0, 0.25, 4.0)),
+    ("gemini-2.5-flash", (0.30, 0.075, 2.5)),
+    ("gemini-2.5-pro", (1.25, 0.31, 10.0)),
     ("gemini", (1.0, 0.25, 4.0)),
 ]
 
@@ -196,7 +206,11 @@ def plan_epoch_rollover(
     # Dry-run all folding stages with force_fold=True so individual ROI gates
     # don't veto a piece of a jointly profitable epoch rollover.
     try:
-        from tokensafe.result_ledger import fold_tool_results, fold_user_images
+        from tokensafe.result_ledger import collapse_superseded_reads, fold_tool_results, fold_user_images
+        work, s_sup = collapse_superseded_reads(work, frozen_from=frozen_from, keep_recent=keep_recent, record_metrics=False)
+        if s_sup.get("saved_tokens"):
+            total_saved += int(s_sup["saved_tokens"])
+            breakdown["superseded_reads"] = int(s_sup.get("collapsed") or 0)
         work, s_led = fold_tool_results(
             work, model=model, provider=provider, cache_warm=False, force_fold=True, frozen_from=frozen_from
         )

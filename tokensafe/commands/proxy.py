@@ -452,6 +452,51 @@ def handle_mcp_proxy(command: str, args: List[str], cli: Any) -> None:
     run_proxy(target_args)
 
 
+def handle_gateway(command: str, args: List[str], cli: Any) -> None:
+    """CLI entrypoint for `tokensafe gateway [serve|wrap|list|discover]`."""
+    json = cli.json
+    sub_args = list(args[1:])
+    action = sub_args[0].lower() if sub_args and not sub_args[0].startswith("-") else "serve"
+    rest = sub_args[1:] if sub_args and sub_args[0].lower() == action else sub_args
+
+    config_path = None
+    if "--config" in rest:
+        cidx = rest.index("--config")
+        if cidx + 1 < len(rest):
+            config_path = rest[cidx + 1]
+            rest = rest[:cidx] + rest[cidx + 2:]
+
+    from tokensafe.mcp_gateway import (
+        MCPGateway,
+        default_gateway_config_path,
+        load_gateway_config,
+        serve_gateway_stdio,
+        wrap_client_config,
+    )
+    if action == "serve":
+        serve_gateway_stdio(config_path=config_path)
+    elif action == "list":
+        servers = load_gateway_config(config_path)
+        print(json.dumps({"config": config_path or default_gateway_config_path(), "servers": sorted(servers.keys())}, indent=2))
+    elif action == "discover":
+        servers = load_gateway_config(config_path)
+        gw = MCPGateway(servers=servers)
+        try:
+            cat = gw.discover_all(persist=True)
+            print(json.dumps({k: len(v) for k, v in cat.items()}, indent=2))
+        finally:
+            gw.close()
+    elif action == "wrap":
+        dry_run = "--dry-run" in rest
+        targets = [a for a in rest if not a.startswith("-")]
+        if not targets:
+            raise SystemExit("Usage: tokensafe gateway wrap <client-mcp-config.json> [--config gateway.json] [--dry-run]")
+        res = wrap_client_config(targets[0], gateway_config_path=config_path, dry_run=dry_run)
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+    else:
+        raise SystemExit(f"Unknown gateway subcommand '{action}'. Use: serve | wrap | list | discover")
+
+
 def handle_team_cloud(command: str, args: List[str], cli: Any) -> None:
     sys, os, re, json, shutil, shlex, subprocess, time = (
         cli.sys, cli.os, cli.re, cli.json, cli.shutil, cli.shlex, cli.subprocess, cli.time

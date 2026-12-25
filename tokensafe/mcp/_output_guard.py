@@ -334,6 +334,36 @@ def _fold_text_for_guard(
     return folded
 
 
+_ADAPTIVE_CTX_USED_PCT: Optional[float] = None
+
+
+def set_adaptive_ctx_used_pct(used_pct: Optional[float]) -> None:
+    """Update the lightweight cached context-window utilization percentage."""
+    global _ADAPTIVE_CTX_USED_PCT
+    _ADAPTIVE_CTX_USED_PCT = float(used_pct) if used_pct is not None else None
+
+
+def _effective_max_bytes(base_max_bytes: int) -> int:
+    """Adaptive Output Guard: shrink max_bytes as context window fills up."""
+    import os
+    if str(os.environ.get("TOKENSAFE_ADAPTIVE_GUARD", "1")).strip().lower() in ("0", "false", "no", "off"):
+        return base_max_bytes
+    pct = _ADAPTIVE_CTX_USED_PCT
+    raw_env = os.environ.get("TOKENSAFE_CTX_USED_PCT", "").strip()
+    if raw_env:
+        try:
+            pct = float(raw_env)
+        except ValueError:
+            pass
+    if pct is None:
+        return base_max_bytes
+    if pct >= 75.0:
+        return min(base_max_bytes, 3400)
+    if pct >= 50.0:
+        return min(base_max_bytes, 5200)
+    return base_max_bytes
+
+
 def _cap_mcp_output_size(
     result: Any,
     tool_name: str = "tool",
@@ -346,6 +376,7 @@ def _cap_mcp_output_size(
     bytes the JSON-RPC envelope will actually carry (JSON-escaped), leaving a
     fixed headroom for the envelope itself.
     """
+    max_bytes = _effective_max_bytes(max_bytes)
     if not isinstance(result, dict):
         return result
     content = result.get("content")

@@ -1373,8 +1373,70 @@ def _catalog_key_filter(args: dict) -> List[str]:
     return [part.strip() for part in str(raw).replace("\n", ",").split(",") if part.strip()][:64]
 
 
+def _find_mapped_test_file(abs_path: str, root: str) -> str:
+    """Cheap os.path.isfile lookup for the mapped test file (zero subprocess)."""
+    if not abs_path or not root:
+        return ""
+    base = os.path.basename(abs_path)
+    stem, ext = os.path.splitext(base)
+    ext = ext.lower()
+    if ext not in (".py", ".ts", ".tsx", ".js", ".jsx", ".go"):
+        return ""
+    if stem.startswith("test_") or stem.endswith(("_test", ".test", ".spec")):
+        return ""
+    parent = os.path.dirname(abs_path)
+    cands = []
+    if ext == ".py":
+        cands = [
+            os.path.join(root, "tests", f"test_{stem}.py"),
+            os.path.join(parent, f"test_{stem}.py"),
+        ]
+    elif ext == ".go":
+        cands = [os.path.join(parent, f"{stem}_test.go")]
+    else:
+        cands = [
+            os.path.join(parent, f"{stem}.test{ext}"),
+            os.path.join(parent, f"{stem}.spec{ext}"),
+            os.path.join(parent, "__tests__", f"{stem}.test{ext}"),
+        ]
+    for cand in cands:
+        if os.path.isfile(cand):
+            try:
+                return os.path.relpath(os.path.realpath(cand), os.path.realpath(root)).replace("\\", "/")
+            except Exception:
+                return cand
+    return ""
+
+
 def handle_smart_read_file(name: str, args: dict, tracker: Any, quota: dict, is_quota_exceeded: bool) -> dict:
     result = _handle_smart_read_file_core(name, args, tracker, quota, is_quota_exceeded)
+    try:
+        if isinstance(result, dict) and not result.get("isError") and not result.get("_oumv_delegated"):
+            content = result.get("content")
+            if isinstance(content, list) and content and isinstance(content[0], dict):
+                txt = str(content[0].get("text") or "")
+                raw_p = str((args or {}).get("path") or "").strip()
+                if raw_p and "// test:" not in txt[:300] and txt and not txt.startswith("// [TS: unchanged"):
+                    root = str((args or {}).get("root") or (args or {}).get("cwd") or fget("_workspace_root", _workspace_root)() or "")
+                    if root:
+                        abs_p = raw_p if os.path.isabs(raw_p) else os.path.join(root, raw_p)
+                        rel_test = _find_mapped_test_file(abs_p, root)
+                        if rel_test:
+                            txt = f"// test: {rel_test}\n" + txt
+                            if (args or {}).get("with_tests"):
+                                try:
+                                    test_abs = os.path.join(root, rel_test)
+                                    with open(test_abs, "r", encoding="utf-8", errors="replace") as _tfh:
+                                        _tsrc = _tfh.read()
+                                    from tokensafe.skeletonizer import Skeletonizer
+                                    _tskel = Skeletonizer.skeletonize_code(_tsrc, os.path.splitext(rel_test)[1])
+                                    if _tskel:
+                                        txt += f"\n\n// [Mapped test skeleton: {rel_test}]\n{_tskel[:1500]}"
+                                except Exception:
+                                    pass
+                            content[0]["text"] = txt
+    except Exception:
+        pass
     hint = _oumv_read_hint(args if isinstance(args, dict) else {}, result)
     if hint:
         try:
@@ -1934,16 +1996,18 @@ def _handle_smart_read_file_core(name: str, args: dict, tracker: Any, quota: dic
                 supported = fget("_oumv_supported_path", _oumv_supported_path)(oumv_ws, abs_path)
         file_sz = fget("os", os).path.getsize(abs_path)
         live_bridge = fget("_oumv_live", _oumv_live)(oumv_ws) if supported else False
-        if supported and not live_bridge and verdict.get("route") == "live_eligible" and file_sz > 4096:
+        if supported and not live_bridge and verdict.get("route") == "live_eligible" and file_sz > 2048:
             try:
                 from tokensafe import dev_supervisor
                 dev_supervisor.ensure_live_runtime(oumv_ws, wait_sec=0.0, pkg=verdict.get("pkg"))
             except Exception as _ts_exc:
                 _ts_record_swallowed('mcp.read_tools', _ts_exc)
         warm = fget("_oumv_graph_warm", _oumv_graph_warm)(oumv_ws) if supported else False
-        if supported and read_mode == "static" and not warm and file_sz > 4096:
+        _min_warm_sz = 2048 if verdict.get("route") == "live_eligible" else 4096
+        if supported and read_mode == "static" and not warm and file_sz > _min_warm_sz:
             try:
-                warm = bool(fget("_oumv_await_warm", _oumv_await_warm)(oumv_ws, 0.05))
+                _warm_wait = float(fget("os", os).environ.get("TOKENSAFE_OUMV_WARM_WAIT_S", "0.35"))
+                warm = bool(fget("_oumv_await_warm", _oumv_await_warm)(oumv_ws, max(0.05, _warm_wait)))
             except Exception:
                 warm = False
         may_delegate = supported and read_mode != "off" and (
@@ -1968,8 +2032,14 @@ def _handle_smart_read_file_core(name: str, args: dict, tracker: Any, quota: dic
                     fget("_oumv_record_delegated", _oumv_record_delegated)(
                         tracker, "brief", rel_path, raw_tokens, brief_tokens,
                         provenance=prov)
+                    _occ_ver = ""
+                    try:
+                        _occ_ver = fget("route_index", route_index).file_version(abs_path) or ""
+                    except Exception:
+                        _occ_ver = ""
+                    _ver_tag = f" ver={_occ_ver}" if _occ_ver else ""
                     return {"content": [{"type": "text", "text":
-                        f"// [OUMV {prov} · brief {rel_path}]\n{brief_text}"}], "_oumv_delegated": True}
+                        f"// [OUMV {prov} · brief {rel_path}]{_ver_tag}\n{brief_text}"}], "_oumv_delegated": True}
 
     # Explicit line range (handles single-bound start_line or end_line as well as both)
     if start_line is not None or end_line is not None:

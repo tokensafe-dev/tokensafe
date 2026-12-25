@@ -259,7 +259,14 @@ def fold_catalog_results(
 
 
 def _compact_command_result(text: str) -> Optional[str]:
-    """Test summaries first (PASS: ...), build/docker/log compaction next, log-style head/tail otherwise."""
+    """Test failure clustering first, then summaries/build/lint/diff/docker/log compaction, head/tail otherwise."""
+    try:
+        from tokensafe.test_failure_compactor import compact_failing_test_output
+        compacted_tf, meta_tf = compact_failing_test_output(text, enable_delta=False)
+        if meta_tf.get("compacted") and compacted_tf and compacted_tf != text:
+            return compacted_tf
+    except Exception as _ts_exc:
+        _ts_record_swallowed('result_ledger', _ts_exc)
     try:
         from tokensafe.test_parsers import TestOutputParser
         compacted, was_test = TestOutputParser.compact(text)
@@ -267,6 +274,25 @@ def _compact_command_result(text: str) -> Optional[str]:
             return compacted
     except Exception as _ts_exc:
         _ts_record_swallowed('result_ledger', _ts_exc)
+    try:
+        from tokensafe.format_parsers.compiler_errors import CompilerErrorCompactor
+        if CompilerErrorCompactor.is_tsc_output(text):
+            compacted_tsc, was_tsc = CompilerErrorCompactor.compact_tsc(text)
+            if was_tsc:
+                return compacted_tsc
+        compacted_l, was_l = CompilerErrorCompactor.compact_linter_and_build(text)
+        if was_l:
+            return compacted_l
+    except Exception as _ts_exc:
+        _ts_record_swallowed('result_ledger', _ts_exc)
+    if "diff --git " in text[:2000] or "@@ -" in text[:2000]:
+        try:
+            from tokensafe.diff_slicer import DiffSlicer
+            compacted_diff, orig_d, new_d = DiffSlicer.slice_diff(text, max_context_lines=2)
+            if compacted_diff != text and new_d < orig_d:
+                return compacted_diff
+        except Exception as _ts_exc:
+            _ts_record_swallowed('result_ledger', _ts_exc)
     try:
         from tokensafe.build_parsers import BuildOutputParser
         compacted_b, was_b = BuildOutputParser.compact(text)
@@ -301,6 +327,30 @@ def _compact_command_result(text: str) -> Optional[str]:
 
 
 def _compact_generic_result(text: str) -> Optional[str]:
+    stripped = text.lstrip()
+    if stripped.startswith(("[", "{")):
+        try:
+            from tokensafe.format_parsers.json_tabular import JsonTabularReducer
+            compacted_jt, was_jt = JsonTabularReducer.reduce(text, min_bytes=1200)
+            if was_jt:
+                return compacted_jt
+        except Exception as _ts_exc:
+            _ts_record_swallowed('result_ledger', _ts_exc)
+    try:
+        from tokensafe.format_parsers.dom_compactor import DomCompactor
+        compacted_dom, was_dom = DomCompactor.reduce(text, min_bytes=1500)
+        if was_dom:
+            return compacted_dom
+    except Exception as _ts_exc:
+        _ts_record_swallowed('result_ledger', _ts_exc)
+    if "diff --git " in text[:2000]:
+        try:
+            from tokensafe.diff_slicer import DiffSlicer
+            compacted_diff, orig_d, new_d = DiffSlicer.slice_diff(text, max_context_lines=2)
+            if compacted_diff != text and new_d < orig_d:
+                return compacted_diff
+        except Exception as _ts_exc:
+            _ts_record_swallowed('result_ledger', _ts_exc)
     folded = _head_tail(text)
     return folded if folded != text else None
 
@@ -816,6 +866,125 @@ def fold_user_images(
                 original_tokens=stats["orig_tokens"],
                 optimized_tokens=stats["new_tokens"],
                 details={"folded": 0, "user_images_folded": stats["folded"]},
+                measurement="measured",
+            )
+        except Exception as _ts_exc:
+            _ts_record_swallowed('result_ledger', _ts_exc)
+
+    return messages, stats
+
+
+def _norm_superseded_path(raw: str) -> str:
+    p = str(raw or "").strip().replace("\\", "/")
+    while p.startswith("./"):
+        p = p[2:]
+    return p.lower() if p else ""
+
+
+def _edited_paths_from_args(tool_name: str, tool_args: Dict[str, Any]) -> List[str]:
+    from tokensafe.history_compactor import _EDIT_TOOLS, _EDIT_LIST_KEYS
+    if tool_name not in _EDIT_TOOLS or not isinstance(tool_args, dict):
+        return []
+    found: List[str] = []
+    single = _arg_value(tool_args, _PATH_KEYS)
+    if single:
+        found.append(single)
+    for lk in _EDIT_LIST_KEYS:
+        items = tool_args.get(lk)
+        if isinstance(items, list):
+            for item in items:
+                if isinstance(item, dict):
+                    p = _arg_value(item, _PATH_KEYS)
+                    if p:
+                        found.append(p)
+    return [_norm_superseded_path(p) for p in found if _norm_superseded_path(p)]
+
+
+def collapse_superseded_reads(
+    messages: List[Dict[str, Any]],
+    session_id: str = "proxy_session",
+    frozen_from: Optional[int] = None,
+    keep_recent: int = 4,
+    min_tokens: int = 300,
+    record_metrics: bool = True,
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """Collapse earlier read results for a path when a newer read or edit appears later."""
+    stats: Dict[str, Any] = {
+        "collapsed": 0,
+        "orig_tokens": 0,
+        "new_tokens": 0,
+        "saved_tokens": 0,
+    }
+    if not messages or not _env_flag("TOKENSAFE_SUPERSEDED_READ_COLLAPSE", "1"):
+        return messages, stats
+    call_map: Dict[str, Tuple[str, Dict[str, Any]]] = {}
+    last_touch_by_path: Dict[str, int] = {}
+    read_events: List[Tuple[int, str, str, str]] = []  # (idx, norm_path, display_path, raw_text)
+    read_set = _READ_TOOLS | {"smart_read_file", "read_file", "view_file", "Read"}
+    for idx, msg in enumerate(messages):
+        if not isinstance(msg, dict):
+            continue
+        role = msg.get("role")
+        if role == "assistant":
+            for cid, tname, targs in _assistant_tool_calls(msg):
+                if cid:
+                    call_map[cid] = (tname, targs)
+            continue
+        if role != "tool":
+            continue
+        cid = str(msg.get("tool_call_id") or "")
+        tname, targs = call_map.get(cid, ("", {}))
+        raw_text = _result_text(msg.get("content"))
+        if tname in read_set:
+            p = _arg_value(targs, _PATH_KEYS)
+            np = _norm_superseded_path(p)
+            if np and "search" not in tname:
+                last_touch_by_path[np] = idx
+                read_events.append((idx, np, p, raw_text))
+        else:
+            is_err = bool(msg.get("_tokensafe_is_error")) or raw_text.lstrip().startswith(("Error:", "✖", "Failed"))
+            if not is_err:
+                for np in _edited_paths_from_args(tname, targs):
+                    last_touch_by_path[np] = idx
+
+    protected_from = max(0, len(messages) - max(0, int(keep_recent)))
+    for idx, np, display_path, raw_text in read_events:
+        if idx >= protected_from:
+            continue
+        if frozen_from is not None and idx < frozen_from:
+            continue
+        latest = last_touch_by_path.get(np, -1)
+        if latest <= idx:
+            continue
+        if not raw_text or f"{FOLD_MARKER} superseded read" in raw_text:
+            continue
+        orig_tok = count_tokens(raw_text)
+        if orig_tok < min_tokens:
+            continue
+        sha = _content_hash(raw_text)
+        _archive_result(raw_text, sha)
+        stub = (
+            f"{FOLD_MARKER} superseded read of {display_path} (~{orig_tok} tok) — "
+            f"newer version at message #{latest}; sha={sha[:8]}]"
+        )
+        new_tok = count_tokens(stub)
+        if new_tok >= orig_tok:
+            continue
+        _set_result_text(messages[idx], stub)
+        stats["collapsed"] += 1
+        stats["orig_tokens"] += orig_tok
+        stats["new_tokens"] += new_tok
+        stats["saved_tokens"] += orig_tok - new_tok
+
+    if stats["collapsed"] and record_metrics:
+        try:
+            from tokensafe.metrics import MetricsTracker
+            MetricsTracker().record_event(
+                session_id=session_id,
+                event_type="TOOL_LEDGER",
+                original_tokens=stats["orig_tokens"],
+                optimized_tokens=stats["new_tokens"],
+                details={"superseded_reads_collapsed": stats["collapsed"]},
                 measurement="measured",
             )
         except Exception as _ts_exc:

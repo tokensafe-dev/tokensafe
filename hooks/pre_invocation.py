@@ -573,6 +573,20 @@ def _handle(payload: dict) -> dict:
                 }
             })
         if last_user_input:
+            # 6.6 Deterministic OUMV Intent Pre-Brief (Turn 1, <= 220 tok, EN+RU)
+            if invocation_num <= 1 and hook_cwd:
+                try:
+                    from tokensafe.oumv_intent import build_oumv_prebrief
+                    _pb = build_oumv_prebrief(last_user_input, hook_cwd)
+                    if _pb:
+                        inject_steps.append({
+                            "systemMessage": {
+                                "systemMessage": _pb,
+                                "render_info": {"markdown": "🧭 **TokenSafe OUMV**: pre-brief attached."},
+                            }
+                        })
+                except Exception:
+                    pass
             _prior = maybe_match_first_prompt(
                 tracker=tracker,
                 session_id=conversation_id,

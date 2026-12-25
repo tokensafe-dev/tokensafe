@@ -719,6 +719,15 @@ def _find_closest_line_hint(target: str, content: str) -> str:
             "\nDiff (target -> file):\n" + "\n".join(diff[:20])
             + (f"\n... {more} more differing line(s)" if more > 0 else "")
         )
+    # Self-healing numbered context window (~15 lines) when the miss is not a
+    # tiny confident diff (which already echoes the exact differing lines).
+    file_lines = content.splitlines()
+    if file_lines and (not located["confident"] or len(diff) >= 4) and 1 <= start <= len(file_lines):
+        win_lo = start
+        win_hi = min(len(file_lines), min(end, win_lo + 14))
+        if win_lo <= win_hi:
+            numbered = "\n".join(f"{ln}: {file_lines[ln - 1]}" for ln in range(win_lo, win_hi + 1))
+            hint += f"\nContext (L{win_lo}-L{win_hi}):\n{numbered}"
     return hint
 
 

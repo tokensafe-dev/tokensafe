@@ -558,12 +558,13 @@ def handle_apply_edits(name: str, args: dict, tracker: Any, quota: dict, is_quot
                     "delete": "delete", "delete_range": "delete",
                     "move": "move", "move_range": "move",
                     "rename": "rename", "rename_symbol": "rename",
+                    "rename_workspace": "rename_workspace",
                 }.get(op_raw)
                 if not op_norm:
                     return fget("_input_error", _input_error)(
                         "apply_edits",
                         f"edits[{index}].op={edit.get('op')!r} is unsupported",
-                        fix="use op='delete', op='move', or op='rename' (or omit op and pass hunks)",
+                        fix="use op='delete', op='move', op='rename', or op='rename_workspace' (or omit op and pass hunks)",
                     )
                 if edit.get("hunks") or edit.get("create") is not None:
                     return fget("_input_error", _input_error)(
@@ -601,6 +602,46 @@ def handle_apply_edits(name: str, args: dict, tracker: Any, quota: dict, is_quot
                         f"failed to read file: {exc}",
                         fix="check the path and permissions",
                     )
+                if op_norm == "rename_workspace":
+                    ws_targets = [rel_path]
+                    try:
+                        g_inst = fget("GraphEngine", GraphEngine).get_instance(real_cwd)
+                        summary = g_inst.get_file_impact_summary(rel_path, limit=50) if hasattr(g_inst, "get_file_impact_summary") else {}
+                        importers = (summary.get("importers") or []) if isinstance(summary, dict) else []
+                        for imp in importers:
+                            imp_rel = str(imp.get("file") if isinstance(imp, dict) else imp or "").strip()
+                            if imp_rel and imp_rel not in ws_targets:
+                                ws_targets.append(imp_rel)
+                    except Exception:
+                        pass
+                    ws_old, ws_new = edit.get("old"), edit.get("new")
+                    ws_any = False
+                    for wt in ws_targets:
+                        wabs = os.path.realpath(os.path.join(real_cwd, wt))
+                        if os.path.commonpath([real_cwd, wabs]) != real_cwd or not os.path.isfile(wabs):
+                            continue
+                        try:
+                            with open(wabs, "rb") as wfh:
+                                wsrc = wfh.read().decode("utf-8")
+                        except Exception:
+                            continue
+                        whunks, werr = plan_rename_symbol(wsrc, ws_old, ws_new)
+                        if werr:
+                            if wt == rel_path:
+                                return fget("_input_error", _input_error)(
+                                    "apply_edits", werr,
+                                    fix="op='rename_workspace' requires identifiers matching [A-Za-z_$][A-Za-z0-9_$]*",
+                                )
+                            continue
+                        if whunks:
+                            expanded_edits.append({"path": wt, "hunks": whunks})
+                            ws_any = True
+                    if not ws_any:
+                        return fget("_input_error", _input_error)(
+                            "apply_edits", f"symbol {ws_old!r} not found in {rel_path} or its importers",
+                            fix="check the identifier spelling and path",
+                        )
+                    continue
                 if op_norm == "delete":
                     plan_hunks, plan_err = plan_delete_range(source_text, edit.get("start"), edit.get("end"))
                 elif op_norm == "move":
@@ -765,9 +806,26 @@ def handle_apply_edits(name: str, args: dict, tracker: Any, quota: dict, is_quot
             # Why the hunks missed (v5.8.0 meter): a later review reads the classes
             # instead of reconstructing them from the transcripts.
             kinds = set()
+            _ctx_win_re = re.compile(r"Context \(L(\d+)-L(\d+)\):")
+            _win_sid = fget("_mcp_session_id", _mcp_session_id)()
             for failed in res.get("failed_files") or []:
                 error = str(failed.get("error") or "")
                 kinds.add(fget("_apply_edit_miss_kind", _apply_edit_miss_kind)(error))
+                # Self-healing window registration: if the miss included a numbered
+                # context window, allow an immediate targetless retry on those lines.
+                _m_win = _ctx_win_re.search(error)
+                _f_rel = str(failed.get("path") or "").strip()
+                if _m_win and _f_rel:
+                    try:
+                        _lo, _hi = int(_m_win.group(1)), int(_m_win.group(2))
+                        _f_abs = os.path.realpath(_f_rel if os.path.isabs(_f_rel) else os.path.join(cwd, _f_rel))
+                        _lock = fget("_LAST_READ_WINDOWS_LOCK", _LAST_READ_WINDOWS_LOCK)
+                        _wins = fget("_LAST_READ_WINDOWS", _LAST_READ_WINDOWS)
+                        with _lock:
+                            _k = (_win_sid, _f_abs)
+                            _wins.setdefault(_k, []).append((_lo, _hi))
+                    except Exception:
+                        pass
             tracker.record_event(
                 session_id=fget("_mcp_session_id", _mcp_session_id)(),
                 event_type="APPLY_EDIT_MISS",

@@ -36,6 +36,13 @@ _OUMV_ACTIONS = {
 }
 
 
+def _format_oumv_out(name: str, res: Any, args: dict) -> dict:
+    from tokensafe.oumv_formatter import format_oumv_payload
+    fmt = str(args.get("format") or "json").strip().lower()
+    text = format_oumv_payload(name, res, fmt=fmt)
+    return {"content": [{"type": "text", "text": text}]}
+
+
 def handle_oumv_action(name: str, args: dict, tracker: Any, quota: dict, is_quota_exceeded: bool) -> dict:
     if name == "oumv_status":
         try:
@@ -50,7 +57,7 @@ def handle_oumv_action(name: str, args: dict, tracker: Any, quota: dict, is_quot
             ws = ws or fget("_oumv_default_workspace", _oumv_default_workspace)() or fget("safe_getcwd", safe_getcwd)()
             res = OUMVGateway.status(workspace_dir=ws, verbose=bool(args.get("verbose")),
                                  mark_used=False)
-            return {"content": [{"type": "text", "text": fget("json", json).dumps(res, ensure_ascii=False, separators=(",", ":"))}]}
+            return _format_oumv_out(name, res, args)
         except Exception as e:
             return fget("_fallback_error", _fallback_error)("oumv_status", f"failed to check OUMV status: {e}")
     elif name == "oumv_observe":
@@ -79,7 +86,20 @@ def handle_oumv_action(name: str, args: dict, tracker: Any, quota: dict, is_quot
                 fget("_observe_seed_read_cache", _observe_seed_read_cache)(res, lvl, tgt, raw_path, ws)
             except Exception as _ts_exc:
                 _ts_record_swallowed('mcp.oumv_tools', _ts_exc)
-            return {"content": [{"type": "text", "text": fget("json", json).dumps(res, ensure_ascii=False, separators=(",", ":"))}]}
+            try:
+                from tokensafe.oumv_formatter import apply_delta_observe
+                from tokensafe.mcp._shared import _mcp_session_id
+                res = apply_delta_observe(
+                    str(fget("_mcp_session_id", _mcp_session_id)() or ""),
+                    str(ws or ""),
+                    str(tgt or raw_path or ""),
+                    lvl,
+                    res,
+                    full=bool(args.get("full") or args.get("force_full")),
+                )
+            except Exception as _ts_exc:
+                _ts_record_swallowed('mcp.oumv_tools', _ts_exc)
+            return _format_oumv_out(name, res, args)
         except Exception as e:
             return fget("_fallback_error", _fallback_error)("oumv_observe", f"failed to observe OUMV runtime: {e}")
     elif name == "oumv_brief":
@@ -103,7 +123,7 @@ def handle_oumv_action(name: str, args: dict, tracker: Any, quota: dict, is_quot
             # Deliberately do NOT seed the read cache: brief returns signatures,
             # while a later read may return the raw body for files <200 lines.
             # A pointer would then claim the model already saw text it never got.
-            return {"content": [{"type": "text", "text": fget("json", json).dumps(res, ensure_ascii=False, separators=(",", ":"))}]}
+            return _format_oumv_out(name, res, args)
         except Exception as e:
             return fget("_fallback_error", _fallback_error)("oumv_brief", f"failed to build brief: {e}")
     elif name == "oumv_understand":
@@ -122,7 +142,7 @@ def handle_oumv_action(name: str, args: dict, tracker: Any, quota: dict, is_quot
                 )
             res = OUMVGateway.understand(query=qry, target=tgt, runtime=rt, workspace_dir=ws, path=raw_path,
                                         request_id=fget("_oumv_request_id", _oumv_request_id)(args))
-            return {"content": [{"type": "text", "text": fget("json", json).dumps(res, ensure_ascii=False, separators=(",", ":"))}]}
+            return _format_oumv_out(name, res, args)
         except Exception as e:
             return fget("_fallback_error", _fallback_error)("oumv_understand", f"failed to query OUMV understanding: {e}")
     elif name == "oumv_mutate":
@@ -138,7 +158,7 @@ def handle_oumv_action(name: str, args: dict, tracker: Any, quota: dict, is_quot
                 return fget("_fallback_error", _fallback_error)("oumv_mutate", ws_err)
             res = OUMVGateway.mutate(path=p, symbol=sym, replacement=rep, expected_version=ev, runtime=rt,
                                     workspace_dir=ws, request_id=fget("_oumv_request_id", _oumv_request_id)(args))
-            return {"content": [{"type": "text", "text": fget("json", json).dumps(res, indent=2, ensure_ascii=False)}]}
+            return _format_oumv_out(name, res, args)
         except Exception as e:
             return fget("_fallback_error", _fallback_error)("oumv_mutate", f"failed to apply OUMV mutation: {e}")
     elif name == "oumv_verify":
@@ -154,7 +174,7 @@ def handle_oumv_action(name: str, args: dict, tracker: Any, quota: dict, is_quot
             sandbox = args.get("sandbox") if isinstance(args.get("sandbox"), dict) else None
             res = OUMVGateway.verify(target=tgt, action=act, payload=payload, runtime=rt, workspace_dir=ws,
                                     sandbox=sandbox, request_id=fget("_oumv_request_id", _oumv_request_id)(args))
-            return {"content": [{"type": "text", "text": fget("json", json).dumps(res, ensure_ascii=False, separators=(",", ":"))}]}
+            return _format_oumv_out(name, res, args)
         except Exception as e:
             return fget("_fallback_error", _fallback_error)(
                 "oumv_verify",
@@ -181,7 +201,7 @@ def handle_oumv_action(name: str, args: dict, tracker: Any, quota: dict, is_quot
             lim = args.get("limit") if isinstance(args.get("limit"), int) else pl.get("limit", 50)
             off = args.get("offset") if isinstance(args.get("offset"), int) else (args.get("cursor") if isinstance(args.get("cursor"), int) else pl.get("offset", 0))
             res = OUMVGateway.graph(query=qry, target=tgt, workspace_dir=ws, limit=int(lim or 50), offset=int(off or 0))
-            return {"content": [{"type": "text", "text": fget("json", json).dumps(res, ensure_ascii=False, separators=(",", ":"))}]}
+            return _format_oumv_out(name, res, args)
         except Exception as e:
             return fget("_fallback_error", _fallback_error)("oumv_graph", f"failed to query cross-stack graph: {e}")
     elif name == "oumv_index":
@@ -208,7 +228,7 @@ def handle_oumv_action(name: str, args: dict, tracker: Any, quota: dict, is_quot
                 return fget("_oumv_cold_graph_response", _oumv_cold_graph_response)("index", ws,
                                                  "the symbol index for this workspace is still being built")
             res = OUMVGateway.index(query=q, kinds=kinds, limit=limit, workspace_dir=ws)
-            return {"content": [{"type": "text", "text": fget("json", json).dumps(res, ensure_ascii=False, separators=(",", ":"))}]}
+            return _format_oumv_out(name, res, args)
         except Exception as e:
             return fget("_fallback_error", _fallback_error)("oumv_index", f"failed to search symbol index: {e}")
     elif name == "oumv_preview":
@@ -228,7 +248,7 @@ def handle_oumv_action(name: str, args: dict, tracker: Any, quota: dict, is_quot
             res = OUMVGateway.preview(path=p, symbol=sym, replacement=rep, expected_version=ev,
                                       batch=batch, runtime=rt, workspace_dir=ws,
                                       request_id=fget("_oumv_request_id", _oumv_request_id)(args))
-            return {"content": [{"type": "text", "text": fget("json", json).dumps(res, indent=2, ensure_ascii=False)}]}
+            return _format_oumv_out(name, res, args)
         except Exception as e:
             return fget("_fallback_error", _fallback_error)("oumv_preview", f"failed to preview OUMV mutation: {e}")
     elif name == "oumv_build":
@@ -243,7 +263,7 @@ def handle_oumv_action(name: str, args: dict, tracker: Any, quota: dict, is_quot
                 return fget("_fallback_error", _fallback_error)("oumv_build", ws_err)
             res = OUMVGateway.build(command=cmd, target=tgt, timeout_ms=tms, runtime=rt, workspace_dir=ws,
                                    request_id=fget("_oumv_request_id", _oumv_request_id)(args))
-            return {"content": [{"type": "text", "text": fget("json", json).dumps(res, indent=2, ensure_ascii=False)}]}
+            return _format_oumv_out(name, res, args)
         except Exception as e:
             return fget("_fallback_error", _fallback_error)("oumv_build", f"failed to run OUMV build: {e}")
     elif name == "oumv_cancel":
@@ -256,7 +276,7 @@ def handle_oumv_action(name: str, args: dict, tracker: Any, quota: dict, is_quot
             if ws_err:
                 return fget("_fallback_error", _fallback_error)("oumv_cancel", ws_err)
             res = OUMVGateway.cancel(request_id=rid, target=tgt, runtime=rt, workspace_dir=ws)
-            return {"content": [{"type": "text", "text": fget("json", json).dumps(res, indent=2, ensure_ascii=False)}]}
+            return _format_oumv_out(name, res, args)
         except Exception as e:
             return fget("_fallback_error", _fallback_error)("oumv_cancel", f"failed to cancel OUMV request: {e}")
     elif name == "oumv_diagnose":
@@ -271,7 +291,7 @@ def handle_oumv_action(name: str, args: dict, tracker: Any, quota: dict, is_quot
                     code="OUMV_UNAVAILABLE",
                 )
             res = OUMVGateway.diagnose(target=tgt, workspace_dir=ws)
-            return {"content": [{"type": "text", "text": fget("json", json).dumps(res, ensure_ascii=False, separators=(",", ":"))}]}
+            return _format_oumv_out(name, res, args)
         except Exception as e:
             return fget("_fallback_error", _fallback_error)("oumv_diagnose", f"failed to diagnose OUMV target: {e}")
     return fget("_fallback_error", _fallback_error)(name, f"unknown tool '{name}'")

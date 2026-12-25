@@ -913,9 +913,13 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
 
         # Stage-local stats init: kept defined even when the quota gate skips
         # the stages below (the CACHE_OBS signature reads them afterwards).
+        ingress_stats: Dict[str, Any] = {}
         ledger_stats: Dict[str, Any] = {}
         think_stats: Dict[str, Any] = {}
         gov_stats: Dict[str, Any] = {}
+        wire_tool_stats: Dict[str, Any] = {}
+        loop_stats: Dict[str, Any] = {}
+        _oumv_prebrief_fired = False
         prompt_mutated = False
         clamped_effort: Optional[str] = None
 
@@ -1056,6 +1060,26 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
             except Exception as _ts_exc:
                 _ts_record_swallowed('proxy_pkg.server', _ts_exc)
 
+        # 1.35 Deterministic Ingress Tail Compaction: shrink fresh oversized
+        #      role:"tool" payloads before they hit the LLM for the first time.
+        #      sha256-cached so replays stay byte-identical (0 KV-cache breaks).
+        if messages and not is_quota_exceeded:
+            try:
+                from tokensafe.proxy_pkg.ingress_compactor import compact_ingress_tool_results
+                messages, ingress_stats = compact_ingress_tool_results(
+                    messages,
+                    session_id=proxy_session_id,
+                    frozen_from=stage_frozen_from,
+                )
+                payload["messages"] = messages
+                if ingress_stats.get("compacted"):
+                    self._log(
+                        f"Ingress compactor: {ingress_stats['compacted']} result(s) compacted "
+                        f"({ingress_stats.get('reducers')}), ~{ingress_stats['saved_tokens']} tokens lighter."
+                    )
+            except Exception as _ts_exc:
+                _ts_record_swallowed('proxy_pkg.server', _ts_exc)
+
         # 1.4 Proxy image shrink: a screenshot is resent every turn, so an
         #     oversized image is rewritten once here — same picture, fewer
         #     vision tokens, invisible to the client. Fail-open.
@@ -1190,6 +1214,28 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
             except Exception as _ts_exc:
                 _ts_record_swallowed('proxy_pkg.server', _ts_exc)
 
+        # 1.58 Loop Breaker: append a 1-line advisory strictly to the trailing
+        #      tool result (KV-cache safe) on 2x duplicate read or 3x same error.
+        if messages and not is_quota_exceeded:
+            try:
+                from tokensafe.proxy_pkg.loop_breaker import detect_and_nudge_loop
+                messages, loop_stats = detect_and_nudge_loop(messages)
+                if loop_stats.get("nudged"):
+                    payload["messages"] = messages
+                    self._log(f"Loop breaker: {loop_stats['kind']} ({loop_stats['count']}x).")
+                    try:
+                        proxy_tracker.record_event(
+                            session_id=proxy_session_id,
+                            event_type="STUCK_BREAKER",
+                            original_tokens=0,
+                            optimized_tokens=0,
+                            details=dict(loop_stats),
+                        )
+                    except Exception as _ts_exc:
+                        _ts_record_swallowed('proxy_pkg.server', _ts_exc)
+            except Exception as _ts_exc:
+                _ts_record_swallowed('proxy_pkg.server', _ts_exc)
+
         # 1.6 Aged Thinking Fold (fallback when epoch rollover is disabled):
         if messages and not is_quota_exceeded and not _epoch_applied:
             try:
@@ -1314,7 +1360,8 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
             try:
                 from tokensafe.paths import get_active_workspace
 
-                ws_root = get_active_workspace()
+                _hdr_ws = str(self.headers.get("x-tokensafe-workspace") or "").strip()
+                ws_root = _hdr_ws if (_hdr_ws and os.path.isdir(_hdr_ws)) else get_active_workspace()
                 if ws_root:
                     banner = ""
                     try:
@@ -1365,6 +1412,25 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                     fget("prepend_system_context", prepend_system_context)(
                         payload, messages, _wanted, shape=getattr(self, "_client_shape", "") or ""
                     )
+                    # Deterministic OUMV Intent Pre-Brief (once on Turn 1, anti-dup)
+                    if len(messages) <= 2 and messages[-1].get("role") == "user":
+                        try:
+                            from tokensafe.oumv_intent import PREBRIEF_MARKER, build_oumv_prebrief
+                            _all_txt = msg_markers + "\n" + str(payload.get("system") or "")
+                            if PREBRIEF_MARKER not in _all_txt:
+                                _u_txt, _ = fget("unwrap_user_prompt", unwrap_user_prompt)(messages[-1])
+                                _pb = build_oumv_prebrief(_u_txt or "", ws_root)
+                                if _pb:
+                                    _oumv_prebrief_fired = True
+                                    from tokensafe.injection_frame import frame as _frame_pb
+                                    _framed_pb = _frame_pb(_pb)
+                                    if _framed_pb:
+                                        fget("prepend_system_context", prepend_system_context)(
+                                            payload, messages, lambda _e, _fp=_framed_pb: [_fp],
+                                            shape=getattr(self, "_client_shape", "") or "",
+                                        )
+                        except Exception:
+                            pass
             except Exception as _ts_exc:
                 _ts_record_swallowed('proxy_pkg.server', _ts_exc)
 
@@ -1507,20 +1573,55 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
             except Exception as _ts_exc:
                 _ts_record_swallowed('proxy_pkg.server', _ts_exc)
 
+        # 5.6 Deterministic Wire Tool-Schema Compression (KV-cache safe)
+        if isinstance(payload.get("tools"), list) and payload["tools"] and not is_quota_exceeded:
+            try:
+                from tokensafe.proxy_pkg.tool_compressor import compress_wire_tools
+                payload["tools"], wire_tool_stats = compress_wire_tools(
+                    payload["tools"], session_id=proxy_session_id
+                )
+                if wire_tool_stats.get("applied") and wire_tool_stats.get("saved_tokens"):
+                    self._log(
+                        f"Wire tool compressor: {wire_tool_stats['pool']} -> {wire_tool_stats['kept']} tools, "
+                        f"~{wire_tool_stats['saved_tokens']} schema tokens lighter."
+                    )
+            except Exception as _ts_exc:
+                _ts_record_swallowed('proxy_pkg.server', _ts_exc)
+
         # 6. Prompt Cache Prefix & Tool Normalization (multi-breakpoint + deterministic ordering)
         if not is_quota_exceeded:
+            _upstream_host = (urllib.parse.urlsplit(upstream_url).hostname or "").lower()
+            _is_official_anthropic = (provider == "anthropic" and _upstream_host == "api.anthropic.com")
+            _ttl_mode = os.environ.get("TOKENSAFE_CACHE_TTL", "auto").strip().lower()
+            _use_ttl = "5m"
+            if _is_official_anthropic:
+                if _ttl_mode == "1h":
+                    _use_ttl = "1h"
+                elif _ttl_mode == "auto":
+                    from tokensafe.proxy_pkg.governor import _SESSION_TTL_1H
+                    with _CACHE_STATE_LOCK:
+                        if _SESSION_TTL_1H.get(cache_state_key):
+                            _use_ttl = "1h"
             if messages:
                 messages, cache_meta = PromptCacheNormalizer.normalize_messages(
                     messages,
                     provider=provider,
                     inject_cache_control=(provider == "anthropic"),
                     tools=payload.get("tools") if isinstance(payload.get("tools"), list) else None,
+                    frozen_from=stage_frozen_from,
+                    cache_ttl=_use_ttl,
                 )
                 payload["messages"] = messages
                 if cache_meta.get("normalized_tools") is not None:
                     payload["tools"] = cache_meta["normalized_tools"]
                 if provider == "openai" and cache_meta.get("prompt_cache_key"):
                     payload.setdefault("prompt_cache_key", cache_meta["prompt_cache_key"])
+                if (
+                    provider == "openai"
+                    and _upstream_host == "api.openai.com"
+                    and os.environ.get("TOKENSAFE_OPENAI_CACHE_RETENTION", "1").strip().lower() not in ("0", "false", "no", "off")
+                ):
+                    payload.setdefault("prompt_cache_retention", "24h")
             elif "tools" in payload and isinstance(payload["tools"], list):
                 payload["tools"] = PromptCacheNormalizer.normalize_tools(
                     payload["tools"], provider=provider, inject_cache_control=False
@@ -1531,6 +1632,7 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
         # splits the cache-hit ratio into mutated vs clean by this list).
         mutation_kinds = [
             kind for kind, fired in (
+                ("ingress", bool(ingress_stats.get("compacted"))),
                 ("ledger", bool(ledger_stats.get("folded"))),
                 ("thinking", bool(think_stats.get("folded"))),
                 ("prompt", prompt_mutated),
@@ -1571,14 +1673,36 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
         # frozen at, and therefore the earliest index a later fold may touch
         # for free.
         sent_msg_count = len(payload.get("messages") or [])
-        fget("_record_proxy_audit", _record_proxy_audit)(
-            session_id=proxy_session_id,
-            model=active_model,
-            provider=provider,
-            upstream_url=upstream_url,
-            payload=payload,
-            mutation_kinds=mutation_kinds,
-        )
+        _audit_fn = fget("_record_proxy_audit", _record_proxy_audit)
+        _audit_extra = {
+            "ingress_saved_tokens": int(ingress_stats.get("saved_tokens") or 0),
+            "ingress_replayed": int(ingress_stats.get("replayed") or 0),
+            "schema_saved_tokens": int(wire_tool_stats.get("saved_tokens") or 0),
+            "effort_clamped": clamped_effort or "",
+            "model_routed_from": _routed_from_model or "",
+            "model_routed_to": _routed_fast_model or "",
+            "loop_nudged": bool(loop_stats.get("nudged")),
+            "oumv_prebrief": bool(_oumv_prebrief_fired),
+        }
+        try:
+            _audit_fn(
+                session_id=proxy_session_id,
+                model=active_model,
+                provider=provider,
+                upstream_url=upstream_url,
+                payload=payload,
+                mutation_kinds=mutation_kinds,
+                extra_metrics=_audit_extra,
+            )
+        except TypeError:
+            _audit_fn(
+                session_id=proxy_session_id,
+                model=active_model,
+                provider=provider,
+                upstream_url=upstream_url,
+                payload=payload,
+                mutation_kinds=mutation_kinds,
+            )
         req = urllib.request.Request(
             upstream_url,
             data=json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8"),
@@ -1746,7 +1870,13 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                             sse_input = int(sse_total.group(1)) if sse_total else 0
                             sse_cached = int(m_cached.group(1)) if m_cached else 0
                             sse_out = int(m_out.group(1)) if m_out else 0
+                            from tokensafe.proxy_pkg.governor import _SESSION_LAST_TS, _SESSION_TTL_1H
+                            _now_ts = time.time()
                             with _CACHE_STATE_LOCK:
+                                _prev_ts = _SESSION_LAST_TS.get(cache_state_key)
+                                if _prev_ts and (_now_ts - _prev_ts) > 240.0 and sse_cached == 0 and sse_input >= 20000:
+                                    _SESSION_TTL_1H[cache_state_key] = True
+                                _SESSION_LAST_TS[cache_state_key] = _now_ts
                                 _SESSION_CACHE_WARM[cache_state_key] = bool(sse_cached > 0)
                                 if sse_cached > 0:
                                     _FROZEN_FROM[frozen_state_key] = pre_governor_msg_count
@@ -1766,6 +1896,11 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                                     input_is_uncached=sse_uncached,
                                     session_id=proxy_session_id,
                                 )
+                                try:
+                                    from tokensafe.proxy_pkg.redaction import _record_proxy_usage_audit
+                                    _record_proxy_usage_audit(proxy_session_id, active_model, provider, sse_input, sse_cached, sse_out)
+                                except Exception:
+                                    pass
                     except Exception as _ts_exc:
                         _ts_record_swallowed('proxy_pkg.server', _ts_exc)
                     self._note_access(resp.status)
@@ -1844,7 +1979,13 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                         # Anthropic and OpenAI usage shapes are available).
                         in_tok_obs = int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0)
                         out_tok_obs = int(usage.get("completion_tokens") or usage.get("output_tokens") or 0)
+                        from tokensafe.proxy_pkg.governor import _SESSION_LAST_TS, _SESSION_TTL_1H
+                        _now_ts = time.time()
                         with _CACHE_STATE_LOCK:
+                            _prev_ts = _SESSION_LAST_TS.get(cache_state_key)
+                            if _prev_ts and (_now_ts - _prev_ts) > 240.0 and int(cached or 0) == 0 and in_tok_obs >= 20000:
+                                _SESSION_TTL_1H[cache_state_key] = True
+                            _SESSION_LAST_TS[cache_state_key] = _now_ts
                             _SESSION_CACHE_WARM[cache_state_key] = bool(int(cached or 0) > 0)
                             if int(cached or 0) > 0:
                                 _FROZEN_FROM[frozen_state_key] = pre_governor_msg_count
@@ -1863,6 +2004,11 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                             input_is_uncached=("input_tokens" in usage and "prompt_tokens" not in usage),
                             session_id=proxy_session_id,
                         )
+                        try:
+                            from tokensafe.proxy_pkg.redaction import _record_proxy_usage_audit
+                            _record_proxy_usage_audit(proxy_session_id, active_model, provider, in_tok_obs, int(cached or 0), out_tok_obs)
+                        except Exception:
+                            pass
                         if cached:
                             BROADCASTER.publish("cache_stats", {"provider": provider, "cached_tokens": int(cached)})
                         # Prune-miss telemetry: model called a tool outside the

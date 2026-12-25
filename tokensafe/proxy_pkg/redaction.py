@@ -412,6 +412,7 @@ def _record_proxy_audit(
     upstream_url: str,
     payload: Dict[str, Any],
     mutation_kinds: List[str],
+    extra_metrics: Optional[Dict[str, Any]] = None,
 ) -> None:
     """Append a bounded, secret-redacted outbound wire audit record to proxy_audit.jsonl.
 
@@ -439,6 +440,9 @@ def _record_proxy_audit(
         sys_redacted = SecretRedactor.redact_text(sys_raw)[0] if sys_raw else ""
         user_redacted = SecretRedactor.redact_text(user_raw)[0] if user_raw else ""
         parsed_url = urllib.parse.urlsplit(upstream_url or "")
+        tools_list = payload.get("tools") if isinstance(payload.get("tools"), list) else []
+        wire_tools_bytes = len(json.dumps(tools_list, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) if tools_list else 0
+        wire_body_bytes = len(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
         entry = {
             "ts": datetime.now(timezone.utc).isoformat(),
             "session_id": str(session_id or ""),
@@ -447,11 +451,16 @@ def _record_proxy_audit(
             "upstream": f"{parsed_url.netloc}{parsed_url.path}",
             "mutation_kinds": list(mutation_kinds or []),
             "msg_count": len(payload.get("messages") or []) if isinstance(payload.get("messages"), list) else 0,
+            "wire_body_bytes": wire_body_bytes,
+            "wire_tools_bytes": wire_tools_bytes,
+            "wire_tools_count": len(tools_list),
             "system_sha256": hashlib.sha256(sys_raw.encode("utf-8", errors="replace")).hexdigest()[:16] if sys_raw else "",
             "tail_user_sha256": hashlib.sha256(user_raw.encode("utf-8", errors="replace")).hexdigest()[:16] if user_raw else "",
             "system": sys_redacted[:max_chars],
             "tail_user": user_redacted[:max_chars],
         }
+        if isinstance(extra_metrics, dict):
+            entry.update(extra_metrics)
         line = json.dumps(entry, ensure_ascii=False) + "\n"
         with _PROXY_AUDIT_LOCK:
             try:
@@ -463,6 +472,47 @@ def _record_proxy_audit(
                     os.replace(path, f"{path}.1")
             except OSError:
                 pass
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            try:
+                os.write(fd, line.encode("utf-8"))
+            finally:
+                os.close(fd)
+    except Exception as _ts_exc:
+        _ts_record_swallowed('proxy_pkg.redaction', _ts_exc)
+
+
+def _record_proxy_usage_audit(
+    session_id: str,
+    model: str,
+    provider: str,
+    prompt_tokens: int,
+    cache_hit_tokens: int,
+    output_tokens: int,
+) -> None:
+    """Append a lightweight post-response usage record to proxy_audit.jsonl."""
+    if str(os.environ.get("TOKENSAFE_PROXY_AUDIT", "1")).strip().lower() in ("0", "false", "no", "off"):
+        return
+    explicit_path = os.environ.get("TOKENSAFE_PROXY_AUDIT_PATH", "").strip()
+    if os.environ.get("TOKENSAFE_TESTS") == "1" and not explicit_path and not os.environ.get("TOKENSAFE_DATA_DIR"):
+        return
+    try:
+        from datetime import datetime, timezone
+        audit_path = explicit_path or os.path.join(fget("resolve_data_dir", resolve_data_dir)(), "proxy_audit.jsonl")
+        path = os.path.join(os.path.dirname(audit_path), "proxy_usage.jsonl")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        pct = round(100.0 * cache_hit_tokens / prompt_tokens, 1) if prompt_tokens > 0 else 0.0
+        line = json.dumps({
+            "ts": datetime.now(timezone.utc).isoformat(),
+            "kind": "usage_obs",
+            "session_id": str(session_id or ""),
+            "model": str(model or ""),
+            "provider": str(provider or ""),
+            "prompt_tokens": int(prompt_tokens or 0),
+            "cache_hit_tokens": int(cache_hit_tokens or 0),
+            "output_tokens": int(output_tokens or 0),
+            "cache_hit_pct": pct,
+        }, ensure_ascii=False) + "\n"
+        with _PROXY_AUDIT_LOCK:
             fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
             try:
                 os.write(fd, line.encode("utf-8"))

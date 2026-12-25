@@ -354,6 +354,59 @@ _OPS_SESSION_ACTIONS = frozenset({
 
 
 
+_WORKSPACE_WRITE_EPOCH: Dict[str, int] = {}
+_QUERY_DELTA_CACHE: Dict[Tuple[str, str, str], Tuple[int, str]] = {}
+_QUERY_DELTA_MAX = 256
+
+
+def _get_workspace_write_epoch(ws: str) -> int:
+    return int(_WORKSPACE_WRITE_EPOCH.get(ws, 0))
+
+
+def _bump_workspace_write_epoch(ws: str) -> None:
+    _WORKSPACE_WRITE_EPOCH[ws] = int(_WORKSPACE_WRITE_EPOCH.get(ws, 0)) + 1
+
+
+def _clear_query_delta_cache(session_id: str = "") -> None:
+    if not session_id:
+        _QUERY_DELTA_CACHE.clear()
+        return
+    for k in [k for k in _QUERY_DELTA_CACHE if k[0] == session_id]:
+        _QUERY_DELTA_CACHE.pop(k, None)
+
+
+def _check_query_delta(session_id: str, tool_name: str, args_hash: str, epoch: int, text_out: str) -> Optional[str]:
+    key = (session_id, tool_name, args_hash)
+    digest = hashlib.sha256(text_out.encode("utf-8", errors="replace")).hexdigest()[:16]
+    prev = _QUERY_DELTA_CACHE.get(key)
+    _QUERY_DELTA_CACHE[key] = (epoch, digest)
+    if len(_QUERY_DELTA_CACHE) > _QUERY_DELTA_MAX:
+        for old_k in list(_QUERY_DELTA_CACHE.keys())[: len(_QUERY_DELTA_CACHE) - _QUERY_DELTA_MAX]:
+            _QUERY_DELTA_CACHE.pop(old_k, None)
+    if prev is not None and prev == (epoch, digest):
+        return f"// [TS: unchanged {tool_name} (no workspace edits since last call); pass force_full=true to re-read]"
+    return None
+
+
+def _adapt_tools_for_workspace(tools: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Trim optional i18n `dict` prose from run_helper when workspace has no catalog dirs."""
+    ws = fget("_workspace_root", _workspace_root)() or ""
+    has_i18n = bool(ws and any(os.path.isdir(os.path.join(ws, d)) for d in ("messages", "locales", "i18n")))
+    if has_i18n:
+        return tools
+    out = []
+    for t in tools:
+        if t.get("name") == "run_helper":
+            nt = dict(t)
+            desc = str(nt.get("description") or "")
+            desc = re.sub(r"\|\s*dict\b|dict\s*\|", "", desc)
+            nt["description"] = re.sub(r"\s{2,}", " ", desc).strip()
+            out.append(nt)
+        else:
+            out.append(t)
+    return out
+
+
 def _label_and_annotate_tools() -> None:
     """Give every advertised tool a title and a spec-accurate destructiveHint.
 
@@ -549,6 +602,39 @@ def handle_tool_call(name: str, args: dict) -> dict:
                             _ts_record_swallowed('mcp.protocol', _ts_exc)
                 except Exception as _ts_exc:
                     _ts_record_swallowed('mcp.protocol', _ts_exc)
+        # Layer 1 Delta Re-Read for repo_map, scoped_search, and oumv (brief/graph/observe)
+        # plus monotonic workspace write-epoch bump on mutating tools.
+        try:
+            _write_tools = ("apply_edits", "edit_file", "delete_range", "move_range", "rename_symbol", "oumv_mutate")
+            _ws_ep_key = fget("os", os).path.realpath(str(args.get("root") or args.get("cwd") or args.get("workspace_dir") or fget("_workspace_root", _workspace_root)() or "."))
+            if name in _write_tools or (name == "oumv" and str(args.get("action") or "").lower() == "mutate"):
+                if isinstance(result, dict) and not result.get("isError"):
+                    _bump_workspace_write_epoch(_ws_ep_key)
+            elif (
+                isinstance(result, dict)
+                and not result.get("isError")
+                and not args.get("force_full")
+                and fget("_client_supports_pointers", _client_supports_pointers)()
+                and (name in ("repo_map", "scoped_search") or (name == "oumv" and str(args.get("action") or "").lower() in ("brief", "graph", "observe")))
+            ):
+                _c_parts = result.get("content") or []
+                _txt = str((_c_parts[0] or {}).get("text") or "") if _c_parts and isinstance(_c_parts[0], dict) else ""
+                if (
+                    len(_txt) >= 600
+                    and "TokenSafe Quota Alert" not in _txt
+                    and not _txt.startswith("// [TS: unchanged")
+                    and '"delta":"' not in _txt[:60]
+                ):
+                    _dsid = str(fget("_mcp_session_id", _mcp_session_id)() or "")
+                    _ahash = hashlib.sha256(json.dumps(args, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8", errors="replace")).hexdigest()[:16]
+                    _ep = _get_workspace_write_epoch(_ws_ep_key)
+                    _d_hit = _check_query_delta(_dsid, name, _ahash, _ep, _txt)
+                    if _d_hit is not None:
+                        result = dict(result)
+                        result["content"] = [{"type": "text", "text": _d_hit}]
+                        result["_delta_read_hit"] = True
+        except Exception as _ts_exc:
+            _ts_record_swallowed('mcp.protocol', _ts_exc)
         return result
     except Exception as e:
         return fget("_fallback_error", _fallback_error)(name, f"{type(e).__name__}: {str(e)}")
@@ -2477,7 +2563,7 @@ def run_mcp_server():
                         show_oumv = fget("_oumv_applicable_for_workspace", _oumv_applicable_for_workspace)()
                         advertised = [t for t in fget("COMPACT_TOOLS", COMPACT_TOOLS) if show_oumv or t["name"] != "oumv"]
                     else:
-                        advertised = fget("TOOLS", TOOLS)
+                        advertised = _adapt_tools_for_workspace(fget("TOOLS", TOOLS))
                     response["result"] = {"tools": advertised}
                 elif method == "ping":
                     response["result"] = {}

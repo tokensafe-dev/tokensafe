@@ -32,8 +32,11 @@ def _tool_name(tool: Dict[str, Any]) -> str:
     return ""
 
 
-def _inject_cache_control_on_msg(msg: Dict[str, Any]) -> bool:
+def _inject_cache_control_on_msg(msg: Dict[str, Any], ttl: str = "") -> bool:
     """Attaches Anthropic cache_control to the last non-empty block of a message."""
+    cc: Dict[str, Any] = {"type": "ephemeral"}
+    if ttl == "1h":
+        cc["ttl"] = "1h"
     content_val = msg.get("content")
     if isinstance(content_val, str):
         if not content_val.strip():
@@ -42,7 +45,7 @@ def _inject_cache_control_on_msg(msg: Dict[str, Any]) -> bool:
             {
                 "type": "text",
                 "text": content_val,
-                "cache_control": {"type": "ephemeral"},
+                "cache_control": cc,
             }
         ]
         return True
@@ -57,7 +60,7 @@ def _inject_cache_control_on_msg(msg: Dict[str, Any]) -> bool:
                     continue
                 if "cache_control" in block:
                     return False
-                block["cache_control"] = {"type": "ephemeral"}
+                block["cache_control"] = cc
                 msg["content"] = copied
                 return True
     return False
@@ -171,19 +174,45 @@ class PromptCacheNormalizer:
         return canon
 
     @classmethod
+    def _strip_history_volatile(cls, text: str) -> str:
+        """Strip volatile host metadata ONLY outside fenced code blocks."""
+        if not text:
+            return text
+        if not any(k in text for k in ("The current local time is:", "Conversation ID:", "turn_count=", "invocationNum", "TokenSafe")):
+            return text
+        pats = (
+            re.compile(r"The current local time is:.*?(?=\n|$)", re.IGNORECASE),
+            re.compile(r"Conversation ID:\s*[a-f0-9-]{8,36}", re.IGNORECASE),
+            re.compile(r"turn_count=\d+", re.IGNORECASE),
+            re.compile(r'invocationNum["\']?\s*[:=]\s*\d+', re.IGNORECASE),
+            re.compile(r"⚡\ufe0f?\s*\*{0,2}\s*TokenSafe(?:\s+Turn\s+Savings)?\s*\*{0,2}\s*:.*?(?=\n|$)", re.IGNORECASE),
+        )
+        parts = re.split(r"(```[\s\S]*?```)", text)
+        for i in range(0, len(parts), 2):
+            seg = parts[i]
+            for pat in pats:
+                seg = pat.sub("", seg)
+            parts[i] = seg
+        return "".join(parts)
+
+    @classmethod
     def normalize_messages(
         cls,
         messages: List[Dict[str, Any]],
         provider: str = "generic",
         inject_cache_control: bool = True,
         tools: Optional[List[Dict[str, Any]]] = None,
+        frozen_from: Optional[int] = None,
+        cache_ttl: str = "5m",
     ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
         """
         Normalizes message list and optional tool schemas:
         1. Separates static system/developer prefix from dynamic turns
         2. Strips volatile timestamps, counters, and ephemeral request IDs
-        3. For Anthropic/generic: injects multi-breakpoint 'cache_control: {"type": "ephemeral"}'
-           (tools[-1], last static system message, and rolling penultimate turn messages[-2])
+           (plus host metadata outside code fences in historical turns)
+        3. For Anthropic/generic: injects multi-breakpoint 'cache_control'
+           (tools[-1], last static system message, optional frozen_from anchor,
+           and rolling penultimate turn messages[-2]); supports optional ttl='1h'
         4. For OpenAI: emits deterministic prompt_cache_key without mutating message shape
         """
         norm_tools = cls.normalize_tools(tools, provider=provider, inject_cache_control=False) if tools is not None else None
@@ -202,6 +231,7 @@ class PromptCacheNormalizer:
         static_prefix_parts: List[str] = []
         last_static_idx = -1
         seen_non_static = False
+        last_idx = len(messages) - 1
 
         for idx, msg in enumerate(messages):
             msg_copy = dict(msg)
@@ -228,6 +258,19 @@ class PromptCacheNormalizer:
                     last_static_idx = idx
             else:
                 seen_non_static = True
+                if idx < last_idx and role in ("user", "system"):
+                    if isinstance(content, str):
+                        msg_copy["content"] = cls._strip_history_volatile(content)
+                    elif isinstance(content, list):
+                        cleaned_blocks = []
+                        for blk in content:
+                            if isinstance(blk, dict) and isinstance(blk.get("text"), str):
+                                blk_copy = dict(blk)
+                                blk_copy["text"] = cls._strip_history_volatile(blk_copy["text"])
+                                cleaned_blocks.append(blk_copy)
+                            else:
+                                cleaned_blocks.append(blk)
+                        msg_copy["content"] = cleaned_blocks
             normalized.append(msg_copy)
 
         tools_str = json.dumps(norm_tools, sort_keys=True, ensure_ascii=False) if norm_tools else ""
@@ -239,20 +282,34 @@ class PromptCacheNormalizer:
         breakpoints_injected = 0
         supports_cc = provider in ("generic", "anthropic")
         existing_cc = _count_existing_cache_controls(norm_tools, normalized)
+        use_1h = (provider == "anthropic" and str(cache_ttl or "").strip().lower() == "1h")
+        static_cc: Dict[str, Any] = {"type": "ephemeral", "ttl": "1h"} if use_1h else {"type": "ephemeral"}
 
         if inject_cache_control and supports_cc:
             # Breakpoint #1: Tools schema tail (for Anthropic when tools are supplied)
             if provider == "anthropic" and norm_tools and len(norm_tools) > 0 and isinstance(norm_tools[-1], dict):
                 if prefix_tokens >= 1024 and (existing_cc + breakpoints_injected) < 4 and "cache_control" not in norm_tools[-1]:
-                    norm_tools[-1]["cache_control"] = {"type": "ephemeral"}
+                    norm_tools[-1]["cache_control"] = dict(static_cc)
                     breakpoints_injected += 1
 
             # Breakpoint #2: Static system/developer prefix tail
             if last_static_idx >= 0 and prefix_tokens >= 1024 and (existing_cc + breakpoints_injected) < 4:
-                if _inject_cache_control_on_msg(normalized[last_static_idx]):
+                if _inject_cache_control_on_msg(normalized[last_static_idx], ttl="1h" if use_1h else ""):
                     breakpoints_injected += 1
 
-            # Breakpoint #3: Rolling history checkpoint (penultimate turn before new user input)
+            # Breakpoint #3 (anchor): Epoch/frozen_from boundary for long histories
+            if (
+                provider == "anthropic"
+                and frozen_from is not None
+                and len(normalized) >= 5
+                and (existing_cc + breakpoints_injected) < 4
+            ):
+                anchor_idx = int(frozen_from) - 1
+                if (last_static_idx + 1) < anchor_idx < len(normalized) - 2:
+                    if _inject_cache_control_on_msg(normalized[anchor_idx]):
+                        breakpoints_injected += 1
+
+            # Breakpoint #4: Rolling history checkpoint (penultimate turn before new user input)
             if provider == "anthropic" and len(normalized) >= 3 and (existing_cc + breakpoints_injected) < 4:
                 penultimate_idx = len(normalized) - 2
                 if penultimate_idx > last_static_idx:
@@ -270,6 +327,7 @@ class PromptCacheNormalizer:
             "cache_control_injected": breakpoints_injected > 0,
             "breakpoints_injected": breakpoints_injected,
             "provider": provider,
+            "cache_ttl": "1h" if use_1h else "5m",
         }
         if prefix_hash:
             meta["prompt_cache_key"] = prefix_hash[:32]

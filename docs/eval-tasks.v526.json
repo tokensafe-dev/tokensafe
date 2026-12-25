@@ -1,0 +1,25 @@
+[
+  {
+    "id": "v526-fullstack-order-bug",
+    "repo": "docs/eval-fixtures/fullstack-oumv",
+    "prompt": "POST /api/v1/orders returns 400 Invalid negative total when OrderForm submits discount_pct=20. Inspect the endpoint and frontend caller, explain the exact bug, and write ANSWER.md with: route, frontend file, buggy function name, and the corrected formula.",
+    "test_cmd": "python3 -m unittest discover -s tests -q",
+    "oracle": [
+      {"name": "route", "regex": "/api/v1/orders"},
+      {"name": "frontend_file", "regex": "OrderForm\\.tsx"},
+      {"name": "buggy_fn", "regex": "compute_order_total"},
+      {"name": "fix_formula", "regex": "discount_pct\\s*/\\s*100"}
+    ]
+  },
+  {
+    "id": "v526-fullstack-impact",
+    "repo": "docs/eval-fixtures/fullstack-oumv",
+    "prompt": "What frontend file calls POST /api/v1/orders and what payload field carries the discount percentage? Write ANSWER.md with the frontend component name, endpoint, and exact field name.",
+    "test_cmd": "python3 -m unittest discover -s tests -q",
+    "oracle": [
+      {"name": "component", "regex": "OrderForm"},
+      {"name": "endpoint", "regex": "/api/v1/orders"},
+      {"name": "field", "regex": "discount_pct"}
+    ]
+  }
+]
