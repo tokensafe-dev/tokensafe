@@ -1,7 +1,7 @@
 {
   "name": "tokensafe",
   "mcpName": "dev.tokensafe/tokensafe",
-  "version": "5.25.1",
+  "version": "5.26.0",
   "description": "Cut AI coding agent token usage (-79.9% on 15-repo benchmark) across Claude Code, Cursor, Codex & Antigravity, verify running apps (Sextant), and gate risky PRs. Benchmarks: https://tokensafe.dev/bench",
   "main": "bin/tokensafe.js",
   "bin": {
