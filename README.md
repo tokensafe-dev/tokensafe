@@ -25,7 +25,7 @@
   <a href="https://pypi.org/project/tokensafe/"><img src="https://img.shields.io/pypi/v/tokensafe.svg?color=38BDF8&style=flat-square" alt="PyPI"></a>
   <a href="https://github.com/tokensafe-dev/tokensafe/stargazers"><img src="https://img.shields.io/github/stars/tokensafe-dev/tokensafe?style=flat-square&color=334155" alt="Stars"></a>
   <a href="https://github.com/tokensafe-dev/tokensafe/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-0F766E?style=flat-square" alt="License"></a>
-  <a href="https://tokensafe.dev#pricing"><img src="https://img.shields.io/badge/Team_Trial-7_Days_Free-10B981?style=flat-square" alt="Trial"></a>
+  <a href="https://tokensafe.dev/pricing"><img src="https://img.shields.io/badge/Team_Trial-7_Days_Free-10B981?style=flat-square" alt="Trial"></a>
 </p>
 
 <p align="center">
@@ -33,9 +33,10 @@
   <a href="#how-tokensafe-works">How it works</a> &bull;
   <a href="#key-capabilities">Capabilities</a> &bull;
   <a href="#architecture">Architecture</a> &bull;
-  <a href="#benchmarks-and-evidence">Benchmarks</a> &bull;
+  <a href="https://tokensafe.dev/bench">Benchmarks</a> &bull;
+  <a href="https://tokensafe.dev/blog">Guides</a> &bull;
   <a href="#pricing">Pricing</a> &bull;
-  <a href="#documentation">Docs</a> &bull;
+  <a href="https://tokensafe.dev/docs">Docs</a> &bull;
   <a href="https://tokensafe.dev">Website</a>
 </p>
 
@@ -335,7 +336,7 @@ Method, per-task spread and limits: [`OUMV_AGENT_MATRIX_V8.md`](https://github.c
 
 ## Pricing
 
-TokenSafe is open-core: the local engine is Apache-2.0. Paid plans cover the unlimited quota, Sextant's write path and team features. Prices and allowances can change; [tokensafe.dev#pricing](https://tokensafe.dev#pricing) is the source of truth.
+TokenSafe is open-core: the local engine is Apache-2.0. Paid plans cover the unlimited quota, Sextant's write path and team features. Prices and allowances can change; [tokensafe.dev/pricing](https://tokensafe.dev/pricing) is the source of truth.
 
 | Plan | Price | What is included |
 |---|---|---|
@@ -344,7 +345,7 @@ TokenSafe is open-core: the local engine is Apache-2.0. Paid plans cover the unl
 | **Engineering Team** | $29/seat/mo, or $24/seat/mo billed annually ($290/seat/yr); starts at 2 seats | Everything in Individual plus Shared Team Cache, Team Cloud, Review Gatekeeper, Friday per-seat ROI digest; 7-day trial |
 | **Enterprise & VPC** | Custom | Self-hosted/VPC proxy (BYOK), zero-telemetry/air-gapped mode, SSO, org audit log with SIEM delivery, SLA |
 
-**[Compare plans and start a trial →](https://tokensafe.dev#pricing)** · Sales: [corp@tokensafe.dev](mailto:corp@tokensafe.dev)
+**[Create free 500K/mo account →](https://tokensafe.dev/signup)** · [Compare plans & pricing](https://tokensafe.dev/pricing) · Sales: [corp@tokensafe.dev](mailto:corp@tokensafe.dev)
 
 ## Roadmap and OUMV scope
 
@@ -362,6 +363,20 @@ The OUMV protocol is developed separately and is versioned independently of Toke
 - **Trademark policy:** [TRADEMARK.md](TRADEMARK.md)
 
 Apache-2.0 for versions 4.7.0 and newer. Versions up to and including 4.6.4 remain MIT. Commercial licenses are available for self-hosted B2B and enterprise VPC deployments: [corp@tokensafe.dev](mailto:corp@tokensafe.dev).
+
+## Benchmarks & engineering guides
+
+Reproducible measurements and deep-dive guides for cutting token burn, rate limits, and MCP overhead across Claude Code, Cursor, Codex CLI, and Antigravity:
+
+| Resource | What it covers |
+|---|---|
+| [15-Repo Real Benchmark (-79.9% measured input tokens)](https://tokensafe.dev/bench) | Full per-repo and per-scenario table across 197 gate-passing scenarios (`tokensafe bench --real`) |
+| [Cursor "Rate Limited by Model Provider, Retrying": 5 Fixes](https://tokensafe.dev/blog/cursor-rate-limited-by-model-provider) | Why Cursor hits model-provider rate limits and how to cut prompt bloat, MCP overhead, and retry loops |
+| [MCP Context Bloat: Measure & Cut Tool Token Overhead](https://tokensafe.dev/blog/mcp-context-bloat-token-overhead) | Measuring hidden MCP schema and tool-output cost and shrinking per-turn context payload |
+| [Claude Code Context Window vs Usage Limit Explained](https://tokensafe.dev/blog/claude-code-context-window-vs-usage-limit) | How Claude Code's 5-hour rolling quota differs from context window size and how to stretch both |
+| [Google Antigravity Context Window: Check & Cut Usage](https://tokensafe.dev/blog/antigravity-context-window-optimization) | Tracking Antigravity token burn and keeping multi-file agent sessions inside budget |
+
+More guides and docs: [tokensafe.dev/blog](https://tokensafe.dev/blog) · [tokensafe.dev/docs](https://tokensafe.dev/docs)
 
 ## Documentation
 

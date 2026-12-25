@@ -2,7 +2,7 @@
   "name": "tokensafe",
   "mcpName": "dev.tokensafe/tokensafe",
   "version": "5.25.0",
-  "description": "TokenSafe cuts what your agent reads, Sextant checks the running app, Review Gatekeeper gates the merge. One local install.",
+  "description": "Cut AI coding agent token usage (-79.9% on 15-repo benchmark) across Claude Code, Cursor, Codex & Antigravity, verify running apps (Sextant), and gate risky PRs. Benchmarks: https://tokensafe.dev/bench",
   "main": "bin/tokensafe.js",
   "bin": {
     "tokensafe": "bin/tokensafe.js",
@@ -54,7 +54,13 @@
     "proxy",
     "jwt",
     "ed25519",
-    "zero-trust"
+    "zero-trust",
+    "claude-code",
+    "codex-cli",
+    "rate-limits",
+    "context-bloat",
+    "ai-agents",
+    "benchmarks"
   ],
   "author": "TokenSafe",
   "license": "Apache-2.0",

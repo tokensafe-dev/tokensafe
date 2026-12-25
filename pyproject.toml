@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "tokensafe"
 version = "5.25.0"
-description = "TokenSafe cuts what your agent reads, Sextant checks the running app, Review Gatekeeper gates the merge. One local install."
+description = "Cut AI coding agent token usage (-79.9% on 15-repo benchmark) across Claude Code, Cursor, Codex & Antigravity, verify running apps (Sextant), and gate risky PRs. Benchmarks: https://tokensafe.dev/bench"
 readme = "README.md"
 authors = [
     { name = "TokenSafe Team", email = "support@tokensafe.dev" }
@@ -28,7 +28,13 @@ keywords = [
     "proxy",
     "jwt",
     "ed25519",
-    "zero-trust"
+    "zero-trust",
+    "claude-code",
+    "codex-cli",
+    "rate-limits",
+    "context-bloat",
+    "ai-agents",
+    "benchmarks"
 ]
 classifiers = [
     "Development Status :: 5 - Production/Stable",
@@ -67,9 +73,12 @@ dependencies = [
 
 [project.urls]
 Homepage = "https://tokensafe.dev"
+Documentation = "https://tokensafe.dev/docs"
+Benchmarks = "https://tokensafe.dev/bench"
+Guides = "https://tokensafe.dev/blog"
 Repository = "https://github.com/tokensafe-dev/tokensafe"
-Documentation = "https://tokensafe.dev"
 Issues = "https://github.com/tokensafe-dev/tokensafe/issues"
+Changelog = "https://github.com/tokensafe-dev/tokensafe/blob/main/CHANGELOG.md"
 
 [project.scripts]
 tokensafe = "tokensafe.cli:main"
