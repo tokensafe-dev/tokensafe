@@ -1,6 +1,6 @@
 {
   "name": "tokensafe",
-  "version": "5.26.0",
+  "version": "5.26.1",
   "interface": {
     "displayName": "TokenSafe"
   },
