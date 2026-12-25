@@ -141,6 +141,7 @@ def handle_setup(command: str, args: List[str], cli: Any) -> None:
     _run_config_command = cli._run_config_command
 
     from tokensafe.installer import AgentInstaller
+    skip_login_prompt = "--no-login" in args or "--non-interactive" in args
     if "--all" in args or "-a" in args or "-y" in args or "--auto" in args:
         print("\n\033[1m\033[36m⚡ TOKENSAFE UNIVERSAL MULTI-AGENT INSTALLER (--all) ⚡\033[0m\n")
         res = AgentInstaller.install_all(force=True)
@@ -151,10 +152,14 @@ def handle_setup(command: str, args: List[str], cli: Any) -> None:
         print(f"\n\033[32m✔ Universal project rules injected into: {', '.join(res['project_rules'])}\033[0m\n")
         # Proxy default-on is asserted INSIDE install_all (_ensure_proxy_default);
         # the retired interactive prompt must never be referenced here again.
+        if not skip_login_prompt:
+            AgentInstaller.maybe_prompt_account_login(context="install")
     elif "--all-detected" in args:
         res = AgentInstaller.install_all(force=False)
         configured = sum(1 for item in res["agents"].values() if item["success"])
         print(f"\n\033[32m✔ Configured {configured} detected agent(s) (--all-detected).\033[0m\n")
+        if not skip_login_prompt:
+            AgentInstaller.maybe_prompt_account_login(context="install")
     elif "--project" in args:
         agents_plugin = None
         if "--agents-plugin" in args:
@@ -176,6 +181,8 @@ def handle_setup(command: str, args: List[str], cli: Any) -> None:
         res = AgentInstaller.install_all(force=False)
         configured = sum(1 for item in res["agents"].values() if item["success"])
         print(f"\n\033[32m✔ No terminal: configured {configured} detected agent(s).\033[0m\n")
+        if not skip_login_prompt:
+            AgentInstaller.maybe_prompt_account_login(context="install")
     else:
         AgentInstaller.run_interactive()
     AgentInstaller.print_team_cloud_notice()

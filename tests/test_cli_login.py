@@ -156,6 +156,38 @@ class TestCliLogin(unittest.TestCase):
             self.assertFalse(os.path.exists(test_global))
             self.assertEqual(LicenseManager.get_device_token(), "")
 
+    def _make_fake_cli(self, isatty: bool):
+        fake_stdin = mock.MagicMock()
+        fake_stdin.isatty.return_value = isatty
+        fake_sys = mock.MagicMock()
+        fake_sys.stdin = fake_stdin
+        fake_cli = mock.MagicMock()
+        fake_cli.sys = fake_sys
+        fake_cli.os = os
+        return fake_cli
+
+    def test_handle_setup_prompts_login_on_all_and_nontty(self):
+        from tokensafe.commands.install import handle_setup
+        fake_res = {"agents": {}, "project_rules": []}
+        for args, isatty in [(["setup", "--all"], True), (["setup", "--all-detected"], True), (["setup"], False)]:
+            with self.subTest(args=args, isatty=isatty), \
+                 mock.patch("tokensafe.installer.AgentInstaller.install_all", return_value=fake_res), \
+                 mock.patch("tokensafe.installer.AgentInstaller.print_team_cloud_notice"), \
+                 mock.patch("tokensafe.installer.AgentInstaller.maybe_prompt_account_login") as m_prompt:
+                handle_setup("setup", args, self._make_fake_cli(isatty=isatty))
+                m_prompt.assert_called_once_with(context="install")
+
+    def test_handle_setup_skips_login_prompt_with_no_login_flag(self):
+        from tokensafe.commands.install import handle_setup
+        fake_res = {"agents": {}, "project_rules": []}
+        for flag in ("--no-login", "--non-interactive"):
+            with self.subTest(flag=flag), \
+                 mock.patch("tokensafe.installer.AgentInstaller.install_all", return_value=fake_res), \
+                 mock.patch("tokensafe.installer.AgentInstaller.print_team_cloud_notice"), \
+                 mock.patch("tokensafe.installer.AgentInstaller.maybe_prompt_account_login") as m_prompt:
+                handle_setup("setup", ["setup", "--all", flag], self._make_fake_cli(isatty=True))
+                m_prompt.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
