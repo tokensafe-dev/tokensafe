@@ -222,6 +222,22 @@ class _RepairMixin:
         except Exception:
             return False
 
+    @staticmethod
+    def _is_ci_environment(environ: Any) -> bool:
+        """True when running inside a CI system where interactive stdin can hang."""
+        ci_flags = (
+            "CI",
+            "GITHUB_ACTIONS",
+            "GITLAB_CI",
+            "TF_BUILD",
+            "BUILDKITE",
+            "CIRCLECI",
+            "CONTINUOUS_INTEGRATION",
+        )
+        if any(str(environ.get(var, "")).strip().lower() in ("1", "true", "yes") for var in ci_flags):
+            return True
+        return bool(str(environ.get("JENKINS_URL", "")).strip())
+
     @classmethod
     def maybe_prompt_account_login(cls, context: str = "install") -> None:
         """
@@ -240,10 +256,14 @@ class _RepairMixin:
             if email and email != "community@tokensafe.dev":
                 return
 
-            if fget("os", os).environ.get("TOKENSAFE_NONINTERACTIVE", "").strip() in ("1", "true", "yes"):
+            env = fget("os", os).environ
+            if env.get("TOKENSAFE_NONINTERACTIVE", "").strip().lower() in ("1", "true", "yes"):
                 return
-            if "unittest" in fget("sys", sys).modules and not fget("os", os).environ.get("TOKENSAFE_TEST_PROMPT"):
-                return
+            if not env.get("TOKENSAFE_TEST_PROMPT", "").strip():
+                if cls._is_ci_environment(env):
+                    return
+                if "unittest" in fget("sys", sys).modules:
+                    return
 
             has_tty = fget("sys", sys).stdin.isatty() or (fget("os", os).path.exists("/dev/tty") and fget("sys", sys).stdout.isatty())
             if not has_tty:

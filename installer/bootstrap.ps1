@@ -360,6 +360,8 @@ try {
     $cliEntry = Join-Path $AppDir 'bin\tokensafe.py'
     if (-not (Test-Path $cliEntry)) { $cliEntry = Join-Path $AppDir 'bin\tokensafe' }
 
+    $env:TOKENSAFE_NONINTERACTIVE = '1'
+
     if ($Mode -eq 'Provision') {
         # Silent .exe upgrades never reach the Finish page: reconcile the
         # agent wiring here so an upgrade repairs rules/manifests by itself.
@@ -367,7 +369,7 @@ try {
         $previous = $ErrorActionPreference
         $ErrorActionPreference = 'Continue'
         try {
-            & $Script:Python $cliEntry install --all-detected
+            & $Script:Python $cliEntry install --all-detected --no-login
             # An older npm/pip launcher earlier in PATH keeps winning after an
             # upgrade; move this install's bin to the front of the user PATH.
             & $Script:Python $cliEntry repair --windows-path
@@ -381,7 +383,7 @@ try {
         $previous = $ErrorActionPreference
         $ErrorActionPreference = 'Continue'
         try {
-            & $Script:Python $cliEntry setup --all
+            & $Script:Python $cliEntry setup --all --no-login
         } finally {
             $ErrorActionPreference = $previous
         }
