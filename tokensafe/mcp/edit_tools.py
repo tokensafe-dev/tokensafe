@@ -116,6 +116,7 @@ from tokensafe.mcp._shared import (
     _LAST_READ_WINDOWS,
     _LAST_READ_WINDOWS_LOCK,
     _sync_read_windows,
+    _remember_read_window,
     _invalidate_read_windows,
     _slice_coverage,
     _verify_default_enabled,
@@ -807,7 +808,6 @@ def handle_apply_edits(name: str, args: dict, tracker: Any, quota: dict, is_quot
             # instead of reconstructing them from the transcripts.
             kinds = set()
             _ctx_win_re = re.compile(r"Context \(L(\d+)-L(\d+)\):")
-            _win_sid = fget("_mcp_session_id", _mcp_session_id)()
             for failed in res.get("failed_files") or []:
                 error = str(failed.get("error") or "")
                 kinds.add(fget("_apply_edit_miss_kind", _apply_edit_miss_kind)(error))
@@ -819,11 +819,7 @@ def handle_apply_edits(name: str, args: dict, tracker: Any, quota: dict, is_quot
                     try:
                         _lo, _hi = int(_m_win.group(1)), int(_m_win.group(2))
                         _f_abs = os.path.realpath(_f_rel if os.path.isabs(_f_rel) else os.path.join(cwd, _f_rel))
-                        _lock = fget("_LAST_READ_WINDOWS_LOCK", _LAST_READ_WINDOWS_LOCK)
-                        _wins = fget("_LAST_READ_WINDOWS", _LAST_READ_WINDOWS)
-                        with _lock:
-                            _k = (_win_sid, _f_abs)
-                            _wins.setdefault(_k, []).append((_lo, _hi))
+                        fget("_remember_read_window", _remember_read_window)(_f_abs, _lo, _hi)
                     except Exception:
                         pass
             tracker.record_event(

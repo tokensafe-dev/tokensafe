@@ -64,6 +64,34 @@ class Phase6CompoundMcpTests(unittest.TestCase):
         self.assertIn("Context (L", hint)
         self.assertIn("10: def fn_10(): return 10", hint)
 
+    def test_apply_edits_miss_registers_string_read_window_keys(self):
+        from tokensafe.mcp import _shared
+
+        target = os.path.join(self.tmp, "miss.py")
+        with open(target, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(f"def fn_{i}(): return {i}" for i in range(1, 31)) + "\n")
+        _shared._ensure_delivered_loaded()
+        res = handle_tool_call(
+            "apply_edits",
+            {
+                "root": self.tmp,
+                "verify": "off",
+                "edits": [{"path": "miss.py", "hunks": [{"target": "def fn_10(): return 999", "replacement": "def fn_10(): return 42"}]}],
+            },
+        )
+        self.assertTrue(res.get("isError"), res)
+        with _shared._LAST_READ_WINDOWS_LOCK:
+            keys = list(_shared._LAST_READ_WINDOWS.keys())
+        self.assertTrue(all(isinstance(k, str) for k in keys), keys)
+        self.assertTrue(any(k.endswith(os.path.realpath(target)) for k in keys), keys)
+        _shared._flush_delivered_snapshot()
+        sid = _shared._delivered_session_id()
+        snap_path = _shared._delivered_snapshot_path(sid)
+        self.assertTrue(os.path.isfile(snap_path), snap_path)
+        with open(snap_path, "r", encoding="utf-8") as fh:
+            snap = json.load(fh)
+        self.assertIn(os.path.realpath(target), snap.get("read_windows") or {})
+
     def test_rename_workspace_updates_declaring_file_and_importers(self):
         with open(os.path.join(self.tmp, "mod.py"), "w", encoding="utf-8") as fh:
             fh.write("def old_calc(x):\n    return x + 1\n")
