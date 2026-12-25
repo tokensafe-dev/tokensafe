@@ -299,8 +299,10 @@ from tokensafe.mcp.search_tools import (
 
 
 from tokensafe.mcp.schemas import (
+    COMPACT_TOOLS,
     FULL_TOOLS,
     TOOLS,
+    _COMPACT_TOOL_NAMES,
     _DESTRUCTIVE_TOOLS,
     _LEAN_TOOL_NAMES,
     _TOOL_TITLES,
@@ -312,11 +314,42 @@ from tokensafe.mcp.schemas import (
 )
 
 def _tool_profile() -> str:
-    """`""` (default), `lean`, or `full`. TOKENSAFE_TOOL_PROFILE is an alias (`ultra-lean` maps to `lean`)."""
+    """`""` (default), `lean`, `compact`, or `full`. TOKENSAFE_TOOL_PROFILE is an alias (`ultra-lean` maps to `lean`)."""
     raw = (
         fget("os", os).environ.get("TOKENSAFE_MCP_PROFILE") or fget("os", os).environ.get("TOKENSAFE_TOOL_PROFILE") or ""
     ).strip().lower()
-    return "lean" if raw == "ultra-lean" else raw
+    if raw == "ultra-lean":
+        return "lean"
+    if raw == "legacy":
+        return ""
+    return raw
+
+
+def _oumv_applicable_for_workspace() -> bool:
+    """True when active workspace has a supported OUMV stack, live bridge, or override."""
+    if fget("os", os).environ.get("TOKENSAFE_OUMV_ALWAYS_LIST", "").strip().lower() in ("1", "true", "yes", "on"):
+        return True
+    ws = fget("_workspace_root", _workspace_root)() or ""
+    if not ws or not fget("os", os).path.isdir(ws):
+        return False
+    try:
+        from tokensafe.oumv_gateway import OUMVGateway
+        if OUMVGateway._find_live_runtime(ws):
+            return True
+    except Exception:
+        pass
+    # Quick marker check without building the full graph
+    for marker in ("vite.config.ts", "vite.config.js", "vite.config.mjs", "angular.json", "next.config.ts", "next.config.js", "next.config.mjs", "go.mod", "pyproject.toml", "package.json"):
+        if fget("os", os).path.isfile(fget("os", os).path.join(ws, marker)):
+            return True
+    return False
+
+
+_OPS_SESSION_ACTIONS = frozenset({
+    "budget", "compact", "prune", "mistakes", "metrics", "turn",
+    "remember", "recall", "forget", "recall_transcript", "handoff",
+    "ingress_show", "ingress_stats",
+})
 
 
 
@@ -414,8 +447,28 @@ def handle_tool_call(name: str, args: dict) -> dict:
                 # calls to the hook, so without this the next native Edit asked
                 # "changed on disk" after a read that had just happened.
                 try:
-                    from tokensafe.file_state import FileState
+                    from tokensafe.file_state import FileState, check_read_delta, record_read_slice
                     FileState.record_seen(abs_path)
+                    # Layer 1 Delta / Diff-on-Re-Read: only when client supports pointers,
+                    # not force_full, not diff_since, and not a quota-alert banner.
+                    if (
+                        not args.get("force_full")
+                        and not args.get("diff_since")
+                        and not is_quota_truncated
+                        and "TokenSafe Quota Alert" not in text_out
+                        and fget("_client_supports_pointers", _client_supports_pointers)()
+                        and os.path.isfile(abs_path)
+                    ):
+                        with open(abs_path, "rb") as _dfh:
+                            _dsha = hashlib.sha256(_dfh.read()).hexdigest()
+                        _dkey = f"{cache_sym or '*'}:{args.get('start_line') or ''}:{args.get('end_line') or ''}"
+                        _dsid = fget("_mcp_session_id", _mcp_session_id)()
+                        _delta = check_read_delta(_dsid, abs_path, _dkey, _dsha, text_out)
+                        if _delta is not None:
+                            result = dict(result)
+                            result["content"] = [{"type": "text", "text": _delta}]
+                            result["_delta_read_hit"] = True
+                        record_read_slice(_dsid, abs_path, _dkey, _dsha, text_out)
                 except Exception as _ts_exc:
                     _ts_record_swallowed('mcp.protocol', _ts_exc)
             if text_out and abs_path and not is_ranged and not is_quota_truncated:
@@ -514,6 +567,66 @@ def _prepare_dispatch(name: str, args: dict):
     # global synced via gset
     requested_name = name
     oumv_call_meta: Dict[str, str] = {}
+    # Route compact-surface aliases BEFORE main dispatch checks so `explore`
+    # and `ops` benefit from every downstream normalization (`targets`, `mode`,
+    # `view`, `session_context`, `run_helper`).
+    if name == "ops":
+        action = str(args.get("action") or "help").strip().lower()
+        name = "session_context" if action in _OPS_SESSION_ACTIONS else "run_helper"
+        args = dict(args)
+        if "path" in args and "file_path" not in args:
+            args["file_path"] = args["path"]
+        requested_name = name
+    if name == "explore":
+        args = dict(args)
+        if args.get("q") and not args.get("query"):
+            args["query"] = args["q"]
+        if args.get("sym") and not args.get("symbol"):
+            args["symbol"] = args["sym"]
+        if isinstance(args.get("lines"), list) and len(args["lines"]) >= 1:
+            try:
+                args.setdefault("start_line", int(args["lines"][0]))
+                if len(args["lines"]) >= 2:
+                    args.setdefault("end_line", int(args["lines"][1]))
+            except (TypeError, ValueError):
+                pass
+        _emode = str(args.get("mode") or "").strip().lower()
+        if args.get("queries"):
+            # Normalize compact query strings/dicts into scoped_search batch format
+            _norm_q = []
+            for _qi in args["queries"]:
+                if isinstance(_qi, str):
+                    _norm_q.append({"query": _qi, "scope": "all"})
+                elif isinstance(_qi, dict):
+                    _d = dict(_qi)
+                    _d.setdefault("scope", "all")
+                    _norm_q.append(_d)
+            args["queries"] = _norm_q
+            name = "scoped_search"
+            requested_name = name
+        elif _emode in ("graph", "api", "tree", "importers", "repos"):
+            args["view"] = _emode
+            name = "repo_map"
+            requested_name = name
+        elif args.get("endpoint") or args.get("targets") or (args.get("path") and (args.get("symbol") or args.get("force_full"))):
+            name = "smart_read_file"
+            requested_name = name
+        elif _emode == "search":
+            args.setdefault("scope", "all")
+            args.setdefault("include", "inline")
+            name = "scoped_search"
+            requested_name = name
+        elif _emode == "pack" and args.get("query"):
+            args.setdefault("scope", "all")
+            args["include"] = "pack"
+            name = "scoped_search"
+            requested_name = name
+        elif args.get("q") and not args.get("path") and not args.get("repo") and not _emode and fget("_tool_profile", _tool_profile)() == "compact":
+            # Default compact query -> 1-call Task Context Pack across code+docs+config
+            args.setdefault("scope", "all")
+            args["include"] = "pack"
+            name = "scoped_search"
+            requested_name = name
     # Route consolidated tools to canonical internal handlers (zero logic duplication).
     if name == "smart_read_file":
         if args.get("targets"):
@@ -620,6 +733,17 @@ def _prepare_dispatch(name: str, args: dict):
         action = str(args.get("action") or "budget").strip().lower()
         if action in ("remember", "recall", "forget"):
             return fget("_project_memory_action", _project_memory_action)(action, args)
+        if action == "handoff":
+            from tokensafe.session_handoff import build_subagent_capsule
+            h_root = str(args.get("root") or args.get("project_path") or "").strip() or (fget("_workspace_root", _workspace_root)() or "")
+            cap = build_subagent_capsule(h_root, session_id=fget("_mcp_session_id", _mcp_session_id)())
+            return {"content": [{"type": "text", "text": json.dumps(cap, ensure_ascii=False, separators=(",", ":"))}]}
+        if action == "compact":
+            try:
+                from tokensafe.file_state import clear_session_read_deltas
+                clear_session_read_deltas(fget("_mcp_session_id", _mcp_session_id)())
+            except Exception:
+                pass
         if action == "recall_transcript":
             return fget("_transcript_recall_action", _transcript_recall_action)(args)
         if action in ("ingress_show", "ingress_stats"):
@@ -2349,6 +2473,9 @@ def run_mcp_server():
                         advertised = fget("FULL_TOOLS", FULL_TOOLS)
                     elif profile == "lean":
                         advertised = [fget("_lean_tool", _lean_tool)(t) for t in fget("TOOLS", TOOLS) if t["name"] in fget("_LEAN_TOOL_NAMES", _LEAN_TOOL_NAMES)]
+                    elif profile == "compact":
+                        show_oumv = fget("_oumv_applicable_for_workspace", _oumv_applicable_for_workspace)()
+                        advertised = [t for t in fget("COMPACT_TOOLS", COMPACT_TOOLS) if show_oumv or t["name"] != "oumv"]
                     else:
                         advertised = fget("TOOLS", TOOLS)
                     response["result"] = {"tools": advertised}

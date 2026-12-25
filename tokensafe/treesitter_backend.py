@@ -588,6 +588,60 @@ class TreeSitterBackend:
         replacements: List[Tuple[int, int, bytes]] = []
         comment_token = "# ..." if ext == ".py" else "/* ... */"
         folded_body = f"{{ {comment_token} }}".encode("utf-8")
+        keep_docs = os.environ.get("TOKENSAFE_KEEP_SKELETON_DOCS", "0").strip().lower() in ("1", "true", "yes", "on")
+        focused_slice = os.environ.get("TOKENSAFE_FOCUSED_CLASS_SLICE", "1").strip().lower() not in ("0", "false", "no", "off")
+
+        norm_keep: Optional[Set[str]] = None
+        if keep_symbols is not None:
+            norm_keep = set()
+            for s in keep_symbols:
+                if not s:
+                    continue
+                norm_keep.add(s)
+                if "::" in s:
+                    norm_keep.add(s.replace("::", "."))
+
+        def _is_doc_comment(sibling: Any) -> bool:
+            if sibling is None or sibling.type not in ("comment", "line_comment", "block_comment"):
+                return False
+            txt = code_bytes[sibling.start_byte:sibling.end_byte].lstrip()
+            return txt.startswith((b"/**", b"///", b"/*!", b"/*")) and (sibling.end_byte - sibling.start_byte) > 80
+
+        def _strip_preceding_docs(parent: Any, child_idx: int) -> None:
+            if keep_docs:
+                return
+            j = child_idx - 1
+            run: List[Any] = []
+            while j >= 0:
+                prev = parent.children[j]
+                if prev.type in ("comment", "line_comment", "block_comment"):
+                    run.append(prev)
+                    j -= 1
+                    continue
+                if prev.type in ("decorator", "attribute", "annotation", "modifier"):
+                    j -= 1
+                    continue
+                break
+            if not run:
+                return
+            total_bytes = sum(n.end_byte - n.start_byte for n in run)
+            total_lines = sum(code_bytes[n.start_byte:n.end_byte].count(b"\n") + 1 for n in run)
+            if total_lines >= 3 or total_bytes >= 120:
+                start_b = min(n.start_byte for n in run)
+                end_b = max(n.end_byte for n in run)
+                # Preserve leading newline indentation cleanliness
+                replacements.append((start_b, end_b, b""))
+
+        def _is_fn_kept(name: Optional[str], container_stack: List[str]) -> bool:
+            if norm_keep is None:
+                return False
+            qual_dot = ".".join(container_stack + [name]) if (container_stack and name) else name
+            qual_col = "::".join(container_stack + [name]) if (container_stack and name) else name
+            return bool(
+                (name and name in norm_keep)
+                or (qual_dot and qual_dot in norm_keep)
+                or (qual_col and qual_col in norm_keep)
+            )
 
         def walk(node: Any, container_stack: List[str], in_kept_scope: bool = False):
             ntype = node.type
@@ -595,25 +649,54 @@ class TreeSitterBackend:
             if ntype in _CONTAINER_NODE_TYPES:
                 cname = cls._extract_symbol_name(node, code_bytes)
                 next_stack = container_stack + [cname] if cname else container_stack
-                if keep_symbols is not None and cname and cname in keep_symbols:
+                if norm_keep is not None and cname and cname in norm_keep:
                     return  # Requesting a class/struct/interface preserves all its methods
-                for child in node.children:
+                # Focused class-member slicing for large containers (>8 direct methods)
+                if focused_slice and norm_keep is not None and cname:
+                    body_node = cls._find_body_node(node)
+                    if body_node is not None:
+                        direct_fns = [c for c in body_node.children if c.type in _FUNC_NODE_TYPES]
+                        matched_fns = [f for f in direct_fns if _is_fn_kept(cls._extract_symbol_name(f, code_bytes), next_stack)]
+                        if matched_fns and len(direct_fns) > 8:
+                            callees: Set[str] = {"constructor", "__init__", "New"}
+                            for mf in matched_fns:
+                                mtxt = code_bytes[mf.start_byte:mf.end_byte].decode("utf-8", errors="ignore")
+                                for cm in re.findall(r"\b(?:this|self)\.([A-Za-z_][A-Za-z0-9_]*)\s*\(", mtxt):
+                                    callees.add(cm)
+                            omitted = 0
+                            first_omitted_idx: Optional[int] = None
+                            first_omitted_span: Optional[Tuple[int, int]] = None
+                            for ci, ch in enumerate(body_node.children):
+                                if ch.type in _FUNC_NODE_TYPES:
+                                    fn_name = cls._extract_symbol_name(ch, code_bytes)
+                                    if ch in matched_fns:
+                                        continue
+                                    elif fn_name and fn_name in callees:
+                                        _strip_preceding_docs(body_node, ci)
+                                        mb = cls._find_body_node(ch)
+                                        if mb is not None and code_bytes[mb.start_byte:mb.end_byte].startswith(b"{"):
+                                            replacements.append((mb.start_byte, mb.end_byte, folded_body))
+                                    else:
+                                        _strip_preceding_docs(body_node, ci)
+                                        if first_omitted_idx is None:
+                                            first_omitted_idx = len(replacements)
+                                            first_omitted_span = (ch.start_byte, ch.end_byte)
+                                        replacements.append((ch.start_byte, ch.end_byte, b""))
+                                        omitted += 1
+                            if omitted > 0 and first_omitted_idx is not None and first_omitted_span is not None:
+                                note = f"/* ... (+{omitted} other methods on {cname}; pass symbol='{cname}' to list) */".encode("utf-8")
+                                replacements[first_omitted_idx] = (first_omitted_span[0], first_omitted_span[1], note)
+                            return
+                for ci, child in enumerate(node.children):
+                    if child.type in _FUNC_NODE_TYPES and not _is_fn_kept(cls._extract_symbol_name(child, code_bytes), next_stack):
+                        _strip_preceding_docs(node, ci)
                     walk(child, next_stack, in_kept_scope)
                 return
 
             if ntype in _FUNC_NODE_TYPES:
                 name = cls._extract_symbol_name(node, code_bytes)
-                qual_dot = ".".join(container_stack + [name]) if (container_stack and name) else name
-                qual_col = "::".join(container_stack + [name]) if (container_stack and name) else name
                 body = cls._find_body_node(node)
-                is_target_kept = (
-                    keep_symbols is not None
-                    and (
-                        (name and name in keep_symbols)
-                        or (qual_dot and qual_dot in keep_symbols)
-                        or (qual_col and qual_col in keep_symbols)
-                    )
-                )
+                is_target_kept = _is_fn_kept(name, container_stack)
                 if body is not None:
                     body_bytes = code_bytes[body.start_byte:body.end_byte]
                     if body_bytes.startswith(b"{") and body_bytes.endswith(b"}"):
@@ -632,7 +715,9 @@ class TreeSitterBackend:
                     walk(child, container_stack, in_kept_scope or is_target_kept)
                 return
 
-            for child in node.children:
+            for ci, child in enumerate(node.children):
+                if child.type in _FUNC_NODE_TYPES and not _is_fn_kept(cls._extract_symbol_name(child, code_bytes), container_stack):
+                    _strip_preceding_docs(node, ci)
                 walk(child, container_stack, in_kept_scope)
 
         walk(tree.root_node, [], False)
@@ -650,4 +735,7 @@ class TreeSitterBackend:
             out_parts.append(rep)
             cursor = end
         out_parts.append(code_bytes[cursor:])
-        return b"".join(out_parts).decode("utf-8", errors="replace")
+        rendered = b"".join(out_parts).decode("utf-8", errors="replace")
+        # Collapse runs of blank lines left behind by stripped docs/omitted methods
+        rendered = re.sub(r"\n(?:[ \t]*\n){2,}", "\n\n", rendered)
+        return rendered

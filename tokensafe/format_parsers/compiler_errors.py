@@ -157,3 +157,102 @@ class CompilerErrorCompactor:
             marker
         ]
         return "\n".join(out), True
+
+    @classmethod
+    def compact_linter_and_build(cls, raw: str) -> Tuple[str, bool]:
+        """Group ESLint/Biome/Ruff/Flake8, Rust cargo/clippy, Go build/vet, and CI/Docker logs."""
+        if not raw or len(raw) < 600:
+            return raw, False
+        clean = strip_ansi(raw)
+        lines = clean.splitlines()
+        if len(lines) < 12:
+            return raw, False
+
+        from tokensafe.tokenizer import count_tokens
+        orig_tok = count_tokens(clean)
+
+        # 1. GitHub Actions / CI logs with ISO timestamps & Docker layer spam
+        ci_ts_re = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z\s+")
+        ci_hits = sum(1 for ln in lines[:40] if ci_ts_re.match(ln) or "##[error]" in ln or "CACHED" in ln)
+        if ci_hits >= 5:
+            kept: List[str] = []
+            dropped = 0
+            for ln in lines:
+                s = ci_ts_re.sub("", ln).strip()
+                if not s:
+                    continue
+                if re.search(r"(?i)(?:\bCACHED\b|\bDownloading\b|\bExtracting\b|\bPulling fs layer\b|\bWaiting\b|\bVerifying Checksum\b)", s):
+                    dropped += 1
+                    continue
+                if re.search(r"(?i)(?:##\[error\]|\berror\b|\bfailed\b|\bfail\b|panic:|traceback|assert|exit code [1-9])", s):
+                    kept.append(s)
+                else:
+                    dropped += 1
+            if kept and dropped >= 6:
+                _, marker = stash_block(raw, source="ci_log")
+                out = "\n".join([
+                    f"[TokenSafe CI/Build Compactor: kept {len(kept)} error/signal line(s), folded {dropped} noise line(s)]",
+                    *kept[:45],
+                    marker,
+                ])
+                if count_tokens(out) < orig_tok * 0.80:
+                    return out, True
+
+        # 2. ESLint / Ruff / Flake8 rule grouping
+        lint_re = re.compile(
+            r"^(?P<loc>[^\s:]+(?::\d+(?::\d+)?)?)\s+(?:error|warning|E|W|F)\s+.*?\s+(?P<rule>[a-zA-Z@][a-zA-Z0-9_/\-]{2,}|[EWF]\d{3,4})\s*$"
+        )
+        ruff_re = re.compile(r"^(?P<loc>[^:\s]+:\d+:\d+):\s+(?P<rule>[A-Z]{1,4}\d{3,4})\s+(?P<msg>.+)$")
+        rust_re = re.compile(r"^(?P<kind>error(?:\[E\d+\])?|warning):\s+(?P<msg>.+)$")
+        go_re = re.compile(r"^(?P<loc>[^\s:]+\.go:\d+(?::\d+)?):\s+(?P<msg>.+)$")
+
+        by_rule: Dict[str, List[str]] = {}
+        matched_lines = 0
+        label = "linter/compiler"
+        for ln in lines:
+            s = ln.strip()
+            m = ruff_re.match(s)
+            if m:
+                key = m.group("rule")
+                by_rule.setdefault(key, []).append(s)
+                matched_lines += 1
+                label = "ruff/flake8"
+                continue
+            m = rust_re.match(s)
+            if m:
+                key = f"{m.group('kind')}: {m.group('msg')[:60]}"
+                by_rule.setdefault(key, []).append(s)
+                matched_lines += 1
+                label = "cargo/rustc"
+                continue
+            m = lint_re.match(s)
+            if m:
+                key = m.group("rule")
+                by_rule.setdefault(key, []).append(s)
+                matched_lines += 1
+                label = "eslint/biome"
+                continue
+            m = go_re.match(s)
+            if m:
+                key = re.sub(r"\b\w+\b(?=\s+undefined)", "<sym>", m.group("msg")[:60])
+                by_rule.setdefault(key, []).append(s)
+                matched_lines += 1
+                label = "go build/vet"
+
+        if matched_lines >= 6 and len(by_rule) < matched_lines:
+            _, marker = stash_block(raw, source="compiler_lint")
+            out_lines = [f"[TokenSafe {label} Compactor: {matched_lines} diagnostic(s) grouped into {len(by_rule)} rule(s)]"]
+            for rule, items in sorted(by_rule.items(), key=lambda kv: -len(kv[1]))[:12]:
+                out_lines.append(f"  [{rule}] ({len(items)}x):")
+                for ex in items[:2]:
+                    out_lines.append(f"    • {ex[:140]}")
+                if len(items) > 2:
+                    out_lines.append(f"    ... (+{len(items) - 2} more)")
+            if len(by_rule) > 12:
+                out_lines.append(f"  ... (+{len(by_rule) - 12} more rule groups)")
+            out_lines.append(marker)
+            out = "\n".join(out_lines)
+            if count_tokens(out) < orig_tok * 0.80:
+                return out, True
+
+        return raw, False

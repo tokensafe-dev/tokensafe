@@ -165,6 +165,96 @@ def evaluate_fold_roi(
     }
 
 
+def plan_epoch_rollover(
+    messages: List[Dict[str, Any]],
+    model: str = "",
+    provider: str = "",
+    cache_warm: Optional[bool] = None,
+    frozen_from: Optional[int] = None,
+    keep_recent: int = 4,
+    remaining_turns: int = 8,
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """Coordinated KV-Cache Epoch Rollover (Layer 2 Proxy, v5.25).
+
+    Runs result_ledger, user_image_fold, and thinking_fold together as ONE
+    coordinated batch: evaluates `evaluate_fold_roi()` ONCE against the joint
+    `(earliest_fold_idx, total_saved_tokens)`. If ROI-positive, commits all
+    folds atomically in a single turn so the warm KV-cache prefix breaks at
+    most once per epoch instead of on every separate stage.
+
+    Kill switch: TOKENSAFE_EPOCH_ROLLOVER=0.
+    """
+    if not messages or os.environ.get("TOKENSAFE_EPOCH_ROLLOVER", "1").strip().lower() in ("0", "false", "no", "off"):
+        return messages, {"applied": False, "saved_tokens": 0}
+
+    import copy
+    work = copy.deepcopy(messages)
+    total_saved = 0
+    earliest_idx: Optional[int] = None
+    breakdown: Dict[str, int] = {}
+
+    # Dry-run all folding stages with force_fold=True so individual ROI gates
+    # don't veto a piece of a jointly profitable epoch rollover.
+    try:
+        from tokensafe.result_ledger import fold_tool_results, fold_user_images
+        work, s_led = fold_tool_results(
+            work, model=model, provider=provider, cache_warm=False, force_fold=True, frozen_from=frozen_from
+        )
+        if s_led.get("saved_tokens"):
+            total_saved += int(s_led["saved_tokens"])
+            breakdown["tool_ledger"] = int(s_led.get("folded") or 0)
+        work, s_img = fold_user_images(
+            work, model=model, provider=provider, cache_warm=False, force_fold=True, frozen_from=frozen_from
+        )
+        if s_img.get("saved_tokens"):
+            total_saved += int(s_img["saved_tokens"])
+            breakdown["user_images"] = int(s_img.get("folded") or 0)
+    except Exception:
+        pass
+
+    try:
+        from tokensafe.thinking_fold import fold_aged_thinking
+        work, s_thk = fold_aged_thinking(
+            work, model=model, provider=provider, cache_warm=False, force_fold=True, frozen_from=frozen_from
+        )
+        if s_thk.get("saved_tokens"):
+            total_saved += int(s_thk["saved_tokens"])
+            breakdown["thinking"] = int(s_thk.get("folded") or 0)
+    except Exception:
+        pass
+
+    if total_saved <= 0:
+        return messages, {"applied": False, "saved_tokens": 0}
+
+    for idx in range(min(len(messages), len(work))):
+        if messages[idx] != work[idx]:
+            earliest_idx = idx
+            break
+    if earliest_idx is None:
+        return messages, {"applied": False, "saved_tokens": 0}
+
+    roi = evaluate_fold_roi(
+        messages,
+        earliest_fold_idx=earliest_idx,
+        saved_tokens=total_saved,
+        model=model,
+        provider=provider,
+        cache_warm=cache_warm,
+        remaining_turns=remaining_turns,
+        frozen_from=frozen_from,
+    )
+    if not roi.get("should_fold"):
+        return messages, {"applied": False, "saved_tokens": 0, "roi": roi, "deferred_tokens": total_saved}
+
+    return work, {
+        "applied": True,
+        "saved_tokens": total_saved,
+        "earliest_fold_idx": earliest_idx,
+        "breakdown": breakdown,
+        "roi": roi,
+    }
+
+
 _MCP_TOOL_RE = re.compile(r"^mcp__(?P<owner>[^_].*?)__(?P<tool>.+)$")
 
 # The schema warning fires on money: at a high cache hit rate a big schema can

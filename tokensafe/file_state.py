@@ -280,3 +280,137 @@ class FileState:
     seen_ranges = staticmethod(seen_ranges)
     check_stale = staticmethod(check_stale)
     estimate_reread_tokens = staticmethod(estimate_reread_tokens)
+
+
+# --- Session-Scoped Delta / Diff-on-Re-Read (Layer 1, v5.25) ---
+_DELTA_CACHE_NAME = "read_deltas.json"
+_DELTA_MAX_ENTRIES = 128
+_DELTA_TTL_S = 7200.0
+
+
+def _delta_cache_enabled() -> bool:
+    return os.environ.get("TOKENSAFE_DELTA_READ", "1").strip().lower() not in ("0", "false", "no", "off")
+
+
+def _delta_cache_path() -> str:
+    return os.path.join(resolve_data_dir(), _DELTA_CACHE_NAME)
+
+
+def _load_deltas() -> Dict[str, Any]:
+    try:
+        with open(_delta_cache_path(), "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_deltas(state: Dict[str, Any]) -> None:
+    now = time.time()
+    alive = {
+        k: v for k, v in state.items()
+        if isinstance(v, dict) and (now - float(v.get("ts") or 0)) < _DELTA_TTL_S
+    }
+    if len(alive) > _DELTA_MAX_ENTRIES:
+        ranked = sorted(alive.items(), key=lambda kv: float(kv[1].get("ts") or 0), reverse=True)
+        alive = dict(ranked[:_DELTA_MAX_ENTRIES])
+    try:
+        from tokensafe.atomic_io import write_text_atomic
+        path = _delta_cache_path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        write_text_atomic(path, json.dumps(alive, ensure_ascii=False))
+    except OSError:
+        pass
+
+
+def _read_delta_key(session_id: str, abs_path: str, slice_key: str) -> str:
+    raw = f"{session_id or 'default'}\x00{state_key(abs_path)}\x00{slice_key or '*'}"
+    return hashlib.sha256(raw.encode("utf-8", "replace")).hexdigest()[:24]
+
+
+def record_read_slice(
+    session_id: str,
+    abs_path: str,
+    slice_key: str,
+    file_sha: str,
+    slice_text: str,
+    step_no: int = 0,
+) -> None:
+    """Remember a delivered slice for Delta / Diff-on-Re-Read (Layer 1)."""
+    if not _delta_cache_enabled() or not abs_path or not slice_text or len(slice_text) > 120_000:
+        return
+    state = _load_deltas()
+    key = _read_delta_key(session_id, abs_path, slice_key)
+    state[key] = {
+        "session_id": str(session_id or "default"),
+        "sha": str(file_sha or ""),
+        "text": slice_text,
+        "step": int(step_no or 0),
+        "ts": time.time(),
+    }
+    _save_deltas(state)
+
+
+def check_read_delta(
+    session_id: str,
+    abs_path: str,
+    slice_key: str,
+    current_file_sha: str,
+    current_slice_text: str,
+) -> Optional[str]:
+    """Return compact UNMODIFIED marker or minimal unified diff on repeat reads.
+
+    Returns None when no prior slice exists, cache is disabled, or the diff is
+    >= 40% of the current slice size (honest pass-through).
+    """
+    if not _delta_cache_enabled() or not abs_path or len(current_slice_text or "") < 400:
+        return None
+    state = _load_deltas()
+    key = _read_delta_key(session_id, abs_path, slice_key)
+    entry = state.get(key)
+    if not isinstance(entry, dict):
+        return None
+    if (time.time() - float(entry.get("ts") or 0)) >= _DELTA_TTL_S:
+        return None
+    prev_sha = str(entry.get("sha") or "")
+    prev_text = str(entry.get("text") or "")
+    prev_step = int(entry.get("step") or 0)
+    step_note = f"step #{prev_step}" if prev_step > 0 else "earlier in this session"
+    short_sha = (current_file_sha or "")[:12]
+
+    if prev_sha and current_file_sha and prev_sha == current_file_sha and prev_text == current_slice_text:
+        return f"// [TokenSafe Delta: UNMODIFIED since {step_note}, ver={short_sha} — pass force_full=true to re-emit]"
+
+    if not prev_text or prev_text == current_slice_text:
+        return None
+
+    import difflib
+    diff_lines = list(
+        difflib.unified_diff(
+            prev_text.splitlines(),
+            current_slice_text.splitlines(),
+            fromfile=f"prev:{os.path.basename(abs_path)}",
+            tofile=f"curr:{os.path.basename(abs_path)}",
+            n=2,
+            lineterm="",
+        )
+    )
+    if not diff_lines:
+        return f"// [TokenSafe Delta: UNMODIFIED since {step_note}, ver={short_sha} — pass force_full=true to re-emit]"
+    diff_text = "\n".join(diff_lines)
+    if len(diff_text) >= len(current_slice_text) * 0.40:
+        return None
+    adds = sum(1 for ln in diff_lines if ln.startswith("+") and not ln.startswith("+++"))
+    dels = sum(1 for ln in diff_lines if ln.startswith("-") and not ln.startswith("---"))
+    return f"// [TokenSafe Delta: modified (+{adds}/-{dels}) since {step_note}, ver={short_sha}]\n{diff_text}"
+
+
+def clear_session_read_deltas(session_id: str) -> int:
+    """Clear delta cache for a session (called on /compact or post-compaction recovery)."""
+    state = _load_deltas()
+    sid = str(session_id or "default")
+    keep = {k: v for k, v in state.items() if isinstance(v, dict) and v.get("session_id") != sid}
+    removed = len(state) - len(keep)
+    if removed:
+        _save_deltas(keep)
+    return removed

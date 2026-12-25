@@ -630,7 +630,8 @@ def handle_scoped_search(name: str, args: dict, tracker: Any, quota: dict, is_qu
                 f"pass root='/abs/repo'._"
             )
     md_text = res["markdown"]
-    if str(args.get("include") or "").strip().lower() == "skeleton":
+    include_mode = str(args.get("include") or "").strip().lower()
+    if include_mode == "skeleton":
         block, warmed = fget("_search_skeleton_block", _search_skeleton_block)(
             res.get("matches") or [],
             target_path,
@@ -640,6 +641,27 @@ def handle_scoped_search(name: str, args: dict, tracker: Any, quota: dict, is_qu
         if block:
             md_text += block
             fget("_warm_delivered_from_search", _warm_delivered_from_search)(warmed)
+    elif include_mode == "pack" and res.get("matches"):
+        pack_budget = fget("_safe_int", _safe_int)(args.get("budget"), 2500, 600, 6000)
+        pack_text = _build_task_context_pack(
+            res.get("matches") or [],
+            target_path,
+            query=query,
+            budget_tokens=pack_budget,
+        )
+        if pack_text:
+            md_text = pack_text
+    elif (
+        include_mode == "inline"
+        and fget("os", os).environ.get("TOKENSAFE_INLINE_SEARCH", "1").strip().lower() not in ("0", "false", "no", "off")
+        and res.get("matches")
+    ):
+        matches_list = res.get("matches") or []
+        unique_files = {str(m.get("file") or "") for m in matches_list if isinstance(m, dict) and m.get("file")}
+        if 1 <= len(matches_list) <= 3 and 1 <= len(unique_files) <= 2:
+            snippet_block = _inline_match_snippets(matches_list, target_path, max_bytes=1800)
+            if snippet_block:
+                md_text += snippet_block
     if not res.get("success", True):
         return fget("_fallback_error", _fallback_error)("scoped_search", md_text)
 
@@ -1096,24 +1118,36 @@ def handle_get_api_surface(name: str, args: dict, tracker: Any, quota: dict, is_
         )
         return {"content": [{"type": "text", "text": team_cached_md}]}
 
+    api_query = str(args.get("query") or "").strip() or None
+    api_path = str(args.get("path") or "").strip() or None
+    api_verbose = bool(args.get("verbose"))
+
     graph = fget("GraphEngine", GraphEngine).get_instance(target_abs)
     # Conservative counterfactual estimate for API surface map
     capped_files = min(100, len(graph.file_symbols))
     est_orig_tokens = min(15000, max(2000, capped_files * 150))
 
-    surface_md = graph.generate_api_surface()
+    surface_md = graph.generate_api_surface(query=api_query, path_prefix=api_path)
     surface_tokens = fget("count_tokens", count_tokens)(surface_md)
+    # Level-0 summary fallback when unfiltered API surface exceeds 6K tokens
+    if not api_query and not api_path and not api_verbose and surface_tokens > 6000:
+        summary_md = graph.generate_api_surface(summary_only=True)
+        summary_tokens = fget("count_tokens", count_tokens)(summary_md)
+        if summary_tokens < surface_tokens:
+            surface_md = summary_md
+            surface_tokens = summary_tokens
     tracker.record_event(
         session_id=fget("_mcp_session_id", _mcp_session_id)(),
         event_type="GRAPH_TOPOLOGY",
         original_tokens=est_orig_tokens,
         optimized_tokens=surface_tokens,
-        details={"type": "API_SURFACE", "symbols_count": len(graph.symbols)}
+        details={"type": "API_SURFACE", "symbols_count": len(graph.symbols), "filtered": bool(api_query or api_path)}
     )
-    try:
-        fget("TeamCache", TeamCache).put("arch_index", fp, surface_md[:200000])
-    except Exception as _ts_exc:
-        _ts_record_swallowed('mcp.search_tools', _ts_exc)
+    if not api_query and not api_path and not api_verbose:
+        try:
+            fget("TeamCache", TeamCache).put("arch_index", fp, surface_md[:200000])
+        except Exception as _ts_exc:
+            _ts_record_swallowed('mcp.search_tools', _ts_exc)
     return {"content": [{"type": "text", "text": surface_md}]}
 
 
@@ -1360,6 +1394,142 @@ def handle_explore(name: str, args: dict, tracker: Any, quota: dict, is_quota_ex
         return {"content": [{"type": "text", "text": text_out}]}
     except Exception as e:
         return fget("_fallback_error", _fallback_error)("explore", f"failed to explore codebase: {e}")
+
+
+def _inline_match_snippets(matches: List[Dict[str, Any]], root_dir: str, max_bytes: int = 1800) -> str:
+    """Attach compact ±6 line code windows + ver=<sha12> for 1-3 focused search hits."""
+    parts: List[str] = []
+    used = 0
+    seen_spans = set()
+    for m in matches[:3]:
+        if not isinstance(m, dict):
+            continue
+        rel = str(m.get("file") or "").strip()
+        try:
+            ln = int(m.get("line") or 0)
+        except (TypeError, ValueError):
+            ln = 0
+        if not rel or ln <= 0:
+            continue
+        abs_p = rel if fget("os", os).path.isabs(rel) else fget("os", os).path.join(root_dir, rel)
+        if not fget("os", os).path.isfile(abs_p):
+            continue
+        lo = max(1, ln - 6)
+        hi = ln + 6
+        span_key = (abs_p, lo // 6)
+        if span_key in seen_spans:
+            continue
+        seen_spans.add(span_key)
+        try:
+            with open(abs_p, "rb") as fh:
+                blob = fh.read(256_000)
+            sha12 = hashlib.sha256(blob).hexdigest()[:12]
+            lines = blob.decode("utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        hi = min(len(lines), hi)
+        if lo > len(lines):
+            continue
+        numbered = "\n".join(f"{i}: {lines[i - 1]}" for i in range(lo, hi + 1))
+        chunk = f"\n\n// [Inline context: {rel} L{lo}-L{hi}, ver={sha12}]\n```\n{numbered}\n```"
+        cb = len(chunk.encode("utf-8", errors="replace"))
+        if used + cb > max_bytes:
+            break
+        used += cb
+        parts.append(chunk)
+    return "".join(parts)
+
+
+def _build_task_context_pack(
+    matches: List[Dict[str, Any]],
+    root_dir: str,
+    query: str,
+    budget_tokens: int = 2500,
+) -> str:
+    """1-call Task Context Pack: top focused slices + 1-hop deps + importer hints + test hint."""
+    from tokensafe.skeletonizer import Skeletonizer
+    tok_fn = fget("count_tokens", count_tokens)
+    seen_files: List[str] = []
+    match_lines: Dict[str, List[int]] = {}
+    for m in matches:
+        if not isinstance(m, dict):
+            continue
+        rel = str(m.get("file") or "").strip()
+        if not rel:
+            continue
+        if rel not in seen_files:
+            seen_files.append(rel)
+        try:
+            ln = int(m.get("line") or 0)
+            if ln > 0:
+                match_lines.setdefault(rel, []).append(ln)
+        except (TypeError, ValueError):
+            pass
+
+    header = f"### TokenSafe Context Pack: '{query}' (budget={budget_tokens} tok, files={len(seen_files)})"
+    parts: List[str] = [header]
+    used = tok_fn(header)
+
+    for rel in seen_files[:3]:
+        abs_p = rel if fget("os", os).path.isabs(rel) else fget("os", os).path.join(root_dir, rel)
+        if not fget("os", os).path.isfile(abs_p):
+            continue
+        try:
+            with open(abs_p, "rb") as fh:
+                blob = fh.read(200_000)
+            sha12 = hashlib.sha256(blob).hexdigest()[:12]
+            text = blob.decode("utf-8", errors="replace")
+        except OSError:
+            continue
+        ext = fget("os", os).path.splitext(abs_p)[1].lower()
+        # Extract focused slice using hit lines if available, else skeleton
+        lines = text.splitlines()
+        hit_lns = sorted(set(match_lines.get(rel) or []))
+        if len(lines) <= 80:
+            body = text
+            label = f"full ({len(lines)} lines)"
+        elif hit_lns:
+            lo = max(1, hit_lns[0] - 12)
+            hi = min(len(lines), hit_lns[0] + 28)
+            body = "\n".join(f"{i}: {lines[i - 1]}" for i in range(lo, hi + 1))
+            label = f"L{lo}-L{hi} of {len(lines)}"
+        else:
+            body = Skeletonizer.skeletonize_code(text, ext)
+            label = f"skeleton ({len(lines)} lines)"
+        sec = f"\n#### `{rel}` ({label}, ver={sha12})\n{body}"
+        sec_t = tok_fn(sec)
+        if used + sec_t > budget_tokens:
+            rem = max(80, budget_tokens - used - 20)
+            approx_chars = rem * 3
+            sec = sec[:approx_chars] + "\n... [truncated to pack budget]"
+            parts.append(sec)
+            used = budget_tokens
+            break
+        parts.append(sec)
+        used += sec_t
+
+    # Append 1-hop graph importers / test hints when room remains
+    if used + 120 < budget_tokens and seen_files:
+        try:
+            graph = fget("GraphEngine", GraphEngine).get_cached(root_dir)
+            if graph is not None:
+                hints: List[str] = []
+                for rel in seen_files[:2]:
+                    imps = sorted(graph.get_importers(rel) if hasattr(graph, "get_importers") else [])[:5]
+                    if imps:
+                        hints.append(f"- `{rel}` imported by: {', '.join(imps)}")
+                    base = os.path.splitext(os.path.basename(rel))[0]
+                    tests = [fp for fp in graph.file_symbols if "test" in fp.lower() and base.lower() in fp.lower()][:2]
+                    if tests:
+                        hints.append(f"- Related tests for `{rel}`: {', '.join(tests)}")
+                if hints:
+                    hint_blk = "\n#### Graph & Test Context\n" + "\n".join(hints)
+                    if used + tok_fn(hint_blk) <= budget_tokens:
+                        parts.append(hint_blk)
+        except Exception:
+            pass
+
+    return "\n".join(parts)
 
 
 def handle_list_team_repos(name: str, args: dict, tracker: Any, quota: dict, is_quota_exceeded: bool) -> dict:

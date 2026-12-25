@@ -135,7 +135,12 @@ _COMPARISONS = (
 # prompt, `lean+rule@v2` a named variant (the CLI maps `--rule FILE` to its file
 # stem). A host pays for that text on every call, so it is an arm, not a source
 # edit.
-ARMS = ('plain', 'default', 'lean', 'default+skel', 'default+rule', 'lean+rule')
+ARMS = (
+    'plain', 'default', 'lean', 'compact',
+    'default+skel', 'default+rule', 'lean+rule',
+    'compact+pack', 'compact+all',
+    'default+mem', 'lean+mem', 'compact+mem', 'compact+all+mem',
+)
 RULE_MODIFIER = "rule"
 _RULE_CACHE: Dict[str, str] = {}
 
@@ -144,14 +149,14 @@ MEMORY_MODIFIERS = ("nomem", "mem", "mem_naive", "full_ctx")
 
 
 def parse_arm(arm: str) -> Tuple[str, Dict[str, Any]]:
-    """`profile[+skel][+rule[@NAME]][+nomem|mem|mem_naive|full_ctx]` -> (profile, mods).
+    """`profile[+skel][+pack][+all][+rule[@NAME]][+nomem|mem|mem_naive|full_ctx]` -> (profile, mods).
 
     `rule` is None when the arm carries no rule text, "" for the unnamed rule
     and NAME for a named variant. `mem` is None when no memory modifier is set.
     """
     text = str(arm or "").strip()
     base, _, suffix = text.partition("+")
-    if base not in ("plain", "default", "lean"):
+    if base not in ("plain", "default", "lean", "compact"):
         raise ValueError(f"unknown arm {arm!r}; arms are {', '.join(ARMS)}")
     mods: Dict[str, Any] = {"skel": False, "rule": None}
     for part in [item for item in suffix.split("+") if item]:
@@ -159,6 +164,15 @@ def parse_arm(arm: str) -> Tuple[str, Dict[str, Any]]:
             if base == "plain":
                 raise ValueError(f"arm {arm!r}: the plain profile has no skeleton mode")
             mods["skel"] = True
+        elif part == "pack":
+            if base == "plain":
+                raise ValueError(f"arm {arm!r}: the plain profile has no pack mode")
+            mods["pack"] = True
+        elif part == "all":
+            if base == "plain":
+                raise ValueError(f"arm {arm!r}: the plain profile has no all mode")
+            mods["all"] = True
+            mods["pack"] = True
         elif part == "rule" or part.startswith("rule@"):
             if mods["rule"] is not None:
                 raise ValueError(f"arm {arm!r}: one rule modifier per arm")
@@ -172,7 +186,7 @@ def parse_arm(arm: str) -> Tuple[str, Dict[str, Any]]:
             mods["mem"] = part
         else:
             raise ValueError(
-                f"arm {arm!r}: unknown modifier {part!r}; use +skel, +rule[@NAME], or +{'|'.join(MEMORY_MODIFIERS)}")
+                f"arm {arm!r}: unknown modifier {part!r}; use +skel, +pack, +all, +rule[@NAME], or +{'|'.join(MEMORY_MODIFIERS)}")
     return base, mods
 
 
@@ -280,7 +294,7 @@ def _run_tests(workspace: str, command: str = "") -> Dict[str, Any]:
             cmd, shell=True, cwd=workspace, capture_output=True, text=True, timeout=180
         )
         rc = proc.returncode
-        output = ((proc.stdout or "") + (proc.stderr or ""))[-4000:]
+        output = ((proc.stdout or "") + (proc.stderr or ""))[-16000:]
     except Exception as exc:
         rc, output = 1, f"{type(exc).__name__}: {exc}"
     TEST_STATE[workspace] = {
@@ -288,7 +302,7 @@ def _run_tests(workspace: str, command: str = "") -> Dict[str, Any]:
         "ok": rc == 0,
         "seconds": round(time.perf_counter() - started, 2),
     }
-    return {"rc": rc, "output": output[-1500:]}
+    return {"rc": rc, "output": output}
 
 
 def _tests_as_text(outcome: Dict[str, Any]) -> str:
@@ -321,15 +335,18 @@ def _workspace_fingerprint(workspace: str) -> str:
 
 
 def _profile_tools(root: str, workspace: str, profile: str, test_cmd: str = "",
-                   skeletons: bool = False, firewall: Any = None,
+                   skeletons: bool = False, pack_mode: bool = False, firewall: Any = None,
                    verify_meter: Optional[Dict[str, float]] = None):
     # The real MCP surface for a profile, dispatched through handle_tool_call, so
     # the schema share the report prints is the product's, not a harness stub.
     from tokensafe.mcp.protocol import _lean_tool
+    from tokensafe.mcp.schemas import COMPACT_TOOLS
     from tokensafe.mcp_server import TOOLS, _LEAN_TOOL_NAMES, handle_tool_call
     from tokensafe.oracle_firewall import wrap_tool_with_firewall
 
-    if profile == "lean":
+    if profile == "compact":
+        schemas = list(COMPACT_TOOLS)
+    elif profile == "lean":
         schemas = [_lean_tool(item) for item in TOOLS if item["name"] in _LEAN_TOOL_NAMES]
     else:
         schemas = list(TOOLS)
@@ -341,14 +358,10 @@ def _profile_tools(root: str, workspace: str, profile: str, test_cmd: str = "",
         def call(**kwargs):
             args = dict(kwargs)
             args.setdefault("root", root)
-            # apply_edits keeps the product's inline verify, as a session has it:
-            # the edit and its verdict come back in one call, and a repeated
-            # verdict may come from the cache. Forcing verify off made the arm
-            # pay a separate run_tests turn and hid both.
             if skeletons and name == "scoped_search":
-                # The `default+skel` arm: what the surface costs when every search
-                # also delivers the top hits' skeletons.
                 args.setdefault("include", "skeleton")
+            if pack_mode and name == "explore" and (args.get("q") or args.get("query")) and not args.get("mode") and not args.get("path"):
+                args.setdefault("mode", "pack")
             out = _text_of(handle_tool_call(name, args))
             if name == "apply_edits" and "Inline Verify (" in out and "✔ PASS" in out:
                 last_green_verify["fp"] = _workspace_fingerprint(workspace)
@@ -371,7 +384,15 @@ def _profile_tools(root: str, workspace: str, profile: str, test_cmd: str = "",
             if verify_meter is not None:
                 verify_meter["reused"] = verify_meter.get("reused", 0) + 1
             return "exit code: 0 (reused from fresh apply_edits inline verify — files unchanged)"
-        return _tests_as_text(_run_tests(workspace, test_cmd))
+        outcome = _run_tests(workspace, test_cmd)
+        try:
+            from tokensafe.command_sanitizer import CommandSanitizer
+            compacted = CommandSanitizer.compact_test_output(
+                outcome["output"], outcome["rc"], cwd=workspace, command=test_cmd or DEFAULT_TEST_CMD
+            )
+            return f"exit code: {outcome['rc']}\n{compacted}"
+        except Exception:
+            return _tests_as_text(outcome)
 
     registry["write_answer"] = write_answer
     registry["run_tests"] = run_tests
@@ -739,10 +760,10 @@ def _run_task_in(client: Any, task: Dict[str, Any], arm: str, root: str, max_ste
         if editable:
             tools += [_TOOL_WRITE_FILE, _TOOL_RUN_TESTS]
     else:
-        profile = "lean" if base == "lean" else "default"
+        profile = base if base in ("lean", "compact") else "default"
         profile_schemas, registry = _profile_tools(
             project_root, workspace, profile, test_cmd,
-            skeletons=bool(mods["skel"]), firewall=firewall,
+            skeletons=bool(mods["skel"]), pack_mode=bool(mods.get("pack")), firewall=firewall,
             verify_meter=verify_meter)
         tools = _as_function_tools(profile_schemas) + [_TOOL_WRITE]
         if editable:

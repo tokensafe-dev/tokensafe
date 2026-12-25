@@ -33,7 +33,8 @@ class TestToolPruner(unittest.TestCase):
 
     def test_flag_off_is_noop(self):
         tools = self._tools()
-        out, meta = apply_subset(tools, self._messages())
+        with patch.dict(os.environ, {"TOKENSAFE_TOOL_PRUNING": "0"}):
+            out, meta = apply_subset(tools, self._messages())
         self.assertIs(out, tools)
         self.assertFalse(meta["applied"])
 

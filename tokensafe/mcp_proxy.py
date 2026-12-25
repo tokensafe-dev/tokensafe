@@ -39,6 +39,9 @@ DEFAULT_PROFILE_TOOLS = frozenset({
 LEAN_PROFILE_TOOLS = frozenset({
     "smart_read_file", "scoped_search", "apply_edits", "oumv",
 })
+COMPACT_PROFILE_TOOLS = frozenset({
+    "explore", "apply_edits", "oumv", "ops",
+})
 
 
 def _looks_like_tokensafe(cmd: List[str]) -> bool:
@@ -48,7 +51,9 @@ def _looks_like_tokensafe(cmd: List[str]) -> bool:
 
 
 def _filter_tools_list(tools: List[Any], profile: str) -> List[Any]:
-    if profile in ("lean", "ultra-lean"):
+    if profile == "compact":
+        keep = COMPACT_PROFILE_TOOLS
+    elif profile in ("lean", "ultra-lean"):
         keep = LEAN_PROFILE_TOOLS
     else:
         keep = DEFAULT_PROFILE_TOOLS
@@ -97,6 +102,41 @@ def fold_tool_text(text: str, tool_name: str = "mcp_tool") -> Tuple[str, bool]:
             compacted_blender, was_blender = BlenderLogReducer.reduce(text, 0)
             if was_blender:
                 return compacted_blender, True
+    except Exception as _ts_exc:
+        _ts_record_swallowed('mcp_proxy', _ts_exc)
+
+    # Structural non-code reducers (v5.25): JSON arrays -> table, DOM/a11y,
+    # linter/compiler/CI cascades, CSV/SQL/HAR before generic head/tail fold.
+    try:
+        from tokensafe.format_parsers.json_tabular import JsonTabularReducer
+        compacted_json, was_json = JsonTabularReducer.reduce(text)
+        if was_json:
+            return compacted_json, True
+    except Exception as _ts_exc:
+        _ts_record_swallowed('mcp_proxy', _ts_exc)
+
+    try:
+        from tokensafe.format_parsers.dom_compactor import DomCompactor
+        compacted_dom, was_dom = DomCompactor.reduce(text)
+        if was_dom:
+            return compacted_dom, True
+    except Exception as _ts_exc:
+        _ts_record_swallowed('mcp_proxy', _ts_exc)
+
+    try:
+        from tokensafe.format_parsers.compiler_errors import CompilerErrorCompactor
+        compacted_lint, was_lint = CompilerErrorCompactor.compact_linter_and_build(text)
+        if was_lint:
+            return compacted_lint, True
+    except Exception as _ts_exc:
+        _ts_record_swallowed('mcp_proxy', _ts_exc)
+
+    try:
+        from tokensafe.format_parsers.tabular import TabularReducer
+        if any(marker in text[:500].upper() for marker in ("INSERT INTO", "CREATE TABLE")) or (text.count(",") > 80 and "\n" in text):
+            reduced_tab, was_tab = TabularReducer.reduce_sql_dump(text) if "INSERT INTO" in text.upper() else TabularReducer.reduce_csv(text)
+            if was_tab:
+                return reduced_tab, True
     except Exception as _ts_exc:
         _ts_record_swallowed('mcp_proxy', _ts_exc)
 
@@ -286,3 +326,106 @@ def run_proxy(target_cmd: List[str]):
     finally:
         proc.wait()
         sys.exit(proc.returncode or 0)
+
+
+# --- MCP Multiplexer / Meta-Tool Gateway (v5.25) ---
+GATEWAY_META_TOOLS: List[Dict[str, Any]] = [
+    {
+        "name": "mcp_discover",
+        "description": "Find tools across connected MCP servers; returns top matches with inputSchema.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string"},
+                "server": {"type": "string"},
+                "limit": {"type": "integer"},
+            },
+            "required": ["query"],
+        },
+    },
+    {
+        "name": "mcp_call",
+        "description": "Call a tool discovered via mcp_discover; oversized outputs are structurally compacted.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "server": {"type": "string"},
+                "tool": {"type": "string"},
+                "arguments": {"type": "object"},
+            },
+            "required": ["server", "tool"],
+        },
+    },
+]
+
+
+class MCPMultiplexer:
+    """Multiplexes N stdio MCP servers behind 2 meta-tools (~220 tokens total).
+
+    Eliminates 10K-35K tokens/turn of foreign MCP schema tax even on Layer 1
+    hosts without an HTTP proxy. Responses pass through `fold_tool_text()`.
+    """
+
+    def __init__(self, catalog: Optional[Dict[str, List[Dict[str, Any]]]] = None, invoker=None):
+        self._catalog: Dict[str, List[Dict[str, Any]]] = dict(catalog or {})
+        self._invoker = invoker
+
+    def register_tools(self, server_name: str, tools: List[Dict[str, Any]]) -> None:
+        self._catalog[str(server_name)] = [t for t in (tools or []) if isinstance(t, dict)]
+
+    def list_meta_tools(self) -> List[Dict[str, Any]]:
+        return list(GATEWAY_META_TOOLS)
+
+    def discover(self, query: str, server: Optional[str] = None, limit: int = 5) -> Dict[str, Any]:
+        q_tokens = [tok for tok in (query or "").lower().split() if tok]
+        limit = max(1, min(15, int(limit or 5)))
+        scored: List[Tuple[float, str, Dict[str, Any]]] = []
+        for sname, tools in self._catalog.items():
+            if server and sname != server:
+                continue
+            for tool in tools:
+                tname = str(tool.get("name") or "")
+                tdesc = str(tool.get("description") or "")
+                hay = f"{sname} {tname} {tdesc}".lower()
+                score = 0.0
+                for qt in q_tokens:
+                    if qt in tname.lower():
+                        score += 3.0
+                    elif qt in hay:
+                        score += 1.0
+                if not q_tokens:
+                    score = 1.0
+                if score > 0:
+                    scored.append((score, sname, tool))
+        scored.sort(key=lambda item: (-item[0], item[1], str(item[2].get("name") or "")))
+        matches = [
+            {
+                "server": sname,
+                "tool": t.get("name"),
+                "description": (t.get("description") or "")[:180],
+                "inputSchema": t.get("inputSchema") or {"type": "object", "properties": {}},
+            }
+            for _sc, sname, t in scored[:limit]
+        ]
+        return {"matches": matches, "total_indexed": sum(len(v) for v in self._catalog.values())}
+
+    def call_tool(self, server: str, tool: str, arguments: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        if not self._invoker:
+            return {"isError": True, "content": [{"type": "text", "text": f"No live invoker registered for MCP server '{server}'"}]}
+        raw_resp = self._invoker(server, tool, arguments or {})
+        if isinstance(raw_resp, dict):
+            return compact_mcp_response(
+                {"jsonrpc": "2.0", "id": 1, "result": raw_resp},
+                toolsafe_server=False,
+                tool_name=f"{server}.{tool}",
+                tool_args=arguments or {},
+            ).get("result") or raw_resp
+        text, _ = fold_tool_text(str(raw_resp), tool_name=f"{server}.{tool}")
+        return {"content": [{"type": "text", "text": text}]}
+
+    @staticmethod
+    def estimate_schema_savings(catalog: Dict[str, List[Dict[str, Any]]]) -> Dict[str, int]:
+        from tokensafe.tokenizer import count_tokens
+        raw_tok = count_tokens(json.dumps(catalog, ensure_ascii=False))
+        meta_tok = count_tokens(json.dumps(GATEWAY_META_TOOLS, ensure_ascii=False))
+        return {"raw_tokens": raw_tok, "gateway_tokens": meta_tok, "saved_tokens": max(0, raw_tok - meta_tok)}

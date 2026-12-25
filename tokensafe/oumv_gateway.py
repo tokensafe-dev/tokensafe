@@ -3688,6 +3688,77 @@ class OUMVGateway:
         with open(abs_path, "rb") as f:
             return "sha256:" + _hashlib.sha256(f.read()).hexdigest()
 
+    @classmethod
+    def diagnose(
+        cls,
+        target: Optional[str] = None,
+        workspace_dir: Optional[str] = None,
+        max_tokens: int = 900,
+    ) -> Dict[str, Any]:
+        """1-call Runtime Root-Cause Diagnose packet (<= 900 tokens).
+
+        Correlates L4 runtime traces across frontend/backend by W3C
+        `traceparent`, collects errors / HTTP >= 400 responses, and pairs with
+        static `understand(causality)` in one compact response.
+        """
+        from tokensafe.tokenizer import count_tokens
+        ws = workspace_dir or get_active_workspace() or safe_getcwd()
+        packet: Dict[str, Any] = {
+            "workspace": ws,
+            "target": target,
+            "errors": [],
+            "correlatedTraces": [],
+            "causality": None,
+        }
+        try:
+            obs = cls.observe(level="L4", target=target, workspace_dir=ws)
+            traces = []
+            if isinstance(obs, dict):
+                traces = obs.get("traces") or (obs.get("data") or {}).get("traces") or []
+                if not traces and isinstance(obs.get("payload"), dict):
+                    traces = obs["payload"].get("traces") or []
+            by_tp: Dict[str, List[Dict[str, Any]]] = {}
+            for tr in traces:
+                if not isinstance(tr, dict):
+                    continue
+                status = tr.get("status") or tr.get("statusCode") or 0
+                if tr.get("error") or (isinstance(status, int) and status >= 400):
+                    packet["errors"].append({
+                        "url": tr.get("url") or tr.get("path"),
+                        "status": status,
+                        "error": str(tr.get("error") or "")[:160],
+                        "traceparent": tr.get("traceparent"),
+                    })
+                tp = str(tr.get("traceparent") or "").strip()
+                if tp:
+                    by_tp.setdefault(tp, []).append({
+                        "url": tr.get("url") or tr.get("path"),
+                        "status": status,
+                        "source": tr.get("source") or tr.get("layer") or "runtime",
+                    })
+            for tp, items in list(by_tp.items())[:5]:
+                if len(items) >= 2:
+                    packet["correlatedTraces"].append({"traceparent": tp, "hops": items[:4]})
+        except Exception as exc:
+            packet["observeNote"] = str(exc)[:140]
+        if target:
+            try:
+                packet["causality"] = cls.understand(query="causality", target=target, workspace_dir=ws)
+            except Exception as exc:
+                packet["causalityNote"] = str(exc)[:140]
+        packet["errors"] = packet["errors"][:5]
+        # Bound packet size strictly
+        while count_tokens(json.dumps(packet, ensure_ascii=False)) > max_tokens:
+            if packet["causality"] is not None:
+                packet["causality"] = {"truncated": True}
+            elif len(packet["errors"]) > 2:
+                packet["errors"].pop()
+            elif packet["correlatedTraces"]:
+                packet["correlatedTraces"].pop()
+            else:
+                break
+        return packet
+
 _DEFAULT_HANDSHAKE_OBJ = OUMVGateway.__dict__["_handshake"]
 _DEFAULT_RPC_CALL_OBJ = OUMVGateway.__dict__["_rpc_call"]
 _DEFAULT_RPC_SEND_OBJ = OUMVGateway.__dict__["_rpc_send"]

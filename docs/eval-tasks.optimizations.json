@@ -1,0 +1,51 @@
+{
+  "_comment": "Targeted optimization ablation bank (v5.25): tests schema tax on short tasks, god-file focused slicing, multi-file context pack, cascading test failure clustering, and iterative delta re-read + OCC edits.",
+  "tasks": [
+    {
+      "id": "opt-short-direct-lookup",
+      "prompt": "In tokensafe/verify_cache.py, what is the default TTL_SECONDS value, the MAX_ENTRIES cap, and the cache filename constant? Write one fact per line.",
+      "oracle": [
+        {"name": "ttl", "regex": "600"},
+        {"name": "max_entries", "regex": "64"},
+        {"name": "cache_name", "regex": "verify_cache\\.json"}
+      ]
+    },
+    {
+      "id": "opt-godfile-method-trace",
+      "prompt": "In tokensafe/batch_editor.py, what environment variable controls the unread-range guard minimum lines (`_UNREAD_GUARD_MIN_LINES`), what constant caps hunks per file, and what error prefix is raised when `expected_version` does not match? Write one fact per line.",
+      "oracle": [
+        {"name": "env_var", "regex": "TOKENSAFE_UNREAD_GUARD_LINES"},
+        {"name": "max_hunks", "regex": "MAX_HUNKS_PER_FILE|200"},
+        {"name": "conflict_prefix", "regex": "CONFLICT_DETECTED"}
+      ]
+    },
+    {
+      "id": "opt-multifile-chain",
+      "prompt": "Trace how TokenSafe's safe-default tool pruning works across files: name the threshold constant for foreign tools in tokensafe/tool_pruner.py, the env var that disables it, and the helper function called from tokensafe/proxy_pkg/server.py when a pruned tool is missed. Write one fact per line.",
+      "oracle": [
+        {"name": "threshold", "regex": "SAFE_PRUNE_FOREIGN_THRESHOLD|12"},
+        {"name": "env_var", "regex": "TOKENSAFE_TOOL_PRUNING"},
+        {"name": "miss_helper", "regex": "record_prune_miss|detect_prune_miss"}
+      ]
+    },
+    {
+      "id": "opt-failing-suite-edit",
+      "kind": "edit",
+      "prompt": "tests/test_billing.py has 16 failing tests caused by a single bug in billing/discount.py. Fix the root cause in billing/discount.py so all tests pass.",
+      "verify_cmd": "{python} -m unittest discover -s tests -q",
+      "fixture_dir": "eval-fixtures/cascade-bug",
+      "oracle": []
+    },
+    {
+      "id": "opt-standing-rule-mem",
+      "prompt": "In this repository, what function in tokensafe/burn_monitor.py coordinates KV-cache epoch rollover across ledger, user images, and thinking fold, and what env var disables it? Write one fact per line.",
+      "seed_rules": [
+        {"topic": "proxy-cache", "text": "Coordinated KV-cache epoch rollover must always stay enabled by default and fail open."}
+      ],
+      "oracle": [
+        {"name": "fn", "regex": "plan_epoch_rollover"},
+        {"name": "env_var", "regex": "TOKENSAFE_EPOCH_ROLLOVER"}
+      ]
+    }
+  ]
+}

@@ -19,15 +19,167 @@ class DiffSlicer:
         "Cargo.lock", "go.sum", "composer.lock", ".min.js", ".min.css", ".bundle.js", ".map"
     )
 
+    GENERATED_DIFF_PATTERNS = (
+        ".pb.go", "_pb2.py", "_pb2_grpc.py", ".generated.ts", ".generated.js",
+        ".g.dart", ".freezed.dart", "__snapshots__/", ".snap", "/dist/", "/build/",
+    )
+    GENERATED_BANNER_RE = re.compile(
+        r"(?:Code generated .* DO NOT EDIT|@generated\b|AUTO-GENERATED|DO NOT EDIT BY HAND)",
+        re.IGNORECASE,
+    )
+    SEMANTIC_TIER_MIN_TOKENS = 1500
+    SEMANTIC_TIER_MAX_TOKENS = 3500
+    _LOW_PRIORITY_PATH_RE = re.compile(
+        r"(?:^|/)(?:tests?|__tests__|spec|fixtures?|docs?|snapshots?|__snapshots__|generated|vendor|examples?)/|"
+        r"\.(?:md|mdx|rst|txt|snap|json|yaml|yml|toml|svg)$",
+        re.IGNORECASE,
+    )
+
     HUNK_HEADER_RE = re.compile(r"^@@\s+-\d+(?:,\d+)?\s+\+\d+(?:,\d+)?\s+@@(.*)$")
+
+    @classmethod
+    def _is_generated_file(cls, path: str, body_lines: List[str]) -> bool:
+        lp = path.lower()
+        if any(pat in lp for pat in cls.GENERATED_DIFF_PATTERNS):
+            return True
+        if lp.startswith(("dist/", "build/")):
+            return True
+        # Large OpenAPI / GraphQL / JSON schema dumps
+        if lp.endswith(("openapi.json", "swagger.json", "schema.graphql", "schema.json")) and len(body_lines) > 80:
+            return True
+        # Explicit generated header inside the first 12 lines of the diff
+        for ln in body_lines[:12]:
+            if cls.GENERATED_BANNER_RE.search(ln):
+                return True
+        return False
+
+    @staticmethod
+    def _is_formatting_or_import_reorder_hunk(hunk_lines: List[str]) -> bool:
+        dels = [ln[1:].strip() for ln in hunk_lines if ln.startswith("-") and not ln.startswith("---")]
+        adds = [ln[1:].strip() for ln in hunk_lines if ln.startswith("+") and not ln.startswith("+++")]
+        if not dels and not adds:
+            return False
+        if len(dels) + len(adds) < 4:
+            return False
+        dels_ne = [d for d in dels if d]
+        adds_ne = [a for a in adds if a]
+        if dels_ne and sorted(dels_ne) == sorted(adds_ne):
+            return True
+        return False
+
+    @classmethod
+    def _parse_file_blocks(cls, raw_diff: str) -> List[Dict[str, Any]]:
+        blocks: List[Dict[str, Any]] = []
+        cur: Optional[Dict[str, Any]] = None
+        for line in raw_diff.splitlines():
+            if line.startswith("diff --git "):
+                if cur is not None:
+                    blocks.append(cur)
+                m_file = re.match(r'^diff --git\s+"?(?:a/)?(.+?)"?\s+"?(?:b/)?(.+?)"?\s*$', line)
+                current_file = m_file.group(2) if m_file else (line.split(" ")[-1].strip('"'))
+                cur = {"header": line, "path": current_file, "lines": []}
+            elif cur is not None:
+                cur["lines"].append(line)
+        if cur is not None:
+            blocks.append(cur)
+        return blocks
+
+    @classmethod
+    def _compact_file_block(cls, block: Dict[str, Any], max_context_lines: int) -> Tuple[str, int, int, List[str]]:
+        path = block["path"]
+        body = block["lines"]
+        adds = sum(1 for ln in body if ln.startswith("+") and not ln.startswith("+++"))
+        dels = sum(1 for ln in body if ln.startswith("-") and not ln.startswith("---"))
+        symbols: List[str] = []
+        for ln in body:
+            hm = cls.HUNK_HEADER_RE.match(ln)
+            if hm:
+                sym = hm.group(1).strip()
+                if sym and sym not in symbols:
+                    symbols.append(sym[:48])
+
+        is_ignored = any(pat in path for pat in cls.IGNORED_DIFF_PATTERNS) or path.endswith(
+            (".lock", ".lockb", ".sum", ".map", ".png", ".jpg", ".svg")
+        )
+        if is_ignored:
+            return f"[Diff Slicer: Omitted diff for lockfile/binary asset '{path}']", adds, dels, symbols
+
+        if cls._is_generated_file(path, body):
+            return f"[Diff Slicer: Omitted generated/snapshot diff for '{path}' (+{adds}/-{dels})]", adds, dels, symbols
+
+        output_lines: List[str] = [block["header"]]
+        context_run: List[str] = []
+        hunk_header: Optional[str] = None
+        hunk_lines: List[str] = []
+
+        def flush_context(limit: int, is_trailing: bool = False) -> None:
+            nonlocal context_run
+            if not context_run:
+                return
+            if len(context_run) <= limit:
+                output_lines.extend(context_run)
+            else:
+                if is_trailing:
+                    if limit > 0:
+                        output_lines.extend(context_run[:limit])
+                    output_lines.append(f" ... ({len(context_run) - limit} context lines omitted)")
+                else:
+                    output_lines.append(f" ... ({len(context_run) - limit} context lines omitted)")
+                    if limit > 0:
+                        output_lines.extend(context_run[-limit:])
+            context_run = []
+
+        def flush_hunk() -> None:
+            nonlocal hunk_header, hunk_lines, context_run
+            if hunk_header is None:
+                # Metadata before first hunk
+                for ml in hunk_lines:
+                    output_lines.append(ml)
+                hunk_lines = []
+                return
+            if cls._is_formatting_or_import_reorder_hunk(hunk_lines):
+                ha = sum(1 for ln in hunk_lines if ln.startswith("+"))
+                hd = sum(1 for ln in hunk_lines if ln.startswith("-"))
+                output_lines.append(hunk_header)
+                output_lines.append(f"  [Diff Slicer: formatting/import-reorder hunk (+{ha}/-{hd}) in '{path}']")
+                hunk_header = None
+                hunk_lines = []
+                context_run = []
+                return
+            output_lines.append(hunk_header)
+            for hl in hunk_lines:
+                if hl.startswith("+") or hl.startswith("-"):
+                    flush_context(max_context_lines, is_trailing=False)
+                    output_lines.append(hl)
+                elif hl.startswith(" ") or hl == "":
+                    context_run.append(hl)
+                else:
+                    output_lines.append(hl)
+            flush_context(max_context_lines, is_trailing=True)
+            hunk_header = None
+            hunk_lines = []
+
+        for ln in body:
+            if ln.startswith("@@ "):
+                flush_hunk()
+                hunk_header = ln
+            else:
+                hunk_lines.append(ln)
+        flush_hunk()
+
+        return "\n".join(output_lines), adds, dels, symbols
 
     @classmethod
     def slice_diff(cls, raw_diff: str, max_context_lines: int = 2) -> Tuple[str, int, int]:
         """
         Processes unified diff output:
-        - Drops diffs for lockfiles/generated files
+        - Drops diffs for lockfiles, binary assets, and generated/snapshot files
+        - Collapses formatting/import-reorder hunks to 1 line
         - Compresses long runs of unmodified context lines (' ') to max_context_lines
-        - Retains all additions ('+') and deletions ('-')
+        - For large diffs (>1500 tok and >=5 files or >120 changed lines), switches
+          to Two-Tier Semantic Diff: Tier 1 preserves every changed path + AST symbol
+          counts; Tier 2 renders prioritized source hunks within a token budget and
+          stashes the full raw diff reversibly.
         Returns: (compact_diff, original_tokens, compact_tokens)
         """
         if not raw_diff or not raw_diff.strip():
@@ -35,82 +187,73 @@ class DiffSlicer:
 
         orig_tokens = count_tokens(raw_diff)
         max_context_lines = max(0, int(max_context_lines))
-        lines = raw_diff.splitlines()
-        output_lines: List[str] = []
-
-        current_file = ""
-        skip_current_file = False
-        context_run: List[str] = []
-
-        def flush_context(limit: int, is_trailing: bool = False):
-            nonlocal context_run, output_lines
-            if not context_run:
-                return
-            if len(context_run) <= limit:
-                output_lines.extend(context_run)
-            else:
-                if is_trailing:
-                    # Keep first N lines of trailing context (0 when limit == 0)
-                    if limit > 0:
-                        output_lines.extend(context_run[:limit])
-                    output_lines.append(f" ... ({len(context_run) - limit} context lines omitted)")
-                else:
-                    # Keep last N lines of leading context (0 when limit == 0)
-                    output_lines.append(f" ... ({len(context_run) - limit} context lines omitted)")
-                    if limit > 0:
-                        output_lines.extend(context_run[-limit:])
-            context_run = []
-
-        for line in lines:
-            # File header detection
-            if line.startswith("diff --git "):
-                flush_context(max_context_lines, is_trailing=True)
-                m_file = re.match(r'^diff --git\s+"?(?:a/)?(.+?)"?\s+"?(?:b/)?(.+?)"?\s*$', line)
-                current_file = m_file.group(2) if m_file else (line.split(" ")[-1].strip('"'))
-                # Check if ignored file pattern or extension
-                skip_current_file = any(pat in current_file for pat in cls.IGNORED_DIFF_PATTERNS) or current_file.endswith((".lock", ".lockb", ".sum", ".map", ".png", ".jpg", ".svg"))
-                if skip_current_file:
-                    output_lines.append(f"[Diff Slicer: Omitted diff for lockfile/binary asset '{current_file}']")
-                    continue
-                output_lines.append(line)
-                continue
-
-            if skip_current_file:
-                continue
-
-            # Hunk header
-            if line.startswith("@@ "):
-                flush_context(max_context_lines, is_trailing=True)
-                output_lines.append(line)
-                continue
-
-            # Added or deleted lines
-            if line.startswith("+") or line.startswith("-"):
-                flush_context(max_context_lines, is_trailing=False)
-                output_lines.append(line)
-                continue
-
-            # Context line (starts with space or empty in diff)
-            if line.startswith(" ") or line == "":
-                context_run.append(line)
-                continue
-
-            # Metadata headers (index, ---, +++)
-            output_lines.append(line)
-
-        flush_context(max_context_lines, is_trailing=True)
-
-        compact_diff = "\n".join(output_lines)
-        compact_tokens = count_tokens(compact_diff)
-
-        # Honest pass-through: when slicing earns nothing — tiny diffs where the
-        # omission annotations cost more than the context they save — return the
-        # raw diff unchanged (QA sweep finding: negative savings on ~30/150 real
-        # repos, 17 of them on diffs under 800 tokens).
-        if compact_tokens >= orig_tokens:
+        blocks = cls._parse_file_blocks(raw_diff)
+        if not blocks:
             return raw_diff, orig_tokens, orig_tokens
 
-        return compact_diff, orig_tokens, compact_tokens
+        # Fast-path standard slicing first
+        compacted_blocks = []
+        total_changed = 0
+        for blk in blocks:
+            text, adds, dels, syms = cls._compact_file_block(blk, max_context_lines)
+            total_changed += adds + dels
+            compacted_blocks.append((blk["path"], text, adds, dels, syms))
+
+        standard_diff = "\n".join(cb[1] for cb in compacted_blocks)
+        standard_tokens = count_tokens(standard_diff)
+
+        # Two-Tier Semantic Diff for large diffs
+        if orig_tokens > cls.SEMANTIC_TIER_MIN_TOKENS and (len(blocks) >= 5 or total_changed > 120):
+            budget = min(cls.SEMANTIC_TIER_MAX_TOKENS, max(900, int(orig_tokens * 0.40)))
+            tier1_lines = [f"[Diff Slicer: Two-Tier Semantic Diff — {len(blocks)} files, {total_changed} changed lines]"]
+            for path, ctext, adds, dels, syms in compacted_blocks:
+                sym_str = f" [{', '.join(syms[:4])}]" if syms else ""
+                tag = ""
+                if ctext.startswith("[Diff Slicer: Omitted generated"):
+                    tag = " [Omitted generated/snapshot diff]"
+                elif ctext.startswith("[Diff Slicer: Omitted diff for lockfile"):
+                    tag = " [Omitted lockfile/binary]"
+                tier1_lines.append(f"  • {path} (+{adds}/-{dels}){sym_str}{tag}")
+            tier1_text = "\n".join(tier1_lines)
+            used_tokens = count_tokens(tier1_text)
+
+            # Prioritize source files before tests/docs/json/snapshots
+            indexed = list(enumerate(compacted_blocks))
+            indexed.sort(key=lambda pair: (1 if cls._LOW_PRIORITY_PATH_RE.search(pair[1][0]) else 0, pair[0]))
+
+            tier2_sections: List[Tuple[int, str]] = []
+            omitted_files: List[str] = []
+            for idx, (path, _text, adds, dels, syms) in indexed:
+                if adds + dels == 0:
+                    continue
+                tight_text, _, _, _ = cls._compact_file_block(blocks[idx], min(1, max_context_lines))
+                btok = count_tokens(tight_text)
+                if used_tokens + btok <= budget and not tight_text.startswith("[Diff Slicer: Omitted"):
+                    tier2_sections.append((idx, tight_text))
+                    used_tokens += btok
+                elif not tight_text.startswith("[Diff Slicer: Omitted"):
+                    omitted_files.append(path)
+
+            tier2_sections.sort(key=lambda p: p[0])
+            from tokensafe.stash import stash_block
+            _, marker = stash_block(raw_diff, source="git_diff")
+            parts = [tier1_text]
+            if tier2_sections:
+                parts.append("\n".join(s[1] for s in tier2_sections))
+            if omitted_files:
+                shown = ", ".join(omitted_files[:10])
+                more = f" (+{len(omitted_files) - 10} more)" if len(omitted_files) > 10 else ""
+                parts.append(f"[+{len(omitted_files)} file hunk(s) deferred to stash: {shown}{more}]")
+            parts.append(marker)
+            semantic_diff = "\n\n".join(parts)
+            semantic_tokens = count_tokens(semantic_diff)
+            if semantic_tokens < standard_tokens and semantic_tokens < orig_tokens:
+                return semantic_diff, orig_tokens, semantic_tokens
+
+        if standard_tokens >= orig_tokens:
+            return raw_diff, orig_tokens, orig_tokens
+
+        return standard_diff, orig_tokens, standard_tokens
 
     @classmethod
     def optimize_git_diff_command(cls, cmd: str) -> Tuple[Optional[str], int, str]:

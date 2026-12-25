@@ -1086,9 +1086,34 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
             except Exception as _ts_exc:
                 _ts_record_swallowed('proxy_pkg.server', _ts_exc)
 
-        # 1.5 Tool Result Ledger: fold aged, oversized tool results into compact
-        #     anchors + local archive (idempotent via marker; cache-aware ROI gate).
-        if messages and not is_quota_exceeded:
+        # 1.5 Coordinated KV-Cache Epoch Rollover (result_ledger + user_image_fold + thinking_fold)
+        #     Evaluates ROI ONCE on the combined batch so a warm prefix breaks at most once per epoch.
+        _epoch_applied = False
+        if messages and not is_quota_exceeded and os.environ.get("TOKENSAFE_EPOCH_ROLLOVER", "1").strip().lower() not in ("0", "false", "no", "off"):
+            try:
+                from tokensafe.burn_monitor import plan_epoch_rollover
+                messages, _epoch_meta = plan_epoch_rollover(
+                    messages,
+                    model=active_model,
+                    provider=provider,
+                    cache_warm=session_cache_warm,
+                    frozen_from=stage_frozen_from,
+                )
+                payload["messages"] = messages
+                if _epoch_meta.get("applied"):
+                    _epoch_applied = True
+                    self._log(
+                        f"Epoch Rollover: folded {_epoch_meta.get('breakdown')} "
+                        f"(~{_epoch_meta['saved_tokens']} input tokens lighter in 1 batch)."
+                    )
+                elif _epoch_meta.get("deferred_tokens"):
+                    # Joint batch wasn't ROI-positive yet; skip separate folding to avoid partial break
+                    _epoch_applied = True
+            except Exception as _ts_exc:
+                _ts_record_swallowed('proxy_pkg.server', _ts_exc)
+
+        # 1.5b Tool Result Ledger (fallback when epoch rollover is disabled)
+        if messages and not is_quota_exceeded and not _epoch_applied:
             try:
                 messages, ledger_stats = fold_tool_results(
                     messages,
@@ -1107,10 +1132,8 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
             except Exception as _ts_exc:
                 _ts_record_swallowed('proxy_pkg.server', _ts_exc)
 
-        # 1.52 User image Ledger: an attachment from turn 1 is re-sent on every
-        #      later request. Outside the recent window it becomes a deterministic
-        #      text anchor (sha + dims), gated by the same cache-aware ROI rule.
-        if messages and not is_quota_exceeded:
+        # 1.52 User image Ledger (fallback when epoch rollover is disabled)
+        if messages and not is_quota_exceeded and not _epoch_applied:
             try:
                 from tokensafe.result_ledger import fold_user_images
                 messages, img_fold_stats = fold_user_images(
@@ -1167,10 +1190,8 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
             except Exception as _ts_exc:
                 _ts_record_swallowed('proxy_pkg.server', _ts_exc)
 
-        # 1.6 Aged Thinking Fold (enabled by default; opt-out TOKENSAFE_FOLD_THINKING=0):
-        #     collapse extended-thinking payloads of aged assistant turns into
-        #     one-line stubs, gated by the same cache-break ROI check.
-        if messages and not is_quota_exceeded:
+        # 1.6 Aged Thinking Fold (fallback when epoch rollover is disabled):
+        if messages and not is_quota_exceeded and not _epoch_applied:
             try:
                 messages, think_stats = fold_aged_thinking(
                     messages,
@@ -1347,8 +1368,8 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
             except Exception as _ts_exc:
                 _ts_record_swallowed('proxy_pkg.server', _ts_exc)
 
-        # 4.5 Effort Clamp: reduce Z.ai/Anthropic default `max` effort on
-        #     tool-continuation ("low") and routine ("medium") turns.
+        # 4.5 Effort Clamp: reduce Z.ai/Anthropic/Gemini/Responses default `max` effort
+        #     on clean tool-continuation ("low") and routine ("medium") turns.
         if messages and not is_quota_exceeded:
             try:
                 clamped_effort = fget("_apply_effort_clamp", _apply_effort_clamp)(payload, messages, provider)
@@ -1356,6 +1377,26 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                     BROADCASTER.publish("effort_clamp", {"model": active_model, "effort": clamped_effort})
             except Exception:
                 clamped_effort = None
+
+        # 4.6 Automatic Fail-Safe Model Tier Routing (default ON; kill switch TOKENSAFE_MODEL_ROUTING=0)
+        _routed_from_model = None
+        _routed_fast_model = None
+        if messages and not is_quota_exceeded:
+            try:
+                from tokensafe.proxy_pkg.governor import select_fast_model
+                _cand_fast = select_fast_model(
+                    payload, messages, provider,
+                    cache_warm=bool(session_cache_warm),
+                    key_fp=str(key_fp or ""),
+                )
+                if _cand_fast:
+                    _routed_from_model = str(payload.get("model") or "")
+                    _routed_fast_model = _cand_fast
+                    payload["model"] = _cand_fast
+                    self._log(f"Model tier routing: {_routed_from_model} -> {_cand_fast} (clean tool continuation)")
+            except Exception:
+                _routed_from_model = None
+                _routed_fast_model = None
 
         # 5. Epoch-Aware Context Governor (runs BEFORE cache normalization so breakpoints stay valid)
         pre_governor_msg_count = len(messages) if isinstance(messages, list) else 0
@@ -1449,6 +1490,7 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
         #     still knows ALL its tools — pruned-tool calls still execute;
         #     we only measure the miss rate.
         sent_tool_names = None
+        _prune_session_key = ""
         if isinstance(payload.get("tools"), list) and payload["tools"] and not is_quota_exceeded:
             sent_tool_names = {n for n in (_tool_name(t) for t in payload["tools"]) if n}
             try:
@@ -1460,6 +1502,7 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                 if prune_meta.get("applied"):
                     payload["tools"] = pruned_tools
                     sent_tool_names = {n for n in (_tool_name(t) for t in pruned_tools) if n}
+                    _prune_session_key = str(prune_meta.get("session_key") or "")
                     self._log(f"Tool pruning: {prune_meta.get('pool')} → {prune_meta.get('subset')} tools (session-stable).")
             except Exception as _ts_exc:
                 _ts_record_swallowed('proxy_pkg.server', _ts_exc)
@@ -1545,9 +1588,31 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
         is_stream = bool(payload.get("stream"))
         req_timeout = _upstream_timeout(is_stream)
         try:
-            resp = _open_upstream_with_retry(
-                req, req_timeout, on_retry=self._upstream_retry_note
-            )
+            try:
+                resp = _open_upstream_with_retry(
+                    req, req_timeout, on_retry=self._upstream_retry_note
+                )
+            except urllib.error.HTTPError as _route_err:
+                if _routed_from_model and _routed_fast_model and _route_err.code in (400, 403, 404, 422, 429):
+                    try:
+                        from tokensafe.proxy_pkg.governor import blacklist_fast_model
+                        blacklist_fast_model(str(key_fp or ""), _routed_fast_model)
+                    except Exception:
+                        pass
+                    self._log(f"Model tier routing fallback: {_routed_fast_model} HTTP {_route_err.code} -> retrying {_routed_from_model}")
+                    payload["model"] = _routed_from_model
+                    _routed_from_model = None
+                    _routed_fast_model = None
+                    req = urllib.request.Request(
+                        upstream_url,
+                        data=json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8"),
+                        headers=headers,
+                    )
+                    resp = _open_upstream_with_retry(
+                        req, req_timeout, on_retry=self._upstream_retry_note
+                    )
+                else:
+                    raise
             with resp:
                 self.send_response(resp.status)
                 self._headers_sent = True
@@ -1806,6 +1871,12 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                             miss = detect_prune_miss(resp_json, sent_tool_names)
                             if miss:
                                 BROADCASTER.publish("prune_miss", {"tool": miss})
+                                if _prune_session_key:
+                                    try:
+                                        from tokensafe.tool_pruner import record_prune_miss
+                                        record_prune_miss(_prune_session_key, miss)
+                                    except Exception:
+                                        pass
                                 try:
                                     proxy_tracker.record_event(
                                         session_id=proxy_session_id,

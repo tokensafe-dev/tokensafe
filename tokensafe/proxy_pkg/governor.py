@@ -91,11 +91,25 @@ def _apply_effort_clamp(
             break
 
     is_deep = bool(_DEEP_REASONING_RE.search(last_user_text)) or len(last_user_text) >= 600
+    # Safety rule (v5.25): NEVER clamp reasoning effort when the latest tool
+    # output reports an error, failure, traceback, exception, or conflict.
+    if last_role == "tool" and _tool_msg_has_error(last_msg):
+        return None
     if last_role == "tool":
         target_effort = "low"
     elif not is_deep:
         target_effort = "medium"
     else:
+        return None
+
+    if provider == "gemini":
+        gen_cfg = payload.get("generationConfig")
+        if isinstance(gen_cfg, dict) and isinstance(gen_cfg.get("thinkingConfig"), dict):
+            budget = 512 if target_effort == "low" else 2048
+            cur_b = gen_cfg["thinkingConfig"].get("thinkingBudget")
+            if cur_b is None or (isinstance(cur_b, (int, float)) and cur_b > budget) or strict:
+                gen_cfg["thinkingConfig"]["thinkingBudget"] = budget
+                return target_effort
         return None
 
     if provider == "anthropic":
@@ -120,7 +134,129 @@ def _apply_effort_clamp(
         if cur_re in ("", "high", "xhigh", "max") or strict:
             payload["reasoning_effort"] = target_effort
             return target_effort
+    # OpenAI Responses API `reasoning.effort`
+    if isinstance(payload.get("reasoning"), dict):
+        cur_r = str(payload["reasoning"].get("effort") or "").strip().lower()
+        if cur_r in ("", "high", "xhigh", "max") or strict:
+            payload["reasoning"]["effort"] = target_effort
+            return target_effort
     return None
+
+
+_TOOL_ERROR_RE = re.compile(
+    r"(?:\berror\b|\bfailed\b|\bfailure\b|\btraceback\b|\bexception\b|"
+    r"\bconflict_detected\b|\bassertionerror\b|syntaxerror|typeerror|"
+    r"exit code [1-9]|✗\s*fail)",
+    re.IGNORECASE,
+)
+
+
+def _tool_msg_has_error(msg: Dict[str, Any]) -> bool:
+    c = msg.get("content")
+    text = c if isinstance(c, str) else " ".join(
+        str(b.get("text") or b.get("content") or "") for b in (c or []) if isinstance(b, dict)
+    )
+    return bool(_TOOL_ERROR_RE.search(text))
+
+
+# --- Automatic Fail-Safe Model Tier Routing (v5.25) ---
+_FAST_MODEL_MAP: List[Tuple[str, str]] = [
+    ("claude-opus-4", "claude-haiku-4-5-20251001"),
+    ("claude-sonnet-4", "claude-haiku-4-5-20251001"),
+    ("gpt-5", "gpt-5-mini"),
+    ("gpt-4.1", "gpt-4.1-mini"),
+    ("gemini-2.5-pro", "gemini-2.5-flash"),
+    ("deepseek-reasoner", "deepseek-chat"),
+    ("glm-5.4", "glm-5.3-flash"),
+    ("glm-5.3", "glm-5.3-flash"),
+]
+_FAST_MODEL_BLACKLIST: set = set()
+_FAST_MODEL_BLACKLIST_LOCK = threading.Lock()
+
+
+def blacklist_fast_model(key_fp: str, fast_model: str) -> None:
+    """Blacklist a rejected fast model for the rest of the session (auto-fallback)."""
+    with _FAST_MODEL_BLACKLIST_LOCK:
+        _FAST_MODEL_BLACKLIST.add((str(key_fp or ""), str(fast_model or "")))
+
+
+def is_fast_model_blacklisted(key_fp: str, fast_model: str) -> bool:
+    with _FAST_MODEL_BLACKLIST_LOCK:
+        return (str(key_fp or ""), str(fast_model or "")) in _FAST_MODEL_BLACKLIST
+
+
+def clear_fast_model_blacklist() -> None:
+    with _FAST_MODEL_BLACKLIST_LOCK:
+        _FAST_MODEL_BLACKLIST.clear()
+
+
+def _candidate_fast_model(primary_model: str, override_fast: str = "") -> Optional[str]:
+    if override_fast:
+        return override_fast if override_fast != primary_model else None
+    low = (primary_model or "").strip().lower()
+    if not low or any(tag in low for tag in ("haiku", "mini", "flash", "nano", "lite")):
+        return None
+    for prefix, fast in _FAST_MODEL_MAP:
+        if low.startswith(prefix) and fast != primary_model:
+            return fast
+    return None
+
+
+def select_fast_model(
+    payload: Dict[str, Any],
+    messages: List[Dict[str, Any]],
+    provider: str,
+    *,
+    cache_warm: bool = False,
+    key_fp: str = "",
+    override_fast: str = "",
+) -> Optional[str]:
+    """Automatic fail-safe model tier routing (default ON; kill switch TOKENSAFE_MODEL_ROUTING=0).
+
+    Routes ONLY mechanical tool-continuation turns with NO error/traceback,
+    NO deep-reasoning intent, and ONLY when fast-model uncached cost is strictly
+    cheaper than primary-model cached cost (KV-cache-aware ROI gate).
+    """
+    mode = os.environ.get("TOKENSAFE_MODEL_ROUTING", "auto").strip().lower()
+    if mode in ("0", "false", "no", "off"):
+        return None
+    primary = str(payload.get("model") or "").strip()
+    if not primary or not messages:
+        return None
+    last_msg = messages[-1] if isinstance(messages[-1], dict) else {}
+    if str(last_msg.get("role") or "") != "tool":
+        return None
+    if _tool_msg_has_error(last_msg):
+        return None
+    last_user_text = ""
+    for m in reversed(messages):
+        if isinstance(m, dict) and m.get("role") == "user":
+            c = m.get("content")
+            last_user_text = c if isinstance(c, str) else " ".join(
+                str(b.get("text") or "") for b in (c or []) if isinstance(b, dict)
+            )
+            break
+    if _DEEP_REASONING_RE.search(last_user_text) or len(last_user_text) >= 600:
+        return None
+
+    fast = _candidate_fast_model(primary, override_fast=override_fast)
+    if not fast or is_fast_model_blacklisted(key_fp, fast):
+        return None
+
+    # Cache-aware cost gate: never break a large warm primary KV-cache if
+    # re-reading the prompt uncached on the fast model would cost more.
+    try:
+        from tokensafe.burn_monitor import _msg_tokens, get_model_multipliers
+        prompt_tok = sum(_msg_tokens(m) for m in messages)
+        p_in, p_cache, _p_out = get_model_multipliers(primary, provider)
+        f_in, _f_cache, _f_out = get_model_multipliers(fast, provider)
+        primary_cost = prompt_tok * (p_cache if cache_warm else p_in)
+        fast_cost = prompt_tok * f_in
+        if cache_warm and fast_cost >= primary_cost:
+            return None
+    except Exception:
+        pass
+    return fast
 
 
 def _stream_usage_providers() -> frozenset:

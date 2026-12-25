@@ -635,3 +635,68 @@ def resume_card_for_session(
         except OSError:
             pass
     return card
+
+
+def build_subagent_capsule(root: str, session_id: str = "", max_tokens: int = 600) -> Dict[str, Any]:
+    """Build a compact <=600-token Subagent Handoff Capsule for the active session.
+
+    Carries root, git HEAD, recently seen files (with versions), top project
+    memory decisions, and latest handoff errors so spawned subagents do not
+    re-scan the repository from scratch.
+    """
+    from tokensafe.tokenizer import count_tokens
+    norm_root = os.path.realpath(os.path.abspath(root)) if root else ""
+    capsule: Dict[str, Any] = {
+        "root": norm_root,
+        "git_head": _read_git_head(norm_root) if norm_root else "",
+        "session_id": str(session_id or ""),
+        "decisions": [],
+        "recent_files": [],
+        "edited_files": [],
+        "open_errors": [],
+    }
+    if norm_root:
+        try:
+            mem = ProjectMemory(norm_root)
+            recalled = mem.recall("", limit=5)
+            capsule["decisions"] = [
+                _clip(e.get("text", ""), 140)
+                for e in (recalled.get("decisions") or [])[:5]
+                if isinstance(e, dict) and e.get("text")
+            ]
+        except Exception:
+            pass
+        try:
+            hdata = _load(handoffs_path(norm_root))
+            latest = (hdata.get("handoffs") or [None])[0]
+            if isinstance(latest, dict):
+                capsule["edited_files"] = list(latest.get("files_edited") or [])[:8]
+                capsule["open_errors"] = [_clip(e, 140) for e in (latest.get("open_todos") or latest.get("errors") or [])[:3]]
+        except Exception:
+            pass
+    try:
+        from tokensafe.file_state import _load_state
+        fs = _load_state()
+        items = []
+        for path, meta in fs.items():
+            if not isinstance(meta, dict):
+                continue
+            if norm_root and not str(path).startswith(norm_root):
+                continue
+            items.append((float(meta.get("ts") or 0), os.path.relpath(path, norm_root) if norm_root else path, str(meta.get("sha") or "")[:12]))
+        items.sort(reverse=True)
+        capsule["recent_files"] = [{"path": p, "ver": sha} for _, p, sha in items[:8]]
+    except Exception:
+        pass
+
+    # Strictly enforce max_tokens cap
+    while count_tokens(json.dumps(capsule, ensure_ascii=False)) > max_tokens:
+        if len(capsule["recent_files"]) > 2:
+            capsule["recent_files"].pop()
+        elif len(capsule["decisions"]) > 1:
+            capsule["decisions"].pop()
+        elif capsule["open_errors"]:
+            capsule["open_errors"].pop()
+        else:
+            break
+    return capsule

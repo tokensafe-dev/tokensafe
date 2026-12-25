@@ -86,9 +86,15 @@ def _session_key(messages: List[Dict[str, Any]], model: str) -> str:
 ALWAYS_KEEP_NAMES = frozenset({
     "smart_read_file", "scoped_search", "apply_edits", "repo_map", "session_context",
     "oumv", "run_helper", "review_gatekeeper", "edit_file", "delete_range",
-    "move_range", "rename_symbol",
+    "move_range", "rename_symbol", "explore", "ops", "mcp_discover", "mcp_call",
 })
 ALWAYS_KEEP_PREFIXES = ("mcp__tokensafe", "oumv_", "tokensafe_")
+HOST_CORE_KEEP_NAMES = frozenset({
+    "Read", "Edit", "Write", "MultiEdit", "Bash", "Glob", "Grep", "LS",
+    "read_file", "edit_file", "write_file", "run_command", "write_answer",
+    "run_tests", "shell", "exec_command", "grep",
+})
+SAFE_PRUNE_FOREIGN_THRESHOLD = 12
 
 
 def _allowlist() -> List[str]:
@@ -99,10 +105,34 @@ def _allowlist() -> List[str]:
 def _always_keep(name: str) -> bool:
     if not name:
         return False
-    if name in ALWAYS_KEEP_NAMES:
+    if name in ALWAYS_KEEP_NAMES or name in HOST_CORE_KEEP_NAMES:
         return True
     lowered = name.lower()
     return any(lowered.startswith(prefix) for prefix in ALWAYS_KEEP_PREFIXES)
+
+
+def _pruning_mode() -> str:
+    """Default 'safe' (prunes ONLY when >12 foreign MCP tools exist).
+    '1'/'true'/'yes'/'on' enables aggressive pruning; '0'/'false'/'no'/'off' disables."""
+    raw = os.environ.get("TOKENSAFE_TOOL_PRUNING", "safe").strip().lower()
+    if raw in ("0", "false", "no", "off"):
+        return "off"
+    if raw in ("1", "true", "yes", "on", "aggressive"):
+        return "on"
+    return "safe"
+
+
+def record_prune_miss(session_key: str, tool_name: str) -> None:
+    """Add a missed tool back into the session subset so future turns include it."""
+    if not session_key or not tool_name:
+        return
+    state = _prune_state(_load_state())
+    entry = state.get(session_key)
+    if isinstance(entry, dict) and isinstance(entry.get("tools"), list):
+        if tool_name not in entry["tools"]:
+            entry["tools"].append(tool_name)
+            entry["ts"] = time.time()
+            _save_state(state)
 
 
 def _state_path() -> str:
@@ -164,8 +194,15 @@ def select_subset(
     meta: Dict[str, Any] = {"applied": False, "pool": len(tools or [])}
     if not tools or not isinstance(tools, list):
         return None, meta
-    if os.environ.get("TOKENSAFE_TOOL_PRUNING", "").strip().lower() not in ("1", "true", "yes"):
+    mode = _pruning_mode()
+    if mode == "off":
         return None, meta
+
+    if mode == "safe":
+        foreign_count = sum(1 for t in tools if not _always_keep(_tool_name(t)))
+        if foreign_count <= SAFE_PRUNE_FOREIGN_THRESHOLD:
+            meta["reason"] = "foreign<=threshold"
+            return None, meta
 
     keep = DEFAULT_KEEP
     raw_keep = os.environ.get("TOKENSAFE_TOOL_PRUNE_KEEP", "")

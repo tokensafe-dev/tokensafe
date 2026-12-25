@@ -1539,19 +1539,30 @@ class CommandSanitizer:
         return "\n".join(out)
 
     @classmethod
-    def compact_test_output(cls, raw: str, exit_code: int=0) -> str:
+    def compact_test_output(cls, raw: str, exit_code: int=0, *, cwd: str="", command: str="") -> str:
         """
         Compacts test execution output to prevent context bloating in Messages history.
-        - If exit_code != 0: strips only zero-information noise (progress dots, blank-line
-          runs, verbose PASSED lines); every traceback, failing test name, error type and
-          file:line frame is preserved untouched.
+        - If exit_code != 0: strips zero-information noise, folds framework frames,
+          deduplicates warnings, clusters identical failures, and attaches incremental
+          delta vs previous run (when cwd+command are provided) while keeping the
+          canonical failure name, error type, and first project traceback frame intact.
         - If exit_code == 0: extracts concise summary lines (e.g. 'PASS: 42 passed in 1.2s')
           discarding repetitive passing test lines.
         """
         if not raw or (not raw.strip()):
             return raw
         if exit_code != 0:
-            return cls._strip_failure_noise(raw)
+            stripped = cls._strip_failure_noise(raw)
+            try:
+                from tokensafe.test_failure_compactor import compact_failing_test_output
+                compacted, meta = compact_failing_test_output(
+                    stripped, cwd=cwd, command=command, enable_delta=bool(cwd and command)
+                )
+                if meta.get("compacted"):
+                    return compacted
+            except Exception as _ts_exc:
+                _ts_record_swallowed('command_sanitizer', _ts_exc)
+            return stripped
 
         lines = [line.strip() for line in raw.splitlines() if line.strip()]
         if not lines:
@@ -1750,7 +1761,24 @@ class CommandSanitizer:
                 return None
             return None
         elif resolved_exit != 0:
-            # Check test & compiler error compactor first (tsc error cascades, pytest failures)
+            # Check failure-aware clustering compactor first (zero-loss canonical failures,
+            # framework frame folding, warning dedup, and incremental delta).
+            try:
+                from tokensafe.test_failure_compactor import compact_failing_test_output
+                cwd_val = ""
+                try:
+                    cwd_val = os.getcwd()
+                except OSError:
+                    cwd_val = ""
+                compacted_fail, fail_meta = compact_failing_test_output(
+                    cls._strip_failure_noise(raw), cwd=cwd_val, command=command, enable_delta=bool(command and cwd_val)
+                )
+                if fail_meta.get("compacted") and len(compacted_fail) < len(raw) * 0.85:
+                    return _accept(compacted_fail)
+            except Exception as _ts_exc:
+                _ts_record_swallowed('command_sanitizer', _ts_exc)
+
+            # Check test & compiler error compactor (tsc error cascades, pytest failures)
             from tokensafe.test_parsers import TestOutputParser
             compacted_test, was_test = TestOutputParser.compact(raw)
             if was_test and len(compacted_test) < len(raw) * 0.85:

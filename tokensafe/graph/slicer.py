@@ -574,15 +574,28 @@ class _GraphSlicerMixin:
             sig = sig[: cls._SURFACE_SIG_MAX - 3] + "..."
         return sig
 
-    def generate_api_surface(self, output_path: Optional[str] = None) -> str:
+    def generate_api_surface(
+        self,
+        output_path: Optional[str] = None,
+        query: Optional[str] = None,
+        path_prefix: Optional[str] = None,
+        summary_only: bool = False,
+    ) -> str:
         """
         Generates a high-density, agent-friendly Markdown map of all classes,
         types, and exported interfaces in the project. Bounded: signatures are
         capped, testdata/vendor/minified paths skipped, whole map capped at
         _SURFACE_BODY_BUDGET chars (~15k tokens) — god-node files listed first.
+        Supports optional `query` substring filtering, `path_prefix` scoping, and
+        `summary_only=True` (Level-0 directory index, ~400-800 tokens).
         Writes a file ONLY when output_path is passed explicitly (the MCP tool
         and benchmarks consume the returned text; no implicit repo mutation).
         """
+        q_low = (query or "").strip().lower()
+        p_norm = (path_prefix or "").strip().replace("\\", "/").lstrip("./")
+        if p_norm.endswith("/"):
+            p_norm = p_norm[:-1]
+
         god_nodes = self.get_god_nodes(top_n=5)
         god_files = {g["file"] for g in god_nodes}
         lines = [
@@ -597,26 +610,61 @@ class _GraphSlicerMixin:
         for g in god_nodes:
             lines.append(f"- **`{g['file']}`**: {g['dependents']} dependents, {g['dependencies']} dependencies ({g['symbols_count']} exported symbols)")
 
-        lines.extend([
-            "",
-            "## Interface Surface Map",
-            ""
-        ])
-
         sections: List[Tuple[str, List[str]]] = []
+        dir_stats: Dict[str, Dict[str, Any]] = {}
         for rel_path, sym_keys in sorted(self.file_symbols.items()):
             check_cancelled()  # cooperative: stops a cancelled/timed-out tools/call
             if not sym_keys or self._surface_skip_path(rel_path):
                 continue
+            rel_norm = rel_path.replace("\\", "/")
+            if p_norm and not (rel_norm == p_norm or rel_norm.startswith(p_norm + "/") or p_norm in rel_norm):
+                continue
             sym_lines = []
+            sym_names: List[str] = []
             for k in sym_keys:
                 sym = self.symbols.get(k)
-                if sym:
-                    sym_lines.append(
-                        f"- `{sym.kind}` **`{sym.name}`** (line {sym.line_start}): "
-                        f"`{self._surface_signature(sym.signature)}`")
+                if not sym:
+                    continue
+                sig_str = self._surface_signature(sym.signature)
+                if q_low and (q_low not in rel_norm.lower() and q_low not in sym.name.lower() and q_low not in sig_str.lower()):
+                    continue
+                sym_lines.append(
+                    f"- `{sym.kind}` **`{sym.name}`** (line {sym.line_start}): `{sig_str}`"
+                )
+                if len(sym_names) < 3:
+                    sym_names.append(sym.name)
             if sym_lines:
                 sections.append((rel_path, sym_lines))
+                parts = rel_norm.split("/")
+                grp = "/".join(parts[:2]) if len(parts) > 2 else (parts[0] if len(parts) > 1 else ".")
+                ds = dir_stats.setdefault(grp, {"files": 0, "symbols": 0, "samples": []})
+                ds["files"] += 1
+                ds["symbols"] += len(sym_lines)
+                for sn in sym_names:
+                    if sn not in ds["samples"] and len(ds["samples"]) < 4:
+                        ds["samples"].append(sn)
+
+        if summary_only and not q_low and not p_norm:
+            lines.extend(["", "## Module Index Summary (Level 0)", ""])
+            for grp, ds in sorted(dir_stats.items(), key=lambda kv: -kv[1]["symbols"])[:30]:
+                sample = ", ".join(ds["samples"])
+                lines.append(f"- **`{grp}`** — {ds['files']} file(s), {ds['symbols']} symbol(s) (e.g. {sample})")
+            lines.extend([
+                "",
+                "*Pass `path='<dir>'` or `query='<term>'` to expand a module, or `verbose=true` for full surface.*",
+            ])
+            return "\n".join(lines)
+
+        lines.extend([
+            "",
+            "## Interface Surface Map"
+            + (f" (filtered: query={query!r})" if q_low else "")
+            + (f" (scoped: path={p_norm!r})" if p_norm else ""),
+            ""
+        ])
+
+        if not sections:
+            lines.append("*(no exported symbols matched the filter)*")
 
         # God-node files first (highest architectural value), then the rest.
         # God-node files first (highest architectural value), then the rest.

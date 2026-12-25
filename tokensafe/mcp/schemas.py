@@ -987,3 +987,71 @@ _DESTRUCTIVE_TOOLS = frozenset({
     "apply_edits", "edit_file", "delete_range", "move_range", "rename_symbol",
 })
 
+# Ultra-compact v5.25 MCP surface (~340-420 tokens total vs ~1,800+ in default).
+# Designed to bring schema_share_of_input <= 0.15 across realistic and short tasks.
+# `oumv` is adaptively omitted when the workspace has no supported OUMV stack or live bridge.
+_COMPACT_TOOL_NAMES = frozenset({"explore", "apply_edits", "oumv", "ops"})
+COMPACT_TOOLS = [
+    {
+        "name": "explore",
+        "description": "Search/read/map. q|queries[], path+sym|targets[], lines=[a,b], mode=pack|search|graph|api|tree, endpoint.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "q": {"type": "string"},
+                "queries": {"type": "array"},
+                "path": {"type": "string"},
+                "sym": {"type": "string"},
+                "targets": {"type": "array"},
+                "lines": {"type": "array"},
+                "mode": {"type": "string"},
+                "endpoint": {"type": "string"},
+                "root": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "apply_edits",
+        "description": "Edit/create/del (auto-verifies tests). edits=[{path, expected_version?, hunks:[{target?, replacement, start_line?, end_line?}]|create, op?}].",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "edits": {"type": "array"},
+                "verify": {"type": ["string", "boolean"]},
+                "root": {"type": "string"},
+            },
+            "required": ["edits"],
+        },
+    },
+    {
+        "name": "oumv",
+        "description": "status|observe|brief|understand|verify|mutate|graph|diagnose",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string"},
+                "target": {"type": "string"},
+                "query": {"type": "string"},
+                "payload": {"type": "object"},
+                "root": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "ops",
+        "description": "budget|compact|handoff|remember|recall|guard|review|diff|expand|dict|help",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string"},
+                "query": {"type": "string"},
+                "text": {"type": "string"},
+                "command": {"type": "string"},
+                "hash": {"type": "string"},
+                "root": {"type": "string"},
+            },
+            "required": ["action"],
+        },
+    },
+]
+

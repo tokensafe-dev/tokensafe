@@ -32,6 +32,7 @@ _OUMV_ACTIONS = {
     "preview": "oumv_preview",
     "build": "oumv_build",
     "cancel": "oumv_cancel",
+    "diagnose": "oumv_diagnose",
 }
 
 
@@ -258,5 +259,20 @@ def handle_oumv_action(name: str, args: dict, tracker: Any, quota: dict, is_quot
             return {"content": [{"type": "text", "text": fget("json", json).dumps(res, indent=2, ensure_ascii=False)}]}
         except Exception as e:
             return fget("_fallback_error", _fallback_error)("oumv_cancel", f"failed to cancel OUMV request: {e}")
+    elif name == "oumv_diagnose":
+        try:
+            from tokensafe.oumv_gateway import OUMVGateway
+            tgt = str(args.get("target") or "").strip() or None
+            ws, ws_err = fget("_oumv_workspace_arg", _oumv_workspace_arg)(args)
+            if ws_err:
+                return fget("_guidance_response", _guidance_response)(
+                    "oumv_diagnose", ws_err,
+                    next_action="pass workspace_dir pointing to a supported repository",
+                    code="OUMV_UNAVAILABLE",
+                )
+            res = OUMVGateway.diagnose(target=tgt, workspace_dir=ws)
+            return {"content": [{"type": "text", "text": fget("json", json).dumps(res, ensure_ascii=False, separators=(",", ":"))}]}
+        except Exception as e:
+            return fget("_fallback_error", _fallback_error)("oumv_diagnose", f"failed to diagnose OUMV target: {e}")
     return fget("_fallback_error", _fallback_error)(name, f"unknown tool '{name}'")
 

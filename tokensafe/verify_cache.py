@@ -215,3 +215,83 @@ def slow_hint(real_base: str, argv: List[str], duration_seconds: Optional[float]
     if duration_seconds is not None:
         observed = max(observed, float(duration_seconds or 0.0))
     return observed if observed >= SLOW_SECONDS else None
+
+
+# --- Semantic Verify Cache Reuse (v5.25) ---
+def ast_digest(path: str, content: str) -> str:
+    """Compute a comment/docstring/whitespace-insensitive semantic digest.
+
+    - For Python (`.py`): `ast.dump` after stripping module/class/function
+      docstrings (so comment/docstring/formatting-only edits preserve the
+      exact same digest and reuse a prior PASS verdict).
+    - For JS/TS/Go/Rust/Java/C-like: strips `//` and `/* ... */` comments and
+      collapses whitespace runs.
+    - For docs/markdown/text (`.md`, `.mdx`, `.txt`, `.rst`): returns a
+      constant sentinel `'doc_only'` so doc edits never invalidate code tests.
+    """
+    ext = os.path.splitext(str(path or ""))[1].lower()
+    if ext in (".md", ".mdx", ".txt", ".rst", ".adoc"):
+        return "doc_only"
+    text = str(content or "")
+    if ext == ".py":
+        try:
+            import ast as _ast
+            tree = _ast.parse(text)
+            for node in _ast.walk(tree):
+                if isinstance(node, (_ast.Module, _ast.ClassDef, _ast.FunctionDef, _ast.AsyncFunctionDef)):
+                    body = getattr(node, "body", None)
+                    if (
+                        isinstance(body, list)
+                        and body
+                        and isinstance(body[0], _ast.Expr)
+                        and isinstance(body[0].value, _ast.Constant)
+                        and isinstance(body[0].value.value, str)
+                    ):
+                        node.body = body[1:] or [_ast.Pass()]
+            dumped = _ast.dump(tree, include_attributes=False)
+            return hashlib.sha256(dumped.encode("utf-8", "replace")).hexdigest()[:24]
+        except Exception:
+            return hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:24]
+    import re as _re
+    stripped = _re.sub(r"/\*.*?\*/", "", text, flags=_re.DOTALL)
+    stripped = _re.sub(r"//[^\n]*", "", stripped)
+    stripped = " ".join(stripped.split())
+    return hashlib.sha256(stripped.encode("utf-8", "replace")).hexdigest()[:24]
+
+
+def is_semantically_unchanged(path: str, before_text: str, after_text: str) -> bool:
+    """True when an edit only changed comments, docstrings, whitespace, or docs."""
+    if before_text == after_text:
+        return True
+    ext = os.path.splitext(str(path or ""))[1].lower()
+    if ext in (".md", ".mdx", ".txt", ".rst", ".adoc"):
+        return True
+    return ast_digest(path, before_text) == ast_digest(path, after_text)
+
+
+def lookup_semantic(
+    real_base: str,
+    argv: List[str],
+    changed_pairs: List[Any],
+) -> Optional[Dict[str, Any]]:
+    """Return prior PASS verdict for `(real_base, argv)` if ALL changed files are semantically unchanged."""
+    if not enabled() or not argv or not changed_pairs:
+        return None
+    if not all(is_semantically_unchanged(p, b, a) for p, b, a in changed_pairs):
+        return None
+    state = _locked_state()
+    if not state:
+        return None
+    data, _save = state
+    cmd_k = _command_key(real_base, argv)
+    cmd_entry = (data.get("commands") or {}).get(cmd_k)
+    if not isinstance(cmd_entry, dict):
+        return None
+    age = time.time() - float(cmd_entry.get("ts") or 0)
+    if age > TTL_SECONDS:
+        return None
+    return {
+        "age_seconds": int(max(0, age)),
+        "duration_seconds": round(float(cmd_entry.get("duration_seconds") or 0.0), 2),
+        "reason": "ast_unchanged",
+    }

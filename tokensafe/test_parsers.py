@@ -143,7 +143,14 @@ class TestOutputParser:
             summary = f"✓ PASS: {passed} passed{skip_str} (pytest in {dur})"
             return summary, True
 
-        # Extract failures section
+        # Extract failure section with warning dedup and framework-frame folding
+        orig_raw = raw
+        try:
+            from tokensafe.test_failure_compactor import deduplicate_warnings, fold_framework_frames
+            raw, _ = deduplicate_warnings(raw)
+            raw, _ = fold_framework_frames(raw)
+        except Exception:
+            pass
         failures_section = []
         in_failures = False
         lines = raw.splitlines()
@@ -157,7 +164,7 @@ class TestOutputParser:
                 failures_section.append(ln)
 
         fail_text = "\n".join(failures_section[:35]).strip()
-        _, marker = stash_block(raw, source="pytest")
+        _, marker = stash_block(orig_raw, source="pytest")
         res = [
             f"✗ FAIL: {failed} failed, {passed} passed (pytest in {dur})",
             "Failures excerpt:",
@@ -379,11 +386,23 @@ class TestOutputParser:
             return f"✓ PASS: all {pkgs} packages passed (go test)", True
 
         _, marker = stash_block(raw, source="go_test")
+        # Include failing test names/first error line after folding framework frames
+        detail_lines: List[str] = []
+        try:
+            from tokensafe.test_failure_compactor import fold_framework_frames
+            folded_raw, _ = fold_framework_frames(raw)
+        except Exception:
+            folded_raw = raw
+        for ln in folded_raw.splitlines():
+            if ln.startswith("--- FAIL:") or (detail_lines and len(detail_lines) < 25 and ln.startswith("    ")):
+                detail_lines.append(ln)
         out = [
             f"✗ FAIL: {len(fails)} package(s) failed, {len(oks)} passed (go test)",
             "Failed packages:"
         ]
         for pkg, dur in fails:
             out.append(f"  ✗ {pkg} ({dur})")
+        if detail_lines:
+            out.extend(detail_lines[:20])
         out.append(marker)
         return "\n".join(out), True
