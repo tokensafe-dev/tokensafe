@@ -11,8 +11,10 @@ Catalog cache:         ``<data_dir>/gateway_catalog.json``
 from __future__ import annotations
 
 from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
+from collections import deque
 import json
 import os
+import queue
 import shutil
 import subprocess
 import sys
@@ -27,6 +29,8 @@ from tokensafe.stdio_io import ensure_utf8_stdio
 
 DEFAULT_GATEWAY_CONFIG = "gateway.json"
 DEFAULT_CATALOG_CACHE = "gateway_catalog.json"
+DEFAULT_CHILD_TIMEOUT_S = 30.0
+_STDERR_MAX_BYTES = 4096
 _SKIP_SERVER_NAMES = frozenset({"tokensafe", "tokensafe-gateway", "tokensafe_gateway"})
 
 
@@ -91,13 +95,94 @@ class _ChildMCPClient:
         self._lock = threading.Lock()
         self._next_id = 1
         self._initialized = False
+        self._stdout_q: "queue.Queue[Optional[str]]" = queue.Queue()
+        self._stdout_thread: Optional[threading.Thread] = None
+        self._stderr_thread: Optional[threading.Thread] = None
+        self._stderr_lock = threading.Lock()
+        self._stderr_buf: "deque[bytes]" = deque()
+        self._stderr_bytes = 0
+
+    def _timeout_s(self) -> float:
+        raw = self.spec.get("timeout")
+        if raw is None:
+            raw = os.environ.get("TOKENSAFE_GATEWAY_TIMEOUT_S", str(DEFAULT_CHILD_TIMEOUT_S))
+        try:
+            val = float(raw)
+            return val if val > 0 else DEFAULT_CHILD_TIMEOUT_S
+        except (TypeError, ValueError):
+            return DEFAULT_CHILD_TIMEOUT_S
+
+    def recent_stderr(self) -> str:
+        with self._stderr_lock:
+            return b"".join(self._stderr_buf).decode("utf-8", errors="replace").strip()
+
+    def _stderr_reader(self, proc: subprocess.Popen) -> None:
+        stream = proc.stderr
+        if stream is None:
+            return
+        try:
+            while True:
+                line = stream.readline()
+                if not line:
+                    break
+                data = line.encode("utf-8", errors="replace")
+                with self._stderr_lock:
+                    self._stderr_buf.append(data)
+                    self._stderr_bytes += len(data)
+                    while self._stderr_bytes > _STDERR_MAX_BYTES and self._stderr_buf:
+                        dropped = self._stderr_buf.popleft()
+                        self._stderr_bytes -= len(dropped)
+        except Exception:
+            pass
+
+    def _stdout_reader(self, proc: subprocess.Popen, out_q: "queue.Queue[Optional[str]]") -> None:
+        stream = proc.stdout
+        try:
+            if stream is not None:
+                while True:
+                    line = stream.readline()
+                    if not line:
+                        break
+                    out_q.put(line)
+        except Exception:
+            pass
+        finally:
+            out_q.put(None)
 
     def is_running(self) -> bool:
         return self._proc is not None and self._proc.poll() is None
 
+    def _cleanup_locked(self) -> None:
+        proc = self._proc
+        self._proc = None
+        self._initialized = False
+        self._stdout_thread = None
+        self._stderr_thread = None
+        if proc is None:
+            return
+        for stream_name in ("stdin", "stdout", "stderr"):
+            stream = getattr(proc, stream_name, None)
+            if stream is not None:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=1.5)
+        except Exception:
+            try:
+                proc.kill()
+                proc.wait(timeout=1.0)
+            except Exception:
+                pass
+
     def _start_locked(self) -> None:
         if self.is_running():
             return
+        if self._proc is not None:
+            self._cleanup_locked()
         cmd = [str(self.spec["command"])] + [str(a) for a in (self.spec.get("args") or [])]
         env = os.environ.copy()
         extra_env = self.spec.get("env")
@@ -105,7 +190,10 @@ class _ChildMCPClient:
             for k, v in extra_env.items():
                 env[str(k)] = str(v)
         cwd = self.spec.get("cwd") or None
-        self._proc = subprocess.Popen(
+        with self._stderr_lock:
+            self._stderr_buf.clear()
+            self._stderr_bytes = 0
+        proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
@@ -117,19 +205,61 @@ class _ChildMCPClient:
             env=env,
             cwd=cwd,
         )
+        out_q: "queue.Queue[Optional[str]]" = queue.Queue()
+        self._proc = proc
+        self._stdout_q = out_q
         self._initialized = False
+        self._stderr_thread = threading.Thread(
+            target=self._stderr_reader, args=(proc,), daemon=True,
+        )
+        self._stdout_thread = threading.Thread(
+            target=self._stdout_reader, args=(proc, out_q), daemon=True,
+        )
+        self._stderr_thread.start()
+        self._stdout_thread.start()
 
     def _send_locked(self, payload: Dict[str, Any]) -> None:
-        assert self._proc is not None and self._proc.stdin is not None
-        self._proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
-        self._proc.stdin.flush()
+        if self._proc is None or self._proc.stdin is None:
+            self._cleanup_locked()
+            raise RuntimeError(f"MCP child '{self.name}' stdin is closed")
+        try:
+            self._proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
+            self._proc.stdin.flush()
+        except (BrokenPipeError, OSError) as exc:
+            stderr_tail = self.recent_stderr()
+            self._cleanup_locked()
+            suffix = f" (stderr: {stderr_tail[-300:]})" if stderr_tail else ""
+            raise RuntimeError(f"MCP child '{self.name}' write failed: {exc}{suffix}") from exc
 
     def _recv_id_locked(self, target_id: int) -> Dict[str, Any]:
-        assert self._proc is not None and self._proc.stdout is not None
+        if self._proc is None:
+            raise RuntimeError(f"MCP child '{self.name}' is not running")
+        timeout_s = self._timeout_s()
+        deadline = time.monotonic() + timeout_s
+        out_q = self._stdout_q
         while True:
-            line = self._proc.stdout.readline()
-            if not line:
-                raise RuntimeError(f"MCP child '{self.name}' closed stdout unexpectedly")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                stderr_tail = self.recent_stderr()
+                self._cleanup_locked()
+                suffix = f" (stderr: {stderr_tail[-300:]})" if stderr_tail else ""
+                raise TimeoutError(
+                    f"MCP child '{self.name}' timed out after {timeout_s:.1f}s waiting for id={target_id}{suffix}"
+                )
+            try:
+                line = out_q.get(timeout=remaining)
+            except queue.Empty as exc:
+                stderr_tail = self.recent_stderr()
+                self._cleanup_locked()
+                suffix = f" (stderr: {stderr_tail[-300:]})" if stderr_tail else ""
+                raise TimeoutError(
+                    f"MCP child '{self.name}' timed out after {timeout_s:.1f}s waiting for id={target_id}{suffix}"
+                ) from exc
+            if line is None:
+                stderr_tail = self.recent_stderr()
+                self._cleanup_locked()
+                suffix = f" (stderr: {stderr_tail[-300:]})" if stderr_tail else ""
+                raise RuntimeError(f"MCP child '{self.name}' closed stdout unexpectedly{suffix}")
             line = line.strip()
             if not line:
                 continue
@@ -170,24 +300,7 @@ class _ChildMCPClient:
 
     def close(self) -> None:
         with self._lock:
-            if self._proc is None:
-                return
-            try:
-                if self._proc.stdin:
-                    self._proc.stdin.close()
-            except Exception:
-                pass
-            try:
-                if self._proc.poll() is None:
-                    self._proc.terminate()
-                    self._proc.wait(timeout=1.5)
-            except Exception:
-                try:
-                    self._proc.kill()
-                except Exception:
-                    pass
-            self._proc = None
-            self._initialized = False
+            self._cleanup_locked()
 
 
 class MCPGateway:

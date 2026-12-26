@@ -66,7 +66,7 @@ class _OpenAISSEToAnthropicTranslator:
         self._started = False
         self._text_open = False
         self._tool_open: Dict[int, int] = {}
-        self._active_tool_idx: Optional[int] = None
+        self._open_tool_blocks: Dict[int, int] = {}
         self._block_index = -1
         self._msg_id = f"msg_{int(time.time() * 1000)}"
         self._done = False
@@ -92,9 +92,9 @@ class _OpenAISSEToAnthropicTranslator:
         if self._text_open:
             out += self._event("content_block_stop", {"type": "content_block_stop", "index": self._text_block_idx})
             self._text_open = False
-        if self._active_tool_idx is not None and self._active_tool_idx in self._tool_open:
-            out += self._event("content_block_stop", {"type": "content_block_stop", "index": self._tool_open[self._active_tool_idx]})
-            self._active_tool_idx = None
+        for _idx, blk_idx in sorted(self._open_tool_blocks.items()):
+            out += self._event("content_block_stop", {"type": "content_block_stop", "index": blk_idx})
+        self._open_tool_blocks.clear()
         return out
 
     def _handle_chunk(self, chunk: Dict[str, Any]) -> bytes:
@@ -106,7 +106,7 @@ class _OpenAISSEToAnthropicTranslator:
         delta = choice.get("delta") or {}
         if isinstance(delta.get("content"), str) and delta["content"]:
             if not self._text_open:
-                if self._active_tool_idx is not None:
+                if self._open_tool_blocks:
                     out += self._close_open_blocks()
                 self._block_index += 1
                 self._text_block_idx = self._block_index
@@ -117,19 +117,21 @@ class _OpenAISSEToAnthropicTranslator:
             if not isinstance(tc, dict):
                 continue
             idx = int(tc.get("index") or 0)
-            if idx not in self._tool_open:
-                out += self._close_open_blocks()
+            if idx not in self._open_tool_blocks:
+                if self._text_open:
+                    out += self._event("content_block_stop", {"type": "content_block_stop", "index": self._text_block_idx})
+                    self._text_open = False
                 self._block_index += 1
                 blk_idx = self._block_index
                 self._tool_open[idx] = blk_idx
-                self._active_tool_idx = idx
+                self._open_tool_blocks[idx] = blk_idx
                 fn = tc.get("function") or {}
                 out += self._event("content_block_start", {
                     "type": "content_block_start", "index": blk_idx,
                     "content_block": {"type": "tool_use", "id": tc.get("id") or f"toolu_{idx}", "name": fn.get("name") or "unknown", "input": {}},
                 })
             else:
-                blk_idx = self._tool_open[idx]
+                blk_idx = self._open_tool_blocks[idx]
             fn = tc.get("function") or {}
             if fn.get("arguments"):
                 out += self._event("content_block_delta", {"type": "content_block_delta", "index": blk_idx, "delta": {"type": "input_json_delta", "partial_json": fn["arguments"]}})
@@ -195,11 +197,13 @@ class _OpenAISSEToAnthropicTranslator:
             out += self._start_message()
         out += self._close_open_blocks()
         if not self._done:
-            out += self._event("message_delta", {
-                "type": "message_delta",
-                "delta": {"stop_reason": "end_turn", "stop_sequence": None},
-                "usage": {"output_tokens": self._usage_out},
-            })
+            if not self._finished:
+                self._finished = True
+                out += self._event("message_delta", {
+                    "type": "message_delta",
+                    "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+                    "usage": {"output_tokens": self._usage_out},
+                })
             out += self._event("message_stop", {"type": "message_stop"})
         self._done = True
         return out

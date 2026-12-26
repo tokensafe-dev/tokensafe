@@ -35,6 +35,13 @@ _ERROR_HINT_RE = re.compile(
     r"exit code [1-9]|✗|✖)",
     re.IGNORECASE,
 )
+_BENIGN_ERROR_RE = re.compile(
+    r'(?:"error"\s*:\s*(?:null|false|""|\'\'|0)\b|'
+    r'"errors"\s*:\s*\[\s*\]|'
+    r"\b(?:0|no|zero)\s+(?:errors?|failures?|failed)\b|"
+    r"\berror\s*:\s*(?:none|null|false|0)\b)",
+    re.IGNORECASE,
+)
 _LINE_NUM_RE = re.compile(r"\bline \d+\b|:\d+(?::\d+)?", re.IGNORECASE)
 _TS_RE = re.compile(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?")
 
@@ -82,22 +89,56 @@ def _args_sig(name: str, args: Any) -> str:
     return hashlib.sha256(f"{name}\0{canon}".encode("utf-8", errors="replace")).hexdigest()[:16]
 
 
-def _error_signature(msg: Dict[str, Any]) -> Optional[str]:
-    text = _result_text(msg.get("content"))
+def _extract_assistant_tool_calls(msg: Dict[str, Any]) -> List[Tuple[str, str, Dict[str, Any]]]:
+    from tokensafe.result_ledger import _assistant_tool_calls
+    calls = list(_assistant_tool_calls(msg))
+    content = msg.get("content")
+    if isinstance(content, list):
+        for blk in content:
+            if isinstance(blk, dict) and blk.get("type") == "tool_use":
+                cid = str(blk.get("id") or "")
+                name = str(blk.get("name") or "")
+                inp = blk.get("input") if isinstance(blk.get("input"), dict) else {}
+                if name:
+                    calls.append((cid, name, inp))
+    return calls
+
+
+def _anthropic_tool_result_blocks(msg: Dict[str, Any]) -> List[Dict[str, Any]]:
+    if msg.get("role") != "user":
+        return []
+    content = msg.get("content")
+    if not isinstance(content, list):
+        return []
+    return [b for b in content if isinstance(b, dict) and b.get("type") == "tool_result"]
+
+
+def _error_signature_text(text: str, is_error: bool = False) -> Optional[str]:
     if not text:
         return None
-    if not (msg.get("_tokensafe_is_error") or _ERROR_HINT_RE.search(text[:2500])):
-        return None
+    first_non_empty = ""
     for line in text.splitlines():
         s = line.strip()
         if not s or s.startswith(LOOP_MARKER):
             continue
-        if _ERROR_HINT_RE.search(s):
+        if not first_non_empty:
+            first_non_empty = s
+        scrubbed = _BENIGN_ERROR_RE.sub("", s)
+        if _ERROR_HINT_RE.search(scrubbed):
             norm = _TS_RE.sub("<ts>", s)
             norm = _LINE_NUM_RE.sub("<loc>", norm)
             norm = re.sub(r"\s+", " ", norm)[:140].lower()
             return hashlib.sha256(norm.encode("utf-8", errors="replace")).hexdigest()[:16]
+    if is_error and first_non_empty:
+        norm = _TS_RE.sub("<ts>", first_non_empty)
+        norm = _LINE_NUM_RE.sub("<loc>", norm)
+        norm = re.sub(r"\s+", " ", norm)[:140].lower()
+        return hashlib.sha256(norm.encode("utf-8", errors="replace")).hexdigest()[:16]
     return None
+
+
+def _error_signature(msg: Dict[str, Any]) -> Optional[str]:
+    return _error_signature_text(_result_text(msg.get("content")), is_error=bool(msg.get("_tokensafe_is_error")))
 
 
 def detect_and_nudge_loop(
@@ -108,27 +149,42 @@ def detect_and_nudge_loop(
     if not messages or not _enabled():
         return messages, stats
     tail = messages[-1]
-    if not isinstance(tail, dict) or tail.get("role") != "tool":
+    if not isinstance(tail, dict):
         return messages, stats
-    tail_text = _result_text(tail.get("content"))
+    tail_role = tail.get("role")
+    tail_target: Optional[Dict[str, Any]] = None
+    if tail_role == "tool":
+        tail_target = tail
+    elif tail_role == "user":
+        tr_blocks = _anthropic_tool_result_blocks(tail)
+        if tr_blocks:
+            tail_target = tr_blocks[-1]
+    if tail_target is None:
+        return messages, stats
+    tail_text = _result_text(tail_target.get("content"))
     if LOOP_MARKER in tail_text:
         return messages, stats
 
-    # Collect trailing assistant tool calls and tool results
-    from tokensafe.result_ledger import _assistant_tool_calls
-
     all_calls: List[Tuple[str, str, Dict[str, Any]]] = []
-    tool_msgs: List[Dict[str, Any]] = []
+    tool_items: List[Tuple[str, bool]] = []
     for m in messages:
         if not isinstance(m, dict):
             continue
         r = m.get("role")
         if r == "assistant":
-            for cid, tname, targs in _assistant_tool_calls(m):
+            for cid, tname, targs in _extract_assistant_tool_calls(m):
                 if tname:
                     all_calls.append((cid, tname, targs))
         elif r == "tool":
-            tool_msgs.append(m)
+            tool_items.append((_result_text(m.get("content")), bool(m.get("_tokensafe_is_error"))))
+        elif r == "user":
+            tr_blocks = _anthropic_tool_result_blocks(m)
+            if tr_blocks:
+                for blk in tr_blocks:
+                    tool_items.append((_result_text(blk.get("content")), bool(blk.get("is_error"))))
+            else:
+                all_calls.clear()
+                tool_items.clear()
 
     # Check 1: 2 consecutive identical read-only calls (with no write between them)
     if len(all_calls) >= 2:
@@ -146,19 +202,19 @@ def detect_and_nudge_loop(
                     f"{LOOP_MARKER} identical read-only call `{name_last}` repeated 2× — "
                     "reuse the previous result instead of re-reading, or narrow/change approach.]"
                 )
-                _append_to_tail(tail, note)
+                _append_to_tail(tail_target, note)
                 stats.update({"nudged": True, "kind": "duplicate_read", "count": 2, "tool": name_last})
                 return messages, stats
 
     # Check 2: 3 consecutive identical tool error signatures
-    if len(tool_msgs) >= 3:
-        sigs = [_error_signature(m) for m in tool_msgs[-3:]]
+    if len(tool_items) >= 3:
+        sigs = [_error_signature_text(txt, is_error=is_err) for txt, is_err in tool_items[-3:]]
         if sigs[0] and sigs[0] == sigs[1] == sigs[2]:
             note = (
                 f"{LOOP_MARKER} identical tool error repeated 3× — stop retrying the same arguments; "
                 "inspect the root cause or switch strategy.]"
             )
-            _append_to_tail(tail, note)
+            _append_to_tail(tail_target, note)
             stats.update({"nudged": True, "kind": "repeated_error", "count": 3, "tool": ""})
             return messages, stats
 

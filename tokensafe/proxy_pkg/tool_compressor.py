@@ -123,6 +123,9 @@ def _compress_prop_description(desc: Any) -> Optional[str]:
     return (cut or base[: PROP_DESC_MAX_CHARS - 1]) + "…"
 
 
+_LITERAL_VALUE_KEYS = frozenset({"enum", "const", "default"})
+_SCHEMA_MAP_KEYS = frozenset({"properties", "$defs", "definitions", "patternProperties", "dependentSchemas"})
+
 def _compress_schema_node(node: Any, prop_key: str = "") -> Any:
     if isinstance(node, list):
         return [_compress_schema_node(item) for item in node]
@@ -130,6 +133,9 @@ def _compress_schema_node(node: Any, prop_key: str = "") -> Any:
         return node
     out: Dict[str, Any] = {}
     for k, v in node.items():
+        if k in _LITERAL_VALUE_KEYS:
+            out[k] = v
+            continue
         if k == "title" and prop_key and isinstance(v, str):
             if v.strip().lower().replace(" ", "_").replace("-", "_") == prop_key.lower().replace("-", "_"):
                 continue
@@ -138,8 +144,11 @@ def _compress_schema_node(node: Any, prop_key: str = "") -> Any:
             if short:
                 out[k] = short
             continue
-        if k == "properties" and isinstance(v, dict):
-            out[k] = {pk: _compress_schema_node(pv, prop_key=pk) for pk, pv in v.items()}
+        if k in _SCHEMA_MAP_KEYS and isinstance(v, dict):
+            out[k] = {
+                pk: _compress_schema_node(pv, prop_key=pk if k == "properties" else "")
+                for pk, pv in v.items()
+            }
             continue
         if k in ("examples", "$comment"):
             continue
@@ -204,7 +213,9 @@ def compress_wire_tools(
     seen_names: set = set()
     compressed: List[Any] = []
     deduped = 0
-    for item in tools:
+    dropped_last_cc: Any = None
+    last_idx = len(tools) - 1
+    for idx, item in enumerate(tools):
         if not isinstance(item, dict):
             compressed.append(item)
             continue
@@ -212,9 +223,14 @@ def compress_wire_tools(
         if tname:
             if tname in seen_names:
                 deduped += 1
+                if idx == last_idx and "cache_control" in item:
+                    dropped_last_cc = json.loads(json.dumps(item["cache_control"]))
                 continue
             seen_names.add(tname)
         compressed.append(_compress_single_tool(item))
+    if dropped_last_cc is not None and compressed and isinstance(compressed[-1], dict):
+        if "cache_control" not in compressed[-1]:
+            compressed[-1]["cache_control"] = dropped_last_cc
 
     new_tok = count_tokens(json.dumps(compressed, ensure_ascii=False, separators=(",", ":")))
     if new_tok >= orig_tok and deduped == 0:

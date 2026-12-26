@@ -81,6 +81,23 @@ def _count_existing_cache_controls(tools: Optional[List[Any]], messages: List[Di
     return count
 
 
+def _has_shorter_ttl_breakpoint(tools: Optional[List[Any]], messages: List[Dict[str, Any]], upto_msg_idx: int) -> bool:
+    """Return True if any cache_control in tools or messages[:upto_msg_idx] has TTL != '1h'."""
+    if isinstance(tools, list):
+        for t in tools:
+            if isinstance(t, dict) and isinstance(t.get("cache_control"), dict):
+                if str(t["cache_control"].get("ttl") or "5m").strip().lower() != "1h":
+                    return True
+    for m in messages[: max(0, upto_msg_idx)]:
+        c = m.get("content") if isinstance(m, dict) else None
+        if isinstance(c, list):
+            for b in c:
+                if isinstance(b, dict) and isinstance(b.get("cache_control"), dict):
+                    if str(b["cache_control"].get("ttl") or "5m").strip().lower() != "1h":
+                        return True
+    return False
+
+
 def _message_text(msg: Dict[str, Any]) -> str:
     content = msg.get("content", "")
     if isinstance(content, str):
@@ -193,7 +210,8 @@ class PromptCacheNormalizer:
             for pat in pats:
                 seg = pat.sub("", seg)
             parts[i] = seg
-        return "".join(parts)
+        result = "".join(parts)
+        return result if result.strip() else text
 
     @classmethod
     def normalize_messages(
@@ -289,12 +307,14 @@ class PromptCacheNormalizer:
             # Breakpoint #1: Tools schema tail (for Anthropic when tools are supplied)
             if provider == "anthropic" and norm_tools and len(norm_tools) > 0 and isinstance(norm_tools[-1], dict):
                 if prefix_tokens >= 1024 and (existing_cc + breakpoints_injected) < 4 and "cache_control" not in norm_tools[-1]:
-                    norm_tools[-1]["cache_control"] = dict(static_cc)
+                    bp1_cc = {"type": "ephemeral"} if _has_shorter_ttl_breakpoint(norm_tools[:-1], [], 0) else dict(static_cc)
+                    norm_tools[-1]["cache_control"] = bp1_cc
                     breakpoints_injected += 1
 
             # Breakpoint #2: Static system/developer prefix tail
             if last_static_idx >= 0 and prefix_tokens >= 1024 and (existing_cc + breakpoints_injected) < 4:
-                if _inject_cache_control_on_msg(normalized[last_static_idx], ttl="1h" if use_1h else ""):
+                bp2_ttl = "1h" if (use_1h and not _has_shorter_ttl_breakpoint(norm_tools, normalized, last_static_idx)) else ""
+                if _inject_cache_control_on_msg(normalized[last_static_idx], ttl=bp2_ttl):
                     breakpoints_injected += 1
 
             # Breakpoint #3 (anchor): Epoch/frozen_from boundary for long histories

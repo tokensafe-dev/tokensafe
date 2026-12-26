@@ -111,7 +111,7 @@ def _apply_effort_clamp(
         if isinstance(gen_cfg, dict) and isinstance(gen_cfg.get("thinkingConfig"), dict):
             budget = 512 if target_effort == "low" else 2048
             cur_b = gen_cfg["thinkingConfig"].get("thinkingBudget")
-            if cur_b is None or (isinstance(cur_b, (int, float)) and cur_b > budget) or strict:
+            if cur_b is None or (isinstance(cur_b, (int, float)) and not isinstance(cur_b, bool) and cur_b > budget) or strict:
                 gen_cfg["thinkingConfig"]["thinkingBudget"] = budget
                 return target_effort
         return None
@@ -124,14 +124,14 @@ def _apply_effort_clamp(
         if isinstance(thinking_cfg, dict) and thinking_cfg.get("type") == "enabled":
             cur_budget = thinking_cfg.get("budget_tokens")
             target_budget = 1024 if last_role == "tool" else 2048
-            if isinstance(cur_budget, int) and (cur_budget > target_budget or (strict and cur_budget != target_budget)):
+            if isinstance(cur_budget, int) and not isinstance(cur_budget, bool) and (cur_budget > target_budget or (strict and cur_budget != target_budget)):
                 new_think = dict(thinking_cfg)
                 new_think["budget_tokens"] = max(1024, target_budget)
                 payload["_tokensafe_thinking_cfg"] = new_think
                 if isinstance(payload.get("thinking"), dict):
                     payload["thinking"] = new_think
                 cur_max = payload.get("max_tokens")
-                if isinstance(cur_max, int) and cur_max <= new_think["budget_tokens"]:
+                if isinstance(cur_max, int) and not isinstance(cur_max, bool) and cur_max <= new_think["budget_tokens"]:
                     payload["max_tokens"] = new_think["budget_tokens"] + 1024
                 clamped_any = True
         # Only touch payloads that use thinking/effort or GLM/Claude models.

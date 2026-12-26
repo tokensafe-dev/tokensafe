@@ -364,7 +364,7 @@ class SecretRedactor:
             return 0, []
         total = 0
         detected: List[str] = []
-        for key in ("messages", "system", "tools"):
+        for key in ("messages", "system", "tools", "input", "instructions"):
             if key in payload:
                 total += cls._redact_value(payload[key], 0, detected)
         return total, detected

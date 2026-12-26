@@ -323,6 +323,62 @@ def _ensure_ingress_anchor(compacted: str, raw_text: str, tool_name: str, saved_
     return compacted + anchor
 
 
+def _extract_assistant_tool_calls(msg: Dict[str, Any]) -> List[Tuple[str, str, Dict[str, Any]]]:
+    from tokensafe.result_ledger import _assistant_tool_calls
+    calls = list(_assistant_tool_calls(msg))
+    content = msg.get("content")
+    if isinstance(content, list):
+        for blk in content:
+            if isinstance(blk, dict) and blk.get("type") == "tool_use":
+                cid = str(blk.get("id") or "")
+                name = str(blk.get("name") or "")
+                inp = blk.get("input") if isinstance(blk.get("input"), dict) else {}
+                if cid and name:
+                    calls.append((cid, name, inp))
+    return calls
+
+
+def _compact_raw_result(
+    raw_text: str,
+    tool_name: str,
+    tool_args: Dict[str, Any],
+    frozen_here: bool,
+    min_c: int,
+    stats: Dict[str, Any],
+) -> Optional[str]:
+    if not raw_text or len(raw_text) < min_c:
+        return None
+    if any(m in raw_text[:240] for m in _SKIP_MARKERS):
+        return None
+    ckey = _cache_key(tool_name, raw_text)
+    cached = _cache_get(ckey)
+    if cached is not None:
+        stats["replayed"] += 1
+        return cached
+    if frozen_here:
+        return None
+    candidate, reducer = _run_structural_cascade(tool_name, tool_args, raw_text)
+    if not candidate:
+        return None
+    orig_tok = count_tokens(raw_text)
+    cand_tok = count_tokens(candidate)
+    prelim_saved = orig_tok - cand_tok
+    if prelim_saved < DEFAULT_MIN_SAVED_TOKENS or cand_tok > orig_tok * DEFAULT_MAX_RATIO:
+        return None
+    final_text = _ensure_ingress_anchor(candidate, raw_text, tool_name, prelim_saved)
+    final_tok = count_tokens(final_text)
+    saved = orig_tok - final_tok
+    if saved < DEFAULT_MIN_SAVED_TOKENS or final_tok > orig_tok * DEFAULT_MAX_RATIO:
+        return None
+    _cache_put(ckey, final_text)
+    stats["compacted"] += 1
+    stats["orig_tokens"] += orig_tok
+    stats["new_tokens"] += final_tok
+    stats["saved_tokens"] += saved
+    stats["reducers"][reducer] = stats["reducers"].get(reducer, 0) + 1
+    return final_text
+
+
 def compact_ingress_tool_results(
     messages: List[Dict[str, Any]],
     session_id: str = "proxy_session",
@@ -348,8 +404,6 @@ def compact_ingress_tool_results(
     if not messages or not _enabled():
         return messages, stats
 
-    from tokensafe.result_ledger import _assistant_tool_calls
-
     min_c = _min_chars()
     call_map: Dict[str, Tuple[str, Dict[str, Any]]] = {}
 
@@ -357,59 +411,38 @@ def compact_ingress_tool_results(
         if not isinstance(msg, dict):
             continue
         role = msg.get("role")
+        frozen_here = frozen_from is not None and idx < frozen_from
         if role == "assistant":
-            for cid, tname, targs in _assistant_tool_calls(msg):
+            for cid, tname, targs in _extract_assistant_tool_calls(msg):
                 if cid:
                     call_map[cid] = (tname, targs)
             continue
-        if role != "tool":
+        if role == "tool":
+            raw_text = _result_text(msg.get("content"))
+            call_id = str(msg.get("tool_call_id") or "")
+            tool_name, tool_args = call_map.get(call_id, ("", {}))
+            new_text = _compact_raw_result(raw_text, tool_name, tool_args, frozen_here, min_c, stats)
+            if new_text is not None:
+                _set_result_text(msg, new_text)
             continue
-
-        raw_text = _result_text(msg.get("content"))
-        if not raw_text or len(raw_text) < min_c:
-            continue
-        if any(m in raw_text[:240] for m in _SKIP_MARKERS):
-            continue
-
-        call_id = str(msg.get("tool_call_id") or "")
-        tool_name, tool_args = call_map.get(call_id, ("", {}))
-        ckey = _cache_key(tool_name, raw_text)
-
-        # Deterministic cache hit: ALWAYS replay (even inside frozen_from) so
-        # the wire prefix stays byte-for-byte identical across every turn.
-        cached = _cache_get(ckey)
-        if cached is not None:
-            _set_result_text(msg, cached)
-            stats["replayed"] += 1
-            continue
-
-        # Cache miss inside already-frozen warm prefix: NEVER mutate.
-        if frozen_from is not None and idx < frozen_from:
-            continue
-
-        candidate, reducer = _run_structural_cascade(tool_name, tool_args, raw_text)
-        if not candidate:
-            continue
-
-        orig_tok = count_tokens(raw_text)
-        cand_tok = count_tokens(candidate)
-        prelim_saved = orig_tok - cand_tok
-        if prelim_saved < DEFAULT_MIN_SAVED_TOKENS or cand_tok > orig_tok * DEFAULT_MAX_RATIO:
-            continue
-
-        final_text = _ensure_ingress_anchor(candidate, raw_text, tool_name, prelim_saved)
-        final_tok = count_tokens(final_text)
-        saved = orig_tok - final_tok
-        if saved < DEFAULT_MIN_SAVED_TOKENS or final_tok > orig_tok * DEFAULT_MAX_RATIO:
-            continue
-
-        _cache_put(ckey, final_text)
-        _set_result_text(msg, final_text)
-        stats["compacted"] += 1
-        stats["orig_tokens"] += orig_tok
-        stats["new_tokens"] += final_tok
-        stats["saved_tokens"] += saved
-        stats["reducers"][reducer] = stats["reducers"].get(reducer, 0) + 1
+        if role == "user" and isinstance(msg.get("content"), list):
+            content_list = msg["content"]
+            new_blocks = None
+            for bi, blk in enumerate(content_list):
+                if not isinstance(blk, dict) or blk.get("type") != "tool_result":
+                    continue
+                raw_text = _result_text(blk.get("content"))
+                call_id = str(blk.get("tool_use_id") or "")
+                tool_name, tool_args = call_map.get(call_id, ("", {}))
+                new_text = _compact_raw_result(raw_text, tool_name, tool_args, frozen_here, min_c, stats)
+                if new_text is not None:
+                    if new_blocks is None:
+                        new_blocks = list(content_list)
+                    nb = dict(blk)
+                    _set_result_text(nb, new_text)
+                    new_blocks[bi] = nb
+            if new_blocks is not None:
+                msg["content"] = new_blocks
 
     if stats["compacted"] and record_metrics:
         try:
