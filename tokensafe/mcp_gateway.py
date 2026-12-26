@@ -387,7 +387,8 @@ class MCPGateway:
             return None
         req_id = msg.get("id")
         method = str(msg.get("method") or "")
-        params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+        raw_params = msg.get("params")
+        params: Dict[str, Any] = raw_params if isinstance(raw_params, dict) else {}
 
         if req_id is None:
             return None  # notification
@@ -410,7 +411,8 @@ class MCPGateway:
             }
         if method == "tools/call":
             tname = str(params.get("name") or "")
-            args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+            raw_args = params.get("arguments")
+            args: Dict[str, Any] = raw_args if isinstance(raw_args, dict) else {}
             if tname == "mcp_discover":
                 q = str(args.get("query") or "")
                 srv = args.get("server")

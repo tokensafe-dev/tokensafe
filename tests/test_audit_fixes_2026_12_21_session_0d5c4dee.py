@@ -80,6 +80,7 @@ class Session0d5c4deeAuditFixesTest(unittest.TestCase):
         self.assertFalse(res["success"])
         err = res["failed_files"][0]["error"]
         self.assertIn("Next:", err)
+        self.assertIn("replacement_file", err)
 
     def test_anti_stuck_does_not_blame_file_on_null_parse_drop(self):
         protocol._FAILED_CALLS.clear()
@@ -89,10 +90,11 @@ class Session0d5c4deeAuditFixesTest(unittest.TestCase):
         with patch("tokensafe.mistakes.MistakesLedger.record_failure") as rec, \
                 patch.object(protocol, "_record_anti_stuck_event"):
             protocol._anti_stuck_mark("edit_file", args, err)
-            protocol._anti_stuck_mark("edit_file", args, err)
+            marked = protocol._anti_stuck_mark("edit_file", args, err)
         rec.assert_called_once()
         self.assertEqual(rec.call_args.kwargs["file_path"], "edit_file")
         self.assertIn("malformed/null", rec.call_args.kwargs["summary"])
+        self.assertIn("replacement_file", marked["content"][0]["text"])
 
     def test_resolve_file_failures_marks_mcp_repeat_resolved(self):
         MistakesLedger.record_failure(

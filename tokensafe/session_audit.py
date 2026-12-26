@@ -13,6 +13,11 @@ from tokensafe.timeutil import utc_cutoff_iso
 
 _MAX_LOG_BYTES = 512 * 1024
 _HTTP_STATUS_RE = re.compile(r"->\s*([45]\d{2})\b")
+_LOG_TS_RE = re.compile(r"\b(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)\b")
+_CLIENT_DISCONNECT_RE = re.compile(
+    r"(BrokenPipeError|ConnectionResetError|ConnectionAbortedError|client disconnected|client closed)",
+    re.IGNORECASE,
+)
 _MCP_EVENT_TYPES = (
     "AST_SLICE",
     "SCOPED_SEARCH",
@@ -76,11 +81,12 @@ def _scan_metrics_db(db_path: str, days: int) -> Dict[str, Any]:
     return stats
 
 
-def _scan_proxy_http_errors(proxy_log_path: str) -> Dict[str, int]:
-    """Count HTTP 4xx/5xx status codes in the tail of proxy.log without returning line text."""
+def _scan_proxy_log_signals(proxy_log_path: str, days: int = 7) -> Dict[str, Any]:
+    """Count recent HTTP 4xx/5xx errors and client disconnects in proxy.log without returning line text."""
     counts: Dict[str, int] = {}
+    disconnects = 0
     if not proxy_log_path or not os.path.isfile(proxy_log_path):
-        return counts
+        return {"http_errors": counts, "client_disconnects": disconnects}
     try:
         size = os.path.getsize(proxy_log_path)
         with open(proxy_log_path, "rb") as fh:
@@ -88,11 +94,20 @@ def _scan_proxy_http_errors(proxy_log_path: str) -> Dict[str, int]:
                 fh.seek(size - _MAX_LOG_BYTES)
             text = fh.read().decode("utf-8", errors="replace")
     except OSError:
-        return counts
-    for match in _HTTP_STATUS_RE.finditer(text):
-        code = match.group(1)
-        counts[code] = counts.get(code, 0) + 1
-    return dict(sorted(counts.items()))
+        return {"http_errors": counts, "client_disconnects": disconnects}
+    cutoff = utc_cutoff_iso(days=max(1, int(days)))
+    for line in text.splitlines():
+        ts_match = _LOG_TS_RE.search(line)
+        if ts_match and ts_match.group(1) < cutoff:
+            continue
+        if _CLIENT_DISCONNECT_RE.search(line):
+            disconnects += 1
+            continue
+        match = _HTTP_STATUS_RE.search(line)
+        if match:
+            code = match.group(1)
+            counts[code] = counts.get(code, 0) + 1
+    return {"http_errors": dict(sorted(counts.items())), "client_disconnects": disconnects}
 
 
 def _load_swallowed_summary(data_dir: str, *, allow_memory: bool = True) -> Dict[str, Any]:
@@ -114,7 +129,12 @@ def _load_swallowed_summary(data_dir: str, *, allow_memory: bool = True) -> Dict
     return error_telemetry.get_summary(include_disk=False, limit=10)
 
 
-def _build_findings(db: Dict[str, Any], swallowed: Dict[str, Any], http_errors: Dict[str, int]) -> List[Dict[str, Any]]:
+def _build_findings(
+    db: Dict[str, Any],
+    swallowed: Dict[str, Any],
+    http_errors: Dict[str, int],
+    client_disconnects: int = 0,
+) -> List[Dict[str, Any]]:
     """Build prioritized audit findings from collected signals."""
     findings: List[Dict[str, Any]] = []
     if db["unknown_tool"]:
@@ -161,6 +181,14 @@ def _build_findings(db: Dict[str, Any], swallowed: Dict[str, Any], http_errors: 
             "summary": f"{swallowed['total']} swallowed subsystem exception(s) ({top})",
             "fix": "Review subsystem logs before cutting a release.",
         })
+    if client_disconnects:
+        findings.append({
+            "severity": "low",
+            "code": "CLIENT_DISCONNECTS",
+            "count": client_disconnects,
+            "summary": f"{client_disconnects} client disconnect(s) (BrokenPipe/ConnectionReset)",
+            "fix": "Informational: client closed the connection before the response completed.",
+        })
     if db["stuck_breaker"]:
         findings.append({
             "severity": "low",
@@ -186,13 +214,16 @@ def audit_recent_sessions(
     eff_log = proxy_log_path or os.path.join(base_dir, "proxy.log")
     db = _scan_metrics_db(eff_db, days)
     swallowed = _load_swallowed_summary(base_dir, allow_memory=data_dir is None)
-    http_errors = _scan_proxy_http_errors(eff_log)
+    proxy_signals = _scan_proxy_log_signals(eff_log, days=days)
+    http_errors = dict(proxy_signals["http_errors"])
+    client_disconnects = int(proxy_signals["client_disconnects"])
     if proxy_audit_path and os.path.isfile(proxy_audit_path):
-        audit_errs = _scan_proxy_http_errors(proxy_audit_path)
-        for code, count in audit_errs.items():
+        audit_signals = _scan_proxy_log_signals(proxy_audit_path, days=days)
+        for code, count in audit_signals["http_errors"].items():
             http_errors[code] = http_errors.get(code, 0) + count
         http_errors = dict(sorted(http_errors.items()))
-    findings = _build_findings(db, swallowed, http_errors)
+        client_disconnects += int(audit_signals["client_disconnects"])
+    findings = _build_findings(db, swallowed, http_errors, client_disconnects=client_disconnects)
     if any(f["severity"] == "high" for f in findings):
         status = "issues"
     elif findings:
@@ -205,6 +236,7 @@ def audit_recent_sessions(
         "ok": status == "clean",
         "metrics": db,
         "http_errors": http_errors,
+        "client_disconnects": client_disconnects,
         "swallowed_errors": {"total": int(swallowed.get("total") or 0), "counts": dict(swallowed.get("counts") or {})},
         "findings": findings,
     }

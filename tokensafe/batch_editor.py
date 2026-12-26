@@ -1877,9 +1877,10 @@ def _execute_batch_edits_impl(
                     msg = (
                         f"Hunk #{hunk_idx+1} is not a valid dictionary "
                         "(received null — host/JSON parse drop or malformed hunk). "
-                        "Next: resend this file with ONE hunk at a time using "
-                        "{target: 'exact line(s)', replacement: ['new line(s)']} "
-                        "and keep each hunk small."
+                        "Next: do NOT resend backslash/regex-heavy text inline — write the "
+                        "replacement snippet to a temp file and pass replacement_file with "
+                        "start_line/end_line (or use delete_range/move_range/rename_symbol "
+                        "when no replacement text is needed)."
                     )
                 else:
                     msg = f"Hunk #{hunk_idx+1} is not a valid dictionary (got {type(hunk).__name__})."

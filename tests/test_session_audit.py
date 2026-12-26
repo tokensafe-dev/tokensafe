@@ -8,6 +8,7 @@ import tempfile
 import types
 import unittest
 from contextlib import redirect_stdout
+from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
 from tokensafe import error_telemetry, session_audit
@@ -107,6 +108,30 @@ class SessionAuditTest(unittest.TestCase):
         with self.assertRaises(SystemExit) as ctx, redirect_stdout(buf2):
             misc_cmd.handle_doctor("doctor", ["--audit-recent", "--strict", "--json"], stub_cli)
         self.assertEqual(ctx.exception.code, 1)
+
+    def test_filters_old_proxy_log_lines_and_separates_client_disconnects(self):
+        now = datetime.now(timezone.utc)
+        old_ts = (now - timedelta(days=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        recent_ts = (now - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        with open(self.log, "w", encoding="utf-8") as fh:
+            fh.write(f"[TokenSafe] {old_ts} POST /v1/messages -> 502: old outage\n")
+            fh.write(f"[TokenSafe] {old_ts} POST /v1/messages -> 400: old bad req\n")
+            fh.write(f"[TokenSafe] {recent_ts} POST /v1/messages -> 502: BrokenPipeError: [Errno 32] Broken pipe\n")
+            fh.write(f"[TokenSafe] {recent_ts} POST /v1/messages client disconnected (ConnectionResetError)\n")
+
+        report = session_audit.audit_recent_sessions(days=1, data_dir=self.tmp, db_path=self.db, proxy_log_path=self.log)
+        self.assertEqual(report["http_errors"], {})
+        self.assertEqual(report["client_disconnects"], 2)
+        self.assertEqual(report["status"], "warn")
+        codes = {f["code"]: f["severity"] for f in report["findings"]}
+        self.assertEqual(codes, {"CLIENT_DISCONNECTS": "low"})
+
+        with open(self.log, "a", encoding="utf-8") as fh:
+            fh.write(f"[TokenSafe] {recent_ts} POST /v1/messages -> 502: real upstream error\n")
+        report2 = session_audit.audit_recent_sessions(days=1, data_dir=self.tmp, db_path=self.db, proxy_log_path=self.log)
+        self.assertEqual(report2["http_errors"], {"502": 1})
+        self.assertEqual(report2["client_disconnects"], 2)
+        self.assertEqual(report2["status"], "issues")
 
 
 if __name__ == "__main__":

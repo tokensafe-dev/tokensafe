@@ -242,7 +242,8 @@ def _is_readonly_research_request(
     for t in tools:
         if not isinstance(t, dict):
             continue
-        fn = t.get("function") if isinstance(t.get("function"), dict) else t
+        raw_fn = t.get("function")
+        fn: Dict[str, Any] = raw_fn if isinstance(raw_fn, dict) else t
         tname = str(fn.get("name") or "").strip().lower()
         if any(marker in tname for marker in _WRITE_TOOL_MARKERS):
             return False

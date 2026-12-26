@@ -98,7 +98,8 @@ def _extract_assistant_tool_calls(msg: Dict[str, Any]) -> List[Tuple[str, str, D
             if isinstance(blk, dict) and blk.get("type") == "tool_use":
                 cid = str(blk.get("id") or "")
                 name = str(blk.get("name") or "")
-                inp = blk.get("input") if isinstance(blk.get("input"), dict) else {}
+                raw_inp = blk.get("input")
+                inp: Dict[str, Any] = raw_inp if isinstance(raw_inp, dict) else {}
                 if name:
                     calls.append((cid, name, inp))
     return calls

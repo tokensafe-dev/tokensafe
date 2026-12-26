@@ -314,8 +314,8 @@ def resolve_conversation_details(tool: str, args: Any,
             continue
         prompts.append(payload)
     pid_prompts = [item for item in prompts if _pid_match(item, my_chain)]
-    for pool, reason in ((pid_prompts, "prompt_marker_pid"), (prompts, "prompt_marker")):
-        ids = {str(item.get("conversation_id") or "") for item in pool}
+    for prompt_pool, reason in ((pid_prompts, "prompt_marker_pid"), (prompts, "prompt_marker")):
+        ids = {str(item.get("conversation_id") or "") for item in prompt_pool}
         ids.discard("")
         if len(ids) == 1:
             return next(iter(ids)), False, reason

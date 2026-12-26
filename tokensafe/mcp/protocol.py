@@ -1822,10 +1822,20 @@ def _anti_stuck_mark(tool_name: str, tool_args: Any, result: Any) -> Any:
             fget("_FAILED_CALLS", _FAILED_CALLS).popitem(last=False)
     if repeat < 2:
         return result
+    is_null_drop = any(
+        k in str(error_text or "").lower()
+        for k in ("received null", "is not a valid dictionary", "arrived as null")
+    )
+    extra_hint = (
+        " For backslash/regex-heavy edits, write the snippet to a temp file and retry with "
+        "replacement_file + start_line/end_line."
+        if is_null_drop
+        else ""
+    )
     note = (
         f"[TokenSafe Anti-Stuck] This exact {tool_name} call has now failed {repeat}x in a row "
         "with the same result: repeating it cannot succeed. Change the call — follow the "
-        "'Next:' step in the error when there is one."
+        f"'Next:' step in the error when there is one.{extra_hint}"
     )
     marked = dict(result) if isinstance(result, dict) else {"isError": True}
     content = [dict(b) if isinstance(b, dict) else b for b in (marked.get("content") or [])]

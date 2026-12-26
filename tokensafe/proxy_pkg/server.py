@@ -778,6 +778,9 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
             except (BrokenPipeError, ConnectionResetError):
                 self.close_connection = True
             self._note_access(e.code)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError) as e:
+            self.close_connection = True
+            self._log(f"{self.command} {self.path} client disconnected ({type(e).__name__})")
         except Exception as e:
             status = 504 if isinstance(e, TimeoutError) else 502
             self._send_json_error(status, f"Upstream proxy error: {type(e).__name__}")
@@ -2097,8 +2100,14 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(err_body)))
             self.end_headers()
-            self.wfile.write(err_body)
+            try:
+                self.wfile.write(err_body)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                self.close_connection = True
             self._note_access(e.code)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError) as e:
+            self.close_connection = True
+            self._log(f"{self.command} {self.path} client disconnected ({type(e).__name__})")
         except Exception as e:
             # Log the cause server-side (the client must not receive provider
             # internals), and answer 504 for a timeout instead of a bare 502.

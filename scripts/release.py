@@ -813,6 +813,33 @@ def bump_and_test(current: str, target: str, suite_timeout: int = 1800) -> bool:
     return False
 
 
+def _should_skip_resume_tests_and_build(
+    no_bump: bool,
+    tag_at_head: bool,
+    gh_release_exists: bool,
+    pypi_published: bool,
+    npm_published: bool,
+) -> bool:
+    """Skip redundant full tests/build on --resume when HEAD is already tagged and shipped on a channel."""
+    return bool(no_bump and tag_at_head and (gh_release_exists or pypi_published or npm_published))
+
+
+def _should_dispatch_api_deploy(
+    sync_msg: str,
+    next_v: str,
+    prod_live_fn=None,
+) -> bool:
+    """Skip dispatching tokensafe-api deploy.yml when repo had no new commit and prod already runs next_v."""
+    if str(sync_msg or "").startswith("already synced"):
+        checker = prod_live_fn or prod_version_live
+        try:
+            if checker(next_v):
+                return False
+        except Exception:
+            pass
+    return True
+
+
 def run_release(target: str, otp: Optional[str] = None, no_bump: bool = False, skip_cloud: bool = False):
     """Full release pipeline. Every phase is idempotent: re-running after a
     failure or an interactive gate (npm OTP) resumes where it stopped."""
@@ -827,10 +854,13 @@ def run_release(target: str, otp: Optional[str] = None, no_bump: bool = False, s
     tag_at_head = bool(tag_sha and tag_sha == head_sha)
     tag_exists = bool(tag_sha)
     gh_release_exists = _sh(["gh", "release", "view", f"v{v}"])[0] == 0
+    pypi_already = pypi_version_published(v)
+    npm_already = npm_version_published(v)
+    registry_already = registry_version_published(v)
     fully_shipped = (
         tag_exists and gh_release_exists
-        and pypi_version_published(v) and npm_version_published(v)
-        and registry_version_published(v)
+        and pypi_already and npm_already
+        and registry_already
     )
     if no_bump:
         next_v = v
@@ -899,51 +929,61 @@ def run_release(target: str, otp: Optional[str] = None, no_bump: bool = False, s
             sys.exit(1)
     print(f"  ✔ main, clean tree, v{v} consistent" + (" (API backend sync enabled)\n" if api_root else "\n"))
 
-    # Phase 1: bump, tests, verify -----------------------------------------
-    print("── Phase 1: bump, tests")
-    # The serial suite is ~4.5 min on a quiet machine and the old 300 s budget
-    # left 13 % of headroom: a loaded box (a second session, an indexer) killed
-    # the run mid-suite and the release read that as a test failure.
-    suite_timeout = 1800
-    bumped = v != next_v
-    if not bump_and_test(v, next_v, suite_timeout):
-        sys.exit(1)
-    ok, problems = verify_version_consistency(next_v)
-    if not ok:
-        for p in problems:
-            print(f"   {p}")
-        if bumped:
-            revert_bump(v)
-        print("❌ Version inconsistency after bump. Aborting.")
-        sys.exit(1)
-    print("  ✔ tests green, v{0} consistent across all files\n".format(next_v))
+    skip_build_and_test = _should_skip_resume_tests_and_build(
+        no_bump=no_bump,
+        tag_at_head=tag_at_head,
+        gh_release_exists=gh_release_exists,
+        pypi_published=pypi_already,
+        npm_published=npm_already,
+    )
+    if skip_build_and_test:
+        print(f"── Phase 1 & 2: skipped (--resume on tagged commit {tag} already shipped on an upstream channel)\n")
+    else:
+        # Phase 1: bump, tests, verify -----------------------------------------
+        print("── Phase 1: bump, tests")
+        # The serial suite is ~4.5 min on a quiet machine and the old 300 s budget
+        # left 13 % of headroom: a loaded box (a second session, an indexer) killed
+        # the run mid-suite and the release read that as a test failure.
+        suite_timeout = 1800
+        bumped = v != next_v
+        if not bump_and_test(v, next_v, suite_timeout):
+            sys.exit(1)
+        ok, problems = verify_version_consistency(next_v)
+        if not ok:
+            for p in problems:
+                print(f"   {p}")
+            if bumped:
+                revert_bump(v)
+            print("❌ Version inconsistency after bump. Aborting.")
+            sys.exit(1)
+        print("  ✔ tests green, v{0} consistent across all files\n".format(next_v))
 
-    if not run_context_continuity_gate():
-        sys.exit(1)
+        if not run_context_continuity_gate():
+            sys.exit(1)
 
 
-    # Phase 1b: only version-owned files may be dirty. build_packages()
-    # packages the WORKING TREE, so an edit made while Phase 1 ran would ship
-    # in the artifacts but not in the tag (observed 2026-12-05: 5.9.2 built
-    # with uncommitted updater code and shipped without its .exe).
-    dirty = subprocess.run(["git", "status", "--porcelain"], cwd=PROJECT_ROOT,
-                           capture_output=True, text=True).stdout
-    unexpected = _unexpected_dirty(dirty, VERSION_FILES)
-    if unexpected:
-        print("❌ Working tree has changes the release does not own; refusing to package them:")
-        for line in unexpected[:10]:
-            print(f"   {line}")
-        if bumped:
-            revert_bump(v)
-            print("   The version bump made by this run was reverted.")
-        print("   Commit or stash them, then re-run.")
-        sys.exit(1)
+        # Phase 1b: only version-owned files may be dirty. build_packages()
+        # packages the WORKING TREE, so an edit made while Phase 1 ran would ship
+        # in the artifacts but not in the tag (observed 2026-12-05: 5.9.2 built
+        # with uncommitted updater code and shipped without its .exe).
+        dirty = subprocess.run(["git", "status", "--porcelain"], cwd=PROJECT_ROOT,
+                               capture_output=True, text=True).stdout
+        unexpected = _unexpected_dirty(dirty, VERSION_FILES)
+        if unexpected:
+            print("❌ Working tree has changes the release does not own; refusing to package them:")
+            for line in unexpected[:10]:
+                print(f"   {line}")
+            if bumped:
+                revert_bump(v)
+                print("   The version bump made by this run was reverted.")
+            print("   Commit or stash them, then re-run.")
+            sys.exit(1)
 
-    # Phase 2: build -------------------------------------------------------
-    print("── Phase 2: build packages")
-    if not build_packages():
-        print("❌ Build failed. Aborting.")
-        sys.exit(1)
+        # Phase 2: build -------------------------------------------------------
+        print("── Phase 2: build packages")
+        if not build_packages():
+            print("❌ Build failed. Aborting.")
+            sys.exit(1)
 
     # Phase 3: commit, push, tag ------------------------------------------
     print("── Phase 3: commit bump, push, tag")
@@ -1119,15 +1159,18 @@ def run_release(target: str, otp: Optional[str] = None, no_bump: bool = False, s
         ok_a, msg_a, api_head_sha = sync_and_push_api_repo(api_root, next_v)
         if ok_a:
             print(f"  ✔ tokensafe-api {msg_a} ({(api_head_sha or '')[:7]})")
-            # Trigger API deploy workflow in tokensafe-api (Go backend on Bunny Magic Containers)
-            print("  🚀 Dispatching Go backend deploy workflow in tokensafe-api...")
-            wf_code, wf_out = _sh(["gh", "workflow", "run", "deploy.yml",
-                                   "--repo", "tokensafe-dev/tokensafe-api"], timeout=30)
-            if wf_code == 0:
-                print("  ✔ tokensafe-api deploy workflow dispatched (deploy.yml)")
+            if _should_dispatch_api_deploy(msg_a, next_v):
+                # Trigger API deploy workflow in tokensafe-api (Go backend on Bunny Magic Containers)
+                print("  🚀 Dispatching Go backend deploy workflow in tokensafe-api...")
+                wf_code, wf_out = _sh(["gh", "workflow", "run", "deploy.yml",
+                                       "--repo", "tokensafe-dev/tokensafe-api"], timeout=30)
+                if wf_code == 0:
+                    print("  ✔ tokensafe-api deploy workflow dispatched (deploy.yml)")
+                else:
+                    print(f"  ⚠ could not dispatch tokensafe-api deploy.yml: {wf_out.strip()[:100]}")
+                    print("    Run manually: gh workflow run deploy.yml --repo tokensafe-dev/tokensafe-api")
             else:
-                print(f"  ⚠ could not dispatch tokensafe-api deploy.yml: {wf_out.strip()[:100]}")
-                print("    Run manually: gh workflow run deploy.yml --repo tokensafe-dev/tokensafe-api")
+                print(f"  ℹ tokensafe-api already synced and prod /health already serves v{next_v} — skipping deploy dispatch")
             print("  ℹ Frontend deploy reminder: if tokensafe-site copy/landing changed, run: cd ../tokensafe-site && bun run deploy")
         else:
             print(f"  ⚠ tokensafe-api sync failed: {msg_a}")

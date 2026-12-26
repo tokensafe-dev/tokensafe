@@ -25,7 +25,7 @@ class EventBroadcaster:
         self._lock = threading.Lock()
 
     def subscribe(self) -> queue.Queue:
-        q = queue.Queue(maxsize=50)
+        q: queue.Queue = queue.Queue(maxsize=50)
         with self._lock:
             self._subscribers.append(q)
         return q
@@ -274,7 +274,7 @@ class _AnthropicSSETranslator:
                 out += self._chunk({"tool_calls": [{"index": idx, "function": {"arguments": delta.get("partial_json") or ""}}]})
         elif event == "message_delta":
             delta = data.get("delta") or {}
-            finish = _ANTHROPIC_FINISH_MAP.get(delta.get("stop_reason"))
+            finish = _ANTHROPIC_FINISH_MAP.get(str(delta.get("stop_reason") or ""))
             if finish or data.get("usage"):
                 out += self._chunk({}, finish=finish)
         elif event == "message_stop" and not self._done:

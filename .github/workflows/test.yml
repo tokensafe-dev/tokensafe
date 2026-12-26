@@ -122,7 +122,7 @@ jobs:
           tests.test_v526_phase2_wire_tools_and_gateway
           tests.test_v526_phase3_output_and_loop_breaker
           tests.test_v526_phase4_cache_hardening
-          tests.test_compactor_multilingual_and_replay
+          tests.test_compactor_multilingual_and_replay tests.test_swallowed_errors_gate
       - name: Run the stdio UTF-8 suite without the UTF-8 environment override
         env:
           PYTHONUTF8: "0"
@@ -171,18 +171,20 @@ jobs:
             tests.test_host_envelope_fixtures tests.test_session_audit \
             tests.test_v526_phase1_ingress_compactor tests.test_v526_phase2_wire_tools_and_gateway \
             tests.test_v526_phase3_output_and_loop_breaker tests.test_v526_phase4_cache_hardening \
-            tests.test_cache_normalizer tests.test_governor tests.test_secret_redactor \
-            tests.test_host_session_binding tests.test_compactor_multilingual_and_replay
+            tests.test_cache_normalizer tests.test_governor tests.test_governor_streaming_branches tests.test_secret_redactor \
+            tests.test_host_session_binding tests.test_compactor_multilingual_and_replay \
+            tests.test_swallowed_errors_gate
           python -m coverage report --data-file=.coverage.branch --include='tokensafe/proxy_pkg/tool_compressor.py' --fail-under=78
           python -m coverage report --data-file=.coverage.branch --include='tokensafe/proxy_pkg/prompt_replay.py' --fail-under=75
           python -m coverage report --data-file=.coverage.branch --include='tokensafe/proxy_pkg/loop_breaker.py' --fail-under=80
           python -m coverage report --data-file=.coverage.branch --include='tokensafe/proxy_pkg/ingress_compactor.py' --fail-under=70
-          python -m coverage report --data-file=.coverage.branch --include='tokensafe/proxy_pkg/streaming.py' --fail-under=65
+          python -m coverage report --data-file=.coverage.branch --include='tokensafe/proxy_pkg/governor.py' --fail-under=82
+          python -m coverage report --data-file=.coverage.branch --include='tokensafe/proxy_pkg/streaming.py' --fail-under=84
           python -m coverage report --data-file=.coverage.branch --include='tokensafe/cache_normalizer.py' --fail-under=74
           python -m coverage report --data-file=.coverage.branch --include='tokensafe/mcp_gateway.py' --fail-under=70
           python -m coverage report --data-file=.coverage.branch --include='tokensafe/secret_redactor.py' --fail-under=72
           python -m coverage report --data-file=.coverage.branch --include='tokensafe/host_session.py' --fail-under=75
-          python -m coverage report --data-file=.coverage.branch --include='tokensafe/session_audit.py' --fail-under=75
+          python -m coverage report --data-file=.coverage.branch --include='tokensafe/session_audit.py' --fail-under=80
           rm -f .coverage.branch
 
   # tree-sitter and Pillow are optional accelerators. This job removes them and
@@ -229,7 +231,7 @@ jobs:
       - name: Verify MCP symbol fidelity
         run: python3 scripts/mcp_symbol_fidelity.py
       - name: Run contract matrix, host envelope & session audit suites
-        run: python3 -m unittest tests.test_provider_contracts tests.test_host_envelope_fixtures tests.test_session_audit tests.test_compactor_multilingual_and_replay
+        run: python3 -m unittest tests.test_provider_contracts tests.test_host_envelope_fixtures tests.test_session_audit tests.test_compactor_multilingual_and_replay tests.test_swallowed_errors_gate
 
   # The hook runs on every tool call; p95 above the budget is a product bug.
   hook-latency:
@@ -364,7 +366,16 @@ jobs:
       - name: Install scanners and linters
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt pip-audit ruff vulture zizmor import-linter semgrep
+          pip install -r requirements.txt pip-audit ruff vulture zizmor import-linter semgrep mypy
+
+      - name: Type-check hardened core modules (mypy)
+        run: >-
+          mypy --follow-imports=silent --ignore-missing-imports --check-untyped-defs
+          tokensafe/session_audit.py tokensafe/host_session.py tokensafe/secret_redactor.py
+          tokensafe/cache_normalizer.py tokensafe/mcp_gateway.py
+          tokensafe/proxy_pkg/tool_compressor.py tokensafe/proxy_pkg/prompt_replay.py
+          tokensafe/proxy_pkg/loop_breaker.py tokensafe/proxy_pkg/ingress_compactor.py
+          tokensafe/proxy_pkg/governor.py tokensafe/proxy_pkg/streaming.py
 
       - name: Dependency audit (pip-audit)
         # CVE-2026-137940 (GHSA-rr9w-vmjp-9cg9): Pillow 13.0.0 PIL.ImageMath DIV_I/MOD_I

@@ -182,5 +182,21 @@ class PhaseOneTest(unittest.TestCase):
         self.assertEqual(sink.getvalue(), "")
 
 
+class ResumeAndDeployOptimizationTest(unittest.TestCase):
+    def test_skip_resume_tests_and_build_only_when_tagged_and_partially_shipped(self):
+        self.assertTrue(release._should_skip_resume_tests_and_build(True, True, True, False, False))
+        self.assertTrue(release._should_skip_resume_tests_and_build(True, True, False, True, False))
+        self.assertTrue(release._should_skip_resume_tests_and_build(True, True, False, False, True))
+        self.assertFalse(release._should_skip_resume_tests_and_build(False, True, True, True, True))
+        self.assertFalse(release._should_skip_resume_tests_and_build(True, False, True, True, True))
+        self.assertFalse(release._should_skip_resume_tests_and_build(True, True, False, False, False))
+
+    def test_skip_api_deploy_only_when_already_synced_and_prod_live(self):
+        self.assertFalse(release._should_dispatch_api_deploy("already synced", "5.26.4", prod_live_fn=lambda v: v == "5.26.4"))
+        self.assertTrue(release._should_dispatch_api_deploy("already synced", "5.26.5", prod_live_fn=lambda v: False))
+        self.assertTrue(release._should_dispatch_api_deploy("synced & pushed", "5.26.5", prod_live_fn=lambda v: True))
+        self.assertTrue(release._should_dispatch_api_deploy("already synced", "5.26.5", prod_live_fn=lambda v: (_ for _ in ()).throw(RuntimeError("net"))))
+
+
 if __name__ == "__main__":
     unittest.main()
