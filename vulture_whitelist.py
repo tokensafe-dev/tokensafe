@@ -31,6 +31,7 @@ from tokensafe.review_contracts import (
     wrap_decision,
 )
 from tokensafe.route_index import normalize_route
+from tokensafe.session_audit import audit_recent_sessions, render_session_audit
 from tokensafe.stdio_io import ensure_utf8_stdio, read_payload
 from tokensafe.wiring_state import mark_wiring_notice_seen
 from tokensafe.workspace_roots import (
@@ -52,6 +53,7 @@ _KEEP = (
     IGNORED_EXTS,
     UNIFIED_TOKENSAFE_RULE,
     WRITE_TOOLS,
+    audit_recent_sessions,
     canonical_policy_hash,
     cost_of,
     decision_action,
@@ -75,6 +77,7 @@ _KEEP = (
     read_payload,
     rebase_edits,
     register_root,
+    render_session_audit,
     reset_roots,
     resolve_input_path,
     roots_from_list_result,
