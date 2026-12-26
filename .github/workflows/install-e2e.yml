@@ -37,9 +37,13 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
-          $tags = @(git tag --sort=-v:refname | Where-Object { $_ -match '^v\d+\.\d+\.\d+$' })
-          if ($tags.Count -lt 2) { throw 'need a previous release tag' }
-          $prev = $tags[1].TrimStart('v')
+          $curVer = [version]$version
+          $versions = @(npm view tokensafe versions --json | ConvertFrom-Json)
+          $prev = ($versions |
+            Where-Object { $_ -match '^\d+\.\d+\.\d+$' -and ([version]$_) -lt $curVer } |
+            Sort-Object { [version]$_ } -Descending |
+            Select-Object -First 1)
+          if (-not $prev) { throw "no previous published npm version below $version" }
           Write-Host "current=$version previous=$prev"
           npm install -g "tokensafe@$prev"
           # The previous release's updater installs `tokensafe@latest`. The
@@ -98,9 +102,17 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
-          $tags = @(git tag --sort=-v:refname | Where-Object { $_ -match '^v\d+\.\d+\.\d+$' })
-          if ($tags.Count -lt 2) { throw 'need a previous release tag' }
-          $prev = $tags[1].TrimStart('v')
+          $curVer = [version]$version
+          $pypi = Invoke-RestMethod -Uri 'https://pypi.org/pypi/tokensafe/json' -TimeoutSec 20
+          $prev = ($pypi.releases.PSObject.Properties |
+            Where-Object {
+              $_.Name -match '^\d+\.\d+\.\d+$' -and
+              ([version]$_.Name) -lt $curVer -and
+              (@($_.Value | Where-Object { $_.packagetype -eq 'bdist_wheel' -and -not $_.yanked }).Count -gt 0)
+            } |
+            Sort-Object { [version]$_.Name } -Descending |
+            Select-Object -First 1 -ExpandProperty Name)
+          if (-not $prev) { throw "no previous published PyPI wheel below $version" }
           Write-Host "current=$version previous=$prev"
           python -m pip install --quiet "tokensafe==$prev"
           # pip resolves against the simple index (behind a CDN), not the JSON
@@ -164,9 +176,18 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
-          $tags = @(git tag --sort=-v:refname | Where-Object { $_ -match '^v\d+\.\d+\.\d+$' })
-          if ($tags.Count -lt 2) { throw 'need a previous release tag' }
-          $prev = $tags[1].TrimStart('v')
+          $curVer = [version]$version
+          $releases = @(gh release list --limit 20 --json tagName,isDraft,isPrerelease | ConvertFrom-Json)
+          $prev = $null
+          foreach ($rel in ($releases |
+            Where-Object { -not $_.isDraft -and -not $_.isPrerelease -and $_.tagName -match '^v\d+\.\d+\.\d+$' } |
+            Sort-Object { [version]($_.tagName.TrimStart('v')) } -Descending)) {
+            $cand = $rel.tagName.TrimStart('v')
+            if ([version]$cand -ge $curVer) { continue }
+            $assets = gh release view $rel.tagName --json assets --jq '[.assets[].name]|join(",")'
+            if ($assets -match "TokenSafe-Setup-$([regex]::Escape($cand))\.exe") { $prev = $cand; break }
+          }
+          if (-not $prev) { throw "no previous GitHub release with Setup .exe below $version" }
           Write-Host "current=$version previous=$prev"
           $dir = Join-Path $env:RUNNER_TEMP "ts-prev-$prev"
           New-Item -ItemType Directory -Path $dir -Force | Out-Null

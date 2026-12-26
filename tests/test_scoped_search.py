@@ -14,6 +14,8 @@ class TestScopedSearch(unittest.TestCase):
         import shutil
         import tempfile
         from tokensafe.paths import save_active_workspace, get_active_workspace
+        from tokensafe.mcp import protocol
+        protocol._clear_query_delta_cache()
         self._orig_ws = get_active_workspace()
         self._orig_data_dir = os.environ.get("TOKENSAFE_DATA_DIR")
         self._orig_db_path = os.environ.get("TOKENSAFE_DB_PATH")

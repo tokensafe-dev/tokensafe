@@ -141,6 +141,32 @@ class Phase6CompoundMcpTests(unittest.TestCase):
         self.assertNotIn("dict", adapted[0]["description"])
         self.assertIn("guard", adapted[0]["description"])
 
+    def test_query_delta_cache_scopes_by_workspace_and_schema_exposes_force_full(self):
+        from tokensafe import mcp_server
+
+        by_name = {t["name"]: t for t in protocol.TOOLS}
+        for tool_name in ("scoped_search", "repo_map", "oumv"):
+            props = by_name[tool_name]["inputSchema"]["properties"]
+            self.assertEqual(props.get("force_full"), {"type": "boolean"}, tool_name)
+
+        ws_a = os.path.join(self.tmp, "ws_a")
+        ws_b = os.path.join(self.tmp, "ws_b")
+        for ws in (ws_a, ws_b):
+            os.makedirs(os.path.join(ws, "src"), exist_ok=True)
+            with open(os.path.join(ws, "src", "a.py"), "w", encoding="utf-8") as fh:
+                lines = [f"DELTA_PROBE_{i} = '{'x' * 50}'" for i in range(25)]
+                fh.write("\n".join(lines) + "\n")
+
+        with patch.object(mcp_server, "_TOOLS_LISTED", True):
+            first = handle_tool_call("scoped_search", {"query": "DELTA_PROBE", "path": "src", "root": ws_a})
+            self.assertNotIn("unchanged scoped_search", first["content"][0]["text"])
+            second = handle_tool_call("scoped_search", {"query": "DELTA_PROBE", "path": "src", "root": ws_a})
+            self.assertIn("// [TS: unchanged scoped_search", second["content"][0]["text"])
+            forced = handle_tool_call("scoped_search", {"query": "DELTA_PROBE", "path": "src", "root": ws_a, "force_full": True})
+            self.assertNotIn("unchanged scoped_search", forced["content"][0]["text"])
+            other_ws = handle_tool_call("scoped_search", {"query": "DELTA_PROBE", "path": "src", "root": ws_b})
+            self.assertNotIn("unchanged scoped_search", other_ws["content"][0]["text"])
+
 
 if __name__ == "__main__":
     unittest.main()

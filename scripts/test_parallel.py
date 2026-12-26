@@ -103,6 +103,42 @@ def _isolate_module(module_name: str) -> str:
     return home
 
 
+def _reset_mcp_process_state() -> None:
+    """Clears in-process MCP caches and flushes debounced timers between modules."""
+    shared = sys.modules.get("tokensafe.mcp._shared")
+    if shared is not None:
+        try:
+            shared._flush_delivered_snapshot()
+        except Exception:
+            pass
+        try:
+            shared.gset("_TOOLS_LISTED", False)
+            shared.gset("_MCP_CLIENT_NAME", "")
+            shared.gset("_DELIVERED_SESSION", "")
+            shared.gset("_EPOCH_GEN", 0)
+        except Exception:
+            pass
+        try:
+            with shared._DELIVERED_LOCK:
+                shared._IN_PROCESS_DELIVERED.clear()
+                shared._DELIVERED_SESSION_CACHE.clear()
+        except Exception:
+            pass
+        try:
+            with shared._LAST_READ_WINDOWS_LOCK:
+                shared._LAST_READ_WINDOWS.clear()
+                shared._READ_SNAPSHOTS.clear()
+        except Exception:
+            pass
+    protocol = sys.modules.get("tokensafe.mcp.protocol")
+    if protocol is not None:
+        try:
+            protocol._clear_query_delta_cache()
+            protocol._WORKSPACE_WRITE_EPOCH.clear()
+        except Exception:
+            pass
+
+
 def _run_module(module_name: str) -> dict:
     """Runs every test in one module. Returns a picklable summary.
 
@@ -113,6 +149,7 @@ def _run_module(module_name: str) -> dict:
     workers) and stayed green across repeated runs.
     """
     _reset_env()
+    _reset_mcp_process_state()
     home = _isolate_module(module_name)
     suite = unittest.TestLoader().loadTestsFromName(module_name)
     stream = io.StringIO()
@@ -120,6 +157,7 @@ def _run_module(module_name: str) -> dict:
     try:
         result = unittest.TextTestRunner(stream=stream, verbosity=0).run(suite)
     finally:
+        _reset_mcp_process_state()
         import shutil
         shutil.rmtree(home, ignore_errors=True)
     return {

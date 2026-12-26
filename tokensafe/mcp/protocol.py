@@ -626,7 +626,9 @@ def handle_tool_call(name: str, args: dict) -> dict:
                     and '"delta":"' not in _txt[:60]
                 ):
                     _dsid = str(fget("_mcp_session_id", _mcp_session_id)() or "")
-                    _ahash = hashlib.sha256(json.dumps(args, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8", errors="replace")).hexdigest()[:16]
+                    _ahash = hashlib.sha256(
+                        json.dumps({"ws": _ws_ep_key, "args": args}, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8", errors="replace")
+                    ).hexdigest()[:16]
                     _ep = _get_workspace_write_epoch(_ws_ep_key)
                     _d_hit = _check_query_delta(_dsid, name, _ahash, _ep, _txt)
                     if _d_hit is not None:

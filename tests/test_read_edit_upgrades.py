@@ -14,6 +14,8 @@ class TestIfModifiedSince(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
+        from tokensafe.mcp import _shared
+        self.addCleanup(_shared._flush_delivered_snapshot)
         os.environ["TOKENSAFE_DATA_DIR"] = os.path.join(self.tmp.name, "data")
         self.addCleanup(os.environ.pop, "TOKENSAFE_DATA_DIR", None)
         self.path = os.path.join(self.tmp.name, "sample.py")
